@@ -76,6 +76,7 @@ import {
   revealInFileManager,
   rewindSessionToMessage,
   sendPrompt,
+  setGeneralModel,
   setModel,
   setMcpServerEnabled,
   setPermission,
@@ -234,10 +235,12 @@ import {
   type TabView,
 } from './lib/tabs';
 import {
+  generalModelLabel,
   permissionEffectLabel,
   permissionLabel,
   subagentModelLabel,
   titleModelLabel,
+  validateGeneralModel,
   validateSubagentModel,
   type SettingsTabId,
 } from './lib/settings';
@@ -481,6 +484,9 @@ interface AppState {
   /** Subagent (Explore) model change in flight + inline error (T41). */
   subagentModelPending: boolean;
   subagentModelError: string | null;
+  /** General subagent model change in flight + inline error (T47). */
+  generalModelPending: boolean;
+  generalModelError: string | null;
   /** Persisted UI preferences (T9): Show agent, spellcheck, auto-accept, appearance, hidden models. */
   preferences: UiPreferences;
   /** Local session UI overlay (T20): pinned + archived ids, persisted in localStorage. */
@@ -697,6 +703,8 @@ function initialAppState(): AppState {
     titleModelError: null,
     subagentModelPending: false,
     subagentModelError: null,
+    generalModelPending: false,
+    generalModelError: null,
     preferences,
     sessionUi,
     settingsSetup: null,
@@ -1980,6 +1988,7 @@ export function App() {
       cur.phase !== 'ready' ||
       cur.titleModelPending ||
       cur.subagentModelPending ||
+      cur.generalModelPending ||
       cur.resyncing ||
       isUpdateInFlight(cur.update.phase)
     ) {
@@ -2030,6 +2039,7 @@ export function App() {
       cur.phase !== 'ready' ||
       cur.titleModelPending ||
       cur.subagentModelPending ||
+      cur.generalModelPending ||
       cur.resyncing ||
       isUpdateInFlight(cur.update.phase)
     ) {
@@ -2039,7 +2049,7 @@ export function App() {
       update((s) => ({
         ...s,
         subagentModelError:
-          'A turn is running — stop it or wait for it to finish before changing the subagent model.',
+          'A turn is running — stop it or wait for it to finish before changing the Explore subagent model.',
       }));
       return;
     }
@@ -2066,13 +2076,72 @@ export function App() {
       pushToast(
         'success',
         normalized === null
-          ? 'Subagent model set to Automatic.'
-          : `Subagent model set to ${subagentModelLabel(cur.board.models, normalized)}.`,
+          ? 'Explore subagent model set to Automatic.'
+          : `Explore subagent model set to ${subagentModelLabel(cur.board.models, normalized)}.`,
       );
     } catch (reason) {
       const message = describeError(reason);
       update((s) => ({ ...s, subagentModelPending: false, subagentModelError: message }));
-      pushToast('error', `Could not update the subagent model: ${message}`);
+      pushToast('error', `Could not update the Explore subagent model: ${message}`);
+    }
+  }
+
+  // Settings → Models: write-capable General subagent model (T47). The host
+  // writes the global `[agents.general] model` and rebuilds/adopts the runtime
+  // so the `subagent` tool's `agent: "general"` child uses the chosen
+  // provider/model; the main chat model, mode, transcript, Explore, title
+  // generation and compaction are untouched (a running turn refuses the
+  // change). `null` = Automatic (the chat model).
+  async function handleSetGeneralModel(model: string | null) {
+    const cur = ref.current;
+    if (
+      cur.phase !== 'ready' ||
+      cur.titleModelPending ||
+      cur.subagentModelPending ||
+      cur.generalModelPending ||
+      cur.resyncing ||
+      isUpdateInFlight(cur.update.phase)
+    ) {
+      return;
+    }
+    if (cur.board.busy) {
+      update((s) => ({
+        ...s,
+        generalModelError:
+          'A turn is running — stop it or wait for it to finish before changing the general subagent model.',
+      }));
+      return;
+    }
+    const trimmed = model !== null ? model.trim() : '';
+    if (trimmed.length > 0) {
+      const invalid = validateGeneralModel(trimmed);
+      if (invalid !== null) {
+        update((s) => ({ ...s, generalModelError: invalid }));
+        return;
+      }
+    }
+    const normalized = trimmed.length > 0 ? trimmed : null;
+    if (normalized === (cur.settingsOverview?.general_model ?? null)) return;
+    settingsSeqRef.current += 1; // invalidate any in-flight refresh
+    update((s) => ({ ...s, generalModelPending: true, generalModelError: null }));
+    try {
+      const overview = await setGeneralModel(normalized);
+      update((s) => ({
+        ...s,
+        settingsOverview: overview,
+        generalModelPending: false,
+        generalModelError: null,
+      }));
+      pushToast(
+        'success',
+        normalized === null
+          ? 'General subagent model set to Automatic.'
+          : `General subagent model set to ${generalModelLabel(cur.board.models, normalized)}.`,
+      );
+    } catch (reason) {
+      const message = describeError(reason);
+      update((s) => ({ ...s, generalModelPending: false, generalModelError: message }));
+      pushToast('error', `Could not update the General subagent model: ${message}`);
     }
   }
 
@@ -7838,6 +7907,8 @@ export function App() {
         titleModelError={state.titleModelError}
         subagentModelPending={state.subagentModelPending}
         subagentModelError={state.subagentModelError}
+        generalModelPending={state.generalModelPending}
+        generalModelError={state.generalModelError}
         preferences={state.preferences}
         sidebarShortcut={shortcuts.toggleSidebar}
         onChangePreferences={updatePreferences}
@@ -7848,6 +7919,7 @@ export function App() {
         onSetProviderVisibility={handleSetProviderVisibility}
         onSetTitleModel={(model) => void handleSetTitleModel(model)}
         onSetSubagentModel={(model) => void handleSetSubagentModel(model)}
+        onSetGeneralModel={(model) => void handleSetGeneralModel(model)}
         setupInfo={state.settingsSetup}
         setupLoading={state.settingsSetupLoading}
         setupError={state.settingsSetupError}

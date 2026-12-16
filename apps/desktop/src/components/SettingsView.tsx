@@ -85,6 +85,8 @@ export function SettingsView({
   titleModelError,
   subagentModelPending,
   subagentModelError,
+  generalModelPending,
+  generalModelError,
   preferences,
   sidebarShortcut,
   onChangePreferences,
@@ -95,6 +97,7 @@ export function SettingsView({
   onSetProviderVisibility,
   onSetTitleModel,
   onSetSubagentModel,
+  onSetGeneralModel,
   setupInfo,
   setupLoading,
   setupError,
@@ -165,6 +168,8 @@ export function SettingsView({
   titleModelError: string | null;
   subagentModelPending: boolean;
   subagentModelError: string | null;
+  generalModelPending: boolean;
+  generalModelError: string | null;
   preferences: UiPreferences;
   /** T50: effective toggle-sidebar hint (`''` when unbound). */
   sidebarShortcut?: string;
@@ -176,6 +181,7 @@ export function SettingsView({
   onSetProviderVisibility: (providerId: string, visible: boolean) => void;
   onSetTitleModel: (model: string | null) => void;
   onSetSubagentModel: (model: string | null) => void;
+  onSetGeneralModel: (model: string | null) => void;
   setupInfo: SetupInfo | null;
   setupLoading: boolean;
   setupError: string | null;
@@ -411,13 +417,23 @@ export function SettingsView({
               subagentModelError={
                 subagentModelError ??
                 (overview === null && overviewError !== null
-                  ? `Could not load the saved subagent setting: ${overviewError}`
+                  ? `Could not load the saved Explore subagent setting: ${overviewError}`
+                  : null)
+              }
+              generalModel={overview?.general_model ?? null}
+              generalModelReady={overview !== null}
+              generalModelPending={generalModelPending}
+              generalModelError={
+                generalModelError ??
+                (overview === null && overviewError !== null
+                  ? `Could not load the saved General subagent setting: ${overviewError}`
                   : null)
               }
               modelBusy={board.busy}
               locked={inFlight}
               onSetTitleModel={onSetTitleModel}
               onSetSubagentModel={onSetSubagentModel}
+              onSetGeneralModel={onSetGeneralModel}
             />
           )}
 

@@ -13,6 +13,7 @@
 mod support;
 
 use std::process::{Output, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::error::ErrorKind;
@@ -213,6 +214,35 @@ impl TestEnv {
         ));
         std::fs::write(&self.models_path, catalog)
             .expect("write custom models.toml with extra model");
+    }
+
+    /// Extend the custom catalog with a dedicated `generalprov` provider
+    /// (model `general-model`, its own key env) for T47 General subagent tests.
+    fn write_models_with_general_provider(&self, base_url: &str, general_url: &str) {
+        self.write_models(base_url);
+        let general = general_url.trim_end_matches('/');
+        let mut catalog = std::fs::read_to_string(&self.models_path).expect("read models.toml");
+        if !catalog.ends_with('\n') {
+            catalog.push('\n');
+        }
+        catalog.push_str(&format!(
+            "\n[[providers]]\n\
+             id = \"generalprov\"\n\
+             kind = \"anthropic\"\n\
+             base_url = \"{general}\"\n\
+             api_key_env = \"TRUONGCODE_TUI_TEST_GENERAL_API_KEY\"\n\n\
+             [[models]]\n\
+             id = \"general-model\"\n\
+             provider = \"generalprov\"\n\
+             context_window = 100000\n\
+             max_output = 8192\n\
+             supports_thinking = false\n\
+             supports_caching = false\n\
+             input_cost_per_mtok = 0.2\n\
+             output_cost_per_mtok = 0.8\n"
+        ));
+        std::fs::write(&self.models_path, catalog)
+            .expect("write models.toml with general provider");
     }
 
     /// Write the project `opencode.toml` (test models) and the global
@@ -2161,4 +2191,248 @@ async fn runtime_explore_fallback_and_runner_config_wiring() {
     assert_eq!(defaulted.model.id, TEST_MODEL);
     assert_eq!(defaulted.explore_model.id, TEST_MODEL);
     defaulted.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// 15. Runtime wiring: General subagent model (T47)
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_general_model_wiring_project_override_and_explore_independence() {
+    let env = TestEnv::new();
+    env.write_models_with_general_provider("http://127.0.0.1:9", "http://127.0.0.1:8");
+    let paths = ConfigPaths::from_roots(&env.config_home, &env.data_home, &env.workspace)
+        .with_model_catalog(&env.models_path);
+    paths
+        .auth_store()
+        .save_api_key("anthropic", TEST_API_KEY)
+        .expect("seed temp anthropic auth");
+    paths
+        .auth_store()
+        .save_api_key("generalprov", "general-test-key")
+        .expect("seed temp general provider auth");
+
+    // Global `[agents.general] model` with no project override: the General
+    // role uses `general-model` on its own provider, while main, Explore and
+    // Automatic titling keep their existing wiring.
+    std::fs::create_dir_all(
+        env.global_config_path()
+            .parent()
+            .expect("global config parent"),
+    )
+    .expect("create global config dir");
+    std::fs::write(
+        env.global_config_path(),
+        format!(
+            "default_model = \"{TEST_MODEL}\"\n\n\
+             [agents.explore]\n\
+             model = \"{CHEAP_MODEL}\"\n\n\
+             [agents.general]\n\
+             model = \"general-model\"\n"
+        ),
+    )
+    .expect("write global config with general model");
+    std::fs::write(
+        &env.config_path,
+        format!(
+            "default_model = \"{TEST_MODEL}\"\n\n\
+             [agents.build]\n\
+             model = \"{TEST_MODEL}\"\n\n\
+             [agents.plan]\n\
+             model = \"{TEST_MODEL}\"\n"
+        ),
+    )
+    .expect("write project config without general/explore overrides");
+
+    let runtime = Runtime::build(
+        RuntimeOptions::new(env.workspace.clone())
+            .with_paths(paths.clone())
+            .with_state_root(env.state_home.clone()),
+    )
+    .await
+    .expect("build runtime with global general model");
+    assert_eq!(runtime.model.id, TEST_MODEL, "main model is unchanged");
+    assert_eq!(
+        runtime.explore_model.id, CHEAP_MODEL,
+        "the global explore override still applies"
+    );
+    assert_eq!(
+        runtime.general_model.id, "general-model",
+        "the General role resolves the global [agents.general] model"
+    );
+    assert!(
+        !Arc::ptr_eq(&runtime.general_provider, &runtime.provider),
+        "a general model on another provider gets its own adapter with that provider's auth"
+    );
+    let session = runtime.create_session().expect("create session");
+    let runner = runtime.runner_for(&session);
+    assert_eq!(
+        runner
+            .config()
+            .subagent
+            .as_ref()
+            .map(|subagent| subagent.model.id.as_str()),
+        Some(CHEAP_MODEL),
+        "Explore wiring is untouched by the general model"
+    );
+    let general = runner
+        .config()
+        .general_subagent
+        .as_ref()
+        .expect("general subagent wiring is registered on the runner");
+    assert_eq!(general.model.id, "general-model");
+    assert_eq!(
+        runner.config().model.id,
+        TEST_MODEL,
+        "the main runner model stays the chat model"
+    );
+    assert!(runner
+        .config()
+        .tools
+        .iter()
+        .any(|tool| tool.name() == "subagent"));
+    runtime.shutdown().await;
+
+    // Project `[agents.general] model` overrides the global value; Explore
+    // stays on its own (global) model and the main model is unaffected.
+    std::fs::write(
+        &env.config_path,
+        format!(
+            "default_model = \"{TEST_MODEL}\"\n\n\
+             [agents.build]\n\
+             model = \"{TEST_MODEL}\"\n\n\
+             [agents.explore]\n\
+             model = \"{CHEAP_MODEL}\"\n\n\
+             [agents.general]\n\
+             model = \"{CHEAP_MODEL}\"\n"
+        ),
+    )
+    .expect("write project general override");
+    let overridden = Runtime::build(
+        RuntimeOptions::new(env.workspace.clone())
+            .with_paths(paths.clone())
+            .with_state_root(env.state_home.clone()),
+    )
+    .await
+    .expect("build runtime with project general override");
+    assert_eq!(
+        overridden.general_model.id, CHEAP_MODEL,
+        "the project [agents.general] model wins over the global one"
+    );
+    assert!(
+        Arc::ptr_eq(&overridden.general_provider, &overridden.provider),
+        "a general model on the main provider reuses the main adapter"
+    );
+    assert_eq!(overridden.explore_model.id, CHEAP_MODEL);
+    assert_eq!(overridden.model.id, TEST_MODEL);
+    overridden.shutdown().await;
+
+    // Automatic: no `[agents.general]` in either layer falls back to the chat
+    // model and the main provider.
+    std::fs::write(
+        env.global_config_path(),
+        format!(
+            "default_model = \"{TEST_MODEL}\"\n\n[agents.explore]\nmodel = \"{CHEAP_MODEL}\"\n"
+        ),
+    )
+    .expect("rewrite global config without general model");
+    std::fs::write(
+        &env.config_path,
+        format!("default_model = \"{TEST_MODEL}\"\n"),
+    )
+    .expect("rewrite project config without general model");
+    let automatic = Runtime::build(
+        RuntimeOptions::new(env.workspace.clone())
+            .with_paths(paths)
+            .with_state_root(env.state_home.clone()),
+    )
+    .await
+    .expect("build runtime with Automatic general model");
+    assert_eq!(
+        automatic.general_model.id, TEST_MODEL,
+        "Automatic General follows the selected chat model"
+    );
+    assert!(
+        Arc::ptr_eq(&automatic.general_provider, &automatic.provider),
+        "Automatic General reuses the chat provider"
+    );
+    assert_eq!(automatic.explore_model.id, CHEAP_MODEL);
+    automatic.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_general_model_falls_back_on_unknown_model_and_missing_key() {
+    let env = TestEnv::new();
+    env.write_models_with_general_provider("http://127.0.0.1:9", "http://127.0.0.1:8");
+    let paths = ConfigPaths::from_roots(&env.config_home, &env.data_home, &env.workspace)
+        .with_model_catalog(&env.models_path);
+    paths
+        .auth_store()
+        .save_api_key("anthropic", TEST_API_KEY)
+        .expect("seed temp anthropic auth");
+    std::fs::create_dir_all(
+        env.global_config_path()
+            .parent()
+            .expect("global config parent"),
+    )
+    .expect("create global config dir");
+    std::fs::write(
+        &env.config_path,
+        format!(
+            "default_model = \"{TEST_MODEL}\"\n\n\
+             [agents.explore]\n\
+             model = \"{CHEAP_MODEL}\"\n"
+        ),
+    )
+    .expect("write project config with explore model");
+
+    // Unknown model: startup logs a warning and falls back to the chat model;
+    // Explore keeps its own override and startup is never blocked.
+    std::fs::write(
+        env.global_config_path(),
+        "default_model = \"test-model\"\n\n[agents.general]\nmodel = \"removed-model\"\n",
+    )
+    .expect("write unknown general model");
+    let unknown = Runtime::build(
+        RuntimeOptions::new(env.workspace.clone())
+            .with_paths(paths.clone())
+            .with_state_root(env.state_home.clone()),
+    )
+    .await
+    .expect("unknown general model must not block startup");
+    assert_eq!(
+        unknown.general_model.id, TEST_MODEL,
+        "an unknown general model falls back to the chat model"
+    );
+    assert!(Arc::ptr_eq(&unknown.general_provider, &unknown.provider));
+    assert_eq!(
+        unknown.explore_model.id, CHEAP_MODEL,
+        "the Explore override is unaffected by a bad general model"
+    );
+    unknown.shutdown().await;
+
+    // Known model whose provider has no key yet: startup succeeds and General
+    // falls back to the chat model until that provider is connected.
+    std::fs::write(
+        env.global_config_path(),
+        "default_model = \"test-model\"\n\n[agents.general]\nmodel = \"general-model\"\n",
+    )
+    .expect("write keyless general model");
+    let missing_key = Runtime::build(
+        RuntimeOptions::new(env.workspace.clone())
+            .with_paths(paths)
+            .with_state_root(env.state_home.clone()),
+    )
+    .await
+    .expect("missing general provider key must not block startup");
+    assert_eq!(
+        missing_key.general_model.id, TEST_MODEL,
+        "a general model without a provider key falls back to the chat model"
+    );
+    assert!(Arc::ptr_eq(
+        &missing_key.general_provider,
+        &missing_key.provider
+    ));
+    assert_eq!(missing_key.explore_model.id, CHEAP_MODEL);
+    missing_key.shutdown().await;
 }

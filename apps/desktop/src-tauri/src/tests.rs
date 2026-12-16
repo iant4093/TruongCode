@@ -303,6 +303,16 @@ fn subagent_tool_turn(prompt: &str) -> Vec<String> {
     ]
 }
 
+/// One assistant tool-use turn calling the built-in `subagent` tool with
+/// `agent: "general"` (T47).
+fn general_tool_turn(prompt: &str) -> Vec<String> {
+    tool_use_turn(
+        "toolu_desktop_general",
+        "subagent",
+        &json!({"prompt": prompt, "agent": "general"}),
+    )
+}
+
 /// One assistant tool-use turn calling any named tool with JSON arguments
 /// (T43 question tests and generic tool-call scenarios).
 fn tool_use_turn(call_id: &str, name: &str, arguments: &Value) -> Vec<String> {
@@ -776,6 +786,40 @@ fn write_subagent_provider_models(path: &Path, main_url: &str, agent_url: &str, 
     std::fs::write(path, catalog).expect("write three-provider models.toml");
 }
 
+/// Four-provider catalog for T47 General subagent tests: appends a
+/// `generalprov` provider (model `general-model`, its own env var) on top of
+/// [`write_subagent_provider_models`]'s main + `agentprov` + `titleprov`
+/// catalog.
+fn write_general_provider_models(
+    path: &Path,
+    main_url: &str,
+    general_url: &str,
+    agent_url: &str,
+    title_url: &str,
+) {
+    write_subagent_provider_models(path, main_url, agent_url, title_url);
+    let general = general_url.trim_end_matches('/');
+    let extra = format!(
+        "\n[[providers]]\n\
+         id = \"generalprov\"\n\
+         kind = \"anthropic\"\n\
+         base_url = \"{general}\"\n\
+         api_key_env = \"TRUONGCODE_DESKTOP_TEST_GENERAL_API_KEY\"\n\n\
+         [[models]]\n\
+         id = \"general-model\"\n\
+         provider = \"generalprov\"\n\
+         context_window = 100000\n\
+         max_output = 8192\n\
+         supports_thinking = false\n\
+         supports_caching = false\n\
+         input_cost_per_mtok = 0.2\n\
+         output_cost_per_mtok = 0.8\n"
+    );
+    let mut catalog = std::fs::read_to_string(path).expect("read subagent catalog");
+    catalog.push_str(&extra);
+    std::fs::write(path, catalog).expect("write four-provider models.toml");
+}
+
 /// Project config with no `[agents.explore]` entry so the global subagent
 /// model (or Automatic) governs the runtime.
 fn write_project_config_without_explore(workspace: &Path) {
@@ -812,6 +856,22 @@ fn seed_subagent_global_config(fixture: &WorkspaceFixture, explore: Option<&str>
     std::fs::write(&fixture.paths.global_config, text).expect("write subagent global config");
 }
 
+/// Seed a global config with subagent/edit allowed plus optional
+/// `[agents.explore]` and `[agents.general]` models (T47 tests).
+fn seed_general_global_config(
+    fixture: &WorkspaceFixture,
+    explore: Option<&str>,
+    general: Option<&str>,
+) {
+    seed_subagent_global_config(fixture, explore);
+    let mut text =
+        std::fs::read_to_string(&fixture.paths.global_config).expect("read subagent global config");
+    if let Some(model) = general {
+        text.push_str(&format!("\n[agents.general]\nmodel = \"{model}\"\n"));
+    }
+    std::fs::write(&fixture.paths.global_config, text).expect("write general global config");
+}
+
 /// Request bodies captured by a mock provider for detached title generation.
 fn title_requests(provider: &MockProvider) -> Vec<String> {
     provider
@@ -845,6 +905,27 @@ fn request_model(body: &str) -> String {
         .as_str()
         .expect("request body carries a model")
         .to_owned()
+}
+
+/// Whether a captured request body is a General child run (the General child
+/// uses the concise write-capable system prompt; parent requests only mention
+/// the general agent in their tool schema).
+fn is_general_child_request(body: &str) -> bool {
+    body.contains("You are a General subagent.")
+}
+
+/// Tool names advertised in a captured Anthropic request body, in order.
+fn request_tool_names(body: &str) -> Vec<String> {
+    let value: Value = serde_json::from_str(body).expect("request body is JSON");
+    value["tools"]
+        .as_array()
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------
@@ -4365,6 +4446,14 @@ async fn settings_overview_reports_global_permissions_and_mcp_without_secrets_or
     assert_eq!(
         overview.title_model, None,
         "missing title_model is Automatic"
+    );
+    assert_eq!(
+        overview.subagent_model, None,
+        "missing [agents.explore] model is Automatic"
+    );
+    assert_eq!(
+        overview.general_model, None,
+        "missing [agents.general] model is Automatic"
     );
     assert_eq!(
         overview
@@ -8403,10 +8492,11 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
     let overview = invoke_ipc(&webview, "get_settings_overview", json!({}))
         .expect("get_settings_overview IPC ok");
     let object = overview.as_object().expect("overview object");
-    assert_eq!(object.len(), 5, "exact overview keys: {object:?}");
+    assert_eq!(object.len(), 6, "exact overview keys: {object:?}");
     assert!(object.contains_key("config_path"));
     assert!(object.contains_key("title_model"));
     assert!(object.contains_key("subagent_model"));
+    assert!(object.contains_key("general_model"));
     assert!(object.contains_key("permissions"));
     assert!(object.contains_key("mcp_servers"));
     assert!(
@@ -8416,6 +8506,10 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
     assert!(
         overview["subagent_model"].is_null(),
         "missing [agents.explore] model is Automatic"
+    );
+    assert!(
+        overview["general_model"].is_null(),
+        "missing [agents.general] model is Automatic"
     );
     let config_path = overview["config_path"].as_str().expect("config path");
     assert!(config_path.ends_with("config.toml"), "{config_path}");
@@ -8804,6 +8898,89 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
         std::fs::read_to_string(&fixture.paths.project_config).expect("read project config"),
         project_before,
         "clearing the global subagent model never touches project config"
+    );
+
+    // T47: General subagent model over IPC: a catalog model persists into
+    // `[agents.general] model` globally, unknown ids reject without changing
+    // anything, null restores Automatic, the Explore/other keys and the project
+    // config are untouched.
+    let general_set = invoke_ipc(
+        &webview,
+        "set_general_model",
+        json!({"model": "cheap-model"}),
+    )
+    .expect("set_general_model IPC ok");
+    assert_eq!(general_set["general_model"], "cheap-model");
+    assert!(
+        general_set["subagent_model"].is_null(),
+        "the Explore model stays Automatic and independent"
+    );
+    assert!(
+        general_set["title_model"].is_null(),
+        "the title model stays Automatic and independent"
+    );
+    let raw: toml::Table = toml::from_str(
+        &std::fs::read_to_string(&fixture.paths.global_config).expect("read config"),
+    )
+    .expect("parse config");
+    assert_eq!(
+        raw.get("agents")
+            .and_then(toml::Value::as_table)
+            .and_then(|agents| agents.get("general"))
+            .and_then(toml::Value::as_table)
+            .and_then(|general| general.get("model"))
+            .and_then(toml::Value::as_str),
+        Some("cheap-model"),
+        "writes [agents.general] model in the global config"
+    );
+    assert_eq!(
+        raw.get("reasoning_effort").and_then(toml::Value::as_str),
+        Some("high"),
+        "general model write preserves other keys"
+    );
+    assert!(
+        raw.get("mcp").is_some(),
+        "general model write preserves MCP servers"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.project_config).expect("read project config"),
+        project_before,
+        "general model write never touches project config"
+    );
+    let ghost = invoke_ipc(
+        &webview,
+        "set_general_model",
+        json!({"model": "ghost-model"}),
+    )
+    .expect_err("unknown general model over IPC");
+    assert!(
+        ghost
+            .as_str()
+            .unwrap_or_default()
+            .contains("unknown general subagent model `ghost-model`"),
+        "{ghost}"
+    );
+    let still_set =
+        invoke_ipc(&webview, "get_settings_overview", json!({})).expect("overview after bad set");
+    assert_eq!(
+        still_set["general_model"], "cheap-model",
+        "failed general-model set leaves the overview unchanged"
+    );
+    let blank = invoke_ipc(&webview, "set_general_model", json!({"model": "   "}))
+        .expect("blank general model is Automatic");
+    assert!(blank["general_model"].is_null());
+    let raw: toml::Table = toml::from_str(
+        &std::fs::read_to_string(&fixture.paths.global_config).expect("read config"),
+    )
+    .expect("parse config");
+    assert!(
+        raw.get("agents").is_none(),
+        "Automatic removes [agents.general] model and prunes empty tables"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.project_config).expect("read project config"),
+        project_before,
+        "clearing the global general model never touches project config"
     );
 
     runtime.shutdown().await;
@@ -10153,6 +10330,1055 @@ async fn subagent_model_command_refuses_busy_unknown_and_rolls_back_a_failed_reb
 
     runtime.shutdown().await;
     main_provider.shutdown().await;
+    agent_provider.shutdown().await;
+    title_provider.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// T47: General subagent + role model
+// ---------------------------------------------------------------------------
+
+/// Write a four-provider fixture for General subagent tests: project config
+/// without `[agents.explore]`/`[agents.general]`, auth for every provider and
+/// optional global role overrides.
+fn general_provider_fixture(
+    main_provider: &MockProvider,
+    general_provider: &MockProvider,
+    agent_provider: &MockProvider,
+    title_provider: &MockProvider,
+    explore: Option<&str>,
+    general: Option<&str>,
+) -> WorkspaceFixture {
+    let fixture = WorkspaceFixture::new(&main_provider.base_url);
+    write_project_config_without_explore(&fixture.workspace);
+    write_general_provider_models(
+        fixture
+            .paths
+            .model_catalog
+            .as_deref()
+            .expect("fixture model catalog"),
+        &main_provider.base_url,
+        &general_provider.base_url,
+        &agent_provider.base_url,
+        &title_provider.base_url,
+    );
+    fixture.seed_auth();
+    fixture
+        .paths
+        .auth_store()
+        .save_api_key("agentprov", "agent-test-key")
+        .expect("seed agent provider auth");
+    fixture
+        .paths
+        .auth_store()
+        .save_api_key("generalprov", "general-test-key")
+        .expect("seed general provider auth");
+    fixture
+        .paths
+        .auth_store()
+        .save_api_key("titleprov", "title-test-key")
+        .expect("seed title provider auth");
+    seed_general_global_config(&fixture, explore, general);
+    fixture
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn general_subagent_child_edits_a_real_file_on_its_own_provider_and_automatic_uses_the_chat_model(
+) {
+    let main_provider = MockProvider::start(vec![
+        ScriptedTurn::new(general_tool_turn("write the general report")),
+        ScriptedTurn::new(text_turn("General parent answer")),
+        ScriptedTurn::new(subagent_tool_turn("read-only explore")),
+        ScriptedTurn::new(text_turn("Explore parent answer")),
+        ScriptedTurn::new(general_tool_turn("automatic general")),
+        ScriptedTurn::new(write_tool_turn(
+            "general-report.txt",
+            "written automatically by the chat model\n",
+        )),
+        ScriptedTurn::new(text_turn("Automatic general child summary")),
+        ScriptedTurn::new(text_turn("Automatic general parent answer")),
+    ])
+    .await;
+    let general_provider = MockProvider::start(vec![
+        ScriptedTurn::new(write_tool_turn(
+            "general-report.txt",
+            "written by general on its own provider\n",
+        )),
+        ScriptedTurn::new(text_turn(
+            "Wrote general-report.txt from the general provider",
+        )),
+    ])
+    .await;
+    let agent_provider = MockProvider::start(vec![ScriptedTurn::new(text_turn(
+        "Explore summary from the agent provider",
+    ))])
+    .await;
+    let title_provider = MockProvider::start(Vec::new()).await;
+    let fixture = general_provider_fixture(
+        &main_provider,
+        &general_provider,
+        &agent_provider,
+        &title_provider,
+        Some("agent-model"),
+        Some("general-model"),
+    );
+    fixture.write_workspace_file("general-report.txt", "before\n");
+    let (runtime, sink) = start_runtime(&fixture).await;
+    let overview = runtime.settings_overview().await.expect("overview");
+    assert_eq!(overview.general_model.as_deref(), Some("general-model"));
+    assert_eq!(overview.subagent_model.as_deref(), Some("agent-model"));
+
+    // --- configured general model: dedicated provider/model/auth + real edit ---
+    let first = runtime
+        .send_prompt("write the general report")
+        .await
+        .expect("first prompt");
+    // The general child's write tool asks the SAME permission requester as the
+    // parent: the prompt reaches the host mirror with the child session id.
+    let permission = wait_for_pending_permission(&runtime).await;
+    assert_eq!(permission.action, PermissionAction::Edit);
+    assert!(
+        permission.target.ends_with("general-report.txt"),
+        "unexpected permission target: {}",
+        permission.target
+    );
+    assert_ne!(
+        permission.session_id, first.session_id,
+        "the edit prompt must belong to the general child session"
+    );
+    assert!(
+        runtime
+            .reply_permission(&permission.id.to_string(), PermissionDecision::AllowAlways)
+            .await
+            .expect("reply permission"),
+        "the shared permission requester accepts the UI reply"
+    );
+    wait_for_turn_finished(&sink, first.session_id, EVENT_TIMEOUT).await;
+    let after_first = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert_eq!(
+        after_first.model_id, TEST_MODEL,
+        "the main chat model is unchanged by the general subagent"
+    );
+
+    // The general child session: parent link, Build mode, general model, task
+    // label from the first prompt, listed in the existing session list.
+    let sessions = runtime.list_sessions().await.expect("list sessions");
+    let child = sessions
+        .iter()
+        .find(|session| session.parent_id == Some(first.session_id))
+        .expect("general child session is listed under its parent");
+    let child_id = child.id;
+    assert_eq!(child.mode, AgentMode::Build);
+    assert_eq!(child.model_id, "general-model");
+    assert_eq!(child.title, "write the general report");
+    assert_eq!(
+        permission.session_id, child_id,
+        "the child edit was routed through the parent's permission requester"
+    );
+
+    // The child ran on the configured general provider/model with its own key,
+    // the write-capable prompt and every non-subagent tool.
+    let general_non_title = non_title_requests(&general_provider);
+    assert_eq!(
+        general_non_title.len(),
+        2,
+        "the general child ran its write step and summary step on the configured provider"
+    );
+    assert!(general_non_title
+        .iter()
+        .all(|body| request_model(body) == "general-model"));
+    assert!(general_non_title
+        .iter()
+        .all(|body| is_general_child_request(body)));
+    assert!(general_non_title[0].contains("write the general report"));
+    let child_tools = request_tool_names(&general_non_title[0]);
+    for tool in [
+        "read",
+        "write",
+        "edit",
+        "apply_patch",
+        "glob",
+        "grep",
+        "list",
+        "bash",
+        "webfetch",
+        "todowrite",
+    ] {
+        assert!(
+            child_tools.iter().any(|name| name == tool),
+            "general child is missing built-in `{tool}`: {child_tools:?}"
+        );
+    }
+    assert!(
+        !child_tools.iter().any(|name| name == "subagent"),
+        "a general child must not be able to recurse: {child_tools:?}"
+    );
+    let general_heads = general_provider.request_heads();
+    assert!(!general_heads.is_empty());
+    assert!(
+        general_heads.iter().all(|head| head
+            .to_ascii_lowercase()
+            .contains("x-api-key: general-test-key")),
+        "the general provider's own auth is used: {general_heads:?}"
+    );
+
+    // The parent ran on the main provider with the normal system prompt and
+    // only saw the child's final summary as the subagent tool result.
+    let main_non_title = non_title_requests(&main_provider);
+    assert_eq!(
+        main_non_title.len(),
+        2,
+        "only parent requests hit the main provider for the first turn"
+    );
+    assert!(main_non_title
+        .iter()
+        .all(|body| request_model(body) == TEST_MODEL));
+    assert!(!main_non_title
+        .iter()
+        .any(|body| is_general_child_request(body) || is_explore_child_request(body)));
+    let events = sink.events();
+    let parent_completed = events
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::ToolCallCompleted {
+                session_id,
+                name,
+                output,
+                is_error,
+                ..
+            } if *session_id == first.session_id && name == "subagent" => {
+                Some((output.clone(), *is_error))
+            }
+            _ => None,
+        })
+        .expect("parent subagent tool completion");
+    assert!(
+        !parent_completed.1,
+        "unexpected error: {}",
+        parent_completed.0
+    );
+    assert_eq!(
+        parent_completed.0, "Wrote general-report.txt from the general provider",
+        "the parent subagent result is only the child's final summary"
+    );
+    // Child events carry the child session id; SessionCreated records Build
+    // mode, the general model and the task title.
+    let created = events
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::SessionCreated {
+                session_id,
+                parent_id,
+                mode,
+                model_id,
+                title,
+                ..
+            } if *session_id == child_id => {
+                Some((*parent_id, *mode, model_id.clone(), title.clone()))
+            }
+            _ => None,
+        })
+        .expect("child SessionCreated event");
+    assert_eq!(created.0, Some(first.session_id));
+    assert_eq!(created.1, AgentMode::Build);
+    assert_eq!(created.2, "general-model");
+    assert_eq!(created.3, "write the general report");
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            AgentEvent::ToolCallStarted { session_id, name, .. }
+                if *session_id == child_id && name == "write"
+        )),
+        "the child write tool event carries the child session id"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            AgentEvent::StepFinished { session_id, model_id, .. }
+                if *session_id == child_id && model_id == "general-model"
+        )),
+        "the child step event carries the general model id"
+    );
+
+    // The edit is real and undoable through the child session's snapshot.
+    assert_eq!(
+        fixture.read_workspace_file("general-report.txt"),
+        "written by general on its own provider\n"
+    );
+    let undone = runtime
+        .undo_snapshot(Some(&child_id.to_string()))
+        .await
+        .expect("undo the general child's edit");
+    assert_eq!(
+        undone.restored_files,
+        vec!["general-report.txt".to_owned()],
+        "the general child's edit is captured as an undoable snapshot"
+    );
+    assert_eq!(
+        fixture.read_workspace_file("general-report.txt"),
+        "before\n"
+    );
+
+    // --- Explore is unchanged: own provider/model, read-only tools only ------
+    runtime
+        .new_session()
+        .await
+        .expect("new session for explore");
+    let second = runtime
+        .send_prompt("read-only explore")
+        .await
+        .expect("second prompt");
+    wait_for_turn_finished(&sink, second.session_id, EVENT_TIMEOUT).await;
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    let agent_non_title = non_title_requests(&agent_provider);
+    assert_eq!(
+        agent_non_title.len(),
+        1,
+        "the Explore child runs on the configured explore provider"
+    );
+    assert_eq!(request_model(&agent_non_title[0]), "agent-model");
+    assert!(is_explore_child_request(&agent_non_title[0]));
+    let explore_tools = request_tool_names(&agent_non_title[0]);
+    assert!(
+        !explore_tools.iter().any(|name| name == "write"),
+        "Explore stays read-only: {explore_tools:?}"
+    );
+    assert!(!explore_tools.iter().any(|name| name == "subagent"));
+    assert_eq!(
+        non_title_requests(&general_provider).len(),
+        2,
+        "an Explore run never touches the general provider"
+    );
+    let main_non_title = non_title_requests(&main_provider);
+    assert_eq!(
+        main_non_title.len(),
+        4,
+        "only parent requests hit the main provider for the second turn"
+    );
+    assert!(main_non_title[2..]
+        .iter()
+        .all(|body| request_model(body) == TEST_MODEL));
+
+    // --- Automatic: clearing [agents.general] moves the general child back to
+    // the chat model/provider; Explore and the main model stay put. -----------
+    let before_auto = runtime
+        .bootstrap()
+        .await
+        .expect("bootstrap before automatic");
+    let cleared = runtime
+        .set_general_model(None)
+        .await
+        .expect("clear general subagent model");
+    assert_eq!(cleared.general_model, None);
+    assert_eq!(
+        cleared.subagent_model.as_deref(),
+        Some("agent-model"),
+        "Explore stays configured when only General is cleared"
+    );
+    let raw: toml::Table = toml::from_str(
+        &std::fs::read_to_string(&fixture.paths.global_config).expect("read global config"),
+    )
+    .expect("parse global config");
+    let agent_table = raw
+        .get("agents")
+        .and_then(toml::Value::as_table)
+        .expect("agents table keeps explore");
+    assert!(
+        agent_table.get("general").is_none(),
+        "Automatic prunes [agents.general]"
+    );
+    assert_eq!(
+        agent_table
+            .get("explore")
+            .and_then(toml::Value::as_table)
+            .and_then(|explore| explore.get("model"))
+            .and_then(toml::Value::as_str),
+        Some("agent-model")
+    );
+    let after_auto = runtime
+        .bootstrap()
+        .await
+        .expect("bootstrap after automatic");
+    assert_eq!(
+        after_auto.session.as_ref().map(|session| session.id),
+        before_auto.session.as_ref().map(|session| session.id),
+        "the active session is preserved across the general-model rebuild"
+    );
+    assert_eq!(
+        after_auto.messages.len(),
+        before_auto.messages.len(),
+        "the transcript is preserved across the general-model rebuild"
+    );
+    assert_eq!(after_auto.model_id, TEST_MODEL);
+    assert_eq!(after_auto.mode, before_auto.mode);
+    assert_eq!(after_auto.reasoning_effort, before_auto.reasoning_effort);
+
+    runtime
+        .new_session()
+        .await
+        .expect("new session for automatic general");
+    let third = runtime
+        .send_prompt("automatic general")
+        .await
+        .expect("third prompt");
+    wait_for_turn_finished(&sink, third.session_id, EVENT_TIMEOUT).await;
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    let main_non_title = non_title_requests(&main_provider);
+    assert_eq!(
+        main_non_title.len(),
+        8,
+        "the parent and the Automatic general child both ran on the main provider"
+    );
+    assert!(main_non_title[4..]
+        .iter()
+        .all(|body| request_model(body) == TEST_MODEL));
+    assert!(
+        is_general_child_request(&main_non_title[5])
+            && is_general_child_request(&main_non_title[6]),
+        "Automatic runs the general child on the selected chat model/provider"
+    );
+    assert!(
+        !is_general_child_request(&main_non_title[4])
+            && !is_general_child_request(&main_non_title[7])
+    );
+    assert_eq!(
+        non_title_requests(&general_provider).len(),
+        2,
+        "no new general calls hit the previously configured provider"
+    );
+    assert_eq!(
+        non_title_requests(&agent_provider).len(),
+        1,
+        "the Explore provider still serves only Explore"
+    );
+    assert_eq!(title_provider.request_count(), 0);
+    assert_eq!(
+        fixture.read_workspace_file("general-report.txt"),
+        "written automatically by the chat model\n"
+    );
+    let automatic_child = runtime
+        .list_sessions()
+        .await
+        .expect("list sessions")
+        .into_iter()
+        .find(|session| session.parent_id == Some(third.session_id))
+        .expect("automatic general child session");
+    assert_eq!(automatic_child.mode, AgentMode::Build);
+    assert_eq!(automatic_child.model_id, TEST_MODEL);
+
+    runtime.shutdown().await;
+    main_provider.shutdown().await;
+    general_provider.shutdown().await;
+    agent_provider.shutdown().await;
+    title_provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn general_subagent_is_refused_from_a_plan_parent_over_the_desktop_runtime() {
+    let main_provider = MockProvider::start(vec![
+        ScriptedTurn::new(general_tool_turn("edit a file from plan")),
+        ScriptedTurn::new(text_turn("Plan parent continued")),
+    ])
+    .await;
+    let general_provider = MockProvider::start(Vec::new()).await;
+    let agent_provider = MockProvider::start(Vec::new()).await;
+    let title_provider = MockProvider::start(Vec::new()).await;
+    let fixture = general_provider_fixture(
+        &main_provider,
+        &general_provider,
+        &agent_provider,
+        &title_provider,
+        Some("agent-model"),
+        Some("general-model"),
+    );
+    let (runtime, sink) = start_runtime(&fixture).await;
+    let session = runtime.new_session().await.expect("new session");
+    runtime
+        .switch_mode(AgentMode::Plan)
+        .await
+        .expect("switch to plan");
+    let sent = runtime
+        .send_prompt("try a general child from plan")
+        .await
+        .expect("plan prompt");
+    assert_eq!(sent.session_id, session.session.id);
+    wait_for_turn_finished(&sink, sent.session_id, EVENT_TIMEOUT).await;
+    let after = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert_eq!(after.mode, AgentMode::Plan);
+
+    // Refused before any child session or provider call: the read-only parent
+    // can still use Explore, but never a write-capable General child.
+    let children: Vec<_> = runtime
+        .list_sessions()
+        .await
+        .expect("list sessions")
+        .into_iter()
+        .filter(|session| session.parent_id.is_some())
+        .collect();
+    assert!(
+        children.is_empty(),
+        "Plan must not create a general child session: {children:?}"
+    );
+    assert_eq!(general_provider.request_count(), 0);
+    assert_eq!(non_title_requests(&agent_provider).len(), 0);
+    let completed = sink
+        .events()
+        .into_iter()
+        .find_map(|event| match event {
+            AgentEvent::ToolCallCompleted {
+                session_id,
+                name,
+                output,
+                is_error,
+                ..
+            } if session_id == sent.session_id && name == "subagent" => Some((output, is_error)),
+            _ => None,
+        })
+        .expect("parent subagent tool completion");
+    assert!(completed.1, "a Plan general call must be an error result");
+    assert!(
+        completed.0.contains("write-capable") && completed.0.contains("plan mode"),
+        "unexpected refusal: {}",
+        completed.0
+    );
+
+    runtime.shutdown().await;
+    main_provider.shutdown().await;
+    general_provider.shutdown().await;
+    agent_provider.shutdown().await;
+    title_provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_turn_propagates_to_the_general_child() {
+    let main_provider = MockProvider::start(vec![
+        ScriptedTurn::new(general_tool_turn("long running general task")),
+        ScriptedTurn::new(text_turn("After cancel")),
+    ])
+    .await;
+    let general_provider = MockProvider::start(vec![ScriptedTurn::delayed(
+        text_turn("stalled general answer"),
+        Duration::from_secs(30),
+    )])
+    .await;
+    let agent_provider = MockProvider::start(Vec::new()).await;
+    let title_provider = MockProvider::start(Vec::new()).await;
+    let fixture = general_provider_fixture(
+        &main_provider,
+        &general_provider,
+        &agent_provider,
+        &title_provider,
+        None,
+        Some("general-model"),
+    );
+    let (runtime, sink) = start_runtime(&fixture).await;
+    let sent = runtime
+        .send_prompt("start a long general task")
+        .await
+        .expect("prompt");
+    wait_for_requests(&general_provider, 1, EVENT_TIMEOUT).await;
+
+    // The general child session exists and is Build mode on the general model
+    // while the child's provider stream is still open.
+    let child = runtime
+        .list_sessions()
+        .await
+        .expect("list sessions")
+        .into_iter()
+        .find(|session| session.parent_id == Some(sent.session_id))
+        .expect("general child session while the turn is running");
+    assert_eq!(child.mode, AgentMode::Build);
+    assert_eq!(child.model_id, "general-model");
+
+    runtime.cancel_turn().await.expect("cancel turn");
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+
+    // Stop propagates: both the parent turn and the general child finish as
+    // Cancelled, and the parent subagent call gets a synthetic cancelled result.
+    let events = sink.events();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            AgentEvent::TurnFinished { session_id, reason: TurnStopReason::Cancelled, .. }
+                if *session_id == child.id
+        )),
+        "the general child turn was cancelled"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            AgentEvent::TurnFinished { session_id, reason: TurnStopReason::Cancelled, .. }
+                if *session_id == sent.session_id
+        )),
+        "the parent turn was cancelled"
+    );
+    let parent_completed = events
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::ToolCallCompleted {
+                session_id,
+                name,
+                output,
+                is_error,
+                ..
+            } if *session_id == sent.session_id && name == "subagent" => {
+                Some((output.clone(), *is_error))
+            }
+            _ => None,
+        })
+        .expect("parent subagent tool completion");
+    assert!(parent_completed.1);
+    assert_eq!(parent_completed.0, "Cancelled by user");
+    // No orphan retry: the cancelled child's provider was called exactly once.
+    assert_eq!(general_provider.request_count(), 1);
+
+    runtime.shutdown().await;
+    main_provider.shutdown().await;
+    general_provider.shutdown().await;
+    agent_provider.shutdown().await;
+    title_provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unavailable_general_model_falls_back_to_the_automatic_chat_model() {
+    let main_provider = MockProvider::start(vec![
+        ScriptedTurn::new(general_tool_turn("fallback after unknown")),
+        ScriptedTurn::new(text_turn("Fallback general summary one")),
+        ScriptedTurn::new(text_turn("Parent after unknown fallback")),
+        ScriptedTurn::new(general_tool_turn("fallback after missing key")),
+        ScriptedTurn::new(text_turn("Fallback general summary two")),
+        ScriptedTurn::new(text_turn("Parent after missing-key fallback")),
+    ])
+    .await;
+    let general_provider = MockProvider::start(Vec::new()).await;
+    let agent_provider = MockProvider::start(Vec::new()).await;
+    let title_provider = MockProvider::start(Vec::new()).await;
+    let fixture = general_provider_fixture(
+        &main_provider,
+        &general_provider,
+        &agent_provider,
+        &title_provider,
+        None,
+        Some("ghost-model"),
+    );
+    // A keyless provider is a startup warning, never a startup failure: remove
+    // the one the fixture seeded for `generalprov`.
+    assert!(
+        fixture
+            .paths
+            .auth_store()
+            .remove_api_key("generalprov")
+            .expect("remove seeded general provider auth"),
+        "the fixture seeded a general provider key"
+    );
+
+    let (runtime, sink) = start_runtime(&fixture).await;
+    // The unknown preference is still reported raw; the runtime warned and
+    // fell back to the chat model instead of blocking startup.
+    let overview = runtime.settings_overview().await.expect("overview");
+    assert_eq!(overview.general_model.as_deref(), Some("ghost-model"));
+    let first = runtime
+        .send_prompt("fallback after unknown")
+        .await
+        .expect("first prompt");
+    wait_for_turn_finished(&sink, first.session_id, EVENT_TIMEOUT).await;
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    let main_non_title = non_title_requests(&main_provider);
+    assert_eq!(main_non_title.len(), 3);
+    assert!(main_non_title
+        .iter()
+        .all(|body| request_model(body) == TEST_MODEL));
+    assert!(
+        is_general_child_request(&main_non_title[1]),
+        "an unknown general model falls back to the chat model/provider"
+    );
+    assert_eq!(non_title_requests(&general_provider).len(), 0);
+    let fallback_child = runtime
+        .list_sessions()
+        .await
+        .expect("list sessions")
+        .into_iter()
+        .find(|session| session.parent_id == Some(first.session_id))
+        .expect("fallback general child session");
+    assert_eq!(fallback_child.model_id, TEST_MODEL);
+    assert_eq!(fallback_child.mode, AgentMode::Build);
+
+    // Missing provider key: a valid catalog id is persisted, startup succeeds
+    // and the General child still runs on the chat model until the provider is
+    // connected. Explore/title/compaction stay untouched.
+    let accepted = runtime
+        .set_general_model(Some(" general-model "))
+        .await
+        .expect("persist keyless general model");
+    assert_eq!(accepted.general_model.as_deref(), Some("general-model"));
+    assert_eq!(accepted.subagent_model, None);
+    runtime.new_session().await.expect("second session");
+    let second = runtime
+        .send_prompt("fallback after missing key")
+        .await
+        .expect("second prompt");
+    wait_for_turn_finished(&sink, second.session_id, EVENT_TIMEOUT).await;
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    let main_non_title = non_title_requests(&main_provider);
+    assert_eq!(main_non_title.len(), 6);
+    assert!(main_non_title[3..]
+        .iter()
+        .all(|body| request_model(body) == TEST_MODEL));
+    assert!(
+        is_general_child_request(&main_non_title[4]),
+        "a general model without a provider key falls back to the chat model"
+    );
+    assert_eq!(non_title_requests(&general_provider).len(), 0);
+
+    runtime.shutdown().await;
+    main_provider.shutdown().await;
+    general_provider.shutdown().await;
+    agent_provider.shutdown().await;
+    title_provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn general_model_project_override_wins_over_the_global_setting_at_runtime() {
+    let main_provider = MockProvider::start(vec![
+        ScriptedTurn::new(general_tool_turn("use the project general model")),
+        ScriptedTurn::new(text_turn("Project override general summary")),
+        ScriptedTurn::new(text_turn("Project override parent answer")),
+    ])
+    .await;
+    let general_provider = MockProvider::start(Vec::new()).await;
+    let agent_provider = MockProvider::start(Vec::new()).await;
+    let title_provider = MockProvider::start(Vec::new()).await;
+    let fixture = general_provider_fixture(
+        &main_provider,
+        &general_provider,
+        &agent_provider,
+        &title_provider,
+        None,
+        Some("general-model"),
+    );
+    // Project `[agents.general] model = "cheap-model"` (a main-provider model)
+    // wins over the saved global `general-model` at runtime; the overview still
+    // reports the global preference and the project config is never rewritten.
+    let project_before =
+        std::fs::read_to_string(&fixture.paths.project_config).expect("read project config");
+    std::fs::write(
+        &fixture.paths.project_config,
+        format!("{project_before}\n[agents.general]\nmodel = \"{CHEAP_MODEL}\"\n"),
+    )
+    .expect("write project general override");
+    let (runtime, sink) = start_runtime(&fixture).await;
+    assert_eq!(
+        runtime
+            .settings_overview()
+            .await
+            .expect("overview")
+            .general_model
+            .as_deref(),
+        Some("general-model"),
+        "the overview reports the global preference, not the project override"
+    );
+    let sent = runtime
+        .send_prompt("use the project general model")
+        .await
+        .expect("prompt");
+    wait_for_turn_finished(&sink, sent.session_id, EVENT_TIMEOUT).await;
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+
+    let main_non_title = non_title_requests(&main_provider);
+    assert_eq!(main_non_title.len(), 3);
+    assert_eq!(
+        request_model(&main_non_title[1]),
+        CHEAP_MODEL,
+        "the project [agents.general] model wins over the global general-model"
+    );
+    assert!(is_general_child_request(&main_non_title[1]));
+    assert_eq!(
+        non_title_requests(&general_provider).len(),
+        0,
+        "the global general provider is not used while a project override wins"
+    );
+    let child = runtime
+        .list_sessions()
+        .await
+        .expect("list sessions")
+        .into_iter()
+        .find(|session| session.parent_id == Some(sent.session_id))
+        .expect("project-override general child session");
+    assert_eq!(child.model_id, CHEAP_MODEL);
+    assert_eq!(child.mode, AgentMode::Build);
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.project_config).expect("read project config"),
+        format!("{project_before}\n[agents.general]\nmodel = \"{CHEAP_MODEL}\"\n"),
+        "runtime resolution never rewrites the project config"
+    );
+
+    runtime.shutdown().await;
+    main_provider.shutdown().await;
+    general_provider.shutdown().await;
+    agent_provider.shutdown().await;
+    title_provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn general_model_command_refuses_busy_unknown_and_rolls_back_a_failed_rebuild() {
+    let main_provider = MockProvider::start(vec![
+        ScriptedTurn::delayed(text_turn("slow reply"), Duration::from_millis(600)),
+        ScriptedTurn::new(text_turn("After cancel")),
+    ])
+    .await;
+    let general_provider = MockProvider::start(Vec::new()).await;
+    let agent_provider = MockProvider::start(Vec::new()).await;
+    let title_provider = MockProvider::start(Vec::new()).await;
+    let fixture = general_provider_fixture(
+        &main_provider,
+        &general_provider,
+        &agent_provider,
+        &title_provider,
+        Some("agent-model"),
+        Some("general-model"),
+    );
+    let project_before =
+        std::fs::read_to_string(&fixture.paths.project_config).expect("read project config");
+    let config_before =
+        std::fs::read_to_string(&fixture.paths.global_config).expect("read global config");
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    let overview = runtime.settings_overview().await.expect("overview");
+    assert_eq!(overview.general_model.as_deref(), Some("general-model"));
+    assert_eq!(overview.subagent_model.as_deref(), Some("agent-model"));
+    assert_eq!(overview.title_model, None);
+
+    // --- unknown model: clean error, nothing written --------------------------
+    let unknown = runtime
+        .set_general_model(Some("ghost-model"))
+        .await
+        .expect_err("unknown general model");
+    assert!(
+        unknown.contains("unknown general subagent model `ghost-model`"),
+        "{unknown}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.global_config).expect("read config"),
+        config_before,
+        "a rejected general model never writes the config"
+    );
+
+    // --- length / control-character validation, nothing written ----------------
+    let long = "a".repeat(201);
+    let too_long = runtime
+        .set_general_model(Some(&long))
+        .await
+        .expect_err("too-long general model");
+    assert!(too_long.contains("characters or fewer"), "{too_long}");
+    let control = runtime
+        .set_general_model(Some("bad\nmodel"))
+        .await
+        .expect_err("control-character general model");
+    assert!(control.contains("control characters"), "{control}");
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.global_config).expect("read config"),
+        config_before,
+        "invalid general model input never writes the config"
+    );
+
+    // --- busy turn: refused cleanly, config and preference untouched ----------
+    runtime
+        .send_prompt("slow turn")
+        .await
+        .expect("start slow turn");
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let busy_error = runtime
+        .set_general_model(None)
+        .await
+        .expect_err("busy general model change");
+    assert!(
+        busy_error.contains("Cannot change the general subagent model while a turn is running"),
+        "{busy_error}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.global_config).expect("read config"),
+        config_before,
+        "a refused busy change leaves the config untouched"
+    );
+    assert_eq!(
+        runtime
+            .settings_overview()
+            .await
+            .expect("overview while busy")
+            .general_model
+            .as_deref(),
+        Some("general-model"),
+        "a refused busy change leaves the saved preference untouched"
+    );
+    runtime.cancel_turn().await.expect("cancel slow turn");
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+
+    // --- failed rebuild: previous config text restored, old runtime kept ------
+    let before_rollback = runtime
+        .bootstrap()
+        .await
+        .expect("bootstrap before rollback");
+    let mut broken: toml::Table = toml::from_str(&config_before).expect("parse original config");
+    broken.insert(
+        "reasoning_effort".to_owned(),
+        toml::Value::String("bogus".to_owned()),
+    );
+    let broken_text =
+        crate::setup::serialize_global_config(&broken).expect("serialize broken config");
+    std::fs::write(&fixture.paths.global_config, &broken_text).expect("write broken config");
+    let failed = runtime
+        .set_general_model(Some("cheap-model"))
+        .await
+        .expect_err("failed rebuild");
+    assert!(
+        failed.contains("failed to apply the general subagent model"),
+        "{failed}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.global_config).expect("read config after rollback"),
+        broken_text,
+        "failed rebuild restores the previous config text"
+    );
+    let after_rollback = runtime.bootstrap().await.expect("old runtime still works");
+    assert_eq!(
+        after_rollback.session.as_ref().map(|session| session.id),
+        before_rollback.session.as_ref().map(|session| session.id),
+        "the active session is preserved after rollback"
+    );
+    assert_eq!(
+        after_rollback.messages.len(),
+        before_rollback.messages.len(),
+        "the transcript is preserved after rollback"
+    );
+    assert_eq!(after_rollback.model_id, before_rollback.model_id);
+    assert_eq!(after_rollback.mode, before_rollback.mode);
+    assert_eq!(
+        runtime
+            .settings_overview()
+            .await
+            .expect("overview after rollback")
+            .general_model
+            .as_deref(),
+        Some("general-model"),
+        "the rolled-back preference is still reported"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.project_config).expect("read project config"),
+        project_before,
+        "rollback never touches the project config"
+    );
+
+    // --- repair the config, then set / no-op / clear through the command -------
+    std::fs::write(&fixture.paths.global_config, &config_before).expect("restore valid config");
+    let switched = runtime
+        .set_general_model(Some(" cheap-model "))
+        .await
+        .expect("set general model after repair");
+    assert_eq!(switched.general_model.as_deref(), Some("cheap-model"));
+    assert_eq!(
+        switched.subagent_model.as_deref(),
+        Some("agent-model"),
+        "setting the general model preserves the explore model"
+    );
+    assert_eq!(switched.title_model, None);
+    let raw: toml::Table = toml::from_str(
+        &std::fs::read_to_string(&fixture.paths.global_config).expect("read config"),
+    )
+    .expect("parse config");
+    let agents = raw
+        .get("agents")
+        .and_then(toml::Value::as_table)
+        .expect("agents table");
+    assert_eq!(
+        agents
+            .get("general")
+            .and_then(toml::Value::as_table)
+            .and_then(|general| general.get("model"))
+            .and_then(toml::Value::as_str),
+        Some("cheap-model"),
+        "the trimmed id is written under [agents.general] model"
+    );
+    assert_eq!(
+        agents
+            .get("explore")
+            .and_then(toml::Value::as_table)
+            .and_then(|explore| explore.get("model"))
+            .and_then(toml::Value::as_str),
+        Some("agent-model"),
+        "the existing [agents.explore] model is preserved"
+    );
+    assert_eq!(
+        raw.get("future_key").and_then(toml::Value::as_str),
+        Some("keep-me")
+    );
+    assert_eq!(
+        raw.get("reasoning_effort").and_then(toml::Value::as_str),
+        Some("high")
+    );
+    assert!(raw.get("permissions").is_some());
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.project_config).expect("read project config"),
+        project_before,
+        "setting the general model never touches the project config"
+    );
+
+    let switched_text =
+        std::fs::read_to_string(&fixture.paths.global_config).expect("read switched config");
+    let again = runtime
+        .set_general_model(Some("cheap-model"))
+        .await
+        .expect("no-op general set");
+    assert_eq!(again.general_model.as_deref(), Some("cheap-model"));
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.global_config).expect("read config"),
+        switched_text,
+        "selecting the already-saved general model is a no-op"
+    );
+
+    let cleared = runtime
+        .set_general_model(Some("   "))
+        .await
+        .expect("clear general model");
+    assert_eq!(cleared.general_model, None);
+    assert_eq!(
+        cleared.subagent_model.as_deref(),
+        Some("agent-model"),
+        "clearing General leaves Explore configured"
+    );
+    let raw: toml::Table = toml::from_str(
+        &std::fs::read_to_string(&fixture.paths.global_config).expect("read config"),
+    )
+    .expect("parse config");
+    let agents = raw
+        .get("agents")
+        .and_then(toml::Value::as_table)
+        .expect("agents table kept for explore");
+    assert!(
+        agents.get("general").is_none(),
+        "Automatic removes [agents.general] model and prunes the empty table"
+    );
+    assert!(agents.get("explore").is_some());
+    assert_eq!(
+        raw.get("future_key").and_then(toml::Value::as_str),
+        Some("keep-me"),
+        "clearing the general model preserves unrelated keys"
+    );
+    assert_eq!(
+        raw.get("reasoning_effort").and_then(toml::Value::as_str),
+        Some("high")
+    );
+    assert!(
+        raw.get("permissions").is_some(),
+        "clearing the general model preserves permissions"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.project_config).expect("read project config"),
+        project_before,
+        "clearing the general model never touches the project config"
+    );
+
+    runtime.shutdown().await;
+    main_provider.shutdown().await;
+    general_provider.shutdown().await;
     agent_provider.shutdown().await;
     title_provider.shutdown().await;
 }

@@ -6555,19 +6555,22 @@
   }
 
   .settings-title-model-row,
-  .settings-subagent-model-row {
+  .settings-subagent-model-row,
+  .settings-general-model-row {
     flex-direction: column;
     align-items: stretch;
     gap: 10px;
   }
 
   .settings-title-model-control,
-  .settings-subagent-model-control {
+  .settings-subagent-model-control,
+  .settings-general-model-control {
     flex: 1 1 auto;
   }
 
   .settings-title-model-select,
-  .settings-subagent-model-select {
+  .settings-subagent-model-select,
+  .settings-general-model-select {
     flex: 1 1 auto;
     min-width: 0;
     max-width: none;
@@ -8126,13 +8129,15 @@
 
 /* Models page */
 .settings-title-model-card,
-.settings-subagent-model-card {
+.settings-subagent-model-card,
+.settings-general-model-card {
   margin-bottom: 12px;
   padding: 12px 14px;
 }
 
 .settings-title-model-row,
-.settings-subagent-model-row {
+.settings-subagent-model-row,
+.settings-general-model-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -8140,19 +8145,22 @@
 }
 
 .settings-title-model-copy,
-.settings-subagent-model-copy {
+.settings-subagent-model-copy,
+.settings-general-model-copy {
   min-width: 0;
 }
 
 .settings-title-model-copy .settings-card-description,
-.settings-subagent-model-copy .settings-card-description {
+.settings-subagent-model-copy .settings-card-description,
+.settings-general-model-copy .settings-card-description {
   margin: 3px 0 0;
   font-size: 11.5px;
   line-height: 1.5;
 }
 
 .settings-title-model-control,
-.settings-subagent-model-control {
+.settings-subagent-model-control,
+.settings-general-model-control {
   flex: none;
   display: flex;
   align-items: center;
@@ -8160,7 +8168,8 @@
 }
 
 .settings-title-model-select,
-.settings-subagent-model-select {
+.settings-subagent-model-select,
+.settings-general-model-select {
   width: auto;
   min-width: 230px;
   max-width: 320px;
@@ -8170,19 +8179,22 @@
 }
 
 .settings-title-model-hint,
-.settings-subagent-model-hint {
+.settings-subagent-model-hint,
+.settings-general-model-hint {
   margin: 9px 0 0;
   font-size: 11px;
   line-height: 1.5;
 }
 
 .settings-title-model-hint.is-warn,
-.settings-subagent-model-hint.is-warn {
+.settings-subagent-model-hint.is-warn,
+.settings-general-model-hint.is-warn {
   color: var(--warn-text);
 }
 
 .settings-title-model-error,
-.settings-subagent-model-error {
+.settings-subagent-model-error,
+.settings-general-model-error {
   margin: 10px 0 0;
 }
 

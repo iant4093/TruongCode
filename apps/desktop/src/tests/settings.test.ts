@@ -7,10 +7,12 @@ import type { McpImportPreview, McpServerSetting, ModelDto, SetupProvider } from
 import {
   PERMISSION_ACTION_META,
   PERMISSION_EFFECT_META,
+  GENERAL_MODEL_MAX_CHARS,
   PERMISSION_PATTERN_MAX_CHARS,
   SUBAGENT_MODEL_MAX_CHARS,
   SETTINGS_TABS,
   filterSetupProviders,
+  generalModelLabel,
   groupModelsByProvider,
   mcpImportConfirmLabel,
   mcpImportCountLabel,
@@ -40,6 +42,7 @@ import {
   splitProvidersByConnection,
   subagentModelLabel,
   titleModelLabel,
+  validateGeneralModel,
   validateSubagentModel,
   validatePermissionPattern,
   validateMcpServerForm,
@@ -750,5 +753,39 @@ describe('permission pattern rules + title model helpers (T19)', () => {
     );
     expect(validateSubagentModel('bad\nmodel')).toContain('control characters');
     expect(validateSubagentModel('bad\u0007model')).toContain('control characters');
+  });
+
+  it('labels the General subagent model as Automatic or Provider / friendly name (T47)', () => {
+    const models = [
+      model({ id: 'muse-ember-1.1', provider: 'meta' }),
+      model({ id: 'claude-fable-5-2', provider: 'anthropic' }),
+    ];
+    expect(generalModelLabel(models, null)).toBe('Automatic');
+    expect(generalModelLabel(models, 'muse-ember-1.1')).toBe('Meta / Muse Ember 1.1');
+    expect(generalModelLabel(models, 'claude-fable-5-2')).toBe(
+      'Anthropic / Claude Fable 5.2',
+    );
+    // A removed/unknown configured id still renders something readable.
+    expect(generalModelLabel(models, 'removed-model').length).toBeGreaterThan(0);
+    // Explore and General labels share the same catalog formatting.
+    expect(generalModelLabel(models, 'muse-ember-1.1')).toBe(
+      subagentModelLabel(models, 'muse-ember-1.1'),
+    );
+  });
+
+  it('validates General subagent model input like the host: trimmed, bounded and control-free (T47)', () => {
+    expect(validateGeneralModel('claude-haiku-4-5')).toBeNull();
+    expect(validateGeneralModel('  claude-haiku-4-5  ')).toBeNull();
+    expect(validateGeneralModel('')).toContain('Choose a general subagent model');
+    expect(validateGeneralModel('   ')).toContain('Choose a general subagent model');
+    expect(validateGeneralModel('a'.repeat(GENERAL_MODEL_MAX_CHARS))).toBeNull();
+    expect(validateGeneralModel('a'.repeat(GENERAL_MODEL_MAX_CHARS + 1))).toContain(
+      'characters or fewer',
+    );
+    expect(validateGeneralModel('bad\nmodel')).toContain('control characters');
+    expect(validateGeneralModel('bad\u0007model')).toContain('control characters');
+    // The Explore validator keeps its own independent message.
+    expect(validateSubagentModel('   ')).toContain('Choose a subagent model');
+    expect(validateSubagentModel('   ')).not.toContain('general');
   });
 });

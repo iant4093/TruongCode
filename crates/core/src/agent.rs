@@ -19,7 +19,7 @@
 //!   [`crate::SnapshotManager`], [`crate::FileTracker`], optional
 //!   [`crate::LspClient`], [`crate::PermissionRequester`], [`MessageStore`],
 //!   event bus, cancellation token, `compaction_threshold`, `title_timeout`
-//!   and the optional [`SubagentConfig`] cheap explore wiring.
+//!   and the optional [`SubagentConfig`] Explore and General subagent wiring.
 //! * [`TurnOutcome`] — what one [`AgentRunner::run_turn`] produced: session id,
 //!   `steps`, stop [`crate::TurnStopReason`], final assistant message id and
 //!   final assistant text.
@@ -32,12 +32,15 @@
 //!   and [`InMemoryMessageStore`] is a ready-made in-process implementation.
 //!   [`SessionSpec`] / [`SessionInfo`] describe sessions created through
 //!   `create_session`.
-//! * [`SubagentConfig`] — cheap explore provider/model wiring used by the
-//!   built-in `subagent` tool (registered automatically by
-//!   [`AgentRunner::new`]), by compaction summaries and by session titling.
-//!   The tool runs a real [`AgentRunner`] in [`crate::AgentMode::Explore`] and
-//!   returns only the child's final summary text; see [`SUBAGENT_TOOL_NAME`],
-//!   [`EXPLORE_AGENT`] and [`DEFAULT_EXPLORE_SYSTEM_PROMPT`].
+//! * [`SubagentConfig`] — provider/model wiring for the built-in `subagent`
+//!   tool (registered automatically by [`AgentRunner::new`]): Explore
+//!   (read-only, [`crate::AgentMode::Explore`]) and General (write-capable,
+//!   [`crate::AgentMode::Build`], full toolset minus `subagent`). The Explore
+//!   wiring is also reused by compaction summaries and session titling. The
+//!   tool runs a real child [`AgentRunner`] and returns only the child's final
+//!   summary text; see [`SUBAGENT_TOOL_NAME`], [`EXPLORE_AGENT`],
+//!   [`GENERAL_AGENT`], [`DEFAULT_EXPLORE_SYSTEM_PROMPT`] and
+//!   [`DEFAULT_GENERAL_SYSTEM_PROMPT`].
 //! * [`CompactionResult`], [`DEFAULT_COMPACTION_THRESHOLD`],
 //!   [`COMPACTION_SYSTEM_PROMPT`], [`TODO_SECTION_HEADING`] — context
 //!   compaction surface and the summary shape (`MessagePart::Compaction` in a
@@ -112,9 +115,11 @@
 //!   tools that mode allows: Build advertises all registered tools, Plan only
 //!   read-only tools, Explore only read-only tools and never `subagent`. A tool
 //!   call withheld by the current mode is rejected with an `is_error: true`
-//!   result and never executed. `AgentRunner::set_mode` flips the mode on the
-//!   next step without rebuilding the runner and persists best-effort through
-//!   `MessageStore::update_session_mode`.
+//!   result and never executed. Plan keeps the read-only `subagent` tool
+//!   advertised so Explore remains available; a `general` call from Plan is
+//!   refused at execution (write-capable children need Build). `AgentRunner::set_mode`
+//!   flips the mode on the next step without rebuilding the runner and persists
+//!   best-effort through `MessageStore::update_session_mode`.
 //! * **Compaction** — after a step whose usage report reaches
 //!   `compaction_threshold` (default `0.80`) of `model.context_window`, the
 //!   runner summarizes the provider-visible conversation (cheap explore model
@@ -154,7 +159,8 @@ pub use runner::{
 };
 pub use store::{InMemoryMessageStore, MessageStore, SessionInfo, SessionSpec};
 pub use subagent::{
-    SubagentConfig, DEFAULT_EXPLORE_SYSTEM_PROMPT, EXPLORE_AGENT, SUBAGENT_TOOL_NAME,
+    SubagentConfig, DEFAULT_EXPLORE_SYSTEM_PROMPT, DEFAULT_GENERAL_SYSTEM_PROMPT, EXPLORE_AGENT,
+    GENERAL_AGENT, SUBAGENT_TOOL_NAME,
 };
 pub use support::{
     AllowAllPermissionRequester, DenyAllPermissionRequester, NoopFileTracker, NoopSnapshotManager,

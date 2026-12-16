@@ -100,6 +100,9 @@
 //!   `subagent` tool when a [`super::SubagentConfig`] is configured);
 //! * [`AgentMode::Plan`] — read-only tools only (`Tool::is_read_only()`);
 //! * [`AgentMode::Explore`] — read-only tools only, **never** `subagent`.
+//!   (The built-in `subagent` tool stays advertised in Plan so Explore works
+//!   from a read-only parent; a `general` call from Plan is refused before any
+//!   permission prompt or child session because General is write-capable.)
 //!
 //! A provider tool call for a tool withheld by the current mode is rejected
 //! with an `is_error: true` `ToolResult` stating that the tool is not available
@@ -168,8 +171,8 @@ use super::request::{build_completion_request, compute_cost_usd};
 use super::store::MessageStore;
 use super::stream::{consume_provider_stream, StepAccumulator, StreamStop};
 use super::subagent::{
-    SubagentConfig, SubagentRuntime, SubagentTool, DEFAULT_EXPLORE_SYSTEM_PROMPT,
-    SUBAGENT_TOOL_NAME,
+    ExploreRuntime, GeneralRuntime, SubagentConfig, SubagentRuntime, SubagentTool,
+    DEFAULT_EXPLORE_SYSTEM_PROMPT, DEFAULT_GENERAL_SYSTEM_PROMPT, SUBAGENT_TOOL_NAME,
 };
 use super::support::{DenyAllPermissionRequester, NoopFileTracker, NoopSnapshotManager};
 use super::title::{self, DEFAULT_TITLE_TIMEOUT};
@@ -307,6 +310,19 @@ pub struct AgentRunnerConfig {
     /// `None`, no `subagent` tool is registered, compaction uses this runner's
     /// own provider/model, and titling uses the prompt fallback.
     pub subagent: Option<SubagentConfig>,
+    /// Optional write-capable General subagent provider/model wiring (T47).
+    ///
+    /// When set **together with** [`Self::subagent`] (or on its own: the
+    /// built-in `subagent` tool is registered when either wiring is present),
+    /// the tool's `agent: "general"` option runs a real child
+    /// [`AgentRunner`] in [`AgentMode::Build`] with every registered parent
+    /// tool except `subagent` (built-in read/write/edit/apply_patch/glob/grep/
+    /// list/bash/webfetch/todowrite, skills and MCP tools) and returns only the
+    /// child's final summary. A project `[agents.general] model` becomes this
+    /// provider/model. `None` (and no general wiring) keeps `agent: "general"`
+    /// a clean error while Explore is unchanged; General is refused from a
+    /// read-only Plan parent. General children never recurse.
+    pub general_subagent: Option<SubagentConfig>,
 }
 
 impl AgentRunnerConfig {
@@ -354,6 +370,7 @@ impl AgentRunnerConfig {
             title_timeout: DEFAULT_TITLE_TIMEOUT,
             title_model: None,
             subagent: None,
+            general_subagent: None,
         }
     }
 
@@ -481,6 +498,23 @@ impl AgentRunnerConfig {
         self.subagent = Some(subagent);
         self
     }
+
+    /// Configure the write-capable General provider/model and enable
+    /// `agent: "general"` on the built-in `subagent` tool (T47).
+    ///
+    /// [`AgentRunner::new`] builds the tool from the **final** configuration
+    /// (so every parent tool added with [`with_tools`](Self::with_tools) before
+    /// or after this call is visible to General children, except `subagent`
+    /// itself) and appends it to the registry unless a tool named `subagent` is
+    /// already present. When [`Self::subagent`] is not set, the Explore wiring
+    /// falls back to this provider/model with
+    /// [`DEFAULT_EXPLORE_SYSTEM_PROMPT`](super::DEFAULT_EXPLORE_SYSTEM_PROMPT);
+    /// the runtime always configures both explicitly. This wiring never
+    /// affects the main turn, compaction or titling.
+    pub fn with_general_subagent(mut self, general_subagent: SubagentConfig) -> Self {
+        self.general_subagent = Some(general_subagent);
+        self
+    }
 }
 
 impl fmt::Debug for AgentRunnerConfig {
@@ -515,6 +549,13 @@ impl fmt::Debug for AgentRunnerConfig {
                     .as_ref()
                     .map(|subagent| subagent.model.id.as_str()),
             )
+            .field(
+                "general_subagent_model",
+                &self
+                    .general_subagent
+                    .as_ref()
+                    .map(|general| general.model.id.as_str()),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -548,6 +589,7 @@ impl Clone for AgentRunnerConfig {
                 .as_ref()
                 .map(|(provider, model)| (Arc::clone(provider), model.clone())),
             subagent: self.subagent.clone(),
+            general_subagent: self.general_subagent.clone(),
         }
     }
 }
@@ -635,13 +677,23 @@ impl fmt::Debug for AgentRunner {
 impl AgentRunner {
     /// Create a runner from a complete configuration.
     ///
-    /// When [`AgentRunnerConfig::subagent`] is set and the registry does not
-    /// already contain a tool named `subagent`, the built-in read-only
-    /// `subagent` tool is registered here from the final configuration (all
-    /// read-only parent tools become available to Explore children, never
-    /// `subagent` itself). Everything else in `config` is retained as-is.
+    /// When [`AgentRunnerConfig::subagent`] or
+    /// [`AgentRunnerConfig::general_subagent`] is set and the registry does not
+    /// already contain a tool named `subagent`, the built-in `subagent` tool is
+    /// registered here from the final configuration: read-only parent tools
+    /// become available to Explore children; every parent tool except
+    /// `subagent` becomes available to General children (never `subagent`
+    /// itself, so children cannot recurse). Everything else in `config` is
+    /// retained as-is.
     pub fn new(mut config: AgentRunnerConfig) -> Self {
-        if let Some(subagent) = config.subagent.as_ref() {
+        // The built-in `subagent` tool is registered when either subagent
+        // wiring is present. Explore keeps its own provider/model; General gets
+        // the full parent toolset minus `subagent` (never recursive).
+        let explore_config = config
+            .subagent
+            .clone()
+            .or_else(|| config.general_subagent.clone());
+        if let Some(explore) = explore_config {
             let already_registered = config
                 .tools
                 .iter()
@@ -653,22 +705,46 @@ impl AgentRunner {
                     .filter(|tool| tool.is_read_only() && tool.name() != SUBAGENT_TOOL_NAME)
                     .cloned()
                     .collect();
+                let general_tools = config
+                    .tools
+                    .iter()
+                    .filter(|tool| tool.name() != SUBAGENT_TOOL_NAME)
+                    .cloned()
+                    .collect();
+                let general = config
+                    .general_subagent
+                    .as_ref()
+                    .map(|general| GeneralRuntime {
+                        provider: Arc::clone(&general.provider),
+                        model: general.model.clone(),
+                        system_prompt: general
+                            .system_prompt
+                            .clone()
+                            .unwrap_or_else(|| DEFAULT_GENERAL_SYSTEM_PROMPT.to_owned()),
+                        max_steps_per_turn: general
+                            .max_steps_per_turn
+                            .unwrap_or(config.max_steps_per_turn),
+                        tools: general_tools,
+                    });
                 let runtime = SubagentRuntime {
-                    provider: Arc::clone(&subagent.provider),
-                    model: subagent.model.clone(),
-                    system_prompt: subagent
-                        .system_prompt
-                        .clone()
-                        .unwrap_or_else(|| DEFAULT_EXPLORE_SYSTEM_PROMPT.to_owned()),
-                    max_steps_per_turn: subagent
-                        .max_steps_per_turn
-                        .unwrap_or(config.max_steps_per_turn),
+                    explore: ExploreRuntime {
+                        provider: Arc::clone(&explore.provider),
+                        model: explore.model.clone(),
+                        system_prompt: explore
+                            .system_prompt
+                            .clone()
+                            .unwrap_or_else(|| DEFAULT_EXPLORE_SYSTEM_PROMPT.to_owned()),
+                        max_steps_per_turn: explore
+                            .max_steps_per_turn
+                            .unwrap_or(config.max_steps_per_turn),
+                        tools: read_only_tools,
+                    },
+                    general,
                     compaction_threshold: config.compaction_threshold,
                     title_timeout: config.title_timeout,
                     temperature: config.temperature,
                     reasoning_effort: config.reasoning_effort,
                     tool_output_dir: config.tool_output_dir.clone(),
-                    read_only_tools,
                     store: Arc::clone(&config.store),
                     events: config.events.clone(),
                     permission_requester: Arc::clone(&config.permission_requester),

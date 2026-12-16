@@ -180,6 +180,18 @@ pub async fn set_subagent_model(
     state.inner().set_subagent_model(model.as_deref()).await
 }
 
+/// Set the write-capable General subagent model (`null`/blank = Automatic,
+/// T47); persists `[agents.general] model` in the global config, rebuilds the
+/// runtime so General subagents pick it up, and resolves with the refreshed
+/// overview.
+#[tauri::command]
+pub async fn set_general_model(
+    state: State<'_, Arc<AppRuntime>>,
+    model: Option<String>,
+) -> Result<SettingsOverview, String> {
+    state.inner().set_general_model(model.as_deref()).await
+}
+
 /// Add (or update) one global permission pattern rule for an action; persists
 /// to the global config, applies to the live runtime and resolves with the
 /// refreshed overview.

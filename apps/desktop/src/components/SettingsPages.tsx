@@ -450,11 +450,12 @@ export function AppearancePanel({
 
 /**
  * One model-preference card in Settings → Models (T19 title generation, T41
- * subagent/Explore model). Both selects offer **Automatic** plus every catalog
- * model grouped by provider, ignore the hidden-models preference and the model
- * search, show a pending spinner, inline error and busy/locked hints, and are
- * disabled while the saved overview is unavailable. `kind` picks the DOM
- * ids/classes (`settings-title-model-*` / `settings-subagent-model-*`).
+ * Explore subagent model, T47 General subagent model). Every select offers
+ * **Automatic** plus every catalog model grouped by provider, ignores the
+ * hidden-models preference and the model search, shows a pending spinner,
+ * inline error and busy/locked hints, and is disabled while the saved overview
+ * is unavailable. `kind` picks the DOM ids/classes (`settings-title-model-*` /
+ * `settings-subagent-model-*` / `settings-general-model-*`).
  */
 function ModelOverrideCard({
   kind,
@@ -474,7 +475,7 @@ function ModelOverrideCard({
   idleHint,
   onSelect,
 }: {
-  kind: 'title' | 'subagent';
+  kind: 'title' | 'subagent' | 'general';
   label: string;
   description: ReactNode;
   /** Current global preference (null = Automatic). */
@@ -573,10 +574,15 @@ export function ModelsPanel({
   subagentModelReady,
   subagentModelPending,
   subagentModelError,
+  generalModel,
+  generalModelReady,
+  generalModelPending,
+  generalModelError,
   modelBusy,
   locked,
   onSetTitleModel,
   onSetSubagentModel,
+  onSetGeneralModel,
 }: {
   models: readonly ModelDto[];
   preferences: UiPreferences;
@@ -597,12 +603,20 @@ export function ModelsPanel({
   /** True while `set_subagent_model` is in flight. */
   subagentModelPending: boolean;
   subagentModelError: string | null;
+  /** Current global `[agents.general] model` (null = Automatic, T47). */
+  generalModel: string | null;
+  /** False until the settings overview has loaded the saved general model. */
+  generalModelReady: boolean;
+  /** True while `set_general_model` is in flight. */
+  generalModelPending: boolean;
+  generalModelError: string | null;
   /** True while a chat turn is running (model preference changes are refused then). */
   modelBusy: boolean;
   /** True while an app update is installing. */
   locked: boolean;
   onSetTitleModel: (model: string | null) => void;
   onSetSubagentModel: (model: string | null) => void;
+  onSetGeneralModel: (model: string | null) => void;
 }) {
   const [query, setQuery] = useState('');
   const hidden = preferences.hiddenModels;
@@ -640,7 +654,7 @@ export function ModelsPanel({
         ready={titleModelReady}
         pending={titleModelPending}
         error={titleModelError}
-        disabled={subagentModelPending}
+        disabled={subagentModelPending || generalModelPending}
         busy={modelBusy}
         locked={locked}
         notReadyHint="The saved title-generation setting isn’t available yet — retry after the global config loads."
@@ -652,7 +666,7 @@ export function ModelsPanel({
 
       <ModelOverrideCard
         kind="subagent"
-        label="Subagent model"
+        label="Explore subagent model"
         description={
           <>
             Used by <strong>Explore</strong> subagents. <strong>Automatic</strong> follows the chat
@@ -664,14 +678,38 @@ export function ModelsPanel({
         ready={subagentModelReady}
         pending={subagentModelPending}
         error={subagentModelError}
-        disabled={titleModelPending}
+        disabled={titleModelPending || generalModelPending}
         busy={modelBusy}
         locked={locked}
-        notReadyHint="The saved subagent setting isn’t available yet — retry after the global config loads."
-        busyHint="A turn is running — stop it or wait for it to finish before changing the subagent model."
-        lockedHint="An update is installing — the subagent model is locked until it finishes."
+        notReadyHint="The saved Explore subagent setting isn’t available yet — retry after the global config loads."
+        busyHint="A turn is running — stop it or wait for it to finish before changing the Explore subagent model."
+        lockedHint="An update is installing — the Explore subagent model is locked until it finishes."
         idleHint="If the chosen model’s provider isn’t connected, Explore falls back to the chat model."
         onSelect={onSetSubagentModel}
+      />
+
+      <ModelOverrideCard
+        kind="general"
+        label="General subagent model"
+        description={
+          <>
+            Used by write-capable <strong>General</strong> subagents. <strong>Automatic</strong>{' '}
+            follows the chat model.
+          </>
+        }
+        model={generalModel}
+        models={models}
+        ready={generalModelReady}
+        pending={generalModelPending}
+        error={generalModelError}
+        disabled={titleModelPending || subagentModelPending}
+        busy={modelBusy}
+        locked={locked}
+        notReadyHint="The saved General subagent setting isn’t available yet — retry after the global config loads."
+        busyHint="A turn is running — stop it or wait for it to finish before changing the general subagent model."
+        lockedHint="An update is installing — the General subagent model is locked until it finishes."
+        idleHint="If the chosen model’s provider isn’t connected, General falls back to the chat model."
+        onSelect={onSetGeneralModel}
       />
 
       <div className="settings-models-toolbar">

@@ -65,7 +65,7 @@ use uuid::Uuid;
 
 use opencode_core::agent::{
     AgentError, AgentRunner, AgentRunnerConfig, MessageStore, SubagentConfig, TurnOutcome,
-    DEFAULT_EXPLORE_SYSTEM_PROMPT,
+    DEFAULT_EXPLORE_SYSTEM_PROMPT, DEFAULT_GENERAL_SYSTEM_PROMPT,
 };
 use opencode_core::event::{AgentEvent, EventBus, TurnStopReason};
 use opencode_core::file_tracker::FileTracker;
@@ -339,6 +339,18 @@ pub struct Runtime {
     /// Cheap explore model catalog entry (T41). When no `[agents.explore]`
     /// model resolves, this is the selected chat model.
     pub explore_model: ModelSpec,
+    /// Provider for the write-capable General subagent (T47).
+    ///
+    /// Comes from the merged `[agents.general] model` (global setting, which a
+    /// project can override) using that provider's own auth; when the key is
+    /// omitted or the configured model is unavailable at startup, this is the
+    /// selected chat provider. Only the `subagent` tool's `agent: "general"`
+    /// child uses it; the main turn, compaction, titling and Explore keep their
+    /// own wiring.
+    pub general_provider: Arc<dyn Provider>,
+    /// General subagent model catalog entry (T47). When no `[agents.general]`
+    /// model resolves, this is the selected chat model.
+    pub general_model: ModelSpec,
     /// Optional dedicated title-generation provider/model override resolved
     /// from the `title_model` config key (T19).
     ///
@@ -446,6 +458,31 @@ impl Runtime {
                     "configured subagent model is unavailable; falling back to Automatic (the chat model)"
                 );
                 (provider_spec.clone(), Arc::clone(&provider), model.clone())
+            }
+        };
+
+        // --- general subagent model/provider (T47) ----------------------------
+        // `[agents.general] model` is used only by the write-capable General
+        // child of the `subagent` tool. Missing = Automatic (the selected chat
+        // model). A stale preference (unknown model/provider or a provider key
+        // that is unavailable) must never block startup: log a warning and fall
+        // back to the selected chat model, exactly like `[agents.explore]`.
+        let (general_provider, general_model) = match resolve_general_model(
+            &loaded,
+            &provider_spec,
+            &provider,
+            &explore_provider_spec,
+            &explore_provider,
+        ) {
+            Ok(Some(wiring)) => (wiring.provider, wiring.model),
+            Ok(None) => (Arc::clone(&provider), model.clone()),
+            Err(reason) => {
+                tracing::warn!(
+                    model = loaded.config.agents.general.as_deref().unwrap_or_default(),
+                    %reason,
+                    "configured general subagent model is unavailable; falling back to Automatic (the chat model)"
+                );
+                (Arc::clone(&provider), model.clone())
             }
         };
 
@@ -578,6 +615,8 @@ impl Runtime {
             reasoning_effort,
             explore_provider,
             explore_model,
+            general_provider,
+            general_model,
             title_generation,
             system_prompt,
             tools,
@@ -626,7 +665,9 @@ impl Runtime {
     /// concise read-only prompt optimized for that model id (rather than the
     /// main [`Runtime::system_prompt`]), so a separate explore model gets its
     /// own model-specific addenda while non-Muse explore models keep the
-    /// default prompt unchanged.
+    /// default prompt unchanged. The write-capable General child (`subagent`
+    /// tool `agent: "general"`) likewise runs on [`Runtime::general_model`]
+    /// with the concise general prompt optimized for its model id (T47).
     ///
     /// The runner's mode is `session.mode`; use [`AgentRunner::set_mode`] to
     /// switch modes live. Each runner gets its own cancellation token (use
@@ -663,6 +704,19 @@ impl Runtime {
             .with_system_prompt(optimize_system_prompt(
                 DEFAULT_EXPLORE_SYSTEM_PROMPT,
                 &self.explore_model.id,
+            )),
+        )
+        // T47: the write-capable General child gets its own provider/model and
+        // the concise general prompt optimized for that model id, exactly like
+        // Explore above. General never affects main, compaction or titling.
+        .with_general_subagent(
+            SubagentConfig::new(
+                Arc::clone(&self.general_provider),
+                self.general_model.clone(),
+            )
+            .with_system_prompt(optimize_system_prompt(
+                DEFAULT_GENERAL_SYSTEM_PROMPT,
+                &self.general_model.id,
             )),
         );
         // A dedicated title model overrides only the detached titler; the main
@@ -873,13 +927,49 @@ pub async fn undo(
     })
 }
 
-/// Resolved Explore subagent model wiring (T41): the catalog provider spec, the
-/// provider adapter (the main provider reused when the provider id matches, or
-/// a dedicated adapter with that provider's own auth) and the model entry.
+/// Resolved subagent-role model wiring (T41/T47): the catalog provider spec,
+/// the provider adapter (an existing adapter reused when the provider id
+/// matches, or a dedicated adapter with that provider's own auth) and the model
+/// entry.
 struct ExploreModelWiring {
     provider_spec: ProviderSpec,
     provider: Arc<dyn Provider>,
     model: ModelSpec,
+}
+
+/// Shared resolver for a subagent-role model override (`[agents.explore]` or
+/// `[agents.general]`): resolve the id against the catalog, reuse the main or
+/// Explore provider when the provider id matches, otherwise resolve that
+/// provider's own API key and build a dedicated adapter. Any failure (unknown
+/// model, unknown provider, missing key) is a clean error so the caller can log
+/// a warning and fall back to the selected chat model instead of failing
+/// startup.
+fn resolve_agent_model_wiring(
+    loaded: &LoadedConfig,
+    model_id: &str,
+    main_provider_spec: &ProviderSpec,
+    main_provider: &Arc<dyn Provider>,
+    explore_provider_spec: &ProviderSpec,
+    explore_provider: &Arc<dyn Provider>,
+) -> Result<ExploreModelWiring, String> {
+    let resolved = loaded
+        .resolve_model(model_id)
+        .map_err(|error| error.to_string())?;
+    let provider = if resolved.provider.id == main_provider_spec.id {
+        Arc::clone(main_provider)
+    } else if resolved.provider.id == explore_provider_spec.id {
+        Arc::clone(explore_provider)
+    } else {
+        let key = loaded
+            .resolve_api_key_for_provider(&resolved.provider.id)
+            .map_err(|error| error.to_string())?;
+        build_provider(resolved.provider, &key)
+    };
+    Ok(ExploreModelWiring {
+        provider_spec: resolved.provider.clone(),
+        provider,
+        model: resolved.model.clone(),
+    })
 }
 
 /// Resolve the optional `[agents.explore] model` override (T41).
@@ -897,25 +987,49 @@ fn resolve_explore_model(
     main_provider_spec: &ProviderSpec,
     main_provider: &Arc<dyn Provider>,
 ) -> Result<Option<ExploreModelWiring>, String> {
-    if loaded.config.agents.explore.is_none() {
+    let Some(model_id) = loaded.config.agents.explore.as_deref() else {
         return Ok(None);
-    }
-    let resolved = loaded
-        .resolve_mode_model(AgentMode::Explore)
-        .map_err(|error| error.to_string())?;
-    let provider = if resolved.provider.id == main_provider_spec.id {
-        Arc::clone(main_provider)
-    } else {
-        let key = loaded
-            .resolve_api_key_for_provider(&resolved.provider.id)
-            .map_err(|error| error.to_string())?;
-        build_provider(resolved.provider, &key)
     };
-    Ok(Some(ExploreModelWiring {
-        provider_spec: resolved.provider.clone(),
-        provider,
-        model: resolved.model.clone(),
-    }))
+    resolve_agent_model_wiring(
+        loaded,
+        model_id,
+        main_provider_spec,
+        main_provider,
+        main_provider_spec,
+        main_provider,
+    )
+    .map(Some)
+}
+
+/// Resolve the optional `[agents.general] model` override (T47) for the
+/// write-capable General subagent only.
+///
+/// `Ok(None)` means **Automatic** (the selected chat model). When set, the
+/// model resolves in the catalog; the provider is reused when it is the main
+/// or Explore provider, otherwise that provider's own API key is resolved and
+/// a dedicated adapter is built. Any failure is a clean error so the caller can
+/// log a warning and fall back to the selected chat model instead of failing
+/// startup. `[agents.general]` never affects the main turn, compaction,
+/// titling or Explore.
+fn resolve_general_model(
+    loaded: &LoadedConfig,
+    main_provider_spec: &ProviderSpec,
+    main_provider: &Arc<dyn Provider>,
+    explore_provider_spec: &ProviderSpec,
+    explore_provider: &Arc<dyn Provider>,
+) -> Result<Option<ExploreModelWiring>, String> {
+    let Some(model_id) = loaded.config.agents.general.as_deref() else {
+        return Ok(None);
+    };
+    resolve_agent_model_wiring(
+        loaded,
+        model_id,
+        main_provider_spec,
+        main_provider,
+        explore_provider_spec,
+        explore_provider,
+    )
+    .map(Some)
 }
 
 /// Resolve the optional `title_model` override to its provider instance and

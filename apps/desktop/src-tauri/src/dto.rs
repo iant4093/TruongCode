@@ -274,6 +274,15 @@ pub struct SettingsOverview {
     /// overview always reports the global preference. The runtime warns and
     /// falls back to Automatic when the configured model is unavailable.
     pub subagent_model: Option<String>,
+    /// Global General subagent model setting (T47): the model used by the
+    /// write-capable General child of the `subagent` tool, read from
+    /// `[agents.general] model` in the global config, or `None` for
+    /// **Automatic** (follow the chat model). A project `opencode.toml`
+    /// `[agents.general] model` can still override this at runtime; the
+    /// overview always reports the global preference. The runtime warns and
+    /// falls back to the chat model when the configured model is unavailable.
+    /// It never affects the main chat model, Explore, compaction or titling.
+    pub general_model: Option<String>,
     /// The nine canonical permission actions in fixed order.
     pub permissions: Vec<PermissionSettingDto>,
     /// Global MCP servers sorted by name (read-only; env/headers never included).

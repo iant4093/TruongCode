@@ -88,11 +88,12 @@ use crate::questions::{
     QuestionResolved,
 };
 use crate::settings::{
-    add_permission_rule, apply_imported_mcp_server, apply_mcp_server, apply_permission,
-    apply_subagent_model, apply_title_model, build_settings_overview, canonical_action,
-    canonical_effect, mcp_server_settings, permission_setting, remove_mcp_server,
-    remove_permission_rule, set_mcp_server_enabled, subagent_model_setting, title_model_setting,
-    validate_subagent_model, McpServerInput,
+    add_permission_rule, apply_general_model, apply_imported_mcp_server, apply_mcp_server,
+    apply_permission, apply_subagent_model, apply_title_model, build_settings_overview,
+    canonical_action, canonical_effect, general_model_setting, mcp_server_settings,
+    permission_setting, remove_mcp_server, remove_permission_rule, set_mcp_server_enabled,
+    subagent_model_setting, title_model_setting, validate_general_model, validate_subagent_model,
+    McpServerInput,
 };
 use crate::setup::{
     apply_onboarding_config, build_setup_info, persist_default_model, persist_reasoning_effort,
@@ -1775,6 +1776,52 @@ impl AppRuntime {
         .await
     }
 
+    /// Set the model used by the write-capable General subagent (T47).
+    ///
+    /// `model` is a catalog model id, or `None` (also blank) for **Automatic**
+    /// (follow the selected chat model). The id must resolve against the live
+    /// catalog (model and provider); unknown ids are clean errors and nothing
+    /// changes. A model whose provider has no key yet is still persisted — the
+    /// runtime then logs a warning and falls back to the chat model until the
+    /// provider is connected, exactly like `[agents.explore]`/`title_model`.
+    ///
+    /// The choice is written to the global config as `[agents.general] model`
+    /// (preserving every other `[agents.*]` key, other `[agents.general]` keys
+    /// and all unrelated config) before the runtime is rebuilt for the same
+    /// workspace/model/mode, so the active session's runner picks it up
+    /// immediately and the next launch uses it. A project `opencode.toml`
+    /// `[agents.general] model` still overrides the global value at runtime,
+    /// while the overview reports the global preference. The active session,
+    /// transcript, main chat model/mode and reasoning variant are preserved; a
+    /// running turn is refused cleanly; a failed rebuild restores the previous
+    /// config text and keeps the old runtime. Explore, title generation,
+    /// compaction and the main turn are unaffected.
+    pub async fn set_general_model(&self, model: Option<&str>) -> Result<SettingsOverview, String> {
+        let requested = match model.map(str::trim) {
+            Some(value) if !value.is_empty() => Some(validate_general_model(value)?),
+            _ => None,
+        };
+        self.mutate_live_config(
+            "Cannot change the general subagent model while a turn is running; wait for it to finish or stop it first.",
+            "general subagent model",
+            move |runtime, table| {
+                if general_model_setting(table) == requested {
+                    return Ok(false);
+                }
+                if let Some(model_id) = requested.as_deref() {
+                    runtime.loaded.resolve_model(model_id).map_err(|error| {
+                        format!(
+                            "unknown general subagent model `{model_id}`: {error}. Choose a model from the catalog or Automatic."
+                        )
+                    })?;
+                }
+                apply_general_model(table, requested.as_deref())?;
+                Ok(true)
+            },
+        )
+        .await
+    }
+
     /// Apply one MCP server config edit to the global config and the live runtime.
     ///
     /// `mutate` validates and edits the parsed global config table, returning
@@ -1799,8 +1846,8 @@ impl AppRuntime {
     }
 
     /// Shared guarded global-config write + live runtime rebuild used by
-    /// permission pattern-rule edits, MCP server mutations, the title model and
-    /// the subagent model.
+    /// permission pattern-rule edits, MCP server mutations, the title model,
+    /// the Explore subagent model and the General subagent model (T47).
     ///
     /// `busy_message` is the clean refusal while a turn is running;
     /// `change_label` names the change in rebuild-failure messages

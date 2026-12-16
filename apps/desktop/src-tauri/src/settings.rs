@@ -1107,6 +1107,7 @@ pub fn build_settings_overview(config_path: &Path, table: &toml::Table) -> Setti
         config_path: config_path.display().to_string(),
         title_model: title_model_setting(table),
         subagent_model: subagent_model_setting(table),
+        general_model: general_model_setting(table),
         permissions: permission_settings(table),
         mcp_servers: mcp_server_settings(table),
     }
@@ -1150,48 +1151,170 @@ pub fn apply_title_model(table: &mut toml::Table, model: Option<&str>) -> Result
     Ok(())
 }
 
-/// Largest accepted subagent-model id length (characters); mirrors the frontend
-/// (`SUBAGENT_MODEL_MAX_CHARS` in `apps/desktop/src/lib/settings.ts`).
-pub const SUBAGENT_MODEL_MAX_CHARS: usize = 200;
+/// Largest accepted subagent-role model id length (characters); mirrors the
+/// frontend (`SUBAGENT_MODEL_MAX_CHARS` / `GENERAL_MODEL_MAX_CHARS` in
+/// `apps/desktop/src/lib/settings.ts`).
+const ROLE_MODEL_MAX_CHARS: usize = 200;
 
-/// Global subagent (Explore) model setting: `[agents.explore] model`.
+/// Largest accepted Explore subagent model id length (characters); mirrors the
+/// frontend.
+pub const SUBAGENT_MODEL_MAX_CHARS: usize = ROLE_MODEL_MAX_CHARS;
+
+/// Largest accepted General subagent model id length (characters); mirrors the
+/// frontend.
+pub const GENERAL_MODEL_MAX_CHARS: usize = ROLE_MODEL_MAX_CHARS;
+
+/// Read one global subagent-role model setting: `[agents.<role>] model`.
 ///
 /// Returns the trimmed non-empty model id, or `None` for **Automatic**
 /// (missing, blank, non-string or malformed `[agents]` values fall back to
 /// Automatic). Other `[agents.*]` entries are ignored here; a project
-/// `opencode.toml` `[agents.explore] model` still takes precedence at runtime.
-pub fn subagent_model_setting(table: &toml::Table) -> Option<String> {
+/// `opencode.toml` override still takes precedence at runtime.
+fn role_model_setting(table: &toml::Table, role: &str) -> Option<String> {
     table
         .get("agents")
         .and_then(toml::Value::as_table)
-        .and_then(|agents| agents.get("explore"))
+        .and_then(|agents| agents.get(role))
         .and_then(toml::Value::as_table)
-        .and_then(|explore| explore.get("model"))
+        .and_then(|agent| agent.get("model"))
         .and_then(toml::Value::as_str)
         .map(str::trim)
         .filter(|model| !model.is_empty())
         .map(str::to_owned)
 }
 
-/// Validate a desired subagent model id: trimmed, non-empty, bounded and free
-/// of control characters. Returns the trimmed id; the host command additionally
-/// resolves it against the live catalog before anything is written.
-pub fn validate_subagent_model(raw: &str) -> Result<String, String> {
+/// Global Explore subagent model setting: `[agents.explore] model`.
+///
+/// Returns the trimmed non-empty model id, or `None` for **Automatic**
+/// (missing, blank, non-string or malformed `[agents]` values fall back to
+/// Automatic). Other `[agents.*]` entries are ignored here; a project
+/// `opencode.toml` `[agents.explore] model` still takes precedence at runtime.
+pub fn subagent_model_setting(table: &toml::Table) -> Option<String> {
+    role_model_setting(table, "explore")
+}
+
+/// Global General subagent model setting (T47): `[agents.general] model`.
+///
+/// Returns the trimmed non-empty model id, or `None` for **Automatic**
+/// (missing, blank, non-string or malformed `[agents]` values fall back to
+/// Automatic). A project `opencode.toml` `[agents.general] model` still takes
+/// precedence at runtime.
+pub fn general_model_setting(table: &toml::Table) -> Option<String> {
+    role_model_setting(table, "general")
+}
+
+/// Uppercase the first character of a role label for sentence-start messages.
+fn sentence_case(label: &str) -> String {
+    let mut chars = label.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+        None => String::new(),
+    }
+}
+
+/// Validate a desired subagent-role model id: trimmed, non-empty, bounded and
+/// free of control characters. Returns the trimmed id; the host command
+/// additionally resolves it against the live catalog before anything is
+/// written.
+fn validate_role_model(raw: &str, label: &str) -> Result<String, String> {
     let model = raw.trim();
     if model.is_empty() {
-        return Err("Choose a subagent model, or Automatic to follow the chat model.".to_owned());
-    }
-    if model.chars().count() > SUBAGENT_MODEL_MAX_CHARS {
         return Err(format!(
-            "Subagent model ids must be {SUBAGENT_MODEL_MAX_CHARS} characters or fewer."
+            "Choose a {label} model, or Automatic to follow the chat model."
+        ));
+    }
+    if model.chars().count() > ROLE_MODEL_MAX_CHARS {
+        return Err(format!(
+            "{} model ids must be {ROLE_MODEL_MAX_CHARS} characters or fewer.",
+            sentence_case(label)
         ));
     }
     if model.chars().any(char::is_control) {
-        return Err(
-            "Subagent model ids cannot contain control characters or line breaks.".to_owned(),
-        );
+        return Err(format!(
+            "{} model ids cannot contain control characters or line breaks.",
+            sentence_case(label)
+        ));
     }
     Ok(model.to_owned())
+}
+
+/// Validate a desired Explore subagent model id: trimmed, non-empty, bounded
+/// and free of control characters. Returns the trimmed id; the host command
+/// additionally resolves it against the live catalog before anything is
+/// written.
+pub fn validate_subagent_model(raw: &str) -> Result<String, String> {
+    validate_role_model(raw, "subagent")
+}
+
+/// Validate a desired General subagent model id (T47): trimmed, non-empty,
+/// bounded and free of control characters. Returns the trimmed id; the host
+/// command additionally resolves it against the live catalog before anything
+/// is written.
+pub fn validate_general_model(raw: &str) -> Result<String, String> {
+    validate_role_model(raw, "general subagent")
+}
+
+/// Persist one global `[agents.<role>] model` preference (`None` = Automatic).
+///
+/// Only `agents.<role>.model` is touched: `None` removes it (and prunes empty
+/// `[agents.<role>]` / `[agents]` tables), `Some(id)` writes the trimmed id
+/// into the existing `[agents.<role>]` table (creating it when absent). Every
+/// other key — other modes/roles, other keys of the same table and all
+/// unrelated keys/tables — is preserved, and project config is never touched.
+fn apply_role_model(
+    table: &mut toml::Table,
+    role: &str,
+    label: &str,
+    model: Option<&str>,
+) -> Result<(), String> {
+    match model {
+        None => {
+            let mut remove_agents = false;
+            if let Some(agents_value) = table.get_mut("agents") {
+                let Some(agents) = agents_value.as_table_mut() else {
+                    return Err(format!(
+                        "`[agents]` in the global config is not a table; fix it before changing the {label} model."
+                    ));
+                };
+                if let Some(role_value) = agents.get_mut(role) {
+                    let Some(role_table) = role_value.as_table_mut() else {
+                        return Err(format!(
+                            "`[agents.{role}]` in the global config is not a table; fix it before changing the {label} model."
+                        ));
+                    };
+                    role_table.remove("model");
+                    if role_table.is_empty() {
+                        agents.remove(role);
+                    }
+                }
+                remove_agents = agents.is_empty();
+            }
+            if remove_agents {
+                table.remove("agents");
+            }
+        }
+        Some(raw) => {
+            let model = validate_role_model(raw, label)?;
+            let agents = table
+                .entry("agents".to_owned())
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            let Some(agents_table) = agents.as_table_mut() else {
+                return Err(format!(
+                    "`[agents]` in the global config is not a table; fix it before changing the {label} model."
+                ));
+            };
+            let role_table = agents_table
+                .entry(role.to_owned())
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            let Some(role_table) = role_table.as_table_mut() else {
+                return Err(format!(
+                    "`[agents.{role}]` in the global config is not a table; fix it before changing the {label} model."
+                ));
+            };
+            role_table.insert("model".to_owned(), toml::Value::String(model));
+        }
+    }
+    Ok(())
 }
 
 /// Persist the global `[agents.explore] model` preference (`None` = Automatic).
@@ -1202,58 +1325,19 @@ pub fn validate_subagent_model(raw: &str) -> Result<String, String> {
 /// other key — other modes, other `[agents.explore]` keys and all unrelated
 /// keys/tables — is preserved, and project config is never touched.
 pub fn apply_subagent_model(table: &mut toml::Table, model: Option<&str>) -> Result<(), String> {
-    match model {
-        None => {
-            let mut remove_agents = false;
-            if let Some(agents_value) = table.get_mut("agents") {
-                let Some(agents) = agents_value.as_table_mut() else {
-                    return Err(
-                        "`[agents]` in the global config is not a table; fix it before changing the subagent model."
-                            .to_owned(),
-                    );
-                };
-                if let Some(explore_value) = agents.get_mut("explore") {
-                    let Some(explore) = explore_value.as_table_mut() else {
-                        return Err(
-                            "`[agents.explore]` in the global config is not a table; fix it before changing the subagent model."
-                                .to_owned(),
-                        );
-                    };
-                    explore.remove("model");
-                    if explore.is_empty() {
-                        agents.remove("explore");
-                    }
-                }
-                remove_agents = agents.is_empty();
-            }
-            if remove_agents {
-                table.remove("agents");
-            }
-        }
-        Some(raw) => {
-            let model = validate_subagent_model(raw)?;
-            let agents = table
-                .entry("agents".to_owned())
-                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
-            let Some(agents_table) = agents.as_table_mut() else {
-                return Err(
-                    "`[agents]` in the global config is not a table; fix it before changing the subagent model."
-                        .to_owned(),
-                );
-            };
-            let explore = agents_table
-                .entry("explore".to_owned())
-                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
-            let Some(explore_table) = explore.as_table_mut() else {
-                return Err(
-                    "`[agents.explore]` in the global config is not a table; fix it before changing the subagent model."
-                        .to_owned(),
-                );
-            };
-            explore_table.insert("model".to_owned(), toml::Value::String(model));
-        }
-    }
-    Ok(())
+    apply_role_model(table, "explore", "subagent", model)
+}
+
+/// Persist the global `[agents.general] model` preference (`None` = Automatic,
+/// T47).
+///
+/// Only `agents.general.model` is touched: `None` removes it (and prunes empty
+/// `[agents.general]` / `[agents]` tables), `Some(id)` writes the trimmed id
+/// into the existing `[agents.general]` table (creating it when absent). Every
+/// other key — other modes/roles, other `[agents.general]` keys and all
+/// unrelated keys/tables — is preserved, and project config is never touched.
+pub fn apply_general_model(table: &mut toml::Table, model: Option<&str>) -> Result<(), String> {
+    apply_role_model(table, "general", "general subagent", model)
 }
 
 /// Validate a permission pattern the same way the permission engine does.
@@ -2928,6 +3012,204 @@ model = "claude-haiku-4-5"
             .contains("[agents]"));
         assert_eq!(
             malformed.get("agents").and_then(toml::Value::as_str),
+            Some("not-a-table")
+        );
+    }
+
+    // --- T47: general subagent model --------------------------------------
+
+    #[test]
+    fn general_model_setting_and_apply_preserve_every_other_key() {
+        let mut parsed = table(
+            r#"
+reasoning_effort = "high"
+future_key = "keep-me"
+
+[agents.build]
+model = "gpt-4.1"
+
+[agents.plan]
+model = "claude-sonnet-4-5"
+
+[agents.custom]
+model = "muse-ember-1.1"
+
+[agents.explore]
+model = "claude-haiku-4-5"
+temperature = 0.2
+
+[agents.general]
+temperature = 0.3
+
+[permissions]
+edit = "ask"
+"#,
+        );
+        assert_eq!(general_model_setting(&parsed), None);
+        let overview = build_settings_overview(Path::new("/tmp/config.toml"), &parsed);
+        assert_eq!(overview.general_model, None);
+        assert_eq!(
+            overview.subagent_model.as_deref(),
+            Some("claude-haiku-4-5"),
+            "the existing explore setting is reported independently"
+        );
+
+        apply_general_model(&mut parsed, Some("  gpt-4.1  ")).expect("set general model");
+        assert_eq!(general_model_setting(&parsed).as_deref(), Some("gpt-4.1"));
+        let overview = build_settings_overview(Path::new("/tmp/config.toml"), &parsed);
+        assert_eq!(overview.general_model.as_deref(), Some("gpt-4.1"));
+        assert_eq!(
+            overview.subagent_model.as_deref(),
+            Some("claude-haiku-4-5"),
+            "setting General never changes Explore"
+        );
+        assert_eq!(overview.title_model, None, "title model stays Automatic");
+
+        // Other agent entries, other keys of each role table and unrelated
+        // keys survive a General write.
+        let agents = parsed
+            .get("agents")
+            .and_then(toml::Value::as_table)
+            .expect("agents table");
+        let agent_model = |name: &str| {
+            agents
+                .get(name)
+                .and_then(toml::Value::as_table)
+                .and_then(|agent| agent.get("model"))
+                .and_then(toml::Value::as_str)
+                .map(str::to_owned)
+        };
+        assert_eq!(agent_model("build").as_deref(), Some("gpt-4.1"));
+        assert_eq!(agent_model("plan").as_deref(), Some("claude-sonnet-4-5"));
+        assert_eq!(agent_model("custom").as_deref(), Some("muse-ember-1.1"));
+        assert_eq!(agent_model("explore").as_deref(), Some("claude-haiku-4-5"));
+        assert_eq!(agent_model("general").as_deref(), Some("gpt-4.1"));
+        assert_eq!(
+            agents
+                .get("explore")
+                .and_then(toml::Value::as_table)
+                .and_then(|agent| agent.get("temperature"))
+                .and_then(toml::Value::as_float),
+            Some(0.2),
+            "other [agents.explore] keys survive"
+        );
+        assert_eq!(
+            agents
+                .get("general")
+                .and_then(toml::Value::as_table)
+                .and_then(|agent| agent.get("temperature"))
+                .and_then(toml::Value::as_float),
+            Some(0.3),
+            "other [agents.general] keys survive"
+        );
+        assert_eq!(
+            parsed.get("reasoning_effort").and_then(toml::Value::as_str),
+            Some("high")
+        );
+        assert_eq!(
+            parsed.get("future_key").and_then(toml::Value::as_str),
+            Some("keep-me")
+        );
+        assert!(parsed.get("permissions").is_some());
+
+        // Automatic removes only `agents.general.model`; other general and
+        // explore keys stay.
+        let mut expected = parsed.clone();
+        expected
+            .get_mut("agents")
+            .and_then(toml::Value::as_table_mut)
+            .and_then(|agents| agents.get_mut("general"))
+            .and_then(toml::Value::as_table_mut)
+            .expect("general table")
+            .remove("model");
+        apply_general_model(&mut parsed, None).expect("automatic");
+        assert_eq!(parsed, expected);
+        assert_eq!(general_model_setting(&parsed), None);
+        assert_eq!(
+            build_settings_overview(Path::new("/tmp/config.toml"), &parsed).subagent_model,
+            Some("claude-haiku-4-5".to_owned()),
+            "clearing General leaves Explore reported"
+        );
+
+        // Clearing the last general key prunes the empty `[agents.general]`
+        // table while explore keeps `[agents]` alive.
+        let mut pruned = table(
+            r#"
+[agents.explore]
+model = "claude-haiku-4-5"
+
+[agents.general]
+model = "gpt-4.1"
+"#,
+        );
+        apply_general_model(&mut pruned, None).expect("automatic general only");
+        let agents = pruned
+            .get("agents")
+            .and_then(toml::Value::as_table)
+            .expect("agents table kept for explore");
+        assert!(
+            !agents.contains_key("general"),
+            "empty general table pruned"
+        );
+        assert!(agents.contains_key("explore"));
+
+        // Clearing the only role prunes the empty `[agents]` table too.
+        let mut only_general = table(
+            r#"
+future_key = "keep-me"
+
+[agents.general]
+model = "gpt-4.1"
+"#,
+        );
+        apply_general_model(&mut only_general, None).expect("automatic only agent");
+        assert!(only_general.get("agents").is_none(), "empty agents pruned");
+        assert_eq!(
+            only_general.get("future_key").and_then(toml::Value::as_str),
+            Some("keep-me")
+        );
+
+        // A blank id is rejected without mutating the table.
+        let before = parsed.clone();
+        let blank = apply_general_model(&mut parsed, Some("   ")).expect_err("blank general");
+        assert!(blank.contains("Choose a general subagent model"), "{blank}");
+        assert_eq!(parsed, before);
+
+        // Length and control-character validation mirror the frontend.
+        let long = "a".repeat(GENERAL_MODEL_MAX_CHARS + 1);
+        let too_long = apply_general_model(&mut parsed, Some(&long)).expect_err("too long");
+        assert!(too_long.contains("characters or fewer"), "{too_long}");
+        assert_eq!(parsed, before);
+        let control =
+            apply_general_model(&mut parsed, Some("bad\nmodel")).expect_err("control chars");
+        assert!(control.contains("control characters"), "{control}");
+        assert_eq!(parsed, before);
+        assert_eq!(
+            validate_general_model("  ok-model  ").as_deref(),
+            Ok("ok-model"),
+            "the shared validator trims"
+        );
+
+        // Malformed `[agents]` / `[agents.general]` types are clean errors,
+        // never overwritten.
+        let mut malformed = table("agents = \"not-a-table\"\n");
+        assert!(apply_general_model(&mut malformed, Some("gpt-4.1"))
+            .expect_err("malformed agents")
+            .contains("[agents]"));
+        assert_eq!(
+            malformed.get("agents").and_then(toml::Value::as_str),
+            Some("not-a-table")
+        );
+        let mut malformed_role = table("[agents]\ngeneral = \"not-a-table\"\n");
+        assert!(apply_general_model(&mut malformed_role, Some("gpt-4.1"))
+            .expect_err("malformed general")
+            .contains("[agents.general]"));
+        assert_eq!(
+            malformed_role
+                .get("agents")
+                .and_then(toml::Value::as_table)
+                .and_then(|agents| agents.get("general"))
+                .and_then(toml::Value::as_str),
             Some("not-a-table")
         );
     }
