@@ -58,6 +58,7 @@ export type KeymapActionId =
   | 'quickOpen'
   | 'toggleFiles'
   | 'toggleReview'
+  | 'toggleBrowser'
   | 'toggleHome'
   | 'openSettings'
   | 'openProject'
@@ -140,6 +141,13 @@ export const KEYMAP_ACTIONS: readonly KeymapAction[] = [
       mac: ['Mod+Alt+B', 'Mod+Shift+R'],
       other: ['Mod+Shift+R'],
     },
+  },
+  {
+    id: 'toggleBrowser',
+    group: 'general',
+    label: 'Browser',
+    description: 'Toggle the in-app Browser panel',
+    defaults: { mac: ['Mod+Shift+E'], other: ['Mod+Shift+E'] },
   },
   {
     id: 'toggleHome',

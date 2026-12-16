@@ -6407,12 +6407,14 @@ dependencies = [
 name = "truongcode-desktop"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "axum",
  "libc",
  "mdns-sd",
  "opencode-core",
  "opencode-integrations",
  "opencode-storage",
+ "opencode-tools",
  "opencode-tui",
  "portable-pty",
  "qrcode",
@@ -6428,6 +6430,7 @@ dependencies = [
  "tauri-plugin-updater",
  "tempfile",
  "tokio",
+ "tokio-util",
  "toml",
  "tower",
  "tracing",

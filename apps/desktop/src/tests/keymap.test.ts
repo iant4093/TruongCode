@@ -195,7 +195,7 @@ describe('action registry', () => {
     ] as KeymapActionId[]) {
       expect(ACTION_IDS).toContain(id);
     }
-    expect(ACTION_IDS).toHaveLength(23);
+    expect(ACTION_IDS).toHaveLength(24);
     expect(KEYMAP_GROUPS.map((group) => group.title)).toEqual([
       'General',
       'Tabs',

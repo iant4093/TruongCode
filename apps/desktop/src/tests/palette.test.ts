@@ -71,6 +71,7 @@ describe('paletteCommands', () => {
       'undo',
       'toggle-inspector',
       'review',
+      'browser',
       'toggle-terminal',
       'toggle-mode',
       'compact',
@@ -78,7 +79,7 @@ describe('paletteCommands', () => {
       'cycle-variant',
       'focus-composer',
     ]);
-    expect(commands).toHaveLength(24);
+    expect(commands).toHaveLength(25);
     const byId = Object.fromEntries(commands.map((c) => [c.id, c]));
     expect(byId['new-session']?.label).toBe('New session');
     expect(byId['new-session']?.shortcut).toBe('⌘T');
@@ -355,13 +356,13 @@ describe('paletteResults + keyboard navigation', () => {
 
   it('orders matching commands first, then sessions, and keys entries stably', () => {
     const all = paletteResults(commands, sessions, '');
-    expect(all.commands).toHaveLength(24);
+    expect(all.commands).toHaveLength(25);
     expect(all.sessions).toHaveLength(2);
-    expect(all.entries).toHaveLength(26);
+    expect(all.entries).toHaveLength(27);
     expect(all.entries[0]?.kind).toBe('command');
-    expect(all.entries[24]?.kind).toBe('session');
+    expect(all.entries[25]?.kind).toBe('session');
     expect(paletteEntryKey(all.entries[0] as PaletteEntry)).toBe('command:new-session');
-    expect(paletteEntryKey(all.entries[24] as PaletteEntry)).toBe('session:tc-1');
+    expect(paletteEntryKey(all.entries[25] as PaletteEntry)).toBe('session:tc-1');
 
     const filtered = paletteResults(commands, sessions, 'session');
     expect(filtered.commands.map((c) => c.id)).toEqual([

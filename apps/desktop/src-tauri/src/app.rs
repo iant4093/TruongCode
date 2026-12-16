@@ -137,6 +137,10 @@ pub struct DesktopOptions {
     pub paths: Option<ConfigPaths>,
     /// Explicit snapshot state root for tests and embedders.
     pub state_root: Option<PathBuf>,
+    /// T38: the in-app browser manager, attached so `build_runtime` can
+    /// register the browser agent tools against it. `None` in tests and
+    /// embedders without a desktop window (the tools are simply absent).
+    pub browser: Option<Arc<crate::browser::BrowserManager>>,
 }
 
 impl DesktopOptions {
@@ -169,6 +173,13 @@ impl DesktopOptions {
     /// Use an explicit snapshot state root instead of `XDG_STATE_HOME`.
     pub fn with_state_root(mut self, state_root: impl Into<PathBuf>) -> Self {
         self.state_root = Some(state_root.into());
+        self
+    }
+
+    /// T38: attach the in-app browser manager so the runtime advertises the
+    /// browser agent tools (they operate on the live child webview).
+    pub fn with_browser(mut self, browser: Arc<crate::browser::BrowserManager>) -> Self {
+        self.browser = Some(browser);
         self
     }
 }
@@ -2979,7 +2990,16 @@ async fn build_runtime(
     if let Some(state_root) = &options.state_root {
         runtime_options = runtime_options.with_state_root(state_root.clone());
     }
-    Runtime::build(runtime_options).await
+    let mut runtime = Runtime::build(runtime_options).await?;
+    // T38: the browser tools talk to the desktop BrowserManager through a
+    // direct in-process bridge; they are registered on every runtime build so
+    // model switches, workspace switches and config reloads keep them live.
+    if let Some(browser) = &options.browser {
+        runtime
+            .tools
+            .extend(crate::browser_tools::browser_tools(Arc::clone(browser)));
+    }
+    Ok(runtime)
 }
 
 /// Point the project-scoped paths of an injected [`ConfigPaths`] at

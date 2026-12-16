@@ -22,6 +22,7 @@ import {
   Folder,
   FolderOpen,
   FolderTree,
+  Globe2,
   Info,
   ListX,
   Loader2,
@@ -55,6 +56,7 @@ import {
   listProjects,
   listWorktrees,
   listenAgentEvents,
+  listenBrowserShowPanel,
   listenUpdateProgress,
   loadSession,
   newSession,
@@ -115,6 +117,7 @@ import {
   type WorkspaceFileMatch,
 } from './contract';
 import { BrandWordmark } from './components/BrandWordmark';
+import { BrowserPanel } from './components/BrowserPanel';
 import { CommandPalette } from './components/CommandPalette';
 import {
   ContextMenuHost,
@@ -319,6 +322,7 @@ import {
   revealFailureToast,
   revealLabel,
 } from './lib/openIn';
+AD
 import { providerLabel, shortcutHints, shortcutTitle, workspaceBasename, type AppView } from './lib/view';
 import {
   chordFromEvent,
@@ -484,6 +488,9 @@ interface AppState {
   /** T30: read-only session-wide Review drawer + its refresh trigger. */
   reviewOpen: boolean;
   reviewRefreshKey: number;
+  /** T38: in-app Browser drawer visibility. The native child webview and its
+   *  page stay alive while hidden (panel closed, overlay up, or another view). */
+  browserOpen: boolean;
   narrow: boolean;
   workspaceOpen: boolean;
   workspaceBusy: boolean;
@@ -675,6 +682,7 @@ function initialAppState(): AppState {
     inspectorOpen: false,
     reviewOpen: false,
     reviewRefreshKey: 0,
+    browserOpen: false,
     narrow,
     workspaceOpen: false,
     workspaceBusy: false,
@@ -858,6 +866,8 @@ export function App() {
   const fileViewerReturnFocusRef = useRef<HTMLElement | null>(null);
   const reviewReturnFocusRef = useRef<HTMLElement | null>(null);
   const reviewTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const browserReturnFocusRef = useRef<HTMLElement | null>(null);
+  const browserTriggerRef = useRef<HTMLButtonElement | null>(null);
   const reviewWasBusyRef = useRef(false);
   const fileViewerRequestRef = useRef(0);
   const filesButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -5009,7 +5019,11 @@ export function App() {
           view: 'workbench',
           inspectorOpen: !s.inspectorOpen,
           reviewOpen: false,
+          browserOpen: false,
         }));
+        return;
+      case 'browser':
+        openBrowser(paletteAnchor);
         return;
       case 'toggle-files':
         update((s) => ({ ...s, view: 'workbench', filesOpen: !s.filesOpen }));
@@ -5439,7 +5453,12 @@ export function App() {
   }, [update]);
 
   const toggleInspector = useCallback(() => {
-    update((s) => ({ ...s, inspectorOpen: !s.inspectorOpen, reviewOpen: false }));
+    update((s) => ({
+      ...s,
+      inspectorOpen: !s.inspectorOpen,
+      reviewOpen: false,
+      browserOpen: false,
+    }));
   }, [update]);
 
   // --- T30 Review pane ------------------------------------------------------
@@ -5463,6 +5482,7 @@ export function App() {
       // the workbench forward with the focused drawer.
       view: 'workbench',
       reviewOpen: true,
+      browserOpen: false,
       inspectorOpen: false,
       sessionMenu: null,
       projectMenuAnchor: null,
@@ -5487,6 +5507,55 @@ export function App() {
   function toggleReview() {
     if (ref.current.reviewOpen) closeReview();
     else openReview();
+  }
+
+  // --- T38 in-app Browser panel --------------------------------------------
+  // The right-hand Browser drawer owns the native child webview. Opening it
+  // closes the Review/Inspector drawers (same slot); the page itself stays
+  // alive while the panel is closed or hidden and is only destroyed on exit.
+  // Focus returns to the remembered trigger (header button / palette anchor /
+  // composer) on close so the panel never traps keyboard focus.
+  function openBrowser(returnFocus?: HTMLElement | null) {
+    const cur = ref.current;
+    if (cur.phase !== 'ready' || cur.setupReconfigure) return;
+    if (cur.browserOpen) return;
+    const active = document.activeElement;
+    browserReturnFocusRef.current =
+      returnFocus ??
+      (active instanceof HTMLElement && active !== document.body
+        ? active
+        : browserTriggerRef.current);
+    update((s) => ({
+      ...s,
+      // The palette command / ⇧⌘E work from Home / Search / Settings: bring
+      // the workbench forward with the focused Browser drawer.
+      view: 'workbench',
+      browserOpen: true,
+      reviewOpen: false,
+      inspectorOpen: false,
+      sessionMenu: null,
+      projectMenuAnchor: null,
+    }));
+  }
+
+  function closeBrowser(restoreFocus = true) {
+    if (!ref.current.browserOpen) return;
+    const remembered = browserReturnFocusRef.current;
+    const anchor =
+      remembered !== null && remembered.isConnected ? remembered : browserTriggerRef.current;
+    browserReturnFocusRef.current = null;
+    update((s) => (s.browserOpen ? { ...s, browserOpen: false } : s));
+    if (restoreFocus && anchor) {
+      // One tick so the frame's `inert` attribute is removed before focusing.
+      window.setTimeout(() => {
+        if (anchor.isConnected) anchor.focus({ preventScroll: true });
+      }, 0);
+    }
+  }
+
+  function toggleBrowser() {
+    if (ref.current.browserOpen) closeBrowser();
+    else openBrowser();
   }
 
   // Drafts (T18): every edit persists under the active session's key (or the
@@ -6241,6 +6310,12 @@ export function App() {
         toggleSidebar();
         return;
       }
+      case 'toggleBrowser': {
+        if (busyGuard) return;
+        event.preventDefault();
+        toggleBrowser();
+        return;
+      }
       case 'commandPalette': {
         if (busyGuard) return;
         event.preventDefault();
@@ -6536,6 +6611,27 @@ export function App() {
     state.renameOpen ||
     state.deleteTarget !== null ||
     state.rewindTarget !== null;
+  // T38: the native child webview floats above ALL HTML, so App-state overlays
+  // that could cover the Browser drawer must hide it while they are up. DOM
+  // popovers not tracked here (context menu, composer popups, lightbox,
+  // toasts) are probed by BrowserPanel's rAF loop instead.
+  const browserObscured =
+    modalOpen ||
+    state.reviewOpen ||
+    state.inspectorOpen ||
+    state.filesOpen ||
+    state.terminalOpen ||
+    state.findOpen ||
+    state.fileViewerOpen ||
+    state.sessionMenu !== null ||
+    state.projectMenuAnchor !== null ||
+    state.worktreeMenuAnchor !== null;
+  const browserActive =
+    state.browserOpen &&
+    state.view === 'workbench' &&
+    state.phase === 'ready' &&
+    !state.setupReconfigure &&
+    !browserObscured;
   const updateBusy = isUpdateInFlight(state.update.phase);
   const breadcrumb = shellBreadcrumb({
     view: state.view,
@@ -6907,6 +7003,7 @@ export function App() {
     let disposed = false;
     let unlisten: (() => void) | null = null;
     let unlistenUpdates: (() => void) | null = null;
+    let unlistenBrowserPanel: (() => void) | null = null;
 
     reducedMotionRef.current = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
@@ -6963,6 +7060,31 @@ export function App() {
       })
       .catch(() => undefined);
 
+    // T38: agent browser tools ask the workbench to reveal the Browser panel
+    // when they open a page (the page is created hidden if the panel was
+    // closed, so it must never load unseen). Opening from here also closes the
+    // competing Review/Inspector drawers and only works in a ready shell.
+    void listenBrowserShowPanel(() => {
+      const cur = ref.current;
+      if (!cur.browserOpen) {
+        openBrowser(browserTriggerRef.current);
+        return;
+      }
+      update((s) =>
+        s.view === 'workbench' && !s.reviewOpen && !s.inspectorOpen
+          ? s
+          : { ...s, view: 'workbench', reviewOpen: false, inspectorOpen: false },
+      );
+    })
+      .then((stop) => {
+        if (disposed) {
+          stop();
+        } else {
+          unlistenBrowserPanel = stop;
+        }
+      })
+      .catch(() => undefined);
+
     void (async () => {
       try {
         // Subscribe before the first command so no runtime event can be missed.
@@ -6993,6 +7115,7 @@ export function App() {
       document.removeEventListener('visibilitychange', onVisibility);
       unlisten?.();
       unlistenUpdates?.();
+      unlistenBrowserPanel?.();
       // Deliver the last buffered deltas before the shell unmounts, then stop.
       deltaCoalescerRef.current?.dispose();
       deltaCoalescerRef.current = null;
@@ -7153,6 +7276,22 @@ export function App() {
               data-files-toggle
             >
               <FolderTree size={15} aria-hidden="true" />
+            </button>
+            <button
+              ref={browserTriggerRef}
+              type="button"
+              className={`icon-button topbar-action browser-trigger${state.browserOpen ? ' is-active' : ''}`}
+              aria-label={state.browserOpen ? 'Hide browser' : 'Open browser'}
+              aria-pressed={state.browserOpen}
+              title={
+                state.browserOpen
+                  ? `Hide browser (${SHORTCUTS.browser})`
+                  : `Open browser (${SHORTCUTS.browser})`
+              }
+              onClick={toggleBrowser}
+              data-browser-toggle
+            >
+              <Globe2 size={15} aria-hidden="true" />
             </button>
             <button
               ref={reviewTriggerRef}
@@ -7432,7 +7571,7 @@ export function App() {
     <div
       className={`workspace-body${state.inspectorOpen ? ' with-inspector' : ''}${
         state.filesOpen ? ' with-files' : ''
-      }${state.reviewOpen ? ' with-review' : ''}`}
+      }${state.reviewOpen ? ' with-review' : ''}${state.browserOpen ? ' with-browser' : ''}`}
     >
       <div className="content-viewport workbench-viewport">
         <div className={`workbench-shell${emptyThread ? ' is-empty' : ''}`}>
@@ -7590,6 +7729,13 @@ export function App() {
         refreshKey={state.reviewRefreshKey}
         shortcut={shortcuts.review}
         onClose={() => closeReview()}
+      />
+
+      <BrowserPanel
+        open={state.browserOpen}
+        active={browserActive}
+        shortcut={SHORTCUTS.browser}
+        onClose={() => closeBrowser(true)}
       />
     </div>
   );

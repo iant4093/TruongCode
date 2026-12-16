@@ -69,6 +69,8 @@ export interface ShortcutHints {
   files: string;
   /** mod+alt+b (macOS) / mod+shift+r — toggle the session Review pane (T30). */
   review: string;
+  /** mod+shift+e — toggle the in-app Browser panel (T38). */
+  browser: string;
 }
 
 /**
@@ -78,6 +80,7 @@ export interface ShortcutHints {
  * Settings → Shortcuts editor (`overrides` = persisted `keymapOverrides`), so
  * hints/tooltips follow user rebinds; an unbound action yields `''`.
  */
+AD
 export function shortcutHints(isMac: boolean, overrides: KeymapOverrides = {}): ShortcutHints {
   const { bindings } = effectiveKeymap(overrides, isMac);
   const label = (id: KeymapActionId, index = 0): string => {
@@ -106,6 +109,7 @@ export function shortcutHints(isMac: boolean, overrides: KeymapOverrides = {}): 
     terminal: label('toggleTerminal'),
     files: label('toggleFiles'),
     review: label('toggleReview'),
+    browser: label('toggleBrowser'),
   };
 }
 
