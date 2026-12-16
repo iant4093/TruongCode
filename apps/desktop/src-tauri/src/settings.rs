@@ -30,11 +30,13 @@ use opencode_core::permission::engine::{PermissionEngine, PermissionMode};
 use opencode_core::permission::{
     PermissionAction, PermissionEffect, PermissionRule, PermissionScope,
 };
-use opencode_integrations::config::{sanitize_url_for_display, CustomAgentDefinition};
+use opencode_integrations::config::{
+    sanitize_url_for_display, CommandFileEntry, CustomAgentDefinition,
+};
 
 use crate::dto::{
-    CustomAgentSettingDto, McpOAuthSettingDto, McpServerSettingDto, PermissionPatternDto,
-    PermissionSettingDto, SettingsOverview,
+    CustomAgentSettingDto, CustomCommandSettingDto, McpOAuthSettingDto, McpServerSettingDto,
+    PermissionPatternDto, PermissionSettingDto, SettingsOverview,
 };
 
 /// The nine canonical permission actions exposed by the desktop editor.
@@ -1469,7 +1471,38 @@ pub fn build_settings_overview(config_path: &Path, table: &toml::Table) -> Setti
         custom_agent_notices: Vec::new(),
         permissions: permission_settings(table),
         mcp_servers: mcp_server_settings(table),
+        custom_commands: Vec::new(),
+        custom_command_notices: Vec::new(),
     }
+}
+
+/// Custom-command file rows (project + global, T79) for Settings → Commands. Rows stay
+/// in the manager's order: for each name the effective project entry first,
+/// then a same-named global entry (marked `shadowed`). The template body is
+/// user content shown only in the user's own Settings editor; no other file
+/// content is exposed.
+pub fn custom_command_settings(entries: &[CommandFileEntry]) -> Vec<CustomCommandSettingDto> {
+    entries
+        .iter()
+        .map(|entry| {
+            let definition = &entry.definition;
+            CustomCommandSettingDto {
+                name: definition.name.clone(),
+                description: definition.description.clone(),
+                argument_hint: definition.argument_hint.clone(),
+                template: definition.body.clone(),
+                scope: match definition.scope {
+                    opencode_integrations::config::ConfigScope::Global => "global",
+                    opencode_integrations::config::ConfigScope::Project => "project",
+                }
+                .to_owned(),
+                path: opencode_core::normalize_path(&definition.path),
+                overrides_global: entry.overrides_global,
+                shadowed: entry.shadowed,
+                extra_fields: entry.extra_fields.clone(),
+            }
+        })
+        .collect()
 }
 
 /// Project loaded custom agent definitions (T52/T65) into the read-only

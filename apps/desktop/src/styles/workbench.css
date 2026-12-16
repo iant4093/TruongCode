@@ -19355,3 +19355,379 @@ html[data-resolved-scheme='light'] .topbar-action-sep {
     transition: none !important;
   }
 }
+
+/* ---------------------------------------------------- T79 Commands manager -- */
+.commands-toolbar {
+  margin-top: 6px;
+}
+
+.commands-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.commands-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px 14px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  background: var(--surface-stage);
+}
+
+.commands-row.is-shadowed {
+  border-style: dashed;
+}
+
+.commands-row-main {
+  flex: 1 1 320px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.commands-row-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 6px;
+}
+
+.commands-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.commands-row-description {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.commands-row-preview {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.commands-preview-label {
+  flex: none;
+  font-size: 10.5px;
+  font-weight: 500;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.commands-preview {
+  min-width: 0;
+  padding: 3px 7px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--surface-input);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.commands-row-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.commands-row-meta > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.commands-row-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+}
+
+.commands-row-actions .button {
+  min-height: 30px;
+  padding: 5px 9px;
+  font-size: 12px;
+}
+
+.commands-empty-body {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.commands-notices {
+  margin-bottom: 10px;
+  border-color: var(--border-strong);
+}
+
+.commands-notice-list {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.commands-footnote {
+  margin-top: 12px;
+}
+
+/* Add/edit dialog */
+.confirm-dialog.commands-dialog {
+  width: min(680px, calc(100vw - 32px));
+  max-height: calc(100vh - 40px);
+  overflow-y: auto;
+  padding: 20px;
+}
+
+.commands-dialog-heading {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.commands-dialog-heading-copy {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.commands-dialog-heading h3 {
+  margin: 0 0 3px;
+  font-size: 16px;
+  overflow-wrap: anywhere;
+}
+
+.commands-dialog-heading p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.commands-dialog-icon {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--surface-stage);
+  color: var(--text-secondary);
+}
+
+.commands-dialog-close {
+  flex: none;
+  min-height: 28px;
+  padding: 5px;
+}
+
+.commands-form {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.commands-field {
+  margin-bottom: 8px;
+}
+
+.commands-label-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.commands-count {
+  font-size: 11px;
+  font-weight: 400;
+  white-space: nowrap;
+}
+
+.commands-count.is-over {
+  color: var(--danger-text);
+}
+
+.commands-hint {
+  display: block;
+  margin-top: 3px;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.commands-field-error {
+  margin-top: 4px;
+  color: var(--danger-text);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.commands-required {
+  color: var(--danger-text);
+}
+
+.commands-name-input {
+  display: flex;
+  align-items: stretch;
+}
+
+.commands-name-prefix {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 9px;
+  border: 1px solid var(--border);
+  border-right: 0;
+  border-radius: 6px 0 0 6px;
+  background: var(--surface-stage);
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.commands-name-input .text-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  border-radius: 0 6px 6px 0;
+}
+
+.commands-scope-group {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.commands-scope-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--surface-stage);
+  cursor: pointer;
+  transition: border-color 0.12s, background 0.12s;
+}
+
+.commands-scope-option:hover {
+  border-color: var(--border-strong);
+}
+
+.commands-scope-option.is-active {
+  border-color: var(--border-strong);
+  background: var(--surface-input);
+}
+
+.commands-scope-option.is-disabled {
+  cursor: default;
+  opacity: 0.78;
+}
+
+.commands-scope-option input[type='radio'] {
+  margin: 2px 0 0;
+  accent-color: var(--text-primary);
+}
+
+.commands-scope-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.commands-scope-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.commands-scope-hint {
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.commands-template {
+  width: 100%;
+  min-height: 112px;
+  resize: vertical;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.commands-template-meta {
+  display: block;
+  margin-top: 4px;
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.commands-extra-note,
+.commands-file-note {
+  margin: 2px 0 6px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.commands-extra-label {
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.commands-form-error {
+  margin-top: 4px;
+}
+
+.commands-dialog-actions {
+  align-items: center;
+}
+
+.commands-shortcut-hint {
+  margin-right: auto;
+  font-size: 11px;
+}
+
+@media (max-width: 720px) {
+  .commands-shortcut-hint {
+    display: none;
+  }
+
+  .commands-row-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+}

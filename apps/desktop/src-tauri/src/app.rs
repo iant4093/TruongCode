@@ -54,8 +54,9 @@ use opencode_core::permission::{PermissionDecision, PermissionRequest};
 use opencode_core::provider::ReasoningEffort;
 use opencode_core::{FileTracker, SnapshotManager};
 use opencode_integrations::config::{
-    catalog_for, load_config, load_model_catalog, load_opencode_mcp_import, ConfigError,
-    ConfigPaths, CustomAgentDefinition,
+    catalog_for, load_config, load_custom_commands, load_model_catalog, load_opencode_mcp_import,
+    save_custom_command as save_custom_command_file, ConfigError, ConfigPaths, ConfigScope,
+    CustomAgentDefinition, CustomCommandInput,
 };
 use opencode_integrations::mcp::{
     McpAuthState, McpAuthStatus, McpManager, McpOAuthFlow, McpPromptRole, McpServerConfig,
@@ -80,11 +81,11 @@ use crate::bridge::{
 };
 use crate::dto::{
     project_name, reasoning_variants, ComposerCommand, ComposerMcpPrompt,
-    ComposerMcpPromptArgument, ComposerMenu, ComposerSkill, CustomAgentSettingDto, HomeOverview,
-    HomeSessionDto, McpAuthStatusDto, McpImportApplyResult, McpImportPreview, McpPromptMessageDto,
-    McpPromptResultDto, MessageDto, ModelDto, ProjectDto, ReasoningVariantDto, SendPromptResult,
-    SessionDetail, SessionDto, SessionExport, SettingsOverview, SteerPromptResult, UndoResult,
-    WorkspaceSnapshot,
+    ComposerMcpPromptArgument, ComposerMenu, ComposerSkill, CustomAgentSettingDto,
+    CustomCommandInputDto, HomeOverview, HomeSessionDto, McpAuthStatusDto, McpImportApplyResult,
+    McpImportPreview, McpPromptMessageDto, McpPromptResultDto, MessageDto, ModelDto, ProjectDto,
+    ReasoningVariantDto, SendPromptResult, SessionDetail, SessionDto, SessionExport,
+    SettingsOverview, SteerPromptResult, UndoResult, WorkspaceSnapshot,
 };
 use crate::export_file::write_session_export_file;
 use crate::mcp_auth::{McpAuthChangedEvent, McpAuthEventSink};
@@ -98,10 +99,10 @@ use crate::questions::{
 use crate::settings::{
     add_permission_rule, apply_general_model, apply_imported_mcp_server, apply_mcp_server,
     apply_permission, apply_subagent_model, apply_title_model, attach_custom_agents,
-    build_settings_overview, canonical_action, canonical_effect, general_model_setting,
-    mcp_server_settings, permission_setting, remove_mcp_server, remove_permission_rule,
-    set_mcp_server_enabled, subagent_model_setting, title_model_setting, validate_general_model,
-    validate_subagent_model, McpServerInput,
+    build_settings_overview, canonical_action, canonical_effect, custom_command_settings,
+    general_model_setting, mcp_server_settings, permission_setting, remove_mcp_server,
+    remove_permission_rule, set_mcp_server_enabled, subagent_model_setting, title_model_setting,
+    validate_general_model, validate_subagent_model, McpServerInput,
 };
 use crate::setup::{
     apply_onboarding_config, build_setup_info, persist_default_model, persist_reasoning_effort,
@@ -498,15 +499,46 @@ pub struct AppRuntime {
 }
 
 /// Build a settings overview from the global config table and attach the
-/// runtime's loaded custom subagent definitions + loader notices (T52).
+/// runtime's loaded custom subagent definitions + loader notices (T52), the
+/// live custom-command rows/notices (T79) and MCP capability counts (T57).
 fn overview_with_custom_agents(runtime: &Runtime, raw: &toml::Table) -> SettingsOverview {
     let mut overview = attach_custom_agents(
         build_settings_overview(&runtime.loaded.paths.global_config, raw),
         &runtime.loaded.custom_agents,
         &runtime.loaded.custom_agent_notices,
     );
+    attach_custom_commands(runtime, &mut overview);
     attach_mcp_capabilities(&runtime.mcp, &mut overview);
     overview
+}
+
+/// T79: attach the live custom-command rows (project + global, read from disk
+/// so a save/delete is visible immediately without a runtime rebuild) and the
+/// non-fatal loader notices to a Settings overview. A listing failure never
+/// fails the whole overview: the list stays empty with a readable notice.
+fn attach_custom_commands(runtime: &Runtime, overview: &mut SettingsOverview) {
+    match load_custom_commands(&runtime.loaded.paths) {
+        Ok(loaded) => {
+            overview.custom_commands = custom_command_settings(&loaded.entries);
+            overview.custom_command_notices = loaded.notices;
+        }
+        Err(error) => {
+            overview.custom_commands = Vec::new();
+            overview.custom_command_notices =
+                vec![format!("could not list custom commands: {error}")];
+        }
+    }
+}
+
+/// T79: map the wire scope string (`project` / `global`) to a config scope.
+fn command_scope(scope: &str) -> Result<ConfigScope, String> {
+    match scope {
+        "project" => Ok(ConfigScope::Project),
+        "global" => Ok(ConfigScope::Global),
+        other => Err(format!(
+            "unknown command scope `{other}`; expected `project` or `global`"
+        )),
+    }
 }
 
 /// T65: the custom **primary** agents offered by the composer picker / `@`
@@ -4368,8 +4400,9 @@ impl AppRuntime {
     /// Slash commands and `@` workspace files for the desktop composer menu.
     ///
     /// Reuses the terminal UI's command registry: the eight built-ins (in
-    /// palette order), then custom `.opencode/commands/*.md` templates from the
-    /// live runtime's loaded config, then up to [`MAX_WORKSPACE_FILES`]
+    /// palette order), then custom `.opencode/commands/*.md` templates read
+    /// live from disk (T79: so a command saved in Settings → Commands appears
+    /// immediately without a runtime rebuild), then up to [`MAX_WORKSPACE_FILES`]
     /// normalized workspace-relative paths (`.gitignore`-aware), plus the
     /// loaded global + project agent skills (T33; project overrides a same-id
     /// global skill, sorted by id). The frontend merges these with its
@@ -4378,7 +4411,15 @@ impl AppRuntime {
     /// during setup, where the composer is not shown).
     pub async fn composer_menu(&self) -> Result<ComposerMenu, String> {
         let runtime = self.require_runtime().await?;
-        let commands = collect_commands(&runtime.loaded.commands)
+        // T79: reload the command files for the menu so saves/deletes are
+        // visible at once. The tolerant loader skips malformed files with
+        // notices instead of failing the menu; a directory-listing failure
+        // falls back to the command map loaded with the runtime.
+        let live_commands = match load_custom_commands(&runtime.loaded.paths) {
+            Ok(loaded) => loaded.commands,
+            Err(_) => runtime.loaded.commands.clone(),
+        };
+        let commands = collect_commands(&live_commands)
             .into_iter()
             .map(|command| ComposerCommand {
                 builtin: command.is_builtin(),
@@ -4437,6 +4478,86 @@ impl AppRuntime {
             skills,
             mcp_prompts,
         })
+    }
+
+    /// T79: create or edit one custom slash-command Markdown file.
+    ///
+    /// `scope` is `project` (the active workspace's `.opencode/commands`) or
+    /// `global` (`<global config dir>/commands`). Saving a name that already
+    /// exists in the same scope edits that file (unknown frontmatter keys such
+    /// as `agent`, `model` or `subtask` are preserved; the write is atomic);
+    /// the same name may exist in both scopes, where the project command
+    /// overrides the global one in the composed slash menu. Names are limited
+    /// to `[a-z0-9][a-z0-9_-]{0,31}` and may not shadow a built-in command.
+    ///
+    /// The command is usable from the composer slash menu immediately: both
+    /// the Settings overview and `get_composer_menu` read the command
+    /// directories live, so no runtime rebuild or turn cancellation happens.
+    /// Saving is allowed while a turn runs (it affects future prompts only)
+    /// and refused while a workspace transition is in progress. Returns the
+    /// refreshed [`SettingsOverview`].
+    pub async fn save_custom_command(
+        &self,
+        input: CustomCommandInputDto,
+    ) -> Result<SettingsOverview, String> {
+        let runtime = self.require_runtime().await?;
+        {
+            let state = self.inner.lock().await;
+            if state.transitioning || state.display_switching {
+                return Err(
+                    "another workspace operation is in progress; try again in a moment".to_owned(),
+                );
+            }
+        }
+        let scope = command_scope(&input.scope)?;
+        let command = CustomCommandInput {
+            name: input.name,
+            description: input.description,
+            argument_hint: input.argument_hint,
+            body: input.body,
+            scope,
+        };
+        let paths = runtime.loaded.paths.clone();
+        let saved_name = command.name.clone();
+        tokio::task::spawn_blocking(move || save_custom_command_file(&paths, &command))
+            .await
+            .map_err(|error| format!("could not save command `/{saved_name}`: {error}"))?
+            .map_err(|error| error.to_string())?;
+        self.settings_overview().await
+    }
+
+    /// T79: delete one project or global custom command file.
+    ///
+    /// `scope` is `project` or `global`; the other scope and every other
+    /// command file are untouched. A missing command is a clean
+    /// `command `/name` was not found in the <scope> scope` error. Symlinked
+    /// directories/targets and path-like names are refused. Allowed while a
+    /// turn runs (future prompts only) and refused during workspace
+    /// transitions. Returns the refreshed [`SettingsOverview`].
+    pub async fn delete_custom_command(
+        &self,
+        name: &str,
+        scope: &str,
+    ) -> Result<SettingsOverview, String> {
+        let runtime = self.require_runtime().await?;
+        {
+            let state = self.inner.lock().await;
+            if state.transitioning || state.display_switching {
+                return Err(
+                    "another workspace operation is in progress; try again in a moment".to_owned(),
+                );
+            }
+        }
+        let scope = command_scope(scope)?;
+        let paths = runtime.loaded.paths.clone();
+        let command_name = name.to_owned();
+        tokio::task::spawn_blocking(move || {
+            opencode_integrations::config::delete_custom_command(&paths, &command_name, scope)
+        })
+        .await
+        .map_err(|error| format!("could not delete command `/{name}`: {error}"))?
+        .map_err(|error| error.to_string())?;
+        self.settings_overview().await
     }
 
     /// Invoke one connected MCP prompt (`prompts/get`) and return the rendered prompt text

@@ -20,9 +20,9 @@ use crate::attachments::{
     read_image_attachment as read_image_attachment_file, AttachmentInput, ReadImageAttachment,
 };
 use crate::dto::{
-    ComposerMenu, HomeOverview, McpAuthStatusDto, McpImportApplyResult, McpImportPreview,
-    McpPromptResultDto, ModelDto, ProjectDto, SendPromptResult, SessionDetail, SessionDto,
-    SessionReview, SettingsOverview, SteerPromptResult, UndoResult, WorkspaceSnapshot,
+    ComposerMenu, CustomCommandInputDto, HomeOverview, McpAuthStatusDto, McpImportApplyResult,
+    McpImportPreview, McpPromptResultDto, ModelDto, ProjectDto, SendPromptResult, SessionDetail,
+    SessionDto, SessionReview, SettingsOverview, SteerPromptResult, UndoResult, WorkspaceSnapshot,
 };
 use crate::open_in::OpenInEditor;
 use crate::questions::{PendingQuestion, QuestionAnswerInput, QuestionResolved};
@@ -502,6 +502,29 @@ pub async fn open_session_anywhere(
 #[tauri::command]
 pub async fn get_composer_menu(state: State<'_, Arc<AppRuntime>>) -> Result<ComposerMenu, String> {
     state.inner().composer_menu().await
+}
+
+/// T79: create or edit one custom slash command Markdown file in the project
+/// `.opencode/commands/` or global `commands/` directory. Returns the
+/// refreshed Settings overview (including the new list and notices); the
+/// composer slash menu picks the command up immediately without a restart.
+#[tauri::command]
+pub async fn save_custom_command(
+    state: State<'_, Arc<AppRuntime>>,
+    input: CustomCommandInputDto,
+) -> Result<SettingsOverview, String> {
+    state.inner().save_custom_command(input).await
+}
+
+/// T79: delete one custom command file from the project or global scope and
+/// return the refreshed Settings overview. A missing command is a clean error.
+#[tauri::command]
+pub async fn delete_custom_command(
+    state: State<'_, Arc<AppRuntime>>,
+    name: String,
+    scope: String,
+) -> Result<SettingsOverview, String> {
+    state.inner().delete_custom_command(&name, &scope).await
 }
 
 /// Invoke one connected MCP prompt (`prompts/get`) and return the rendered prompt

@@ -357,6 +357,61 @@ pub struct SettingsOverview {
     pub permissions: Vec<PermissionSettingDto>,
     /// Global MCP servers sorted by name (read-only; env/headers never included).
     pub mcp_servers: Vec<McpServerSettingDto>,
+    /// Custom slash commands (T79) from the project `.opencode/commands/` and
+    /// global `commands/` directories, read live from disk. For each name the
+    /// project row (effective) comes before a shadowed global row; both scopes
+    /// stay visible so either file can be edited or deleted. Templates are user
+    /// content shown only in the user's own Settings/editor.
+    pub custom_commands: Vec<CustomCommandSettingDto>,
+    /// Non-fatal custom-command loader notices (skipped malformed/symlinked
+    /// files or directories); secret-free.
+    pub custom_command_notices: Vec<String>,
+}
+
+/// One custom command file row for Settings → Commands (T79).
+///
+/// Lists a project or global `.md` command even when a same-named command in
+/// the other scope shadows it: `overrides_global` marks the effective project
+/// row, `shadowed` marks the hidden global row. `extra_fields` names unknown
+/// frontmatter keys (for example `agent`, `model`, `subtask`) that the editor
+/// preserves verbatim; values are not exposed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomCommandSettingDto {
+    /// Command name without the leading slash (filename stem).
+    pub name: String,
+    /// One-line `description` frontmatter value, or `None` when absent.
+    pub description: Option<String>,
+    /// Optional `argument-hint` frontmatter value.
+    pub argument_hint: Option<String>,
+    /// Prompt template body (Markdown, may contain `$ARGUMENTS` / `$1..$N`).
+    pub template: String,
+    /// `project` (`.opencode/commands`) or `global` (`commands`) layer.
+    pub scope: String,
+    /// Source Markdown file path, normalized to `/` separators (display only).
+    pub path: String,
+    /// True for a project command that overrides a same-named global command.
+    pub overrides_global: bool,
+    /// True for a global command hidden by a same-named project command.
+    pub shadowed: bool,
+    /// Names of unknown frontmatter keys preserved verbatim on edit.
+    pub extra_fields: Vec<String>,
+}
+
+/// Editor input for `save_custom_command` (T79): the validated fields of one
+/// project or global command Markdown file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomCommandInputDto {
+    /// Command name without the leading slash (`[a-z0-9][a-z0-9_-]{0,31}`).
+    pub name: String,
+    /// Required one-line description (≤200 characters).
+    pub description: String,
+    /// Optional one-line argument hint (≤120 characters); blank means none.
+    #[serde(default)]
+    pub argument_hint: Option<String>,
+    /// Required prompt template body (≤16 KiB).
+    pub body: String,
+    /// `project` or `global`.
+    pub scope: String,
 }
 
 /// Default primary agent id: the built-in agentic **Build** agent (T65).
