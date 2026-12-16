@@ -1,10 +1,11 @@
-//! T75 — native browser screenshots via `WKWebView`'s snapshot API.
+//! T75/T80 — native browser screenshots via `WKWebView`'s snapshot API.
 //!
 //! On macOS the in-app browser child webviews are real `WKWebView`s. The
 //! snapshot is produced natively by WebKit
 //! (`takeSnapshotWithConfiguration:completionHandler:` with a
-//! `WKSnapshotConfiguration` requesting a bounded width and
-//! `afterScreenUpdates = true`), then encoded as PNG through
+//! `WKSnapshotConfiguration` requesting a bounded width, optional view-coordinate
+//! `rect` clip for T80 element/region captures, and `afterScreenUpdates = true`),
+//! then encoded as PNG through
 //! `NSImage.TIFFRepresentation` → `NSBitmapImageRep` →
 //! `representationUsingType:PNG`. Because WebKit renders the snapshot itself it
 //! includes the current page exactly as displayed — including cross-origin
@@ -21,6 +22,53 @@
 //! a clean [`MACOS_ONLY_MESSAGE`] error (never a fake placeholder image).
 
 use std::time::Duration;
+
+/// T80 — a rectangle to capture in webview view coordinates (points). The
+/// caller plans it from CSS pixels so it always lies inside the webview bounds;
+/// `start_snapshot` additionally validates it and ignores invalid rects.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SnapshotClip {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl SnapshotClip {
+    pub fn new(x: f64, y: f64, width: f64, height: f64) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// True when every value is finite, the origin is non-negative and the
+    /// rectangle has a positive area. Anything else is rejected before it can
+    /// reach `WKSnapshotConfiguration.rect`.
+    pub fn is_valid(&self) -> bool {
+        [self.x, self.y, self.width, self.height]
+            .iter()
+            .all(|value| value.is_finite())
+            && self.x >= 0.0
+            && self.y >= 0.0
+            && self.width > 0.0
+            && self.height > 0.0
+    }
+}
+
+/// Clamp a requested snapshot width to the 1024 pt cap. `None` means "use the
+/// rect/view width"; non-finite or non-positive requests are ignored rather
+/// than forwarded to WebKit.
+pub fn resolve_snapshot_width(requested: Option<f64>) -> Option<f64> {
+    match requested {
+        Some(width) if width.is_finite() && width > 0.0 => {
+            Some(width.min(MAX_SNAPSHOT_WIDTH_POINTS))
+        }
+        _ => None,
+    }
+}
 
 /// Result of one native browser capture.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,13 +109,21 @@ pub const TOO_LARGE_MESSAGE: &str =
 pub fn start_snapshot(
     webview_ptr: *mut std::ffi::c_void,
     snapshot_width_points: Option<f64>,
+    clip: Option<SnapshotClip>,
     sender: tokio::sync::oneshot::Sender<Result<BrowserScreenshot, String>>,
 ) {
     use block2::RcBlock;
     use objc2::MainThreadMarker;
     use objc2_app_kit::NSImage;
-    use objc2_foundation::{NSError, NSNumber};
+    use objc2_foundation::{NSError, NSNumber, NSPoint, NSRect, NSSize};
     use objc2_web_kit::{WKSnapshotConfiguration, WKWebView};
+
+    if let Some(clip) = clip {
+        if !clip.is_valid() {
+            let _ = sender.send(Err("The screenshot clip rectangle is invalid.".to_owned()));
+            return;
+        }
+    }
 
     if webview_ptr.is_null() {
         let _ = sender.send(Err(
@@ -87,8 +143,18 @@ pub fn start_snapshot(
         let view: &WKWebView = &*webview_ptr.cast::<WKWebView>();
         let configuration = WKSnapshotConfiguration::new(mtm);
         configuration.setAfterScreenUpdates(true);
-        if let Some(width) = snapshot_width_points {
+        if let Some(width) = resolve_snapshot_width(snapshot_width_points) {
             configuration.setSnapshotWidth(Some(&NSNumber::new_f64(width)));
+        }
+        if let Some(clip) = clip {
+            // WKWebView is a flipped view: view coordinates have their origin at
+            // the top-left, matching `getBoundingClientRect()` / `scrollIntoView`
+            // arithmetic in `browser_screenshot.rs`. Only the visible viewport
+            // (after scrolling) can be clipped — full-page uses a resized view.
+            configuration.setRect(NSRect::new(
+                NSPoint::new(clip.x, clip.y),
+                NSSize::new(clip.width, clip.height),
+            ));
         }
         // The completion block is `Fn` (WebKit could in principle invoke it
         // more than once), so the oneshot sender is taken out on first call and
@@ -169,6 +235,34 @@ mod tests {
         );
         assert!(SNAPSHOT_TIMEOUT >= Duration::from_secs(1));
         assert_eq!(MAX_SNAPSHOT_WIDTH_POINTS, 1024.0);
+    }
+
+    #[test]
+    fn snapshot_clip_validation_rejects_bad_rects_before_webkit() {
+        assert!(SnapshotClip::new(0.0, 0.0, 10.0, 10.0).is_valid());
+        assert!(SnapshotClip::new(5.5, 6.25, 0.5, 0.5).is_valid());
+        for bad in [
+            SnapshotClip::new(-1.0, 0.0, 10.0, 10.0),
+            SnapshotClip::new(0.0, -0.1, 10.0, 10.0),
+            SnapshotClip::new(0.0, 0.0, 0.0, 10.0),
+            SnapshotClip::new(0.0, 0.0, 10.0, -2.0),
+            SnapshotClip::new(f64::NAN, 0.0, 10.0, 10.0),
+            SnapshotClip::new(0.0, 0.0, f64::INFINITY, 10.0),
+        ] {
+            assert!(!bad.is_valid(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn snapshot_width_is_clamped_to_the_1024pt_cap_and_never_negative() {
+        assert_eq!(resolve_snapshot_width(None), None);
+        assert_eq!(resolve_snapshot_width(Some(300.0)), Some(300.0));
+        assert_eq!(resolve_snapshot_width(Some(1024.0)), Some(1024.0));
+        assert_eq!(resolve_snapshot_width(Some(4000.0)), Some(1024.0));
+        assert_eq!(resolve_snapshot_width(Some(0.0)), None);
+        assert_eq!(resolve_snapshot_width(Some(-5.0)), None);
+        assert_eq!(resolve_snapshot_width(Some(f64::NAN)), None);
+        assert_eq!(resolve_snapshot_width(Some(f64::INFINITY)), None);
     }
 
     #[test]

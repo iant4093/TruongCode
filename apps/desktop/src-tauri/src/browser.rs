@@ -621,6 +621,12 @@ struct BrowserInner {
     next_tab_seq: usize,
     /// Last emitted snapshot, so equal consecutive states do not re-emit.
     last_published: BrowserState,
+    /// T80: tab id whose native webview is temporarily resized for a full-page
+    /// capture. `sync_webviews` leaves that tab's frame alone until the capture
+    /// restores it, so a frontend `browser_set_bounds` update (dock animation /
+    /// window resize) cannot shrink the view mid-capture. Stored bounds still
+    /// update and are applied when the capture ends.
+    sync_suspended_tab: Option<String>,
 }
 
 impl BrowserInner {
@@ -632,6 +638,7 @@ impl BrowserInner {
             bounds: clamp_bounds(BrowserBounds::default()),
             next_tab_seq: 0,
             last_published: BrowserState::default(),
+            sync_suspended_tab: None,
         }
     }
 
@@ -742,6 +749,10 @@ pub struct BrowserManager {
     /// Serializes child-webview creation so two concurrent commands can never
     /// race `add_child` with the same label.
     creation: Mutex<()>,
+    /// T80: serializes native screenshot captures. Full-page capture temporarily
+    /// resizes the child webview and element capture scrolls the page, so two
+    /// overlapping screenshots must never interleave those mutations.
+    capture: tokio::sync::Mutex<()>,
 }
 
 impl fmt::Debug for BrowserManager {
@@ -972,6 +983,7 @@ impl BrowserManager {
             app: Some(app),
             inner: Arc::new(Mutex::new(BrowserInner::new())),
             creation: Mutex::new(()),
+            capture: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -984,6 +996,7 @@ impl BrowserManager {
             app: None,
             inner: Arc::new(Mutex::new(BrowserInner::new())),
             creation: Mutex::new(()),
+            capture: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -1068,24 +1081,29 @@ impl BrowserManager {
     /// webview. Only the active tab's errors are recorded; hide errors on
     /// inactive tabs are ignored (they may already be tearing down).
     fn sync_webviews(&self) {
-        let (visible, bounds, active, webviews) = {
+        let (visible, bounds, active, suspended, tabs) = {
             let inner = lock_inner(&self.inner);
             (
                 inner.visible,
                 inner.bounds,
                 inner.active,
+                inner.sync_suspended_tab.clone(),
                 inner
                     .tabs
                     .iter()
-                    .map(|tab| tab.webview.clone())
+                    .map(|tab| (tab.id.clone(), tab.webview.clone()))
                     .collect::<Vec<_>>(),
             )
         };
         let mut active_error: Option<String> = None;
-        for (index, webview) in webviews.into_iter().enumerate() {
+        for (index, (tab_id, webview)) in tabs.into_iter().enumerate() {
             let Some(webview) = webview else {
                 continue;
             };
+            // T80: a full-page capture owns this tab's frame until it restores it.
+            if suspended.as_deref() == Some(tab_id.as_str()) {
+                continue;
+            }
             if index == active && visible {
                 let result = (|| -> tauri::Result<()> {
                     webview.set_position(LogicalPosition::new(bounds.x as f64, bounds.y as f64))?;
@@ -2542,70 +2560,103 @@ impl BrowserManager {
         self.wait_for_idle_in(None, timeout).await
     }
 
-    /// T75 — capture `tab_id` (or the active tab) as a native PNG screenshot.
+    /// T80 — current logical-pixel view size for the screenshot planner.
     ///
-    /// macOS only: the tab's `WKWebView` is asked for a snapshot through
-    /// [`crate::browser_snapshot::start_snapshot`] from inside
-    /// `Webview::with_webview` (main thread). The image is encoded to PNG in
-    /// the completion handler and delivered over a oneshot channel; the whole
-    /// operation is bounded by `timeout` and by
-    /// [`crate::browser_snapshot::MAX_SCREENSHOT_BYTES`].
-    ///
-    /// Clean errors: unknown/blank tab (`InvalidInput`/`NoPage`), a page that
-    /// is still loading after a short settle wait, a native snapshot error or
-    /// timeout, and the honest macOS-only message on other platforms.
-    pub async fn screenshot_in(
+    /// Resolves `tab_id` (active tab by default) to a page with a native
+    /// webview and returns the frontend-measured bounds. A 1×1 default means the
+    /// Browser panel has never been laid out; the planner converts CSS pixels
+    /// to view points only after the panel is measurable.
+    pub fn screenshot_bounds_in(
         &self,
         tab_id: Option<&str>,
+    ) -> Result<(f64, f64), BrowserToolError> {
+        let inner = lock_inner(&self.inner);
+        let index = resolve_page_index(&inner, tab_id).map_err(|error| {
+            if error == NO_PAGE_ERROR {
+                BrowserToolError::NoPage
+            } else {
+                BrowserToolError::InvalidInput(error)
+            }
+        })?;
+        if inner.tabs[index].webview.is_none() {
+            return Err(BrowserToolError::NoPage);
+        }
+        let bounds = inner.bounds;
+        if bounds.w < 2 || bounds.h < 2 {
+            return Err(BrowserToolError::Unavailable(
+                "The browser view has not been laid out yet — open the Browser panel and try again."
+                    .to_owned(),
+            ));
+        }
+        Ok((f64::from(bounds.w), f64::from(bounds.h)))
+    }
+
+    /// Wait briefly for a still-loading page, then resolve the target page's
+    /// native webview and measured bounds. A page that is still loading after
+    /// the short grace period is refused cleanly instead of captured
+    /// half-rendered.
+    async fn ready_screenshot_target(
+        &self,
+        tab_id: Option<&str>,
+        timeout: Duration,
+    ) -> Result<(Webview, BrowserBounds), BrowserToolError> {
+        let settle = timeout.min(Duration::from_millis(1_500));
+        let state = self.wait_for_idle_in(tab_id, settle).await;
+        if state.loading {
+            return Err(BrowserToolError::InvalidInput(
+                "The page is still loading. Wait for it to finish, then take the screenshot again."
+                    .to_owned(),
+            ));
+        }
+        let (webview, bounds) = {
+            let inner = lock_inner(&self.inner);
+            let index = resolve_page_index(&inner, tab_id).map_err(|error| {
+                if error == NO_PAGE_ERROR {
+                    BrowserToolError::NoPage
+                } else {
+                    BrowserToolError::InvalidInput(error)
+                }
+            })?;
+            let webview = inner.tabs[index]
+                .webview
+                .clone()
+                .ok_or(BrowserToolError::NoPage)?;
+            (webview, inner.bounds)
+        };
+        if bounds.w < 2 || bounds.h < 2 {
+            return Err(BrowserToolError::Unavailable(
+                "The browser view has not been laid out yet — open the Browser panel and try again."
+                    .to_owned(),
+            ));
+        }
+        Ok((webview, bounds))
+    }
+
+    /// Run one native snapshot on `webview` and await the oneshot result with
+    /// `timeout`. macOS-only; other platforms return the honest message.
+    async fn native_snapshot(
+        &self,
+        webview: &Webview,
+        snapshot_width_points: Option<f64>,
+        clip: Option<crate::browser_snapshot::SnapshotClip>,
         timeout: Duration,
     ) -> Result<crate::browser_snapshot::BrowserScreenshot, BrowserToolError> {
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (tab_id, timeout);
+            let _ = (webview, snapshot_width_points, clip, timeout);
             Err(BrowserToolError::Unavailable(
                 crate::browser_snapshot::MACOS_ONLY_MESSAGE.to_owned(),
             ))
         }
         #[cfg(target_os = "macos")]
         {
-            use crate::browser_snapshot::{
-                start_snapshot, BrowserScreenshot, MAX_SNAPSHOT_WIDTH_POINTS,
-            };
-
-            // A tab that is still loading gets a short grace period; if it is
-            // still loading afterwards, refuse cleanly instead of capturing a
-            // half-rendered page.
-            let settle = timeout.min(Duration::from_millis(1_500));
-            let state = self.wait_for_idle_in(tab_id, settle).await;
-            if state.loading {
-                return Err(BrowserToolError::InvalidInput(
-                    "The page is still loading. Wait for it to finish, then take the screenshot again."
-                        .to_owned(),
-                ));
-            }
-            let (webview, target_width) = {
-                let inner = lock_inner(&self.inner);
-                let index = resolve_page_index(&inner, tab_id).map_err(|error| {
-                    if error == NO_PAGE_ERROR {
-                        BrowserToolError::NoPage
-                    } else {
-                        BrowserToolError::InvalidInput(error)
-                    }
-                })?;
-                let webview = inner.tabs[index]
-                    .webview
-                    .clone()
-                    .ok_or(BrowserToolError::NoPage)?;
-                let bounds_width = f64::from(inner.bounds.w);
-                let target =
-                    (bounds_width > MAX_SNAPSHOT_WIDTH_POINTS).then_some(MAX_SNAPSHOT_WIDTH_POINTS);
-                (webview, target)
-            };
+            use crate::browser_snapshot::{start_snapshot, BrowserScreenshot};
             let (sender, receiver) =
                 tokio::sync::oneshot::channel::<Result<BrowserScreenshot, String>>();
+            let webview = webview.clone();
             webview
                 .with_webview(move |platform| {
-                    start_snapshot(platform.inner(), target_width, sender);
+                    start_snapshot(platform.inner(), snapshot_width_points, clip, sender);
                 })
                 .map_err(|error| {
                     BrowserToolError::Unavailable(format!(
@@ -2622,6 +2673,222 @@ impl BrowserManager {
             }
         }
     }
+
+    /// T75 — capture `tab_id` (or the active tab) as a native PNG screenshot.
+    ///
+    /// macOS only: the tab's `WKWebView` is asked for a snapshot through
+    /// [`crate::browser_snapshot::start_snapshot`] from inside
+    /// `Webview::with_webview` (main thread). The image is encoded to PNG in
+    /// the completion handler and delivered over a oneshot channel; the whole
+    /// operation is bounded by `timeout` and by
+    /// [`crate::browser_snapshot::MAX_SCREENSHOT_BYTES`]. This is the unchanged
+    /// T75 viewport capture and the default `browser_screenshot` mode.
+    ///
+    /// Clean errors: unknown/blank tab (`InvalidInput`/`NoPage`), a page that
+    /// is still loading after a short settle wait, a native snapshot error or
+    /// timeout, and the honest macOS-only message on other platforms.
+    pub async fn screenshot_in(
+        &self,
+        tab_id: Option<&str>,
+        timeout: Duration,
+    ) -> Result<crate::browser_snapshot::BrowserScreenshot, BrowserToolError> {
+        let _guard = self.capture.lock().await;
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (tab_id, timeout);
+            Err(BrowserToolError::Unavailable(
+                crate::browser_snapshot::MACOS_ONLY_MESSAGE.to_owned(),
+            ))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let (webview, bounds) = self.ready_screenshot_target(tab_id, timeout).await?;
+            let snapshot_width = (f64::from(bounds.w)
+                > crate::browser_snapshot::MAX_SNAPSHOT_WIDTH_POINTS)
+                .then_some(crate::browser_snapshot::MAX_SNAPSHOT_WIDTH_POINTS);
+            self.native_snapshot(&webview, snapshot_width, None, timeout)
+                .await
+        }
+    }
+
+    /// T80 — capture one view-coordinate rectangle (an element box or a
+    /// viewport region) with `WKSnapshotConfiguration.rect`.
+    ///
+    /// The planner in [`crate::browser_screenshot`] already scrolled the target
+    /// into view and converted CSS pixels to view points; `clip` is validated
+    /// again by [`crate::browser_snapshot::start_snapshot`] before it reaches
+    /// WebKit. `snapshot_width_points` is `Some(1024)` only when the clip is
+    /// wider than the 1024 pt cap (output is scaled down, never up).
+    pub async fn screenshot_clip_in(
+        &self,
+        tab_id: Option<&str>,
+        clip: crate::browser_snapshot::SnapshotClip,
+        snapshot_width_points: Option<f64>,
+        timeout: Duration,
+    ) -> Result<crate::browser_snapshot::BrowserScreenshot, BrowserToolError> {
+        let _guard = self.capture.lock().await;
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (tab_id, clip, snapshot_width_points, timeout);
+            Err(BrowserToolError::Unavailable(
+                crate::browser_snapshot::MACOS_ONLY_MESSAGE.to_owned(),
+            ))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let (webview, _bounds) = self.ready_screenshot_target(tab_id, timeout).await?;
+            self.native_snapshot(&webview, snapshot_width_points, Some(clip), timeout)
+                .await
+        }
+    }
+
+    /// T80 — full-page capture by temporarily resizing the target tab's native
+    /// webview to the measured content height (viewport width kept), taking one
+    /// native snapshot, then restoring the measured bounds/position and the
+    /// original scroll offset.
+    ///
+    /// The page is never resized in the DOM and no page JavaScript scrolls it:
+    /// WebKit lays the document out at the taller viewport and the native
+    /// snapshot includes every offscreen section. `height_points` is bounded by
+    /// [`crate::browser_screenshot::MAX_FULL_PAGE_HEIGHT_POINTS`] (defense in
+    /// depth; the planner enforces the 6000 CSS-px cap first). Restoration runs
+    /// even when the snapshot errors or times out; `sync_webviews` re-applies the
+    /// manager's frame afterwards.
+    pub async fn screenshot_full_page_in(
+        &self,
+        tab_id: Option<&str>,
+        height_points: f64,
+        snapshot_width_points: Option<f64>,
+        restore_scroll: (f64, f64),
+        timeout: Duration,
+    ) -> Result<crate::browser_snapshot::BrowserScreenshot, BrowserToolError> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (
+                tab_id,
+                height_points,
+                snapshot_width_points,
+                restore_scroll,
+                timeout,
+            );
+            Err(BrowserToolError::Unavailable(
+                crate::browser_snapshot::MACOS_ONLY_MESSAGE.to_owned(),
+            ))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _guard = self.capture.lock().await;
+            if !height_points.is_finite()
+                || !(1.0..=crate::browser_screenshot::MAX_FULL_PAGE_HEIGHT_POINTS + 0.5)
+                    .contains(&height_points)
+            {
+                return Err(BrowserToolError::InvalidInput(
+                    crate::browser_screenshot::FULL_PAGE_TOO_TALL_ERROR.to_owned(),
+                ));
+            }
+            let (webview, bounds) = self.ready_screenshot_target(tab_id, timeout).await?;
+            let resolved_tab = self.tab_id_for(tab_id);
+            // Suspend frame sync for the target tab while its native view is
+            // temporarily taller: the frontend keeps measuring/updating the
+            // browser panel (dock animation, resize) and `sync_webviews` must
+            // not shrink the view back before the snapshot. Stored bounds still
+            // update and are applied when the capture ends.
+            if let Some(id) = &resolved_tab {
+                lock_inner(&self.inner).sync_suspended_tab = Some(id.clone());
+            }
+            let _suspend_guard = SuspendTabSync {
+                inner: Arc::clone(&self.inner),
+            };
+            let saved_width = f64::from(bounds.w);
+            // Grow the native view downward (same width/position): WebKit reflows
+            // the document at the full content height so one snapshot includes
+            // every offscreen section. Bounded by the planner's 6000 CSS-px cap.
+            if let Err(error) = webview.set_size(LogicalSize::new(saved_width, height_points)) {
+                return Err(BrowserToolError::Unavailable(format!(
+                    "Could not resize the browser view for a full-page screenshot: {error}"
+                )));
+            }
+            // Give WebKit a frame or two of layout/paint for the taller
+            // viewport; `afterScreenUpdates` in the snapshot config also waits
+            // for recent changes.
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            // Debug probe (T38_BROWSER_DEBUG=1): did the native view actually
+            // grow before the snapshot? Helps diagnose window-clamped layouts.
+            let probe = self
+                .eval_json_in(
+                    tab_id,
+                    "JSON.stringify({ iw: window.innerWidth, ih: window.innerHeight, sh: document.documentElement.scrollHeight, sy: window.scrollY })",
+                )
+                .await;
+            debug_log(&format!(
+                "full-page resize probe (want height {height_points}): {probe:?}"
+            ));
+            let capture = self
+                .native_snapshot(&webview, snapshot_width_points, None, timeout)
+                .await;
+            // Always restore the latest stored bounds/position (they may have
+            // changed while the capture ran) and the page's original scroll
+            // offset, even if the snapshot failed or timed out.
+            let restore_bounds = {
+                let mut inner = lock_inner(&self.inner);
+                inner.sync_suspended_tab = None;
+                resolved_tab
+                    .as_deref()
+                    .and_then(|id| inner.tab_index(id).map(|_| inner.bounds))
+                    .unwrap_or(bounds)
+            };
+            let restored_size = webview.set_size(LogicalSize::new(
+                f64::from(restore_bounds.w),
+                f64::from(restore_bounds.h),
+            ));
+            let restored_position = webview.set_position(LogicalPosition::new(
+                f64::from(restore_bounds.x),
+                f64::from(restore_bounds.y),
+            ));
+            let _ = self
+                .eval_json_in(
+                    tab_id,
+                    &scroll_restore_script(restore_scroll.0, restore_scroll.1),
+                )
+                .await;
+            // Re-apply the manager's own frame/visibility projection (also
+            // covers a tab switch or close that happened during the capture).
+            self.sync_webviews();
+            debug_log(&format!(
+                "full-page capture height={height_points} restore_size_ok={} restore_pos_ok={}",
+                restored_size.is_ok(),
+                restored_position.is_ok()
+            ));
+            capture
+        }
+    }
+}
+
+/// T80 — RAII guard that clears [`BrowserInner::sync_suspended_tab`] on every
+/// exit path of a full-page capture (error, timeout, cancellation or success).
+struct SuspendTabSync {
+    inner: Arc<Mutex<BrowserInner>>,
+}
+
+impl Drop for SuspendTabSync {
+    fn drop(&mut self) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.sync_suspended_tab = None;
+        }
+    }
+}
+
+/// T80 — JS that restores the page's scroll position after an element scroll
+/// (and after a full-page resize). Finite numbers are embedded as JSON, never as
+/// raw string input.
+pub(crate) fn scroll_restore_script(x: f64, y: f64) -> String {
+    let x = if x.is_finite() { x.max(0.0) } else { 0.0 };
+    let y = if y.is_finite() { y.max(0.0) } else { 0.0 };
+    let left = serde_json::to_string(&x).unwrap_or_else(|_| "0".to_owned());
+    let top = serde_json::to_string(&y).unwrap_or_else(|_| "0".to_owned());
+    format!(
+        "(() => {{ try {{ window.scrollTo({{ left: {left}, top: {top}, behavior: \"instant\" }}); }} catch (_) {{ window.scrollTo({left}, {top}); }} return true; }})()"
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -3453,5 +3720,99 @@ mod tests {
             diagnostics_command_error(BrowserToolError::Timeout),
             "The page did not respond in time."
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // T80 — screenshot v2 helpers
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn scroll_restore_script_embeds_finite_json_numbers_only() {
+        let script = scroll_restore_script(12.5, 300.0);
+        assert!(script.contains("scrollTo"), "{script}");
+        assert!(script.contains("left: 12.5"), "{script}");
+        assert!(script.contains("top: 300.0"), "{script}");
+        assert!(script.contains("behavior: \"instant\""), "{script}");
+        assert!(script.contains("return true;"), "{script}");
+        // Non-finite / negative offsets are sanitised to 0, never embedded raw.
+        let script = scroll_restore_script(f64::NAN, -40.0);
+        assert!(!script.contains("NaN"), "{script}");
+        assert!(script.contains("left: 0.0"), "{script}");
+        assert!(script.contains("top: 0.0"), "{script}");
+        assert!(!script.contains("-40"), "{script}");
+    }
+
+    #[test]
+    fn screenshot_bounds_reports_clean_no_page_and_unknown_tab_errors() {
+        let manager = BrowserManager::detached();
+        assert!(matches!(
+            manager.screenshot_bounds_in(None),
+            Err(BrowserToolError::NoPage)
+        ));
+        manager.open_tab(None).expect("open blank tab");
+        // A blank tab has no native webview yet.
+        assert!(matches!(
+            manager.screenshot_bounds_in(None),
+            Err(BrowserToolError::NoPage)
+        ));
+        // Unknown explicit ids stay clean InvalidInput errors.
+        let error = manager
+            .screenshot_bounds_in(Some("tab_nope"))
+            .expect_err("unknown tab");
+        assert!(matches!(error, BrowserToolError::InvalidInput(_)));
+        assert!(error.to_string().contains("Unknown browser tab"), "{error}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn full_page_capture_rejects_an_unbounded_height_before_touching_the_view() {
+        let manager = BrowserManager::detached();
+        let error = manager
+            .screenshot_full_page_in(
+                None,
+                crate::browser_screenshot::MAX_FULL_PAGE_HEIGHT_POINTS + 100.0,
+                None,
+                (0.0, 0.0),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect_err("height cap");
+        assert!(matches!(error, BrowserToolError::InvalidInput(_)));
+        assert_eq!(
+            error.to_string(),
+            crate::browser_screenshot::FULL_PAGE_TOO_TALL_ERROR
+        );
+        // NaN / zero heights are refused the same way.
+        for bad in [f64::NAN, 0.0, -10.0, f64::INFINITY] {
+            let error = manager
+                .screenshot_full_page_in(None, bad, None, (0.0, 0.0), Duration::from_secs(5))
+                .await
+                .expect_err("bad height");
+            assert!(matches!(error, BrowserToolError::InvalidInput(_)), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn full_page_and_clip_captures_fail_cleanly_without_a_page() {
+        let manager = BrowserManager::detached();
+        let clip = crate::browser_snapshot::SnapshotClip::new(0.0, 0.0, 10.0, 10.0);
+        let error = manager
+            .screenshot_clip_in(None, clip, None, Duration::from_secs(5))
+            .await
+            .expect_err("no page clip");
+        if cfg!(target_os = "macos") {
+            assert!(matches!(error, BrowserToolError::NoPage), "{error:?}");
+        } else {
+            assert!(error.to_string().contains("only available on macOS"));
+        }
+        let error = manager
+            .screenshot_full_page_in(None, 500.0, None, (0.0, 0.0), Duration::from_secs(5))
+            .await
+            .expect_err("no page full");
+        if cfg!(target_os = "macos") {
+            assert!(matches!(error, BrowserToolError::NoPage), "{error:?}");
+        } else {
+            assert!(error.to_string().contains("only available on macOS"));
+        }
     }
 }
