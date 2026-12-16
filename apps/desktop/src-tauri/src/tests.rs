@@ -11842,3 +11842,864 @@ async fn send_prompt_ipc_rejects_invalid_attachments_before_any_turn_starts() {
 
     provider.shutdown().await;
 }
+
+// ===== T36 rewind/fork tests =====
+
+// ---------------------------------------------------------------------------
+// T36 — Fork from message + rewind/restore point
+// ---------------------------------------------------------------------------
+
+/// Wait until the host-side permission mirror holds one prompt and return it.
+async fn wait_for_pending_permission(
+    runtime: &AppRuntime,
+) -> opencode_core::permission::PermissionRequest {
+    let deadline = Instant::now() + EVENT_TIMEOUT;
+    loop {
+        if let Some(request) = runtime.pending_permissions().await.into_iter().next() {
+            return request;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "permission prompt never reached the host mirror"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn test_message(session_id: Uuid, role: Role, parts: Vec<MessagePart>, created_at: i64) -> Message {
+    Message {
+        id: Uuid::new_v4(),
+        session_id,
+        role,
+        parts,
+        created_at,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_session_from_message_copies_the_turn_prefix_with_fresh_ids_and_leaves_the_source_untouched(
+) {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    let source = runtime.new_session().await.expect("source session");
+    let source_id = source.session.id;
+    runtime
+        .rename_session("Source thread")
+        .await
+        .expect("rename source");
+    let db_path = fixture
+        .paths
+        .data_dir
+        .join(opencode_tui::runtime::DB_FILENAME);
+    let repository =
+        opencode_storage::repository::SqliteRepository::open(&db_path).expect("open repo");
+
+    let m1 = test_message(
+        source_id,
+        Role::User,
+        vec![MessagePart::Text {
+            text: "first prompt".to_owned(),
+        }],
+        1_700_000_000_000,
+    );
+    let m2 = test_message(
+        source_id,
+        Role::Assistant,
+        vec![
+            MessagePart::Text {
+                text: "calling write".to_owned(),
+            },
+            MessagePart::ToolCall {
+                call_id: "call-1".to_owned(),
+                name: "write".to_owned(),
+                arguments: json!({"path": "a.txt"}),
+            },
+            MessagePart::Compaction {
+                summary: "summary one".to_owned(),
+                compacted_up_to_message_id: m1.id,
+            },
+        ],
+        1_700_000_001_000,
+    );
+    let m3 = test_message(
+        source_id,
+        Role::Tool,
+        vec![
+            MessagePart::ToolResult {
+                call_id: "call-1".to_owned(),
+                name: "write".to_owned(),
+                output: "ok".to_owned(),
+                is_error: false,
+                truncated: false,
+            },
+            MessagePart::Compaction {
+                summary: "summary two".to_owned(),
+                compacted_up_to_message_id: m1.id,
+            },
+        ],
+        1_700_000_002_000,
+    );
+    let m4 = test_message(
+        source_id,
+        Role::User,
+        vec![MessagePart::Text {
+            text: "second prompt".to_owned(),
+        }],
+        1_700_000_003_000,
+    );
+    let m5 = test_message(
+        source_id,
+        Role::Assistant,
+        vec![
+            MessagePart::Text {
+                text: "second answer".to_owned(),
+            },
+            MessagePart::Compaction {
+                summary: "summary three".to_owned(),
+                compacted_up_to_message_id: m1.id,
+            },
+        ],
+        1_700_000_004_000,
+    );
+    for message in [&m1, &m2, &m3, &m4, &m5] {
+        repository.append_message(message).expect("append source");
+    }
+    // A subagent child session (own message) must never leak into a fork.
+    let mut child_new = opencode_storage::repository::NewSession::new(
+        fixture.workspace.to_string_lossy(),
+        TEST_MODEL,
+    );
+    child_new.parent_id = Some(source_id);
+    let child = repository
+        .create_session(&child_new)
+        .expect("child session");
+    repository
+        .append_message(&test_message(
+            child.id,
+            Role::User,
+            vec![MessagePart::Text {
+                text: "subagent prompt".to_owned(),
+            }],
+            1,
+        ))
+        .expect("append child");
+    let source_before = repository.get_session(source_id).expect("get source");
+    let source_messages_before = repository.load_messages(source_id).expect("load source");
+    drop(repository);
+
+    // Selecting the assistant of turn one copies the whole first turn
+    // (user request, assistant tool call, tool result) with fresh ids.
+    let first_fork = runtime
+        .fork_session_from_message(&source_id.to_string(), &m2.id.to_string())
+        .await
+        .expect("fork from assistant message of turn one");
+    let first_fork_id = first_fork.session.as_ref().expect("fork session").id;
+    assert_ne!(first_fork_id, source_id);
+    assert_eq!(
+        first_fork.session.as_ref().map(|s| s.title.as_str()),
+        Some("Source thread (fork)"),
+        "fork keeps the existing `(fork)` naming style"
+    );
+    assert_eq!(first_fork.session.as_ref().and_then(|s| s.parent_id), None);
+    assert_eq!(first_fork.messages.len(), 3, "whole turn one is copied");
+    let first_fork_message_ids: Vec<Uuid> = first_fork
+        .messages
+        .iter()
+        .map(|message| message.id)
+        .collect();
+    assert!(first_fork_message_ids
+        .iter()
+        .all(|id| !source_messages_before.iter().any(|source| source.id == *id)));
+    assert_eq!(first_fork.messages[0].parts[0].kind(), "text");
+    assert!(first_fork
+        .messages
+        .iter()
+        .all(|message| !message.parts.iter().any(|part| matches!(
+            part,
+            MessagePart::Text { text } if text == "subagent prompt"
+        ))));
+    // Compaction pointers into the copied prefix are remapped to the new ids.
+    let copied_first_id = first_fork.messages[0].id;
+    match &first_fork.messages[1].parts[2] {
+        MessagePart::Compaction {
+            compacted_up_to_message_id,
+            ..
+        } => assert_eq!(*compacted_up_to_message_id, copied_first_id),
+        other => panic!("unexpected part: {other:?}"),
+    }
+    assert!(
+        matches!(&first_fork.messages[1].parts[1], MessagePart::ToolCall { call_id, .. } if call_id == "call-1"),
+        "tool call copied verbatim"
+    );
+    assert!(
+        matches!(&first_fork.messages[2].parts[0], MessagePart::ToolResult { call_id, .. } if call_id == "call-1"),
+        "tool result stays paired with its call"
+    );
+
+    // The source is untouched and its snapshots/children were not copied.
+    let repository =
+        opencode_storage::repository::SqliteRepository::open(&db_path).expect("reopen repo");
+    assert_eq!(
+        repository.get_session(source_id).expect("get source"),
+        source_before
+    );
+    assert_eq!(
+        repository.load_messages(source_id).expect("load source"),
+        source_messages_before
+    );
+    assert!(repository
+        .list_snapshots(first_fork_id)
+        .expect("fork snapshots")
+        .is_empty());
+
+    // Selecting the last assistant message forks the full two-turn transcript.
+    let full_fork = runtime
+        .fork_session_from_message(&source_id.to_string(), &m5.id.to_string())
+        .await
+        .expect("fork from last assistant message");
+    let full_fork_id = full_fork.session.as_ref().expect("fork session").id;
+    assert_eq!(full_fork.messages.len(), 5);
+    match &full_fork.messages[4].parts[1] {
+        MessagePart::Compaction {
+            compacted_up_to_message_id,
+            ..
+        } => assert_eq!(*compacted_up_to_message_id, full_fork.messages[0].id),
+        other => panic!("unexpected part: {other:?}"),
+    }
+    assert_eq!(
+        full_fork.session.as_ref().map(|s| s.title.as_str()),
+        Some("Source thread (fork)")
+    );
+
+    // A message from another session is refused even when the session exists,
+    // and the failed call creates no fork row.
+    let sessions_before_errors = repository.list_sessions().expect("list").len();
+    let foreign = runtime
+        .fork_session_from_message(&first_fork_id.to_string(), &m1.id.to_string())
+        .await
+        .expect_err("message of another session");
+    assert!(foreign.contains("was not found in session"), "{foreign}");
+    let unknown_message = runtime
+        .fork_session_from_message(&source_id.to_string(), &Uuid::new_v4().to_string())
+        .await
+        .expect_err("unknown message id");
+    assert!(
+        unknown_message.contains("was not found in session"),
+        "{unknown_message}"
+    );
+    let malformed_message = runtime
+        .fork_session_from_message(&source_id.to_string(), "not-a-uuid")
+        .await
+        .expect_err("malformed message id");
+    assert!(
+        malformed_message.contains("invalid message id"),
+        "{malformed_message}"
+    );
+    let malformed_session = runtime
+        .fork_session_from_message("not-a-uuid", &m1.id.to_string())
+        .await
+        .expect_err("malformed session id");
+    assert!(
+        malformed_session.contains("invalid session id"),
+        "{malformed_session}"
+    );
+    let unknown_session = runtime
+        .fork_session_from_message(&Uuid::new_v4().to_string(), &m1.id.to_string())
+        .await
+        .expect_err("unknown session id");
+    assert!(
+        unknown_session.contains("was not found"),
+        "{unknown_session}"
+    );
+    assert_eq!(
+        repository.list_sessions().expect("list").len(),
+        sessions_before_errors,
+        "failed forks leave no stray session rows"
+    );
+    // The last successful fork is active; the source is still unchanged.
+    let active = runtime.bootstrap().await.expect("bootstrap");
+    assert_eq!(active.session.as_ref().map(|s| s.id), Some(full_fork_id));
+    assert_eq!(
+        repository.get_session(source_id).expect("get source"),
+        source_before
+    );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rewind_session_to_message_restores_the_turn_start_snapshot_and_prunes_later_history() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(write_tool_turn("note.txt", "first\n")),
+        ScriptedTurn::new(text_turn("First done.")),
+        ScriptedTurn::new(write_tool_turn("note.txt", "second\n")),
+        ScriptedTurn::new(text_turn("Second done.")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    fixture.write_workspace_file("note.txt", "before\n");
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    let db_path = fixture
+        .paths
+        .data_dir
+        .join(opencode_tui::runtime::DB_FILENAME);
+    let repository =
+        opencode_storage::repository::SqliteRepository::open(&db_path).expect("open repo");
+
+    // Turn one: a real write tool call captures the pre-edit snapshot.
+    let accepted = runtime
+        .send_prompt("first edit")
+        .await
+        .expect("first prompt accepted");
+    let session_id = accepted.session_id;
+    let first_request = wait_for_pending_permission(&runtime).await;
+    assert!(runtime
+        .reply_permission(&first_request.id.to_string(), PermissionDecision::Allow)
+        .await
+        .expect("allow first edit"));
+    let after_first = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert_eq!(fixture.read_workspace_file("note.txt"), "first\n");
+    let messages_after_first = repository.load_messages(session_id).expect("load messages");
+    let first_user_id = messages_after_first[0].id;
+    let first_turn_len = messages_after_first.len();
+    let snapshots_after_first = repository
+        .list_snapshots(session_id)
+        .expect("snapshots after first turn");
+    assert_eq!(
+        snapshots_after_first.len(),
+        1,
+        "one pre-edit snapshot per write"
+    );
+
+    // Turn two: while it is waiting for permission the turn is busy. Fork and
+    // rewind must refuse with the clean copy and must change nothing.
+    runtime
+        .send_prompt("second edit")
+        .await
+        .expect("second prompt accepted");
+    let second_request = wait_for_pending_permission(&runtime).await;
+    // The second turn has already persisted its user prompt and the assistant
+    // tool-call row (with step metadata) while the write permission is pending.
+    let messages_during_second_turn = repository.load_messages(session_id).expect("load").len();
+    let snapshots_during_second_turn = repository.list_snapshots(session_id).expect("list").len();
+    assert!(messages_during_second_turn > first_turn_len);
+    let busy_fork = runtime
+        .fork_session_from_message(&session_id.to_string(), &first_user_id.to_string())
+        .await
+        .expect_err("fork while busy");
+    assert!(
+        busy_fork.contains("Turn is running. Stop it first, then fork."),
+        "{busy_fork}"
+    );
+    let busy_rewind = runtime
+        .rewind_session_to_message(&session_id.to_string(), &first_user_id.to_string())
+        .await
+        .expect_err("rewind while busy");
+    assert_eq!(busy_rewind, "Turn is running. Stop it first, then rewind.");
+    assert_eq!(
+        repository.load_messages(session_id).expect("load").len(),
+        messages_during_second_turn,
+        "busy refusal must not truncate the transcript"
+    );
+    assert_eq!(
+        repository.list_snapshots(session_id).expect("list").len(),
+        snapshots_during_second_turn,
+        "busy refusal must not prune snapshots"
+    );
+    assert_eq!(
+        runtime.list_sessions().await.expect("list sessions").len(),
+        1,
+        "busy refusal must not create a fork"
+    );
+    assert_eq!(fixture.read_workspace_file("note.txt"), "first\n");
+    assert!(runtime
+        .reply_permission(&second_request.id.to_string(), PermissionDecision::Allow)
+        .await
+        .expect("allow second edit"));
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert_eq!(fixture.read_workspace_file("note.txt"), "second\n");
+
+    let messages_after_second = repository.load_messages(session_id).expect("load");
+    let second_user_index = messages_after_second
+        .iter()
+        .position(|message| {
+            message.role == Role::User
+                && message
+                    .parts
+                    .iter()
+                    .any(|part| matches!(part, MessagePart::Text { text } if text == "second edit"))
+        })
+        .expect("second user prompt persisted");
+    assert_eq!(
+        second_user_index, first_turn_len,
+        "the second turn starts right after the first turn"
+    );
+    let last_message = messages_after_second.last().expect("last message").clone();
+    assert_eq!(last_message.role, Role::Assistant);
+    assert_eq!(
+        repository.list_snapshots(session_id).expect("list").len(),
+        2
+    );
+    let session_before_rewind = repository
+        .get_session(session_id)
+        .expect("get")
+        .expect("session exists");
+    let title_before_rewind = after_first
+        .session
+        .as_ref()
+        .map(|session| session.title.clone())
+        .unwrap_or_default();
+    let active_title_before = runtime
+        .list_sessions()
+        .await
+        .expect("list")
+        .into_iter()
+        .find(|session| session.id == session_id)
+        .map(|session| session.title)
+        .unwrap_or_default();
+
+    // Rewind by selecting the assistant reply of turn two: the backend resolves
+    // it to the turn boundary, removes the whole turn, restores the pre-edit
+    // snapshot of its first edit and prunes only the removed span's snapshots.
+    let rewound = runtime
+        .rewind_session_to_message(&session_id.to_string(), &last_message.id.to_string())
+        .await
+        .expect("rewind to assistant message of second turn");
+    assert_eq!(rewound.session.as_ref().map(|s| s.id), Some(session_id));
+    assert_eq!(
+        rewound.messages.len(),
+        second_user_index,
+        "the selected turn and later messages are removed"
+    );
+    assert_eq!(
+        fixture.read_workspace_file("note.txt"),
+        "first\n",
+        "workspace restored to the state at the start of the removed turn"
+    );
+    assert_eq!(
+        repository
+            .load_messages(session_id)
+            .expect("load after rewind")
+            .len(),
+        second_user_index
+    );
+    let snapshots_after_rewind = repository.list_snapshots(session_id).expect("snapshots");
+    assert_eq!(snapshots_after_rewind.len(), 1);
+    assert_eq!(snapshots_after_rewind[0].id, snapshots_after_first[0].id);
+    let session_after_rewind = repository
+        .get_session(session_id)
+        .expect("get")
+        .expect("session exists");
+    assert_eq!(
+        session_after_rewind.title, session_before_rewind.title,
+        "rewind keeps the session title"
+    );
+    assert_eq!(
+        session_after_rewind.mode, session_before_rewind.mode,
+        "rewind keeps the mode"
+    );
+    assert!(session_after_rewind.updated_at > session_before_rewind.updated_at);
+    assert_eq!(
+        rewound.session.as_ref().map(|s| s.updated_at),
+        Some(session_after_rewind.updated_at)
+    );
+    let _ = (title_before_rewind, active_title_before);
+
+    // Review now reflects the rewound state: baseline = the remaining first
+    // snapshot, worktree = "first\n" (the second edit is gone).
+    let review = runtime
+        .review_session(None)
+        .await
+        .expect("review after rewind");
+    assert_eq!(review.session_id, session_id);
+    let paths: Vec<&str> = review.files.iter().map(|file| file.path.as_str()).collect();
+    assert_eq!(paths, vec!["note.txt"]);
+    assert!(review.files[0].diff.contains("+first"));
+    assert!(!review.files[0].diff.contains("+second"));
+
+    // Forking the remaining turn creates a new active session; rewinding the
+    // now-inactive original is refused instead of restoring the shared
+    // workspace underneath the fork.
+    let fork = runtime
+        .fork_session_from_message(&session_id.to_string(), &first_user_id.to_string())
+        .await
+        .expect("fork the remaining turn");
+    let fork_id = fork.session.as_ref().expect("fork session").id;
+    assert_ne!(fork_id, session_id);
+    assert_eq!(fork.messages.len(), second_user_index);
+    let not_active = runtime
+        .rewind_session_to_message(&session_id.to_string(), &first_user_id.to_string())
+        .await
+        .expect_err("rewind of an inactive session");
+    assert!(
+        not_active.contains("is not the active session"),
+        "{not_active}"
+    );
+    assert_eq!(
+        repository.load_messages(session_id).expect("load").len(),
+        second_user_index,
+        "refused inactive-session rewind changes nothing"
+    );
+    runtime
+        .open_session_anywhere(&session_id.to_string())
+        .await
+        .expect("reactivate the original session");
+
+    // Rewind to the first turn's user request: the whole transcript and all
+    // snapshots go; the workspace returns to the state before the first edit.
+    let cleared = runtime
+        .rewind_session_to_message(&session_id.to_string(), &first_user_id.to_string())
+        .await
+        .expect("rewind to first turn");
+    assert!(cleared.messages.is_empty());
+    assert_eq!(fixture.read_workspace_file("note.txt"), "before\n");
+    assert!(repository
+        .list_snapshots(session_id)
+        .expect("snapshots")
+        .is_empty());
+    let empty_review = runtime
+        .review_session(None)
+        .await
+        .expect("review after full rewind");
+    assert!(
+        empty_review.files.is_empty(),
+        "no snapshots remain, so review is empty instead of showing removed edits"
+    );
+    assert!(
+        !fixture.workspace.join(".git").exists(),
+        "rewind must never create or touch the workspace .git"
+    );
+
+    // Malformed / unknown targets are clean errors.
+    let malformed_message = runtime
+        .rewind_session_to_message(&session_id.to_string(), "not-a-uuid")
+        .await
+        .expect_err("malformed message id");
+    assert!(
+        malformed_message.contains("invalid message id"),
+        "{malformed_message}"
+    );
+    let malformed_session = runtime
+        .rewind_session_to_message("not-a-uuid", &first_user_id.to_string())
+        .await
+        .expect_err("malformed session id");
+    assert!(
+        malformed_session.contains("invalid session id"),
+        "{malformed_session}"
+    );
+    let unknown_message = runtime
+        .rewind_session_to_message(&session_id.to_string(), &Uuid::new_v4().to_string())
+        .await
+        .expect_err("unknown message id");
+    assert!(
+        unknown_message.contains("was not found in the active session"),
+        "{unknown_message}"
+    );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rewind_restore_failure_leaves_the_transcript_snapshots_and_session_untouched() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    let session = runtime.new_session().await.expect("session");
+    runtime
+        .rename_session("Broken snapshot")
+        .await
+        .expect("rename");
+    let session_id = session.session.id;
+    let db_path = fixture
+        .paths
+        .data_dir
+        .join(opencode_tui::runtime::DB_FILENAME);
+    let repository =
+        opencode_storage::repository::SqliteRepository::open(&db_path).expect("open repo");
+    let user = test_message(
+        session_id,
+        Role::User,
+        vec![MessagePart::Text {
+            text: "first prompt".to_owned(),
+        }],
+        10,
+    );
+    let assistant = test_message(
+        session_id,
+        Role::Assistant,
+        vec![MessagePart::Text {
+            text: "first answer".to_owned(),
+        }],
+        11,
+    );
+    repository.append_message(&user).expect("append user");
+    repository
+        .append_message(&assistant)
+        .expect("append assistant");
+    // A snapshot row whose Git tree cannot be read: restoring it fails before
+    // any transcript row is touched.
+    let broken_snapshot = opencode_core::SnapshotRecord {
+        id: Uuid::new_v4(),
+        session_id,
+        message_id: assistant.id,
+        git_tree_oid: "not-a-real-tree-oid".to_owned(),
+        files: vec!["note.txt".to_owned()],
+        created_at: 12,
+    };
+    repository
+        .insert_snapshot(&broken_snapshot)
+        .expect("insert broken snapshot");
+    let messages_before = repository.load_messages(session_id).expect("load");
+    let session_before = repository.get_session(session_id).expect("get");
+
+    let error = runtime
+        .rewind_session_to_message(&session_id.to_string(), &user.id.to_string())
+        .await
+        .expect_err("broken snapshot restore must fail the rewind");
+    assert!(
+        error.contains("Could not restore the workspace snapshot; the transcript was not changed"),
+        "{error}"
+    );
+    assert_eq!(
+        repository
+            .load_messages(session_id)
+            .expect("load after failure"),
+        messages_before,
+        "a failed restore must not truncate messages"
+    );
+    assert_eq!(
+        repository.list_snapshots(session_id).expect("snapshots"),
+        vec![broken_snapshot],
+        "a failed restore must not prune snapshot rows"
+    );
+    assert_eq!(
+        repository.get_session(session_id).expect("get"),
+        session_before,
+        "a failed restore must not bump updated_at"
+    );
+    // The runtime is usable afterwards (no stuck transition/busy flag).
+    let usable = runtime
+        .bootstrap()
+        .await
+        .expect("bootstrap after failed rewind");
+    assert!(!usable.busy);
+    assert_eq!(usable.session.as_ref().map(|s| s.id), Some(session_id));
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_from_message_and_rewind_ipc_commands_are_registered_with_the_documented_wire_shape() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    fixture.write_workspace_file("ipc.txt", "before ipc\n");
+
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .expect("build mock Tauri application");
+    let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
+    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    app.manage(Arc::clone(&runtime));
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("create mock webview");
+
+    let created = invoke_ipc(&webview, "new_session", json!({})).expect("new session");
+    let source_id = created["session"]["id"]
+        .as_str()
+        .expect("source id")
+        .to_owned();
+    invoke_ipc(&webview, "rename_session", json!({"title": "IPC rewind"})).expect("rename source");
+    let db_path = fixture
+        .paths
+        .data_dir
+        .join(opencode_tui::runtime::DB_FILENAME);
+    let repository =
+        opencode_storage::repository::SqliteRepository::open(&db_path).expect("open repo");
+    let source_uuid = Uuid::parse_str(&source_id).expect("uuid");
+    let m1 = test_message(
+        source_uuid,
+        Role::User,
+        vec![MessagePart::Text {
+            text: "first ipc prompt".to_owned(),
+        }],
+        1_700_000_000_000,
+    );
+    let m2 = test_message(
+        source_uuid,
+        Role::Assistant,
+        vec![MessagePart::Text {
+            text: "first ipc answer".to_owned(),
+        }],
+        1_700_000_001_000,
+    );
+    let m3 = test_message(
+        source_uuid,
+        Role::User,
+        vec![MessagePart::Text {
+            text: "second ipc prompt".to_owned(),
+        }],
+        1_700_000_002_000,
+    );
+    let m4 = test_message(
+        source_uuid,
+        Role::Assistant,
+        vec![MessagePart::Text {
+            text: "second ipc answer".to_owned(),
+        }],
+        1_700_000_003_000,
+    );
+    for message in [&m1, &m2, &m3, &m4] {
+        repository.append_message(message).expect("append source");
+    }
+
+    // Pre-edit snapshot for m4: the workspace has "before ipc\n" and the edit
+    // below writes "after ipc\n".
+    {
+        use opencode_core::SnapshotManager;
+        let manager = opencode_storage::snapshots::GitSnapshotManager::new(
+            fixture.workspace.clone(),
+            fixture.state_root.clone(),
+            db_path.clone(),
+        )
+        .expect("snapshot manager");
+        let snapshot = manager
+            .snapshot(source_uuid, m4.id, &[fixture.workspace.join("ipc.txt")])
+            .await
+            .expect("pre-edit snapshot");
+        assert_eq!(snapshot.files, vec!["ipc.txt".to_owned()]);
+    }
+    std::fs::write(fixture.workspace.join("ipc.txt"), "after ipc\n").expect("edit file");
+    drop(repository);
+
+    // `fork_session_from_message` takes camelCase `{ sessionId, messageId }`
+    // and resolves with a ready snapshot whose active session is the fork.
+    let forked = invoke_ipc(
+        &webview,
+        "fork_session_from_message",
+        json!({"sessionId": source_id, "messageId": m2.id.to_string()}),
+    )
+    .expect("fork_session_from_message IPC ok");
+    let fork_id = forked["session"]["id"]
+        .as_str()
+        .expect("fork id")
+        .to_owned();
+    assert_ne!(fork_id, source_id);
+    assert_eq!(forked["session"]["title"], "IPC rewind (fork)");
+    assert_eq!(forked["session"]["parent_id"], Value::Null);
+    assert_eq!(forked["messages"].as_array().map(Vec::len), Some(2));
+    assert_eq!(
+        forked["messages"][0]["parts"][0]["text"],
+        "first ipc prompt"
+    );
+    assert_eq!(
+        forked["messages"][1]["parts"][0]["text"],
+        "first ipc answer"
+    );
+    assert_eq!(forked["sessions"].as_array().map(Vec::len), Some(2));
+
+    // `rewind_session_to_message` on the active fork removes the selected turn.
+    let copied_last_id = forked["messages"][1]["id"]
+        .as_str()
+        .expect("copied message id")
+        .to_owned();
+    let rewound_fork = invoke_ipc(
+        &webview,
+        "rewind_session_to_message",
+        json!({"sessionId": fork_id, "messageId": copied_last_id}),
+    )
+    .expect("rewind_session_to_message on fork IPC ok");
+    assert_eq!(rewound_fork["session"]["id"], fork_id.as_str());
+    assert_eq!(rewound_fork["messages"].as_array().map(Vec::len), Some(0));
+    assert_eq!(rewound_fork["sessions"].as_array().map(Vec::len), Some(2));
+
+    // Reactivate the source and rewind its second turn over IPC: the real
+    // snapshot restores the file and the removed span's rows are pruned.
+    invoke_ipc(
+        &webview,
+        "open_session_anywhere",
+        json!({"sessionId": source_id}),
+    )
+    .expect("reactivate source over IPC");
+    let rewound = invoke_ipc(
+        &webview,
+        "rewind_session_to_message",
+        json!({"sessionId": source_id, "messageId": m4.id.to_string()}),
+    )
+    .expect("rewind_session_to_message IPC ok");
+    assert_eq!(rewound["session"]["id"], source_id.as_str());
+    assert_eq!(rewound["messages"].as_array().map(Vec::len), Some(2));
+    assert_eq!(
+        rewound["messages"][1]["parts"][0]["text"],
+        "first ipc answer"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace.join("ipc.txt")).expect("read ipc file"),
+        "before ipc\n",
+        "the pre-edit snapshot is restored to the turn start"
+    );
+    let repository =
+        opencode_storage::repository::SqliteRepository::open(&db_path).expect("reopen repo");
+    assert!(
+        repository
+            .list_snapshots(source_uuid)
+            .expect("snapshots after IPC rewind")
+            .is_empty(),
+        "the removed turn's snapshot row is pruned"
+    );
+
+    // Malformed / foreign / missing arguments are clean IPC errors.
+    let malformed_message = invoke_ipc(
+        &webview,
+        "fork_session_from_message",
+        json!({"sessionId": source_id, "messageId": "nope"}),
+    )
+    .expect_err("malformed message id over IPC");
+    assert!(
+        malformed_message
+            .as_str()
+            .unwrap_or_default()
+            .contains("invalid message id"),
+        "{malformed_message}"
+    );
+    let foreign = invoke_ipc(
+        &webview,
+        "fork_session_from_message",
+        json!({"sessionId": fork_id, "messageId": m1.id.to_string()}),
+    )
+    .expect_err("foreign message over IPC");
+    assert!(
+        foreign
+            .as_str()
+            .unwrap_or_default()
+            .contains("was not found in session"),
+        "{foreign}"
+    );
+    let missing = invoke_ipc(
+        &webview,
+        "rewind_session_to_message",
+        json!({"sessionId": source_id}),
+    )
+    .expect_err("missing messageId over IPC");
+    assert!(missing.is_string() || missing.is_object());
+    let malformed_session = invoke_ipc(
+        &webview,
+        "rewind_session_to_message",
+        json!({"sessionId": "nope", "messageId": m1.id.to_string()}),
+    )
+    .expect_err("malformed session id over IPC");
+    assert!(
+        malformed_session
+            .as_str()
+            .unwrap_or_default()
+            .contains("invalid session id"),
+        "{malformed_session}"
+    );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}

@@ -291,10 +291,13 @@ export function ContextMenu({
   }, [computeStyle]);
 
   // Keep focus inside the menu when items change (Paste disables after the
-  // async clipboard read) and when the menu first mounts.
+  // async clipboard read) and when the menu first mounts. The menu starts
+  // `visibility: hidden` until the layout effect has measured/placed it, and a
+  // hidden element cannot take focus: wait for the visible placement so
+  // keyboard users land on the first item as soon as the menu opens (T36 QA).
   useEffect(() => {
     const menu = menuRef.current;
-    if (!menu) return;
+    if (!menu || position.visibility === 'hidden') return;
     const active = document.activeElement;
     const activeDisabled =
       active instanceof HTMLButtonElement && active.disabled && menu.contains(active);
@@ -302,7 +305,7 @@ export function ContextMenu({
     const first = enabledItems()[0];
     if (first) first.focus({ preventScroll: true });
     else menu.focus({ preventScroll: true });
-  }, [request, enabledItems]);
+  }, [request, enabledItems, position]);
 
   const restoreFocus = useCallback(() => {
     const anchor = request.anchor;

@@ -18,8 +18,10 @@ import {
   ChevronRight,
   Code,
   Copy,
+  GitFork,
   ImageOff,
   Minimize2,
+  RotateCcw,
   SquareCheckBig,
   TextSelect,
   X,
@@ -29,6 +31,7 @@ import { imageAltText, imageDataUrl } from '../lib/attachments';
 import { copyToClipboard } from '../lib/clipboard';
 import { messageMenuSections } from '../lib/contextMenu';
 import { composerFallback, findCodeBlockText, selectElementText } from '../lib/fieldEdit';
+import { turnAnchorMessageId, turnAssistantAnchorMessageId } from '../lib/messageHistory';
 import type { TurnView } from '../lib/ledger';
 import { turnCopyText, turnFeed } from '../lib/ledger';
 import { emitToast } from '../lib/toastBus';
@@ -45,6 +48,8 @@ const MESSAGE_MENU_ICONS: Record<string, ContextMenuIcon> = {
   'copy-selection': TextSelect,
   'copy-code': Code,
   'select-all': SquareCheckBig,
+  'fork-message': GitFork,
+  'rewind-message': RotateCcw,
 };
 
 type CopyState = 'idle' | 'copied' | 'failed';
@@ -203,10 +208,16 @@ function TurnCardImpl({
   turn,
   selectedCallId,
   onSelectTool,
+  onForkHere,
+  onRewindHere,
 }: {
   turn: TurnView;
   selectedCallId: string | null;
   onSelectTool: (callId: string) => void;
+  /** T36: fork the conversation through the end of this turn into a new session. */
+  onForkHere: (messageId: string) => void;
+  /** T36: ask to rewind to the start of this turn (opens the confirm modal). */
+  onRewindHere: (messageId: string) => void;
 }) {
   const feed = useMemo(() => turnFeed(turn), [turn]);
   const streaming = turn.status === 'streaming';
@@ -283,7 +294,21 @@ function TurnCardImpl({
     const selectionText = window.getSelection()?.toString() ?? '';
     const codeText = findCodeBlockText(target);
     const hasContent = (event.currentTarget.textContent ?? '').trim().length > 0;
-    const specs = messageMenuSections({ messageText, selectionText, codeText, hasContent });
+    // T36: the history anchor is the selected message itself. The backend
+    // resolves either the user request or an assistant row to the same turn
+    // boundary (the whole turn), so Fork from here / Rewind to here… agree no
+    // matter which bubble was right-clicked. Unsaved optimistic turns have no
+    // anchor and keep the entries disabled.
+    const anchorMessageId = isRequest
+      ? turnAnchorMessageId(turn)
+      : turnAssistantAnchorMessageId(turn);
+    const specs = messageMenuSections({
+      messageText,
+      selectionText,
+      codeText,
+      hasContent,
+      history: { messageId: anchorMessageId },
+    });
     if (specs.length === 0) return;
     event.preventDefault();
     event.stopPropagation();
@@ -313,6 +338,16 @@ function TurnCardImpl({
           selectElementText(scope);
         },
       },
+      'fork-message': {
+        onSelect: () => {
+          if (anchorMessageId !== null) onForkHere(anchorMessageId);
+        },
+      },
+      'rewind-message': {
+        onSelect: () => {
+          if (anchorMessageId !== null) onRewindHere(anchorMessageId);
+        },
+      },
     });
     showContextMenu({
       x: Math.round(event.clientX),
@@ -320,8 +355,8 @@ function TurnCardImpl({
       label: isRequest ? 'User message actions' : 'Assistant message actions',
       menuId: 'message-context-menu',
       testId: 'context-menu-message',
-      width: 224,
-      estimatedHeight: 184,
+      width: 244,
+      estimatedHeight: 264,
       anchor: event.currentTarget,
       fallbackFocus: composerFallback(),
       sections,

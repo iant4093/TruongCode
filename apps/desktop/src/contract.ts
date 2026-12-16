@@ -1031,6 +1031,35 @@ export function forkSession(sessionId?: string | null): Promise<WorkspaceSnapsho
 }
 
 /**
+ * T36: fork the transcript through the end of the turn that contains
+ * `messageId` into a new top-level session and open it. `sessionId` selects
+ * the source session in the current workspace. The host copies the prefix
+ * with fresh message ids (the source is untouched), makes the fork active and
+ * resolves with a ready snapshot. Refused cleanly while a turn is running.
+ */
+export function forkSessionFromMessage(
+  sessionId: string,
+  messageId: string,
+): Promise<WorkspaceSnapshot> {
+  return invoke<WorkspaceSnapshot>('fork_session_from_message', { sessionId, messageId });
+}
+
+/**
+ * T36: rewind the active session to the start of the turn that contains
+ * `messageId` — removes that turn and every later message, restores the
+ * workspace to the matching pre-edit snapshot and prunes the removed span's
+ * snapshot rows. The host refuses while a turn is running, for a non-active
+ * session and for unknown/foreign messages; resolves with the refreshed
+ * snapshot carrying the truncated transcript.
+ */
+export function rewindSessionToMessage(
+  sessionId: string,
+  messageId: string,
+): Promise<WorkspaceSnapshot> {
+  return invoke<WorkspaceSnapshot>('rewind_session_to_message', { sessionId, messageId });
+}
+
+/**
  * Delete a session in the current workspace (T6.2). The host cancels and
  * awaits a busy turn when deleting the active session, then activates the
  * newest remaining top-level session, or clears to the clean new-thread state

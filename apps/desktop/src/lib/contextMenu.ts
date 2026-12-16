@@ -339,6 +339,16 @@ export function tabMenuSections(options: TabMenuOptions): MenuSectionSpec[] {
   ];
 }
 
+export interface MessageHistoryMenuOptions {
+  /**
+   * Persisted message id (the turn's user request or first assistant row) that
+   * Fork from here / Rewind to here… operate on. `null` while the turn is an
+   * unsaved optimistic/streaming entry: both entries stay visible but disabled
+   * with an honest explanation instead of pretending to work.
+   */
+  messageId: string | null;
+}
+
 export interface MessageMenuOptions {
   /** Plain text of the right-clicked message (request text or assistant prose). */
   messageText: string;
@@ -348,18 +358,24 @@ export interface MessageMenuOptions {
   codeText: string;
   /** True when the message has any selectable text at all. */
   hasContent: boolean;
+  /** T36: when present, appends the Fork from here / Rewind to here… actions. */
+  history?: MessageHistoryMenuOptions;
 }
 
 /**
  * Transcript message menu: Copy message (plain text), Copy selection when a
- * selection exists, Copy code when right-clicking a code block, and Select all
- * (the message's text). Returns [] when there is nothing real to offer.
+ * selection exists, Copy code when right-clicking a code block, Select all
+ * (the message's text), and — when `history` is provided — T36's Fork from
+ * here / Rewind to here… actions. Returns [] when there is nothing real to
+ * offer.
  */
 export function messageMenuSections(options: MessageMenuOptions): MenuSectionSpec[] {
   const message = options.messageText.trim().length > 0;
   const selection = options.selectionText.length > 0;
   const code = options.codeText.trim().length > 0;
-  if (!options.hasContent && !selection && !code) return [];
+  const anchor = options.history?.messageId ?? null;
+  const historyAvailable = anchor !== null && anchor.trim().length > 0;
+  if (!options.hasContent && !selection && !code && !historyAvailable) return [];
   const copy: MenuItemSpec[] = [];
   if (options.hasContent || message) {
     copy.push({
@@ -395,6 +411,32 @@ export function messageMenuSections(options: MessageMenuOptions): MenuSectionSpe
           label: 'Select all',
           description: 'Select this message’s text',
           enabled: true,
+        },
+      ]),
+    );
+  }
+  if (options.history !== undefined) {
+    // T36 history actions sit last, separated from the copy actions. Rewind is
+    // destructive and stays enabled only for a persisted message; the confirm
+    // modal and the backend enforce the busy refusal.
+    sections.push(
+      section('history', [
+        {
+          id: 'fork-message',
+          label: 'Fork from here',
+          description: historyAvailable
+            ? 'Copy this conversation into a new session'
+            : 'Available once this message is saved',
+          enabled: historyAvailable,
+        },
+        {
+          id: 'rewind-message',
+          label: 'Rewind to here…',
+          description: historyAvailable
+            ? 'Remove this turn and later messages, restoring files'
+            : 'Available once this message is saved',
+          enabled: historyAvailable,
+          danger: true,
         },
       ]),
     );
