@@ -70,7 +70,9 @@ use uuid::Uuid;
 use crate::browser_diag::{
     console_read_script, network_read_script, parse_console_diagnostics, parse_network_diagnostics,
     ConsoleDiagnostics, ConsoleQuery, NetworkDiagnostics, NetworkQuery, DIAGNOSTICS_INIT_SCRIPT,
+    MAX_NETWORK_ENTRIES,
 };
+use crate::browser_har::{har_json, write_har_file};
 
 /// Tauri event carrying every [`BrowserState`] change (tabs + active page) to
 /// the main webview. Deduplicated: identical consecutive states emit once.
@@ -2212,10 +2214,13 @@ pub async fn browser_console(
         .map_err(diagnostics_command_error)
 }
 
-/// T76: read (or clear) the active tab's bounded network diagnostics for the
-/// Browser dock. `clear: true` empties the network ring buffer; `limit` is
+/// T76/T88: read (or clear) the active tab's bounded network diagnostics for
+/// the Browser dock. `clear: true` empties the network ring buffer; `limit` is
 /// 1..=250 (default 100); `failedOnly: true` keeps only settled failed requests
-/// (network error/timeout or non-2xx), never pending ones.
+/// (network error/timeout or non-2xx), never pending ones. `includeBodies: true`
+/// opts into the sanitized, redacted, bounded response-body snippet fields
+/// (default false — the T76 payload shape is unchanged); `maxBodyChars` caps
+/// each snippet at 1..=2000 chars (default 2000).
 #[tauri::command]
 pub async fn browser_network(
     manager: State<'_, Arc<BrowserManager>>,
@@ -2223,12 +2228,68 @@ pub async fn browser_network(
     clear: Option<bool>,
     limit: Option<i64>,
     failed_only: Option<bool>,
+    include_bodies: Option<bool>,
+    max_body_chars: Option<i64>,
 ) -> Result<NetworkDiagnostics, String> {
-    let query = NetworkQuery::new(clear, limit, failed_only)?;
+    let query = NetworkQuery::new(clear, limit, failed_only, include_bodies, max_body_chars)?;
     manager
         .network_diagnostics_in(tab_id.as_deref(), &query)
         .await
         .map_err(diagnostics_command_error)
+}
+
+/// T88: the full-ring network query used for HAR exports: all 250 entries,
+/// no failed-only filter, body snippets included (already host-redacted and
+/// bounded by the diagnostics parser).
+fn har_network_query() -> Result<NetworkQuery, String> {
+    NetworkQuery::new(
+        Some(false),
+        Some(MAX_NETWORK_ENTRIES as i64),
+        Some(false),
+        Some(true),
+        None,
+    )
+}
+
+/// T88: materialize a deterministic HAR 1.2 document for the active tab's
+/// captured network requests (optional `tabId`). Entries include the current
+/// ring (up to 250), body snippets only where captured, and failed requests
+/// with `status: 0` + `_error`; no request headers/cookies/bodies and only a
+/// re-validated `content-type` response header are exported. Used by
+/// **Copy HAR**; the same JSON is written by [`export_browser_har`].
+#[tauri::command]
+pub async fn browser_har(
+    manager: State<'_, Arc<BrowserManager>>,
+    tab_id: Option<String>,
+) -> Result<String, String> {
+    let query = har_network_query()?;
+    let diag = manager
+        .network_diagnostics_in(tab_id.as_deref(), &query)
+        .await
+        .map_err(diagnostics_command_error)?;
+    har_json(&diag, env!("CARGO_PKG_VERSION"))
+}
+
+/// T88: build the current tab's HAR 1.2 document and atomically write it to
+/// the `.har` path chosen in the native save dialog. The path must be
+/// absolute, name a file (`.har` appended when omitted; other extensions
+/// rejected) and live in an existing directory; the payload is validated as
+/// HAR 1.2, size-capped and written through a same-directory temp file +
+/// fsync + rename. Resolves with the final absolute path.
+#[tauri::command]
+pub async fn export_browser_har(
+    manager: State<'_, Arc<BrowserManager>>,
+    path: String,
+    tab_id: Option<String>,
+) -> Result<String, String> {
+    let query = har_network_query()?;
+    let diag = manager
+        .network_diagnostics_in(tab_id.as_deref(), &query)
+        .await
+        .map_err(diagnostics_command_error)?;
+    let json = har_json(&diag, env!("CARGO_PKG_VERSION"))?;
+    let saved = write_har_file(&path, &json)?;
+    Ok(saved.to_string_lossy().into_owned())
 }
 
 /// T76: command-facing diagnostics error text. No page is a calm "open a page
@@ -3659,7 +3720,8 @@ mod tests {
     async fn diagnostics_bridge_requires_a_page_and_valid_tab_ids() {
         let manager = BrowserManager::detached();
         let console = ConsoleQuery::new(None, None, None).expect("valid console query");
-        let network = NetworkQuery::new(None, Some(5), Some(true)).expect("valid network query");
+        let network =
+            NetworkQuery::new(None, Some(5), Some(true), None, None).expect("valid network query");
         // No tabs / no page: clean typed NoPage for both streams.
         assert!(matches!(
             manager.console_diagnostics_in(None, &console).await,

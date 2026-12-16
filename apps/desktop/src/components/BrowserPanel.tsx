@@ -50,6 +50,8 @@ import {
 import {
   EMPTY_BROWSER_STATE,
   browserBack,
+  buildBrowserHar,
+  exportBrowserHar,
   browserFind,
   browserForward,
   browserReload,
@@ -65,6 +67,7 @@ import {
   navigateBrowser,
   openBrowserExternal,
   openBrowserTab,
+  pickBrowserHarPath,
   readBrowserSelection,
   readBrowserConsole,
   readBrowserNetwork,
@@ -94,7 +97,17 @@ import {
 } from '../lib/browser';
 import type { QuoteDraft } from '../lib/messageQuotes';
 import { isTauri } from '../lib/tauri';
+import { copyToClipboard } from '../lib/clipboard';
 import { diagnosticsErrorCount } from '../lib/browserDiagnostics';
+import {
+  HAR_COPIED_NOTICE,
+  HAR_COPY_FAILED_NOTICE,
+  HAR_EMPTY_NOTICE,
+  harCopyErrorNotice,
+  harExportErrorNotice,
+  harExportFilename,
+  harExportSavedNotice,
+} from '../lib/browserHar';
 import {
   BrowserDiagnostics,
   type BrowserDiagnosticsTab,
@@ -132,6 +145,8 @@ export function BrowserPanel({ open, active, onQuote, onClose }: BrowserPanelPro
   const [networkData, setNetworkData] = useState<BrowserNetworkDiagnostics | null>(null);
   const [diagLoading, setDiagLoading] = useState(false);
   const [diagError, setDiagError] = useState('');
+  // T88: HAR export/copy (build + save dialog / clipboard) is in flight.
+  const [harBusy, setHarBusy] = useState(false);
 
   const browserRef = useRef<BrowserState>(EMPTY_BROWSER_STATE);
   const autoOpenRef = useRef(false);
@@ -147,6 +162,7 @@ export function BrowserPanel({ open, active, onQuote, onClose }: BrowserPanelPro
   // or a newer request (the in-flight token also prevents overlapping polls).
   const diagSeqRef = useRef(0);
   const diagBusySeqRef = useRef(0);
+  const harBusyRef = useRef(false);
   const editingRef = useRef(false);
   const activeRef = useRef(active);
   const domBlockedRef = useRef(false);
@@ -290,7 +306,9 @@ export function BrowserPanel({ open, active, onQuote, onClose }: BrowserPanelPro
     try {
       const [nextConsole, nextNetwork] = await Promise.all([
         readBrowserConsole({ limit: 400 }),
-        readBrowserNetwork({ limit: 250 }),
+        // T88: the sheet opts into bounded, redacted body snippets so rows can
+        // expand them and content types show; tools keep the default (none).
+        readBrowserNetwork({ limit: 250, includeBodies: true }),
       ]);
       if (diagSeqRef.current !== seq) return;
       if (browserRef.current.active_tab_id !== activeId) return;
@@ -334,6 +352,58 @@ export function BrowserPanel({ open, active, onQuote, onClose }: BrowserPanelPro
       }
     }
   }, []);
+
+  // T88: Export HAR — native save dialog, then the host builds HAR 1.2 from
+  // the live ring (redacted/bounded) and atomically writes the chosen `.har`
+  // path. The button is disabled when no requests exist; a stale/programmatic
+  // call still shows the clean empty notice. Inline status notice (the sheet
+  // sits below the native page, so a toast overlay would hide the page).
+  async function handleExportHar() {
+    if (!isTauri() || harBusyRef.current) return;
+    const current = browserRef.current;
+    if (!current.page_open || (networkData?.total ?? 0) === 0) {
+      setNotice(HAR_EMPTY_NOTICE);
+      return;
+    }
+    harBusyRef.current = true;
+    setHarBusy(true);
+    try {
+      const selected = await pickBrowserHarPath(
+        harExportFilename(current.title || current.url),
+      );
+      if (selected === null) return;
+      const saved = await exportBrowserHar(selected, current.active_tab_id);
+      setNotice(harExportSavedNotice(saved));
+    } catch (reason: unknown) {
+      setNotice(harExportErrorNotice(describeBrowserError(reason)));
+    } finally {
+      harBusyRef.current = false;
+      setHarBusy(false);
+    }
+  }
+
+  // T88: Copy HAR — host builds the same deterministic HAR 1.2 JSON, then the
+  // shared clipboard helper copies it (navigator clipboard + textarea fallback).
+  async function handleCopyHar() {
+    if (!isTauri() || harBusyRef.current) return;
+    const current = browserRef.current;
+    if (!current.page_open || (networkData?.total ?? 0) === 0) {
+      setNotice(HAR_EMPTY_NOTICE);
+      return;
+    }
+    harBusyRef.current = true;
+    setHarBusy(true);
+    try {
+      const har = await buildBrowserHar(current.active_tab_id);
+      const copied = await copyToClipboard(har);
+      setNotice(copied ? HAR_COPIED_NOTICE : HAR_COPY_FAILED_NOTICE);
+    } catch (reason: unknown) {
+      setNotice(harCopyErrorNotice(describeBrowserError(reason)));
+    } finally {
+      harBusyRef.current = false;
+      setHarBusy(false);
+    }
+  }
 
   // Per-tab/per-document state: switching tabs or navigating drops the old
   // sheet contents immediately (the page buffer itself is per-document and
@@ -1180,8 +1250,11 @@ export function BrowserPanel({ open, active, onQuote, onClose }: BrowserPanelPro
             networkData={networkData}
             loading={diagLoading}
             error={diagError}
+            harBusy={harBusy}
             onRefresh={() => void refreshDiagnostics()}
             onClear={(kind) => void clearDiagnostics(kind)}
+            onExportHar={() => void handleExportHar()}
+            onCopyHar={() => void handleCopyHar()}
             onClose={closeDiagnostics}
           />
         )}

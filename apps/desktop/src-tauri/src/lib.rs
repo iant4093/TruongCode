@@ -29,6 +29,7 @@ pub mod attachments;
 pub mod bridge;
 pub mod browser;
 pub mod browser_diag;
+pub mod browser_har;
 pub mod browser_screenshot;
 pub mod browser_snapshot;
 pub mod browser_tools;
@@ -381,5 +382,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             browser::browser_clear_selection,
             browser::browser_console,
             browser::browser_network,
+            browser::browser_har,
+            browser::export_browser_har,
         ])
 }

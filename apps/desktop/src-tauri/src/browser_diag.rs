@@ -10,14 +10,22 @@
 //! that tampers with the global or returns malformed JSON can never make the
 //! tools or the Browser dock emit unbounded, unsanitized content.
 //!
-//! Safe defaults for privacy: no request headers, cookies, auth tokens,
-//! request bodies or response bodies are ever stored. A network entry keeps
-//! only method, sanitized URL, status, timing, byte size (`Content-Length` or
-//! a capped read of a cloned text/JSON response body that is discarded) and a
-//! failure reason. URL userinfo is stripped, sensitive query values are
-//! replaced with `REDACTED`, the fragment is dropped and `data:` URLs are
-//! omitted. Console/exception text has control characters escaped and is
-//! capped (2,000 chars; stack 1,500 chars).
+//! Safe defaults for privacy: no request headers, cookies, auth tokens or
+//! request bodies are ever stored. A network entry keeps only method,
+//! sanitized URL, status, timing, byte size (`Content-Length` or a capped read
+//! of a cloned text/JSON response body) and a failure reason. T88 adds an
+//! **opt-in, bounded response-body snippet** for text-like fetch/XHR
+//! responses: at most 2,000 characters and 2 KiB of raw body, best-effort
+//! redacted in the page and **re-redacted, re-bounded and re-validated here**
+//! (the host never trusts a snippet, a content type or a truncation flag).
+//! Snippets exist on the wire only when the caller passes `include_bodies`
+//! (agent tool / Tauri command) and are omitted entirely by default. Binary,
+//! media, event-stream and >512 KiB bodies are never read; a body is read from
+//! a fetch `response.clone()` stream or after XHR `loadend`, never by
+//! consuming the page's original response. URL userinfo is stripped,
+//! sensitive query values are replaced with `REDACTED`, the fragment is
+//! dropped and `data:` URLs are omitted. Console/exception text has control
+//! characters escaped and is capped (2,000 chars; stack 1,500 chars).
 //!
 //! Bounds: [`MAX_CONSOLE_ENTRIES`] (400) console entries and
 //! [`MAX_NETWORK_ENTRIES`] (250) network entries per document. Full document
@@ -54,6 +62,20 @@ pub const MAX_ERROR_CHARS: usize = 300;
 pub const MAX_SOURCE_CHARS: usize = 512;
 /// Maximum characters retained for the captured page title.
 pub const MAX_TITLE_CHARS: usize = 300;
+/// T88: maximum characters retained in one response-body snippet.
+pub const MAX_BODY_CHARS: usize = 2000;
+/// T88: maximum raw/UTF-8 bytes retained in one response-body snippet.
+pub const MAX_BODY_BYTES: usize = 2048;
+/// T88: skip reasons accepted from the page / exposed to callers.
+pub const BODY_SKIP_REASONS: [&str; 7] = [
+    "not-text",
+    "too-large",
+    "streaming",
+    "empty",
+    "timeout",
+    "unreadable",
+    "error",
+];
 /// Largest timestamp accepted from the page (2100-01-01T00:00:00Z, epoch ms).
 pub const MAX_TIMESTAMP_MS: u64 = 4_102_444_800_000;
 /// Largest duration accepted from the page (24 hours, ms).
@@ -92,8 +114,10 @@ pub struct ConsoleEntry {
     pub stack: Option<String>,
 }
 
-/// One fetch/XHR/resource-failure entry. No headers, cookies, request bodies
-/// or response bodies are stored.
+/// One fetch/XHR/resource-failure entry. No headers, cookies or request bodies
+/// are stored. T88 response-body snippet fields are present only when the
+/// caller opted in with `include_bodies`; the snippet is text-like only,
+/// redacted best-effort, control-escaped and capped (2,000 chars / 2 KiB).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NetworkEntry {
@@ -122,6 +146,32 @@ pub struct NetworkEntry {
     pub resource_type: Option<String>,
     /// True when `size_bytes` is a capped/partial measurement.
     pub size_capped: bool,
+    /// T88: sanitized essence of the response `content-type` header (e.g.
+    /// `application/json`), when bodies were requested and the page saw one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    /// T88: bounded, redacted response-body snippet (only with
+    /// `include_bodies: true`; text-like responses only). UNTRUSTED page data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_snippet: Option<String>,
+    /// T88: true when anything (body size, byte/char cap) cut the snippet.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub body_truncated: bool,
+    /// T88: raw body bytes read for the snippet (capped at [`MAX_BODY_BYTES`]).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub body_bytes: u64,
+    /// T88: why no snippet was kept (`not-text`, `too-large`, `streaming`,
+    /// `empty`, `timeout`, `unreadable`, `error`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_skipped: Option<String>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }
 
 /// Result of reading (or clearing) a tab's console buffer.
@@ -211,22 +261,41 @@ pub struct NetworkQuery {
     pub clear: bool,
     pub limit: usize,
     pub failed_only: bool,
+    /// T88: return sanitized body-snippet fields. Default `false` keeps the
+    /// T76 payload/output unchanged.
+    pub include_bodies: bool,
+    /// T88: per-entry snippet character cap (1..=2000, default 2000).
+    pub max_body_chars: usize,
 }
 
 impl NetworkQuery {
     /// Validate tool/command arguments. `limit` must be `1..=MAX_NETWORK_ENTRIES`
-    /// (default [`DEFAULT_NETWORK_LIMIT`]).
+    /// (default [`DEFAULT_NETWORK_LIMIT`]); `max_body_chars` must be
+    /// `1..=MAX_BODY_CHARS` (default [`MAX_BODY_CHARS`]).
     pub fn new(
         clear: Option<bool>,
         limit: Option<i64>,
         failed_only: Option<bool>,
+        include_bodies: Option<bool>,
+        max_body_chars: Option<i64>,
     ) -> Result<Self, String> {
         let clear = clear.unwrap_or(false);
         let limit = parse_limit(limit, DEFAULT_NETWORK_LIMIT, MAX_NETWORK_ENTRIES)?;
+        let max_body_chars = match max_body_chars {
+            None => MAX_BODY_CHARS,
+            Some(value) if (1..=MAX_BODY_CHARS as i64).contains(&value) => value as usize,
+            Some(_) => {
+                return Err(format!(
+                    "max_body_chars must be between 1 and {MAX_BODY_CHARS}."
+                ));
+            }
+        };
         Ok(Self {
             clear,
             limit,
             failed_only: failed_only.unwrap_or(false),
+            include_bodies: include_bodies.unwrap_or(false),
+            max_body_chars,
         })
     }
 }
@@ -275,6 +344,8 @@ pub fn network_read_script(query: &NetworkQuery) -> String {
         "kind": "network",
         "limit": query.limit,
         "failedOnly": query.failed_only,
+        "includeBodies": query.include_bodies,
+        "maxBodyChars": query.max_body_chars,
         "clear": query.clear,
     }))
 }
@@ -462,6 +533,556 @@ pub fn sanitize_text(raw: &str, max_chars: usize) -> String {
     out
 }
 
+// ---------------------------------------------------------------------------
+// T88 response-body snippets: content-type gate, redaction, caps
+// ---------------------------------------------------------------------------
+
+/// Sanitize a response `content-type` header into its lowercase essence
+/// (`type/subtype`), capped at 100 chars. Anything malformed is dropped.
+pub fn sanitize_content_type(raw: &str) -> Option<String> {
+    let essence = raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if essence.is_empty() || essence.len() > 100 {
+        return None;
+    }
+    let (type_part, subtype) = essence.split_once('/')?;
+    let valid = |part: &str| {
+        !part.is_empty()
+            && part.chars().all(|ch| {
+                ch.is_ascii_lowercase()
+                    || ch.is_ascii_digit()
+                    || matches!(ch, '.' | '+' | '-' | '_')
+            })
+    };
+    if !valid(type_part) || !valid(subtype) {
+        return None;
+    }
+    Some(essence)
+}
+
+/// True only for text-like response bodies: `text/*`, JSON/XML/JavaScript/
+/// form-urlencoded and `+json`/`+xml` types. Event streams and media/binary
+/// types are excluded. Mirrors `isTextLikeContentType` in the page script.
+pub fn is_text_like_content_type(content_type: &str) -> bool {
+    let ct = content_type.trim().to_ascii_lowercase();
+    if ct.is_empty() || ct.contains("event-stream") {
+        return false;
+    }
+    if ct.starts_with("text/") {
+        return true;
+    }
+    if matches!(
+        ct.as_str(),
+        "application/json"
+            | "application/javascript"
+            | "application/xml"
+            | "application/x-www-form-urlencoded"
+    ) {
+        return true;
+    }
+    ct.ends_with("+json") || ct.ends_with("+xml")
+}
+
+/// Normalize a page-reported body skip reason; unknown values are dropped.
+pub fn sanitize_skip_reason(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    BODY_SKIP_REASONS
+        .iter()
+        .find(|reason| **reason == lower)
+        .map(|reason| (*reason).to_owned())
+}
+
+fn is_key_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'
+}
+
+fn is_space_char(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | '\n' | '\r')
+}
+
+/// Body keys whose values are redacted. Broader than URL query redaction:
+/// includes `cookie`, `passwd`, and substring matches like `access_token`.
+fn sensitive_body_key(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    const NEEDLES: [&str; 15] = [
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "authorization",
+        "api_key",
+        "api-key",
+        "apikey",
+        "access_key",
+        "access-key",
+        "accesskey",
+        "credential",
+        "cookie",
+        "session",
+        "signature",
+    ];
+    if NEEDLES.iter().any(|needle| lower.contains(needle)) {
+        return true;
+    }
+    matches!(lower.as_str(), "auth" | "key" | "code" | "sig")
+}
+
+/// Remove ANSI CSI/OSC sequences and stray ESC/C1 CSI bytes before plain-text
+/// control escaping. Mirrors `stripAnsiText` in `browser_diag_script.js`.
+fn strip_ansi(raw: &str) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\u{1b}' || ch == '\u{9b}' {
+            i += 1;
+            let is_csi = ch == '\u{9b}' || (i < chars.len() && chars[i] == '[');
+            if is_csi {
+                if ch == '\u{1b}' && i < chars.len() && chars[i] == '[' {
+                    i += 1;
+                }
+                while i < chars.len() {
+                    let c = chars[i];
+                    i += 1;
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            } else if i < chars.len() && chars[i] == ']' {
+                i += 1;
+                while i < chars.len() {
+                    let c = chars[i];
+                    if c == '\u{7}' {
+                        i += 1;
+                        break;
+                    }
+                    if c == '\u{1b}' && i + 1 < chars.len() && chars[i + 1] == '\\' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+/// Replace PEM private-key blocks (BEGIN … PRIVATE KEY … END) with a marker.
+fn redact_pem_blocks(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = text[cursor..].find("-----BEGIN ") {
+        let begin = cursor + rel;
+        let after_begin = &text[begin + 11..];
+        let Some(header_rel_end) = after_begin.find("-----") else {
+            break;
+        };
+        let header_end = begin + 11 + header_rel_end + 5;
+        let header = &text[begin..header_end];
+        if !header.contains("PRIVATE KEY") {
+            out.push_str(&text[cursor..header_end]);
+            cursor = header_end;
+            continue;
+        }
+        out.push_str(&text[cursor..begin]);
+        out.push_str("[REDACTED PRIVATE KEY]");
+        let rest = &text[header_end..];
+        if let Some(end_rel) = rest.find("-----END ") {
+            let after_end = &rest[end_rel + 9..];
+            if let Some(close) = after_end.find("-----") {
+                cursor = header_end + end_rel + 9 + close + 5;
+                continue;
+            }
+        }
+        cursor = text.len();
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+fn is_base64url_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'
+}
+
+fn is_token_run_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '~' | '+' | '/' | '=')
+}
+
+/// JWTs and JWT-shaped three-part base64url tokens (e.g. `eyJ…` or generic).
+fn looks_like_jwt(token: &str) -> bool {
+    let parts: Vec<&str> = token.split('.').collect();
+    if parts.len() != 3 {
+        return false;
+    }
+    if parts
+        .iter()
+        .any(|part| part.is_empty() || !part.chars().all(is_base64url_char))
+    {
+        return false;
+    }
+    if token.starts_with("eyJ") {
+        return parts.iter().all(|part| part.len() >= 6) && token.len() >= 30;
+    }
+    parts.iter().all(|part| part.len() >= 8) && token.len() >= 40
+}
+
+/// Well-known secret token prefixes/shapes (API keys, PATs, cloud keys).
+fn token_prefix_secret(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    const PREFIXES: [&str; 22] = [
+        "sk-",
+        "sk-ant-",
+        "sk-proj-",
+        "sk_live_",
+        "sk_test_",
+        "rk_live_",
+        "rk_test_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "github_pat_",
+        "glpat-",
+        "npm_",
+        "hf_",
+        "pypi-",
+        "dop_v1_",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxr-",
+        "xoxs-",
+    ];
+    if PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix) && token.len() >= prefix.len() + 8)
+    {
+        return true;
+    }
+    if token.starts_with("AKIA")
+        && token.len() == 20
+        && token[4..]
+            .chars()
+            .all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit())
+    {
+        return true;
+    }
+    if token.starts_with("AIza")
+        && token.len() >= 24
+        && token
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+    {
+        return true;
+    }
+    if token.starts_with("ya29.") && token.len() >= 16 {
+        return true;
+    }
+    false
+}
+
+/// Redact known token shapes: `Bearer`/`Basic` credentials, JWTs, API-key
+/// prefixes and private-key blocks. Mirrors `redactTokenPatterns`.
+fn redact_token_patterns(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    let mut pending_min: Option<usize> = None;
+    while i < chars.len() {
+        if is_token_run_char(chars[i]) {
+            let start = i;
+            while i < chars.len() && is_token_run_char(chars[i]) {
+                i += 1;
+            }
+            let token: String = chars[start..i].iter().collect();
+            let lower = token.to_ascii_lowercase();
+            let mut redact = false;
+            if let Some(min_len) = pending_min.take() {
+                if token.chars().count() >= min_len {
+                    redact = true;
+                }
+            }
+            if !redact {
+                if lower == "bearer" {
+                    pending_min = Some(8);
+                } else if lower == "basic" {
+                    pending_min = Some(12);
+                } else if looks_like_jwt(&token) || token_prefix_secret(&token) {
+                    redact = true;
+                }
+            }
+            if redact {
+                out.push_str("REDACTED");
+            } else {
+                out.push_str(&token);
+            }
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Redact sensitive `key: value`, `key=value`, `"key": "value"` and header-like
+/// pairs. Pure character scan (no regex dependency) so it also works on
+/// truncated JSON, form bodies and plain text. Mirrors `redactAssignments`.
+fn redact_assignments(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < n {
+        let ch = chars[i];
+        let quote = if ch == '"' || ch == '\'' { ch } else { '\0' };
+        if quote == '\0' && (!is_key_char(ch) || (i > 0 && is_key_char(chars[i - 1]))) {
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        let start = if quote != '\0' { i + 1 } else { i };
+        let mut j = start;
+        while j < n && is_key_char(chars[j]) {
+            j += 1;
+        }
+        if j == start {
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        let key: String = chars[start..j].iter().collect();
+        let mut k = j;
+        if quote != '\0' {
+            if k >= n || chars[k] != quote {
+                out.push(ch);
+                i += 1;
+                continue;
+            }
+            k += 1;
+        }
+        while k < n && is_space_char(chars[k]) {
+            k += 1;
+        }
+        if k >= n || (chars[k] != ':' && chars[k] != '=') {
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if !sensitive_body_key(&key) {
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        k += 1;
+        while k < n && is_space_char(chars[k]) {
+            k += 1;
+        }
+        let value_quote = if k < n && (chars[k] == '"' || chars[k] == '\'') {
+            let found = chars[k];
+            k += 1;
+            found
+        } else {
+            '\0'
+        };
+        let v_start = k;
+        let mut v_end = v_start;
+        let mut closed_quote = false;
+        if value_quote != '\0' {
+            let mut escaped = false;
+            while v_end < n {
+                let c = chars[v_end];
+                if escaped {
+                    escaped = false;
+                    v_end += 1;
+                    continue;
+                }
+                if c == '\\' {
+                    escaped = true;
+                    v_end += 1;
+                    continue;
+                }
+                if c == value_quote {
+                    closed_quote = true;
+                    break;
+                }
+                v_end += 1;
+            }
+        } else {
+            let lower = key.to_ascii_lowercase();
+            let headerish = matches!(
+                lower.as_str(),
+                "authorization" | "cookie" | "set-cookie" | "x-api-key" | "proxy-authorization"
+            );
+            while v_end < n {
+                let c = chars[v_end];
+                if matches!(
+                    c,
+                    '\n' | '\r' | '&' | ',' | ';' | '}' | ']' | ')' | '>' | '<' | '"' | '\''
+                ) {
+                    break;
+                }
+                if !headerish && (c == ' ' || c == '\t') {
+                    break;
+                }
+                v_end += 1;
+            }
+        }
+        if v_end == v_start {
+            for c in &chars[i..k] {
+                out.push(*c);
+            }
+            i = k;
+            continue;
+        }
+        for c in &chars[i..v_start] {
+            out.push(*c);
+        }
+        out.push_str("REDACTED");
+        if value_quote != '\0' && closed_quote {
+            out.push(value_quote);
+            i = v_end + 1;
+        } else {
+            i = v_end;
+        }
+    }
+    out
+}
+
+/// Recursively redact parsed JSON: sensitive object keys become `REDACTED`
+/// regardless of value type; string values get token-pattern redaction.
+fn redact_json_value(value: Value, depth: usize) -> Value {
+    if depth > 12 {
+        return Value::String("[truncated]".to_owned());
+    }
+    match value {
+        Value::String(text) => Value::String(redact_token_patterns(&text)),
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .map(|item| redact_json_value(item, depth + 1))
+                .collect(),
+        ),
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (key, value) in map {
+                if sensitive_body_key(&key) {
+                    out.insert(key, Value::String("REDACTED".to_owned()));
+                } else {
+                    out.insert(key, redact_json_value(value, depth + 1));
+                }
+            }
+            Value::Object(out)
+        }
+        other => other,
+    }
+}
+
+/// Redact a candidate response-body text: strip ANSI, redact PEM blocks,
+/// recursively redact valid JSON, then key/value assignments and token shapes.
+/// Always returns raw (control-escaped/capped by the caller) redacted text.
+fn redact_body_text(raw: &str) -> String {
+    let stripped = strip_ansi(raw);
+    let text = redact_pem_blocks(&stripped);
+    let trimmed = text.trim_start();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        if let Ok(parsed) = serde_json::from_str::<Value>(&text) {
+            let redacted = redact_json_value(parsed, 0);
+            if let Ok(serialized) = serde_json::to_string(&redacted) {
+                let with_assignments = redact_assignments(&serialized);
+                return redact_token_patterns(&with_assignments);
+            }
+        }
+    }
+    let with_assignments = redact_assignments(&text);
+    redact_token_patterns(&with_assignments)
+}
+
+fn bounded_excerpt(raw: &str, max_chars: usize, max_bytes: usize) -> (String, bool) {
+    if raw.chars().count() <= max_chars && raw.len() <= max_bytes {
+        return (raw.to_owned(), false);
+    }
+    let mut out = String::new();
+    let mut bytes = 0usize;
+    for (count, ch) in raw.chars().enumerate() {
+        if count >= max_chars {
+            break;
+        }
+        let size = ch.len_utf8();
+        if bytes + size > max_bytes {
+            break;
+        }
+        out.push(ch);
+        bytes += size;
+    }
+    (out, true)
+}
+
+/// Host-side re-redaction and bounding of a page-supplied body snippet.
+/// Returns `(sanitized_snippet, truncated)`. The page is untrusted: the
+/// snippet is re-redacted (JSON keys, token patterns, assignments, PEM), ANSI
+/// stripped, control-escaped, and capped at `max_chars` (<= [`MAX_BODY_CHARS`])
+/// and [`MAX_BODY_BYTES`] UTF-8 bytes. `truncated` is true when the source was
+/// clipped or a cap cut the redacted snippet.
+pub fn redact_body_snippet(raw: &str, max_chars: usize) -> (String, bool) {
+    let max_chars = max_chars.clamp(1, MAX_BODY_CHARS);
+    let (excerpt, mut truncated) = bounded_excerpt(
+        raw,
+        max_chars.saturating_mul(2).max(64),
+        MAX_BODY_BYTES.saturating_mul(2),
+    );
+    if excerpt.is_empty() {
+        return (String::new(), false);
+    }
+    let redacted = redact_body_text(&excerpt);
+    let clean_limit = max_chars.saturating_mul(8).max(64);
+    let clean = sanitize_text(&redacted, clean_limit);
+    if clean.chars().count() >= clean_limit {
+        truncated = true;
+    }
+    let mut chars: Vec<char> = clean.chars().collect();
+    if chars.len() > max_chars {
+        chars.truncate(max_chars);
+        truncated = true;
+    }
+    let byte_len = |slice: &[char]| slice.iter().map(|ch| ch.len_utf8()).sum::<usize>();
+    if byte_len(&chars) > MAX_BODY_BYTES {
+        let mut lo = 0usize;
+        let mut hi = chars.len();
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            if byte_len(&chars[..mid]) <= MAX_BODY_BYTES.saturating_sub(3) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        chars.truncate(lo);
+        truncated = true;
+    }
+    if truncated {
+        while chars.len() >= max_chars {
+            chars.pop();
+        }
+        while !chars.is_empty() && byte_len(&chars) + '…'.len_utf8() > MAX_BODY_BYTES {
+            chars.pop();
+        }
+        chars.push('…');
+    }
+    (chars.into_iter().collect(), truncated)
+}
+
 fn sanitize_id(raw: &str, fallback: String) -> String {
     let cleaned: String = raw
         .chars()
@@ -576,7 +1197,12 @@ fn parse_console_entry(value: &Value, index: usize) -> Option<ConsoleEntry> {
     })
 }
 
-fn parse_network_entry(value: &Value, index: usize) -> Option<NetworkEntry> {
+fn parse_network_entry(
+    value: &Value,
+    index: usize,
+    include_bodies: bool,
+    max_body_chars: usize,
+) -> Option<NetworkEntry> {
     let obj = value.as_object()?;
     let kind = obj
         .get("kind")
@@ -631,6 +1257,61 @@ fn parse_network_entry(value: &Value, index: usize) -> Option<NetworkEntry> {
         .get("sizeCapped")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    // T88: body fields are parsed ONLY when the caller opted in, and are
+    // re-validated/re-redacted/re-bounded here regardless of what the page
+    // claims (text-like content type required; unknown skip reasons dropped).
+    let mut content_type = None;
+    let mut body_snippet = None;
+    let mut body_truncated = false;
+    let mut body_bytes = 0u64;
+    let mut body_skipped = None;
+    if include_bodies {
+        content_type = obj
+            .get("contentType")
+            .and_then(Value::as_str)
+            .and_then(sanitize_content_type);
+        let page_skip = obj
+            .get("bodySkipped")
+            .and_then(Value::as_str)
+            .and_then(sanitize_skip_reason);
+        let raw_snippet = obj.get("bodySnippet").and_then(Value::as_str);
+        let text_like = content_type
+            .as_deref()
+            .is_some_and(is_text_like_content_type);
+        if text_like {
+            if let Some(raw) = raw_snippet {
+                let (redacted, host_truncated) = redact_body_snippet(raw, max_body_chars);
+                if redacted.is_empty() {
+                    body_skipped = Some(page_skip.unwrap_or_else(|| "empty".to_owned()));
+                } else {
+                    let page_truncated = obj
+                        .get("bodyTruncated")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let reported_bytes = obj
+                        .get("bodyBytes")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        .min(MAX_BODY_BYTES as u64);
+                    let fallback_bytes = raw.len().min(MAX_BODY_BYTES) as u64;
+                    body_bytes = if reported_bytes > 0 {
+                        reported_bytes
+                    } else {
+                        fallback_bytes
+                    };
+                    body_snippet = Some(redacted);
+                    body_truncated = host_truncated || page_truncated;
+                }
+            } else {
+                body_skipped = page_skip;
+            }
+        } else if raw_snippet.is_some() {
+            // Never keep a snippet for a binary/missing content type.
+            body_skipped = Some("not-text".to_owned());
+        } else {
+            body_skipped = page_skip;
+        }
+    }
     Some(NetworkEntry {
         id,
         seq,
@@ -646,6 +1327,11 @@ fn parse_network_entry(value: &Value, index: usize) -> Option<NetworkEntry> {
         error,
         resource_type,
         size_capped,
+        content_type,
+        body_snippet,
+        body_truncated,
+        body_bytes,
+        body_skipped,
     })
 }
 
@@ -756,7 +1442,10 @@ pub fn parse_console_diagnostics(
 
 /// Parse a network diagnostics payload into a bounded, trusted
 /// [`NetworkDiagnostics`]. Malformed entries are dropped; `failedOnly` and
-/// `limit` are re-applied here; `ok` is recomputed from the status.
+/// `limit` are re-applied here; `ok` is recomputed from the status. T88 body
+/// fields are only parsed with `include_bodies`; a snippet is kept only for a
+/// text-like `contentType`, re-redacted and capped (`max_body_chars`), and
+/// dropped for binary/missing content types.
 pub fn parse_network_diagnostics(
     payload: &Value,
     tab_id: &str,
@@ -800,7 +1489,9 @@ pub fn parse_network_diagnostics(
                 .iter()
                 .take(MAX_NETWORK_ENTRIES.saturating_add(1))
                 .enumerate()
-                .filter_map(|(index, entry)| parse_network_entry(entry, index))
+                .filter_map(|(index, entry)| {
+                    parse_network_entry(entry, index, query.include_bodies, query.max_body_chars)
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -882,7 +1573,13 @@ mod tests {
     }
 
     fn network_query(limit: Option<i64>, failed_only: bool) -> NetworkQuery {
-        NetworkQuery::new(Some(false), limit, Some(failed_only)).expect("valid network query")
+        NetworkQuery::new(Some(false), limit, Some(failed_only), None, None)
+            .expect("valid network query")
+    }
+
+    fn network_body_query(limit: Option<i64>, max_body_chars: Option<i64>) -> NetworkQuery {
+        NetworkQuery::new(Some(false), limit, Some(false), Some(true), max_body_chars)
+            .expect("valid network body query")
     }
 
     #[test]
@@ -941,10 +1638,17 @@ mod tests {
             clear: false,
             limit: 250,
             failed_only: true,
+            include_bodies: false,
+            max_body_chars: MAX_BODY_CHARS,
         });
         assert!(network.contains("\"kind\":\"network\""));
         assert!(network.contains("\"failedOnly\":true"));
         assert!(network.contains("\"limit\":250"));
+        assert!(network.contains("\"includeBodies\":false"));
+        assert!(network.contains("\"maxBodyChars\":2000"));
+        let with_bodies = network_read_script(&network_body_query(Some(5), Some(120)));
+        assert!(with_bodies.contains("\"includeBodies\":true"));
+        assert!(with_bodies.contains("\"maxBodyChars\":120"));
         // Page-data injection cannot break out: only serialized JSON is spliced.
         let script = console_read_script(&ConsoleQuery {
             clear: false,
@@ -1002,24 +1706,37 @@ mod tests {
     #[test]
     fn network_query_validates_limits_and_defaults() {
         assert_eq!(
-            NetworkQuery::new(None, None, None).expect("defaults"),
+            NetworkQuery::new(None, None, None, None, None).expect("defaults"),
             NetworkQuery {
                 clear: false,
                 limit: DEFAULT_NETWORK_LIMIT,
                 failed_only: false,
+                include_bodies: false,
+                max_body_chars: MAX_BODY_CHARS,
             }
         );
         assert_eq!(
-            NetworkQuery::new(Some(false), Some(250), Some(true)).expect("valid"),
+            NetworkQuery::new(Some(false), Some(250), Some(true), Some(true), Some(500))
+                .expect("valid"),
             NetworkQuery {
                 clear: false,
                 limit: 250,
                 failed_only: true,
+                include_bodies: true,
+                max_body_chars: 500,
             }
         );
         for bad in [Some(0_i64), Some(-5), Some(251)] {
-            let error = NetworkQuery::new(None, bad, None).expect_err("bad limit");
+            let error = NetworkQuery::new(None, bad, None, None, None).expect_err("bad limit");
             assert!(error.contains("between 1 and 250"), "{error}");
+        }
+        for bad in [Some(0_i64), Some(-1), Some(2001)] {
+            let error =
+                NetworkQuery::new(None, None, None, Some(true), bad).expect_err("bad body cap");
+            assert!(
+                error.contains("max_body_chars must be between 1 and 2000"),
+                "{error}"
+            );
         }
     }
 
@@ -1436,6 +2153,407 @@ mod tests {
             &network_query(None, false),
         );
         assert!(!unavailable.instrumented);
+    }
+
+    #[test]
+    fn redact_body_snippet_redacts_json_keys_tokens_assignments_and_controls() {
+        // Valid JSON: sensitive keys at any depth become `REDACTED`, ordinary
+        // keys stay, and token-shaped strings are scrubbed too.
+        let raw_json = json!({
+            "token": "SEKRET-TOKEN",
+            "ok": true,
+            "nested": {
+                "password": "hunter2",
+                "api_key": "my-api-key",
+                "cookie": "sid=abc123",
+                "note": "Bearer abcdefghijklmnop",
+                "safe": "visible",
+            },
+            "jwt": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnop",
+            "list": ["keep", {"client_secret": "shhh", "session_id": "sess-1"}],
+        })
+        .to_string();
+        let (redacted, _) = redact_body_snippet(&raw_json, MAX_BODY_CHARS);
+        for secret in [
+            "SEKRET-TOKEN",
+            "hunter2",
+            "my-api-key",
+            "sid=abc123",
+            "abcdefghijklmnop",
+            "shhh",
+            "sess-1",
+            "eyJhbGci",
+        ] {
+            assert!(!redacted.contains(secret), "{secret} leaked: {redacted}");
+        }
+        assert!(redacted.contains("\"ok\":true"), "{redacted}");
+        assert!(redacted.contains("\"safe\":\"visible\""), "{redacted}");
+        let parsed: Value = serde_json::from_str(&redacted).expect("redacted JSON stays valid");
+        assert_eq!(parsed["token"], "REDACTED");
+        assert_eq!(parsed["nested"]["password"], "REDACTED");
+        assert_eq!(parsed["nested"]["api_key"], "REDACTED");
+        assert_eq!(parsed["nested"]["cookie"], "REDACTED");
+        assert_eq!(parsed["nested"]["note"], "Bearer REDACTED");
+        assert_eq!(parsed["jwt"], "REDACTED");
+        assert_eq!(parsed["list"][1]["client_secret"], "REDACTED");
+        assert_eq!(parsed["list"][1]["session_id"], "REDACTED");
+
+        // Truncated JSON (not parseable): key/value + token scanners still redact.
+        let truncated_json = r#"{"token":"SEKRET","ok":true,"note":"ghp_abcdefghijklmnopqrstuvwxyz0123456789","list":[1,2"#;
+        let (redacted, _) = redact_body_snippet(truncated_json, MAX_BODY_CHARS);
+        assert!(!redacted.contains("SEKRET"), "{redacted}");
+        assert!(!redacted.contains("ghp_"), "{redacted}");
+        assert!(redacted.contains("REDACTED"), "{redacted}");
+        assert!(redacted.contains("\"ok\":true"), "{redacted}");
+
+        // Plain text: assignments, headers, Bearer/Basic and key prefixes.
+        let text = "authorization: Bearer abcdefghijklmnop\n\
+                    x-api-key: sk-abcdefghijklmnop1234\n\
+                    token=SEKRET&ok=1\npassword: hunter2\n\
+                    AWS AKIAABCDEFGHIJKLMNOP and eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnop";
+        let (redacted, _) = redact_body_snippet(text, MAX_BODY_CHARS);
+        for secret in [
+            "abc",
+            "sk-abcdef",
+            "SEKRET",
+            "hunter2",
+            "AKIAABCDEFGHIJKLMNOP",
+            "eyJhbGci",
+        ] {
+            assert!(!redacted.contains(secret), "{secret} leaked: {redacted}");
+        }
+        assert!(redacted.contains("authorization: REDACTED"), "{redacted}");
+        assert!(redacted.contains("x-api-key: REDACTED"), "{redacted}");
+        assert!(redacted.contains("token=REDACTED&ok=1"), "{redacted}");
+        assert!(redacted.contains("password: REDACTED"), "{redacted}");
+
+        // ANSI escapes are stripped; remaining controls are escaped; CRLF normalized.
+        let (redacted, _) = redact_body_snippet("a\u{0}b\u{1b}[31mred\r\nnext\rline\u{7f}", 200);
+        assert!(!redacted.contains('\u{0}'));
+        assert!(!redacted.contains('\u{1b}'));
+        assert!(!redacted.contains('\u{7f}'));
+        assert_eq!(redacted, "a\\u0000bred\nnext\nline\\u007f");
+
+        // PEM private-key blocks are replaced wholesale.
+        let pem = "before -----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAtopsecret\n-----END RSA PRIVATE KEY----- after";
+        let (redacted, _) = redact_body_snippet(pem, 500);
+        assert!(!redacted.contains("topsecret"), "{redacted}");
+        assert!(redacted.contains("[REDACTED PRIVATE KEY]"), "{redacted}");
+        assert!(
+            redacted.starts_with("before ") && redacted.ends_with(" after"),
+            "{redacted}"
+        );
+
+        // The page-side JSON walk is mirrored: non-string sensitive values too.
+        let (redacted, _) = redact_body_snippet(r#"{"token":12345,"secret":true,"safe":0}"#, 500);
+        assert!(!redacted.contains("12345"), "{redacted}");
+        assert!(!redacted.contains("true"), "{redacted}");
+        assert!(redacted.contains("\"safe\":0"), "{redacted}");
+    }
+
+    #[test]
+    fn redact_body_snippet_caps_chars_and_bytes_with_truncation() {
+        let long = "x".repeat(5000);
+        let (snippet, truncated) = redact_body_snippet(&long, MAX_BODY_CHARS);
+        assert_eq!(snippet.chars().count(), MAX_BODY_CHARS);
+        // 1,999 ASCII chars + a 3-byte ellipsis stays within the 2 KiB cap.
+        assert_eq!(snippet.len(), MAX_BODY_CHARS - 1 + '…'.len_utf8());
+        assert!(snippet.len() <= MAX_BODY_BYTES);
+        assert!(snippet.ends_with('…'));
+        assert!(truncated);
+
+        // 2,000 two-byte chars would be 4,000 bytes: the 2 KiB cap wins.
+        let unicode = "é".repeat(2000);
+        let (snippet, truncated) = redact_body_snippet(&unicode, MAX_BODY_CHARS);
+        assert!(snippet.len() <= MAX_BODY_BYTES, "{} bytes", snippet.len());
+        assert!(snippet.chars().count() <= MAX_BODY_CHARS);
+        assert!(snippet.ends_with('…'));
+        assert!(truncated);
+        assert!(snippet.chars().all(|ch| ch == 'é' || ch == '…'));
+
+        // A small `max_body_chars` cap clips and marks truncation.
+        let (snippet, truncated) = redact_body_snippet(&"y".repeat(500), 50);
+        assert_eq!(snippet.chars().count(), 50);
+        assert!(snippet.ends_with('…'));
+        assert!(truncated);
+
+        let (small, truncated) = redact_body_snippet("hello", MAX_BODY_CHARS);
+        assert_eq!(small, "hello");
+        assert!(!truncated);
+        assert_eq!(
+            redact_body_snippet("", MAX_BODY_CHARS),
+            (String::new(), false)
+        );
+        assert_eq!(
+            redact_body_snippet("\u{1b}[31m\u{1b}[0m", MAX_BODY_CHARS),
+            (String::new(), false)
+        );
+
+        // Hostile oversized input is clipped before any expensive work and the
+        // output is always re-capped/bounded.
+        let hostile = format!(
+            "{{\"token\":\"SEKRET\",\"pad\":\"{}\"}}",
+            "z".repeat(100_000)
+        );
+        let (snippet, truncated) = redact_body_snippet(&hostile, MAX_BODY_CHARS);
+        assert!(snippet.chars().count() <= MAX_BODY_CHARS);
+        assert!(snippet.len() <= MAX_BODY_BYTES);
+        assert!(truncated);
+        assert!(!snippet.contains("SEKRET"), "{snippet}");
+    }
+
+    #[test]
+    fn content_type_validation_accepts_only_text_like_essences() {
+        assert_eq!(
+            sanitize_content_type("Application/JSON; charset=utf-8").as_deref(),
+            Some("application/json")
+        );
+        assert_eq!(
+            sanitize_content_type("  text/plain ;charset=UTF-8").as_deref(),
+            Some("text/plain")
+        );
+        assert_eq!(
+            sanitize_content_type("application/problem+json").as_deref(),
+            Some("application/problem+json")
+        );
+        assert_eq!(
+            sanitize_content_type("image/png").as_deref(),
+            Some("image/png")
+        );
+        for bad in [
+            "",
+            "   ",
+            "json",
+            "application/",
+            "/json",
+            "application/json<script>",
+            "a/b/c",
+        ] {
+            assert!(
+                sanitize_content_type(bad).is_none(),
+                "{bad:?} -> {:?}",
+                sanitize_content_type(bad)
+            );
+        }
+        // The multiple-parameter header is split at the first ';' only.
+        assert_eq!(
+            sanitize_content_type("text/plain; charset=utf-8; extra").as_deref(),
+            Some("text/plain")
+        );
+        let long = format!("text/{}", "a".repeat(200));
+        assert!(sanitize_content_type(&long).is_none());
+
+        for text_like in [
+            "text/plain",
+            "text/html",
+            "text/csv",
+            "application/json",
+            "application/ld+json",
+            "application/problem+json",
+            "application/xml",
+            "application/atom+xml",
+            "application/javascript",
+            "application/x-www-form-urlencoded",
+        ] {
+            assert!(is_text_like_content_type(text_like), "{text_like}");
+        }
+        for not_text in [
+            "",
+            "image/png",
+            "video/mp4",
+            "application/octet-stream",
+            "application/pdf",
+            "application/jsonp",
+            "text/event-stream",
+            "application/x-ndjson",
+            "font/woff2",
+        ] {
+            assert!(!is_text_like_content_type(not_text), "{not_text}");
+        }
+        assert_eq!(
+            sanitize_skip_reason(" TOO-LARGE ").as_deref(),
+            Some("too-large")
+        );
+        assert_eq!(
+            sanitize_skip_reason("not-text").as_deref(),
+            Some("not-text")
+        );
+        assert_eq!(sanitize_skip_reason("because-i-said-so"), None);
+        assert_eq!(sanitize_skip_reason(""), None);
+    }
+
+    #[test]
+    fn network_payload_bodies_are_opt_in_revalidated_and_redacted() {
+        let payload = json!({
+            "available": true,
+            "pageUrl": "http://127.0.0.1:3000/fixture",
+            "pageTitle": "Fixture",
+            "total": 7,
+            "matched": 7,
+            "errors": 1,
+            "dropped": 0,
+            "entries": [
+                {
+                    "id": "n1", "seq": 1, "kind": "fetch", "method": "GET",
+                    "url": "http://127.0.0.1:3000/api/json", "status": 200, "ok": true,
+                    "durationMs": 12, "sizeBytes": 42, "startedAt": 1700000000000u64,
+                    "pending": false, "contentType": "Application/JSON; charset=utf-8",
+                    "bodySnippet": "{\"token\":\"SEKRET\",\"ok\":true,\"note\":\"Bearer abcdefghijklmnop\"}",
+                    "bodyTruncated": false, "bodyBytes": 62
+                },
+                {
+                    "id": "n2", "seq": 2, "kind": "xhr", "method": "POST",
+                    "url": "http://127.0.0.1:3000/api/text", "status": 200, "ok": true,
+                    "durationMs": 8, "sizeBytes": 11, "startedAt": 1700000000010u64,
+                    "pending": false, "contentType": "text/plain",
+                    "bodySnippet": "hello world", "bodyTruncated": false, "bodyBytes": 11
+                },
+                {
+                    "id": "n3", "seq": 3, "kind": "fetch", "method": "GET",
+                    "url": "http://127.0.0.1:3000/pixel.png", "status": 200, "ok": true,
+                    "durationMs": 2, "sizeBytes": 68, "startedAt": 1700000000020u64,
+                    "pending": false, "contentType": "image/png",
+                    "bodySnippet": "SMUGGLED-BINARY-SECRET", "bodyTruncated": false,
+                    "bodyBytes": 68, "bodySkipped": "not-text"
+                },
+                {
+                    "id": "n4", "seq": 4, "kind": "fetch", "method": "GET",
+                    "url": "http://127.0.0.1:3000/huge.json", "status": 200, "ok": true,
+                    "durationMs": 20, "sizeBytes": 900000, "startedAt": 1700000000030u64,
+                    "pending": false, "contentType": "application/json",
+                    "bodySkipped": "too-large"
+                },
+                {
+                    "id": "n5", "seq": 5, "kind": "fetch", "method": "GET",
+                    "url": "http://127.0.0.1:3000/no-content-type", "status": 200, "ok": true,
+                    "durationMs": 3, "sizeBytes": 5, "startedAt": 1700000000040u64,
+                    "pending": false, "bodySnippet": "NO-TYPE-SECRET"
+                },
+                {
+                    "id": "n6", "seq": 6, "kind": "fetch", "method": "GET",
+                    "url": "http://127.0.0.1:3000/stream", "status": 200, "ok": true,
+                    "durationMs": 1, "sizeBytes": 0, "startedAt": 1700000000050u64,
+                    "pending": false, "contentType": "text/event-stream",
+                    "bodySkipped": "streaming"
+                },
+                {
+                    "id": "n7", "seq": 7, "kind": "fetch", "method": "GET",
+                    "url": "http://127.0.0.1:3000/failed", "status": 0, "ok": false,
+                    "durationMs": 3, "sizeBytes": 0, "startedAt": 1700000000060u64,
+                    "pending": false, "error": "TypeError: Failed to fetch",
+                    "contentType": "text/plain",
+                    "bodySkipped": "hacked-skip-reason", "bodyBytes": 18446744073709551615u64
+                }
+            ]
+        });
+
+        // Default (T76-compatible): body fields are NOT present at all.
+        let plain = parse_network_diagnostics(&payload, "tab_1", &network_query(None, false));
+        assert_eq!(plain.returned, 7);
+        for entry in &plain.entries {
+            assert!(entry.content_type.is_none(), "{entry:?}");
+            assert!(entry.body_snippet.is_none(), "{entry:?}");
+            assert!(!entry.body_truncated, "{entry:?}");
+            assert_eq!(entry.body_bytes, 0, "{entry:?}");
+            assert!(entry.body_skipped.is_none(), "{entry:?}");
+        }
+        let plain_json = serde_json::to_value(&plain).expect("serialize");
+        for entry in plain_json["entries"].as_array().expect("entries") {
+            for key in [
+                "contentType",
+                "bodySnippet",
+                "bodyTruncated",
+                "bodyBytes",
+                "bodySkipped",
+            ] {
+                assert!(
+                    entry.get(key).is_none(),
+                    "default payload leaked {key}: {entry}"
+                );
+            }
+        }
+
+        // Opt-in: text-like snippets kept (redacted/re-bounded), binary and
+        // type-less snippets dropped even when the page smuggles them.
+        let with_bodies =
+            parse_network_diagnostics(&payload, "tab_1", &network_body_query(None, None));
+        assert_eq!(with_bodies.returned, 7);
+        let json_entry = &with_bodies.entries[0];
+        assert_eq!(json_entry.content_type.as_deref(), Some("application/json"));
+        let snippet = json_entry.body_snippet.as_deref().expect("json snippet");
+        assert!(!snippet.contains("SEKRET"), "{snippet}");
+        assert!(!snippet.contains("abcdefghijklmnop"), "{snippet}");
+        assert!(snippet.contains("\"token\":\"REDACTED\""), "{snippet}");
+        assert!(snippet.contains("\"ok\":true"), "{snippet}");
+        assert!(snippet.contains("Bearer REDACTED"), "{snippet}");
+        assert!(!json_entry.body_truncated);
+        assert_eq!(json_entry.body_bytes, 62);
+        assert!(json_entry.body_skipped.is_none());
+
+        let text_entry = &with_bodies.entries[1];
+        assert_eq!(text_entry.body_snippet.as_deref(), Some("hello world"));
+        assert_eq!(text_entry.body_bytes, 11);
+        assert_eq!(text_entry.content_type.as_deref(), Some("text/plain"));
+
+        let binary = &with_bodies.entries[2];
+        assert!(
+            binary.body_snippet.is_none(),
+            "binary snippet smuggled through"
+        );
+        assert_eq!(binary.body_skipped.as_deref(), Some("not-text"));
+        assert_eq!(binary.content_type.as_deref(), Some("image/png"));
+
+        let huge = &with_bodies.entries[3];
+        assert!(huge.body_snippet.is_none());
+        assert_eq!(huge.body_skipped.as_deref(), Some("too-large"));
+
+        let no_type = &with_bodies.entries[4];
+        assert!(
+            no_type.body_snippet.is_none(),
+            "missing content-type kept a snippet"
+        );
+        assert_eq!(no_type.body_skipped.as_deref(), Some("not-text"));
+
+        let stream = &with_bodies.entries[5];
+        assert!(stream.body_snippet.is_none());
+        assert_eq!(stream.body_skipped.as_deref(), Some("streaming"));
+
+        // Unknown skip reasons are dropped; hostile bodyBytes is never echoed.
+        let failed = &with_bodies.entries[6];
+        assert!(failed.body_snippet.is_none());
+        assert_eq!(failed.body_skipped, None);
+        assert_eq!(failed.body_bytes, 0);
+
+        // Per-call max_body_chars cap: host truncates + marks bodyTruncated.
+        let capped =
+            parse_network_diagnostics(&payload, "tab_1", &network_body_query(None, Some(20)));
+        let capped_snippet = capped.entries[0]
+            .body_snippet
+            .as_deref()
+            .expect("capped snippet");
+        assert_eq!(capped_snippet.chars().count(), 20);
+        assert!(capped_snippet.ends_with('…'), "{capped_snippet}");
+        assert!(capped.entries[0].body_truncated);
+
+        // Page-claimed `bodyTruncated: true` survives; camelCase contract keys.
+        let truncated_payload = json!({
+            "available": true,
+            "entries": [{
+                "id": "n1", "seq": 1, "kind": "fetch", "method": "GET",
+                "url": "http://127.0.0.1:3000/", "status": 200, "ok": true,
+                "startedAt": 1u64, "pending": false, "contentType": "text/plain",
+                "bodySnippet": "hello", "bodyTruncated": true, "bodyBytes": 2
+            }]
+        });
+        let flagged =
+            parse_network_diagnostics(&truncated_payload, "tab_1", &network_body_query(None, None));
+        let value = serde_json::to_value(&flagged).expect("serialize");
+        let entry = &value["entries"][0];
+        assert_eq!(entry["bodySnippet"], "hello");
+        assert_eq!(entry["bodyTruncated"], true);
+        assert_eq!(entry["bodyBytes"], 2);
+        assert_eq!(entry["contentType"], "text/plain");
+        assert!(entry.get("bodySkipped").is_none());
     }
 
     #[test]

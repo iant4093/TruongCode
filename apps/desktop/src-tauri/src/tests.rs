@@ -4262,6 +4262,10 @@ async fn browser_diagnostics_ipc_validates_inputs_and_fails_cleanly_without_a_pa
         ("browser_network", json!({"limit": 0})),
         ("browser_network", json!({"limit": 251})),
         ("browser_network", json!({"failedOnly": "yes"})),
+        ("browser_network", json!({"includeBodies": "yes"})),
+        ("browser_network", json!({"maxBodyChars": 0})),
+        ("browser_network", json!({"maxBodyChars": 2001})),
+        ("browser_network", json!({"maxBodyChars": "long"})),
     ] {
         let error = invoke_ipc(&webview, command, bad.clone())
             .expect_err("invalid diagnostics arguments must be rejected");
@@ -4273,28 +4277,46 @@ async fn browser_diagnostics_ipc_validates_inputs_and_fails_cleanly_without_a_pa
             assert!(
                 text.contains("limit must be between")
                     || text.contains("Unknown console level")
-                    || text.contains("invalid type"),
+                    || text.contains("max_body_chars must be between")
+                    || text.contains("invalid type")
+                    || text.contains("invalid value"),
                 "{command} {bad}: {error}"
             );
         }
     }
 
-    // No tabs at all: the calm no-page message for read and clear alike.
-    for command in ["browser_console", "browser_network"] {
-        for args in [json!({}), json!({"clear": true})] {
-            let error = invoke_ipc(&webview, command, args.clone()).expect_err("no page");
-            assert_eq!(
-                error,
-                json!("No page is loaded. Open a page in the Browser tab first."),
-                "{command} {args}"
-            );
-        }
+    // No tabs at all: the calm no-page message for read/clear/HAR alike.
+    for (command, args) in [
+        ("browser_console", json!({})),
+        ("browser_console", json!({"clear": true})),
+        ("browser_network", json!({})),
+        ("browser_network", json!({"clear": true})),
+        ("browser_network", json!({"includeBodies": true})),
+        ("browser_har", json!({})),
+        (
+            "export_browser_har",
+            json!({"path": "/tmp/t88-never-written.har"}),
+        ),
+    ] {
+        let error = invoke_ipc(&webview, command, args.clone()).expect_err("no page");
+        assert_eq!(
+            error,
+            json!("No page is loaded. Open a page in the Browser tab first."),
+            "{command} {args}"
+        );
     }
 
     // An unknown explicit tab id is a clean, distinct error.
-    for command in ["browser_console", "browser_network"] {
-        let error =
-            invoke_ipc(&webview, command, json!({"tabId": "tab_nope"})).expect_err("unknown tab");
+    for (command, args) in [
+        ("browser_console", json!({"tabId": "tab_nope"})),
+        ("browser_network", json!({"tabId": "tab_nope"})),
+        ("browser_har", json!({"tabId": "tab_nope"})),
+        (
+            "export_browser_har",
+            json!({"path": "/tmp/t88-never-written.har", "tabId": "tab_nope"}),
+        ),
+    ] {
+        let error = invoke_ipc(&webview, command, args.clone()).expect_err("unknown tab");
         assert!(
             error
                 .as_str()
@@ -4328,6 +4350,38 @@ async fn browser_diagnostics_ipc_validates_inputs_and_fails_cleanly_without_a_pa
             json!("No page is loaded. Open a page in the Browser tab first.")
         );
     }
+    // T88: HAR commands follow the same clean blank-tab/no-page errors and
+    // never create the target file when there is nothing to export.
+    let never = std::env::temp_dir().join(format!("t88-ipc-never-{}.har", std::process::id()));
+    let _ = std::fs::remove_file(&never);
+    let error =
+        invoke_ipc(&webview, "browser_har", json!({"tabId": tab})).expect_err("blank tab har");
+    assert!(
+        error
+            .as_str()
+            .unwrap_or_default()
+            .contains("No page is loaded in tab"),
+        "{error}"
+    );
+    let error = invoke_ipc(
+        &webview,
+        "export_browser_har",
+        json!({"path": never.to_string_lossy(), "tabId": tab}),
+    )
+    .expect_err("blank tab export har");
+    assert!(
+        error
+            .as_str()
+            .unwrap_or_default()
+            .contains("No page is loaded in tab"),
+        "{error}"
+    );
+    assert!(!never.exists(), "HAR target was created despite an error");
+    let error = invoke_ipc(&webview, "browser_har", json!({})).expect_err("blank active tab har");
+    assert_eq!(
+        error,
+        json!("No page is loaded. Open a page in the Browser tab first.")
+    );
 
     // Valid limit/level/failedOnly arguments pass validation and reach the same
     // clean no-page error (the wire names are camelCase for commands).
@@ -4350,6 +4404,31 @@ async fn browser_diagnostics_ipc_validates_inputs_and_fails_cleanly_without_a_pa
     assert_eq!(
         error,
         json!("No page is loaded. Open a page in the Browser tab first.")
+    );
+    // T88: opt-in body options are wire-compatible (camelCase) and reach the
+    // same clean no-page error; maxBodyChars is validated before any tab read.
+    let error = invoke_ipc(
+        &webview,
+        "browser_network",
+        json!({"limit": 250, "includeBodies": true, "maxBodyChars": 120}),
+    )
+    .expect_err("no page with body args");
+    assert_eq!(
+        error,
+        json!("No page is loaded. Open a page in the Browser tab first.")
+    );
+    let error = invoke_ipc(
+        &webview,
+        "browser_network",
+        json!({"includeBodies": true, "maxBodyChars": 2001}),
+    )
+    .expect_err("bad maxBodyChars");
+    assert!(
+        error
+            .as_str()
+            .unwrap_or_default()
+            .contains("max_body_chars must be between 1 and 2000"),
+        "{error}"
     );
     let state = invoke_ipc(&webview, "browser_state", json!({})).expect("state");
     assert_eq!(state["tabs"].as_array().map(Vec::len), Some(1));

@@ -173,6 +173,50 @@ export function networkKindLabel(entry: BrowserNetworkEntry): string {
     : entry.kind;
 }
 
+/** T88: response content-type essence shown as a badge (empty when absent). */
+export function networkContentTypeLabel(entry: BrowserNetworkEntry): string {
+  return entry.contentType ?? '';
+}
+
+/**
+ * T88: quiet note for informative body-skip reasons. Binary (`not-text`) and
+ * empty responses stay quiet on purpose (the content-type/size is enough);
+ * oversized/timeout/unreadable/streaming bodies explain why no snippet exists.
+ */
+export function networkBodySkippedNote(entry: BrowserNetworkEntry): string {
+  switch (entry.bodySkipped) {
+    case 'too-large':
+      return 'body skipped: over 512 KiB';
+    case 'streaming':
+      return 'body skipped: event stream';
+    case 'timeout':
+      return 'body skipped: timed out';
+    case 'unreadable':
+      return 'body skipped: unreadable';
+    case 'error':
+      return 'body skipped: read failed';
+    default:
+      return '';
+  }
+}
+
+/**
+ * T88: one-line note inside the expanded body detail. Untrusted text is
+ * rendered in a `<pre>`; this line only explains size/truncation/redaction.
+ */
+export function networkBodyDetailNote(entry: BrowserNetworkEntry): string {
+  const bytes = formatDiagBytes(entry.bodyBytes ?? 0);
+  if (entry.bodyTruncated) {
+    return `Cut at the snippet cap — ${bytes} raw bytes read (2,000-char / 2 KiB limit). Redaction is best-effort; treat as untrusted.`;
+  }
+  return `Captured ${bytes} raw bytes. Redaction is best-effort; treat as untrusted.`;
+}
+
+/** True when the entry carries an expandable body snippet (T88). */
+export function networkEntryHasBody(entry: BrowserNetworkEntry): boolean {
+  return typeof entry.bodySnippet === 'string' && entry.bodySnippet.length > 0;
+}
+
 /** Empty-state copy for the active console filter. `total === 0` means the
  * buffer itself is empty (fresh page / after Clear). */
 export function consoleEmptyCopy(

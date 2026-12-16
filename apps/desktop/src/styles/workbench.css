@@ -21035,6 +21035,15 @@ html[data-resolved-scheme='light'] .review-comment-confirm {
   color: var(--text-primary);
 }
 
+.browser-diag-button:disabled {
+  opacity: 0.45;
+}
+
+.browser-diag-button:disabled:hover {
+  background: transparent;
+  color: var(--text-secondary);
+}
+
 .browser-diag-panel {
   flex: 1;
   min-height: 0;
@@ -21048,7 +21057,9 @@ html[data-resolved-scheme='light'] .review-comment-confirm {
   flex: none;
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
+  row-gap: 4px;
   min-width: 0;
   min-height: 32px;
   padding: 4px 0 3px;
@@ -21108,6 +21119,22 @@ html[data-resolved-scheme='light'] .review-comment-confirm {
   color: var(--text-muted);
   font-size: 10.5px;
   font-variant-numeric: tabular-nums;
+}
+
+/* T88: HAR export actions sit after the summary; they wrap as a right-aligned
+   group on narrow docks (940 overlay) so nothing overflows horizontally. */
+.browser-diag-har {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+
+.browser-diag-har-button {
+  height: 22px;
+  padding: 0 6px;
+  font-size: 10.5px;
 }
 
 .browser-diag-error {
@@ -21306,6 +21333,27 @@ html[data-resolved-scheme='light'] .review-comment-confirm {
   letter-spacing: 0.02em;
 }
 
+.browser-diag-ct {
+  min-width: 0;
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0 4px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: 0;
+}
+
+.browser-diag-body-skip {
+  min-width: 0;
+  font-size: 9.5px;
+  overflow-wrap: anywhere;
+}
+
 .browser-diag-time {
   color: var(--text-muted);
 }
@@ -21357,6 +21405,67 @@ html[data-resolved-scheme='light'] .review-comment-confirm {
   font-family: var(--font-mono);
   font-size: 10px;
   line-height: 1.4;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+/* T88: expandable response-body detail (redacted, untrusted plain text). */
+.browser-diag-body {
+  margin-top: 2px;
+  color: var(--text-muted);
+  font-size: 10px;
+}
+
+.browser-diag-body summary {
+  width: fit-content;
+  color: var(--text-secondary);
+  font-size: 10px;
+  cursor: default;
+}
+
+.browser-diag-body summary:hover {
+  color: var(--text-primary);
+}
+
+.browser-diag-body-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 6px;
+  margin-top: 3px;
+  color: var(--text-muted);
+  font-size: 9.5px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.browser-diag-body-truncated {
+  flex: none;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--warn-bg);
+  color: var(--warn-text);
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.browser-diag-body-text {
+  margin: 3px 0 0;
+  padding: 5px 6px;
+  max-height: 150px;
+  overflow: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  background: var(--surface-card);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 1.45;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   -webkit-user-select: text;
@@ -21425,6 +21534,10 @@ html[data-resolved-scheme='light'] .browser-diag-row:hover {
 html[data-resolved-scheme='light'] .browser-diag-icon:hover,
 html[data-resolved-scheme='light'] .browser-diag-button:hover {
   background: rgba(0, 0, 0, 0.05);
+}
+
+html[data-resolved-scheme='light'] .browser-diag-button:disabled:hover {
+  background: transparent;
 }
 
 html[data-resolved-scheme='light'] .browser-diag-error {
