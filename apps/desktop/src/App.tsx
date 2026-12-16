@@ -12023,6 +12023,8 @@ export function App() {
               workspacePath={board.workspacePath}
               shortcut={shortcuts.terminal}
               toggleChords={terminalToggleChords}
+              terminalShell={state.preferences.terminalShell}
+              terminalFontSize={state.preferences.terminalFontSize}
               onQuote={handleAddQuote}
               onClosePanel={onCloseTerminalPanelStable}
             />

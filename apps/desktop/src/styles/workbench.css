@@ -22353,3 +22353,126 @@ html[data-resolved-scheme='light'] .review-collapsed {
   background: #f8f5ef;
   border-bottom-color: #e5e1d9;
 }
+
+/* ==========================================================================
+   T96 — Terminal shell + font-size preferences (Preferences → Terminal)
+   ========================================================================== */
+
+.terminal-panel {
+  --terminal-font-size: 13px;
+}
+
+.terminal-xterm {
+  font-size: var(--terminal-font-size, 13px);
+}
+
+.terminal-shell-control {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.terminal-shell-loading {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.terminal-shell-select {
+  min-width: 196px;
+  max-width: 100%;
+}
+
+.settings-terminal-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: -5px;
+  padding: 0 16px 11px;
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.settings-terminal-detail-copy {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.terminal-shell-fallback {
+  color: var(--warn-text);
+}
+
+.terminal-font-control {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.terminal-font-step {
+  min-width: 38px;
+  padding: 4px 8px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.terminal-font-select {
+  min-width: 76px;
+  padding-right: 26px;
+}
+
+.settings-terminal-preview-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 16px 12px;
+}
+
+.terminal-font-preview {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  min-width: 58px;
+  height: 42px;
+  padding: 0 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--surface-input);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  line-height: 1.2;
+  overflow: hidden;
+}
+
+.settings-terminal-preview-copy {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 11.5px;
+}
+
+.terminal-font-reset {
+  flex: none;
+}
+
+@media (max-width: 1050px) {
+  .terminal-shell-select {
+    min-width: 150px;
+  }
+
+  .settings-terminal-detail {
+    padding: 0 12px 10px;
+  }
+
+  .settings-terminal-preview-row {
+    padding: 10px 12px 12px;
+  }
+}

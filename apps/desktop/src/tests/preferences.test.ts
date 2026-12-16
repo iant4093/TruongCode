@@ -70,9 +70,11 @@ describe('UI preference defaults', () => {
       themePreset: 'default',
       zoom: 100,
       reduceMotion: 'system',
-      uiFont: 'system',
-      codeFont: 'system',
-      notifyAgent: true,
+  uiFont: 'system',
+  codeFont: 'system',
+  terminalShell: 'default',
+  terminalFontSize: 13,
+  notifyAgent: true,
       notifyPermissions: true,
       notifyQuestions: true,
       notifyErrors: false,
@@ -163,6 +165,58 @@ describe('preference validation', () => {
     expect(parsePreferences({ soundVolume: 41.6 }).soundVolume).toBe(42);
     expect(parsePreferences({ soundVolume: Number.NaN }).soundVolume).toBe(100);
     expect(parsePreferences({ soundVolume: Number.POSITIVE_INFINITY }).soundVolume).toBe(100);
+  });
+
+  it('T96 validates terminalShell and terminalFontSize: curated ids, 11–20 clamp, corrupt fallback, round-trip', () => {
+    // Defaults: Default ($SHELL) shell + 13 px (previous xterm size was 12.5).
+    expect(DEFAULT_PREFERENCES.terminalShell).toBe('default');
+    expect(DEFAULT_PREFERENCES.terminalFontSize).toBe(13);
+    expect(parsePreferences({}).terminalShell).toBe('default');
+    expect(parsePreferences({}).terminalFontSize).toBe(13);
+    // Every curated id round-trips (Unix + Windows names stored cross-platform;
+    // the host/list fallback decides whether it is usable on this machine).
+    for (const shell of ['default', 'zsh', 'bash', 'sh', 'pwsh', 'powershell', 'cmd'] as const) {
+      expect(parsePreferences({ terminalShell: shell }).terminalShell).toBe(shell);
+    }
+    // Unknown / non-string shells fall back to Default, never arbitrary input.
+    for (const bad of ['fish', 'sh -c evil', '/bin/bash', 'ZSH', '', ' zsh', 42, null, {}]) {
+      expect(parsePreferences({ terminalShell: bad }).terminalShell).toBe('default');
+    }
+    // Font size accepts every integer in 11–20 and clamps out-of-range numbers.
+    for (let size = 11; size <= 20; size += 1) {
+      expect(parsePreferences({ terminalFontSize: size }).terminalFontSize).toBe(size);
+    }
+    expect(parsePreferences({ terminalFontSize: 5 }).terminalFontSize).toBe(11);
+    expect(parsePreferences({ terminalFontSize: 0 }).terminalFontSize).toBe(11);
+    expect(parsePreferences({ terminalFontSize: -40 }).terminalFontSize).toBe(11);
+    expect(parsePreferences({ terminalFontSize: 99 }).terminalFontSize).toBe(20);
+    expect(parsePreferences({ terminalFontSize: 14.6 }).terminalFontSize).toBe(15);
+    expect(parsePreferences({ terminalFontSize: 10.4 }).terminalFontSize).toBe(11);
+    // Non-numeric / non-finite values fall back to the default.
+    for (const bad of ['16', null, undefined, true, {}, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(parsePreferences({ terminalFontSize: bad }).terminalFontSize).toBe(13);
+    }
+    // Persisted round-trip through localStorage keeps both fields.
+    const storage = memoryStorage();
+    const chosen: UiPreferences = {
+      ...DEFAULT_PREFERENCES,
+      terminalShell: 'bash',
+      terminalFontSize: 18,
+    };
+    expect(savePreferences(chosen, storage)).toBe(true);
+    expect(loadPreferences(storage)).toEqual(chosen);
+    // An old T94-era object without the fields loads the T96 defaults.
+    storage.setItem(
+      PREFS_STORAGE_KEY,
+      JSON.stringify({ spellcheck: false, colorScheme: 'light', zoom: 110 }),
+    );
+    expect(loadPreferences(storage)).toMatchObject({
+      spellcheck: false,
+      colorScheme: 'light',
+      zoom: 110,
+      terminalShell: 'default',
+      terminalFontSize: 13,
+    });
   });
 
   it('T55 validates followUpBehavior: Steer is the default, Queue round-trips, corrupt falls back to Steer', () => {

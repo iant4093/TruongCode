@@ -16,8 +16,9 @@ use std::time::Instant;
 use tempfile::TempDir;
 
 use crate::terminal::{
-    clamp_size, encode_base64, resolve_terminal_cwd, TerminalEventSink, TerminalExitEvent,
-    TerminalLimits, TerminalManager, TerminalOutputEvent,
+    allowed_shell_ids, clamp_size, discover_terminal_shells, encode_base64, resolve_terminal_cwd,
+    sanitize_shell_text, ShellEnvironment, TerminalEventSink, TerminalExitEvent, TerminalLimits,
+    TerminalManager, TerminalOutputEvent,
 };
 #[cfg(unix)]
 use crate::terminal::{ShellLaunch, TerminalOptions, READ_CHUNK_BYTES};
@@ -711,6 +712,329 @@ fn session_limit_and_close_all_work() {
 }
 
 // ---------------------------------------------------------------------------
+// T96 — curated shell discovery, validation and selection
+// ---------------------------------------------------------------------------
+
+#[test]
+fn allowed_shell_ids_are_a_fixed_curated_allowlist() {
+    #[cfg(unix)]
+    assert_eq!(allowed_shell_ids(), ["default", "zsh", "bash", "sh"]);
+    #[cfg(windows)]
+    assert_eq!(
+        allowed_shell_ids(),
+        ["default", "pwsh", "powershell", "cmd"]
+    );
+    assert!(allowed_shell_ids().contains(&"default"));
+    // Plain lowercase names only: no separators, flags, whitespace or control
+    // characters can ever be accepted as a shell id.
+    for id in allowed_shell_ids() {
+        assert!(
+            !id.is_empty() && id.chars().all(|ch| ch.is_ascii_lowercase()),
+            "unexpected shell id: {id:?}"
+        );
+    }
+    let mut unique = allowed_shell_ids().to_vec();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(unique.len(), allowed_shell_ids().len());
+}
+
+#[test]
+fn shell_display_text_is_sanitized_and_bounded() {
+    assert_eq!(sanitize_shell_text("a\nb\tc", 80), "a b c");
+    assert_eq!(sanitize_shell_text("evil\u{1b}[31mred", 80), "evil[31mred");
+    assert_eq!(sanitize_shell_text("a\u{202e}b", 80), "ab");
+    let long = "x".repeat(400);
+    let cleaned = sanitize_shell_text(&long, 50);
+    assert!(cleaned.chars().count() <= 50, "{}", cleaned.chars().count());
+    assert!(cleaned.ends_with('…'));
+}
+
+#[cfg(unix)]
+fn write_executable(path: &std::path::Path, contents: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, contents).expect("write fake shell");
+    let mut permissions = std::fs::metadata(path)
+        .expect("fake shell metadata")
+        .permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(path, permissions).expect("chmod fake shell");
+}
+
+#[cfg(unix)]
+#[test]
+fn shell_discovery_lists_only_curated_ids_with_resolved_availability() {
+    let dir = TempDir::new().expect("temp shell dir");
+    let zsh = dir.path().join("zsh");
+    let sh = dir.path().join("sh");
+    write_executable(&zsh, "#!/bin/sh\nexit 0\n");
+    write_executable(&sh, "#!/bin/sh\nexit 0\n");
+    // A non-executable `bash` and an unrelated executable `evil` must never be
+    // reported as selectable shells.
+    std::fs::write(dir.path().join("bash"), "#!/bin/sh\n").expect("write non-executable bash");
+    write_executable(&dir.path().join("evil"), "#!/bin/sh\n");
+
+    let path_env = dir.path().to_string_lossy().into_owned();
+    let env = ShellEnvironment::new(Some(&zsh.to_string_lossy()), Some(&path_env));
+    let shells = discover_terminal_shells(&env);
+
+    let ids: Vec<&str> = shells.iter().map(|shell| shell.id.as_str()).collect();
+    assert_eq!(ids.as_slice(), allowed_shell_ids());
+    assert_eq!(ids, ["default", "zsh", "bash", "sh"]);
+    assert!(shells.iter().all(|shell| shell.id != "evil"));
+
+    let default = &shells[0];
+    assert_eq!(default.id, "default");
+    assert!(default.available, "an executable $SHELL is available");
+    assert_eq!(
+        default.label,
+        format!("Default ($SHELL: {})", zsh.display())
+    );
+    assert_eq!(
+        default.path.as_deref(),
+        Some(zsh.to_string_lossy().as_ref())
+    );
+
+    let by_id = |id: &str| {
+        shells
+            .iter()
+            .find(|shell| shell.id == id)
+            .expect("shell row")
+    };
+    let zsh_row = by_id("zsh");
+    assert!(zsh_row.available);
+    assert_eq!(zsh_row.label, "zsh");
+    assert_eq!(
+        zsh_row.path.as_deref(),
+        Some(zsh.to_string_lossy().as_ref())
+    );
+    let bash_row = by_id("bash");
+    assert!(!bash_row.available, "non-executable bash is not offered");
+    assert_eq!(bash_row.path, None);
+    let sh_row = by_id("sh");
+    assert!(sh_row.available);
+    assert_eq!(sh_row.path.as_deref(), Some(sh.to_string_lossy().as_ref()));
+}
+
+#[cfg(unix)]
+#[test]
+fn shell_discovery_falls_back_to_system_shell_and_sanitizes_labels() {
+    let dir = TempDir::new().expect("temp shell dir");
+    let not_executable = dir.path().join("not-a-shell");
+    std::fs::write(&not_executable, "text").expect("write non-executable file");
+    let fake_sh = dir.path().join("sh");
+    write_executable(&fake_sh, "#!/bin/sh\nexit 0\n");
+    let env = ShellEnvironment::new(
+        Some(&not_executable.to_string_lossy()),
+        Some(&dir.path().to_string_lossy()),
+    );
+    let shells = discover_terminal_shells(&env);
+    let default = &shells[0];
+    assert!(
+        default.available,
+        "system fallback shell should be available"
+    );
+    assert!(!default.label.contains("$SHELL"), "{}", default.label);
+    assert!(default.label.starts_with("Default ("), "{}", default.label);
+    assert!(
+        default
+            .path
+            .as_deref()
+            .is_some_and(|path| std::path::Path::new(path).is_absolute()),
+        "{:?}",
+        default.path
+    );
+    // Only the fake `sh` is on PATH: zsh/bash are unavailable and expose no path.
+    assert!(!shells[1].available);
+    assert!(!shells[2].available);
+    assert!(shells[3].available);
+    assert_eq!(
+        shells[3].path.as_deref(),
+        Some(fake_sh.to_string_lossy().as_ref())
+    );
+
+    // Control characters in $SHELL-derived labels/paths are stripped and bounded.
+    let weird = dir.path().join("weird\nname\u{1b}");
+    write_executable(&weird, "#!/bin/sh\nexit 0\n");
+    let weird_env = ShellEnvironment::new(
+        Some(&weird.to_string_lossy()),
+        Some(&dir.path().to_string_lossy()),
+    );
+    let weird_shells = discover_terminal_shells(&weird_env);
+    let weird_default = &weird_shells[0];
+    assert!(weird_default.available);
+    assert!(
+        weird_default.label.contains("Default ($SHELL:"),
+        "{}",
+        weird_default.label
+    );
+    assert!(
+        !weird_default.label.chars().any(char::is_control),
+        "{}",
+        weird_default.label
+    );
+    assert!(
+        weird_default.label.chars().count() <= 260,
+        "{}",
+        weird_default.label.chars().count()
+    );
+    let weird_path = weird_default.path.as_deref().unwrap_or_default();
+    assert!(!weird_path.chars().any(char::is_control), "{weird_path}");
+}
+
+#[cfg(unix)]
+#[test]
+fn invalid_shell_ids_are_rejected_before_any_pty_is_created() {
+    let sink = Arc::new(RecordingSink::default());
+    let manager = test_manager(Arc::clone(&sink));
+    let (_root, workspace) = temp_workspace();
+    for bad in [
+        "sh -c evil",
+        "bash; rm -rf /",
+        "/bin/bash",
+        "../sh",
+        "zsh -l",
+        "ZSH",
+        "",
+        " zsh",
+        "zsh ",
+        "powershell",
+        "pwsh",
+        "cmd",
+    ] {
+        let error = manager
+            .open_with_shell(&workspace, 80, 24, Some(bad))
+            .expect_err("non-allowlisted shell must be rejected");
+        assert!(error.starts_with("invalid shell:"), "{bad:?} → {error}");
+        assert!(error.contains("default, zsh, bash, sh"), "{error}");
+        assert!(
+            !error.contains("rm -rf") && !error.contains("-c evil"),
+            "untrusted input must not be echoed: {error}"
+        );
+        assert!(error.chars().count() < 120, "{error}");
+    }
+    assert!(manager.list().is_empty(), "no PTY/session was created");
+    assert!(sink.output_events().is_empty());
+    assert!(sink.exit_events().is_empty());
+    assert!(manager.wait_until_idle(Duration::from_millis(100)));
+}
+
+#[cfg(unix)]
+#[test]
+fn unavailable_curated_shell_fails_cleanly_without_spawning() {
+    let sink = Arc::new(RecordingSink::default());
+    let manager = test_manager(Arc::clone(&sink));
+    let (_root, workspace) = temp_workspace();
+    let empty = TempDir::new().expect("empty path dir");
+    let env = ShellEnvironment::new(Some("/bin/sh"), Some(&empty.path().to_string_lossy()));
+    let error = manager
+        .open_with_shell_in(&workspace, 80, 24, Some("bash"), &env)
+        .expect_err("bash is not on the empty PATH");
+    assert!(
+        error.contains("terminal shell `bash` is not available"),
+        "{error}"
+    );
+    assert!(manager.list().is_empty(), "no session or PTY was created");
+    assert!(sink.output_events().is_empty());
+    assert!(sink.exit_events().is_empty());
+    assert!(manager.wait_until_idle(Duration::from_millis(100)));
+}
+
+#[cfg(unix)]
+#[test]
+fn chosen_shell_is_resolved_from_path_with_login_args() {
+    let sink = Arc::new(RecordingSink::default());
+    let manager = test_manager(Arc::clone(&sink));
+    let (_root, workspace) = temp_workspace();
+    let dir = TempDir::new().expect("fake shell dir");
+    let fake_bash = dir.path().join("bash");
+    write_executable(
+        &fake_bash,
+        "#!/bin/sh\nprintf 'T96_CHOSEN=%s|%s\\n' \"$(basename \"$0\")\" \"$1\"\n",
+    );
+    let env = ShellEnvironment::new(Some("/bin/sh"), Some(&dir.path().to_string_lossy()));
+    let info = manager
+        .open_with_shell_in(&workspace, 80, 24, Some("bash"), &env)
+        .expect("spawn chosen shell");
+    assert_eq!(info.shell, "bash");
+    assert_eq!(info.cwd, workspace.to_string_lossy());
+    let text = sink.wait_for_output("T96_CHOSEN=", WAIT);
+    assert!(
+        text.contains("T96_CHOSEN=bash|-l"),
+        "chosen binary must be the PATH `bash` with the login arg: {text:?}"
+    );
+    assert!(wait_until(|| manager.list().is_empty(), WAIT));
+    assert!(manager.wait_until_idle(Duration::from_secs(5)));
+}
+
+#[cfg(unix)]
+#[test]
+fn real_bash_and_sh_can_be_selected_and_run_interactive_commands() {
+    let shells = discover_terminal_shells(&ShellEnvironment::from_process());
+    let available = |id: &str| shells.iter().any(|shell| shell.id == id && shell.available);
+    assert!(available("sh"), "a POSIX sh must be on PATH for T96 tests");
+
+    let sink = Arc::new(RecordingSink::default());
+    let manager = test_manager(Arc::clone(&sink));
+    let (_root, workspace) = temp_workspace();
+
+    // `sh`: the chosen shell is reported and `$0` is not bash.
+    let sh_info = manager
+        .open_with_shell(&workspace, 100, 34, Some("sh"))
+        .expect("open sh");
+    assert_eq!(sh_info.shell, "sh");
+    manager
+        .write(&sh_info.id, "printf 'T96_%s=%s\\n' REAL_SH \"$0\"\n")
+        .expect("write sh marker");
+    let sh_text = sink.wait_for_output("T96_REAL_SH=", WAIT);
+    let sh_line = sh_text
+        .lines()
+        .find(|line| line.starts_with("T96_REAL_SH="))
+        .unwrap_or_default()
+        .to_owned();
+    assert!(sh_line.to_ascii_lowercase().contains("sh"), "{sh_line:?}");
+    assert!(
+        !sh_line.to_ascii_lowercase().contains("bash"),
+        "`sh` must not resolve to bash: {sh_line:?}"
+    );
+    manager.close(&sh_info.id);
+    assert!(manager.wait_until_idle(Duration::from_secs(5)));
+
+    if available("bash") {
+        let bash_info = manager
+            .open_with_shell(&workspace, 100, 34, Some("bash"))
+            .expect("open bash");
+        assert_eq!(bash_info.shell, "bash");
+        manager
+            .write(
+                &bash_info.id,
+                "printf 'T96_%s=%s|%s|%s\\n' REAL_BASH \"$0\" \"${BASH_VERSION:-none}\" \"$(shopt -q login_shell && echo login || echo nologin)\"\n",
+            )
+            .expect("write bash marker");
+        let bash_text = sink.wait_for_output("T96_REAL_BASH=", WAIT);
+        let bash_line = bash_text
+            .lines()
+            .find(|line| line.starts_with("T96_REAL_BASH="))
+            .unwrap_or_default()
+            .to_owned();
+        assert!(bash_line.contains("bash"), "{bash_line:?}");
+        assert!(!bash_line.contains("BASH=none"), "{bash_line:?}");
+        assert!(
+            bash_line.contains("|login"),
+            "chosen bash keeps login semantics: {bash_line:?}"
+        );
+        manager.close(&bash_info.id);
+        assert!(manager.wait_until_idle(Duration::from_secs(5)));
+    }
+
+    // The default (omitted shell) is still the pinned legacy test shell.
+    let default_info = manager.open(&workspace, 80, 24).expect("open default");
+    assert_eq!(default_info.shell, "sh");
+    manager.close(&default_info.id);
+    assert!(manager.wait_until_idle(Duration::from_secs(5)));
+}
+
+// ---------------------------------------------------------------------------
 // Tauri IPC + real event channel (mock runtime, real PTY shell)
 // ---------------------------------------------------------------------------
 
@@ -876,6 +1200,242 @@ async fn terminal_ipc_commands_and_events_work_end_to_end() {
         invoke_ipc(&webview, "terminal_close_all", json!({})).expect("terminal_close_all IPC ok");
     assert_eq!(closed_all, json!(1));
     assert!(terminals.wait_until_idle(Duration::from_secs(5)));
+    let listed = invoke_ipc(&webview, "terminal_list", json!({})).expect("final list");
+    assert_eq!(listed, json!([]));
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_shell_ipc_lists_selects_and_validates_curated_shells() {
+    use serde_json::{json, Value};
+    use tauri::test::{mock_builder, MockRuntime};
+    use tauri::{Listener, Manager, WebviewWindowBuilder};
+
+    use crate::app::AppRuntime;
+    use crate::bridge::{EventSink, TauriEventSink};
+    use crate::terminal::TauriTerminalSink;
+    use crate::tests::{
+        invoke_ipc, mock_context_with_updater_plugin, wait_for_captured_event, MockProvider,
+        WorkspaceFixture,
+    };
+
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .expect("build mock Tauri application");
+
+    let captured_output: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    {
+        let captured = Arc::clone(&captured_output);
+        app.listen(TERMINAL_OUTPUT_EVENT, move |event| {
+            if let Ok(value) = serde_json::from_str::<Value>(event.payload()) {
+                match captured.lock() {
+                    Ok(mut guard) => guard.push(value),
+                    Err(poisoned) => poisoned.into_inner().push(value),
+                }
+            }
+        });
+    }
+
+    let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
+    app.manage(Arc::clone(&runtime));
+
+    let terminal_sink: Arc<dyn TerminalEventSink> =
+        Arc::new(TauriTerminalSink::new(app.handle().clone()));
+    let terminals = Arc::new(TerminalManager::new_with_options(
+        terminal_sink,
+        TerminalOptions {
+            limits: TerminalLimits::default(),
+            shell: Some(ShellLaunch::new("/bin/sh", &[], "sh")),
+        },
+    ));
+    app.manage(Arc::clone(&terminals));
+
+    let webview: tauri::WebviewWindow<MockRuntime> =
+        WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("create mock webview");
+
+    // `list_terminal_shells` returns only the curated allowlist with labels and
+    // availability resolved from the real process environment.
+    let listed = invoke_ipc(&webview, "list_terminal_shells", json!({}))
+        .expect("list_terminal_shells IPC ok");
+    let shells = listed.as_array().expect("shell list array");
+    let ids: Vec<&str> = shells
+        .iter()
+        .map(|shell| shell["id"].as_str().expect("shell id"))
+        .collect();
+    assert_eq!(ids.as_slice(), allowed_shell_ids());
+    let default = &shells[0];
+    assert_eq!(default["id"], "default");
+    assert_eq!(default["available"], true);
+    let default_label = default["label"].as_str().expect("default label");
+    assert!(default_label.starts_with("Default ("), "{default_label}");
+    assert!(
+        default["path"].is_string(),
+        "resolved default path: {default}"
+    );
+    for shell in shells {
+        assert!(shell["label"].is_string(), "{shell}");
+        assert!(shell["available"].is_boolean(), "{shell}");
+        assert!(
+            shell.get("path").is_some(),
+            "path field is always present: {shell}"
+        );
+    }
+    let bash_available = shells
+        .iter()
+        .any(|shell| shell["id"] == "bash" && shell["available"] == true);
+    let sh_available = shells
+        .iter()
+        .any(|shell| shell["id"] == "sh" && shell["available"] == true);
+    assert!(sh_available, "`sh` must be on PATH for the IPC shell test");
+
+    // An arbitrary command string is rejected with a clean `invalid shell`
+    // error before any PTY or session exists.
+    let invalid = invoke_ipc(
+        &webview,
+        "terminal_open",
+        json!({"cwd": null, "cols": 80, "rows": 24, "shell": "sh -c evil"}),
+    )
+    .expect_err("shell command strings must be rejected");
+    let invalid_message = invalid.to_string();
+    assert!(
+        invalid_message.contains("invalid shell"),
+        "{invalid_message}"
+    );
+    assert!(!invalid_message.contains("-c evil"), "{invalid_message}");
+    let empty = invoke_ipc(&webview, "terminal_list", json!({})).expect("empty list");
+    assert_eq!(empty, json!([]));
+
+    // Omitting `shell` keeps the legacy default (the pinned `/bin/sh` here).
+    let legacy = invoke_ipc(
+        &webview,
+        "terminal_open",
+        json!({"cwd": null, "cols": 80, "rows": 24}),
+    )
+    .expect("legacy terminal_open without shell");
+    assert_eq!(legacy["shell"], "sh");
+    let legacy_id = legacy["id"].as_str().expect("legacy id").to_owned();
+    invoke_ipc(&webview, "terminal_close", json!({"id": legacy_id}))
+        .expect("close legacy terminal");
+    assert!(terminals.wait_until_idle(Duration::from_secs(5)));
+
+    // Explicit `shell: "sh"` spawns a real sh PTY and reports the chosen name.
+    let chosen = invoke_ipc(
+        &webview,
+        "terminal_open",
+        json!({"cwd": null, "cols": 100, "rows": 34, "shell": "sh"}),
+    )
+    .expect("terminal_open with sh");
+    assert_eq!(chosen["shell"], "sh");
+    let chosen_id = chosen["id"].as_str().expect("chosen id").to_owned();
+    invoke_ipc(
+        &webview,
+        "terminal_write",
+        json!({"id": chosen_id, "data": "printf 'T96_%s=%s\\n' IPC_SHELL \"$0\"\n"}),
+    )
+    .expect("write sh marker");
+    wait_for_captured_event(
+        &captured_output,
+        |event| {
+            event["id"] == chosen_id.as_str()
+                && event["data_base64"]
+                    .as_str()
+                    .map(|encoded| {
+                        String::from_utf8_lossy(&decode_base64(encoded)).contains("T96_IPC_SHELL=")
+                    })
+                    .unwrap_or(false)
+        },
+        WAIT,
+    )
+    .await;
+    let sh_output: String = {
+        let guard = match captured_output.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard
+            .iter()
+            .filter(|event| event["id"] == chosen_id.as_str())
+            .filter_map(|event| event["data_base64"].as_str())
+            .flat_map(decode_base64)
+            .map(|byte| byte as char)
+            .collect()
+    };
+    let sh_line = sh_output
+        .lines()
+        .find(|line| line.starts_with("T96_IPC_SHELL="))
+        .unwrap_or_default()
+        .to_owned();
+    assert!(sh_line.contains("sh"), "{sh_line:?}");
+    assert!(!sh_line.contains("bash"), "{sh_line:?}");
+    invoke_ipc(&webview, "terminal_close", json!({"id": chosen_id}))
+        .expect("close chosen sh terminal");
+    assert!(terminals.wait_until_idle(Duration::from_secs(5)));
+
+    // Explicit `shell: "bash"` when installed spawns bash from PATH.
+    if bash_available {
+        let bash = invoke_ipc(
+            &webview,
+            "terminal_open",
+            json!({"cwd": null, "cols": 100, "rows": 34, "shell": "bash"}),
+        )
+        .expect("terminal_open with bash");
+        assert_eq!(bash["shell"], "bash");
+        let bash_id = bash["id"].as_str().expect("bash id").to_owned();
+        invoke_ipc(
+            &webview,
+            "terminal_write",
+            json!({"id": bash_id, "data": "printf 'T96_%s=%s|%s\\n' IPC_BASH \"$0\" \"${BASH_VERSION:-none}\"\n"}),
+        )
+        .expect("write bash marker");
+        wait_for_captured_event(
+            &captured_output,
+            |event| {
+                event["id"] == bash_id.as_str()
+                    && event["data_base64"]
+                        .as_str()
+                        .map(|encoded| {
+                            String::from_utf8_lossy(&decode_base64(encoded))
+                                .contains("T96_IPC_BASH=")
+                        })
+                        .unwrap_or(false)
+            },
+            WAIT,
+        )
+        .await;
+        let bash_output: String = {
+            let guard = match captured_output.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard
+                .iter()
+                .filter(|event| event["id"] == bash_id.as_str())
+                .filter_map(|event| event["data_base64"].as_str())
+                .flat_map(decode_base64)
+                .map(|byte| byte as char)
+                .collect()
+        };
+        let bash_line = bash_output
+            .lines()
+            .find(|line| line.starts_with("T96_IPC_BASH="))
+            .unwrap_or_default()
+            .to_owned();
+        assert!(bash_line.contains("bash"), "{bash_line:?}");
+        assert!(!bash_line.contains("BASH=none"), "{bash_line:?}");
+        invoke_ipc(&webview, "terminal_close", json!({"id": bash_id}))
+            .expect("close chosen bash terminal");
+        assert!(terminals.wait_until_idle(Duration::from_secs(5)));
+    }
+
     let listed = invoke_ipc(&webview, "terminal_list", json!({})).expect("final list");
     assert_eq!(listed, json!([]));
 
