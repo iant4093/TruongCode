@@ -510,7 +510,7 @@ describe('BrowserDiagnostics — console & network sheet', () => {
     click(diag('[data-browser-diag-filter="failed"]') as HTMLElement);
     expect(diagAll('[data-browser-diag-row="network"]')).toEqual([]);
     expect(diag('[data-browser-diag-empty="network"]')?.textContent).toContain(
-      'No failed network requests.',
+      'No failed network activity.',
     );
   });
 
@@ -647,9 +647,9 @@ describe('BrowserDiagnostics — console & network sheet', () => {
     const emptyCopy = diag('[data-browser-har-copy]') as HTMLButtonElement;
     expect(emptyExport.disabled).toBe(true);
     expect(emptyCopy.disabled).toBe(true);
-    expect(emptyExport.getAttribute('title')).toBe('No network requests to export yet.');
+    expect(emptyExport.getAttribute('title')).toBe('No network activity to export yet.');
     expect(diag('[data-browser-diag-empty="network"]')?.textContent).toContain(
-      'No network requests yet.',
+      'No network activity yet.',
     );
     click(emptyExport);
     click(emptyCopy);
@@ -727,7 +727,7 @@ describe('BrowserDiagnostics — console & network sheet', () => {
     expect(diag('[data-browser-diag-row="console"]')).toBeNull();
     click(diag('[data-browser-diag-tab="network"]') as HTMLElement);
     expect(diag('[data-browser-diag-empty="network"]')?.textContent).toContain(
-      'No network requests yet.',
+      'No network activity yet.',
     );
 
     // Clear result: empty buffer + a "Cleared N …" status, and no old rows.
@@ -964,7 +964,7 @@ describe('BrowserPanel — T76 diagnostics wiring', () => {
     await settle(10);
     expect(readBrowserNetwork).toHaveBeenCalledWith({ clear: true, limit: 250 });
     expect(diag('[data-browser-diag-empty="network"]')?.textContent).toContain(
-      'No network requests yet.',
+      'No network activity yet.',
     );
     expect(diag('[data-browser-diag-cleared]')?.textContent).toBe(
       'Cleared 3 network requests.',
@@ -1270,5 +1270,325 @@ describe('BrowserPanel — T76 diagnostics wiring', () => {
     expect(exportBrowserHar).not.toHaveBeenCalled();
     expect(buildBrowserHar).not.toHaveBeenCalled();
     expect(diag('[data-browser-notice]')).toBeNull();
+  });
+});
+
+// T94 — WebSocket rows in the Diagnostics Network tab. Deterministic fixtures
+// matching the host-validated `BrowserNetworkEntry` shape (one row per
+// connection; counts/bytes only — no payloads exist to expand).
+const WS_NETWORK_DIAG: BrowserNetworkDiagnostics = {
+  kind: 'network',
+  tabId: 'tab_1',
+  url: 'http://127.0.0.1:3000/ws-fixture',
+  title: 'WS fixture',
+  instrumented: true,
+  total: 6,
+  matched: 6,
+  returned: 6,
+  errors: 3,
+  dropped: 0,
+  truncated: false,
+  entries: [
+    {
+      id: 'w1',
+      seq: 1,
+      kind: 'websocket',
+      method: 'WS',
+      url: 'ws://127.0.0.1:3000/connecting',
+      status: 0,
+      ok: false,
+      durationMs: 0,
+      sizeBytes: 0,
+      startedAt: T0,
+      pending: true,
+      ws: {
+        state: 'connecting',
+        protocol: '',
+        sentMessages: 0,
+        receivedMessages: 0,
+        sentBytes: 0,
+        receivedBytes: 0,
+        closeCode: 0,
+        closeReason: '',
+      },
+    },
+    {
+      id: 'w2',
+      seq: 2,
+      kind: 'websocket',
+      method: 'WS',
+      url: 'ws://127.0.0.1:3000/socket?token=REDACTED&room=1',
+      status: 101,
+      ok: true,
+      durationMs: 1200,
+      sizeBytes: 0,
+      startedAt: T0 + 20,
+      pending: false,
+      ws: {
+        state: 'open',
+        protocol: 'chat',
+        sentMessages: 2,
+        receivedMessages: 3,
+        sentBytes: 17,
+        receivedBytes: 42,
+        closeCode: 0,
+        closeReason: '',
+      },
+    },
+    {
+      id: 'w3',
+      seq: 3,
+      kind: 'websocket',
+      method: 'WS',
+      url: 'ws://127.0.0.1:3000/chat',
+      status: 101,
+      ok: true,
+      durationMs: 2500,
+      sizeBytes: 0,
+      startedAt: T0 + 40,
+      pending: false,
+      ws: {
+        state: 'closed',
+        protocol: 'chat',
+        sentMessages: 1,
+        receivedMessages: 0,
+        sentBytes: 5,
+        receivedBytes: 0,
+        closeCode: 1000,
+        closeReason: 'bye',
+      },
+    },
+    {
+      id: 'w4',
+      seq: 4,
+      kind: 'websocket',
+      method: 'WS',
+      url: 'ws://127.0.0.1:3000/abnormal',
+      status: 101,
+      ok: false,
+      durationMs: 300,
+      sizeBytes: 0,
+      startedAt: T0 + 60,
+      pending: false,
+      error: 'WebSocket error',
+      ws: {
+        state: 'error',
+        protocol: '',
+        sentMessages: 0,
+        receivedMessages: 0,
+        sentBytes: 0,
+        receivedBytes: 0,
+        closeCode: 1006,
+        closeReason: 'reset by peer',
+        error: 'WebSocket error',
+      },
+    },
+    {
+      id: 'w5',
+      seq: 5,
+      kind: 'websocket',
+      method: 'WS',
+      url: 'ws://127.0.0.1:3000/bad?token=REDACTED',
+      status: 0,
+      ok: false,
+      durationMs: 0,
+      sizeBytes: 0,
+      startedAt: T0 + 80,
+      pending: false,
+      error: 'WebSocket construction failed',
+      ws: {
+        state: 'failed',
+        protocol: '',
+        sentMessages: 0,
+        receivedMessages: 0,
+        sentBytes: 0,
+        receivedBytes: 0,
+        closeCode: 0,
+        closeReason: '',
+        error: 'WebSocket construction failed',
+      },
+    },
+    {
+      id: 'w6',
+      seq: 6,
+      kind: 'websocket',
+      method: 'WS',
+      url: 'ws://127.0.0.1:3000/error',
+      status: 0,
+      ok: false,
+      durationMs: 5,
+      sizeBytes: 0,
+      startedAt: T0 + 100,
+      pending: false,
+      error: 'WebSocket error',
+      ws: {
+        state: 'error',
+        protocol: '',
+        sentMessages: 0,
+        receivedMessages: 0,
+        sentBytes: 0,
+        receivedBytes: 0,
+        closeCode: 0,
+        closeReason: '',
+        error: 'WebSocket error',
+      },
+    },
+  ],
+};
+
+function wsRow(id: string): HTMLElement {
+  const row = container.querySelector<HTMLElement>(`[data-browser-diag-id="${id}"]`);
+  if (!row) throw new Error(`Missing WS row ${id}`);
+  return row;
+}
+
+describe('T94 BrowserDiagnostics — WebSocket network rows', () => {
+  it('renders WS rows with kind badge, state/status pill, counts/bytes, close details, protocol and duration — no body expander', () => {
+    renderSheet({ networkData: WS_NETWORK_DIAG });
+    click(diag('[data-browser-diag-tab="network"]') as HTMLElement);
+
+    // Counts include WebSocket connections; failed count includes error/failed only.
+    expect(diag('[data-browser-diag-count="network"]')?.textContent).toBe('6');
+    expect(diag('[data-browser-diag-error-count="network"]')?.textContent).toBe('3');
+    expect(diag('[data-browser-diag-summary="network"]')?.textContent).toBe(
+      '6 requests · 3 failed',
+    );
+
+    const rows = diagAll('[data-browser-diag-row="network"]');
+    expect(rows.map((row) => row.getAttribute('data-browser-diag-id'))).toEqual([
+      'w6',
+      'w5',
+      'w4',
+      'w3',
+      'w2',
+      'w1',
+    ]);
+    for (const row of rows) {
+      expect(row.getAttribute('data-browser-diag-kind')).toBe('websocket');
+      expect(row.querySelector('.browser-diag-tag')?.textContent).toBe('WS');
+      expect(row.querySelector('[data-browser-diag-ws-note]')?.textContent).toBe(
+        'WebSocket payloads are not captured.',
+      );
+    }
+
+    // Open (101 green): counts + bytes, protocol, duration, no close details.
+    const open = wsRow('w2');
+    expect(open.getAttribute('data-browser-diag-tone')).toBe('ok');
+    expect(open.getAttribute('data-browser-diag-ws-state')).toBe('open');
+    expect(open.querySelector('[data-browser-diag-status]')?.textContent).toBe('101');
+    expect(open.querySelector('[data-browser-diag-ws-counts]')?.textContent).toBe(
+      'sent 2 msgs / 17 B · recv 3 msgs / 42 B',
+    );
+    expect(open.querySelector('[data-browser-diag-ws-close]')).toBeNull();
+    expect(open.querySelector('[data-browser-diag-ws-protocol]')?.textContent).toBe(
+      'protocol chat',
+    );
+    expect(open.textContent).toContain('1.20 s');
+    expect(open.querySelector('[data-browser-diag-body]')).toBeNull();
+
+    // Cleanly closed (muted): close code/reason; still not a failure.
+    const closed = wsRow('w3');
+    expect(closed.getAttribute('data-browser-diag-tone')).toBe('muted');
+    expect(closed.getAttribute('data-browser-diag-ws-state')).toBe('closed');
+    expect(closed.querySelector('[data-browser-diag-status]')?.textContent).toBe('1000');
+    expect(closed.querySelector('[data-browser-diag-ws-close]')?.textContent).toBe(
+      'close 1000 (bye)',
+    );
+    expect(closed.textContent).toContain('sent 1 msg / 5 B · recv 0 msgs / 0 B');
+
+    // Abnormal close (amber): 1006 + reason + generic error text.
+    const abnormal = wsRow('w4');
+    expect(abnormal.getAttribute('data-browser-diag-tone')).toBe('warn');
+    expect(abnormal.getAttribute('data-browser-diag-ws-state')).toBe('error');
+    expect(abnormal.querySelector('[data-browser-diag-status]')?.textContent).toBe('1006');
+    expect(abnormal.querySelector('[data-browser-diag-ws-close]')?.textContent).toBe(
+      'close 1006 (reset by peer)',
+    );
+    expect(abnormal.querySelector('.browser-diag-error-text')?.textContent).toBe(
+      'WebSocket error',
+    );
+
+    // Failed construction (red): failed pill + generic label.
+    const failed = wsRow('w5');
+    expect(failed.getAttribute('data-browser-diag-tone')).toBe('error');
+    expect(failed.getAttribute('data-browser-diag-ws-state')).toBe('failed');
+    expect(failed.querySelector('[data-browser-diag-status]')?.textContent).toBe('failed');
+    expect(failed.querySelector('.browser-diag-error-text')?.textContent).toBe(
+      'WebSocket construction failed',
+    );
+
+    // Error without a close code (red) → `error` pill.
+    const errored = wsRow('w6');
+    expect(errored.getAttribute('data-browser-diag-tone')).toBe('error');
+    expect(errored.querySelector('[data-browser-diag-status]')?.textContent).toBe('error');
+
+    // Connecting (pending): pending pill, no close details, no failure.
+    const connecting = wsRow('w1');
+    expect(connecting.getAttribute('data-browser-diag-tone')).toBe('pending');
+    expect(connecting.querySelector('[data-browser-diag-status]')?.textContent).toBe('pending');
+    expect(connecting.querySelector('[data-browser-diag-ws-close]')).toBeNull();
+
+    // No WS row gets an expandable body; the footnote explains why.
+    expect(diagAll('[data-browser-diag-body]')).toEqual([]);
+    expect(diagAll('[data-browser-diag-body-toggle]')).toEqual([]);
+    expect(container.textContent).not.toContain('Show body');
+    expect(diag('[data-browser-diag-foot]')?.textContent).toContain(
+      'WebSocket connections show counts/bytes only; no message payloads are stored.',
+    );
+  });
+
+  it('filters All/Failed over WS rows and keeps HAR actions available for a WS-only ring', () => {
+    const callbacks = renderSheet({ networkData: WS_NETWORK_DIAG });
+    click(diag('[data-browser-diag-tab="network"]') as HTMLElement);
+    click(diag('[data-browser-diag-filter="failed"]') as HTMLElement);
+    expect(
+      diagAll('[data-browser-diag-row="network"]').map((row) =>
+        row.getAttribute('data-browser-diag-id'),
+      ),
+    ).toEqual(['w6', 'w5', 'w4']);
+    const exportButton = diag('[data-browser-har-export]') as HTMLButtonElement;
+    const copyButton = diag('[data-browser-har-copy]') as HTMLButtonElement;
+    expect(exportButton.disabled).toBe(false);
+    expect(copyButton.disabled).toBe(false);
+    click(exportButton);
+    click(copyButton);
+    expect(callbacks.onExportHar).toHaveBeenCalledTimes(1);
+    expect(callbacks.onCopyHar).toHaveBeenCalledTimes(1);
+    click(diag('[data-browser-diag-filter="all"]') as HTMLElement);
+    expect(diagAll('[data-browser-diag-row="network"]')).toHaveLength(6);
+    click(diag('[data-browser-diag-clear]') as HTMLElement);
+    expect(callbacks.onClear).toHaveBeenCalledWith('network');
+  });
+
+  it('renders untrusted WS close reason and protocol literally — never as HTML', () => {
+    const hostile = '<img src=x onerror="window.__t94pwn=1">';
+    const data: BrowserNetworkDiagnostics = {
+      ...WS_NETWORK_DIAG,
+      entries: [
+        {
+          ...WS_NETWORK_DIAG.entries[2]!,
+          id: 'w9',
+          url: 'ws://127.0.0.1:3000/hostile?token=REDACTED',
+          ws: {
+            ...WS_NETWORK_DIAG.entries[2]!.ws!,
+            protocol: 'chat',
+            closeReason: hostile,
+          },
+        },
+      ],
+      total: 1,
+      matched: 1,
+      returned: 1,
+      errors: 0,
+    };
+    renderSheet({ networkData: data });
+    click(diag('[data-browser-diag-tab="network"]') as HTMLElement);
+    const row = wsRow('w9');
+    expect(row.querySelector('img')).toBeNull();
+    expect(row.querySelector('[data-browser-diag-ws-close]')?.textContent).toBe(
+      `close 1000 (${hostile})`,
+    );
+    expect((window as unknown as { __t94pwn?: unknown }).__t94pwn).toBeUndefined();
+    expect(container.textContent).toContain(hostile);
   });
 });

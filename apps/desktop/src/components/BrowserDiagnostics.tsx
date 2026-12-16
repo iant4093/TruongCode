@@ -53,10 +53,20 @@ import {
   networkStatusLabel,
   networkStatusTone,
   networkSummary,
+  networkWebSocketCloseLabel,
+  networkWebSocketCountsLabel,
+  networkWebSocketInfo,
+  networkWebSocketProtocolLabel,
+  networkWebSocketStateLabel,
+  WEB_SOCKET_NO_PAYLOAD_NOTE,
   type BrowserConsoleFilter,
   type BrowserNetworkFilter,
 } from '../lib/browserDiagnostics';
-import { BROWSER_DIAG_BODY_FOOTNOTE, HAR_EMPTY_TITLE } from '../lib/browserHar';
+import {
+  BROWSER_DIAG_BODY_FOOTNOTE,
+  BROWSER_DIAG_WS_FOOTNOTE,
+  HAR_EMPTY_TITLE,
+} from '../lib/browserHar';
 
 export type BrowserDiagnosticsTab = 'console' | 'network';
 
@@ -142,6 +152,11 @@ function ConsoleRow({ entry }: { entry: BrowserConsoleEntry }) {
 
 function NetworkRow({ entry }: { entry: BrowserNetworkEntry }) {
   const tone = networkStatusTone(entry);
+  const ws = networkWebSocketInfo(entry);
+  const wsCounts = networkWebSocketCountsLabel(entry);
+  const wsClose = networkWebSocketCloseLabel(entry);
+  const wsProtocol = networkWebSocketProtocolLabel(entry);
+  const wsState = networkWebSocketStateLabel(entry);
   const size = formatNetworkSize(entry);
   const contentType = networkContentTypeLabel(entry);
   const bodySkipped = networkBodySkippedNote(entry);
@@ -152,19 +167,23 @@ function NetworkRow({ entry }: { entry: BrowserNetworkEntry }) {
       data-browser-diag-row="network"
       data-browser-diag-tone={tone}
       data-browser-diag-kind={entry.kind}
+      data-browser-diag-ws-state={ws?.state}
       data-browser-diag-id={entry.id}
     >
       <span
         className={`browser-diag-status is-${tone}`}
         data-browser-diag-status
+        data-browser-diag-ws-state={ws?.state}
         title={
-          entry.pending
-            ? 'Request in flight'
-            : entry.ok
-              ? 'Successful response (2xx)'
-              : entry.status === 0
-                ? 'Request failed before a response'
-                : `HTTP ${entry.status}${entry.error ? ` — ${entry.error}` : ''}`
+          ws
+            ? `${wsState}${entry.error ? ` — ${entry.error}` : ''}`
+            : entry.pending
+              ? 'Request in flight'
+              : entry.ok
+                ? 'Successful response (2xx)'
+                : entry.status === 0
+                  ? 'Request failed before a response'
+                  : `HTTP ${entry.status}${entry.error ? ` — ${entry.error}` : ''}`
         }
       >
         {networkStatusLabel(entry)}
@@ -181,7 +200,7 @@ function NetworkRow({ entry }: { entry: BrowserNetworkEntry }) {
           <span className="browser-diag-time" title="Started at">
             {formatDiagClock(entry.startedAt)}
           </span>
-          {!entry.pending && (
+          {!entry.pending && !ws && (
             <span title="Duration">{formatDiagDuration(entry.durationMs)}</span>
           )}
           {size.length > 0 && (
@@ -206,6 +225,44 @@ function NetworkRow({ entry }: { entry: BrowserNetworkEntry }) {
             >
               {bodySkipped}
             </span>
+          )}
+          {ws && (
+            <>
+              <span
+                className="browser-diag-ws-counts"
+                title="WebSocket message counts and payload byte sizes (no payloads are captured)"
+                data-browser-diag-ws-counts
+              >
+                {wsCounts}
+              </span>
+              {wsClose.length > 0 && (
+                <span
+                  className="browser-diag-ws-close"
+                  title="WebSocket close code and reason"
+                  data-browser-diag-ws-close
+                >
+                  {wsClose}
+                </span>
+              )}
+              {wsProtocol.length > 0 && (
+                <span
+                  className="browser-diag-tag browser-diag-ws-protocol"
+                  title="Negotiated WebSocket subprotocol"
+                  data-browser-diag-ws-protocol
+                >
+                  {wsProtocol}
+                </span>
+              )}
+              <span
+                className="browser-diag-muted browser-diag-ws-note"
+                data-browser-diag-ws-note
+              >
+                {WEB_SOCKET_NO_PAYLOAD_NOTE}
+              </span>
+            </>
+          )}
+          {ws && (
+            <span title="WebSocket duration">{formatDiagDuration(entry.durationMs)}</span>
           )}
           {entry.error !== undefined && entry.error.length > 0 && (
             <span className="browser-diag-error-text" title={entry.error}>
@@ -623,8 +680,8 @@ export function BrowserDiagnostics({
 
       <p className="browser-diag-foot" data-browser-diag-foot>
         Untrusted page data · no request headers, cookies or request bodies captured ·
-        token-like URL values redacted · {BROWSER_DIAG_BODY_FOOTNOTE} · buffers reset
-        on navigation
+        token-like URL values redacted · {BROWSER_DIAG_BODY_FOOTNOTE} ·{' '}
+        {BROWSER_DIAG_WS_FOOTNOTE} · buffers reset on navigation
       </p>
     </section>
   );

@@ -21,10 +21,17 @@ import {
   formatNetworkSize,
   networkEmptyCopy,
   networkEntryFailed,
+  networkEntryHasBody,
   networkKindLabel,
   networkStatusLabel,
   networkStatusTone,
   networkSummary,
+  networkWebSocketCloseLabel,
+  networkWebSocketCountsLabel,
+  networkWebSocketInfo,
+  networkWebSocketProtocolLabel,
+  networkWebSocketStateLabel,
+  WEB_SOCKET_NO_PAYLOAD_NOTE,
   type BrowserConsoleFilter,
   type BrowserNetworkFilter,
 } from '../lib/browserDiagnostics';
@@ -34,6 +41,7 @@ import type {
   BrowserConsoleLevel,
   BrowserNetworkDiagnostics,
   BrowserNetworkEntry,
+  BrowserWebSocketInfo,
 } from '../contract';
 
 function consoleEntry(overrides: Partial<BrowserConsoleEntry> = {}): BrowserConsoleEntry {
@@ -286,10 +294,10 @@ describe('T76 diagnostics empty states and summaries', () => {
     expect(consoleEmptyCopy(3, 'all')).toBe('No console messages yet.');
     expect(consoleEmptyCopy(3, 'errors')).toBe('No console messages match this filter.');
     expect(consoleEmptyCopy(3, 'warn')).toBe('No console messages match this filter.');
-    expect(networkEmptyCopy(0, 'all')).toBe('No network requests yet.');
-    expect(networkEmptyCopy(0, 'failed')).toBe('No network requests yet.');
-    expect(networkEmptyCopy(3, 'all')).toBe('No network requests yet.');
-    expect(networkEmptyCopy(3, 'failed')).toBe('No failed network requests.');
+    expect(networkEmptyCopy(0, 'all')).toBe('No network activity yet.');
+    expect(networkEmptyCopy(0, 'failed')).toBe('No network activity yet.');
+    expect(networkEmptyCopy(3, 'all')).toBe('No network activity yet.');
+    expect(networkEmptyCopy(3, 'failed')).toBe('No failed network activity.');
   });
 
   it('summarizes counts, errors and ring-buffer drops', () => {
@@ -306,5 +314,174 @@ describe('T76 diagnostics empty states and summaries', () => {
     expect(
       networkSummary(networkData({ total: 6, errors: 0, dropped: 10 })),
     ).toBe('6 requests · 10 dropped');
+  });
+});
+
+function wsEntry(
+  ws: Partial<BrowserWebSocketInfo> = {},
+  overrides: Partial<BrowserNetworkEntry> = {},
+): BrowserNetworkEntry {
+  return networkEntry({
+    kind: 'websocket',
+    method: 'WS',
+    url: 'ws://127.0.0.1:3000/socket?token=REDACTED',
+    status: 101,
+    ok: true,
+    durationMs: 1200,
+    sizeBytes: 0,
+    sizeCapped: false,
+    pending: false,
+    ws: {
+      state: 'open',
+      protocol: 'chat',
+      sentMessages: 2,
+      receivedMessages: 3,
+      sentBytes: 17,
+      receivedBytes: 42,
+      closeCode: 0,
+      closeReason: '',
+      ...ws,
+    },
+    ...overrides,
+  });
+}
+
+describe('T94 WebSocket diagnostics helpers', () => {
+  it('labels WS rows, counts/bytes, close details, protocol and state', () => {
+    const open = wsEntry();
+    expect(networkKindLabel(open)).toBe('WS');
+    expect(networkWebSocketInfo(open)?.state).toBe('open');
+    expect(networkStatusTone(open)).toBe('ok');
+    expect(networkStatusLabel(open)).toBe('101');
+    expect(networkWebSocketCountsLabel(open)).toBe('sent 2 msgs / 17 B · recv 3 msgs / 42 B');
+    expect(networkWebSocketCloseLabel(open)).toBe('');
+    expect(networkWebSocketProtocolLabel(open)).toBe('protocol chat');
+    expect(networkWebSocketStateLabel(open)).toBe('Open (handshake succeeded, 101)');
+    expect(networkEntryFailed(open)).toBe(false);
+    expect(networkEntryHasBody(open)).toBe(false);
+    expect(WEB_SOCKET_NO_PAYLOAD_NOTE).toBe('WebSocket payloads are not captured.');
+
+    const singular = wsEntry(
+      { protocol: '', sentMessages: 1, receivedMessages: 0, sentBytes: 5, receivedBytes: 0 },
+      { status: 101, ok: true },
+    );
+    expect(networkWebSocketCountsLabel(singular)).toBe('sent 1 msg / 5 B · recv 0 msgs / 0 B');
+    expect(networkWebSocketProtocolLabel(singular)).toBe('');
+    expect(networkWebSocketCloseLabel(singular)).toBe('');
+  });
+
+  it('maps every WS state to status tone, pill label and failure semantics', () => {
+    const connecting = wsEntry(
+      { state: 'connecting', protocol: '' },
+      { status: 0, ok: false, pending: true },
+    );
+    expect(networkStatusTone(connecting)).toBe('pending');
+    expect(networkStatusLabel(connecting)).toBe('pending');
+    expect(networkEntryFailed(connecting)).toBe(false);
+    expect(networkWebSocketStateLabel(connecting)).toBe('Connecting (handshake in flight)');
+
+    const closing = wsEntry(
+      { state: 'closing', protocol: '' },
+      { status: 101, ok: false, pending: true },
+    );
+    expect(networkStatusTone(closing)).toBe('pending');
+    expect(networkStatusLabel(closing)).toBe('closing');
+    expect(networkEntryFailed(closing)).toBe(false);
+    expect(networkWebSocketStateLabel(closing)).toBe('Closing (close handshake in flight)');
+
+    const closed = wsEntry(
+      { state: 'closed', closeCode: 1000, closeReason: 'bye' },
+      { status: 101, ok: true },
+    );
+    expect(networkStatusTone(closed)).toBe('muted');
+    expect(networkStatusLabel(closed)).toBe('1000');
+    expect(networkWebSocketCloseLabel(closed)).toBe('close 1000 (bye)');
+    expect(networkWebSocketStateLabel(closed)).toBe('Closed cleanly');
+    expect(networkEntryFailed(closed)).toBe(false);
+
+    const closedNoCode = wsEntry(
+      { state: 'closed', closeCode: 0, closeReason: '' },
+      { status: 101, ok: true },
+    );
+    expect(networkStatusLabel(closedNoCode)).toBe('closed');
+
+    const abnormal = wsEntry(
+      {
+        state: 'error',
+        closeCode: 1006,
+        closeReason: 'reset by peer',
+        error: 'WebSocket error',
+      },
+      { status: 101, ok: false, error: 'WebSocket error' },
+    );
+    expect(networkStatusTone(abnormal)).toBe('warn');
+    expect(networkStatusLabel(abnormal)).toBe('1006');
+    expect(networkWebSocketCloseLabel(abnormal)).toBe('close 1006 (reset by peer)');
+    expect(networkWebSocketStateLabel(abnormal)).toBe('Abnormal close (1006)');
+    expect(networkEntryFailed(abnormal)).toBe(true);
+
+    const errored = wsEntry(
+      { state: 'error', closeCode: 0, closeReason: '', error: 'WebSocket error' },
+      { status: 0, ok: false, error: 'WebSocket error' },
+    );
+    expect(networkStatusTone(errored)).toBe('error');
+    expect(networkStatusLabel(errored)).toBe('error');
+    expect(networkWebSocketCloseLabel(errored)).toBe('');
+    expect(networkWebSocketStateLabel(errored)).toBe('WebSocket error');
+    expect(networkEntryFailed(errored)).toBe(true);
+
+    const failed = wsEntry(
+      {
+        state: 'failed',
+        protocol: '',
+        closeCode: 0,
+        closeReason: '',
+        error: 'WebSocket construction failed',
+      },
+      { status: 0, ok: false, error: 'WebSocket construction failed' },
+    );
+    expect(networkStatusTone(failed)).toBe('error');
+    expect(networkStatusLabel(failed)).toBe('failed');
+    expect(networkWebSocketStateLabel(failed)).toBe('WebSocket construction failed');
+    expect(networkEntryFailed(failed)).toBe(true);
+  });
+
+  it('filters All/Failed over WS rows and leaves non-WS helpers untouched', () => {
+    const open = wsEntry();
+    const closed = wsEntry({ state: 'closed', closeCode: 1000 }, { status: 101, ok: true });
+    const abnormal = wsEntry(
+      { state: 'error', closeCode: 1006, error: 'WebSocket error' },
+      { status: 101, ok: false, error: 'WebSocket error' },
+    );
+    const failed = wsEntry(
+      { state: 'failed', error: 'WebSocket construction failed' },
+      { status: 0, ok: false, error: 'WebSocket construction failed' },
+    );
+    const connecting = wsEntry(
+      { state: 'connecting', protocol: '' },
+      { status: 0, ok: false, pending: true },
+    );
+    const fetch = networkEntry();
+    expect(filterNetworkEntries([open, closed, abnormal, failed, connecting, fetch], 'all')).toHaveLength(6);
+    expect(
+      filterNetworkEntries([open, closed, abnormal, failed, connecting, fetch], 'failed').map(
+        (entry) => entry.id,
+      ),
+    ).toEqual([abnormal.id, failed.id]);
+
+    // Non-WS entries: T76 behaviour is unchanged and ws-only helpers are empty.
+    expect(networkWebSocketInfo(fetch)).toBeUndefined();
+    expect(networkWebSocketCountsLabel(fetch)).toBe('');
+    expect(networkWebSocketCloseLabel(fetch)).toBe('');
+    expect(networkWebSocketProtocolLabel(fetch)).toBe('');
+    expect(networkWebSocketStateLabel(fetch)).toBe('');
+    expect(networkStatusTone(fetch)).toBe('ok');
+    expect(networkStatusLabel(fetch)).toBe('200');
+    expect(networkEntryFailed(fetch)).toBe(false);
+
+    // A WS entry never exposes a body expander, even if a tampered payload
+    // somehow carried body fields.
+    const withSmuggledBody = wsEntry({}, { bodySnippet: 'SECRET', contentType: 'text/plain' });
+    expect(networkEntryHasBody(withSmuggledBody)).toBe(false);
   });
 });

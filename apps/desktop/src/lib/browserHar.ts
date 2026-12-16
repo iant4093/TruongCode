@@ -59,8 +59,9 @@ export const HAR_COPIED_NOTICE = 'HAR copied to clipboard.';
 export const HAR_COPY_FAILED_NOTICE =
   'Could not copy HAR to the clipboard. Try again, or use Export HAR instead.';
 
-/** Inline notice when there is nothing to export yet (no captured requests). */
-export const HAR_EMPTY_NOTICE = 'No network requests to export yet.';
+/** Inline notice when there is nothing to export yet (no captured requests or
+ * WebSocket connections). */
+export const HAR_EMPTY_NOTICE = 'No network activity to export yet.';
 
 /** Inline error prefix for a failed Export HAR (save dialog / host write). */
 export function harExportErrorNotice(detail: string): string {
@@ -75,8 +76,12 @@ export function harCopyErrorNotice(detail: string): string {
 }
 
 /** Tooltip for the disabled Export/Copy buttons when no requests are captured. */
-export const HAR_EMPTY_TITLE = 'No network requests to export yet.';
+export const HAR_EMPTY_TITLE = 'No network activity to export yet.';
 
 /** Security copy shown in the Diagnostics footnote (bodies are best-effort). */
 export const BROWSER_DIAG_BODY_FOOTNOTE =
   'Response bodies are optional text-like snippets only (max 2,000 chars / 2 KiB); redaction is best-effort and may miss secrets — treat them as untrusted and do not share blindly.';
+
+/** T94 security copy for the Diagnostics footnote: WebSocket metadata only. */
+export const BROWSER_DIAG_WS_FOOTNOTE =
+  'WebSocket connections show counts/bytes only; no message payloads are stored.';

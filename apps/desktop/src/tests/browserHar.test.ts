@@ -76,8 +76,8 @@ describe('T88 HAR export helpers', () => {
     expect(harExportSavedNotice('/tmp/picked/capture')).toBe('HAR exported: capture');
     expect(HAR_COPIED_NOTICE).toBe('HAR copied to clipboard.');
     expect(HAR_COPY_FAILED_NOTICE).toContain('Could not copy HAR');
-    expect(HAR_EMPTY_NOTICE).toBe('No network requests to export yet.');
-    expect(HAR_EMPTY_TITLE).toBe('No network requests to export yet.');
+    expect(HAR_EMPTY_NOTICE).toBe('No network activity to export yet.');
+    expect(HAR_EMPTY_TITLE).toBe('No network activity to export yet.');
     expect(harExportErrorNotice('Choose a .har file for the HAR export.')).toBe(
       'Could not export HAR: Choose a .har file for the HAR export.',
     );
