@@ -8574,6 +8574,12 @@ html[data-resolved-scheme='light'] .brand-wordmark-mark {
 
 .brand-wordmark-letter {
   display: inline-block;
+  /* Background-clip:text only paints inside the element's box. The rounded
+     face's g descender extends below a 1.02 line-height box, which made it
+     look sliced off; extend the paint box with padding and pull it back with
+     negative margins so layout/crest height stays identical. */
+  padding-block: 0.18em 0.26em;
+  margin-block: -0.18em -0.26em;
   will-change: transform, opacity;
   animation: wm-letter-rise 680ms cubic-bezier(0.18, 0.86, 0.24, 1) both;
   animation-delay: calc(var(--i) * 42ms);

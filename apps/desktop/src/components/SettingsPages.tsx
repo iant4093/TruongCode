@@ -6,6 +6,7 @@
 // get_setup_info and opens the existing guided setup, About hosts the existing
 // Updates card and external links.
 import { useMemo, useState } from 'react';
+import { providerBlurb } from '../lib/onboarding';
 import { ExternalLink, Folder, KeyRound, Plus, RefreshCw, Search, X } from 'lucide-react';
 import type { HomeOverview, ModelDto, SetupInfo, SetupProvider } from '../contract';
 import type { WorkbenchState } from '../lib/workbench';
@@ -959,7 +960,7 @@ export function ProvidersPanel({
                           {provider.custom && <Badge>Custom</Badge>}
                         </div>
                         <div className="muted settings-provider-desc">
-                          {provider.description} · {providerModelCount(provider)}
+                          {providerBlurb(provider)} · {providerModelCount(provider)}
                         </div>
                         {!provider.key_required && (
                           <div className="muted settings-provider-desc">
