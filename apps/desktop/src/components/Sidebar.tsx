@@ -2,18 +2,31 @@
 // TruongCode app icon + name sits at the very top-left on every view and is a
 // Home button (disabled while setup/loading/reconfigure or update-locked,
 // matching the Home row). Top nav is Home (⌘B), Search sessions (no hint) and
-// New session (⌘T); below a quiet current-project switcher and a single-line
-// "Session" list with hover-revealed ⋯ actions. Settings stays pinned at the
-// bottom-left on every view (plus ⌘, and the command palette). Row metadata lives in the row tooltip; macOS gets an
-// overlay-titlebar drag spacer above the brand row (so the logo never collides
-// with the traffic lights); the brand row's empty area is also a drag region.
-import { memo, useMemo } from 'react';
+// New session (⌘T); below a quiet project scope switcher and the session list
+// with hover-revealed ⋯ actions. Settings stays pinned at the bottom-left on
+// every view (plus ⌘, and the command palette). Row metadata lives in the row
+// tooltip; macOS gets an overlay-titlebar drag spacer above the brand row (so
+// the logo never collides with the traffic lights); the brand row's empty area
+// is also a drag region.
+//
+// T62 hybrid project navigation: the scope switcher keeps the project menu but
+// adds `All projects` at the top. In All-projects scope the list is grouped
+// under collapsible project headers (folder + name + visible count, the active
+// workspace marked `Current`), merging the active workspace's full board list
+// (subagent children nested) with the bounded cross-workspace Home overview.
+// Choosing one project in the menu switches/opens that workspace and scopes the
+// list to it; clicking a session in another project opens it directly through
+// the App's cross-project open path.
+import { memo, useMemo, useState } from 'react';
 import {
   BellOff,
+  ChevronDown,
+  ChevronRight,
   ChevronsUpDown,
   Copy,
   CornerDownRight,
   Folder,
+  Folders,
   Home,
   Loader2,
   MessageSquare,
@@ -25,10 +38,17 @@ import {
   Settings as SettingsIcon,
   X,
 } from 'lucide-react';
-import type { SessionDto } from '../contract';
+import type { HomeOverview, ProjectDto, SessionDto } from '../contract';
 import type { TabView } from '../lib/tabs';
 import { BRAND_NAME, brandHomeLabel } from '../lib/brand';
 import { layoutSessions, sessionTitle } from '../lib/sessions';
+import {
+  buildSidebarModel,
+  overviewMayBeTruncated,
+  sidebarScopeLabel,
+  type SidebarScope,
+  type SidebarSessionRow,
+} from '../lib/sidebarProjects';
 import {
   sessionMeta,
   shortcutHints,
@@ -57,9 +77,17 @@ function SidebarImpl({
   view,
   phase,
   sessions,
+  overview = null,
+  overviewLoading = false,
+  overviewError = null,
+  scope = 'current',
+  projects = [],
   pinnedIds,
+  archivedIds = [],
   unreadIds,
   mutedIds,
+  hiddenIds = [],
+  pendingDeletedIds = [],
   activeSessionId,
   runningSessionId = null,
   workspacePath,
@@ -76,6 +104,7 @@ function SidebarImpl({
   onOpenProjectMenu,
   sessionMenuId,
   onOpenSessionMenu,
+  onRetryOverview,
   tabs,
   canReopenTab,
   onSelectTab,
@@ -91,13 +120,28 @@ function SidebarImpl({
   ariaShortcuts?: ShortcutAria;
   view: AppView;
   phase: ShellPhase;
+  /** Active-workspace board sessions (visible list; children included). */
   sessions: readonly SessionDto[];
+  /** Cross-workspace overview used by the All-projects scope (T62). */
+  overview?: HomeOverview | null;
+  overviewLoading?: boolean;
+  overviewError?: string | null;
+  /** T62: `all` groups every visible project; `current` lists the active one. */
+  scope?: SidebarScope;
+  /** Fallback project list from `list_projects` (when overview is absent). */
+  projects?: readonly ProjectDto[];
   /** Pinned top-level session ids (T20): shown first with a small pin icon. */
   pinnedIds: readonly string[];
+  /** Archived ids (T20): hidden from the All-projects overview rows. */
+  archivedIds?: readonly string[];
   /** T31: manual/auto unread marks (suppressed on muted rows). */
   unreadIds: readonly string[];
   /** T31: muted session ids (subtle BellOff marker in the row). */
   mutedIds: readonly string[];
+  /** T31: hidden ids — filtered out of cross-project overview rows. */
+  hiddenIds?: readonly string[];
+  /** T31: pending-delete ids — optimistically hidden in every group. */
+  pendingDeletedIds?: readonly string[];
   activeSessionId: string | null;
   /**
    * T56: session whose turn is currently running (may be a different session
@@ -124,13 +168,15 @@ function SidebarImpl({
   onOpenSearch: () => void;
   onNewSession: () => void;
   onSelectSession: (sessionId: string) => void;
-  /** Open the shared recent-project menu anchored to the sidebar switcher. */
+  /** Open the shared recent-project/scope menu anchored to the sidebar switcher. */
   onOpenProjectMenu: (anchor: HTMLElement) => void;
   /** Session whose row action menu is open (null when closed). */
   sessionMenuId: string | null;
   /** Open the row action menu anchored to its ⋯ button, or at a right-click
    *  pointer (same menu items + handlers as the ⋯ menu). */
   onOpenSessionMenu: (sessionId: string, anchor: HTMLElement, point?: ContextMenuPoint) => void;
+  /** T62: retry a failed cross-workspace overview load (All-projects scope). */
+  onRetryOverview?: () => void;
   /** T27: open the tab context menu at the pointer for a sidebar open tab. */
   onOpenTabMenu?: (tabId: string, anchor: HTMLElement, point: ContextMenuPoint) => void;
   /** T27: open the project-switcher context menu at the pointer. */
@@ -143,14 +189,197 @@ function SidebarImpl({
   onReopenTab: () => void;
   onDuplicateTab: () => void;
 }) {
-  const rows = useMemo(() => layoutSessions(sessions, pinnedIds), [sessions, pinnedIds]);
+  const [collapsedGroups, setCollapsedGroups] = useState<readonly string[]>([]);
+  const model = useMemo(
+    () =>
+      buildSidebarModel({
+        projects,
+        overview,
+        workspacePath,
+        sessions,
+        pinnedIds,
+        archivedIds,
+        hiddenIds,
+        pendingDeletedIds,
+        activeSessionId,
+      }),
+    [
+      projects,
+      overview,
+      workspacePath,
+      sessions,
+      pinnedIds,
+      archivedIds,
+      hiddenIds,
+      pendingDeletedIds,
+      activeSessionId,
+    ],
+  );
+  // The flat list for current-project scope is the same merged current group
+  // (board list + any overview rows the board does not have yet). When there is
+  // no workspace path at all, keep the legacy layout of whatever sessions exist.
+  const currentGroup = model.groups.find((group) => group.isCurrent) ?? null;
+  const rows: readonly SidebarSessionRow[] = useMemo(() => {
+    if (currentGroup) return currentGroup.rows;
+    if (workspacePath.trim().length === 0) {
+      return layoutSessions(sessions, pinnedIds).map((row) => ({
+        ...row,
+        workspacePath: '',
+        projectName: 'No workspace',
+      }));
+    }
+    return [];
+  }, [currentGroup, workspacePath, sessions, pinnedIds]);
+  const isAllScope = scope === 'all';
   const pending = pendingSessionId !== null || resyncing;
   const ready = phase === 'ready';
   const projectName = workspaceBasename(workspacePath);
-  const canSwitchProject = ready && !projectDisabled && workspacePath.trim().length > 0;
+  const scopeLabel = sidebarScopeLabel(scope, model.projects, workspacePath);
+  const canSwitchProject =
+    ready && !projectDisabled && (workspacePath.trim().length > 0 || isAllScope);
+  const newSessionBaseTitle = shortcutTitle(
+    'New session',
+    [hints.newSession, hints.newSessionAlt].filter((hint) => hint.length > 0).join(' or '),
+  );
+  const newSessionTitle =
+    isAllScope && projectName !== 'No workspace'
+      ? `${newSessionBaseTitle} — creates in ${projectName}`
+      : newSessionBaseTitle;
+  const showOverviewLoading = isAllScope && overviewLoading && overview === null;
+  const showOverviewError = isAllScope && overviewError !== null;
+  const overviewTruncated = isAllScope && overviewMayBeTruncated(overview);
+
+  function toggleGroup(path: string) {
+    setCollapsedGroups((current) =>
+      current.includes(path) ? current.filter((entry) => entry !== path) : [...current, path],
+    );
+  }
+
+  function renderRow(row: SidebarSessionRow) {
+    const active = view === 'workbench' && row.session.id === activeSessionId;
+    const loading = row.session.id === pendingSessionId;
+    const title = sessionTitle(row.session);
+    const menuOpen = sessionMenuId === row.session.id;
+    const pinned = !row.isChild && pinnedIds.includes(row.session.id);
+    const muted = mutedIds.includes(row.session.id);
+    const unread = !row.isChild && unreadIds.includes(row.session.id) && !muted;
+    const running = row.session.id === runningSessionId;
+    const projectSuffix =
+      isAllScope && row.projectName.length > 0 ? ` · ${row.projectName}` : '';
+    return (
+      <div
+        key={row.session.id}
+        className={`session-row-wrap${menuOpen ? ' is-menu-open' : ''}`}
+        data-session-id={row.session.id}
+        data-project-path={row.workspacePath}
+        onContextMenu={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          const rowButton =
+            event.currentTarget.querySelector<HTMLElement>('.session-row') ?? event.currentTarget;
+          onOpenSessionMenu(row.session.id, rowButton, {
+            x: event.clientX,
+            y: event.clientY,
+          });
+        }}
+      >
+        <button
+          type="button"
+          className={`nav-item session-row${active ? ' is-active' : ''}${
+            row.isChild ? ' is-child' : ''
+          }${loading ? ' is-loading' : ''}${unread ? ' is-unread' : ''}${
+            muted ? ' is-muted' : ''
+          }${running ? ' is-running' : ''}`}
+          aria-current={active ? 'true' : undefined}
+          data-session-id={row.session.id}
+          data-project-path={row.workspacePath}
+          data-unread={unread ? 'true' : undefined}
+          data-muted={muted ? 'true' : undefined}
+          data-running={running ? 'true' : undefined}
+          title={`${title}${pinned ? ' · Pinned' : ''}${unread ? ' · Unread' : ''}${
+            muted ? ' · Muted' : ''
+          }${running ? ' · Running' : ''} — ${
+            loading ? 'Opening…' : `${sessionMeta(row.session)}${projectSuffix}`
+          }`}
+          disabled={!ready || pending || locked}
+          onClick={() => onSelectSession(row.session.id)}
+          onKeyDown={(event) => {
+            if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
+              event.preventDefault();
+              event.stopPropagation();
+              onOpenSessionMenu(row.session.id, event.currentTarget, pointFromElement(event.currentTarget));
+            }
+          }}
+        >
+          <span className="session-row-icon" aria-hidden="true">
+            {loading ? (
+              <Loader2 size={14} className="spin" />
+            ) : row.isChild ? (
+              <CornerDownRight size={14} />
+            ) : (
+              <MessageSquare size={14} />
+            )}
+          </span>
+          {running && !loading && (
+            <span
+              className="session-row-running"
+              data-testid={`session-running-${row.session.id}`}
+              title="Turn running"
+            >
+              <Loader2 size={12} className="spin" aria-hidden="true" />
+              <span className="sr-only">Running</span>
+            </span>
+          )}
+          {unread && (
+            <span
+              className="session-row-unread-dot"
+              data-testid={`session-unread-dot-${row.session.id}`}
+              aria-hidden="true"
+            />
+          )}
+          <span className="session-row-title">{title}</span>
+          {pinned && (
+            <span className="session-row-pin" aria-hidden="true" title="Pinned">
+              <Pin size={11} strokeWidth={1.8} />
+            </span>
+          )}
+          {muted && (
+            <span
+              className="session-row-muted"
+              data-testid={`session-muted-icon-${row.session.id}`}
+              aria-hidden="true"
+              title="Muted"
+            >
+              <BellOff size={11} strokeWidth={1.8} />
+            </span>
+          )}
+        </button>
+        <button
+          type="button"
+          className="icon-button session-row-actions"
+          aria-label={`Session actions for ${title}`}
+          aria-haspopup="menu"
+          aria-expanded={menuOpen}
+          aria-controls={menuOpen ? SESSION_MENU_ID : undefined}
+          title="Session actions"
+          disabled={!ready || pending || locked}
+          onClick={(event) => {
+            event.stopPropagation();
+            onOpenSessionMenu(row.session.id, event.currentTarget);
+          }}
+        >
+          <MoreHorizontal size={14} aria-hidden="true" />
+        </button>
+      </div>
+    );
+  }
 
   return (
-    <aside className="app-sidebar" aria-label="Navigation, projects and sessions">
+    <aside
+      className="app-sidebar"
+      aria-label="Navigation, projects and sessions"
+      data-project-scope={scope}
+    >
       {isTauri() && nativeMacTitlebar && (
         <div className="sidebar-titlebar" data-tauri-drag-region />
       )}
@@ -207,12 +436,7 @@ function SidebarImpl({
             aria-keyshortcuts={ariaShortcuts?.newSession}
             onClick={onNewSession}
             disabled={!ready || pending || locked}
-            title={shortcutTitle(
-              'New session',
-              [hints.newSession, hints.newSessionAlt]
-                .filter((hint) => hint.length > 0)
-                .join(' or '),
-            )}
+            title={newSessionTitle}
           >
             <Plus size={16} strokeWidth={1.8} aria-hidden="true" />
             <span>New session</span>
@@ -319,13 +543,22 @@ function SidebarImpl({
             aria-haspopup="menu"
             aria-expanded={projectMenuOpen}
             aria-controls={projectMenuOpen ? PROJECT_MENU_ID : undefined}
-            aria-label={`Switch project. Current project: ${projectName}`}
+            aria-label={
+              isAllScope
+                ? `Switch project. Showing all projects. Current project: ${projectName}`
+                : `Switch project. Current project: ${projectName}`
+            }
             title={
-              workspacePath
-                ? `${workspacePath} — ${shortcutTitle('switch project', hints.projectSwitch)}`
-                : 'No workspace'
+              isAllScope
+                ? `Showing sessions from every project. Current workspace: ${
+                    workspacePath || 'No workspace'
+                  } — ${shortcutTitle('switch project', hints.projectSwitch)}`
+                : workspacePath
+                  ? `${workspacePath} — ${shortcutTitle('switch project', hints.projectSwitch)}`
+                  : 'No workspace'
             }
             disabled={!canSwitchProject}
+            data-project-scope={scope}
             onClick={(event) => onOpenProjectMenu(event.currentTarget)}
             onContextMenu={(event) => {
               event.preventDefault();
@@ -336,17 +569,138 @@ function SidebarImpl({
               });
             }}
           >
-            <Folder size={15} strokeWidth={1.7} aria-hidden="true" />
-            <span className="project-switcher-name">{projectName}</span>
+            {isAllScope ? (
+              <Folders size={15} strokeWidth={1.7} aria-hidden="true" />
+            ) : (
+              <Folder size={15} strokeWidth={1.7} aria-hidden="true" />
+            )}
+            <span className="project-switcher-name" data-testid="project-scope-label">
+              {scopeLabel}
+            </span>
             <ChevronsUpDown size={13} aria-hidden="true" />
           </button>
         )}
 
-        <div className="session-section-label" aria-hidden={rows.length === 0 ? 'true' : undefined}>
+        <div
+          className="session-section-label"
+          aria-hidden={
+            (isAllScope ? model.groups.length === 0 : rows.length === 0) ? 'true' : undefined
+          }
+        >
           Session
         </div>
-        <div className="session-list" aria-label="Current project sessions">
-          {rows.length === 0 ? (
+        <div
+          className="session-list"
+          aria-label={isAllScope ? 'Sessions across all projects' : 'Current project sessions'}
+          aria-busy={isAllScope && overviewLoading && overview !== null ? 'true' : undefined}
+        >
+          {isAllScope ? (
+            <>
+              {model.groups.length === 0 ? (
+                <p className="sidebar-empty">
+                  {ready
+                    ? showOverviewLoading
+                      ? 'Loading projects…'
+                      : 'No sessions yet.'
+                    : phase === 'setup'
+                      ? 'No sessions yet.'
+                      : 'Reading sessions…'}
+                </p>
+              ) : (
+                <div className="session-groups">
+                  {model.groups.map((group, index) => {
+                    const hasActive = group.rows.some((row) => row.session.id === activeSessionId);
+                    const collapsed = collapsedGroups.includes(group.path) && !hasActive;
+                    const listId = `sidebar-group-list-${index}`;
+                    const countLabel = `${group.sessionCount} visible session${
+                      group.sessionCount === 1 ? '' : 's'
+                    }${
+                      group.totalCount > group.sessionCount
+                        ? ` of ${group.totalCount} total`
+                        : ''
+                    }`;
+                    return (
+                      <section
+                        key={group.path}
+                        className={`session-group${group.isCurrent ? ' is-current' : ''}${
+                          collapsed ? ' is-collapsed' : ''
+                        }`}
+                        data-project-path={group.path}
+                        data-testid="sidebar-project-group"
+                        aria-label={`${group.name} sessions`}
+                      >
+                        <div className="session-group-head">
+                          <button
+                            type="button"
+                            className="session-group-toggle"
+                            aria-expanded={!collapsed}
+                            aria-controls={collapsed ? undefined : listId}
+                            title={`${group.path} — ${
+                              group.isCurrent ? 'Current project' : 'Project'
+                            } (${collapsed ? 'expand' : 'collapse'})`}
+                            onClick={() => toggleGroup(group.path)}
+                          >
+                            {collapsed ? (
+                              <ChevronRight size={12} aria-hidden="true" />
+                            ) : (
+                              <ChevronDown size={12} aria-hidden="true" />
+                            )}
+                            <Folder size={13} strokeWidth={1.7} aria-hidden="true" />
+                            <span className="session-group-name">{group.name}</span>
+                            {group.isCurrent && (
+                              <span className="session-group-current">Current</span>
+                            )}
+                            <span className="session-group-count" title={countLabel}>
+                              {group.sessionCount}
+                            </span>
+                          </button>
+                        </div>
+                        {!collapsed && (
+                          <div
+                            className="session-group-rows"
+                            id={listId}
+                            data-testid={`sidebar-group-rows-${group.path}`}
+                          >
+                            {group.rows.length === 0 ? (
+                              <p className="sidebar-empty sidebar-group-empty">No sessions yet.</p>
+                            ) : (
+                              group.rows.map((row) => renderRow(row))
+                            )}
+                          </div>
+                        )}
+                      </section>
+                    );
+                  })}
+                </div>
+              )}
+              {showOverviewLoading && model.groups.length > 0 && (
+                <p className="sidebar-empty sidebar-overview-status" role="status">
+                  <Loader2 size={12} className="spin" aria-hidden="true" />
+                  Loading projects…
+                </p>
+              )}
+              {showOverviewError && (
+                <div className="sidebar-overview-error" role="alert">
+                  <span>Couldn’t load other projects.</span>
+                  {onRetryOverview && (
+                    <button
+                      type="button"
+                      className="button button-quiet sidebar-overview-retry"
+                      onClick={onRetryOverview}
+                    >
+                      Retry
+                    </button>
+                  )}
+                </div>
+              )}
+              {overviewTruncated && (
+                <p className="sidebar-overview-note">
+                  Showing the 200 most recent sessions across projects. Pick a project for its full
+                  list.
+                </p>
+              )}
+            </>
+          ) : rows.length === 0 ? (
             <p className="sidebar-empty">
               {ready
                 ? 'No sessions yet.'
@@ -355,122 +709,7 @@ function SidebarImpl({
                   : 'Reading sessions…'}
             </p>
           ) : (
-            rows.map((row) => {
-              const active = view === 'workbench' && row.session.id === activeSessionId;
-              const loading = row.session.id === pendingSessionId;
-              const title = sessionTitle(row.session);
-              const menuOpen = sessionMenuId === row.session.id;
-              const pinned = !row.isChild && pinnedIds.includes(row.session.id);
-              const muted = mutedIds.includes(row.session.id);
-              const unread = !row.isChild && unreadIds.includes(row.session.id) && !muted;
-              const running = row.session.id === runningSessionId;
-              return (
-                <div
-                  key={row.session.id}
-                  className={`session-row-wrap${menuOpen ? ' is-menu-open' : ''}`}
-                  onContextMenu={(event) => {
-                    event.preventDefault();
-                    event.stopPropagation();
-                    const rowButton =
-                      event.currentTarget.querySelector<HTMLElement>('.session-row') ??
-                      event.currentTarget;
-                    onOpenSessionMenu(row.session.id, rowButton, {
-                      x: event.clientX,
-                      y: event.clientY,
-                    });
-                  }}
-                >
-                  <button
-                    type="button"
-                    className={`nav-item session-row${active ? ' is-active' : ''}${
-                      row.isChild ? ' is-child' : ''
-                    }${loading ? ' is-loading' : ''}${unread ? ' is-unread' : ''}${
-                      muted ? ' is-muted' : ''
-                    }${running ? ' is-running' : ''}`}
-                    aria-current={active ? 'true' : undefined}
-                    data-unread={unread ? 'true' : undefined}
-                    data-muted={muted ? 'true' : undefined}
-                    data-running={running ? 'true' : undefined}
-                    title={`${title}${pinned ? ' · Pinned' : ''}${unread ? ' · Unread' : ''}${
-                      muted ? ' · Muted' : ''
-                    }${running ? ' · Running' : ''} — ${
-                      loading ? 'Opening…' : sessionMeta(row.session)
-                    }`}
-                    disabled={!ready || pending || locked}
-                    onClick={() => onSelectSession(row.session.id)}
-                    onKeyDown={(event) => {
-                      if (
-                        event.key === 'ContextMenu' ||
-                        (event.shiftKey && event.key === 'F10')
-                      ) {
-                        event.preventDefault();
-                        event.stopPropagation();
-                        onOpenSessionMenu(row.session.id, event.currentTarget, pointFromElement(event.currentTarget));
-                      }
-                    }}
-                  >
-                    <span className="session-row-icon" aria-hidden="true">
-                      {loading ? (
-                        <Loader2 size={14} className="spin" />
-                      ) : row.isChild ? (
-                        <CornerDownRight size={14} />
-                      ) : (
-                        <MessageSquare size={14} />
-                      )}
-                    </span>
-                    {running && !loading && (
-                      <span
-                        className="session-row-running"
-                        data-testid={`session-running-${row.session.id}`}
-                        title="Turn running"
-                      >
-                        <Loader2 size={12} className="spin" aria-hidden="true" />
-                        <span className="sr-only">Running</span>
-                      </span>
-                    )}
-                    {unread && (
-                      <span
-                        className="session-row-unread-dot"
-                        data-testid={`session-unread-dot-${row.session.id}`}
-                        aria-hidden="true"
-                      />
-                    )}
-                    <span className="session-row-title">{title}</span>
-                    {pinned && (
-                      <span className="session-row-pin" aria-hidden="true" title="Pinned">
-                        <Pin size={11} strokeWidth={1.8} />
-                      </span>
-                    )}
-                    {muted && (
-                      <span
-                        className="session-row-muted"
-                        data-testid={`session-muted-icon-${row.session.id}`}
-                        aria-hidden="true"
-                        title="Muted"
-                      >
-                        <BellOff size={11} strokeWidth={1.8} />
-                      </span>
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    className="icon-button session-row-actions"
-                    aria-label={`Session actions for ${title}`}
-                    aria-haspopup="menu"
-                    aria-expanded={menuOpen}
-                    aria-controls={menuOpen ? SESSION_MENU_ID : undefined}
-                    title="Session actions"
-                    disabled={!ready || pending || locked}
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      onOpenSessionMenu(row.session.id, event.currentTarget);
-                    }}
-                  >
-                    <MoreHorizontal size={14} aria-hidden="true" />
-                  </button>
-                </div>
-              );
-            })
+            rows.map((row) => renderRow(row))
           )}
         </div>
       </nav>

@@ -17185,3 +17185,219 @@ html[data-resolved-scheme='light'] .session-row-running,
 html[data-resolved-scheme='light'] .session-result-running {
   color: #2f7a4b;
 }
+
+/* ------------------------------------------- T62 hybrid project navigation -- */
+/* All-projects scope: sessions grouped under compact collapsible project
+   headers (chevron + folder + name + visible count, the active workspace
+   marked `Current`). Group headers and rows scroll inside the existing
+   `.session-list`; nothing else in the sidebar moves. */
+.session-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.session-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.session-group-head {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.session-group-toggle {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  min-height: 25px;
+  padding: 3px 8px 3px 5px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.35;
+  text-align: left;
+  transition: background-color 110ms ease, color 110ms ease;
+}
+
+.session-group-toggle > svg:first-child,
+.session-group-toggle > svg:nth-child(2) {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.session-group-toggle:hover {
+  background: rgba(255, 255, 255, 0.055);
+  color: var(--text-primary);
+}
+
+.session-group-toggle:focus-visible {
+  outline: 2px solid #aaa;
+  outline-offset: 1px;
+}
+
+.session-group-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.session-group-current {
+  flex: none;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.09);
+  color: var(--text-secondary);
+  font-size: 9.5px;
+  font-weight: 500;
+  line-height: 1.6;
+}
+
+.session-group-count {
+  flex: none;
+  margin-left: auto;
+  padding-left: 6px;
+  color: var(--text-muted);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.session-group.is-current .session-group-name {
+  color: var(--text-primary);
+}
+
+.session-group-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.session-group-empty {
+  padding: 3px 10px 5px 26px;
+  font-size: 11.5px;
+}
+
+.sidebar-overview-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  font-size: 11px;
+}
+
+.sidebar-overview-error {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin: 2px 6px 4px;
+  padding: 6px 8px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 7px;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.sidebar-overview-retry {
+  min-height: 24px;
+  padding: 2px 7px;
+  font-size: 11px;
+}
+
+.sidebar-overview-note {
+  margin: 2px 8px 4px;
+  color: var(--text-muted);
+  font-size: 10.5px;
+  line-height: 1.45;
+}
+
+/* T62: quiet open-first hint at the top of a cross-project row's action menu. */
+.session-menu-note {
+  margin: 0 8px 4px;
+  padding: 5px 7px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.045);
+  color: var(--text-muted);
+  font-size: 10.5px;
+  line-height: 1.45;
+}
+
+html[data-resolved-scheme='light'] .session-group-toggle:hover {
+  background: rgba(0, 0, 0, 0.05);
+  color: var(--text-primary);
+}
+
+html[data-resolved-scheme='light'] .session-group-current {
+  background: rgba(0, 0, 0, 0.07);
+}
+
+html[data-resolved-scheme='light'] .sidebar-overview-error {
+  border-color: rgba(0, 0, 0, 0.09);
+}
+
+html[data-resolved-scheme='light'] .session-menu-note {
+  background: rgba(0, 0, 0, 0.04);
+}
+
+html[data-resolved-scheme='dark'][data-theme-preset]:not([data-theme-preset='default']) .session-group-toggle {
+  color: var(--preset-text-secondary);
+}
+
+html[data-resolved-scheme='dark'][data-theme-preset]:not([data-theme-preset='default']) .session-group-toggle:hover {
+  background: var(--preset-hover);
+  color: var(--preset-text);
+}
+
+html[data-resolved-scheme='dark'][data-theme-preset]:not([data-theme-preset='default']) .session-group.is-current .session-group-name {
+  color: var(--preset-text);
+}
+
+html[data-resolved-scheme='dark'][data-theme-preset]:not([data-theme-preset='default']) .session-group-current {
+  background: var(--preset-active);
+  color: var(--preset-text-secondary);
+}
+
+/* Short windows (940×640 minimum): the grouped rail is taller than the flat
+   list, so project headers and rows tighten slightly to keep every group
+   reachable without cramped clipping; the list still scrolls if needed. */
+@media (max-height: 700px) {
+  .session-groups {
+    gap: 4px;
+  }
+
+  .session-group-toggle {
+    min-height: 22px;
+    padding-top: 2px;
+    padding-bottom: 2px;
+  }
+
+  .session-group-rows {
+    gap: 0;
+  }
+
+  .session-group-rows .session-row {
+    min-height: 28px;
+    padding-top: 5px;
+    padding-bottom: 5px;
+  }
+
+  .sidebar-overview-note,
+  .sidebar-overview-status {
+    padding-top: 4px;
+    padding-bottom: 4px;
+  }
+}

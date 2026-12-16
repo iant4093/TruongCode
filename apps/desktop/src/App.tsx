@@ -225,6 +225,13 @@ import {
   mcpPromptUsage,
 } from './lib/composer';
 import { sameProjectPath, shellBreadcrumb } from './lib/projects';
+import { homeSessionToDto } from './lib/home';
+import {
+  collectSidebarProjects,
+  effectiveSidebarScope,
+  resolveSidebarSessionTarget,
+  type SidebarScopeMode,
+} from './lib/sidebarProjects';
 import { adjacentSessionId, fallbackSessionId, sessionSubtreeIds, sessionTitle } from './lib/sessions';
 import { buildSessionLinkIndex, selectMentionSessions } from './lib/sessionMentions';
 import { paletteCommands, type PaletteCommandId } from './lib/palette';
@@ -508,6 +515,8 @@ interface AppState {
   overview: HomeOverview | null;
   overviewLoading: boolean;
   overviewError: string | null;
+  /** T62: sidebar session scope choice (`auto` → All when >1 project, else current). */
+  sessionScopeMode: SidebarScopeMode;
   /** Settings → Permissions / MCP overview (T6.3). */
   settingsOverview: SettingsOverview | null;
   settingsLoading: boolean;
@@ -743,6 +752,7 @@ function initialAppState(): AppState {
     overview: null,
     overviewLoading: false,
     overviewError: null,
+    sessionScopeMode: 'auto',
     settingsOverview: null,
     settingsLoading: false,
     settingsError: null,
@@ -3852,6 +3862,12 @@ export function App() {
       (board.activeSession?.id === sessionId ? board.activeSession : null);
     closeSessionMenu(false);
     switch (action) {
+      case 'open':
+        // T62: cross-project rows (All-projects sidebar / Home / Search) open
+        // their thread directly through `open_session_anywhere` without
+        // pre-switching the project.
+        void handleOpenSession(sessionId);
+        return;
       case 'rename':
         void handleSessionMenuRename(sessionId);
         return;
@@ -4599,7 +4615,14 @@ export function App() {
     update((s) => (s.projectMenuAnchor === null ? s : { ...s, projectMenuAnchor: null }));
   }
 
-  function handleSelectProject(path: string) {
+  /**
+   * T62: `scopeCurrent` is passed by the project/scope menu. Choosing a
+   * project there still switches/opens its workspace exactly as before, and
+   * also pins the sidebar scope to that project (the default auto scope only
+   * follows the project count). Home/Settings/worktree project opens leave the
+   * scope choice untouched.
+   */
+  function handleSelectProject(path: string, options: { scopeCurrent?: boolean } = {}) {
     const cur = ref.current;
     closeProjectMenu();
     if (
@@ -4609,6 +4632,9 @@ export function App() {
       isUpdateInFlight(cur.update.phase)
     ) {
       return;
+    }
+    if (options.scopeCurrent === true && cur.sessionScopeMode !== 'current') {
+      update((s) => ({ ...s, sessionScopeMode: 'current' }));
     }
     // Selecting the project that is already open closes the menu and lands on
     // the workbench (from Home/Search this is also the "open current project"
@@ -4632,6 +4658,27 @@ export function App() {
       return;
     }
     void submitWorkspace(path);
+  }
+
+  /** T62: project/scope menu's project row — switch workspace + scope to it. */
+  function handleSelectScopeProject(path: string) {
+    handleSelectProject(path, { scopeCurrent: true });
+  }
+
+  /**
+   * T62: `All projects` in the project/scope menu. Shows every visible
+   * project's sessions grouped in the rail without switching the active
+   * workspace (Files / New session keep targeting the current project).
+   */
+  function handleSelectAllProjects() {
+    closeProjectMenu();
+    const cur = ref.current;
+    if (cur.phase !== 'ready' || cur.setupReconfigure) return;
+    update((s) =>
+      s.sessionScopeMode === 'all'
+        ? { ...s, projectMenuAnchor: null }
+        : { ...s, sessionScopeMode: 'all', projectMenuAnchor: null },
+    );
   }
 
   function handleOpenFolderFromMenu() {
@@ -5254,7 +5301,15 @@ export function App() {
     const priorActive = prefs.activeTabId;
     const priorTabs = prefs.openTabs;
     updatePreferences({ activeTabId: tab.id });
-    await handleSelectSession(tab.sessionId, {});
+    // T62: an All-projects open can leave a tab for another project's session.
+    // `load_session` is workspace-scoped, so cross-project tabs route through
+    // `open_session_anywhere` exactly like a sidebar row; tabs in the active
+    // workspace keep the lighter board path.
+    const inBoard =
+      cur.board.activeSessionId === tab.sessionId ||
+      cur.board.sessions.some((entry) => entry.id === tab.sessionId);
+    if (inBoard) await handleSelectSession(tab.sessionId, {});
+    else await handleOpenSession(tab.sessionId);
     const after = ref.current;
     if (after.board.activeSessionId === tab.sessionId) {
       if (after.preferences.activeTabId !== tab.id) updatePreferences({ activeTabId: tab.id });
@@ -5511,15 +5566,7 @@ export function App() {
     anchor: HTMLElement,
     point?: ContextMenuPoint,
   ) {
-    const dto: SessionDto = {
-      id: session.id,
-      parent_id: session.parent_id,
-      title: session.title,
-      mode: session.mode,
-      model_id: session.model_id,
-      created_at: session.created_at,
-      updated_at: session.updated_at,
-    };
+    const dto: SessionDto = homeSessionToDto(session);
     openSessionMenu(session.id, anchor, point ?? pointFromElement(anchor), {
       session: dto,
       workspacePath: session.workspace_path,
@@ -7654,7 +7701,18 @@ export function App() {
     void handleNewSession();
   }, []);
   const onSelectSessionStable = useCallback((sessionId: string) => {
-    void handleSelectSession(sessionId);
+    // T62: rows from another project (All-projects rail / grouped sidebar)
+    // open through `open_session_anywhere` without pre-switching the project;
+    // rows already in the active workspace keep the lighter `load_session`
+    // path (and its T56 hidden-running-view behavior).
+    const cur = ref.current;
+    const target = resolveSidebarSessionTarget(sessionId, {
+      boardSessions: cur.board.sessions,
+      activeSessionId: cur.board.activeSessionId,
+      overviewSessions: cur.overview?.sessions,
+    });
+    if (target.inBoard) void handleSelectSession(sessionId);
+    else void handleOpenSession(sessionId);
   }, []);
   const onOpenSettingsStable = useCallback(() => {
     handleOpenSettings();
@@ -7667,7 +7725,24 @@ export function App() {
   }, []);
   const onOpenSessionMenuStable = useCallback(
     (sessionId: string, anchor: HTMLElement, point?: ContextMenuPoint) => {
-      openSessionMenu(sessionId, anchor, point);
+      // T62: a cross-project row carries its overview DTO + workspace path so
+      // the menu header/copy actions name the right project and backend
+      // actions (rename/fork/export/delete) open that project first. Local
+      // overlay actions (pin/archive/unread/mute/hide) work by id directly.
+      const cur = ref.current;
+      const target = resolveSidebarSessionTarget(sessionId, {
+        boardSessions: cur.board.sessions,
+        activeSessionId: cur.board.activeSessionId,
+        overviewSessions: cur.overview?.sessions,
+      });
+      if (target.inBoard || target.session === null) {
+        openSessionMenu(sessionId, anchor, point);
+        return;
+      }
+      openSessionMenu(sessionId, anchor, point, {
+        session: target.session,
+        ...(target.workspacePath !== null ? { workspacePath: target.workspacePath } : {}),
+      });
     },
     [],
   );
@@ -7791,6 +7866,16 @@ export function App() {
     board.activeSessionId,
     pendingDeletedIds,
   );
+  // T62: hybrid project/session scope. `auto` shows All projects when more than
+  // one project is known (a single project keeps the familiar flat list); an
+  // explicit menu choice pins all/current. The rail groups rows from the same
+  // overview data Home uses, plus the active workspace's full board list.
+  const sidebarProjects = useMemo(
+    () =>
+      collectSidebarProjects(state.projects, state.overview?.projects ?? [], board.workspacePath),
+    [state.projects, state.overview?.projects, board.workspacePath],
+  );
+  const sessionScope = effectiveSidebarScope(state.sessionScopeMode, sidebarProjects.length);
   // Palette "Recent sessions": archived + hidden + pending-delete threads are
   // hidden; pinned sort first.
   const paletteSessions = excludeSessionOverlay(
@@ -7924,6 +8009,13 @@ export function App() {
       : (state.sessionMenu.session ??
         board.sessions.find((session) => session.id === state.sessionMenu?.sessionId) ??
         (board.activeSession?.id === state.sessionMenu.sessionId ? board.activeSession : null));
+  // T62: the open row menu belongs to another project's session when its
+  // workspace differs from the active one (All-projects sidebar / Home /
+  // Search rows). The menu then offers `Open session` first + the open-first
+  // note; backend actions switch to that project through `open_session_anywhere`.
+  const sessionMenuCrossProject =
+    state.sessionMenu?.workspacePath !== undefined &&
+    !sameProjectPath(state.sessionMenu.workspacePath, board.workspacePath);
   const deleteRemainingCount = state.deleteTarget
     ? board.sessions.filter(
         (session) =>
@@ -9266,9 +9358,17 @@ export function App() {
             view={state.view}
             phase={state.phase}
             sessions={visibleSessions}
+            overview={state.overview}
+            overviewLoading={state.overviewLoading}
+            overviewError={state.overviewError}
+            scope={sessionScope}
+            projects={state.projects}
             pinnedIds={state.sessionUi.pinned}
+            archivedIds={state.sessionUi.archived}
             unreadIds={state.sessionUi.unread}
             mutedIds={state.sessionUi.muted}
+            hiddenIds={state.sessionUi.hidden}
+            pendingDeletedIds={pendingDeletedIds}
             activeSessionId={board.activeSessionId}
             runningSessionId={runningSessionId}
             workspacePath={board.workspacePath}
@@ -9286,6 +9386,7 @@ export function App() {
             onOpenSettings={onOpenSettingsStable}
             sessionMenuId={state.sessionMenu?.sessionId ?? null}
             onOpenSessionMenu={onOpenSessionMenuStable}
+            onRetryOverview={() => void refreshHomeOverview(true)}
             tabs={tabViews}
             canReopenTab={state.closedTabs.length > 0}
             onSelectTab={(tabId) => void activateTabRecord(tabId)}
@@ -9381,7 +9482,9 @@ export function App() {
           currentPath={board.workspacePath}
           projects={state.projects}
           locked={projectSwitchLocked}
-          onSelect={handleSelectProject}
+          scope={sessionScope}
+          onSelect={handleSelectScopeProject}
+          onSelectAll={handleSelectAllProjects}
           onOpenFolder={handleOpenFolderFromMenu}
           onOpenWorktrees={handleOpenWorktreesFromMenu}
           onClose={closeProjectMenu}
@@ -9444,6 +9547,7 @@ export function App() {
           unread={isSessionUnread(state.sessionUi, sessionMenuSession.id)}
           muted={isSessionMuted(state.sessionUi, sessionMenuSession.id)}
           hidden={isSessionHidden(state.sessionUi, sessionMenuSession.id)}
+          crossProject={sessionMenuCrossProject}
           onClose={(restoreFocus) => closeSessionMenu(restoreFocus)}
           onAction={(action) => handleSessionAction(action)}
         />

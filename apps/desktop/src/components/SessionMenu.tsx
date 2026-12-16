@@ -14,6 +14,7 @@ import { createPortal } from 'react-dom';
 import {
   Archive,
   ArchiveRestore,
+  ArrowUpRight,
   Bell,
   BellOff,
   Eye,
@@ -35,6 +36,7 @@ import type { SessionDto } from '../contract';
 import { placePopover } from '../lib/popover';
 import { placeContextMenu, type ContextMenuPoint } from '../lib/contextMenu';
 import {
+  CROSS_PROJECT_MENU_NOTE,
   sessionMenuSections,
   type SessionActionId,
 } from '../lib/sessionActions';
@@ -44,6 +46,7 @@ import { sessionMeta } from '../lib/view';
 export const SESSION_MENU_ID = 'session-actions-menu';
 
 const ACTION_ICONS: Record<SessionActionId, typeof Pencil> = {
+  open: ArrowUpRight,
   rename: Pencil,
   fork: GitFork,
   pin: Pin,
@@ -87,6 +90,7 @@ export function SessionMenu({
   unread,
   muted,
   hidden,
+  crossProject = false,
   onClose,
   onAction,
 }: {
@@ -107,6 +111,9 @@ export function SessionMenu({
   muted: boolean;
   /** T31: true when the session is hidden (label flips to Unhide). */
   hidden: boolean;
+  /** T62: the row lives in another project (not the active workspace board);
+   *  adds `Open session` first and the open-first note for backend actions. */
+  crossProject?: boolean;
   /** `restoreFocus` true for Esc/Tab (restore the anchor), false for click-away. */
   onClose: (restoreFocus: boolean) => void;
   onAction: (action: SessionActionId) => void;
@@ -124,6 +131,7 @@ export function SessionMenu({
     muted,
     hidden,
     isChild: session.parent_id !== null,
+    crossProject,
   });
   const toggleStates: ToggleStates = { pinned, archived, unread, muted, hidden };
   const flatItems = sections.flatMap((section) => section.items);
@@ -281,6 +289,11 @@ export function SessionMenu({
         </span>
         <span className="session-menu-meta">{sessionMeta(session)}</span>
       </div>
+      {crossProject && (
+        <p className="session-menu-note" role="note">
+          {CROSS_PROJECT_MENU_NOTE}
+        </p>
+      )}
       {sections.map((section, sectionIndex) => (
         <Fragment key={section.id}>
           {sectionIndex > 0 && <div className="project-menu-separator" role="separator" />}

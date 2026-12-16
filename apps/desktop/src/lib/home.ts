@@ -2,7 +2,7 @@
 // local-day grouping for recent sessions, newest-first ordering, title search
 // across projects and row labels. No DOM or Tauri access.
 
-import type { HomeSession } from '../contract';
+import type { HomeSession, SessionDto } from '../contract';
 import { formatRelativeTime } from './format';
 import { orderPinnedFirst } from './sessionState';
 import { workspaceBasename } from './view';
@@ -22,6 +22,23 @@ export function homeSessionTitle(session: Pick<HomeSession, 'title'>): string {
 /** Project display name for a cross-workspace session row. */
 export function homeSessionProject(session: Pick<HomeSession, 'workspace_path'>): string {
   return workspaceBasename(session.workspace_path);
+}
+
+/**
+ * Drop the cross-workspace `workspace_path` back to the board `SessionDto`
+ * shape: the sidebar/session menu reuse the board row contract for overview
+ * rows that are not part of the active workspace (T62).
+ */
+export function homeSessionToDto(session: HomeSession): SessionDto {
+  return {
+    id: session.id,
+    parent_id: session.parent_id,
+    title: session.title,
+    mode: session.mode,
+    model_id: session.model_id,
+    created_at: session.created_at,
+    updated_at: session.updated_at,
+  };
 }
 
 /** Local midnight (ms) for the day containing `nowMs`. */
