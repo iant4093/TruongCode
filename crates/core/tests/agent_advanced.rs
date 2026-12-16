@@ -1196,6 +1196,7 @@ fn event_tag(event: &AgentEvent) -> &'static str {
         AgentEvent::DiagnosticsUpdated { .. } => "diagnostics_updated",
         AgentEvent::ContextCompacted { .. } => "context_compacted",
         AgentEvent::TodoListUpdated { .. } => "todo_list_updated",
+        AgentEvent::SteerInjected { .. } => "steer_injected",
         AgentEvent::StepFinished { .. } => "step_finished",
         AgentEvent::TurnFinished { .. } => "turn_finished",
         AgentEvent::Error { .. } => "error",

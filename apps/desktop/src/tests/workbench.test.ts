@@ -5,6 +5,7 @@ import {
   adoptSentSession,
   applyAgentEvent,
   beginOptimisticTurn,
+  beginSteerTurn,
   commandFailed,
   dismissAlert,
   dismissLedgerNotice,
@@ -1088,5 +1089,115 @@ describe('reasoning variant state (T6.1)', () => {
     // Non-reasoning models expose only Default (or nothing): no-op, never a fake cycle.
     expect(nextReasoningVariant([{ id: 'default', label: 'Default' }], null)).toBeNull();
     expect(nextReasoningVariant([], null)).toBeNull();
+  });
+});
+
+
+const STEER_ID = '11111111-1111-4111-8111-111111111111';
+
+function steerInjected(text = 'STEER_OK please', messageId = STEER_ID): AgentEvent {
+  return { type: 'steer_injected', session_id: SESSION_ID, message_id: messageId, text };
+}
+
+/** A running turn that has already started a tool call (the steer window). */
+function runningToolTurn(): WorkbenchState {
+  let state = beginOptimisticTurn(baseState(), 'Run the check', NOW);
+  state = apply(state, started('call_1', 'bash', { command: 'sleep 3' }), NOW + 1);
+  return state;
+}
+
+describe('mid-turn steer state (T55)', () => {
+  it('adds an optimistic Steered card without stealing the streaming target', () => {
+    let state = runningToolTurn();
+    const originalId = state.turns[0].id;
+    state = beginSteerTurn(state, { messageId: STEER_ID, text: 'STEER_OK please' }, NOW + 10);
+    expect(state.turns).toHaveLength(2);
+    expect(state.turns[1].request).toEqual({
+      id: STEER_ID,
+      text: 'STEER_OK please',
+      createdAt: NOW + 10,
+      steered: true,
+    });
+    expect(state.turns[1].steerPending).toBe(true);
+    expect(state.turns[1].status).toBe('streaming');
+    expect(state.busy).toBe(true);
+    // The in-flight step's remaining events still target the original turn.
+    expect(state.streamingTurnId).toBe(originalId);
+    // Dedupe by message id (the injected event may already have added it).
+    expect(beginSteerTurn(state, { messageId: STEER_ID, text: 'STEER_OK please' }, NOW + 11).turns).toHaveLength(2);
+    expect(state.announcement).toBe('Steered the running turn.');
+  });
+
+  it('moves the streaming target to the steer card on steer_injected and dedupes by id', () => {
+    let state = runningToolTurn();
+    // The event races ahead of the steer_prompt response: it creates the card.
+    state = apply(state, steerInjected(), NOW + 10);
+    expect(state.turns).toHaveLength(2);
+    expect(state.turns[1]).toMatchObject({
+      id: `turn-${STEER_ID}`,
+      request: { id: STEER_ID, text: 'STEER_OK please', steered: true },
+    });
+    expect(state.turns[1].steerPending).toBeUndefined();
+    expect(state.streamingTurnId).toBe(state.turns[1].id);
+    // The response then arrives: the optimistic add is a no-op.
+    const before = state;
+    state = beginSteerTurn(state, { messageId: STEER_ID, text: 'STEER_OK please' }, NOW + 11);
+    expect(state).toBe(before);
+    // Continuation text attaches to the steered card, not the original turn.
+    state = apply(state, textDelta('STEER_OK', MESSAGE_ID_2), NOW + 12);
+    expect(state.turns[0].blocks).toHaveLength(0);
+    expect(state.turns[1].blocks).toHaveLength(1);
+    // A duplicate injected event never creates a second card.
+    state = apply(state, steerInjected(), NOW + 13);
+    expect(state.turns).toHaveLength(2);
+  });
+
+  it('confirms an existing optimistic card and moves streaming when steer_injected arrives after it', () => {
+    let state = runningToolTurn();
+    state = beginSteerTurn(state, { messageId: STEER_ID, text: 'STEER_OK please' }, NOW + 10);
+    const originalId = state.turns[0].id;
+    state = apply(state, steerInjected(), NOW + 11);
+    expect(state.turns).toHaveLength(2);
+    expect(state.turns[1].steerPending).toBe(false);
+    expect(state.streamingTurnId).toBe(state.turns[1].id);
+    expect(state.streamingTurnId).not.toBe(originalId);
+    // The continuation step's step_finished and final answer land on the steered card.
+    state = apply(state, textDelta('STEER_OK', MESSAGE_ID_2), NOW + 12);
+    state = apply(state, stepFinished(2, USAGE, 0.02, MESSAGE_ID_2), NOW + 13);
+    expect(state.turns[1].steps).toBe(2);
+  });
+
+  it('settles the running turn and the steered turn on turn_finished', () => {
+    let state = runningToolTurn();
+    state = apply(state, textDelta('before steer', MESSAGE_ID), NOW + 2);
+    state = beginSteerTurn(state, { messageId: STEER_ID, text: 'STEER_OK please' }, NOW + 5);
+    state = apply(state, steerInjected(), NOW + 6);
+    state = apply(state, textDelta('STEER_OK', MESSAGE_ID_2), NOW + 7);
+    state = apply(state, finished('completed', 2), NOW + 10);
+    expect(state.busy).toBe(false);
+    expect(state.streamingTurnId).toBeNull();
+    expect(state.turns.map((turn) => turn.status)).toEqual(['completed', 'completed']);
+    expect(state.turns[0].finishedAt).toBe(NOW + 10);
+    expect(state.turns[1].finishedAt).toBe(NOW + 10);
+    expect(state.turns[1].steps).toBe(2);
+    // Normal completion stays quiet; a cancelled end leaves the pending steer
+    // flag for the App to move into the follow-up queue (no text loss).
+    expect(state.turns[1].notices).toEqual([]);
+  });
+
+  it('keeps an un-injected steer flagged as pending on a cancelled turn for re-queueing', () => {
+    let state = runningToolTurn();
+    state = beginSteerTurn(state, { messageId: STEER_ID, text: 'pending steer' }, NOW + 5);
+    state = apply(state, finished('cancelled', 1), NOW + 10);
+    expect(state.busy).toBe(false);
+    expect(state.streamingTurnId).toBeNull();
+    expect(state.turns.map((turn) => turn.status)).toEqual(['cancelled', 'cancelled']);
+    expect(state.turns[1].steerPending).toBe(true);
+    // No step boundary was reached, so the streaming target was still the
+    // original turn: the abnormal-stop notice lands there (once), not on the
+    // pending steer card the App is about to re-queue and remove.
+    expect(state.turns[0].notices).toHaveLength(1);
+    expect(state.turns[0].notices[0]).toMatchObject({ kind: 'warning' });
+    expect(state.turns[1].notices).toEqual([]);
   });
 });

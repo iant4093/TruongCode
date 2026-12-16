@@ -70,14 +70,15 @@ pub use commands::{
     reveal_in_file_manager, review_session, rewind_session_to_message, search_sessions,
     search_workspace_files, send_prompt, set_general_model, set_mcp_server_enabled, set_model,
     set_permission, set_reasoning_effort, set_subagent_model, set_title_model,
-    set_worktree_startup, skip_question, switch_mode, undo_snapshot, upsert_mcp_server,
-    workspace_relative_path, write_session_export,
+    set_worktree_startup, skip_question, steer_prompt, switch_mode, undo_snapshot,
+    upsert_mcp_server, workspace_relative_path, write_session_export,
 };
 pub use dto::{
     ComposerCommand, ComposerMenu, HomeOverview, HomeSessionDto, McpImportApplyResult,
     McpImportPreview, McpImportServerPreview, McpServerSettingDto, MessageDto, ModelDto,
     PermissionPatternDto, PermissionSettingDto, ProjectDto, ReasoningVariantDto, SendPromptResult,
-    SessionDetail, SessionDto, SessionExport, SettingsOverview, UndoResult, WorkspaceSnapshot,
+    SessionDetail, SessionDto, SessionExport, SettingsOverview, SteerPromptResult, UndoResult,
+    WorkspaceSnapshot,
 };
 pub use open_in::OpenInEditor;
 pub use question_tools::{QuestionTool, QUESTION_TOOL_NAME};
@@ -240,6 +241,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             send_prompt,
             read_image_attachment,
             cancel_turn,
+            steer_prompt,
             reply_permission,
             pending_questions,
             answer_question,

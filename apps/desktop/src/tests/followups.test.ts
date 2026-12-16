@@ -9,6 +9,7 @@ import {
   MAX_QUEUE_ITEMS,
   MAX_QUEUE_PROMPT_LENGTH,
   NEW_THREAD_QUEUE_KEY,
+  classifySteerFailure,
   clearQueuedPrompts,
   enqueuePrompt,
   isQueueBucketKey,
@@ -561,22 +562,58 @@ describe('preview + auto-drain decision', () => {
   });
 });
 
-describe('composer Enter / Alt+Enter semantics', () => {
-  it('sends on Enter while idle, queues on Enter while busy', () => {
+describe('composer Enter / Alt+Enter semantics (T23 + T55)', () => {
+  it('sends on Enter while idle, steers on Enter while busy by default', () => {
     expect(resolveComposerSubmitAction(submitInput())).toBe('send');
-    expect(resolveComposerSubmitAction(submitInput({ busy: true }))).toBe('queue');
+    // T55: Follow-up behavior defaults to Steer (OpenCode default), including
+    // when the field is omitted by older callers.
+    expect(resolveComposerSubmitAction(submitInput({ busy: true }))).toBe('steer');
+    expect(resolveComposerSubmitAction(submitInput({ busy: true, followUpBehavior: 'steer' }))).toBe(
+      'steer',
+    );
+    expect(resolveComposerSubmitAction(submitInput({ busy: true, followUpBehavior: 'queue' }))).toBe(
+      'queue',
+    );
   });
 
-  it('treats Alt+Enter as queue-first in both idle and busy states', () => {
+  it('Alt+Enter always does the other one: queues under Steer, steers under Queue', () => {
+    // Idle Alt+Enter is still queue-first (the caller drains immediately).
     expect(resolveComposerSubmitAction(submitInput({ altKey: true }))).toBe('queue');
+    expect(resolveComposerSubmitAction(submitInput({ altKey: true, followUpBehavior: 'queue' }))).toBe(
+      'queue',
+    );
+    // Busy: the alternate chord swaps with the preference.
     expect(resolveComposerSubmitAction(submitInput({ altKey: true, busy: true }))).toBe('queue');
-    // Cmd/Ctrl+Enter queues too while busy, but sends while idle.
-    expect(resolveComposerSubmitAction(submitInput({ metaOrCtrl: true, busy: true }))).toBe('queue');
+    expect(
+      resolveComposerSubmitAction(
+        submitInput({ altKey: true, busy: true, followUpBehavior: 'steer' }),
+      ),
+    ).toBe('queue');
+    expect(
+      resolveComposerSubmitAction(
+        submitInput({ altKey: true, busy: true, followUpBehavior: 'queue' }),
+      ),
+    ).toBe('steer');
+    // Cmd/Ctrl+Enter follows the same pref rule while busy and still sends when idle.
+    expect(resolveComposerSubmitAction(submitInput({ metaOrCtrl: true, busy: true }))).toBe('steer');
+    expect(
+      resolveComposerSubmitAction(
+        submitInput({ metaOrCtrl: true, busy: true, followUpBehavior: 'queue' }),
+      ),
+    ).toBe('queue');
     expect(resolveComposerSubmitAction(submitInput({ metaOrCtrl: true }))).toBe('send');
-    // Alt wins over Shift when combined (still queue-first, not newline).
+    // Alt wins over Shift when combined (busy: alternate chord, not newline).
     expect(resolveComposerSubmitAction(submitInput({ altKey: true, shiftKey: true }))).toBe(
       'queue',
     );
+    expect(
+      resolveComposerSubmitAction(submitInput({ altKey: true, shiftKey: true, busy: true })),
+    ).toBe('queue');
+    expect(
+      resolveComposerSubmitAction(
+        submitInput({ altKey: true, shiftKey: true, busy: true, followUpBehavior: 'queue' }),
+      ),
+    ).toBe('steer');
   });
 
   it('keeps Shift+Enter as a newline, even while busy', () => {
@@ -584,12 +621,17 @@ describe('composer Enter / Alt+Enter semantics', () => {
     expect(resolveComposerSubmitAction(submitInput({ shiftKey: true, busy: true }))).toBe(
       'newline',
     );
-    // Shift+Cmd/Ctrl+Enter follows the existing send/queue rule, not newline.
+    // Shift+Cmd/Ctrl+Enter follows the existing send/steer/queue rule, not newline.
     expect(resolveComposerSubmitAction(submitInput({ shiftKey: true, metaOrCtrl: true }))).toBe(
       'send',
     );
     expect(
       resolveComposerSubmitAction(submitInput({ shiftKey: true, metaOrCtrl: true, busy: true })),
+    ).toBe('steer');
+    expect(
+      resolveComposerSubmitAction(
+        submitInput({ shiftKey: true, metaOrCtrl: true, busy: true, followUpBehavior: 'queue' }),
+      ),
     ).toBe('queue');
   });
 
@@ -603,6 +645,28 @@ describe('composer Enter / Alt+Enter semantics', () => {
     expect(resolveComposerSubmitAction(submitInput({ locked: true, busy: true }))).toBe('ignore');
     expect(resolveComposerSubmitAction(submitInput({ key: 'Tab' }))).toBe('ignore');
     expect(resolveComposerSubmitAction(submitInput({ key: 'a', altKey: true }))).toBe('ignore');
+  });
+});
+
+describe('steer failure classification (T55)', () => {
+  it('defers to the follow-up queue when the turn ended, is stopping, has no steps or the steer cap is full', () => {
+    expect(classifySteerFailure('No turn is running.')).toBe('defer');
+    expect(classifySteerFailure('The turn is already stopping.')).toBe('defer');
+    expect(
+      classifySteerFailure(
+        'No steps remain in this turn; queue this prompt as a follow-up instead.',
+      ),
+    ).toBe('defer');
+    expect(
+      classifySteerFailure('Too many steers are already waiting for the next step (max 5).'),
+    ).toBe('defer');
+  });
+
+  it('rejects prompt-level errors so the draft is kept', () => {
+    expect(classifySteerFailure('Prompt cannot be empty.')).toBe('reject');
+    expect(classifySteerFailure('Prompt is too long to steer.')).toBe('reject');
+    expect(classifySteerFailure('the TruongCode runtime has been shut down')).toBe('reject');
+    expect(classifySteerFailure('')).toBe('reject');
   });
 });
 

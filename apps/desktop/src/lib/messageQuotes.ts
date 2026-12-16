@@ -83,6 +83,8 @@ export const QUOTE_DUPLICATE_TOAST = QUOTE_COPY.duplicate;
 /** Composer placeholders while quote cards are attached but no prompt is typed. */
 export const COMPOSER_QUOTE_PLACEHOLDER = 'Add a question about this quote…';
 export const COMPOSER_QUOTE_QUEUE_PLACEHOLDER = 'Add a follow-up about this quote…';
+/** T55: busy placeholder with quotes when Follow-up behavior = Steer (default). */
+export const COMPOSER_QUOTE_STEER_PLACEHOLDER = 'Steer the agent about this quote…';
 
 /** Estimated floating Quote button size used for viewport placement. */
 export const QUOTE_BUTTON_WIDTH = 76;

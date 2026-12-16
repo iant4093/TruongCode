@@ -40,6 +40,13 @@ export type UiFontId = 'system' | 'sans' | 'serif';
 export type CodeFontId = 'system' | 'menlo' | 'sfmono' | 'consolas' | 'courier';
 /** T22 interface layout: current sidebar + tabs (default) or OpenCode-style Top tabs. */
 export type InterfaceLayout = 'side' | 'top';
+/**
+ * T55 follow-up behavior while the agent works: **Steer** (default, OpenCode's
+ * default) injects the prompt into the running turn at the next step boundary;
+ * **Queue** parks it in the follow-up queue to run after the turn. The
+ * alternate chord (Alt+Enter) always does the other one.
+ */
+export type FollowUpBehavior = 'steer' | 'queue';
 
 export interface UiPreferences {
   /** Show the compact composer agent dropdown (OpenCode default ON: `general.showCustomAgents`). */
@@ -48,6 +55,8 @@ export interface UiPreferences {
   spellcheck: boolean;
   /** Auto-answer incoming permission prompts with allow-once (default OFF). Global Deny rules stay absolute. */
   autoAcceptPermissions: boolean;
+  /** T55: what Enter does while a turn runs — steer the running turn (default) or queue a follow-up. */
+  followUpBehavior: FollowUpBehavior;
   /** Dark (default), Light, or System (follows prefers-color-scheme live). */
   colorScheme: ColorSchemePref;
   /** Curated dark-scheme palette (T40): default / midnight / graphite / warm. Light uses Daylight. */
@@ -101,6 +110,7 @@ export const DEFAULT_PREFERENCES: UiPreferences = {
   showAgent: true,
   spellcheck: true,
   autoAcceptPermissions: false,
+  followUpBehavior: 'steer',
   colorScheme: 'dark',
   themePreset: DEFAULT_THEME_PRESET,
   zoom: 100,
@@ -129,6 +139,15 @@ export const INTERFACE_LAYOUT_OPTIONS: ReadonlyArray<readonly [InterfaceLayout, 
   ['side', 'Side tabs'],
   ['top', 'Top tabs'],
 ];
+
+/** T55 Preferences → Follow-up behavior options (Steer first = default). */
+export const FOLLOW_UP_BEHAVIOR_OPTIONS: ReadonlyArray<readonly [FollowUpBehavior, string]> = [
+  ['steer', 'Steer'],
+  ['queue', 'Queue'],
+];
+
+/** T55 short hint under the Follow-up behavior segmented control. */
+export const FOLLOW_UP_BEHAVIOR_NOTE = 'Enter while busy. Alt+Enter does the other.';
 
 export const ZOOM_OPTIONS: ReadonlyArray<readonly [ZoomPercent, string]> = [
   [90, '90%'],
@@ -226,12 +245,17 @@ export function parsePreferences(raw: unknown, isMac = detectMacForPreferences()
   const uiFontOk = UI_FONT_OPTIONS.some(([value]) => value === raw.uiFont);
   const codeFontOk = CODE_FONT_OPTIONS.some(([value]) => value === raw.codeFont);
   const layoutOk = raw.interfaceLayout === 'side' || raw.interfaceLayout === 'top';
+  const followUpOk = raw.followUpBehavior === 'steer' || raw.followUpBehavior === 'queue';
   const openTabs = normalizeOpenTabs(raw.openTabs).slice(0, MAX_OPEN_TABS);
   const activeTabId = normalizeActiveTabId(openTabs, raw.activeTabId);
   return {
     showAgent: boolOr(raw.showAgent, DEFAULT_PREFERENCES.showAgent),
     spellcheck: boolOr(raw.spellcheck, DEFAULT_PREFERENCES.spellcheck),
     autoAcceptPermissions: boolOr(raw.autoAcceptPermissions, DEFAULT_PREFERENCES.autoAcceptPermissions),
+    // T55: missing/corrupt values fall back to the OpenCode default (Steer).
+    followUpBehavior: followUpOk
+      ? (raw.followUpBehavior as FollowUpBehavior)
+      : DEFAULT_PREFERENCES.followUpBehavior,
     colorScheme: schemeOk ? (raw.colorScheme as ColorSchemePref) : DEFAULT_PREFERENCES.colorScheme,
     // T40: unknown/corrupt presets & packs fall back to Default; volume clamps to 0–100.
     themePreset: normalizeThemePreset(raw.themePreset),

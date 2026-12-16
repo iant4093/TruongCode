@@ -86,6 +86,7 @@ import {
   setTitleModel,
   setWorktreeStartup,
   skipQuestion,
+  steerPrompt,
   switchMode,
   undoSnapshot,
   upsertMcpServer,
@@ -110,6 +111,7 @@ import {
   type SessionDto,
   type SettingsOverview,
   type SetupInfo,
+  type SteerPromptResult,
   type UpdateProgress,
   type WorkspaceSnapshot,
   type WorktreeCreateResult,
@@ -287,6 +289,7 @@ import {
 import {
   MAX_QUEUE_ITEMS,
   NEW_THREAD_QUEUE_KEY,
+  classifySteerFailure,
   clearQueuedPrompts,
   enqueuePrompt,
   loadQueueStore,
@@ -401,6 +404,7 @@ import {
   adoptSentSession,
   applyAgentEvent,
   beginOptimisticTurn,
+  beginSteerTurn,
   commandFailed,
   dismissAlert,
   dismissLedgerNotice,
@@ -1466,6 +1470,80 @@ export function App() {
       pendingDrainRef.current = null;
       clearDrainTimer();
       void sendQueuedPrompt(sessionId, result.item, { auto: false });
+    }
+  }
+
+  /**
+   * T55: steer the running turn with the composer draft (busy Enter under the
+   * default Steer preference, or Alt+Enter under Queue). The prompt is composed
+   * exactly like a send/queue (T46 quotes included) and is text-only in v1. On
+   * success the draft clears and an optimistic `Steered` card is appended — it
+   * is deliberately NOT added to the follow-up queue; `steer_injected` later
+   * confirms the card and moves the streaming target to it.
+   *
+   * Race/fallback: when `steer_prompt` cannot be admitted because the turn
+   * ended/stopped, has no step budget left or the pending-steer cap is full
+   * (`classifySteerFailure === 'defer'`), the prompt goes through the normal
+   * follow-up queue instead so no text is lost (auto-drain picks it up; an
+   * already-idle workspace sends it immediately). Other rejections keep the
+   * draft exactly as typed and show the error.
+   */
+  async function handleSteerDraft() {
+    flushPendingDeltas();
+    const cur = ref.current;
+    if (cur.phase !== 'ready' || cur.resyncing || cur.pendingSessionId !== null) return;
+    if (cur.pendingImages.length > 0) {
+      pushToast('error', IMAGE_ERRORS.steer);
+      return;
+    }
+    if (!hasSendablePrompt(cur.draft, 0)) return;
+    const composed = composePromptWithQuotes(cur.draft, cur.quotes);
+    const draftSnapshot = cur.draft;
+    let result: SteerPromptResult;
+    try {
+      result = await steerPrompt(composed);
+    } catch (reason) {
+      const message = describeError(reason);
+      if (classifySteerFailure(message) === 'defer') {
+        // No text loss: the normal queue path handles the turn-ended race,
+        // Stop, a spent step budget and a full pending-steer cap. When the
+        // workspace is already idle it drains immediately as a direct send.
+        pushToast('info', 'Couldn’t steer — queued as a follow-up.');
+        handleQueueDraft();
+      } else {
+        pushToast('error', message);
+      }
+      return;
+    }
+    const nextHistory = recordPrompt(promptHistoryRef.current, composed);
+    promptHistoryRef.current = nextHistory;
+    savePromptHistory(nextHistory);
+    update((s) => {
+      // A session switch during the await leaves the optimistic card out; the
+      // persisted message still shows up in its own session's transcript.
+      if (s.board.activeSessionId !== null && s.board.activeSessionId !== result.session_id) {
+        return s;
+      }
+      const board = beginSteerTurn(
+        s.board,
+        { messageId: result.message_id, text: composed },
+        Date.now(),
+      );
+      const cleared = s.draft === draftSnapshot;
+      return {
+        ...s,
+        board,
+        draft: cleared ? '' : s.draft,
+        quotes: cleared ? [] : s.quotes,
+        historyCursor: null,
+        historyDraft: '',
+        followLatest: true,
+        showJump: false,
+        focusSignal: s.focusSignal + 1,
+      };
+    });
+    if (ref.current.draft.length === 0) {
+      persistDraftForSession(ref.current.board.activeSessionId, '');
     }
   }
 
@@ -2713,6 +2791,40 @@ export function App() {
     }
 
     let nextBoard = applyAgentEvent(ref.current.board, event);
+
+    // T55: a steer accepted while the turn ran but never injected (Stop /
+    // cancel, provider error or a final-step race) is moved into the normal
+    // follow-up queue so the user's text is never lost. `steer_injected` clears
+    // `steerPending`, so only un-injected steers are re-queued here. This runs
+    // before the auto-drain calculation below so a natural finish picks it up.
+    if (event.type === 'turn_finished') {
+      const pendingSteers = nextBoard.turns.filter((turn) => turn.steerPending === true);
+      if (pendingSteers.length > 0) {
+        let store = queuesRef.current;
+        let dropped = 0;
+        for (const pending of pendingSteers) {
+          const text = pending.request?.text ?? '';
+          if (text.trim().length === 0) continue;
+          const result = enqueuePrompt(store, event.session_id, text, { now: Date.now() });
+          if (result.ok) {
+            store = result.store;
+          } else {
+            dropped += 1;
+          }
+        }
+        if (store !== queuesRef.current) commitQueues(store);
+        nextBoard = {
+          ...nextBoard,
+          turns: nextBoard.turns.filter((turn) => turn.steerPending !== true),
+        };
+        pushToast(
+          dropped > 0 ? 'error' : 'info',
+          dropped > 0
+            ? 'The turn ended before the steer was applied and the queue is full — the prompt was not kept.'
+            : 'The turn ended before the steer was applied — queued as a follow-up.',
+        );
+      }
+    }
 
     if (
       event.type === 'tool_call_completed' &&
@@ -7090,6 +7202,9 @@ export function App() {
   const onQueueStable = useCallback(() => {
     handleQueueDraft();
   }, []);
+  const onSteerStable = useCallback(() => {
+    void handleSteerDraft();
+  }, []);
   const onQueueRemoveStable = useCallback((id: string) => {
     handleRemoveQueued(id);
   }, []);
@@ -8277,6 +8392,8 @@ export function App() {
           onMenuOpen={handleComposerMenuOpen}
           onSend={onSendStable}
           onQueue={onQueueStable}
+          onSteer={onSteerStable}
+          followUpBehavior={state.preferences.followUpBehavior}
           queuedCount={activeQueue.length}
           onCancel={onCancelStable}
           showProjectRow={emptyThread}

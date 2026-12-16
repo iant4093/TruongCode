@@ -18,6 +18,7 @@ import {
   ChevronRight,
   Code,
   Copy,
+  CornerDownRight,
   GitFork,
   ImageOff,
   Minimize2,
@@ -326,8 +327,17 @@ function TurnCardImpl({
   const userQuoteMessageId = turnUserQuoteMessageId(turn);
   const assistantQuoteMessageId = turnAssistantQuoteMessageId(turn);
   const streaming = turn.status === 'streaming';
+  // T55: an accepted steer that has not been injected at a step boundary yet.
+  // It shows a quiet "applies at the next step" note instead of the normal
+  // waiting-for-token / empty-response placeholders.
+  const steeringPending =
+    streaming && turn.steerPending === true && turn.blocks.length === 0 && turn.tools.length === 0;
   const waiting =
-    streaming && turn.blocks.length === 0 && turn.tools.length === 0 && turn.notices.length === 0;
+    streaming &&
+    !steeringPending &&
+    turn.blocks.length === 0 &&
+    turn.tools.length === 0 &&
+    turn.notices.length === 0;
   // Only the trailing text block of a still-streaming turn is in progress;
   // earlier text blocks (before a tool/compaction/another message) are final
   // and keep their MarkdownView while the turn streams on.
@@ -529,6 +539,16 @@ function TurnCardImpl({
             data-quote-role="user"
             data-quote-message-id={userQuoteMessageId ?? undefined}
           >
+            {turn.request.steered && (
+              <span
+                className="turn-steered-tag"
+                data-testid="steer-tag"
+                title="Steered into the running turn at the next step boundary"
+              >
+                <CornerDownRight size={11} strokeWidth={2} aria-hidden="true" />
+                Steered
+              </span>
+            )}
             {(turn.request.images ?? []).length > 0 && (
               <div
                 className="turn-attachments"
@@ -559,7 +579,12 @@ function TurnCardImpl({
       {preview !== null && <ImageLightbox preview={preview} onClose={closePreview} />}
 
       <div className="turn-response">
-        {waiting ? (
+        {steeringPending ? (
+          <div className="steer-pending-row" role="status" data-testid="steer-pending">
+            <CornerDownRight size={12} strokeWidth={1.8} aria-hidden="true" />
+            <span>Applies at the next step…</span>
+          </div>
+        ) : waiting ? (
           <div className="thinking-row" role="status">
             <span className="thinking-dots" aria-hidden="true">
               <span />

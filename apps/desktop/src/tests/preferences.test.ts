@@ -5,6 +5,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ModelDto } from '../contract';
 import {
   DEFAULT_PREFERENCES,
+  FOLLOW_UP_BEHAVIOR_NOTE,
+  FOLLOW_UP_BEHAVIOR_OPTIONS,
   PREFS_STORAGE_KEY,
   ZOOM_OPTIONS,
   applyPreferencesToDocument,
@@ -54,6 +56,7 @@ describe('UI preference defaults', () => {
       showAgent: true,
       spellcheck: true,
       autoAcceptPermissions: false,
+      followUpBehavior: 'steer',
       colorScheme: 'dark',
       themePreset: 'default',
       zoom: 100,
@@ -156,6 +159,21 @@ describe('preference validation', () => {
     expect(parsePreferences({ soundVolume: 41.6 }).soundVolume).toBe(42);
     expect(parsePreferences({ soundVolume: Number.NaN }).soundVolume).toBe(100);
     expect(parsePreferences({ soundVolume: Number.POSITIVE_INFINITY }).soundVolume).toBe(100);
+  });
+
+  it('T55 validates followUpBehavior: Steer is the default, Queue round-trips, corrupt falls back to Steer', () => {
+    expect(DEFAULT_PREFERENCES.followUpBehavior).toBe('steer');
+    expect(parsePreferences({}).followUpBehavior).toBe('steer');
+    expect(parsePreferences({ followUpBehavior: 'steer' }).followUpBehavior).toBe('steer');
+    expect(parsePreferences({ followUpBehavior: 'queue' }).followUpBehavior).toBe('queue');
+    // Backward compatible: a stored T23-era object without the field loads Steer.
+    expect(parsePreferences({ showAgent: true }).followUpBehavior).toBe('steer');
+    // Corrupt/unknown values fall back to the OpenCode default (Steer).
+    expect(parsePreferences({ followUpBehavior: 'inbox' }).followUpBehavior).toBe('steer');
+    expect(parsePreferences({ followUpBehavior: 1 }).followUpBehavior).toBe('steer');
+    expect(parsePreferences({ followUpBehavior: null }).followUpBehavior).toBe('steer');
+    expect(FOLLOW_UP_BEHAVIOR_OPTIONS.map(([value]) => value)).toEqual(['steer', 'queue']);
+    expect(FOLLOW_UP_BEHAVIOR_NOTE).toContain('Alt+Enter');
   });
 });
 

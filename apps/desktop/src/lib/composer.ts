@@ -58,6 +58,8 @@ export const MENTION_GROUP_LABELS = {
 export const COMPOSER_PLACEHOLDER = 'Ask anything…';
 /** Placeholder while a turn is running: Enter queues instead of sending (T23). */
 export const COMPOSER_QUEUE_PLACEHOLDER = 'Queue a follow-up…';
+/** Placeholder while a turn is running with Follow-up behavior = Steer (T55, default). */
+export const COMPOSER_STEER_PLACEHOLDER = 'Steer the agent…';
 
 /** Prompt prefilled by `/review` (fills the draft only; never sent). */
 export const REVIEW_PROMPT =
