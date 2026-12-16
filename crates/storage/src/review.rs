@@ -1,0 +1,1194 @@
+//! T30 — read-only, bounded session-wide Review (baseline snapshot → workspace).
+//!
+//! The earliest snapshot row of a session is its baseline (the tree captured
+//! before the first mutation). The union of every snapshot's recorded paths is
+//! the scope of the review: only files this session touched are compared, so
+//! unrelated edits by other sessions or the user never appear.
+//!
+//! The comparison runs entirely against the hidden snapshot Git directory with
+//! a **temporary index**:
+//!
+//! 1. `git read-tree <baseline tree>` seeds the temporary index with the
+//!    baseline tree (the real hidden index and the user's `.git` are untouched).
+//! 2. Union paths that exist in the baseline are resolved with `git ls-files`
+//!    against that index; union paths that exist in the worktree are added too.
+//!    Paths that neither exist in the baseline nor on disk (for example a
+//!    never-created target or a file created and removed again) are skipped so
+//!    `git add -A` never sees an unmatched pathspec.
+//! 3. `git add -f -A -- <paths>` stages the current bytes for those paths
+//!    (forced so session-touched files inside an ignore rule still show up).
+//! 4. `git diff --cached` against the baseline tree yields name-status,
+//!    numstat and the per-file unified patch. `--no-renames` keeps the status
+//!    set to added / modified / deleted; `--no-ext-diff --no-textconv` keeps
+//!    the output deterministic and free of external helpers.
+//!
+//! Everything is bounded: at most [`MAX_REVIEW_FILES`] files, at most
+//! [`MAX_REVIEW_FILE_DIFF_BYTES`] of patch per file, at most
+//! [`MAX_REVIEW_TOTAL_DIFF_BYTES`] in total and at most
+//! [`MAX_REVIEW_LINE_CHARS`] characters per patch line. Binary files (Git's
+//! numstat `-` marker or a NUL byte in the patch) are reported with
+//! `binary: true` and no diff text. Hitting any bound sets `truncated` on the
+//! file and/or the totals.
+//!
+//! No writes touch the workspace, the hidden index or `.git`: only the
+//! temporary index file (removed when the call returns) is ever created.
+
+use std::collections::{BTreeSet, HashMap};
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use opencode_core::snapshot::SnapshotError;
+
+use crate::snapshots::{git_command, validate_relative_path};
+
+/// Maximum number of changed files returned by one review.
+pub const MAX_REVIEW_FILES: usize = 200;
+/// Maximum patch bytes returned for one file (64 KiB).
+pub const MAX_REVIEW_FILE_DIFF_BYTES: usize = 64 * 1024;
+/// Maximum patch bytes returned across the whole review (512 KiB).
+pub const MAX_REVIEW_TOTAL_DIFF_BYTES: usize = 512 * 1024;
+/// Maximum characters kept on one patch line before it is clamped with `…`.
+pub const MAX_REVIEW_LINE_CHARS: usize = 2_000;
+
+/// Change status of one reviewed file (`snake_case` on the wire).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewFileStatus {
+    /// The file exists now but was absent from the baseline tree.
+    Added,
+    /// The file exists in both the baseline and the worktree with different bytes.
+    Modified,
+    /// The file existed in the baseline and is missing from the worktree now.
+    Deleted,
+}
+
+/// Baseline metadata for a review (the earliest snapshot of the session).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewBaseline {
+    /// Snapshot row whose tree is the pre-first-edit baseline.
+    pub snapshot_id: Uuid,
+    /// Baseline snapshot creation time (Unix epoch milliseconds).
+    pub created_at: i64,
+    /// How many snapshot rows the session has in total.
+    pub snapshots: usize,
+}
+
+/// One changed file plus its bounded, read-only unified diff.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewFile {
+    /// Workspace-relative path with `/` separators.
+    pub path: String,
+    /// Added / modified / deleted relative to the baseline tree.
+    pub status: ReviewFileStatus,
+    /// Added line count from `git diff --numstat` (0 for binary files).
+    pub additions: u64,
+    /// Deleted line count from `git diff --numstat` (0 for binary files).
+    pub deletions: u64,
+    /// Unified patch (`--unified=3`); empty for binary files or when omitted.
+    pub diff: String,
+    /// True when Git reports a binary file or the patch contains a NUL byte.
+    pub binary: bool,
+    /// True when this file's patch hit a size/line/total bound or was omitted.
+    pub truncated: bool,
+}
+
+/// Session-wide review totals across the returned files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewTotals {
+    /// Number of files included in `files` (at most [`MAX_REVIEW_FILES`]).
+    pub files: usize,
+    /// Sum of added lines across `files`.
+    pub additions: u64,
+    /// Sum of deleted lines across `files`.
+    pub deletions: u64,
+    /// True when any file, line, count or total bound was hit.
+    pub truncated: bool,
+}
+
+/// Result of `review_session`: baseline metadata, changed files and totals.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionReview {
+    /// Session that was reviewed.
+    pub session_id: Uuid,
+    /// Earliest snapshot metadata; `None` when the session has no snapshots.
+    pub baseline: Option<ReviewBaseline>,
+    /// Changed files (empty when clean or when the session has no snapshots).
+    pub files: Vec<ReviewFile>,
+    /// Aggregate counts and the truncation flag.
+    pub totals: ReviewTotals,
+}
+
+impl SessionReview {
+    /// Empty review for a session without snapshots (or without changes).
+    pub fn empty(session_id: Uuid, baseline: Option<ReviewBaseline>) -> Self {
+        Self {
+            session_id,
+            baseline,
+            files: Vec::new(),
+            totals: ReviewTotals {
+                files: 0,
+                additions: 0,
+                deletions: 0,
+                truncated: false,
+            },
+        }
+    }
+}
+
+/// Name-status row parsed from `git diff --name-status -z`.
+struct StatusEntry {
+    status: ReviewFileStatus,
+    path: String,
+}
+
+/// Stats row parsed from `git diff --numstat -z`.
+struct NumstatEntry {
+    additions: u64,
+    deletions: u64,
+    binary: bool,
+}
+
+/// Removes the temporary index file even if a Git step fails midway.
+struct TempIndex(PathBuf);
+
+impl Drop for TempIndex {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Build the review for one session from the hidden snapshot repository.
+///
+/// The caller holds the snapshot manager's serialization lock and passes the
+/// already-open snapshot database connection, the hidden Git directory, the
+/// canonical work tree and the canonical workspace root (for containment).
+pub(crate) fn review_session(
+    git_dir: &Path,
+    work_tree: &Path,
+    workspace_root: &Path,
+    connection: &Connection,
+    session_id: Uuid,
+) -> Result<SessionReview, SnapshotError> {
+    let rows = session_snapshot_rows(connection, session_id)?;
+    let Some((baseline_id_raw, baseline_tree, _, first_created_at)) = rows.first() else {
+        return Ok(SessionReview::empty(session_id, None));
+    };
+
+    let baseline_id = Uuid::parse_str(baseline_id_raw).map_err(|error| {
+        SnapshotError::Storage(format!(
+            "invalid baseline snapshot uuid `{baseline_id_raw}`: {error}"
+        ))
+    })?;
+    let baseline = ReviewBaseline {
+        snapshot_id: baseline_id,
+        created_at: *first_created_at,
+        snapshots: rows.len(),
+    };
+
+    // Union of every path the session ever recorded, validated before any
+    // path reaches Git. The set is sorted (`BTreeSet`) so output is stable.
+    let mut union: BTreeSet<String> = BTreeSet::new();
+    for (_, _, files_json, _) in &rows {
+        for path in decode_files(files_json, session_id)? {
+            validate_relative_path(&path)?;
+            ensure_review_parent_inside(workspace_root, &path)?;
+            union.insert(path);
+        }
+    }
+    let mut paths: Vec<String> = union.into_iter().collect();
+    let capped_by_count = paths.len() > MAX_REVIEW_FILES;
+    paths.truncate(MAX_REVIEW_FILES);
+
+    if paths.is_empty() {
+        return Ok(SessionReview::empty(session_id, Some(baseline)));
+    }
+
+    let temp_index =
+        TempIndex(std::env::temp_dir().join(format!("truongcode-review-{}.index", Uuid::new_v4())));
+    let engine = ReviewGit {
+        git_dir,
+        work_tree,
+        index: &temp_index.0,
+    };
+
+    // 1. Seed the temporary index from the baseline tree.
+    engine.run(&["read-tree", baseline_tree])?;
+
+    // 2. Keep only paths that exist in the baseline or in the worktree: a
+    //    pathspec that matches neither makes `git add -A` fail.
+    let stageable = select_stageable(workspace_root, &paths, &engine)?;
+    if stageable.is_empty() {
+        return Ok(SessionReview::empty(session_id, Some(baseline)));
+    }
+
+    // 3. Stage the current worktree state of those paths (temporary index only).
+    let mut add_args: Vec<&str> = vec!["add", "-f", "-A", "--"];
+    add_args.extend(stageable.iter().map(String::as_str));
+    engine.run(&add_args)?;
+
+    // 4. Collect name-status and numstat from baseline tree → temporary index.
+    let mut status_args: Vec<&str> = vec![
+        "diff",
+        "--cached",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--name-status",
+        "-z",
+        baseline_tree,
+        "--",
+    ];
+    status_args.extend(stageable.iter().map(String::as_str));
+    let status_raw = engine.run(&status_args)?;
+    let statuses = parse_name_status(&status_raw)?;
+
+    let mut numstat_args: Vec<&str> = vec![
+        "diff",
+        "--cached",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--numstat",
+        "-z",
+        baseline_tree,
+        "--",
+    ];
+    numstat_args.extend(stageable.iter().map(String::as_str));
+    let numstat_raw = engine.run(&numstat_args)?;
+    let numstats = parse_numstat(&numstat_raw)?;
+
+    if statuses.is_empty() {
+        return Ok(SessionReview::empty(session_id, Some(baseline)));
+    }
+
+    // 5. Per-file bounded unified diffs within the total byte budget.
+    let mut remaining_total = MAX_REVIEW_TOTAL_DIFF_BYTES;
+    let mut files: Vec<ReviewFile> = Vec::with_capacity(statuses.len());
+    let mut any_truncated = capped_by_count;
+    for entry in statuses {
+        let stat = numstats.get(&entry.path);
+        let (additions, deletions, binary) = match stat {
+            Some(stat) => (stat.additions, stat.deletions, stat.binary),
+            None => (0, 0, false),
+        };
+        if binary {
+            files.push(ReviewFile {
+                path: entry.path,
+                status: entry.status,
+                additions: 0,
+                deletions: 0,
+                diff: String::new(),
+                binary: true,
+                truncated: false,
+            });
+            continue;
+        }
+
+        if remaining_total == 0 {
+            any_truncated = true;
+            files.push(ReviewFile {
+                path: entry.path,
+                status: entry.status,
+                additions,
+                deletions,
+                diff: String::new(),
+                binary: false,
+                truncated: true,
+            });
+            continue;
+        }
+
+        let budget = MAX_REVIEW_FILE_DIFF_BYTES.min(remaining_total);
+        let diff_args: Vec<&str> = vec![
+            "diff",
+            "--cached",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--unified=3",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            baseline_tree,
+            "--",
+            &entry.path,
+        ];
+        let (bytes, cut_by_size) = engine.run_capped(&diff_args, budget)?;
+        remaining_total = remaining_total.saturating_sub(bytes.len());
+
+        if bytes.contains(&0) {
+            any_truncated |= cut_by_size;
+            files.push(ReviewFile {
+                path: entry.path,
+                status: entry.status,
+                additions: 0,
+                deletions: 0,
+                diff: String::new(),
+                binary: true,
+                truncated: false,
+            });
+            continue;
+        }
+
+        let decoded = String::from_utf8_lossy(&bytes);
+        let decoded = if cut_by_size {
+            decoded.trim_end_matches('\u{FFFD}')
+        } else {
+            decoded.as_ref()
+        };
+        let (diff, clamped_lines) = clamp_diff_lines(decoded, MAX_REVIEW_LINE_CHARS);
+        let truncated = cut_by_size || clamped_lines;
+        any_truncated |= truncated;
+
+        files.push(ReviewFile {
+            path: entry.path,
+            status: entry.status,
+            additions,
+            deletions,
+            diff,
+            binary: false,
+            truncated,
+        });
+    }
+
+    let totals = ReviewTotals {
+        files: files.len(),
+        additions: files
+            .iter()
+            .fold(0u64, |sum, file| sum.saturating_add(file.additions)),
+        deletions: files
+            .iter()
+            .fold(0u64, |sum, file| sum.saturating_add(file.deletions)),
+        truncated: any_truncated,
+    };
+    Ok(SessionReview {
+        session_id,
+        baseline: Some(baseline),
+        files,
+        totals,
+    })
+}
+
+/// Snapshot rows for one session, oldest first: `(id, tree_oid, files_json, created_at)`.
+fn session_snapshot_rows(
+    connection: &Connection,
+    session_id: Uuid,
+) -> Result<Vec<(String, String, String, i64)>, SnapshotError> {
+    let session = session_id.to_string();
+    let mut statement = connection
+        .prepare(
+            "SELECT id, git_tree_oid, files_json, created_at FROM snapshots \
+             WHERE session_id = ?1 ORDER BY created_at ASC, rowid ASC",
+        )
+        .map_err(|error| {
+            SnapshotError::Storage(format!("prepare snapshot review query: {error}"))
+        })?;
+    let rows = statement
+        .query_map([&session], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })
+        .map_err(|error| SnapshotError::Storage(format!("query snapshots for review: {error}")))?;
+    let mut collected = Vec::new();
+    for row in rows {
+        collected.push(row.map_err(|error| {
+            SnapshotError::Storage(format!("read snapshot review row: {error}"))
+        })?);
+    }
+    Ok(collected)
+}
+
+fn decode_files(files_json: &str, session_id: Uuid) -> Result<Vec<String>, SnapshotError> {
+    serde_json::from_str::<Vec<String>>(files_json).map_err(|error| {
+        SnapshotError::Storage(format!(
+            "decode snapshots.files_json for session {session_id}: {error}"
+        ))
+    })
+}
+
+/// Resolve the union paths that exist in the baseline tree or on disk.
+///
+/// Baseline membership is read from the temporary index (already seeded with
+/// the baseline tree). Missing paths that are not in the baseline are skipped:
+/// they are neither created nor changed, and would make `git add -A` fail.
+fn select_stageable(
+    workspace_root: &Path,
+    paths: &[String],
+    engine: &ReviewGit<'_>,
+) -> Result<Vec<String>, SnapshotError> {
+    let mut tracked_args: Vec<&str> = vec!["ls-files", "-z", "--"];
+    tracked_args.extend(paths.iter().map(String::as_str));
+    let tracked_raw = engine.run(&tracked_args)?;
+    let mut tracked: BTreeSet<String> = BTreeSet::new();
+    for raw in tracked_raw.split(|byte| *byte == 0) {
+        if raw.is_empty() {
+            continue;
+        }
+        let Ok(path) = std::str::from_utf8(raw) else {
+            continue;
+        };
+        tracked.insert(path.to_owned());
+    }
+    let mut stageable = Vec::new();
+    for path in paths {
+        let on_disk = std::fs::symlink_metadata(workspace_root.join(path)).is_ok();
+        if on_disk || tracked.contains(path) {
+            stageable.push(path.clone());
+        }
+    }
+    Ok(stageable)
+}
+
+/// Reject review paths whose nearest existing parent resolves outside the
+/// workspace (for example a symlinked directory pointing elsewhere). The final
+/// component may itself be a symlink: Git stages its link text, never the target.
+fn ensure_review_parent_inside(workspace_root: &Path, relative: &str) -> Result<(), SnapshotError> {
+    let absolute = workspace_root.join(relative);
+    let mut cursor = absolute.parent();
+    while let Some(directory) = cursor {
+        match std::fs::canonicalize(directory) {
+            Ok(canonical) => {
+                if canonical.starts_with(workspace_root) {
+                    return Ok(());
+                }
+                return Err(SnapshotError::Other(format!(
+                    "refusing to review `{relative}`: its parent resolves outside the workspace"
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                cursor = directory.parent();
+            }
+            Err(error) => {
+                return Err(SnapshotError::Io(format!(
+                    "resolve review parent {}: {error}",
+                    directory.display()
+                )));
+            }
+        }
+    }
+    Err(SnapshotError::Io(format!(
+        "review path `{relative}` has no existing ancestor in the workspace"
+    )))
+}
+
+/// `--name-status -z` parser: `status\0path\0` pairs in Git order.
+fn parse_name_status(raw: &[u8]) -> Result<Vec<StatusEntry>, SnapshotError> {
+    let mut entries = Vec::new();
+    let mut chunks = raw
+        .split(|byte| *byte == 0)
+        .filter(|chunk| !chunk.is_empty());
+    while let Some(status_raw) = chunks.next() {
+        let Some(path_raw) = chunks.next() else {
+            return Err(SnapshotError::Git(
+                "`git diff --name-status` returned a status without a path".to_owned(),
+            ));
+        };
+        let status = match status_raw.first().copied() {
+            Some(b'A') => ReviewFileStatus::Added,
+            Some(b'D') => ReviewFileStatus::Deleted,
+            Some(b'M') | Some(b'T') => ReviewFileStatus::Modified,
+            _ => {
+                return Err(SnapshotError::Git(format!(
+                    "unexpected `git diff --name-status` code `{}`",
+                    String::from_utf8_lossy(status_raw)
+                )));
+            }
+        };
+        let path = String::from_utf8_lossy(path_raw).into_owned();
+        entries.push(StatusEntry { status, path });
+    }
+    Ok(entries)
+}
+
+/// `--numstat -z` parser: `adds\tdels\tpath\0` records (`-` = binary).
+fn parse_numstat(raw: &[u8]) -> Result<HashMap<String, NumstatEntry>, SnapshotError> {
+    let mut map = HashMap::new();
+    for chunk in raw
+        .split(|byte| *byte == 0)
+        .filter(|chunk| !chunk.is_empty())
+    {
+        let mut fields = chunk.splitn(3, |byte| *byte == b'\t');
+        let Some(adds_raw) = fields.next() else {
+            continue;
+        };
+        let Some(dels_raw) = fields.next() else {
+            continue;
+        };
+        let Some(path_raw) = fields.next() else {
+            continue;
+        };
+        let path = String::from_utf8_lossy(path_raw).into_owned();
+        let binary = adds_raw == b"-" || dels_raw == b"-";
+        let additions = if binary { 0 } else { parse_count(adds_raw)? };
+        let deletions = if binary { 0 } else { parse_count(dels_raw)? };
+        map.insert(
+            path,
+            NumstatEntry {
+                additions,
+                deletions,
+                binary,
+            },
+        );
+    }
+    Ok(map)
+}
+
+fn parse_count(raw: &[u8]) -> Result<u64, SnapshotError> {
+    let text = String::from_utf8_lossy(raw);
+    text.parse::<u64>()
+        .map_err(|_| SnapshotError::Git(format!("unexpected `git diff --numstat` count `{text}`")))
+}
+
+/// Clamp overlong patch lines so one giant minified line cannot dominate the
+/// payload; returns the clamped text and whether any line was shortened.
+fn clamp_diff_lines(diff: &str, max_chars: usize) -> (String, bool) {
+    if diff.is_empty() {
+        return (String::new(), false);
+    }
+    let mut out = String::with_capacity(diff.len());
+    let mut clamped = false;
+    for (index, line) in diff.split('\n').enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        if line.chars().count() > max_chars {
+            out.extend(line.chars().take(max_chars));
+            out.push('…');
+            clamped = true;
+        } else {
+            out.push_str(line);
+        }
+    }
+    (out, clamped)
+}
+
+/// Thin wrapper around the hidden-repository Git command used by the review.
+struct ReviewGit<'a> {
+    git_dir: &'a Path,
+    work_tree: &'a Path,
+    index: &'a Path,
+}
+
+impl ReviewGit<'_> {
+    fn command(&self) -> Command {
+        let mut command = git_command(self.git_dir, Some(self.work_tree));
+        command
+            .current_dir(self.work_tree)
+            .env("GIT_INDEX_FILE", self.index)
+            // Literal pathspecs on every command: snapshot paths are exact
+            // files, so names containing `*`, `?` or `[` must never expand as
+            // globs (and must not pull unrelated matching files into scope).
+            .args(["--literal-pathspecs", "-c", "core.quotePath=false"]);
+        command
+    }
+
+    /// Run a Git command that must succeed and return its stdout.
+    fn run(&self, args: &[&str]) -> Result<Vec<u8>, SnapshotError> {
+        let output = self
+            .command()
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|error| {
+                SnapshotError::Git(format!("failed to run `git {}`: {error}", args.join(" ")))
+            })?;
+        if !output.status.success() {
+            return Err(SnapshotError::Git(format!(
+                "`git {}` failed with {}: {}",
+                args.join(" "),
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        Ok(output.stdout)
+    }
+
+    /// Run a Git diff and read at most `cap` stdout bytes (+1 to detect a cut).
+    ///
+    /// Returns the bytes read and whether the output was cut at the cap. The
+    /// child is killed once the cap is exceeded so a huge patch cannot keep
+    /// producing output after the review has already bounded it.
+    fn run_capped(&self, args: &[&str], cap: usize) -> Result<(Vec<u8>, bool), SnapshotError> {
+        let mut child = self
+            .command()
+            .args(args.iter().copied())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| {
+                SnapshotError::Git(format!("failed to run `git {}`: {error}", args.join(" ")))
+            })?;
+        let Some(mut stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(SnapshotError::Git(
+                "`git diff` did not expose a stdout pipe".to_owned(),
+            ));
+        };
+        let limit = u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1);
+        let mut buffer = Vec::new();
+        stdout
+            .by_ref()
+            .take(limit)
+            .read_to_end(&mut buffer)
+            .map_err(|error| SnapshotError::Git(format!("read `git diff` output: {error}")))?;
+        let truncated = buffer.len() > cap;
+        if truncated {
+            buffer.truncate(cap);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok((buffer, true));
+        }
+        drop(stdout);
+        let output = child
+            .wait_with_output()
+            .map_err(|error| SnapshotError::Git(format!("wait for `git diff`: {error}")))?;
+        if !output.status.success() {
+            return Err(SnapshotError::Git(format!(
+                "`git {}` failed with {}: {}",
+                args.join(" "),
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        Ok((buffer, false))
+    }
+}
+
+// ===========================================================================
+// Tests — real temp workspace + `GitSnapshotManager` snapshots (T30).
+// Kept in-module so the change stays inside the card's allowed `src/**` scope;
+// every test injects temp workspace/state/db paths and never touches $HOME.
+// ===========================================================================
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::snapshots::GitSnapshotManager;
+    use opencode_core::snapshot::SnapshotManager;
+
+    use std::path::{Path, PathBuf};
+
+    use tempfile::TempDir;
+    use uuid::Uuid;
+
+    struct Fixture {
+        _root: TempDir,
+        workspace: PathBuf,
+        db_path: PathBuf,
+        manager: GitSnapshotManager,
+        session_id: Uuid,
+    }
+
+    impl Fixture {
+        async fn new() -> Self {
+            let root = tempfile::tempdir().expect("temp dir");
+            let workspace = root.path().join("workspace");
+            let state_root = root.path().join("state");
+            let db_path = root.path().join("data").join("opencode.db");
+            std::fs::create_dir_all(&workspace).expect("create workspace");
+            let manager = GitSnapshotManager::new(workspace.clone(), state_root, db_path.clone())
+                .expect("construct manager");
+            let session_id = Uuid::new_v4();
+            // First call migrates the fresh database; then a session row can exist.
+            assert_eq!(manager.latest(session_id).await.expect("fresh query"), None);
+            insert_session_row(&db_path, session_id, &workspace);
+            Self {
+                _root: root,
+                workspace,
+                db_path,
+                manager,
+                session_id,
+            }
+        }
+
+        fn write(&self, relative: &str, content: &str) {
+            let path = self.workspace.join(relative);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("create parent");
+            }
+            std::fs::write(&path, content).expect("write workspace file");
+        }
+
+        fn write_bytes(&self, relative: &str, content: &[u8]) {
+            let path = self.workspace.join(relative);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("create parent");
+            }
+            std::fs::write(&path, content).expect("write workspace bytes");
+        }
+
+        fn remove(&self, relative: &str) {
+            std::fs::remove_file(self.workspace.join(relative)).expect("remove workspace file");
+        }
+
+        async fn snapshot(&self, session: Uuid, paths: &[&str]) -> String {
+            let paths: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+            self.manager
+                .snapshot(session, Uuid::new_v4(), &paths)
+                .await
+                .expect("snapshot")
+                .id
+                .to_string()
+        }
+
+        async fn review(&self, session: Uuid) -> SessionReview {
+            self.manager
+                .review_session(session)
+                .await
+                .expect("review succeeds")
+        }
+    }
+
+    fn insert_session_row(db_path: &Path, session_id: Uuid, workspace: &Path) {
+        let connection = rusqlite::Connection::open(db_path).expect("open database");
+        connection
+            .execute(
+                "INSERT INTO sessions \
+                 (id, title, workspace_path, mode, model_id, created_at, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![
+                    session_id.to_string(),
+                    "review test",
+                    workspace.to_string_lossy(),
+                    "build",
+                    "test-model",
+                    1_i64,
+                    1_i64,
+                ],
+            )
+            .expect("insert session row");
+    }
+
+    fn insert_raw_snapshot(db_path: &Path, session_id: Uuid, tree_oid: &str, files_json: &str) {
+        let connection = rusqlite::Connection::open(db_path).expect("open database");
+        connection
+            .execute(
+                "INSERT INTO snapshots \
+                 (id, session_id, message_id, git_tree_oid, files_json, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![
+                    Uuid::new_v4().to_string(),
+                    session_id.to_string(),
+                    Uuid::new_v4().to_string(),
+                    tree_oid,
+                    files_json,
+                    opencode_core::now_millis(),
+                ],
+            )
+            .expect("insert raw snapshot row");
+    }
+
+    /// Deterministic recursive workspace digest: relative path -> bytes.
+    fn dir_digest(root: &Path) -> Vec<(String, Vec<u8>)> {
+        fn walk(root: &Path, directory: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+            let mut entries: Vec<_> = std::fs::read_dir(directory)
+                .expect("read dir")
+                .map(|entry| entry.expect("entry"))
+                .collect();
+            entries.sort_by_key(|entry| entry.path());
+            for entry in entries {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(root, &path, out);
+                } else {
+                    let relative = path
+                        .strip_prefix(root)
+                        .expect("under root")
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    out.push((relative, std::fs::read(&path).expect("read file")));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(root, root, &mut out);
+        out
+    }
+
+    fn file<'a>(review: &'a SessionReview, path: &str) -> &'a ReviewFile {
+        review
+            .files
+            .iter()
+            .find(|file| file.path == path)
+            .unwrap_or_else(|| panic!("review is missing `{path}`: {:?}", review.files))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn review_compares_earliest_snapshot_to_worktree_and_is_read_only() {
+        let fixture = Fixture::new().await;
+        fixture.write("keep.txt", "keep\n");
+        fixture.write("src/mod.txt", "one\ntwo\nthree\n");
+        fixture.write("old.txt", "gone\n");
+        fixture.write("unscoped.txt", "untouched\n");
+
+        // Baseline snapshot (earliest) records the paths the session will touch.
+        let baseline_id = fixture
+            .snapshot(
+                fixture.session_id,
+                &["src/mod.txt", "old.txt", "new.txt", "unscoped.txt"],
+            )
+            .await;
+
+        // First edit round.
+        fixture.write("src/mod.txt", "one\nTWO\nthree\nfour\n");
+        fixture.write("new.txt", "new\nfile\n");
+        fixture.remove("old.txt");
+        // A second snapshot (before the next edit) must not replace the baseline.
+        fixture.snapshot(fixture.session_id, &["src/mod.txt"]).await;
+        // Later edit after the last snapshot is still in the worktree → included.
+        fixture.write("src/mod.txt", "one\nTWO\nthree\nfour\nfive\n");
+        // `unscoped.txt` is in the union (recorded above) but a separate file
+        // changed by someone else after the baseline is never in scope.
+        fixture.write("unrelated.txt", "changed elsewhere\n");
+        fixture.write("unscoped.txt", "baseline\n");
+
+        let index_before = std::fs::read(fixture.manager.git_dir().join("index")).expect("index");
+        let workspace_before = dir_digest(&fixture.workspace);
+
+        let review = fixture.review(fixture.session_id).await;
+
+        let baseline = review.baseline.as_ref().expect("baseline metadata");
+        assert_eq!(baseline.snapshot_id.to_string(), baseline_id);
+        assert_eq!(baseline.snapshots, 2);
+        assert_eq!(review.session_id, fixture.session_id);
+
+        // `unscoped.txt` changed since the baseline AND is in the union → shown.
+        // `unrelated.txt` was never recorded by a snapshot → never shown.
+        let paths: Vec<&str> = review.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec!["new.txt", "old.txt", "src/mod.txt", "unscoped.txt"]
+        );
+        assert!(!paths.contains(&"unrelated.txt"));
+        assert!(!paths.contains(&"keep.txt"));
+
+        let added = file(&review, "new.txt");
+        assert_eq!(added.status, ReviewFileStatus::Added);
+        assert_eq!((added.additions, added.deletions), (2, 0));
+        assert!(added.diff.contains("+new") && added.diff.contains("+file"));
+        assert!(!added.binary && !added.truncated);
+
+        let deleted = file(&review, "old.txt");
+        assert_eq!(deleted.status, ReviewFileStatus::Deleted);
+        assert_eq!((deleted.additions, deleted.deletions), (0, 1));
+        assert!(deleted.diff.contains("-gone"));
+        assert!(deleted.diff.contains("+++ /dev/null"));
+
+        let modified = file(&review, "src/mod.txt");
+        assert_eq!(modified.status, ReviewFileStatus::Modified);
+        assert_eq!((modified.additions, modified.deletions), (3, 1));
+        assert!(modified.diff.contains("-two"));
+        assert!(modified.diff.contains("+TWO"));
+        assert!(modified.diff.contains("+five"));
+        assert!(!modified.binary && !modified.truncated);
+
+        assert_eq!(
+            (
+                review.totals.files,
+                review.totals.additions,
+                review.totals.deletions,
+                review.totals.truncated,
+            ),
+            (4, 6, 3, false)
+        );
+
+        // Read-only: workspace bytes, hidden index and the absence of `.git` are
+        // unchanged by the review; no temp index file from this manager is left in
+        // the hidden git dir.
+        assert_eq!(dir_digest(&fixture.workspace), workspace_before);
+        assert_eq!(
+            std::fs::read(fixture.manager.git_dir().join("index")).expect("index after"),
+            index_before
+        );
+        assert!(!fixture.workspace.join(".git").exists());
+        let leftovers: Vec<_> = std::fs::read_dir(fixture.manager.git_dir())
+            .expect("read hidden git dir")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("truongcode-review-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp review index left behind: {leftovers:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn review_is_scoped_per_session_and_empty_without_snapshots() {
+        let fixture = Fixture::new().await;
+        fixture.write("a.txt", "a0\n");
+        fixture.write("b.txt", "b0\n");
+        let baseline_a = fixture.snapshot(fixture.session_id, &["a.txt"]).await;
+        fixture.write("a.txt", "a1\n");
+
+        // A second session in the same workspace has its own baseline (captured
+        // after a.txt changed) and only b.txt is in its union.
+        let other = Uuid::new_v4();
+        insert_session_row(&fixture.db_path, other, &fixture.workspace);
+        fixture.snapshot(other, &["b.txt"]).await;
+        fixture.write("b.txt", "b1\n");
+        fixture.write("c.txt", "created by another session\n");
+
+        let first = fixture.review(fixture.session_id).await;
+        assert_eq!(
+            first.baseline.as_ref().map(|b| b.snapshot_id.to_string()),
+            Some(baseline_a)
+        );
+        assert_eq!(first.files.len(), 1);
+        assert_eq!(first.files[0].path, "a.txt");
+        assert_eq!(first.files[0].status, ReviewFileStatus::Modified);
+        assert!(first.files[0].diff.contains("-a0") && first.files[0].diff.contains("+a1"));
+
+        let second = fixture.review(other).await;
+        assert_eq!(second.files.len(), 1);
+        assert_eq!(second.files[0].path, "b.txt");
+        assert!(second.files[0].diff.contains("-b0") && second.files[0].diff.contains("+b1"));
+        assert_eq!(second.baseline.as_ref().map(|b| b.snapshots), Some(1));
+
+        // A valid session with no snapshots and an unknown session both resolve to
+        // an empty review with no baseline.
+        let fresh = Uuid::new_v4();
+        insert_session_row(&fixture.db_path, fresh, &fixture.workspace);
+        let empty = fixture.review(fresh).await;
+        assert!(empty.files.is_empty());
+        assert!(empty.baseline.is_none());
+        assert_eq!(empty.totals.files, 0);
+        assert!(!empty.totals.truncated);
+        let unknown = fixture.review(Uuid::new_v4()).await;
+        assert!(unknown.files.is_empty());
+        assert!(unknown.baseline.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn review_reports_binary_files_without_patch_text() {
+        let fixture = Fixture::new().await;
+        fixture.write_bytes("asset.bin", b"before\0binary\x01data");
+        fixture.snapshot(fixture.session_id, &["asset.bin"]).await;
+        fixture.write_bytes("asset.bin", b"after\0binary\x02data");
+        fixture.write("note.txt", "before\n");
+        fixture.snapshot(fixture.session_id, &["note.txt"]).await;
+        fixture.write("note.txt", "after\n");
+
+        let review = fixture.review(fixture.session_id).await;
+        let binary = file(&review, "asset.bin");
+        assert_eq!(binary.status, ReviewFileStatus::Modified);
+        assert!(binary.binary);
+        assert!(binary.diff.is_empty());
+        assert_eq!((binary.additions, binary.deletions), (0, 0));
+        assert!(!binary.truncated);
+        // The text file in the same review still carries its diff.
+        let text = file(&review, "note.txt");
+        assert!(!text.binary);
+        assert!(text.diff.contains("+after"));
+        // `note.txt` was created after the baseline snapshot, so it is an addition.
+        assert_eq!(text.status, ReviewFileStatus::Added);
+        assert_eq!((text.additions, text.deletions), (1, 0));
+        // Binary files contribute no lines to the totals.
+        assert_eq!((review.totals.additions, review.totals.deletions), (1, 0));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn review_bounds_patch_lines_per_file_and_totals() {
+        // Per-file byte cap + long-line clamp.
+        let fixture = Fixture::new().await;
+        fixture.write("big.txt", "start\n");
+        fixture.write("long.txt", "start\n");
+        fixture
+            .snapshot(fixture.session_id, &["big.txt", "long.txt"])
+            .await;
+        let mut big = String::new();
+        for index in 0..3_000 {
+            big.push_str(&format!("line-{index:04} {}\n", "x".repeat(40)));
+        }
+        fixture.write("big.txt", &big);
+        let mut long = String::from("start\n");
+        long.push_str(&"y".repeat(MAX_REVIEW_LINE_CHARS * 2));
+        long.push('\n');
+        fixture.write("long.txt", &long);
+
+        let review = fixture.review(fixture.session_id).await;
+        let big_file = file(&review, "big.txt");
+        assert!(big_file.truncated, "oversized patch must be flagged");
+        assert!(big_file.diff.len() <= MAX_REVIEW_FILE_DIFF_BYTES);
+        assert!(!big_file.diff.is_empty());
+        assert_eq!(big_file.additions, 3_000);
+
+        let long_file = file(&review, "long.txt");
+        assert!(long_file.truncated, "overlong line must be clamped");
+        assert!(long_file.diff.contains('…'));
+        for line in long_file.diff.split('\n') {
+            assert!(
+                line.chars().count() <= MAX_REVIEW_LINE_CHARS + 1,
+                "line kept {} chars",
+                line.chars().count()
+            );
+        }
+        assert!(review.totals.truncated);
+
+        // Total byte cap: eight 64 KiB files fill the 512 KiB budget; the ninth
+        // and tenth are omitted with `truncated: true` and an empty diff.
+        let fixture = Fixture::new().await;
+        let names: Vec<String> = (0..10)
+            .map(|index| format!("bulk/f{index:02}.txt"))
+            .collect();
+        for name in &names {
+            fixture.write(name, "start\n");
+        }
+        let path_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        fixture.snapshot(fixture.session_id, &path_refs).await;
+        for name in &names {
+            let mut content = String::new();
+            for line in 0..1_600 {
+                content.push_str(&format!("bulk-{line:04} {}\n", "z".repeat(50)));
+            }
+            fixture.write(name, &content);
+        }
+        let review = fixture.review(fixture.session_id).await;
+        assert_eq!(review.files.len(), 10);
+        let total_diff: usize = review.files.iter().map(|file| file.diff.len()).sum();
+        assert!(
+            total_diff <= MAX_REVIEW_TOTAL_DIFF_BYTES,
+            "total diff {total_diff} exceeded the cap"
+        );
+        let omitted = review
+            .files
+            .iter()
+            .filter(|file| file.truncated && file.diff.is_empty())
+            .count();
+        assert!(
+            omitted >= 1,
+            "expected files omitted once the total budget ran out"
+        );
+        assert!(review
+            .files
+            .iter()
+            .all(|file| file.diff.len() <= MAX_REVIEW_FILE_DIFF_BYTES));
+        assert!(review.totals.truncated);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn review_caps_the_number_of_files_and_keeps_the_flag() {
+        let fixture = Fixture::new().await;
+        let names: Vec<String> = (0..MAX_REVIEW_FILES + 1)
+            .map(|index| format!("many/f{index:03}.txt"))
+            .collect();
+        for name in &names {
+            fixture.write(name, "before\n");
+        }
+        let path_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        fixture.snapshot(fixture.session_id, &path_refs).await;
+        for name in &names {
+            fixture.write(name, "after\n");
+        }
+
+        let review = fixture.review(fixture.session_id).await;
+        assert_eq!(review.files.len(), MAX_REVIEW_FILES);
+        assert_eq!(review.totals.files, MAX_REVIEW_FILES);
+        assert!(review.totals.truncated);
+        assert!(review
+            .files
+            .iter()
+            .all(|file| file.path.starts_with("many/")));
+        // Sorted union → the last path is the one dropped.
+        assert!(!review
+            .files
+            .iter()
+            .any(|file| file.path == names[MAX_REVIEW_FILES]));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn review_treats_glob_characters_in_snapshot_paths_literally() {
+        let fixture = Fixture::new().await;
+        fixture.write("notes/a[1].txt", "before\n");
+        fixture.write("notes/a1.txt", "other\n");
+        // Only the bracketed path is recorded by this session's snapshots.
+        fixture
+            .snapshot(fixture.session_id, &["notes/a[1].txt"])
+            .await;
+        fixture.write("notes/a[1].txt", "after\n");
+        // An unrelated path that a glob pathspec would have matched.
+        fixture.write("notes/a1.txt", "changed elsewhere\n");
+
+        let review = fixture.review(fixture.session_id).await;
+        let paths: Vec<&str> = review.files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(paths, vec!["notes/a[1].txt"], "glob leaked into scope");
+        assert!(review.files[0].diff.contains("+after"));
+        assert!(!review.files[0].diff.contains("changed elsewhere"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn review_returns_clean_errors_for_corrupt_snapshots_and_escaping_paths() {
+        // A snapshot row pointing at a tree that does not exist is a clean Git error.
+        let fixture = Fixture::new().await;
+        fixture.write("a.txt", "before\n");
+        fixture.snapshot(fixture.session_id, &["a.txt"]).await;
+        let broken = Uuid::new_v4();
+        insert_session_row(&fixture.db_path, broken, &fixture.workspace);
+        insert_raw_snapshot(
+            &fixture.db_path,
+            broken,
+            "0000000000000000000000000000000000000000",
+            r#"["a.txt"]"#,
+        );
+        let error = fixture
+            .manager
+            .review_session(broken)
+            .await
+            .expect_err("missing baseline tree must fail cleanly");
+        assert!(
+            matches!(error, opencode_core::snapshot::SnapshotError::Git(_)),
+            "expected a typed Git error, got {error:?}"
+        );
+
+        // A stored path whose parent resolves outside the workspace (symlinked
+        // directory) is refused before any file is read.
+        let escaping = Uuid::new_v4();
+        insert_session_row(&fixture.db_path, escaping, &fixture.workspace);
+        let outside = fixture._root.path().join("outside");
+        std::fs::create_dir_all(&outside).expect("create outside dir");
+        std::fs::write(outside.join("secret.txt"), "top secret\n").expect("outside file");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, fixture.workspace.join("linked")).expect("symlink");
+        #[cfg(unix)]
+        {
+            let tree = fixture
+                .manager
+                .latest(fixture.session_id)
+                .await
+                .expect("latest")
+                .expect("baseline row")
+                .git_tree_oid;
+            insert_raw_snapshot(
+                &fixture.db_path,
+                escaping,
+                &tree,
+                r#"["linked/secret.txt"]"#,
+            );
+            let error = fixture
+                .manager
+                .review_session(escaping)
+                .await
+                .expect_err("escaping path must be refused");
+            assert!(
+                error.to_string().contains("outside the workspace"),
+                "unexpected error: {error}"
+            );
+            assert!(
+                !error.to_string().contains("top secret"),
+                "error must never echo file content"
+            );
+        }
+    }
+}

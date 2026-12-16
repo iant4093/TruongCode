@@ -56,6 +56,8 @@ export interface ShortcutHints {
   quickOpen: string;
   /** mod+j — show/hide the integrated terminal panel (T28). */
   terminal: string;
+  /** mod+alt+b (macOS) / mod+shift+r — toggle the session Review pane (T30). */
+  review: string;
 }
 
 /**
@@ -84,6 +86,7 @@ export function shortcutHints(isMac: boolean): ShortcutHints {
       findPrevious: '⇧⌘G',
       quickOpen: '⌘P',
       terminal: '⌘J',
+      review: '⌥⌘B',
     };
   }
   return {
@@ -105,6 +108,7 @@ export function shortcutHints(isMac: boolean): ShortcutHints {
     findPrevious: 'Ctrl+Shift+G',
     quickOpen: 'Ctrl+P',
     terminal: 'Ctrl+J',
+    review: 'Ctrl+Shift+R',
   };
 }
 

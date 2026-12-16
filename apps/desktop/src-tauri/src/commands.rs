@@ -18,7 +18,8 @@ use tauri::State;
 use crate::app::AppRuntime;
 use crate::dto::{
     ComposerMenu, HomeOverview, McpImportApplyResult, McpImportPreview, ModelDto, ProjectDto,
-    SendPromptResult, SessionDetail, SessionDto, SettingsOverview, UndoResult, WorkspaceSnapshot,
+    SendPromptResult, SessionDetail, SessionDto, SessionReview, SettingsOverview, UndoResult,
+    WorkspaceSnapshot,
 };
 use crate::session_search::SessionSearchHit;
 use crate::settings::McpServerInput;
@@ -312,6 +313,16 @@ pub async fn undo_snapshot(
     session_id: Option<String>,
 ) -> Result<UndoResult, String> {
     state.inner().undo_snapshot(session_id.as_deref()).await
+}
+
+/// T30: bounded, read-only review of the active (or given) session's changes
+/// from the earliest snapshot baseline to the current workspace.
+#[tauri::command]
+pub async fn review_session(
+    state: State<'_, Arc<AppRuntime>>,
+    session_id: Option<String>,
+) -> Result<SessionReview, String> {
+    state.inner().review_session(session_id.as_deref()).await
 }
 
 /// Create a new empty session and make it active.

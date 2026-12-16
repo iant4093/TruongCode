@@ -24,7 +24,10 @@ const KIND_TONE: Record<'created' | 'deleted' | 'modified', string> = {
   modified: 'badge',
 };
 
-const DiffViewImpl: FC<{ diff: string }> = ({ diff }) => {
+const DiffViewImpl: FC<{ diff: string; hideFileHeader?: boolean }> = ({
+  diff,
+  hideFileHeader = false,
+}) => {
   const files = useMemo(() => parseUnifiedDiff(diff), [diff]);
 
   if (files.length === 0) {
@@ -42,19 +45,21 @@ const DiffViewImpl: FC<{ diff: string }> = ({ diff }) => {
         const label = diffFileLabel(file);
         return (
           <section className="diff-file" key={`${label}:${fileIndex}`}>
-            <header className="diff-file-head">
-              <span className="diff-path-row">
-                <FileText size={13} aria-hidden="true" />
-                <span className="mono diff-path" title={label}>
-                  {label}
+            {!hideFileHeader && (
+              <header className="diff-file-head">
+                <span className="diff-path-row">
+                  <FileText size={13} aria-hidden="true" />
+                  <span className="mono diff-path" title={label}>
+                    {label}
+                  </span>
                 </span>
-              </span>
-              <span className="diff-file-stats">
-                <span className={KIND_TONE[kind]}>{kind}</span>
-                <span className="diff-stat-add tabular">+{file.additions}</span>
-                <span className="diff-stat-del tabular">−{file.deletions}</span>
-              </span>
-            </header>
+                <span className="diff-file-stats">
+                  <span className={KIND_TONE[kind]}>{kind}</span>
+                  <span className="diff-stat-add tabular">+{file.additions}</span>
+                  <span className="diff-stat-del tabular">−{file.deletions}</span>
+                </span>
+              </header>
+            )}
             {file.hunks.map((hunk, hunkIndex) => (
               <div className="diff-hunk" key={`${hunk.header}:${hunkIndex}`}>
                 <div className="diff-hunk-head mono">
@@ -91,6 +96,13 @@ const DiffViewImpl: FC<{ diff: string }> = ({ diff }) => {
   );
 };
 
-export function DiffView({ diff }: { diff: string }) {
-  return <DiffViewImpl diff={diff} />;
+export function DiffView({
+  diff,
+  hideFileHeader = false,
+}: {
+  diff: string;
+  /** Omit the per-file heading (the Review pane already shows the path). */
+  hideFileHeader?: boolean;
+}) {
+  return <DiffViewImpl diff={diff} hideFileHeader={hideFileHeader} />;
 }

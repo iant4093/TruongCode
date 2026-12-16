@@ -793,6 +793,10 @@ export function shortcutGroups(isMac: boolean): ShortcutGroup[] {
           description: 'Quick Open a workspace file in the read-only viewer',
         },
         {
+          keys: [chord('⌥⌘B', 'Ctrl+Shift+R')],
+          description: 'Review changes in the current session (⌥⌘B; ⇧⌘R also works on macOS)',
+        },
+        {
           keys: [chord('⌘B', 'Ctrl+B')],
           description: 'Toggle Home ↔ workbench',
         },

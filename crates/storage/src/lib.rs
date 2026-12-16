@@ -3,7 +3,9 @@
 //! * `migrations` — frozen Phase 0 schema definitions (T0.3)
 //! * `repository` — SQLite repository (T1.C1)
 //! * `snapshots` — hidden-directory Git snapshot manager (T1.C2)
+//! * `review` — bounded read-only session review (T30)
 
 pub mod migrations;
 pub mod repository;
+pub mod review;
 pub mod snapshots;

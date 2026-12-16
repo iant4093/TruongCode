@@ -52,9 +52,10 @@ pub use commands::{
     get_composer_menu, get_home_overview, get_settings_overview, get_setup_info, list_models,
     list_projects, list_sessions, load_session, new_session, open_session_anywhere, open_workspace,
     preview_opencode_mcp_import, read_clipboard_text, read_workspace_file, remove_permission_rule,
-    rename_session, reply_permission, search_sessions, search_workspace_files, send_prompt,
-    set_mcp_server_enabled, set_model, set_permission, set_reasoning_effort, set_title_model,
-    switch_mode, undo_snapshot, upsert_mcp_server, workspace_relative_path, write_session_export,
+    rename_session, reply_permission, review_session, search_sessions, search_workspace_files,
+    send_prompt, set_mcp_server_enabled, set_model, set_permission, set_reasoning_effort,
+    set_title_model, switch_mode, undo_snapshot, upsert_mcp_server, workspace_relative_path,
+    write_session_export,
 };
 pub use dto::{
     ComposerCommand, ComposerMenu, HomeOverview, HomeSessionDto, McpImportApplyResult,
@@ -213,6 +214,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             preview_opencode_mcp_import,
             apply_opencode_mcp_import,
             undo_snapshot,
+            review_session,
             new_session,
             load_session,
             list_models,
