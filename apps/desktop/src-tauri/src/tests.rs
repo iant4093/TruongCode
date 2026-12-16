@@ -8472,6 +8472,105 @@ async fn fork_delete_and_workspace_relative_path_ipc_commands_are_registered_wit
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settings_overview_reports_loaded_custom_agents_without_leaking_prompt_bodies() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let project_agents = fixture.workspace.join(".opencode").join("agents");
+    std::fs::create_dir_all(&project_agents).expect("create project agents dir");
+    std::fs::write(
+        project_agents.join("reviewer.md"),
+        "---\ndescription: Project reviewer\ntools: read, glob, grep\ntemperature: 0.2\n---\nReview only. Secret body marker.\n",
+    )
+    .expect("write reviewer agent");
+    std::fs::write(
+        project_agents.join("writer.md"),
+        "---\ndescription: Writes files\nmodel: test-model\n---\nWrite. Secret writer body.\n",
+    )
+    .expect("write writer agent");
+    std::fs::write(
+        project_agents.join("primary.md"),
+        "---\ndescription: Primary agent\nmode: primary\n---\nPrimary. Secret primary body.\n",
+    )
+    .expect("write primary agent");
+    std::fs::create_dir_all(&fixture.paths.global_agents_dir).expect("create global agents dir");
+    std::fs::write(
+        fixture.paths.global_agents_dir.join("global-only.md"),
+        "---\ndescription: Global helper\ntools:\n  write: false\n  bash: false\n---\nHelp. Secret global body.\n",
+    )
+    .expect("write global agent");
+
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    let overview = runtime
+        .settings_overview()
+        .await
+        .expect("settings overview");
+    let names: Vec<&str> = overview
+        .custom_agents
+        .iter()
+        .map(|agent| agent.name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        ["global-only", "reviewer", "writer"],
+        "sorted by name"
+    );
+
+    let reviewer = overview
+        .custom_agents
+        .iter()
+        .find(|agent| agent.name == "reviewer")
+        .expect("reviewer listed");
+    assert_eq!(reviewer.description, "Project reviewer");
+    assert_eq!(reviewer.scope, "project");
+    assert_eq!(reviewer.model, None, "missing model is shown as Automatic");
+    assert_eq!(reviewer.tools, "Only: read, glob, grep");
+
+    let writer = overview
+        .custom_agents
+        .iter()
+        .find(|agent| agent.name == "writer")
+        .expect("writer listed");
+    assert_eq!(writer.scope, "project");
+    assert_eq!(writer.model.as_deref(), Some("test-model"));
+    assert_eq!(writer.tools, "Full toolset except subagent");
+
+    let global_only = overview
+        .custom_agents
+        .iter()
+        .find(|agent| agent.name == "global-only")
+        .expect("global-only listed");
+    assert_eq!(global_only.scope, "global");
+    assert_eq!(global_only.tools, "All except: write, bash");
+
+    // Primary-mode definitions are skipped with a notice instead of failing.
+    assert!(
+        overview
+            .custom_agent_notices
+            .iter()
+            .any(|notice| notice.contains("mode `primary` custom agents are not supported yet")),
+        "expected primary-mode notice: {:?}",
+        overview.custom_agent_notices
+    );
+    assert!(!overview
+        .custom_agents
+        .iter()
+        .any(|agent| agent.name == "primary"));
+
+    // The read-only overview never exposes the system-prompt bodies.
+    let wire = serde_json::to_string(&overview).expect("serialize overview");
+    for secret in [
+        "Review only. Secret body marker.",
+        "Write. Secret writer body.",
+        "Primary. Secret primary body.",
+        "Help. Secret global body.",
+    ] {
+        assert!(!wire.contains(secret), "prompt body leaked: {secret}");
+    }
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_the_documented_wire_shape(
 ) {
     let provider = MockProvider::start(Vec::new()).await;
@@ -8492,11 +8591,13 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
     let overview = invoke_ipc(&webview, "get_settings_overview", json!({}))
         .expect("get_settings_overview IPC ok");
     let object = overview.as_object().expect("overview object");
-    assert_eq!(object.len(), 6, "exact overview keys: {object:?}");
+    assert_eq!(object.len(), 8, "exact overview keys: {object:?}");
     assert!(object.contains_key("config_path"));
     assert!(object.contains_key("title_model"));
     assert!(object.contains_key("subagent_model"));
     assert!(object.contains_key("general_model"));
+    assert!(object.contains_key("custom_agents"));
+    assert!(object.contains_key("custom_agent_notices"));
     assert!(object.contains_key("permissions"));
     assert!(object.contains_key("mcp_servers"));
     assert!(
@@ -8510,6 +8611,16 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
     assert!(
         overview["general_model"].is_null(),
         "missing [agents.general] model is Automatic"
+    );
+    assert_eq!(
+        overview["custom_agents"],
+        json!([]),
+        "no agent definitions in this workspace yields an empty list"
+    );
+    assert_eq!(
+        overview["custom_agent_notices"],
+        json!([]),
+        "no skipped definitions yields no notices"
     );
     let config_path = overview["config_path"].as_str().expect("config path");
     assert!(config_path.ends_with("config.toml"), "{config_path}");

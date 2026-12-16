@@ -159,8 +159,8 @@ pub use runner::{
 };
 pub use store::{InMemoryMessageStore, MessageStore, SessionInfo, SessionSpec};
 pub use subagent::{
-    SubagentConfig, DEFAULT_EXPLORE_SYSTEM_PROMPT, DEFAULT_GENERAL_SYSTEM_PROMPT, EXPLORE_AGENT,
-    GENERAL_AGENT, SUBAGENT_TOOL_NAME,
+    CustomSubagentConfig, CustomSubagentTools, SubagentConfig, DEFAULT_EXPLORE_SYSTEM_PROMPT,
+    DEFAULT_GENERAL_SYSTEM_PROMPT, EXPLORE_AGENT, GENERAL_AGENT, SUBAGENT_TOOL_NAME,
 };
 pub use support::{
     AllowAllPermissionRequester, DenyAllPermissionRequester, NoopFileTracker, NoopSnapshotManager,

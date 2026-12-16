@@ -31,10 +31,11 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use opencode_core::agent::{
-    AgentError, AgentRunner, AgentRunnerConfig, AllowAllPermissionRequester, ImageAttachment,
-    MessageStore, NoopFileTracker, NoopSnapshotManager, SessionInfo, SessionSpec, SubagentConfig,
-    TurnOutcome, DEFAULT_EXPLORE_SYSTEM_PROMPT, DEFAULT_GENERAL_SYSTEM_PROMPT, EXPLORE_AGENT,
-    GENERAL_AGENT, SUBAGENT_TOOL_NAME, TITLE_FALLBACK_CHARS,
+    AgentError, AgentRunner, AgentRunnerConfig, AllowAllPermissionRequester, CustomSubagentConfig,
+    CustomSubagentTools, ImageAttachment, MessageStore, NoopFileTracker, NoopSnapshotManager,
+    SessionInfo, SessionSpec, SubagentConfig, TurnOutcome, DEFAULT_EXPLORE_SYSTEM_PROMPT,
+    DEFAULT_GENERAL_SYSTEM_PROMPT, EXPLORE_AGENT, GENERAL_AGENT, SUBAGENT_TOOL_NAME,
+    TITLE_FALLBACK_CHARS,
 };
 use opencode_core::event::{AgentEvent, EventBus, TurnStopReason};
 use opencode_core::message::{Message, MessagePart, Role, TokenUsage};
@@ -282,6 +283,19 @@ fn general_model() -> ModelSpec {
         supports_caching: false,
         input_cost_per_mtok: 1.0,
         output_cost_per_mtok: 4.0,
+    }
+}
+
+fn custom_model() -> ModelSpec {
+    ModelSpec {
+        id: "custom-agent-model".to_owned(),
+        provider: "custom-mock".to_owned(),
+        context_window: 12_000,
+        max_output: 2048,
+        supports_thinking: false,
+        supports_caching: false,
+        input_cost_per_mtok: 2.0,
+        output_cost_per_mtok: 8.0,
     }
 }
 
@@ -911,6 +925,7 @@ struct Options {
     subagent: Option<SubagentConfig>,
     general_subagent: Option<SubagentConfig>,
     title_model: Option<(Arc<dyn Provider>, ModelSpec)>,
+    custom_subagents: Vec<CustomSubagentConfig>,
     compaction_threshold: Option<f64>,
     title_timeout: Option<Duration>,
 }
@@ -930,6 +945,7 @@ impl Options {
             subagent: None,
             general_subagent: None,
             title_model: None,
+            custom_subagents: Vec::new(),
             compaction_threshold: None,
             title_timeout: None,
         }
@@ -982,6 +998,11 @@ impl Options {
 
     fn with_title_model(mut self, provider: Arc<dyn Provider>, model: ModelSpec) -> Self {
         self.title_model = Some((provider, model));
+        self
+    }
+
+    fn with_custom_subagents(mut self, custom_subagents: Vec<CustomSubagentConfig>) -> Self {
+        self.custom_subagents = custom_subagents;
         self
     }
 
@@ -1088,6 +1109,7 @@ fn harness(options: Options) -> Harness {
         subagent,
         general_subagent,
         title_model,
+        custom_subagents,
         compaction_threshold,
         title_timeout,
     } = options;
@@ -1128,6 +1150,9 @@ fn harness(options: Options) -> Harness {
     }
     if let Some(general_subagent) = general_subagent {
         builder = builder.with_general_subagent(general_subagent);
+    }
+    if !custom_subagents.is_empty() {
+        builder = builder.with_custom_subagents(custom_subagents);
     }
     if let Some((provider, model)) = title_model {
         builder = builder.with_title_model(provider, model);
@@ -2623,6 +2648,522 @@ async fn parent_cancellation_propagates_to_the_general_child() {
     // provider was never touched.
     assert_eq!(general.requests().len(), 1);
     assert!(cheap.requests().is_empty());
+}
+
+// ===========================================================================
+// 2c. Built-in `subagent` tool — custom agents (T52)
+// ===========================================================================
+
+#[tokio::test]
+async fn subagent_tool_runs_custom_agent_with_its_prompt_tools_model_and_summary() {
+    let probe = ProbeTool::new("probe");
+    let write = FileWriteTool::new();
+    let custom = Arc::new(ScriptedProvider::new(vec![
+        // Child step 1: use its one allowlisted (read-only) tool.
+        Script::ok(vec![
+            call_start("custom-probe", "probe"),
+            call_args("custom-probe", "{}"),
+            done(),
+        ]),
+        // Child step 2: concise summary.
+        Script::ok(vec![text("reviewer final summary"), done()]),
+    ]));
+    let custom_spec = custom_model();
+    let prompt = "review the change";
+    let requester = Arc::new(RecordingRequester::new(PermissionDecision::Allow));
+
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![
+                call_start("parent-custom", "subagent"),
+                call_args(
+                    "parent-custom",
+                    r#"{"prompt":"review the change","agent":"reviewer"}"#,
+                ),
+                done(),
+            ]),
+            Script::ok(vec![text("parent done"), done()]),
+        ])
+        .with_tools(vec![probe.tool(), write.tool()])
+        // Custom wiring alone (no Explore/General wiring) registers the tool.
+        .with_custom_subagents(vec![CustomSubagentConfig::new(
+            "reviewer",
+            "Reviews code and reports findings",
+            Arc::clone(&custom) as Arc<dyn Provider>,
+            custom_spec.clone(),
+            "You are the custom reviewer. Read only and report.",
+        )
+        .with_tools(CustomSubagentTools::Allow(vec!["probe".to_owned()]))
+        .with_temperature(0.25)])
+        .with_permission_requester(Arc::clone(&requester) as Arc<dyn PermissionRequester>),
+    );
+    assert_eq!(
+        h.runner
+            .config()
+            .tools
+            .iter()
+            .filter(|tool| tool.name() == SUBAGENT_TOOL_NAME)
+            .count(),
+        1,
+        "custom wiring registers exactly one subagent tool"
+    );
+    let subagent_tool = h
+        .runner
+        .config()
+        .tools
+        .iter()
+        .find(|tool| tool.name() == SUBAGENT_TOOL_NAME)
+        .expect("subagent tool registered")
+        .clone();
+    let definition = subagent_tool.definition();
+    assert_eq!(
+        definition.parameters["properties"]["agent"]["enum"],
+        json!([EXPLORE_AGENT, GENERAL_AGENT, "reviewer"]),
+        "the agent enum advertises built-ins plus custom agent names"
+    );
+    assert!(
+        definition
+            .description
+            .contains("`reviewer` — Reviews code and reports findings"),
+        "the tool description lists custom names and descriptions: {}",
+        definition.description
+    );
+
+    // Unknown agents are clean InvalidArguments naming the available agents.
+    let direct = direct_context(
+        h.session_id,
+        h.workspace.clone(),
+        AgentMode::Build,
+        CancellationToken::new(),
+        Arc::new(AllowAllPermissionRequester),
+    );
+    match subagent_tool
+        .execute(json!({ "prompt": "hi", "agent": "missing" }), &direct)
+        .await
+    {
+        Err(ToolError::InvalidArguments(message)) => {
+            assert!(
+                message.contains("unsupported agent `missing`"),
+                "unexpected: {message}"
+            );
+            assert!(message.contains("`reviewer`"), "unexpected: {message}");
+        }
+        other => panic!("expected InvalidArguments for unknown custom agent, got {other:?}"),
+    }
+
+    let outcome = h.run("please delegate").await.expect("parent turn");
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+    assert_eq!(outcome.final_text.as_deref(), Some("parent done"));
+
+    // A real child session was created: parent link, Explore mode (the
+    // allowlist left only a read-only tool), the custom model and a task label.
+    let created = h.store.created_sessions();
+    assert_eq!(created.len(), 1, "exactly one custom child session");
+    let child = &created[0];
+    assert_eq!(child.parent_id, Some(h.session_id));
+    assert_eq!(child.mode, AgentMode::Explore);
+    assert_eq!(child.model_id, custom_spec.id);
+    assert_eq!(child.workspace_path, normalize_path(&h.workspace));
+    assert_eq!(child.title, prompt);
+
+    let created_events = session_created(h.events());
+    assert_eq!(created_events.len(), 1);
+    assert_eq!(created_events[0].session_id, child.id);
+    assert_eq!(created_events[0].parent_id, Some(h.session_id));
+    assert_eq!(created_events[0].mode, AgentMode::Explore);
+    assert_eq!(created_events[0].model_id, custom_spec.id);
+    assert_eq!(created_events[0].title, prompt);
+
+    // The custom provider/model ran the child with the custom system prompt
+    // verbatim, only the allowlisted tool (never `subagent`), fresh history.
+    let custom_requests = custom.requests();
+    assert_eq!(custom_requests.len(), 2, "child ran two steps");
+    for request in &custom_requests {
+        assert_eq!(request.model_id, custom_spec.id);
+        assert_eq!(tool_names(request), vec!["probe"]);
+        assert!(!request.tools.iter().any(|tool| tool.name == "subagent"));
+        assert_eq!(
+            request.system_prompt,
+            "You are the custom reviewer. Read only and report."
+        );
+        assert_eq!(
+            request.temperature,
+            Some(0.25),
+            "a custom temperature reaches the child provider request"
+        );
+    }
+    assert_eq!(custom_requests[0].messages.len(), 1);
+    assert!(custom_requests[0]
+        .messages
+        .iter()
+        .any(|message| message.role == Role::User && text_of(message) == prompt));
+    assert!(
+        h.requests()
+            .iter()
+            .all(|request| request.model_id == default_model().id),
+        "the custom model never changes the parent's model"
+    );
+    assert_eq!(
+        h.requests().len(),
+        2,
+        "the main provider only ran the parent"
+    );
+    assert_eq!(
+        h.requests()[0].system_prompt,
+        "You are a test agent.",
+        "the custom prompt never leaks into the parent"
+    );
+    assert_eq!(
+        h.requests()[0].temperature,
+        None,
+        "the custom temperature never leaks into the parent request"
+    );
+
+    // The allowlisted probe ran in the child with the child session id and
+    // Explore mode; the write tool was not exposed.
+    let snapshots = probe.snapshots();
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0].session_id, child.id);
+    assert_eq!(snapshots[0].agent_mode, AgentMode::Explore);
+    assert!(write.records().is_empty());
+
+    // Permission prompts go through the shared requester: `subagent` on the
+    // parent with the custom agent name in the target (probe asks nothing).
+    let permission_requests = requester.requests();
+    assert_eq!(permission_requests.len(), 1);
+    assert_eq!(permission_requests[0].action, PermissionAction::Subagent);
+    assert_eq!(permission_requests[0].target, format!("reviewer: {prompt}"));
+    assert_eq!(permission_requests[0].session_id, h.session_id);
+
+    // The parent result contains ONLY the child's final summary.
+    let parent_results = collect_tool_results(&h.messages(h.session_id));
+    let subagent_result = find_tool_result(&parent_results, SUBAGENT_TOOL_NAME);
+    assert!(
+        !subagent_result.is_error,
+        "unexpected: {}",
+        subagent_result.output
+    );
+    assert_eq!(subagent_result.output, "reviewer final summary");
+    assert_eq!(h.messages(h.session_id).len(), 4);
+    assert_eq!(h.messages(child.id).len(), 4);
+    let child_steps = step_finished_for(h.events(), child.id);
+    assert_eq!(child_steps.len(), 2);
+    assert_eq!(child_steps[0].1, custom_spec.id);
+    assert!(h.events().iter().any(|event| matches!(
+        event,
+        AgentEvent::ToolCallStarted { session_id, name, .. }
+            if *session_id == child.id && name == "probe"
+    )));
+}
+
+#[tokio::test]
+async fn custom_agent_tool_policy_intersects_parent_tools_and_blocks_recursion() {
+    let probe = ProbeTool::new("probe");
+    let write = FileWriteTool::new();
+    let custom = Arc::new(ScriptedProvider::new(vec![
+        // Child step 1: try to recurse through the subagent tool.
+        Script::ok(vec![
+            call_start("recursive", "subagent"),
+            call_args("recursive", r#"{"prompt":"spawn","agent":"explore"}"#),
+            done(),
+        ]),
+        // Child step 2: try a write tool that is not in its allowlist.
+        Script::ok(vec![
+            call_start("forbidden-write", "write"),
+            call_args("forbidden-write", r#"{"path":"nope.txt","content":"no"}"#),
+            done(),
+        ]),
+        // Child step 3: use its one allowed tool.
+        Script::ok(vec![
+            call_start("allowed-probe", "probe"),
+            call_args("allowed-probe", "{}"),
+            done(),
+        ]),
+        // Child step 4: final summary.
+        Script::ok(vec![text("safe final summary"), done()]),
+    ]));
+    let custom_spec = custom_model();
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![
+                call_start("call-safe", "subagent"),
+                call_args("call-safe", r#"{"prompt":"inspect only","agent":"safe"}"#),
+                done(),
+            ]),
+            Script::ok(vec![text("parent done"), done()]),
+        ])
+        .with_tools(vec![probe.tool(), write.tool()])
+        .with_custom_subagents(vec![CustomSubagentConfig::new(
+            "safe",
+            "Read-only inspector",
+            Arc::clone(&custom) as Arc<dyn Provider>,
+            custom_spec.clone(),
+            "SAFE CUSTOM PROMPT",
+        )
+        // `subagent`, `write` and a nonexistent name are not allowed; the
+        // allowlist intersects with the parent's live toolset (`probe` only).
+        .with_tools(CustomSubagentTools::Allow(vec![
+            "probe".to_owned(),
+            "subagent".to_owned(),
+            "missing_tool".to_owned(),
+        ]))]),
+    );
+
+    let outcome = h.run("start").await.expect("turn completes");
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+
+    // Only the allowlisted parent tool reaches the child; `subagent` (even
+    // though listed) and the parent's write tool are absent.
+    let custom_requests = custom.requests();
+    assert_eq!(custom_requests.len(), 4);
+    for request in &custom_requests {
+        assert_eq!(tool_names(request), vec!["probe"]);
+        assert_eq!(request.system_prompt, "SAFE CUSTOM PROMPT");
+        assert_eq!(request.model_id, custom_spec.id);
+    }
+
+    let created = h.store.created_sessions();
+    assert_eq!(created.len(), 1, "no grandchild session may be created");
+    let child_id = created[0].id;
+    assert_eq!(created[0].mode, AgentMode::Explore);
+    let child_results = collect_tool_results(&h.messages(child_id));
+    let rejected = find_tool_result(&child_results, "subagent");
+    assert!(rejected.is_error);
+    assert!(
+        rejected.output.contains("Unknown tool: subagent"),
+        "unexpected: {}",
+        rejected.output
+    );
+    let forbidden_write = find_tool_result(&child_results, "write");
+    assert!(forbidden_write.is_error);
+    assert!(
+        forbidden_write.output.contains("Unknown tool: write"),
+        "unexpected: {}",
+        forbidden_write.output
+    );
+    assert!(
+        write.records().is_empty(),
+        "the disallowed write tool must never execute"
+    );
+    assert!(!h.workspace.join("nope.txt").exists());
+    let snapshots = probe.snapshots();
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0].session_id, child_id);
+    assert_eq!(snapshots[0].agent_mode, AgentMode::Explore);
+    assert!(h.events().iter().any(|event| matches!(
+        event,
+        AgentEvent::ToolCallStarted { session_id, name, .. }
+            if *session_id == child_id && name == "probe"
+    )));
+
+    let parent_results = collect_tool_results(&h.messages(h.session_id));
+    let subagent_result = find_tool_result(&parent_results, SUBAGENT_TOOL_NAME);
+    assert!(
+        !subagent_result.is_error,
+        "unexpected: {}",
+        subagent_result.output
+    );
+    assert_eq!(subagent_result.output, "safe final summary");
+}
+
+#[tokio::test]
+async fn write_capable_custom_agents_are_refused_from_plan_while_read_only_custom_agents_are_allowed(
+) {
+    let probe = ProbeTool::new("probe");
+    let write = FileWriteTool::new();
+    let cheap = Arc::new(ScriptedProvider::new(Vec::new()));
+    let writer_provider = Arc::new(ScriptedProvider::new(Vec::new()));
+    let reader_provider = Arc::new(ScriptedProvider::new(vec![Script::ok(vec![
+        text("reader summary"),
+        done(),
+    ])]));
+    let reader_spec = custom_model();
+    let requester = Arc::new(RecordingRequester::new(PermissionDecision::Allow));
+
+    let mut h = harness(
+        Options::new(vec![
+            // Plan step 1: ask for the write-capable custom agent.
+            Script::ok(vec![
+                call_start("plan-writer", "subagent"),
+                call_args(
+                    "plan-writer",
+                    r#"{"prompt":"edit a file for me","agent":"writer"}"#,
+                ),
+                done(),
+            ]),
+            // Plan step 2: ask for the read-only custom agent (`Except` policy).
+            Script::ok(vec![
+                call_start("plan-reader", "subagent"),
+                call_args(
+                    "plan-reader",
+                    r#"{"prompt":"read the reader files","agent":"reader"}"#,
+                ),
+                done(),
+            ]),
+            Script::ok(vec![text("plan continued after reader"), done()]),
+        ])
+        .with_mode(AgentMode::Plan)
+        .with_tools(vec![probe.tool(), write.tool()])
+        .with_subagent(SubagentConfig::new(
+            Arc::clone(&cheap) as Arc<dyn Provider>,
+            cheap_model(),
+        ))
+        // Deliberately not sorted: the runtime sorts custom agents by name.
+        .with_custom_subagents(vec![
+            CustomSubagentConfig::new(
+                "writer",
+                "Writes files",
+                Arc::clone(&writer_provider) as Arc<dyn Provider>,
+                general_model(),
+                "WRITER PROMPT",
+            ),
+            CustomSubagentConfig::new(
+                "reader",
+                "Reads files",
+                Arc::clone(&reader_provider) as Arc<dyn Provider>,
+                reader_spec.clone(),
+                "READER PROMPT",
+            )
+            .with_tools(CustomSubagentTools::Except(vec!["write".to_owned()])),
+        ])
+        .with_permission_requester(Arc::clone(&requester) as Arc<dyn PermissionRequester>),
+    );
+    let subagent_tool = h
+        .runner
+        .config()
+        .tools
+        .iter()
+        .find(|tool| tool.name() == SUBAGENT_TOOL_NAME)
+        .expect("subagent tool registered")
+        .clone();
+    assert_eq!(
+        subagent_tool.definition().parameters["properties"]["agent"]["enum"],
+        json!([EXPLORE_AGENT, GENERAL_AGENT, "reader", "writer"]),
+        "custom agent names are sorted deterministically"
+    );
+
+    let outcome = h.run("try custom agents from plan").await.expect("turn");
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+    assert_eq!(
+        outcome.final_text.as_deref(),
+        Some("plan continued after reader")
+    );
+
+    // The write-capable custom agent was refused before any permission prompt,
+    // child session or provider call.
+    let parent_results = collect_tool_results(&h.messages(h.session_id));
+    let refused = find_tool_result(&parent_results, SUBAGENT_TOOL_NAME);
+    assert!(refused.is_error);
+    assert!(
+        refused.output.contains("write-capable") && refused.output.contains("plan mode"),
+        "unexpected refusal: {}",
+        refused.output
+    );
+    assert!(writer_provider.requests().is_empty());
+    assert_eq!(
+        requester.requests().len(),
+        1,
+        "only the read-only custom agent prompted for permission: {:?}",
+        requester.requests()
+    );
+    assert_eq!(requester.requests()[0].action, PermissionAction::Subagent);
+    assert_eq!(
+        requester.requests()[0].target,
+        "reader: read the reader files"
+    );
+    assert_eq!(requester.requests()[0].session_id, h.session_id);
+
+    // The read-only custom agent (`Except ["write"]`) ran in Explore mode with
+    // only the parent's read-only probe tool and its own model/prompt.
+    let created = h.store.created_sessions();
+    assert_eq!(created.len(), 1);
+    let child = &created[0];
+    assert_eq!(child.parent_id, Some(h.session_id));
+    assert_eq!(child.mode, AgentMode::Explore);
+    assert_eq!(child.model_id, reader_spec.id);
+    assert_eq!(child.title, "read the reader files");
+    let reader_requests = reader_provider.requests();
+    assert_eq!(reader_requests.len(), 1);
+    assert_eq!(tool_names(&reader_requests[0]), vec!["probe"]);
+    assert_eq!(reader_requests[0].system_prompt, "READER PROMPT");
+    assert_eq!(reader_requests[0].model_id, reader_spec.id);
+    assert!(cheap.requests().is_empty(), "Explore was never called");
+    assert!(h
+        .requests()
+        .iter()
+        .all(|request| request.model_id == default_model().id));
+}
+
+#[tokio::test]
+async fn parent_cancellation_propagates_to_the_custom_child() {
+    let custom = Arc::new(GatedStallProvider::new());
+    let mut h = harness(
+        Options::new(vec![Script::ok(vec![
+            call_start("sub-custom", "subagent"),
+            call_args(
+                "sub-custom",
+                r#"{"prompt":"long running custom task","agent":"longtask"}"#,
+            ),
+            done(),
+        ])])
+        .with_custom_subagents(vec![CustomSubagentConfig::new(
+            "longtask",
+            "Stalls until cancelled",
+            Arc::clone(&custom) as Arc<dyn Provider>,
+            custom_model(),
+            "LONG TASK PROMPT",
+        )])
+        // An `All`-policy custom agent is write-capable when the parent has a
+        // write tool (the real runtime always registers the built-ins).
+        .with_tools(vec![FileWriteTool::new().tool()]),
+    );
+
+    let runner = h.runner.clone();
+    let task = tokio::spawn(async move { runner.run_turn("go").await });
+
+    tokio::time::timeout(Duration::from_secs(5), custom.started.notified())
+        .await
+        .expect("custom child provider stream started");
+    h.cancel.cancel();
+    let outcome = task
+        .await
+        .expect("join parent task")
+        .expect("parent turn result");
+    assert_eq!(outcome.reason, TurnStopReason::Cancelled);
+
+    let created = h.store.created_sessions();
+    assert_eq!(created.len(), 1);
+    let child_id = created[0].id;
+    assert_eq!(created[0].parent_id, Some(h.session_id));
+    assert_eq!(created[0].mode, AgentMode::Build);
+    assert_eq!(created[0].model_id, custom_model().id);
+
+    h.wait_for(|event| {
+        matches!(
+            event,
+            AgentEvent::TurnFinished { session_id, reason: TurnStopReason::Cancelled, .. }
+                if *session_id == child_id
+        )
+    })
+    .await;
+    h.drain_events();
+    assert!(
+        h.events().iter().any(|event| matches!(
+            event,
+            AgentEvent::ToolCallCompleted { name, is_error: true, output, .. }
+                if name == SUBAGENT_TOOL_NAME && output == "Cancelled by user"
+        )),
+        "the parent subagent call completes with a synthetic cancelled result"
+    );
+    assert_eq!(
+        turn_finished_for(h.events(), h.session_id),
+        vec![(1, TurnStopReason::Cancelled)]
+    );
+    let parent_results = collect_tool_results(&h.messages(h.session_id));
+    let cancelled = find_tool_result(&parent_results, SUBAGENT_TOOL_NAME);
+    assert!(cancelled.is_error);
+    assert_eq!(cancelled.output, "Cancelled by user");
+    assert_eq!(custom.requests().len(), 1);
 }
 
 // ===========================================================================

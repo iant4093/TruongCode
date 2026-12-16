@@ -171,8 +171,9 @@ use super::request::{build_completion_request, compute_cost_usd};
 use super::store::MessageStore;
 use super::stream::{consume_provider_stream, StepAccumulator, StreamStop};
 use super::subagent::{
-    ExploreRuntime, GeneralRuntime, SubagentConfig, SubagentRuntime, SubagentTool,
-    DEFAULT_EXPLORE_SYSTEM_PROMPT, DEFAULT_GENERAL_SYSTEM_PROMPT, SUBAGENT_TOOL_NAME,
+    CustomRuntime, CustomSubagentConfig, CustomSubagentTools, ExploreRuntime, GeneralRuntime,
+    SubagentConfig, SubagentRuntime, SubagentTool, DEFAULT_EXPLORE_SYSTEM_PROMPT,
+    DEFAULT_GENERAL_SYSTEM_PROMPT, SUBAGENT_TOOL_NAME,
 };
 use super::support::{DenyAllPermissionRequester, NoopFileTracker, NoopSnapshotManager};
 use super::title::{self, DEFAULT_TITLE_TIMEOUT};
@@ -323,6 +324,22 @@ pub struct AgentRunnerConfig {
     /// a clean error while Explore is unchanged; General is refused from a
     /// read-only Plan parent. General children never recurse.
     pub general_subagent: Option<SubagentConfig>,
+    /// Custom subagent definitions (T52), loaded from `.opencode/agents/*.md`
+    /// (project) / `agents/*.md` (global) and wired by the TUI/desktop runtime.
+    ///
+    /// When non-empty, [`AgentRunner::new`] registers the built-in `subagent`
+    /// tool (unless a tool named `subagent` is already registered), advertises
+    /// each custom agent's name in the tool schema `agent` enum plus its
+    /// description, and runs a real child [`AgentRunner`] for
+    /// `agent: "<name>"` using the custom system prompt, provider/model, tool
+    /// policy and optional temperature/step budget. A custom child always
+    /// loses the `subagent` tool and never receives custom-agent wiring, so it
+    /// cannot recurse. Custom agents with only read-only resulting tools run
+    /// in [`AgentMode::Explore`] and stay available from a read-only Plan
+    /// parent; write-capable ones run in [`AgentMode::Build`] and are refused
+    /// from Plan. `custom_subagents` never affects the parent turn, compaction
+    /// or titling.
+    pub custom_subagents: Vec<CustomSubagentConfig>,
 }
 
 impl AgentRunnerConfig {
@@ -371,6 +388,7 @@ impl AgentRunnerConfig {
             title_model: None,
             subagent: None,
             general_subagent: None,
+            custom_subagents: Vec::new(),
         }
     }
 
@@ -515,6 +533,27 @@ impl AgentRunnerConfig {
         self.general_subagent = Some(general_subagent);
         self
     }
+
+    /// Add one custom subagent definition (T52) and enable
+    /// `agent: "<name>"` on the built-in `subagent` tool.
+    ///
+    /// [`AgentRunner::new`] builds the tool from the **final** configuration
+    /// (so every parent tool added with [`with_tools`](Self::with_tools) is
+    /// visible to custom children, filtered by the definition's
+    /// [`CustomSubagentTools`] policy and never including `subagent` itself)
+    /// and appends it to the registry unless a tool named `subagent` is
+    /// already present. Custom wiring never affects the parent turn,
+    /// compaction or titling.
+    pub fn with_custom_subagent(mut self, custom_subagent: CustomSubagentConfig) -> Self {
+        self.custom_subagents.push(custom_subagent);
+        self
+    }
+
+    /// Replace the custom subagent definitions (T52) in one call.
+    pub fn with_custom_subagents(mut self, custom_subagents: Vec<CustomSubagentConfig>) -> Self {
+        self.custom_subagents = custom_subagents;
+        self
+    }
 }
 
 impl fmt::Debug for AgentRunnerConfig {
@@ -556,6 +595,14 @@ impl fmt::Debug for AgentRunnerConfig {
                     .as_ref()
                     .map(|general| general.model.id.as_str()),
             )
+            .field(
+                "custom_subagents",
+                &self
+                    .custom_subagents
+                    .iter()
+                    .map(|custom| custom.name.as_str())
+                    .collect::<Vec<_>>(),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -590,6 +637,7 @@ impl Clone for AgentRunnerConfig {
                 .map(|(provider, model)| (Arc::clone(provider), model.clone())),
             subagent: self.subagent.clone(),
             general_subagent: self.general_subagent.clone(),
+            custom_subagents: self.custom_subagents.clone(),
         }
     }
 }
@@ -686,26 +734,29 @@ impl AgentRunner {
     /// itself, so children cannot recurse). Everything else in `config` is
     /// retained as-is.
     pub fn new(mut config: AgentRunnerConfig) -> Self {
-        // The built-in `subagent` tool is registered when either subagent
-        // wiring is present. Explore keeps its own provider/model; General gets
-        // the full parent toolset minus `subagent` (never recursive).
+        // The built-in `subagent` tool is registered when Explore, General or
+        // any custom subagent wiring is present. Explore keeps its own
+        // provider/model; General gets the full parent toolset minus
+        // `subagent`; custom agents get the parent toolset filtered by their
+        // definition's policy (never recursive).
         let explore_config = config
             .subagent
             .clone()
             .or_else(|| config.general_subagent.clone());
-        if let Some(explore) = explore_config {
+        let has_custom = !config.custom_subagents.is_empty();
+        if explore_config.is_some() || has_custom {
             let already_registered = config
                 .tools
                 .iter()
                 .any(|tool| tool.name() == SUBAGENT_TOOL_NAME);
             if !already_registered {
-                let read_only_tools = config
+                let read_only_tools: Vec<Arc<dyn Tool>> = config
                     .tools
                     .iter()
                     .filter(|tool| tool.is_read_only() && tool.name() != SUBAGENT_TOOL_NAME)
                     .cloned()
                     .collect();
-                let general_tools = config
+                let general_tools: Vec<Arc<dyn Tool>> = config
                     .tools
                     .iter()
                     .filter(|tool| tool.name() != SUBAGENT_TOOL_NAME)
@@ -724,10 +775,50 @@ impl AgentRunner {
                         max_steps_per_turn: general
                             .max_steps_per_turn
                             .unwrap_or(config.max_steps_per_turn),
-                        tools: general_tools,
+                        tools: general_tools.clone(),
                     });
-                let runtime = SubagentRuntime {
-                    explore: ExploreRuntime {
+                // Custom agents (T52): apply each definition's tool policy on
+                // top of the parent's live toolset. The policy can only remove
+                // tools; `subagent` is always removed so children cannot
+                // recurse; the read-only flag is derived from the resulting
+                // child tools (Plan gate + Explore mode for read-only agents).
+                let mut custom: Vec<CustomRuntime> = config
+                    .custom_subagents
+                    .iter()
+                    .map(|custom| {
+                        let mut tools: Vec<Arc<dyn Tool>> = match &custom.tools {
+                            CustomSubagentTools::All => general_tools.clone(),
+                            CustomSubagentTools::Allow(names) => general_tools
+                                .iter()
+                                .filter(|tool| names.iter().any(|name| name == tool.name()))
+                                .cloned()
+                                .collect(),
+                            CustomSubagentTools::Except(names) => general_tools
+                                .iter()
+                                .filter(|tool| !names.iter().any(|name| name == tool.name()))
+                                .cloned()
+                                .collect(),
+                        };
+                        tools.retain(|tool| tool.name() != SUBAGENT_TOOL_NAME);
+                        let read_only = tools.iter().all(|tool| tool.is_read_only());
+                        CustomRuntime {
+                            name: custom.name.clone(),
+                            description: custom.description.clone(),
+                            provider: Arc::clone(&custom.provider),
+                            model: custom.model.clone(),
+                            system_prompt: custom.system_prompt.clone(),
+                            max_steps_per_turn: custom
+                                .max_steps_per_turn
+                                .unwrap_or(config.max_steps_per_turn),
+                            temperature: custom.temperature,
+                            tools,
+                            read_only,
+                        }
+                    })
+                    .collect();
+                custom.sort_by(|left, right| left.name.cmp(&right.name));
+                let explore = match explore_config {
+                    Some(explore) => ExploreRuntime {
                         provider: Arc::clone(&explore.provider),
                         model: explore.model.clone(),
                         system_prompt: explore
@@ -739,7 +830,38 @@ impl AgentRunner {
                             .unwrap_or(config.max_steps_per_turn),
                         tools: read_only_tools,
                     },
+                    None => {
+                        // Custom-only wiring: Explore falls back to the first
+                        // custom definition's provider/model (the runtime
+                        // always configures Explore explicitly).
+                        let (provider, model, max_steps_per_turn) =
+                            match config.custom_subagents.first() {
+                                Some(first) => (
+                                    Arc::clone(&first.provider),
+                                    first.model.clone(),
+                                    first
+                                        .max_steps_per_turn
+                                        .unwrap_or(config.max_steps_per_turn),
+                                ),
+                                None => (
+                                    Arc::clone(&config.provider),
+                                    config.model.clone(),
+                                    config.max_steps_per_turn,
+                                ),
+                            };
+                        ExploreRuntime {
+                            provider,
+                            model,
+                            system_prompt: DEFAULT_EXPLORE_SYSTEM_PROMPT.to_owned(),
+                            max_steps_per_turn,
+                            tools: read_only_tools,
+                        }
+                    }
+                };
+                let runtime = SubagentRuntime {
+                    explore,
                     general,
+                    custom,
                     compaction_threshold: config.compaction_threshold,
                     title_timeout: config.title_timeout,
                     temperature: config.temperature,

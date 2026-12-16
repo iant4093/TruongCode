@@ -1,12 +1,16 @@
-//! Minimal flat frontmatter parser shared by the command and skill loaders.
+//! Minimal frontmatter parser shared by the command, skill and custom-agent
+//! loaders.
 //!
 //! Only the "simple frontmatter" described by the config contract is
 //! supported: an optional block delimited by `---` lines at the very start of
-//! the file, containing flat `key: value` lines. Values may be unquoted,
-//! double-quoted (with `\n`, `\t`, `\r`, `\"` and `\\` escapes) or
-//! single-quoted (`''` escapes a single quote). Nested YAML/TOML structures are
-//! rejected with a readable error; every other malformed frontmatter block is
-//! also a typed [`super::ConfigError::Parse`] error carrying the file path.
+//! the file, containing flat `key: value` lines and optional one-level
+//! indented maps (`key:` followed by indented `child: value` lines, as used by
+//! OpenCode's `tools:` / `permission:` agent frontmatter). Values may be
+//! unquoted, double-quoted (with `\n`, `\t`, `\r`, `\"` and `\\` escapes) or
+//! single-quoted (`''` escapes a single quote). Inline YAML/TOML collections
+//! (`key: [a, b]` / `key: {a: b}`) are rejected with a readable error; every
+//! other malformed frontmatter block is also a typed
+//! [`super::ConfigError::Parse`] error carrying the file path.
 
 /// Parsed Markdown document: flat frontmatter entries plus the trimmed body.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,6 +18,12 @@ pub(crate) struct Document {
     /// Frontmatter entries in declaration order (duplicates allowed; the last
     /// one wins on lookup).
     pub(crate) frontmatter: Vec<(String, String)>,
+    /// One-level indented maps in declaration order (`key:` with empty inline
+    /// value followed by indented `child: value` lines). Deeper nesting is
+    /// flattened into the same map so OpenCode `permission:` blocks with
+    /// nested pattern rules still parse; consumers that do not understand a
+    /// map simply ignore it.
+    pub(crate) maps: Vec<(String, Vec<(String, String)>)>,
     /// Markdown body after the frontmatter block, with surrounding whitespace
     /// trimmed. Equals the whole (trimmed) file when there is no frontmatter.
     pub(crate) body: String,
@@ -33,6 +43,25 @@ impl Document {
     pub(crate) fn get_any(&self, keys: &[&str]) -> Option<&str> {
         keys.iter().find_map(|key| self.get(key))
     }
+
+    /// Look up the last one-level map declared under `key`.
+    pub(crate) fn get_map(&self, key: &str) -> Option<&[(String, String)]> {
+        self.maps
+            .iter()
+            .rev()
+            .find(|(candidate, _)| candidate == key)
+            .map(|(_, entries)| entries.as_slice())
+    }
+
+    /// Look up any non-empty inline value for `key` (ignoring empty values that
+    /// opened a map), used to detect an ambiguous duplicate `tools` field.
+    pub(crate) fn any_inline_value(&self, key: &str) -> Option<&str> {
+        self.frontmatter
+            .iter()
+            .rev()
+            .find(|(candidate, value)| candidate == key && !value.trim().is_empty())
+            .map(|(_, value)| value.as_str())
+    }
 }
 
 /// Parse a Markdown document with optional simple `---` frontmatter.
@@ -42,6 +71,7 @@ pub(crate) fn parse(source: &str) -> Result<Document, String> {
     let Some(newline) = source.find('\n') else {
         return Ok(Document {
             frontmatter: Vec::new(),
+            maps: Vec::new(),
             body: source.trim().to_owned(),
         });
     };
@@ -49,6 +79,7 @@ pub(crate) fn parse(source: &str) -> Result<Document, String> {
     if first_line.trim_end() != "---" {
         return Ok(Document {
             frontmatter: Vec::new(),
+            maps: Vec::new(),
             body: source.trim().to_owned(),
         });
     }
@@ -74,11 +105,43 @@ pub(crate) fn parse(source: &str) -> Result<Document, String> {
     let frontmatter_source = &rest[..frontmatter_end];
     let body = rest[body_start..].trim().to_owned();
     let mut frontmatter = Vec::new();
+    let mut maps: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    // Index into `maps` of the map currently accepting indented entries.
+    let mut current_map: Option<usize> = None;
     for (index, raw_line) in frontmatter_source.lines().enumerate() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
+        let indented = raw_line.len() != raw_line.trim_start().len();
+        if indented {
+            let Some(map_index) = current_map else {
+                return Err(format!(
+                    "frontmatter line {}: unexpected indented line `{line}`",
+                    index + 1
+                ));
+            };
+            let Some((nested_key, nested_value)) = line.split_once(':') else {
+                return Err(format!(
+                    "frontmatter line {}: expected `key: value`, found `{line}`",
+                    index + 1
+                ));
+            };
+            let nested_key = nested_key.trim();
+            if nested_key.is_empty() {
+                return Err(format!(
+                    "frontmatter line {}: empty map key `{line}`",
+                    index + 1
+                ));
+            }
+            let value = parse_value(nested_value.trim())
+                .map_err(|message| format!("frontmatter `{nested_key}`: {message}"))?;
+            if let Some((_, entries)) = maps.get_mut(map_index) {
+                entries.push((nested_key.to_owned(), value));
+            }
+            continue;
+        }
+        current_map = None;
         let Some((key, raw_value)) = line.split_once(':') else {
             return Err(format!(
                 "frontmatter line {}: expected `key: value`, found `{line}`",
@@ -98,10 +161,20 @@ pub(crate) fn parse(source: &str) -> Result<Document, String> {
         }
         let value = parse_value(raw_value.trim())
             .map_err(|message| format!("frontmatter `{key}`: {message}"))?;
+        if value.is_empty() && raw_value.trim().is_empty() {
+            // `key:` with nothing after it opens a one-level map; indented
+            // lines that follow belong to it (possibly none).
+            maps.push((key.to_owned(), Vec::new()));
+            current_map = Some(maps.len() - 1);
+        }
         frontmatter.push((key.to_owned(), value));
     }
 
-    Ok(Document { frontmatter, body })
+    Ok(Document {
+        frontmatter,
+        maps,
+        body,
+    })
 }
 
 fn parse_value(value: &str) -> Result<String, String> {
@@ -208,5 +281,34 @@ mod tests {
     fn last_duplicate_wins() {
         let document = parse("---\nname: one\nname: two\n---\nbody").expect("parse document");
         assert_eq!(document.get("name"), Some("two"));
+    }
+
+    #[test]
+    fn parses_one_level_maps_and_flattens_deeper_nesting() {
+        let document = parse(
+            "---\ndescription: Review\ntools:\n  read: true\n  write: false\npermission:\n  edit: deny\n  bash:\n    \"git *\": ask\n---\nBody",
+        )
+        .expect("parse map document");
+        assert_eq!(document.get("description"), Some("Review"));
+        assert_eq!(
+            document.get_map("tools"),
+            Some(
+                &[
+                    ("read".to_owned(), "true".to_owned()),
+                    ("write".to_owned(), "false".to_owned()),
+                ][..]
+            )
+        );
+        let permission = document.get_map("permission").expect("permission map");
+        assert!(permission.contains(&("edit".to_owned(), "deny".to_owned())));
+        assert!(permission.contains(&("bash".to_owned(), String::new())));
+        assert!(permission.contains(&("\"git *\"".to_owned(), "ask".to_owned())));
+        assert_eq!(document.body, "Body");
+    }
+
+    #[test]
+    fn rejects_indented_lines_without_a_parent_map() {
+        let error = parse("---\n  read: true\n---\nbody").expect_err("orphan indented line");
+        assert!(error.contains("unexpected indented line"));
     }
 }

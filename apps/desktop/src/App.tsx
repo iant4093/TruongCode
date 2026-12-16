@@ -7491,6 +7491,17 @@ export function App() {
     void refreshComposerMenu(true);
   }, [state.phase, board.workspacePath, board.modelId]);
 
+  // T52: custom subagent definitions are read from the workspace
+  // (`.opencode/agents/*.md`) and the global config dir, so refresh the
+  // settings overview when the runtime becomes ready or the workspace changes.
+  // This keeps the read-only Custom subagents list in Settings → Models in
+  // sync after a workspace switch (model/quota saves already refresh it).
+  useEffect(() => {
+    if (state.phase !== 'ready') return;
+    void refreshSettingsOverview();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [state.phase, board.workspacePath]);
+
   useEffect(() => {
     if (!isTauri()) return;
     ensureWindowStateWatcher();

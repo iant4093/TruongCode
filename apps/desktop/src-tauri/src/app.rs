@@ -89,11 +89,11 @@ use crate::questions::{
 };
 use crate::settings::{
     add_permission_rule, apply_general_model, apply_imported_mcp_server, apply_mcp_server,
-    apply_permission, apply_subagent_model, apply_title_model, build_settings_overview,
-    canonical_action, canonical_effect, general_model_setting, mcp_server_settings,
-    permission_setting, remove_mcp_server, remove_permission_rule, set_mcp_server_enabled,
-    subagent_model_setting, title_model_setting, validate_general_model, validate_subagent_model,
-    McpServerInput,
+    apply_permission, apply_subagent_model, apply_title_model, attach_custom_agents,
+    build_settings_overview, canonical_action, canonical_effect, general_model_setting,
+    mcp_server_settings, permission_setting, remove_mcp_server, remove_permission_rule,
+    set_mcp_server_enabled, subagent_model_setting, title_model_setting, validate_general_model,
+    validate_subagent_model, McpServerInput,
 };
 use crate::setup::{
     apply_onboarding_config, build_setup_info, persist_default_model, persist_reasoning_effort,
@@ -258,6 +258,16 @@ pub struct AppRuntime {
     /// One-at-a-time guard for [`AppRuntime::try_lock_update`]. A separate
     /// atomic so install coordination never takes the state mutex.
     update_in_progress: Arc<AtomicBool>,
+}
+
+/// Build a settings overview from the global config table and attach the
+/// runtime's loaded custom subagent definitions + loader notices (T52).
+fn overview_with_custom_agents(runtime: &Runtime, raw: &toml::Table) -> SettingsOverview {
+    attach_custom_agents(
+        build_settings_overview(&runtime.loaded.paths.global_config, raw),
+        &runtime.loaded.custom_agents,
+        &runtime.loaded.custom_agent_notices,
+    )
 }
 
 impl AppRuntime {
@@ -1456,10 +1466,7 @@ impl AppRuntime {
     pub async fn settings_overview(&self) -> Result<SettingsOverview, String> {
         let runtime = self.require_runtime().await?;
         let raw = read_global_config(&runtime.loaded.paths.global_config)?;
-        Ok(build_settings_overview(
-            &runtime.loaded.paths.global_config,
-            &raw,
-        ))
+        Ok(overview_with_custom_agents(&runtime, &raw))
     }
 
     /// Change one global permission action to `allow`, `ask` or `deny` (T6.3).
@@ -1503,9 +1510,8 @@ impl AppRuntime {
             let raw = read_global_config(&runtime.loaded.paths.global_config)?;
             let current = permission_setting(&raw, action);
             if current.effect == effect && !current.has_pattern_rules {
-                let path = runtime.loaded.paths.global_config.clone();
                 drop(state);
-                return Ok(build_settings_overview(&path, &raw));
+                return Ok(overview_with_custom_agents(&runtime, &raw));
             }
         }
         self.begin_transition().await?;
@@ -1561,10 +1567,7 @@ impl AppRuntime {
         result?;
         let runtime = self.require_runtime().await?;
         let raw = read_global_config(&runtime.loaded.paths.global_config)?;
-        Ok(build_settings_overview(
-            &runtime.loaded.paths.global_config,
-            &raw,
-        ))
+        Ok(overview_with_custom_agents(&runtime, &raw))
     }
 
     /// Add one global permission pattern rule (T19) and apply it live.
@@ -1659,9 +1662,8 @@ impl AppRuntime {
             }
             let raw = read_global_config(&runtime.loaded.paths.global_config)?;
             if title_model_setting(&raw) == requested {
-                let path = runtime.loaded.paths.global_config.clone();
                 drop(state);
-                return Ok(build_settings_overview(&path, &raw));
+                return Ok(overview_with_custom_agents(&runtime, &raw));
             }
         }
         self.begin_transition().await?;
@@ -1877,9 +1879,8 @@ impl AppRuntime {
             }
             let mut raw = read_global_config(&runtime.loaded.paths.global_config)?;
             if !mutate(&runtime, &mut raw)? {
-                let path = runtime.loaded.paths.global_config.clone();
                 drop(state);
-                return Ok(build_settings_overview(&path, &raw));
+                return Ok(overview_with_custom_agents(&runtime, &raw));
             }
         }
         self.begin_transition().await?;

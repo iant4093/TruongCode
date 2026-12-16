@@ -64,8 +64,9 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use opencode_core::agent::{
-    AgentError, AgentRunner, AgentRunnerConfig, MessageStore, SubagentConfig, TurnOutcome,
-    DEFAULT_EXPLORE_SYSTEM_PROMPT, DEFAULT_GENERAL_SYSTEM_PROMPT,
+    AgentError, AgentRunner, AgentRunnerConfig, CustomSubagentConfig, CustomSubagentTools,
+    MessageStore, SubagentConfig, TurnOutcome, DEFAULT_EXPLORE_SYSTEM_PROMPT,
+    DEFAULT_GENERAL_SYSTEM_PROMPT,
 };
 use opencode_core::event::{AgentEvent, EventBus, TurnStopReason};
 use opencode_core::file_tracker::FileTracker;
@@ -79,7 +80,10 @@ use opencode_core::permission::{
 use opencode_core::provider::{Provider, ReasoningEffort};
 use opencode_core::snapshot::{SnapshotError, SnapshotManager, SnapshotRecord};
 use opencode_core::tool::Tool;
-use opencode_integrations::config::{ConfigError, ConfigLoader, ConfigPaths, LoadedConfig};
+use opencode_integrations::config::{
+    ConfigError, ConfigLoader, ConfigPaths, CustomAgentDefinition, CustomAgentToolPolicy,
+    LoadedConfig,
+};
 use opencode_integrations::lsp::{LspConfig, LspManager};
 use opencode_integrations::mcp::{McpManager, McpServerConfig, McpServerOutcome};
 use opencode_providers::anthropic::{AnthropicConfig, AnthropicProvider};
@@ -289,6 +293,24 @@ impl PermissionRequester for DenialRecordingRequester {
     }
 }
 
+/// One resolved custom subagent (T52): the loaded `.opencode/agents/*.md`
+/// definition plus the provider/model used for its child session.
+///
+/// The model override (definition `model`) is resolved against the catalog at
+/// runtime build; an unknown model or a provider without a key logs a warning
+/// and falls back to **Automatic** (the selected chat model). Custom agents
+/// never change the parent chat model, Explore, General, compaction or
+/// titling.
+#[derive(Clone)]
+pub struct ResolvedCustomAgent {
+    /// Parsed definition (name, description, prompt body, tools, temperature, …).
+    pub definition: CustomAgentDefinition,
+    /// Resolved child provider (reused chat/explore adapter or dedicated).
+    pub provider: Arc<dyn Provider>,
+    /// Resolved child model catalog entry.
+    pub model: ModelSpec,
+}
+
 /// Shared runtime wiring for one workspace: config, providers, tools, permissions,
 /// persistence, snapshots, LSP and MCP.
 ///
@@ -351,6 +373,12 @@ pub struct Runtime {
     /// General subagent model catalog entry (T47). When no `[agents.general]`
     /// model resolves, this is the selected chat model.
     pub general_model: ModelSpec,
+    /// Resolved custom subagent definitions (T52) in deterministic name order.
+    /// Empty when the workspace/global config has no `.opencode/agents/*.md`
+    /// definitions. The subagent tool advertises these names and runs their
+    /// children with the definition body as system prompt, the resolved
+    /// provider/model, and the definition's tool/temperature/step policy.
+    pub custom_agents: Vec<ResolvedCustomAgent>,
     /// Optional dedicated title-generation provider/model override resolved
     /// from the `title_model` config key (T19).
     ///
@@ -486,6 +514,47 @@ impl Runtime {
             }
         };
 
+        // --- custom subagents (T52) -------------------------------------------
+        // Each loaded `.opencode/agents/*.md` definition's optional `model`
+        // override is resolved against the catalog. Missing = Automatic (the
+        // selected chat model). A stale/unknown model or a provider without a
+        // key never blocks startup: log a warning and fall back to Automatic.
+        // Custom agents never affect the main turn, Explore, General,
+        // compaction or titling.
+        let custom_agents: Vec<ResolvedCustomAgent> = loaded
+            .custom_agents
+            .values()
+            .map(|definition| {
+                let (provider, model) = match definition.model.as_deref() {
+                    Some(model_id) => match resolve_agent_model_wiring(
+                        &loaded,
+                        model_id,
+                        &provider_spec,
+                        &provider,
+                        &explore_provider_spec,
+                        &explore_provider,
+                    ) {
+                        Ok(wiring) => (wiring.provider, wiring.model),
+                        Err(reason) => {
+                            tracing::warn!(
+                                agent = %definition.name,
+                                model = %model_id,
+                                %reason,
+                                "configured custom agent model is unavailable; falling back to Automatic (the chat model)"
+                            );
+                            (Arc::clone(&provider), model.clone())
+                        }
+                    },
+                    None => (Arc::clone(&provider), model.clone()),
+                };
+                ResolvedCustomAgent {
+                    definition: definition.clone(),
+                    provider,
+                    model,
+                }
+            })
+            .collect();
+
         // --- optional dedicated title-generation model (T19) -------------------
         // `title_model` missing = Automatic (unchanged explore/subagent wiring).
         // A stale preference (unknown model/provider or missing key) must never
@@ -617,6 +686,7 @@ impl Runtime {
             explore_model,
             general_provider,
             general_model,
+            custom_agents,
             title_generation,
             system_prompt,
             tools,
@@ -719,12 +789,56 @@ impl Runtime {
                 &self.general_model.id,
             )),
         );
+        // T52: custom subagents use their loaded prompt body verbatim, the
+        // resolved provider/model (definition `model` override or Automatic)
+        // and the definition's tool/temperature/step policy. The body is not
+        // model-optimized: a custom prompt is user-authored and sent as written.
+        if !self.custom_agents.is_empty() {
+            let custom = self.custom_subagent_configs();
+            config = config.with_custom_subagents(custom);
+        }
         // A dedicated title model overrides only the detached titler; the main
         // chat turn, compaction and Explore subagents keep their own wiring.
         if let Some((provider, model)) = &self.title_generation {
             config = config.with_title_model(Arc::clone(provider), model.clone());
         }
         AgentRunner::new(config)
+    }
+
+    /// Build the core custom-subagent wiring from the resolved definitions
+    /// (T52): definition body as system prompt, resolved provider/model, tool
+    /// policy mapped to [`CustomSubagentTools`], and optional temperature and
+    /// step budget.
+    fn custom_subagent_configs(&self) -> Vec<CustomSubagentConfig> {
+        self.custom_agents
+            .iter()
+            .map(|custom| {
+                let tools = match &custom.definition.tools {
+                    CustomAgentToolPolicy::Inherit => CustomSubagentTools::All,
+                    CustomAgentToolPolicy::Allow(names) => {
+                        CustomSubagentTools::Allow(names.clone())
+                    }
+                    CustomAgentToolPolicy::Disable(names) => {
+                        CustomSubagentTools::Except(names.clone())
+                    }
+                };
+                let mut config = CustomSubagentConfig::new(
+                    custom.definition.name.clone(),
+                    custom.definition.description.clone(),
+                    Arc::clone(&custom.provider),
+                    custom.model.clone(),
+                    custom.definition.body.clone(),
+                )
+                .with_tools(tools);
+                if let Some(max_steps_per_turn) = custom.definition.max_steps_per_turn {
+                    config = config.with_max_steps_per_turn(max_steps_per_turn);
+                }
+                if let Some(temperature) = custom.definition.temperature {
+                    config = config.with_temperature(temperature);
+                }
+                config
+            })
+            .collect()
     }
 
     /// Stop MCP connections and LSP servers. Idempotent; call before exit.

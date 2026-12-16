@@ -8198,6 +8198,122 @@
   margin: 10px 0 0;
 }
 
+/* T52: read-only Custom subagents list under the model role selectors. */
+.settings-custom-agents {
+  margin-bottom: 12px;
+  padding: 12px 14px;
+}
+
+.settings-custom-agents-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 18px;
+}
+
+.settings-custom-agents-copy {
+  min-width: 0;
+}
+
+.settings-custom-agents-copy .settings-card-description {
+  margin: 3px 0 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.settings-custom-agents-copy code,
+.settings-custom-agents-empty code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.settings-custom-agents-count {
+  flex: none;
+  padding-top: 2px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.settings-custom-agents-empty {
+  margin: 9px 0 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.settings-custom-agents-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 10px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.settings-custom-agent {
+  padding: 8px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+}
+
+.settings-custom-agent-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.settings-custom-agent-name {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.settings-custom-agent-scope {
+  flex: none;
+  padding: 1px 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  color: var(--text-muted);
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.settings-custom-agent-scope.is-project {
+  color: var(--info-text);
+}
+
+.settings-custom-agent-description {
+  margin: 4px 0 0;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.settings-custom-agent-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  margin-top: 4px;
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.settings-custom-agents-notices {
+  margin: 10px 0 0;
+  padding: 8px 10px 8px 24px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  color: var(--warn-text);
+  font-size: 11px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
 .settings-models-toolbar {
   display: flex;
   align-items: center;

@@ -24,7 +24,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command as TokioCommand;
 use uuid::Uuid;
 
-use opencode_core::agent::TurnOutcome;
+use opencode_core::agent::{CustomSubagentTools, TurnOutcome};
 use opencode_core::event::{AgentEvent, TurnStopReason};
 use opencode_core::message::{Message, MessagePart, Role};
 use opencode_core::mode::AgentMode;
@@ -34,7 +34,9 @@ use opencode_core::permission::{
     PermissionAction, PermissionDecision, PermissionEffect, PermissionRequest,
 };
 use opencode_core::snapshot::SnapshotManager;
-use opencode_integrations::config::{load_auth_file, ConfigPaths, BUNDLED_SYSTEM_PROMPT};
+use opencode_integrations::config::{
+    load_auth_file, ConfigPaths, ConfigScope, CustomAgentToolPolicy, BUNDLED_SYSTEM_PROMPT,
+};
 use opencode_storage::repository::{NewSession, SessionRecord, SqliteRepository};
 use opencode_storage::snapshots::GitSnapshotManager;
 use opencode_tui::cli::{
@@ -2435,4 +2437,332 @@ async fn runtime_general_model_falls_back_on_unknown_model_and_missing_key() {
     ));
     assert_eq!(missing_key.explore_model.id, CHEAP_MODEL);
     missing_key.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// 16. Runtime wiring: custom subagents (T52)
+// ---------------------------------------------------------------------------
+
+fn write_agent_file(dir: &std::path::Path, file_name: &str, content: &str) {
+    std::fs::create_dir_all(dir).expect("create agents dir");
+    std::fs::write(dir.join(file_name), content).expect("write agent markdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_custom_agents_load_resolve_models_project_override_and_runner_wiring() {
+    let env = TestEnv::new();
+    env.write_models_with_general_provider("http://127.0.0.1:9", "http://127.0.0.1:8");
+    let paths = ConfigPaths::from_roots(&env.config_home, &env.data_home, &env.workspace)
+        .with_model_catalog(&env.models_path);
+    paths
+        .auth_store()
+        .save_api_key("anthropic", TEST_API_KEY)
+        .expect("seed temp anthropic auth");
+    paths
+        .auth_store()
+        .save_api_key("generalprov", "general-test-key")
+        .expect("seed temp general provider auth");
+
+    // Main/Explore/General role models are configured as usual; custom agents
+    // must not disturb them.
+    std::fs::write(
+        &env.config_path,
+        format!(
+            "default_model = \"{TEST_MODEL}\"\n\n\
+             [agents.explore]\n\
+             model = \"{CHEAP_MODEL}\"\n\n\
+             [agents.general]\n\
+             model = \"general-model\"\n"
+        ),
+    )
+    .expect("write project config");
+
+    let project_agents = env.workspace.join(".opencode").join("agents");
+    let project_alias = env.workspace.join(".opencode").join("agent");
+    let global_agents = env.config_home.join("opencode-rs").join("agents");
+
+    // Project `reviewer` overrides the global definition of the same name:
+    // its prompt body, description, model, tools, temperature and steps win.
+    write_agent_file(
+        &global_agents,
+        "reviewer.md",
+        "---\ndescription: Global reviewer\nmodel: test-cheap\ntools: read\n---\nGLOBAL REVIEW PROMPT\n",
+    );
+    write_agent_file(
+        &project_agents,
+        "reviewer.md",
+        "---\ndescription: Project reviewer\nmodel: general-model\ntools: read, glob, grep\ntemperature: 0.3\nsteps: 5\n---\nPROJECT REVIEW PROMPT\n",
+    );
+    write_agent_file(
+        &project_agents,
+        "plain.md",
+        "---\ndescription: Plain automatic agent\n---\nPLAIN PROMPT\n",
+    );
+    write_agent_file(
+        &global_agents,
+        "global-only.md",
+        "---\ndescription: Global only agent\n---\nGLOBAL ONLY PROMPT\n",
+    );
+    // The `.opencode/agent/` alias spelling is loaded too.
+    write_agent_file(
+        &project_alias,
+        "alias-only.md",
+        "---\ndescription: Alias agent\n---\nALIAS PROMPT\n",
+    );
+
+    let runtime = Runtime::build(
+        RuntimeOptions::new(env.workspace.clone())
+            .with_paths(paths.clone())
+            .with_state_root(env.state_home.clone()),
+    )
+    .await
+    .expect("build runtime with custom agents");
+    assert!(
+        runtime.loaded.custom_agent_notices.is_empty(),
+        "unexpected notices: {:?}",
+        runtime.loaded.custom_agent_notices
+    );
+    assert_eq!(
+        runtime.model.id, TEST_MODEL,
+        "custom agents never change the chat model"
+    );
+    assert_eq!(
+        runtime.explore_model.id, CHEAP_MODEL,
+        "the Explore role model is unaffected"
+    );
+    assert_eq!(
+        runtime.general_model.id, "general-model",
+        "the General role model is unaffected"
+    );
+
+    let names: Vec<&str> = runtime
+        .custom_agents
+        .iter()
+        .map(|custom| custom.definition.name.as_str())
+        .collect();
+    assert_eq!(names, ["alias-only", "global-only", "plain", "reviewer"]);
+
+    let reviewer = runtime
+        .custom_agents
+        .iter()
+        .find(|custom| custom.definition.name == "reviewer")
+        .expect("reviewer resolved");
+    assert_eq!(reviewer.definition.scope, ConfigScope::Project);
+    assert_eq!(reviewer.definition.description, "Project reviewer");
+    assert_eq!(reviewer.definition.body, "PROJECT REVIEW PROMPT");
+    assert_eq!(reviewer.definition.model.as_deref(), Some("general-model"));
+    assert_eq!(
+        reviewer.definition.tools,
+        CustomAgentToolPolicy::Allow(vec![
+            "read".to_owned(),
+            "glob".to_owned(),
+            "grep".to_owned()
+        ])
+    );
+    assert_eq!(reviewer.definition.temperature, Some(0.3));
+    assert_eq!(reviewer.definition.max_steps_per_turn, Some(5));
+    assert_eq!(
+        reviewer.model.id, "general-model",
+        "the custom model override resolves to its catalog model"
+    );
+    assert!(
+        !Arc::ptr_eq(&reviewer.provider, &runtime.provider)
+            && !Arc::ptr_eq(&reviewer.provider, &runtime.explore_provider),
+        "a custom model on another provider gets its own authenticated adapter"
+    );
+
+    let plain = runtime
+        .custom_agents
+        .iter()
+        .find(|custom| custom.definition.name == "plain")
+        .expect("plain resolved");
+    assert_eq!(
+        plain.model.id, TEST_MODEL,
+        "missing custom model is Automatic"
+    );
+    assert!(Arc::ptr_eq(&plain.provider, &runtime.provider));
+    assert_eq!(plain.definition.tools, CustomAgentToolPolicy::Inherit);
+    assert_eq!(plain.definition.temperature, None);
+
+    let global_only = runtime
+        .custom_agents
+        .iter()
+        .find(|custom| custom.definition.name == "global-only")
+        .expect("global-only resolved");
+    assert_eq!(global_only.definition.scope, ConfigScope::Global);
+    assert_eq!(global_only.model.id, TEST_MODEL);
+    assert!(Arc::ptr_eq(&global_only.provider, &runtime.provider));
+
+    let alias_only = runtime
+        .custom_agents
+        .iter()
+        .find(|custom| custom.definition.name == "alias-only")
+        .expect("alias-only resolved");
+    assert_eq!(alias_only.definition.scope, ConfigScope::Project);
+
+    // The runner gets the custom wiring (prompt body, resolved model, tools,
+    // temperature, steps) without disturbing Explore/General.
+    let session = runtime.create_session().expect("create session");
+    let runner = runtime.runner_for(&session);
+    let subagent = runner.config().subagent.as_ref().expect("explore wiring");
+    assert_eq!(subagent.model.id, CHEAP_MODEL);
+    let general = runner
+        .config()
+        .general_subagent
+        .as_ref()
+        .expect("general wiring");
+    assert_eq!(general.model.id, "general-model");
+    let wired: Vec<&str> = runner
+        .config()
+        .custom_subagents
+        .iter()
+        .map(|custom| custom.name.as_str())
+        .collect();
+    assert_eq!(wired, ["alias-only", "global-only", "plain", "reviewer"]);
+    let wired_reviewer = runner
+        .config()
+        .custom_subagents
+        .iter()
+        .find(|custom| custom.name == "reviewer")
+        .expect("wired reviewer");
+    assert_eq!(wired_reviewer.system_prompt, "PROJECT REVIEW PROMPT");
+    assert_eq!(wired_reviewer.model.id, "general-model");
+    assert_eq!(
+        wired_reviewer.tools,
+        CustomSubagentTools::Allow(vec![
+            "read".to_owned(),
+            "glob".to_owned(),
+            "grep".to_owned()
+        ])
+    );
+    assert_eq!(wired_reviewer.temperature, Some(0.3));
+    assert_eq!(wired_reviewer.max_steps_per_turn, Some(5));
+    let wired_plain = runner
+        .config()
+        .custom_subagents
+        .iter()
+        .find(|custom| custom.name == "plain")
+        .expect("wired plain");
+    assert_eq!(wired_plain.system_prompt, "PLAIN PROMPT");
+    assert_eq!(wired_plain.tools, CustomSubagentTools::All);
+    assert_eq!(wired_plain.max_steps_per_turn, None);
+    assert_eq!(wired_plain.temperature, None);
+
+    // The subagent tool schema advertises both built-ins plus all custom names
+    // (sorted) and describes each custom agent for the model.
+    let subagent_tool = runner
+        .config()
+        .tools
+        .iter()
+        .find(|tool| tool.name() == "subagent")
+        .expect("subagent tool registered");
+    let definition = subagent_tool.definition();
+    assert_eq!(
+        definition.parameters["properties"]["agent"]["enum"],
+        serde_json::json!([
+            "explore",
+            "general",
+            "alias-only",
+            "global-only",
+            "plain",
+            "reviewer"
+        ])
+    );
+    assert!(
+        definition
+            .description
+            .contains("`reviewer` — Project reviewer"),
+        "custom descriptions are listed: {}",
+        definition.description
+    );
+    assert!(definition
+        .description
+        .contains("`global-only` — Global only agent"));
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_custom_agent_models_fall_back_to_automatic_on_unknown_model_and_missing_key() {
+    let env = TestEnv::new();
+    env.write_models_with_general_provider("http://127.0.0.1:9", "http://127.0.0.1:8");
+    let paths = ConfigPaths::from_roots(&env.config_home, &env.data_home, &env.workspace)
+        .with_model_catalog(&env.models_path);
+    // Only the Anthropic key is available: `generalprov` stays keyless.
+    paths
+        .auth_store()
+        .save_api_key("anthropic", TEST_API_KEY)
+        .expect("seed temp anthropic auth");
+    std::fs::write(
+        &env.config_path,
+        format!(
+            "default_model = \"{TEST_MODEL}\"\n\n\
+             [agents.explore]\n\
+             model = \"{CHEAP_MODEL}\"\n"
+        ),
+    )
+    .expect("write project config");
+
+    let project_agents = env.workspace.join(".opencode").join("agents");
+    write_agent_file(
+        &project_agents,
+        "unknown.md",
+        "---\ndescription: Unknown model\nmodel: removed-model\n---\nUNKNOWN PROMPT\n",
+    );
+    write_agent_file(
+        &project_agents,
+        "keyless.md",
+        "---\ndescription: Keyless provider\nmodel: general-model\n---\nKEYLESS PROMPT\n",
+    );
+    write_agent_file(
+        &project_agents,
+        "cheap.md",
+        "---\ndescription: Cheap model\nmodel: test-cheap\n---\nCHEAP PROMPT\n",
+    );
+    write_agent_file(
+        &project_agents,
+        "automatic.md",
+        "---\ndescription: Automatic\n---\nAUTOMATIC PROMPT\n",
+    );
+
+    // Neither a stale model id nor a provider without a key blocks startup.
+    let runtime = Runtime::build(
+        RuntimeOptions::new(env.workspace.clone())
+            .with_paths(paths.clone())
+            .with_state_root(env.state_home.clone()),
+    )
+    .await
+    .expect("bad custom models must not block startup");
+    let find = |name: &str| {
+        runtime
+            .custom_agents
+            .iter()
+            .find(|custom| custom.definition.name == name)
+            .unwrap_or_else(|| panic!("custom agent `{name}` loaded"))
+    };
+
+    assert_eq!(find("unknown").model.id, TEST_MODEL);
+    assert!(
+        Arc::ptr_eq(&find("unknown").provider, &runtime.provider),
+        "an unknown custom model falls back to Automatic (the chat model/provider)"
+    );
+    assert_eq!(find("keyless").model.id, TEST_MODEL);
+    assert!(
+        Arc::ptr_eq(&find("keyless").provider, &runtime.provider),
+        "a custom model without a provider key falls back to Automatic"
+    );
+    assert_eq!(find("cheap").model.id, CHEAP_MODEL);
+    assert!(
+        Arc::ptr_eq(&find("cheap").provider, &runtime.provider),
+        "a known custom model on the chat provider reuses it"
+    );
+    assert_eq!(find("automatic").model.id, TEST_MODEL);
+    assert_eq!(
+        runtime.explore_model.id, CHEAP_MODEL,
+        "custom model problems never change the Explore role"
+    );
+    assert_eq!(
+        runtime.general_model.id, TEST_MODEL,
+        "general stays Automatic without [agents.general]"
+    );
+    runtime.shutdown().await;
 }
