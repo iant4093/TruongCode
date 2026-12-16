@@ -3,7 +3,7 @@
 // remove with confirmation) and the keyboard-shortcuts reference. They sit
 // inside the tabbed SettingsView and keep the template's clean Codex Dark card
 // language.
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import {
   Check,
@@ -15,6 +15,7 @@ import {
   Plug,
   Plus,
   RefreshCw,
+  RotateCcw,
   Trash2,
   X,
 } from 'lucide-react';
@@ -30,6 +31,22 @@ import { pickOpencodeMcpFile, previewOpencodeMcpImport } from '../contract';
 import { copyToClipboard } from '../lib/clipboard';
 import { describeError } from '../lib/format';
 import {
+  MAX_CHORDS_PER_ACTION,
+  applyKeymapChord,
+  chordFromEvent,
+  customizedActionCount,
+  detectMacPlatform,
+  resetKeymapAction,
+  setKeymapActionChord,
+  shortcutGroups,
+  unbindKeymapAction,
+  type KeymapActionId,
+  type KeymapOverrides,
+  type KeymapRow,
+} from '../lib/keymap';
+import type { UiPreferences } from '../lib/preferences';
+import { emitToast } from '../lib/toastBus';
+import {
   PERMISSION_ACTION_META,
   PERMISSION_EFFECT_META,
   mcpTransportLabel,
@@ -37,7 +54,6 @@ import {
   permissionEffectMeta,
   permissionPatternNote,
   permissionRulesLabel,
-  shortcutGroups,
   validatePermissionPattern,
 } from '../lib/settings';
 import type { ShellPhase } from './Sidebar';
@@ -884,42 +900,413 @@ export function McpPanel({
   );
 }
 
-export function ShortcutsPanel() {
-  const isMac =
-    typeof navigator !== 'undefined' && /Mac/i.test(navigator.userAgent || navigator.platform || '');
-  const groups = shortcutGroups(isMac);
+type ShortcutActionRow = Extract<KeymapRow, { kind: 'action' }>;
+type ShortcutFixedRow = Extract<KeymapRow, { kind: 'fixed' }>;
+
+interface ShortcutRecording {
+  actionId: KeymapActionId;
+  /** `replace` re-records an existing chord; `add` appends a second chord. */
+  mode: 'replace' | 'add';
+  /** Slot being replaced in `replace` mode (`null` when adding). */
+  index: number | null;
+  /**
+   * Edit on a multi-chord action replaces *all* of its chords with the one
+   * recorded chord; a keycap click replaces just that slot.
+   */
+  replaceAll: boolean;
+}
+
+function afterPaint(callback: () => void): void {
+  if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+    window.requestAnimationFrame(() => callback());
+  } else if (typeof window !== 'undefined') {
+    window.setTimeout(callback, 0);
+  }
+}
+
+/**
+ * T39 Settings → Shortcuts: a real editable keymap editor for the shortcuts
+ * App's global keydown handler actually resolves. Edit/click a keycap to
+ * record a replacement, Add records a second chord (max 2), Unbind clears the
+ * action, Reset restores its platform default, Reset all clears every
+ * override. Recording captures the next chord on window (capture phase, so
+ * the shell handler never sees it); Esc cancels, Backspace/Delete unbinds.
+ * Invalid/reserved/conflicting chords are refused with inline + toast errors
+ * and never touch the stored keymap. Fixed rows are marked `Fixed` and have no
+ * edit controls. Changes persist immediately through the existing validated
+ * UI preferences (`keymapOverrides`).
+ */
+export function ShortcutsPanel({
+  preferences,
+  onChangePreferences,
+}: {
+  preferences: Pick<UiPreferences, 'keymapOverrides'>;
+  onChangePreferences: (patch: Partial<UiPreferences>) => void;
+}) {
+  const isMac = detectMacPlatform();
+  const overrides: KeymapOverrides = preferences.keymapOverrides ?? {};
+  const groups = useMemo(() => shortcutGroups(isMac, overrides), [isMac, overrides]);
+  const customCount = useMemo(() => customizedActionCount(overrides, isMac), [isMac, overrides]);
+  const [recording, setRecording] = useState<ShortcutRecording | null>(null);
+  const [error, setError] = useState<{ actionId: KeymapActionId; message: string } | null>(null);
+  const rowRefs = useRef(new Map<KeymapActionId, HTMLDivElement>());
+  // Always read the latest persisted overrides inside the capture listener so
+  // a quick second recording never validates against a stale map.
+  const overridesRef = useRef(overrides);
+  overridesRef.current = overrides;
+
+  function focusRowControl(actionId: KeymapActionId, selector: string): void {
+    afterPaint(() => {
+      const row = rowRefs.current.get(actionId);
+      const target = row?.querySelector<HTMLButtonElement>(selector);
+      target?.focus();
+    });
+  }
+
+  function startRecording(
+    actionId: KeymapActionId,
+    mode: 'replace' | 'add',
+    index: number | null,
+    replaceAll = false,
+  ): void {
+    setError(null);
+    setRecording({ actionId, mode, index, replaceAll });
+    afterPaint(() => rowRefs.current.get(actionId)?.focus());
+  }
+
+  function cancelRecording(): void {
+    const target = recording?.actionId ?? null;
+    setRecording(null);
+    setError(null);
+    if (target !== null) focusRowControl(target, '[data-shortcut-edit]');
+  }
+
+  function unbindAction(actionId: KeymapActionId): void {
+    setRecording(null);
+    setError(null);
+    onChangePreferences({ keymapOverrides: unbindKeymapAction(overridesRef.current, actionId) });
+    focusRowControl(actionId, '[data-shortcut-edit]');
+  }
+
+  function resetAction(actionId: KeymapActionId): void {
+    setRecording(null);
+    setError(null);
+    onChangePreferences({ keymapOverrides: resetKeymapAction(overridesRef.current, actionId) });
+    focusRowControl(actionId, '[data-shortcut-edit]');
+  }
+
+  function resetAll(): void {
+    setRecording(null);
+    setError(null);
+    onChangePreferences({ keymapOverrides: {} });
+    emitToast('info', 'Shortcuts reset to their defaults.');
+  }
+
+  // While recording, capture the next chord before anything else (including
+  // App's global keydown listener) can see it. The listener is registered in
+  // the capture phase on window; stopPropagation + preventDefault keep the
+  // pressed keys from reaching the shell, a focused button or the WebView.
+  useEffect(() => {
+    if (recording === null) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.repeat) return;
+      if (event.isComposing || event.keyCode === 229) return;
+      const { actionId, mode, index, replaceAll } = recording;
+      if (event.key === 'Escape') {
+        setRecording(null);
+        setError(null);
+        focusRowControl(actionId, '[data-shortcut-edit]');
+        return;
+      }
+      if (
+        (event.key === 'Backspace' || event.key === 'Delete') &&
+        !event.metaKey &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        !event.shiftKey
+      ) {
+        setRecording(null);
+        setError(null);
+        onChangePreferences({
+          keymapOverrides: unbindKeymapAction(overridesRef.current, actionId),
+        });
+        focusRowControl(actionId, '[data-shortcut-edit]');
+        return;
+      }
+      const chord = chordFromEvent(event, isMac);
+      // Pure modifier presses (and keys the browser cannot identify) are not
+      // chords; keep recording so the user can finish the combination.
+      if (chord === null) return;
+      // Edit on a multi-chord action replaces all its chords; a keycap click
+      // replaces one slot; Add appends (up to two).
+      const result =
+        mode === 'replace' && replaceAll
+          ? setKeymapActionChord(overridesRef.current, actionId, chord, isMac)
+          : applyKeymapChord(
+              overridesRef.current,
+              actionId,
+              chord,
+              mode === 'replace' ? index : null,
+              isMac,
+            );
+      if (!result.ok) {
+        // Inline + toast; stay in recording mode so another chord can be tried
+        // (Esc still cancels) and never write the rejected chord.
+        setError({ actionId, message: result.issue.message });
+        emitToast('error', result.issue.message);
+        return;
+      }
+      setRecording(null);
+      setError(null);
+      onChangePreferences({ keymapOverrides: result.overrides });
+      focusRowControl(actionId, '[data-shortcut-edit]');
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [recording, isMac, onChangePreferences]);
+
+  function renderActionRow(row: ShortcutActionRow) {
+    const { action, bindings, keys, changed } = row;
+    const isRecording = recording !== null && recording.actionId === action.id;
+    const replaceAll = isRecording && recording.replaceAll;
+    const replaceIndex =
+      isRecording && recording.mode === 'replace' && !replaceAll ? recording.index : null;
+    const adding = isRecording && recording.mode === 'add';
+    const rowError = error !== null && error.actionId === action.id ? error.message : null;
+    return (
+      <div
+        key={action.id}
+        ref={(node) => {
+          if (node !== null) rowRefs.current.set(action.id, node);
+          else rowRefs.current.delete(action.id);
+        }}
+        className={`shortcut-row shortcut-edit-row${isRecording ? ' is-recording' : ''}${changed ? ' is-changed' : ''}`}
+        data-shortcut-row={action.id}
+        tabIndex={-1}
+        aria-label={action.label}
+      >
+        <div className="shortcut-copy">
+          <div className="shortcut-label-line">
+            <span className="shortcut-label">{action.label}</span>
+            {changed && (
+              <Badge tone="info" title="Different from the default shortcut">
+                Custom
+              </Badge>
+            )}
+            {isRecording && <Badge tone="warn">Recording</Badge>}
+          </div>
+          <div className="shortcut-description">{action.description}</div>
+        </div>
+        <div className="shortcut-controls">
+          <div className="shortcut-keys">
+            {replaceAll ? (
+              <span className="shortcut-key is-recording" role="status">
+                <Spinner size={11} /> Recording…
+              </span>
+            ) : (
+              <>
+                {bindings.length === 0 && !isRecording && (
+                  <span className="shortcut-unbound">Not bound</span>
+                )}
+                {bindings.map((chord, index) => {
+                  if (replaceIndex === index) {
+                    return (
+                      <span
+                        key={`recording-${index}`}
+                        className="shortcut-key is-recording"
+                        role="status"
+                      >
+                        <Spinner size={11} /> Recording…
+                      </span>
+                    );
+                  }
+                  return (
+                    <button
+                      key={`${chord}-${index}`}
+                      type="button"
+                      className="shortcut-key shortcut-key-button"
+                      aria-label={`Change ${action.label} shortcut ${keys[index] ?? ''}`.trim()}
+                      title={`Click to record a replacement for ${action.label}`}
+                      onClick={() => startRecording(action.id, 'replace', index, false)}
+                    >
+                      {keys[index] ?? chord}
+                    </button>
+                  );
+                })}
+                {adding && (
+                  <span className="shortcut-key is-recording" role="status">
+                    <Spinner size={11} /> Recording…
+                  </span>
+                )}
+              </>
+            )}
+          </div>
+          {isRecording ? (
+            <div className="shortcut-actions">
+              <span className="shortcut-recording-hint" role="status">
+                {replaceAll
+                  ? 'Press keys… · replaces all chords for this action · Esc cancels'
+                  : 'Press keys… · Esc cancels · Backspace unbinds'}
+              </span>
+              <button
+                type="button"
+                className="button button-quiet shortcut-action-btn"
+                data-shortcut-cancel
+                onClick={cancelRecording}
+              >
+                Cancel
+              </button>
+            </div>
+          ) : (
+            <div className="shortcut-actions">
+              <button
+                type="button"
+                className="button shortcut-action-btn"
+                data-shortcut-edit={action.id}
+                aria-label={`${bindings.length === 0 ? 'Record' : 'Edit'} ${action.label} shortcut`}
+                title="Record a new shortcut chord"
+                onClick={() =>
+                  startRecording(
+                    action.id,
+                    bindings.length === 0 ? 'add' : 'replace',
+                    bindings.length === 0 ? null : 0,
+                    bindings.length > 1,
+                  )
+                }
+              >
+                <Pencil size={12} aria-hidden="true" />
+                {bindings.length === 0 ? 'Record' : 'Edit'}
+              </button>
+              {bindings.length < MAX_CHORDS_PER_ACTION && (
+                <button
+                  type="button"
+                  className="button shortcut-action-btn"
+                  data-shortcut-add={action.id}
+                  aria-label={`Add another shortcut for ${action.label}`}
+                  title={`Add a second shortcut for ${action.label} (up to ${MAX_CHORDS_PER_ACTION})`}
+                  onClick={() => startRecording(action.id, 'add', null, false)}
+                >
+                  <Plus size={12} aria-hidden="true" />
+                  Add
+                </button>
+              )}
+              {bindings.length > 0 && (
+                <button
+                  type="button"
+                  className="button button-quiet shortcut-action-btn"
+                  data-shortcut-unbind={action.id}
+                  aria-label={`Unbind ${action.label}`}
+                  title={`Unbind ${action.label} — no keyboard shortcut`}
+                  onClick={() => unbindAction(action.id)}
+                >
+                  <X size={12} aria-hidden="true" />
+                  Unbind
+                </button>
+              )}
+              {changed && (
+                <button
+                  type="button"
+                  className="button button-quiet shortcut-action-btn"
+                  data-shortcut-reset={action.id}
+                  aria-label={`Reset ${action.label} to its default`}
+                  title={`Reset ${action.label} to its platform default`}
+                  onClick={() => resetAction(action.id)}
+                >
+                  <RotateCcw size={12} aria-hidden="true" />
+                  Reset
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+        {rowError !== null && (
+          <div className="shortcut-error" role="alert" data-shortcut-error={action.id}>
+            {rowError}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  function renderFixedRow(row: ShortcutFixedRow) {
+    return (
+      <div
+        key={row.id}
+        className="shortcut-row shortcut-fixed-row"
+        data-shortcut-row={`fixed:${row.id}`}
+      >
+        <div className="shortcut-copy">
+          <div className="shortcut-label-line">
+            <span className="shortcut-label">{row.label}</span>
+            <Badge title="Fixed shortcut — context-local or reserved; not editable here">Fixed</Badge>
+          </div>
+          <div className="shortcut-description">{row.description}</div>
+        </div>
+        <div className="shortcut-keys">
+          {row.keys.map((key, index) => (
+            <span key={`${key}-${index}`} className="shortcut-chord">
+              {index > 0 && (
+                <span className="shortcut-or" aria-label="or">
+                  or
+                </span>
+              )}
+              <kbd className="shortcut-key">{key}</kbd>
+            </span>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
   return (
-    <section aria-labelledby="settings-shortcuts-title">
+    <section aria-labelledby="settings-shortcuts-title" className="shortcuts-editor">
       <SectionTitle>
         <span id="settings-shortcuts-title">Keyboard shortcuts</span>
       </SectionTitle>
+      <div className="shortcuts-toolbar">
+        <p className="shortcuts-intro">
+          Select a keycap or <strong>Edit</strong> to record a replacement; <strong>Add</strong>{' '}
+          records a second chord (up to {MAX_CHORDS_PER_ACTION}). Esc cancels a recording,
+          Backspace or Delete unbinds. Changes save immediately. <strong>Fixed</strong> keys are
+          context-local or reserved and cannot be rebound.
+        </p>
+        <div className="shortcuts-toolbar-actions">
+          <span className="shortcuts-custom-count" aria-live="polite">
+            {customCount === 0 ? 'All defaults' : `${customCount} customized`}
+          </span>
+          <button
+            type="button"
+            className="button"
+            onClick={resetAll}
+            disabled={customCount === 0 || recording !== null}
+            title="Restore every shortcut to its platform default"
+            data-shortcut-reset-all
+          >
+            <RotateCcw size={13} aria-hidden="true" />
+            Reset all
+          </button>
+        </div>
+      </div>
       <div className="shortcut-groups">
         {groups.map((group) => (
-          <div key={group.id} className="card shortcut-group" aria-labelledby={`shortcut-${group.id}`}>
+          <div
+            key={group.id}
+            className="card shortcut-group"
+            aria-labelledby={`shortcut-${group.id}`}
+          >
             <div className="card-body">
               <div className="shortcut-group-title" id={`shortcut-${group.id}`}>
                 <Keyboard size={14} aria-hidden="true" />
                 {group.title}
               </div>
-              <dl className="shortcut-list">
-                {group.rows.map((row, index) => (
-                  <div key={`${group.id}-${index}`} className="shortcut-row">
-                    <dt className="shortcut-keys">
-                      {row.keys.map((chord, chordIndex) => (
-                        <span key={chord} className="shortcut-chord">
-                          {chordIndex > 0 && (
-                            <span className="shortcut-or" aria-label="or">
-                              or
-                            </span>
-                          )}
-                          <kbd className="shortcut-key">{chord}</kbd>
-                        </span>
-                      ))}
-                    </dt>
-                    <dd className="shortcut-description">{row.description}</dd>
-                  </div>
-                ))}
-              </dl>
+              <div className="shortcut-list">
+                {group.rows.map((row) =>
+                  row.kind === 'action' ? renderActionRow(row) : renderFixedRow(row),
+                )}
+              </div>
               {group.note && <p className="shortcut-note">{group.note}</p>}
             </div>
           </div>

@@ -6274,6 +6274,43 @@
   }
 }
 
+.shortcuts-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px 16px;
+  margin-bottom: 12px;
+}
+
+.shortcuts-intro {
+  flex: 1 1 320px;
+  max-width: 680px;
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+.shortcuts-intro strong {
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.shortcuts-toolbar-actions {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.shortcuts-custom-count {
+  color: var(--text-muted);
+  font-size: 11.5px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
 .shortcut-groups {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -6299,14 +6336,40 @@
 
 .shortcut-row {
   display: flex;
-  align-items: center;
-  gap: 16px;
-  padding: 7px 0;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 7px;
+  padding: 9px 0;
   border-bottom: 1px solid var(--border-subtle);
 }
 
 .shortcut-row:last-child {
   border-bottom: 0;
+}
+
+.shortcut-copy {
+  min-width: 0;
+}
+
+.shortcut-label-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.shortcut-label {
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.35;
+}
+
+.shortcut-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
 }
 
 .shortcut-keys {
@@ -6315,7 +6378,6 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 4px;
-  width: 178px;
   margin: 0;
 }
 
@@ -6346,6 +6408,75 @@
   font-size: 11px;
   line-height: 1.4;
   white-space: nowrap;
+}
+
+.shortcut-key-button {
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.shortcut-key-button:hover {
+  background: rgba(255, 255, 255, 0.09);
+  border-color: var(--text-muted);
+}
+
+.shortcut-key.is-recording {
+  gap: 5px;
+  border-style: dashed;
+  color: var(--text-secondary);
+  background: transparent;
+}
+
+.shortcut-unbound {
+  color: var(--text-muted);
+  font-size: 11px;
+  font-style: italic;
+  padding: 2px 0;
+}
+
+.shortcut-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.shortcut-action-btn {
+  min-height: 26px;
+  padding: 3px 8px;
+  font-size: 11px;
+  gap: 4px;
+}
+
+.shortcut-recording-hint {
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.4;
+  margin-right: 2px;
+}
+
+.shortcut-error {
+  color: var(--danger-text);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.shortcut-row.is-recording {
+  margin-left: -6px;
+  margin-right: -6px;
+  padding-left: 6px;
+  padding-right: 6px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.035);
+}
+
+.shortcut-row.is-changed .shortcut-label {
+  color: var(--text-primary);
+}
+
+.shortcut-fixed-row .shortcut-keys {
+  min-height: 22px;
 }
 
 .shortcut-description {
@@ -6385,14 +6516,8 @@
     max-width: none;
   }
 
-  .shortcut-row {
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 5px;
-  }
-
-  .shortcut-keys {
-    width: auto;
+  .shortcuts-toolbar-actions {
+    flex-wrap: wrap;
   }
 }
 
@@ -8738,6 +8863,9 @@ html[data-resolved-scheme='light'] .button-primary { background: #26241f; border
 html[data-resolved-scheme='light'] .button-primary:hover:not(:disabled) { background: #000000; border-color: #000000; }
 html[data-resolved-scheme='light'] .button-quiet { background: transparent; border-color: transparent; color: var(--text-secondary); }
 html[data-resolved-scheme='light'] .button-quiet:hover:not(:disabled) { background: #efebe5; border-color: #ccc7bc; }
+html[data-resolved-scheme='light'] .shortcut-key { background: #f7f5f0; border-color: #cfcac0; color: #2b2a25; }
+html[data-resolved-scheme='light'] .shortcut-key-button:hover { background: #eae6de; border-color: #a9a499; }
+html[data-resolved-scheme='light'] .shortcut-row.is-recording { background: #f4f1eb; }
 html[data-resolved-scheme='light'] .button-danger { background: #b6493f; border-color: #b6493f; color: #ffffff; }
 html[data-resolved-scheme='light'] .button-danger:hover:not(:disabled) { background: #9d3b32; border-color: #9d3b32; }
 html[data-resolved-scheme='light'] .icon-button:hover,

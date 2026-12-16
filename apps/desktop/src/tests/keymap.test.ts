@@ -1,0 +1,1106 @@
+// T39 editable keybindings: action registry, chord parsing/capture/formatting,
+// reserved + conflict validation, effective keymap merge/override/unbind/reset,
+// dispatch matching, fixed-key helpers and the Settings → Shortcuts display
+// model. Pure functions; no DOM or Tauri required.
+import { describe, expect, it } from 'vitest';
+import {
+  KEYMAP_ACTIONS,
+  KEYMAP_GROUPS,
+  MAX_CHORDS_PER_ACTION,
+  actionIsCustomized,
+  applyKeymapChord,
+  canonicalChord,
+  checkKeymapChord,
+  chordFromEvent,
+  customizedActionCount,
+  defaultBindings,
+  defaultSwallowChords,
+  effectiveKeymap,
+  eventMatchesChords,
+  fixedShortcutLabel,
+  fixedTabIndex,
+  fixedZoomStep,
+  formatChord,
+  formatChords,
+  matchesFixedFindNext,
+  matchesFixedFindPrevious,
+  matchesFixedReloadSwallow,
+  matchesFixedStopTurn,
+  parseChord,
+  resetKeymapAction,
+  resolveKeymapAction,
+  setKeymapActionChord,
+  sanitizeKeymapOverrides,
+  shortcutGroups,
+  shortcutRowCounts,
+  unbindKeymapAction,
+  validateChordForBinding,
+  type KeyEventLike,
+  type KeymapActionId,
+  type KeymapOverrides,
+} from '../lib/keymap';
+
+const ACTION_IDS = KEYMAP_ACTIONS.map((action) => action.id);
+
+const CODE_BY_KEY: Readonly<Record<string, string>> = {
+  '`': 'Backquote',
+  '-': 'Minus',
+  '=': 'Equal',
+  '[': 'BracketLeft',
+  ']': 'BracketRight',
+  '\\': 'Backslash',
+  ';': 'Semicolon',
+  "'": 'Quote',
+  ',': 'Comma',
+  '.': 'Period',
+  '/': 'Slash',
+  arrowup: 'ArrowUp',
+  arrowdown: 'ArrowDown',
+  arrowleft: 'ArrowLeft',
+  arrowright: 'ArrowRight',
+  escape: 'Escape',
+  enter: 'Enter',
+  tab: 'Tab',
+  space: 'Space',
+  backspace: 'Backspace',
+  delete: 'Delete',
+  home: 'Home',
+  end: 'End',
+  pageup: 'PageUp',
+  pagedown: 'PageDown',
+};
+
+const KEY_BY_KEY: Readonly<Record<string, string>> = {
+  arrowup: 'ArrowUp',
+  arrowdown: 'ArrowDown',
+  arrowleft: 'ArrowLeft',
+  arrowright: 'ArrowRight',
+  escape: 'Escape',
+  enter: 'Enter',
+  tab: 'Tab',
+  space: ' ',
+  backspace: 'Backspace',
+  delete: 'Delete',
+  home: 'Home',
+  end: 'End',
+  pageup: 'PageUp',
+  pagedown: 'PageDown',
+};
+
+/** Build a realistic keydown event (with `code`) for a canonical chord. */
+function eventFor(chord: string, isMac: boolean): KeyEventLike {
+  const parsed = parseChord(chord);
+  if (parsed === null) throw new Error(`Cannot build an event for ${chord}`);
+  let key: string;
+  if (parsed.key.length === 1) {
+    key = /[a-z]/.test(parsed.key) && parsed.shift ? parsed.key.toUpperCase() : parsed.key;
+  } else {
+    key = KEY_BY_KEY[parsed.key] ?? parsed.key;
+  }
+  let code: string;
+  if (/^[a-z]$/.test(parsed.key)) code = `Key${parsed.key.toUpperCase()}`;
+  else if (/^[0-9]$/.test(parsed.key)) code = `Digit${parsed.key}`;
+  else if (/^f([1-9]|1[0-2])$/.test(parsed.key)) code = parsed.key.toUpperCase();
+  else code = CODE_BY_KEY[parsed.key] ?? '';
+  return {
+    key,
+    code,
+    ctrlKey: isMac ? parsed.ctrl : parsed.ctrl || parsed.mod,
+    metaKey: isMac ? parsed.meta || parsed.mod : parsed.meta,
+    altKey: parsed.alt,
+    shiftKey: parsed.shift,
+  };
+}
+
+const MAC_KEYS: Record<KeymapActionId, string[]> = {
+  commandPalette: ['⇧⌘P'],
+  searchSessions: ['⇧⌘F'],
+  findInSession: ['⌘F'],
+  quickOpen: ['⌘P'],
+  toggleFiles: ['⌘\\'],
+  toggleReview: ['⌥⌘B', '⇧⌘R'],
+  toggleHome: ['⌘B'],
+  openSettings: ['⌘,'],
+  openProject: ['⌘O', '⇧⌘O'],
+  newSession: ['⌘T', '⌘N'],
+  closeTab: ['⌘W'],
+  reopenClosedTab: ['⇧⌘T'],
+  nextTab: ['⌃Tab'],
+  prevTab: ['⌃⇧Tab'],
+  toggleSidebar: ['⇧⌘B'],
+  previousSession: ['⌥↑'],
+  nextSession: ['⌥↓'],
+  renameSession: ['⌃R'],
+  toggleAutoAccept: ['⇧⌘A'],
+  pickModel: ['⌘K', "⌘'"],
+  cycleVariant: ['⇧⌘D'],
+  toggleMode: ['⌘.', '⇧⌘.'],
+  toggleTerminal: ['⌘J'],
+};
+
+const OTHER_KEYS: Record<KeymapActionId, string[]> = {
+  commandPalette: ['Ctrl+Shift+P'],
+  searchSessions: ['Ctrl+Shift+F'],
+  findInSession: ['Ctrl+F'],
+  quickOpen: ['Ctrl+P'],
+  toggleFiles: ['Ctrl+\\'],
+  toggleReview: ['Ctrl+Shift+R'],
+  toggleHome: ['Ctrl+B'],
+  openSettings: ['Ctrl+,'],
+  openProject: ['Ctrl+O', 'Ctrl+Shift+O'],
+  newSession: ['Ctrl+T', 'Ctrl+N'],
+  closeTab: ['Ctrl+W'],
+  reopenClosedTab: ['Ctrl+Shift+T'],
+  nextTab: ['Ctrl+Tab'],
+  prevTab: ['Ctrl+Shift+Tab'],
+  toggleSidebar: ['Ctrl+Shift+B'],
+  previousSession: ['Alt+↑'],
+  nextSession: ['Alt+↓'],
+  renameSession: ['Ctrl+R'],
+  toggleAutoAccept: ['Ctrl+Shift+A'],
+  pickModel: ['Ctrl+K', "Ctrl+'"],
+  cycleVariant: ['Ctrl+Shift+D'],
+  toggleMode: ['Ctrl+.', 'Ctrl+Shift+.'],
+  toggleTerminal: ['Ctrl+J'],
+};
+
+describe('action registry', () => {
+  it('covers the real everyday actions, in groups, with unique ids and ≤2 canonical defaults', () => {
+    expect(new Set(ACTION_IDS).size).toBe(ACTION_IDS.length);
+    // at least the core everyday set from the task card is editable
+    for (const id of [
+      'commandPalette',
+      'pickModel',
+      'toggleHome',
+      'searchSessions',
+      'newSession',
+      'openProject',
+      'openSettings',
+      'findInSession',
+      'quickOpen',
+      'toggleFiles',
+      'toggleReview',
+      'toggleTerminal',
+      'toggleSidebar',
+      'nextTab',
+      'prevTab',
+      'closeTab',
+      'reopenClosedTab',
+      'cycleVariant',
+      'toggleMode',
+      'toggleAutoAccept',
+      'previousSession',
+      'nextSession',
+      'renameSession',
+    ] as KeymapActionId[]) {
+      expect(ACTION_IDS).toContain(id);
+    }
+    expect(ACTION_IDS).toHaveLength(23);
+    expect(KEYMAP_GROUPS.map((group) => group.title)).toEqual([
+      'General',
+      'Tabs',
+      'Sessions',
+      'Composer',
+      'Models',
+      'Terminal',
+    ]);
+    const groupIds = new Set(KEYMAP_GROUPS.map((group) => group.id));
+    for (const action of KEYMAP_ACTIONS) {
+      expect(groupIds.has(action.group), action.id).toBe(true);
+      expect(action.label.trim().length, action.id).toBeGreaterThan(0);
+      expect(action.description.trim().length, action.id).toBeGreaterThan(0);
+      for (const isMac of [true, false]) {
+        const defaults = action.defaults[isMac ? 'mac' : 'other'];
+        expect(defaults.length, `${action.id}/${isMac}`).toBeGreaterThanOrEqual(1);
+        expect(defaults.length, `${action.id}/${isMac}`).toBeLessThanOrEqual(MAX_CHORDS_PER_ACTION);
+        for (const raw of defaults) {
+          expect(validateChordForBinding(raw, isMac), `${action.id} ${raw}`).toBeNull();
+          expect(canonicalChord(raw, isMac), `${action.id} ${raw}`).not.toBeNull();
+        }
+      }
+    }
+  });
+
+  it('has conflict-free platform defaults that resolve to their own action and never hit fixed keys', () => {
+    for (const isMac of [true, false]) {
+      const map = effectiveKeymap({}, isMac);
+      const seen = new Map<string, KeymapActionId>();
+      for (const action of KEYMAP_ACTIONS) {
+        const chords = map.bindings[action.id];
+        expect(chords.length, action.id).toBeGreaterThanOrEqual(1);
+        for (const chord of chords) {
+          expect(seen.has(chord), `${chord} duplicated by ${seen.get(chord)} and ${action.id}`).toBe(
+            false,
+          );
+          seen.set(chord, action.id);
+          expect(map.byChord[chord]).toBe(action.id);
+          // No editable default collides with a hardcoded fixed key.
+          const event = eventFor(chord, isMac);
+          expect(fixedTabIndex(event, isMac), `${chord} tab`).toBeNull();
+          expect(fixedZoomStep(event, isMac), `${chord} zoom`).toBeNull();
+          expect(matchesFixedStopTurn(event, isMac), `${chord} stop`).toBe(false);
+          expect(matchesFixedReloadSwallow(event, isMac), `${chord} reload`).toBe(false);
+          expect(matchesFixedFindNext(event, isMac), `${chord} find`).toBe(false);
+          expect(matchesFixedFindPrevious(event, isMac), `${chord} find prev`).toBe(false);
+        }
+      }
+      // Fixed find-by-chord keys themselves are reserved and never editable.
+      expect(seen.has('Mod+G')).toBe(false);
+      expect(seen.has('Mod+Shift+G')).toBe(false);
+      if (isMac) expect(seen.has('Ctrl+G')).toBe(false);
+    }
+  });
+});
+
+describe('chord parsing and formatting', () => {
+  it('parses modifiers, aliases, shifted symbols and named keys leniently', () => {
+    expect(parseChord('Mod+Shift+P')).toEqual({
+      mod: true,
+      ctrl: false,
+      alt: false,
+      shift: true,
+      meta: false,
+      key: 'p',
+    });
+    expect(parseChord('mod+shift+p')).toMatchObject({ mod: true, shift: true, key: 'p' });
+    expect(parseChord('Cmd+Shift+P')).toMatchObject({ meta: true, shift: true, key: 'p' });
+    expect(parseChord('option+cmd+b')).toMatchObject({ alt: true, meta: true, key: 'b' });
+    expect(parseChord('Ctrl+Shift+Tab')).toMatchObject({ ctrl: true, shift: true, key: 'tab' });
+    expect(parseChord('Alt+ArrowUp')).toMatchObject({ alt: true, key: 'arrowup' });
+    expect(parseChord('Alt+↑')).toMatchObject({ alt: true, key: 'arrowup' });
+    expect(parseChord('f5')).toMatchObject({ key: 'f5' });
+    // Shifted symbols fold into Shift + base key.
+    expect(parseChord('Mod+?')).toMatchObject({ mod: true, shift: true, key: '/' });
+    expect(parseChord('Mod++')).toMatchObject({ mod: true, shift: true, key: '=' });
+    expect(parseChord('Mod+Shift+1')).toMatchObject({ mod: true, shift: true, key: '1' });
+    expect(parseChord('  Mod + Shift + P  ')).toMatchObject({ mod: true, shift: true, key: 'p' });
+    expect(parseChord('Mod+\\')).toMatchObject({ mod: true, key: '\\' });
+    expect(parseChord("Mod+'")).toMatchObject({ mod: true, key: "'" });
+    expect(parseChord('Mod+,')).toMatchObject({ mod: true, key: ',' });
+  });
+
+  it('rejects malformed, unknown or duplicated-modifier syntax', () => {
+    for (const raw of ['', '   ', 'Mod+', 'Mod+Shift', 'Hyper+P', 'Mod+NotAKey', 'F13', 'Mod+Mod+P', 'Ctrl+Ctrl+P']) {
+      expect(parseChord(raw), raw).toBeNull();
+    }
+    // Platform-aware duplicate physical modifier: Mod is Meta on mac, Ctrl elsewhere.
+    expect(canonicalChord('Mod+Meta+P', true)).toBeNull();
+    expect(canonicalChord('Mod+Ctrl+P', false)).toBeNull();
+    expect(canonicalChord('Mod+Ctrl+P', true)).toBe('Mod+Ctrl+P');
+    expect(canonicalChord('Mod+Meta+P', false)).toBe('Mod+Meta+P');
+  });
+
+  it('canonicalizes platform-aware chords for storage and matching', () => {
+    expect(canonicalChord('mod+shift+p', true)).toBe('Mod+Shift+P');
+    expect(canonicalChord('Cmd+Shift+P', true)).toBe('Mod+Shift+P');
+    expect(canonicalChord('ctrl+r', true)).toBe('Ctrl+R');
+    // Non-mac Ctrl is the primary modifier → stored as Mod; formatting keeps Ctrl.
+    expect(canonicalChord('ctrl+r', false)).toBe('Mod+R');
+    expect(canonicalChord('mod+shift+tab', false)).toBe('Mod+Shift+Tab');
+    expect(canonicalChord('alt+mod+b', true)).toBe('Mod+Alt+B');
+    expect(canonicalChord('Mod+Alt+B', true)).toBe('Mod+Alt+B');
+    expect(canonicalChord('mod+shift+=', false)).toBe('Mod+Shift+=');
+    expect(canonicalChord('Mod+Shift+.', true)).toBe('Mod+Shift+.');
+    expect(canonicalChord('Mod+?', true)).toBe('Mod+Shift+/');
+    expect(canonicalChord('Mod++', true)).toBe('Mod+Shift+=');
+    expect(canonicalChord('Mod+Shift++', true)).toBe('Mod+Shift+=');
+    expect(canonicalChord('Alt+↑', true)).toBe('Alt+ArrowUp');
+    expect(canonicalChord('Shift+1', true)).toBe('Shift+1');
+    expect(canonicalChord('Mod+ArrowUp', true)).toBe('Mod+ArrowUp');
+    expect(canonicalChord('', true)).toBeNull();
+  });
+
+  it('formats compact macOS glyphs and Ctrl/Alt chords elsewhere', () => {
+    expect(formatChord('Mod+Shift+P', true)).toBe('⇧⌘P');
+    expect(formatChord('Mod+Shift+P', false)).toBe('Ctrl+Shift+P');
+    expect(formatChord('Mod+Alt+B', true)).toBe('⌥⌘B');
+    expect(formatChord('Mod+Alt+B', false)).toBe('Ctrl+Alt+B');
+    // ⌃ on mac, Ctrl elsewhere — the rename chord is Control on every platform.
+    expect(formatChord('Ctrl+R', true)).toBe('⌃R');
+    expect(formatChord('Ctrl+R', false)).toBe('Ctrl+R');
+    expect(formatChord('Mod+R', false)).toBe('Ctrl+R');
+    expect(formatChord('Mod+R', true)).toBe('⌘R');
+    expect(formatChord('Ctrl+Tab', true)).toBe('⌃Tab');
+    expect(formatChord('Ctrl+Shift+Tab', false)).toBe('Ctrl+Shift+Tab');
+    expect(formatChord('Alt+ArrowUp', true)).toBe('⌥↑');
+    expect(formatChord('Alt+ArrowDown', false)).toBe('Alt+↓');
+    expect(formatChord('Mod+\\', true)).toBe('⌘\\');
+    expect(formatChord('Mod+\\', false)).toBe('Ctrl+\\');
+    expect(formatChord('Mod+,', true)).toBe('⌘,');
+    expect(formatChord('Mod+.', true)).toBe('⌘.');
+    expect(formatChord('Mod+Shift+.', true)).toBe('⇧⌘.');
+    expect(formatChord('Mod+Shift+=', true)).toBe('⇧⌘=');
+    expect(formatChord('Mod+Shift+=', false)).toBe('Ctrl+Shift+=');
+    expect(formatChord("Mod+'", true)).toBe("⌘'");
+    expect(formatChord('Alt+Shift+P', true)).toBe('⌥⇧P');
+    expect(formatChord('Alt+Shift+P', false)).toBe('Alt+Shift+P');
+    expect(formatChord('F5', true)).toBe('F5');
+    expect(formatChord('Escape', true)).toBe('Esc');
+    expect(formatChord('Mod+Ctrl+P', true)).toBe('⌃⌘P');
+    expect(formatChords(['Mod+K', 'Mod+Shift+P'], true)).toEqual(['⌘K', '⇧⌘P']);
+    // Unparseable input is returned untouched so display never throws.
+    expect(formatChord('not-a-chord', true)).toBe('not-a-chord');
+  });
+});
+
+describe('capturing keydown events', () => {
+  it('captures platform-aware chords from real keydown events (code preferred)', () => {
+    // Cmd+Shift+P on macOS, Ctrl+Shift+P elsewhere.
+    expect(
+      chordFromEvent({ key: 'P', code: 'KeyP', metaKey: true, shiftKey: true }, true),
+    ).toBe('Mod+Shift+P');
+    expect(
+      chordFromEvent({ key: 'P', code: 'KeyP', ctrlKey: true, shiftKey: true }, false),
+    ).toBe('Mod+Shift+P');
+    // Option+Shift+P on macOS yields '∏' as event.key; event.code still captures P.
+    expect(
+      chordFromEvent({ key: '∏', code: 'KeyP', altKey: true, shiftKey: true }, true),
+    ).toBe('Alt+Shift+P');
+    // On macOS explicit Control is Ctrl; Meta is Mod.
+    expect(chordFromEvent({ key: 'r', code: 'KeyR', ctrlKey: true }, true)).toBe('Ctrl+R');
+    expect(chordFromEvent({ key: 'r', code: 'KeyR', metaKey: true }, true)).toBe('Mod+R');
+    // On other platforms Ctrl is Mod and Meta is explicit Meta.
+    expect(chordFromEvent({ key: 'r', code: 'KeyR', ctrlKey: true }, false)).toBe('Mod+R');
+    expect(chordFromEvent({ key: 'r', code: 'KeyR', metaKey: true }, false)).toBe('Meta+R');
+    expect(
+      chordFromEvent({ key: 'ArrowUp', code: 'ArrowUp', altKey: true }, true),
+    ).toBe('Alt+ArrowUp');
+    expect(chordFromEvent({ key: 'Tab', code: 'Tab', ctrlKey: true }, true)).toBe('Ctrl+Tab');
+    expect(chordFromEvent({ key: 'Tab', code: 'Tab', ctrlKey: true }, false)).toBe('Mod+Tab');
+    expect(chordFromEvent({ key: '\\', code: 'Backslash', metaKey: true }, true)).toBe('Mod+\\');
+    expect(chordFromEvent({ key: ',', code: 'Comma', metaKey: true }, true)).toBe('Mod+,');
+  });
+
+  it('handles shifted digits/symbols, modifier-only presses, IME and fallbacks without event.code', () => {
+    // Shift+1 is '!' with shiftKey; stored as Shift+1.
+    expect(chordFromEvent({ key: '!', code: 'Digit1', shiftKey: true }, true)).toBe('Shift+1');
+    expect(chordFromEvent({ key: '?', shiftKey: true }, true)).toBe('Shift+/');
+    expect(chordFromEvent({ key: 'P', shiftKey: true }, true)).toBe('Shift+P');
+    expect(chordFromEvent({ key: 'P', shiftKey: true }, false)).toBe('Shift+P');
+    expect(chordFromEvent({ key: '?', shiftKey: true, ctrlKey: true }, false)).toBe(
+      'Mod+Shift+/',
+    );
+    // Pure modifiers are not chords (keep recording / ignore).
+    for (const key of ['Shift', 'Control', 'Alt', 'Meta', 'CapsLock']) {
+      expect(chordFromEvent({ key }, true), key).toBeNull();
+    }
+    // IME composition events never resolve to shortcuts.
+    expect(chordFromEvent({ key: 'Process', isComposing: true }, true)).toBeNull();
+    expect(chordFromEvent({ key: 'p', code: 'KeyP', metaKey: true, keyCode: 229 }, true)).toBeNull();
+    // Unidentifiable keys return null instead of guessing.
+    expect(chordFromEvent({ key: 'Dead' }, true)).toBeNull();
+    expect(chordFromEvent({ key: 'F13' }, true)).toBeNull();
+    expect(chordFromEvent({ key: 'Escape', code: 'Escape' }, true)).toBe('Escape');
+  });
+});
+
+describe('binding validation and reserved fixed keys', () => {
+  it('rejects modifier-less printable keys and bare navigation keys, but allows F-keys', () => {
+    for (const raw of ['p', 'P', '1', '?', 'Shift+P', 'Shift+1', 'Tab', 'ArrowUp', 'Enter', 'Space']) {
+      const message = validateChordForBinding(raw, true);
+      expect(message, raw).not.toBeNull();
+      expect(message, raw).toMatch(/modifier/);
+    }
+    expect(validateChordForBinding('p', false)).toMatch(/Ctrl or Alt/);
+    expect(validateChordForBinding('p', false)).not.toMatch(/⌘/);
+    // F1–F12 work with or without modifiers.
+    for (const raw of ['F1', 'F12', 'Shift+F5', 'Alt+F3', 'Mod+Shift+F8']) {
+      expect(validateChordForBinding(raw, true), raw).toBeNull();
+    }
+    for (const raw of ['F13', 'garbage', 'Mod+', 'Mod+Meta+P', 'Mod+Ctrl+P']) {
+      expect(validateChordForBinding(raw, raw === 'Mod+Ctrl+P' ? false : true), raw).not.toBeNull();
+    }
+    // A normal modifier chord is valid.
+    expect(validateChordForBinding('Mod+Shift+P', true)).toBeNull();
+    expect(validateChordForBinding('Alt+Shift+P', false)).toBeNull();
+    expect(validateChordForBinding('Mod+Shift+0', true)).toBeNull();
+    expect(validateChordForBinding('Shift+Mod+0', true)).toBeNull();
+  });
+
+  it('reserves Esc, system chords, fixed global keys and composer keys', () => {
+    const macReserved = [
+      'Mod+Q',
+      'Mod+H',
+      'Mod+M',
+      'Mod+Tab',
+      'Meta+Tab',
+      'Alt+Tab',
+      'Mod+R',
+      'Mod+Ctrl+R',
+      'Mod+G',
+      'Mod+Shift+G',
+      'Ctrl+G',
+      'Ctrl+Shift+G',
+      'Mod+=',
+      'Mod+Shift+=',
+      'Mod+-',
+      'Mod+Shift+-',
+      'Mod+0',
+      'Mod+1',
+      'Mod+9',
+      'Mod+Enter',
+      'Alt+Enter',
+    ];
+    for (const raw of macReserved) {
+      const message = validateChordForBinding(raw, true);
+      expect(message, `mac ${raw}`).not.toBeNull();
+      expect(message, `mac ${raw}`).toMatch(/reserved/);
+    }
+    const otherReserved = [
+      'Ctrl+Q',
+      'Ctrl+H',
+      'Ctrl+M',
+      'Meta+Tab',
+      'Alt+Tab',
+      'Alt+F4',
+      'Ctrl+G',
+      'Mod+G',
+      'Mod+Shift+G',
+      'Ctrl+=',
+      'Ctrl+Shift+=',
+      'Ctrl+-',
+      'Ctrl+0',
+      'Ctrl+1',
+      'Ctrl+9',
+      'Ctrl+Enter',
+      'Alt+Enter',
+    ];
+    for (const raw of otherReserved) {
+      const message = validateChordForBinding(raw, false);
+      expect(message, `other ${raw}`).not.toBeNull();
+      expect(message, `other ${raw}`).toMatch(/reserved/);
+    }
+    // Esc is always reserved, with or without extra modifiers.
+    for (const raw of ['Escape', 'Shift+Escape', 'Alt+Escape', 'Mod+Escape']) {
+      expect(validateChordForBinding(raw, true), raw).toMatch(/Esc is reserved/);
+    }
+    // Chords that must remain bindable on each platform.
+    expect(validateChordForBinding('Mod+Tab', false)).toBeNull(); // nextTab default
+    expect(validateChordForBinding('Ctrl+Tab', false)).toBeNull(); // nextTab default
+    expect(validateChordForBinding('Mod+R', false)).toBeNull(); // rename default
+    expect(validateChordForBinding('Ctrl+R', true)).toBeNull(); // rename default
+    expect(validateChordForBinding('Mod+Shift+R', true)).toBeNull(); // review default
+    expect(validateChordForBinding('Mod+Alt+B', true)).toBeNull(); // review default
+    expect(validateChordForBinding('Ctrl+Shift+G', false)).toMatch(/reserved/); // find previous
+    expect(validateChordForBinding('Ctrl+Shift+G', true)).toMatch(/reserved/); // legacy find prev
+    expect(validateChordForBinding('Alt+Shift+P', true)).toBeNull();
+    // Reserved messages name the fixed action for conflicts.
+    expect(validateChordForBinding('Mod+Q', true)).toContain('⌘Q');
+    expect(validateChordForBinding('Mod+G', true)).toContain('find next');
+    expect(validateChordForBinding('Mod+1', true)).toContain('tab 1–9');
+    expect(validateChordForBinding('Mod+=', true)).toContain('zoom');
+  });
+});
+
+describe('conflict detection and editing helpers', () => {
+  it('refuses conflicts with another action and names it', () => {
+    // ⌘B is Home's default → palette cannot take it.
+    const conflict = checkKeymapChord('Mod+B', 'commandPalette', 0, {}, true);
+    expect(conflict).toMatchObject({ kind: 'conflict', actionId: 'toggleHome', chord: 'Mod+B' });
+    expect(conflict?.message).toContain('Home');
+    expect(conflict?.message).toContain('⌘B');
+    // Conflicts check every chord of the other action, including second chords.
+    const second = checkKeymapChord('Mod+Shift+O', 'commandPalette', null, {}, true);
+    expect(second).toMatchObject({ kind: 'conflict', actionId: 'openProject' });
+    expect(second?.message).toContain('Open project');
+    // Non-mac names/actions use Ctrl spellings and the same detection.
+    const win = checkKeymapChord('Mod+B', 'commandPalette', 0, {}, false);
+    expect(win).toMatchObject({ kind: 'conflict', actionId: 'toggleHome' });
+    expect(win?.message).toContain('Ctrl+B');
+    // Same action duplicate (adding an existing chord) is refused too.
+    const duplicate = checkKeymapChord('Mod+Shift+P', 'commandPalette', null, {}, true);
+    expect(duplicate).toMatchObject({ kind: 'conflict', actionId: 'commandPalette' });
+    expect(duplicate?.message).toContain('Command palette');
+    // Replacing a slot with the exact same chord is allowed (no-op).
+    expect(checkKeymapChord('Mod+Shift+P', 'commandPalette', 0, {}, true)).toBeNull();
+  });
+
+  it('refuses reserved and invalid chords with the right issue kind', () => {
+    const reserved = checkKeymapChord('Mod+Q', 'commandPalette', 0, {}, true);
+    expect(reserved?.kind).toBe('reserved');
+    expect(reserved?.message).toMatch(/reserved/);
+    const stop = checkKeymapChord('Ctrl+G', 'commandPalette', 0, {}, true);
+    expect(stop?.kind).toBe('reserved');
+    expect(stop?.message).toContain('Ctrl+G');
+    const invalid = checkKeymapChord('p', 'commandPalette', 0, {}, true);
+    expect(invalid?.kind).toBe('invalid');
+    expect(invalid?.message).toMatch(/modifier/);
+    const esc = checkKeymapChord('Escape', 'commandPalette', 0, {}, true);
+    expect(esc?.kind).toBe('reserved');
+  });
+
+  it('enforces the two-chord limit and respects freed/unbound chords', () => {
+    const full = checkKeymapChord('Mod+Alt+N', 'newSession', null, {}, true);
+    expect(full?.kind).toBe('limit');
+    expect(full?.message).toContain('New session');
+    expect(checkKeymapChord('Mod+Alt+N', 'newSession', 1, {}, true)).toBeNull();
+
+    // After unbinding Home, its old ⌘B chord is free for the palette.
+    expect(checkKeymapChord('Mod+B', 'commandPalette', 0, { toggleHome: [] }, true)).toBeNull();
+    const applied = applyKeymapChord({ toggleHome: [] }, 'commandPalette', 'Mod+B', 0, true);
+    expect(applied.ok).toBe(true);
+    if (applied.ok) {
+      expect(applied.overrides).toEqual({ toggleHome: [], commandPalette: ['Mod+B'] });
+    }
+    // But without unbinding Home the same edit is still refused.
+    expect(applyKeymapChord({}, 'commandPalette', 'Mod+B', 0, true).ok).toBe(false);
+  });
+
+  it('applies replace/add edits, drops no-op overrides and resets per action', () => {
+    // Replace the first (only) palette chord.
+    const replaced = applyKeymapChord({}, 'commandPalette', 'Mod+Alt+P', 0, true);
+    expect(replaced).toEqual({
+      ok: true,
+      overrides: { commandPalette: ['Mod+Alt+P'] },
+    });
+    // Add a second chord (up to 2).
+    const added = applyKeymapChord({}, 'commandPalette', 'Mod+Alt+P', null, true);
+    expect(added).toEqual({
+      ok: true,
+      overrides: { commandPalette: ['Mod+Shift+P', 'Mod+Alt+P'] },
+    });
+    if (added.ok) {
+      const third = applyKeymapChord(added.overrides, 'commandPalette', 'Mod+Alt+O', null, true);
+      expect(third.ok).toBe(false);
+      if (!third.ok) expect(third.issue.kind).toBe('limit');
+    }
+    // Recording the default back removes the override entirely.
+    const back = applyKeymapChord(
+      { commandPalette: ['Mod+Alt+P'] },
+      'commandPalette',
+      'Mod+Shift+P',
+      0,
+      true,
+    );
+    expect(back).toEqual({ ok: true, overrides: {} });
+    // Replacing the second chord keeps the first.
+    const secondSlot = applyKeymapChord(
+      {},
+      'newSession',
+      'Mod+Alt+N',
+      1,
+      true,
+    );
+    expect(secondSlot).toEqual({
+      ok: true,
+      overrides: { newSession: ['Mod+T', 'Mod+Alt+N'] },
+    });
+    // A rejected edit returns the issue and does not mutate the input map.
+    const before: KeymapOverrides = { toggleHome: [] };
+    const rejected = applyKeymapChord(before, 'commandPalette', 'Mod+Q', 0, true);
+    expect(rejected.ok).toBe(false);
+    expect(before).toEqual({ toggleHome: [] });
+  });
+
+  it('Edit (replace-all) replaces every chord of a multi-chord action with one chord', () => {
+    // newSession defaults to [⌘T, ⌘N]; Edit with ⌥⇧N drops both defaults.
+    const edited = setKeymapActionChord({}, 'newSession', 'Alt+Shift+N', true);
+    expect(edited).toEqual({ ok: true, overrides: { newSession: ['Alt+Shift+N'] } });
+    if (edited.ok) {
+      const map = effectiveKeymap(edited.overrides, true);
+      expect(map.bindings.newSession).toEqual(['Alt+Shift+N']);
+      expect(resolveKeymapAction(eventFor('Mod+T', true), map, true)).toBeNull();
+      expect(resolveKeymapAction(eventFor('Mod+N', true), map, true)).toBeNull();
+      expect(resolveKeymapAction(eventFor('Alt+Shift+N', true), map, true)).toBe('newSession');
+    }
+    // Existing own chords are ignored for conflict detection, so re-recording
+    // an existing chord is allowed and collapses the list to it.
+    const collapsed = setKeymapActionChord(
+      { newSession: ['Mod+T', 'Mod+Alt+N'] },
+      'newSession',
+      'Mod+Alt+N',
+      true,
+    );
+    expect(collapsed).toEqual({ ok: true, overrides: { newSession: ['Mod+Alt+N'] } });
+    // Conflicts with *other* actions are still refused and named.
+    const conflict = setKeymapActionChord({}, 'pickModel', 'Mod+B', true);
+    expect(conflict.ok).toBe(false);
+    if (!conflict.ok) {
+      expect(conflict.issue.kind).toBe('conflict');
+      expect(conflict.issue.actionId).toBe('toggleHome');
+      expect(conflict.issue.message).toContain('Home');
+    }
+    // Reserved/invalid chords are refused as usual.
+    expect(setKeymapActionChord({}, 'pickModel', 'Mod+Q', true).ok).toBe(false);
+    expect(setKeymapActionChord({}, 'pickModel', 'p', true).ok).toBe(false);
+    // Recording the single default chord back drops the override.
+    expect(
+      setKeymapActionChord({ commandPalette: ['Mod+Alt+P'] }, 'commandPalette', 'Mod+Shift+P', true),
+    ).toEqual({ ok: true, overrides: {} });
+    // For a two-default action, recording just one of its defaults keeps an
+    // override with that single chord (it no longer equals the default pair).
+    expect(setKeymapActionChord({ pickModel: ['Mod+Alt+P'] }, 'pickModel', 'Mod+K', true)).toEqual({
+      ok: true,
+      overrides: { pickModel: ['Mod+K'] },
+    });
+    // A moved-away chord can be claimed with replace-all too.
+    expect(
+      setKeymapActionChord({ toggleHome: [] }, 'commandPalette', 'Mod+B', true),
+    ).toEqual({ ok: true, overrides: { toggleHome: [], commandPalette: ['Mod+B'] } });
+  });
+
+  it('unbinds, resets and counts customization per platform', () => {
+    const unbound = unbindKeymapAction({}, 'commandPalette');
+    expect(unbound).toEqual({ commandPalette: [] });
+    expect(actionIsCustomized(unbound, 'commandPalette', true)).toBe(true);
+    expect(actionIsCustomized(unbound, 'toggleHome', true)).toBe(false);
+    expect(customizedActionCount(unbound, true)).toBe(1);
+
+    const reset = resetKeymapAction(unbound, 'commandPalette');
+    expect(reset).toEqual({});
+    expect(customizedActionCount(reset, true)).toBe(0);
+    // Resetting an absent override is a no-op that returns the same object.
+    expect(resetKeymapAction(reset, 'commandPalette')).toBe(reset);
+
+    // Effective bindings equal to defaults count as not customized.
+    expect(actionIsCustomized({ commandPalette: ['Mod+Shift+P'] }, 'commandPalette', true)).toBe(
+      false,
+    );
+    expect(
+      customizedActionCount({ commandPalette: ['Mod+Alt+P'], toggleHome: [] }, true),
+    ).toBe(2);
+    // Same overrides on the other platform: Ctrl+R default etc. still match.
+    expect(customizedActionCount({ commandPalette: ['Mod+Alt+P'], toggleHome: [] }, false)).toBe(2);
+  });
+});
+
+describe('effective keymap: overrides, defaults and corruption fallback', () => {
+  it('starts from exact platform defaults', () => {
+    const mac = effectiveKeymap({}, true);
+    const other = effectiveKeymap({}, false);
+    expect(mac.bindings.commandPalette).toEqual(['Mod+Shift+P']);
+    expect(mac.bindings.newSession).toEqual(['Mod+T', 'Mod+N']);
+    expect(mac.bindings.toggleReview).toEqual(['Mod+Alt+B', 'Mod+Shift+R']);
+    expect(other.bindings.toggleReview).toEqual(['Mod+Shift+R']);
+    expect(mac.bindings.renameSession).toEqual(['Ctrl+R']);
+    // On non-mac Ctrl is canonicalized to Mod (still displayed as Ctrl+R).
+    expect(other.bindings.renameSession).toEqual(['Mod+R']);
+    expect(other.bindings.nextTab).toEqual(['Mod+Tab']);
+    expect(other.bindings.prevTab).toEqual(['Mod+Shift+Tab']);
+    expect(mac.bindings.nextTab).toEqual(['Ctrl+Tab']);
+    expect(formatChord(other.bindings.renameSession[0], false)).toBe('Ctrl+R');
+  });
+
+  it('genuinely replaces the default: old chord no longer resolves after rebind or unbind', () => {
+    const rebind = effectiveKeymap({ commandPalette: ['Mod+Alt+P'] }, true);
+    expect(rebind.bindings.commandPalette).toEqual(['Mod+Alt+P']);
+    expect(rebind.byChord['Mod+Alt+P']).toBe('commandPalette');
+    expect(rebind.byChord['Mod+Shift+P']).toBeUndefined();
+    expect(resolveKeymapAction(eventFor('Mod+Shift+P', true), rebind, true)).toBeNull();
+    expect(resolveKeymapAction(eventFor('Mod+Alt+P', true), rebind, true)).toBe('commandPalette');
+
+    const unbound = effectiveKeymap({ commandPalette: [] }, true);
+    expect(unbound.bindings.commandPalette).toEqual([]);
+    expect(resolveKeymapAction(eventFor('Mod+Shift+P', true), unbound, true)).toBeNull();
+    expect(resolveKeymapAction(eventFor('Mod+Alt+P', true), unbound, true)).toBeNull();
+    // The old default is still one App swallows (so it can never print/find).
+    expect(defaultSwallowChords(true).has('Mod+Shift+P')).toBe(true);
+  });
+
+  it('applies overrides per platform without changing the other platform defaults', () => {
+    const other = effectiveKeymap({ commandPalette: ['Mod+Alt+P'] }, false);
+    expect(other.bindings.commandPalette).toEqual(['Mod+Alt+P']);
+    expect(formatChord(other.bindings.commandPalette[0], false)).toBe('Ctrl+Alt+P');
+    // Non-mac defaults for untouched actions are unchanged.
+    expect(other.bindings.toggleReview).toEqual(['Mod+Shift+R']);
+    expect(other.bindings.renameSession).toEqual(['Mod+R']);
+    // Mac defaults for untouched actions are unchanged too.
+    const mac = effectiveKeymap({ commandPalette: ['Mod+Alt+P'] }, true);
+    expect(mac.bindings.toggleReview).toEqual(['Mod+Alt+B', 'Mod+Shift+R']);
+    expect(mac.bindings.renameSession).toEqual(['Ctrl+R']);
+    // Changing ⌘K on mac doesn't affect the non-mac default Ctrl+K.
+    const modelMac = effectiveKeymap({ pickModel: ['Mod+Alt+M'] }, true);
+    expect(modelMac.bindings.pickModel).toEqual(['Mod+Alt+M']);
+    expect(effectiveKeymap({}, false).bindings.pickModel).toEqual(['Mod+K', "Mod+'"]);
+  });
+
+  it('ignores malformed, reserved, duplicate, over-long and unknown overrides per action', () => {
+    const cases: unknown[] = [
+      ['garbage'],
+      ['p'],
+      ['Mod+Q'],
+      ['Ctrl+G'],
+      ['Mod+Shift+P', 'Mod+Shift+P'],
+      ['Mod+Shift+P', 'Mod+Alt+P', 'Mod+Alt+O'],
+      'Mod+Alt+P',
+      [42],
+      [['Mod+Alt+P']],
+    ];
+    for (const value of cases) {
+      const map = effectiveKeymap(
+        { commandPalette: value } as unknown as KeymapOverrides,
+        true,
+      );
+      expect(map.bindings.commandPalette, JSON.stringify(value)).toEqual(['Mod+Shift+P']);
+    }
+    const unknown = effectiveKeymap(
+      { notAnAction: ['Mod+Alt+X'] } as unknown as KeymapOverrides,
+      true,
+    );
+    expect(unknown.bindings).toEqual(effectiveKeymap({}, true).bindings);
+    // Unbind [] is valid and meaningful.
+    expect(effectiveKeymap({ commandPalette: [] }, true).bindings.commandPalette).toEqual([]);
+    // A valid override next to a broken one survives.
+    const mixed = effectiveKeymap(
+      { commandPalette: ['Mod+Alt+P'], quickOpen: ['Mod+Q'] },
+      true,
+    );
+    expect(mixed.bindings.commandPalette).toEqual(['Mod+Alt+P']);
+    expect(mixed.bindings.quickOpen).toEqual(['Mod+P']);
+  });
+
+  it('drops stored overrides that conflict with another action, unless that action moved/unbound', () => {
+    // Palette moved onto Home's default → ignored (defaults win).
+    const collision = effectiveKeymap({ commandPalette: ['Mod+B'] }, true);
+    expect(collision.bindings.commandPalette).toEqual(['Mod+Shift+P']);
+    expect(collision.bindings.toggleHome).toEqual(['Mod+B']);
+    expect(collision.byChord['Mod+B']).toBe('toggleHome');
+
+    // Home unbound first → palette may take its old chord.
+    const freed = effectiveKeymap({ toggleHome: [], commandPalette: ['Mod+B'] }, true);
+    expect(freed.bindings.toggleHome).toEqual([]);
+    expect(freed.bindings.commandPalette).toEqual(['Mod+B']);
+    expect(freed.byChord['Mod+B']).toBe('commandPalette');
+
+    // Two actions claiming the same chord: one falls back to defaults, the
+    // effective keymap stays conflict-free (each chord maps to one action).
+    const two = effectiveKeymap(
+      { commandPalette: ['Mod+Alt+P'], searchSessions: ['Mod+Alt+P'] },
+      true,
+    );
+    const owners = Object.entries(two.byChord).filter(([chord]) => chord === 'Mod+Alt+P');
+    expect(owners).toHaveLength(1);
+    const effectiveChords = Object.values(two.bindings).flat();
+    expect(new Set(effectiveChords).size).toBe(effectiveChords.length);
+
+    // A rebind that only conflicts with another action's *override* is allowed
+    // when that other action moved away from the chord.
+    const moved = effectiveKeymap(
+      { commandPalette: ['Mod+Alt+P'], toggleHome: ['Mod+Shift+P'] },
+      true,
+    );
+    expect(moved.bindings.commandPalette).toEqual(['Mod+Alt+P']);
+    expect(moved.bindings.toggleHome).toEqual(['Mod+Shift+P']);
+    expect(resolveKeymapAction(eventFor('Mod+Shift+P', true), moved, true)).toBe('toggleHome');
+    expect(resolveKeymapAction(eventFor('Mod+B', true), moved, true)).toBeNull();
+  });
+
+  it('resolves events to actions (including non-mod and multi-chord bindings) and ignores IME', () => {
+    const mac = effectiveKeymap({}, true);
+    expect(resolveKeymapAction(eventFor('Mod+Shift+P', true), mac, true)).toBe('commandPalette');
+    expect(resolveKeymapAction(eventFor('Mod+Alt+B', true), mac, true)).toBe('toggleReview');
+    expect(resolveKeymapAction(eventFor('Mod+Shift+R', true), mac, true)).toBe('toggleReview');
+    expect(resolveKeymapAction(eventFor('Alt+ArrowUp', true), mac, true)).toBe('previousSession');
+    expect(resolveKeymapAction(eventFor('Ctrl+R', true), mac, true)).toBe('renameSession');
+    expect(resolveKeymapAction(eventFor('Mod+N', true), mac, true)).toBe('newSession');
+    expect(resolveKeymapAction(eventFor("Mod+'", true), mac, true)).toBe('pickModel');
+    expect(resolveKeymapAction(eventFor('Ctrl+Tab', true), mac, true)).toBe('nextTab');
+    const other = effectiveKeymap({}, false);
+    expect(resolveKeymapAction(eventFor('Mod+Shift+P', false), other, false)).toBe('commandPalette');
+    expect(resolveKeymapAction(eventFor('Ctrl+R', false), other, false)).toBe('renameSession');
+    expect(resolveKeymapAction(eventFor('Ctrl+Shift+R', false), other, false)).toBe(
+      'toggleReview',
+    );
+    // Non-matching and modifier-only events resolve to nothing.
+    expect(resolveKeymapAction(eventFor('Mod+Alt+Z', true), mac, true)).toBeNull();
+    expect(resolveKeymapAction({ key: 'Shift', shiftKey: true }, mac, true)).toBeNull();
+    const composing = { ...eventFor('Mod+Shift+P', true), isComposing: true };
+    expect(resolveKeymapAction(composing, mac, true)).toBeNull();
+
+    // A recorded F-key or Alt chord works without Mod.
+    const fkey = effectiveKeymap({ commandPalette: ['F5'] }, true);
+    expect(resolveKeymapAction(eventFor('F5', true), fkey, true)).toBe('commandPalette');
+    expect(resolveKeymapAction(eventFor('Mod+Shift+P', true), fkey, true)).toBeNull();
+    const altChord = effectiveKeymap({ commandPalette: ['Alt+Shift+P'] }, true);
+    expect(resolveKeymapAction(eventFor('Alt+Shift+P', true), altChord, true)).toBe('commandPalette');
+  });
+
+  it('recognizes multi-chord additions and removes old resolution after replacing a slot', () => {
+    const added = effectiveKeymap({ commandPalette: ['Mod+Shift+P', 'Mod+Alt+P'] }, true);
+    expect(resolveKeymapAction(eventFor('Mod+Shift+P', true), added, true)).toBe('commandPalette');
+    expect(resolveKeymapAction(eventFor('Mod+Alt+P', true), added, true)).toBe('commandPalette');
+    const replaced = effectiveKeymap({ commandPalette: ['Mod+Alt+P'] }, true);
+    expect(resolveKeymapAction(eventFor('Mod+Shift+P', true), replaced, true)).toBeNull();
+    expect(resolveKeymapAction(eventFor('Mod+Alt+P', true), replaced, true)).toBe('commandPalette');
+  });
+});
+
+describe('fixed shortcut helpers (hardcoded in App, never editable)', () => {
+  it('maps Mod+1…Mod+9 to 0-based tab indexes and nothing else', () => {
+    for (const isMac of [true, false]) {
+      for (let digit = 1; digit <= 9; digit += 1) {
+        expect(fixedTabIndex(eventFor(`Mod+${digit}`, isMac), isMac)).toBe(digit - 1);
+      }
+      expect(fixedTabIndex(eventFor('Mod+0', isMac), isMac)).toBeNull();
+      expect(fixedTabIndex(eventFor('Mod+Shift+1', isMac), isMac)).toBeNull();
+      expect(fixedTabIndex(eventFor('Mod+Alt+1', isMac), isMac)).toBeNull();
+      expect(fixedTabIndex(eventFor('Alt+1', isMac), isMac)).toBeNull();
+    }
+    // On macOS explicit Ctrl+1 is not the fixed tab chord.
+    expect(fixedTabIndex(eventFor('Ctrl+1', true), true)).toBeNull();
+  });
+
+  it('maps zoom chords (incl. shifted +/_ and keypad-style symbols) to in/out/reset', () => {
+    for (const isMac of [true, false]) {
+      expect(fixedZoomStep(eventFor('Mod+=', isMac), isMac)).toBe(1);
+      expect(fixedZoomStep(eventFor('Mod+Shift+=', isMac), isMac)).toBe(1);
+      expect(fixedZoomStep(eventFor('Mod+-', isMac), isMac)).toBe(-1);
+      expect(fixedZoomStep(eventFor('Mod+Shift+-', isMac), isMac)).toBe(-1);
+      expect(fixedZoomStep(eventFor('Mod+0', isMac), isMac)).toBe(0);
+      expect(fixedZoomStep(eventFor('Mod+Alt+=', isMac), isMac)).toBeNull();
+      expect(fixedZoomStep(eventFor('Mod+Shift+0', isMac), isMac)).toBeNull();
+      expect(fixedZoomStep(eventFor('Alt+=', isMac), isMac)).toBeNull();
+    }
+    // On macOS explicit Ctrl+= is not the fixed zoom chord (Mod is ⌘).
+    expect(fixedZoomStep(eventFor('Ctrl+=', true), true)).toBeNull();
+  });
+
+  it('matches the fixed find next/previous chords, including the legacy macOS Ctrl+G', () => {
+    expect(matchesFixedFindNext(eventFor('Mod+G', true), true)).toBe(true);
+    expect(matchesFixedFindNext(eventFor('Ctrl+G', true), true)).toBe(true);
+    expect(matchesFixedFindNext(eventFor('Mod+Shift+G', true), true)).toBe(false);
+    expect(matchesFixedFindNext(eventFor('Alt+Mod+G', true), true)).toBe(false);
+    expect(matchesFixedFindNext(eventFor('Ctrl+G', false), false)).toBe(true);
+    expect(matchesFixedFindNext(eventFor('Mod+G', false), false)).toBe(true);
+    expect(matchesFixedFindNext(eventFor('Mod+Shift+G', false), false)).toBe(false);
+    expect(matchesFixedFindPrevious(eventFor('Mod+Shift+G', true), true)).toBe(true);
+    expect(matchesFixedFindPrevious(eventFor('Ctrl+Shift+G', true), true)).toBe(true);
+    expect(matchesFixedFindPrevious(eventFor('Mod+G', true), true)).toBe(false);
+    expect(matchesFixedFindPrevious(eventFor('Ctrl+Shift+G', false), false)).toBe(true);
+    expect(matchesFixedFindPrevious(eventFor('Mod+Shift+G', false), false)).toBe(true);
+  });
+
+  it('matches stop-turn (Ctrl+G on mac, Ctrl+G/Mod+G elsewhere) and the macOS reload swallow', () => {
+    expect(matchesFixedStopTurn(eventFor('Ctrl+G', true), true)).toBe(true);
+    expect(matchesFixedStopTurn(eventFor('Mod+G', true), true)).toBe(false);
+    expect(matchesFixedStopTurn(eventFor('Ctrl+Shift+G', true), true)).toBe(false);
+    expect(matchesFixedStopTurn(eventFor('Ctrl+G', false), false)).toBe(true);
+    expect(matchesFixedStopTurn(eventFor('Mod+G', false), false)).toBe(true);
+    expect(matchesFixedStopTurn(eventFor('Meta+G', false), false)).toBe(false);
+
+    expect(matchesFixedReloadSwallow(eventFor('Mod+R', true), true)).toBe(true);
+    expect(matchesFixedReloadSwallow(eventFor('Mod+Ctrl+R', true), true)).toBe(true);
+    expect(matchesFixedReloadSwallow(eventFor('Ctrl+R', true), true)).toBe(false);
+    expect(matchesFixedReloadSwallow(eventFor('Mod+Shift+R', true), true)).toBe(false);
+    expect(matchesFixedReloadSwallow(eventFor('Ctrl+R', false), false)).toBe(false);
+    expect(matchesFixedReloadSwallow(eventFor('Mod+R', false), false)).toBe(false);
+  });
+
+  it('leaves the previous/next-session chords out of the swallowed defaults', () => {
+    for (const isMac of [true, false]) {
+      const swallow = defaultSwallowChords(isMac);
+      for (const action of KEYMAP_ACTIONS) {
+        if (action.id === 'previousSession' || action.id === 'nextSession') {
+          for (const chord of defaultBindings(action.id, isMac)) {
+            expect(swallow.has(chord), `${action.id} ${chord}`).toBe(false);
+          }
+        } else {
+          for (const chord of defaultBindings(action.id, isMac)) {
+            expect(swallow.has(chord), `${action.id} ${chord}`).toBe(true);
+          }
+        }
+      }
+      // The set is canonical per platform (non-mac Ctrl chords are Mod token).
+      expect(swallow.has('Mod+W')).toBe(true);
+    }
+    expect(defaultSwallowChords(true).has('Ctrl+R')).toBe(true); // rename default
+    expect(defaultSwallowChords(false).has('Mod+R')).toBe(true);
+  });
+
+  it('matches arbitrary chord lists for the terminal toggle', () => {
+    const chords = ['Mod+Alt+J', 'F9'];
+    expect(eventMatchesChords(eventFor('Mod+Alt+J', true), chords, true)).toBe(true);
+    expect(eventMatchesChords(eventFor('F9', true), chords, true)).toBe(true);
+    expect(eventMatchesChords(eventFor('Mod+J', true), chords, true)).toBe(false);
+    expect(eventMatchesChords(eventFor('Ctrl+Alt+J', false), chords, false)).toBe(true);
+    expect(eventMatchesChords({ key: 'Shift', shiftKey: true }, chords, true)).toBe(false);
+    expect(fixedShortcutLabel('findNext', true)).toBe('⌘G');
+    expect(fixedShortcutLabel('findPrevious', true)).toBe('⇧⌘G');
+    expect(fixedShortcutLabel('findNext', false)).toBe('Ctrl+G');
+    expect(fixedShortcutLabel('findPrevious', false)).toBe('Ctrl+Shift+G');
+  });
+});
+
+describe('sanitizeKeymapOverrides', () => {
+  it('keeps only valid, canonical, conflict-free, meaningful overrides', () => {
+    const raw: unknown = {
+      commandPalette: ['mod+alt+p'],
+      toggleHome: [],
+      toggleFiles: 'Mod+Alt+G',
+      quickOpen: ['Mod+Q'], // reserved
+      searchSessions: ['Mod+Alt+S', 'Mod+Alt+Shift+S', 'Mod+Alt+O'], // over limit
+      findInSession: ['p'], // modifier-less
+      closeTab: ['Mod+O'], // conflicts with Open project's default
+      reopenClosedTab: ['Mod+Alt+S', 'Mod+Alt+S'], // duplicate within action
+      notAnAction: ['Mod+Alt+X'],
+    };
+    expect(sanitizeKeymapOverrides(raw, true)).toEqual({
+      commandPalette: ['Mod+Alt+P'],
+      toggleHome: [],
+    });
+    expect(sanitizeKeymapOverrides(null, true)).toEqual({});
+    expect(sanitizeKeymapOverrides('nope', true)).toEqual({});
+    expect(sanitizeKeymapOverrides([], true)).toEqual({});
+    expect(sanitizeKeymapOverrides({}, true)).toEqual({});
+    // No-op overrides (identical to defaults) are dropped.
+    expect(sanitizeKeymapOverrides({ commandPalette: ['Mod+Shift+P'] }, true)).toEqual({});
+    // Unbind survives, and a chord freed by an unbind can be taken by another action.
+    expect(
+      sanitizeKeymapOverrides({ toggleHome: [], commandPalette: ['Mod+B'] }, true),
+    ).toEqual({ toggleHome: [], commandPalette: ['Mod+B'] });
+    expect(
+      sanitizeKeymapOverrides({ toggleHome: [], closeTab: ['Mod+B'] }, true),
+    ).toEqual({ toggleHome: [], closeTab: ['Mod+B'] });
+    // A moved-away chord can be taken by another action.
+    expect(
+      sanitizeKeymapOverrides(
+        { toggleHome: ['Mod+Shift+P'], commandPalette: ['Mod+B'] },
+        true,
+      ),
+    ).toEqual({ toggleHome: ['Mod+Shift+P'], commandPalette: ['Mod+B'] });
+    // Platform-aware: Ctrl+R is a no-op on non-mac (rename default) but Ctrl+Q is reserved.
+    expect(sanitizeKeymapOverrides({ renameSession: ['Ctrl+R'] }, false)).toEqual({});
+    expect(sanitizeKeymapOverrides({ commandPalette: ['Ctrl+Q'] }, false)).toEqual({});
+    expect(sanitizeKeymapOverrides({ commandPalette: ['Ctrl+Alt+P'] }, false)).toEqual({
+      commandPalette: ['Mod+Alt+P'],
+    });
+  });
+});
+
+describe('Settings → Shortcuts model', () => {
+  it('groups editable actions and fixed rows in display order with exact default keycaps', () => {
+    const mac = shortcutGroups(true);
+    expect(mac.map((group) => group.title)).toEqual([
+      'General',
+      'Tabs',
+      'Sessions',
+      'Composer',
+      'Models',
+      'Terminal',
+    ]);
+    expect(shortcutRowCounts(mac)).toEqual({ editable: 23, fixed: 14 });
+    for (const group of mac) {
+      for (const row of group.rows) {
+        if (row.kind === 'action') {
+          expect(row.keys, row.action.id).toEqual(MAC_KEYS[row.action.id]);
+          expect(row.changed, row.action.id).toBe(false);
+          expect(row.bindings.length, row.action.id).toBeGreaterThan(0);
+        } else {
+          expect(row.keys.length, row.id).toBeGreaterThan(0);
+          expect(row.description.trim().length, row.id).toBeGreaterThan(0);
+        }
+      }
+    }
+    const other = shortcutGroups(false);
+    expect(shortcutRowCounts(other)).toEqual({ editable: 23, fixed: 14 });
+    for (const group of other) {
+      for (const row of group.rows) {
+        if (row.kind === 'action') expect(row.keys, row.action.id).toEqual(OTHER_KEYS[row.action.id]);
+      }
+    }
+    // Every editable action appears exactly once; every action is editable.
+    const editableIds = mac
+      .flatMap((group) => group.rows)
+      .flatMap((row) => (row.kind === 'action' ? [row.action.id] : []));
+    expect(editableIds).toEqual(ACTION_IDS);
+    expect(new Set(editableIds).size).toBe(ACTION_IDS.length);
+    // The composer group has fixed rows only (no fake editable composer rows).
+    const composer = mac.find((group) => group.id === 'composer');
+    expect(composer?.rows.every((row) => row.kind === 'fixed')).toBe(true);
+    expect(composer?.note).toMatch(/fixed/i);
+  });
+
+  it('documents fixed rows with their real keycaps per platform', () => {
+    const fixed = (isMac: boolean) => {
+      const map = new Map<string, { keys: string[]; description: string; label: string }>();
+      for (const group of shortcutGroups(isMac)) {
+        for (const row of group.rows) {
+          if (row.kind === 'fixed') map.set(row.id, row);
+        }
+      }
+      return map;
+    };
+    const mac = fixed(true);
+    expect(mac.get('findNextPrev')?.keys).toEqual(['⌘G', '⇧⌘G']);
+    expect(mac.get('zoom')?.keys).toEqual(['⌘=', '⌘-', '⌘0']);
+    expect(mac.get('stopTurn')?.keys).toEqual(['Esc', 'Ctrl+G']);
+    expect(mac.get('stopTurn')?.description).toMatch(/stops a running turn/i);
+    expect(mac.get('tabDigits')?.keys).toEqual(['⌘1…⌘9']);
+    expect(mac.get('composerSend')?.keys).toEqual(['Enter']);
+    expect(mac.get('composerNewline')?.keys).toEqual(['Shift+Enter']);
+    expect(mac.get('composerSendMod')?.keys).toEqual(['⌘Enter']);
+    expect(mac.get('composerQueue')?.keys).toEqual(['⌥Enter']);
+    expect(mac.get('modelSlash')?.keys).toEqual(['/model']);
+    expect(mac.get('terminalCopy')?.keys).toEqual(['⌘C']);
+    expect(mac.get('terminalPaste')?.keys).toEqual(['⌘V']);
+    const other = fixed(false);
+    expect(other.get('findNextPrev')?.keys).toEqual(['Ctrl+G', 'Ctrl+Shift+G']);
+    expect(other.get('zoom')?.keys).toEqual(['Ctrl+=', 'Ctrl+-', 'Ctrl+0']);
+    expect(other.get('stopTurn')?.keys).toEqual(['Esc', 'Ctrl+G']);
+    expect(other.get('tabDigits')?.keys).toEqual(['Ctrl+1…9']);
+    expect(other.get('composerSendMod')?.keys).toEqual(['Ctrl+Enter']);
+    expect(other.get('composerQueue')?.keys).toEqual(['Alt+Enter']);
+    expect(other.get('terminalCopy')?.keys).toEqual(['Ctrl+Shift+C']);
+    expect(other.get('terminalPaste')?.keys).toEqual(['Ctrl+Shift+V']);
+    const all = shortcutGroups(false).flatMap((group) => group.rows);
+    for (const row of all) {
+      if (row.kind === 'fixed') {
+        expect(row.keys.join(' '), row.id).not.toMatch(/[⌘⇧⌥⌃]/);
+      }
+    }
+    // No fabricated shortcuts for features that do not exist.
+    const text = JSON.stringify(shortcutGroups(true));
+    expect(text).not.toMatch(/archive/i);
+    expect(text).not.toMatch(/⌘U|⌘`/);
+  });
+
+  it('renders overrides, unbinds and customization flags in the editor rows', () => {
+    const overrides: KeymapOverrides = {
+      commandPalette: ['Mod+Alt+P'],
+      toggleHome: [],
+      toggleReview: ['Mod+Shift+R'],
+      newSession: ['Mod+Alt+N'],
+    };
+    const mac = shortcutGroups(true, overrides);
+    const rows = new Map(
+      mac.flatMap((group) => group.rows).flatMap((row) =>
+        row.kind === 'action' ? [[row.action.id, row] as const] : [],
+      ),
+    );
+    expect(rows.get('commandPalette')?.keys).toEqual(['⌥⌘P']);
+    expect(rows.get('commandPalette')?.changed).toBe(true);
+    expect(rows.get('toggleHome')?.keys).toEqual([]);
+    expect(rows.get('toggleHome')?.changed).toBe(true);
+    expect(rows.get('toggleHome')?.bindings).toEqual([]);
+    expect(rows.get('toggleReview')?.keys).toEqual(['⇧⌘R']);
+    expect(rows.get('toggleReview')?.changed).toBe(true);
+    expect(rows.get('newSession')?.keys).toEqual(['⌥⌘N']);
+    expect(rows.get('newSession')?.changed).toBe(true);
+    // Untouched actions stay flagged as default.
+    expect(rows.get('quickOpen')?.keys).toEqual(['⌘P']);
+    expect(rows.get('quickOpen')?.changed).toBe(false);
+
+    const other = shortcutGroups(false, overrides);
+    const otherRows = new Map(
+      other.flatMap((group) => group.rows).flatMap((row) =>
+        row.kind === 'action' ? [[row.action.id, row] as const] : [],
+      ),
+    );
+    expect(otherRows.get('commandPalette')?.keys).toEqual(['Ctrl+Alt+P']);
+    expect(otherRows.get('newSession')?.keys).toEqual(['Ctrl+Alt+N']);
+    // Invalid/reserved overrides are never displayed as bindings.
+    const bad = shortcutGroups(true, {
+      commandPalette: ['Mod+Q'],
+      toggleHome: ['Mod+Shift+P'],
+    });
+    const badRows = new Map(
+      bad.flatMap((group) => group.rows).flatMap((row) =>
+        row.kind === 'action' ? [[row.action.id, row] as const] : [],
+      ),
+    );
+    expect(badRows.get('commandPalette')?.keys).toEqual(['⇧⌘P']);
+    expect(badRows.get('toggleHome')?.keys).toEqual(['⌘B']);
+    expect(badRows.get('commandPalette')?.changed).toBe(false);
+    expect(badRows.get('toggleHome')?.changed).toBe(false);
+  });
+});

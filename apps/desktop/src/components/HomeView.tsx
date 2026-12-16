@@ -260,7 +260,7 @@ export function HomeView({
                   className="home-new"
                   onClick={onCreateSession}
                   disabled={projectDisabled}
-                  title={`New session (${newSessionShortcut})`}
+                  title={newSessionShortcut ? `New session (${newSessionShortcut})` : 'New session'}
                 >
                   <Plus size={14} aria-hidden="true" />
                   New session

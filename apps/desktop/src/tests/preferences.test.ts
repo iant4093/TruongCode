@@ -72,6 +72,7 @@ describe('UI preference defaults', () => {
       sidebarVisible: true,
       openTabs: [],
       activeTabId: null,
+      keymapOverrides: {},
     });
     expect(ZOOM_OPTIONS.map(([value]) => value)).toEqual([90, 100, 110, 120]);
   });
@@ -171,6 +172,58 @@ describe('localStorage persistence', () => {
     };
     expect(loadPreferences(broken)).toEqual(DEFAULT_PREFERENCES);
     expect(savePreferences(DEFAULT_PREFERENCES, broken)).toBe(false);
+  });
+});
+
+describe('keymap override validation + persistence (T39)', () => {
+  it('loads old preferences without keymapOverrides and keeps overrides validated per action', () => {
+    // Backward compatible: an old blob without keymapOverrides yields {}.
+    expect(parsePreferences({ showAgent: true }).keymapOverrides).toEqual({});
+    expect(parsePreferences({ keymapOverrides: 'nope' }).keymapOverrides).toEqual({});
+    expect(parsePreferences({ keymapOverrides: [] }).keymapOverrides).toEqual({});
+
+    const parsed = parsePreferences(
+      {
+        keymapOverrides: {
+          commandPalette: ['mod+alt+p'],
+          toggleHome: [],
+          // malformed / unknown / reserved / over-limit / conflicting entries:
+          toggleFiles: 'Mod+Alt+G',
+          notAnAction: ['Mod+Alt+X'],
+          quickOpen: ['Mod+Q'],
+          searchSessions: ['Mod+Alt+S', 'Mod+Alt+Shift+S', 'Mod+Alt+O'],
+          findInSession: ['p'],
+          closeTab: ['Mod+O'], // conflicts with Open project's default → ignored
+          reopenClosedTab: ['Mod+Alt+S', 'Mod+Alt+S'], // duplicate within action
+        },
+      },
+      true,
+    );
+    expect(parsed.keymapOverrides).toEqual({
+      commandPalette: ['Mod+Alt+P'],
+      toggleHome: [],
+    });
+  });
+
+  it('round-trips canonical overrides and resets to defaults on malformed values', () => {
+    const storage = memoryStorage();
+    const prefs: UiPreferences = {
+      ...DEFAULT_PREFERENCES,
+      keymapOverrides: {
+        commandPalette: ['Mod+Alt+P'],
+        toggleHome: [],
+        newSession: ['Mod+Alt+N'],
+      },
+    };
+    expect(savePreferences(prefs, storage)).toBe(true);
+    // The platform is explicit here so the round-trip is deterministic on any host.
+    expect(loadPreferences(storage, true)).toEqual(prefs);
+    expect(loadPreferences(storage, false).keymapOverrides.commandPalette).toEqual(['Mod+Alt+P']);
+    // Corrupt override field falls back to defaults without losing other prefs.
+    const corrupt = memoryStorage({
+      [PREFS_STORAGE_KEY]: JSON.stringify({ zoom: 110, keymapOverrides: [{ nope: true }] }),
+    });
+    expect(loadPreferences(corrupt, true)).toMatchObject({ zoom: 110, keymapOverrides: {} });
   });
 });
 

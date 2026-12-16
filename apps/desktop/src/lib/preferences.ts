@@ -13,6 +13,10 @@
 // field, and a failing storage backend never breaks the app.
 
 import type { ModelDto } from '../contract';
+import {
+  sanitizeKeymapOverrides,
+  type KeymapOverrides,
+} from './keymap';
 import { MAX_OPEN_TABS, normalizeActiveTabId, normalizeOpenTabs, type OpenTab } from './tabs';
 
 export type ColorSchemePref = 'dark' | 'light' | 'system';
@@ -61,6 +65,12 @@ export interface UiPreferences {
   openTabs: OpenTab[];
   /** T22 active tab id (must reference an open tab, else null). */
   activeTabId: string | null;
+  /**
+   * T39 editable keybindings: per-action chord overrides (`[]` = unbound).
+   * Only actions whose effective bindings differ from the platform defaults
+   * are stored; validated + canonicalized against the platform on load.
+   */
+  keymapOverrides: KeymapOverrides;
 }
 
 export const PREFS_STORAGE_KEY = 'truongcode.ui.preferences.v1';
@@ -87,6 +97,7 @@ export const DEFAULT_PREFERENCES: UiPreferences = {
   sidebarVisible: true,
   openTabs: [],
   activeTabId: null,
+  keymapOverrides: {},
 };
 
 export const INTERFACE_LAYOUT_OPTIONS: ReadonlyArray<readonly [InterfaceLayout, string]> = [
@@ -177,9 +188,13 @@ function boolOr(value: unknown, fallback: boolean): boolean {
 /**
  * Validate arbitrary parsed JSON into preferences, falling back per field.
  * Unknown keys are ignored; unknown enum/zoom values fall back to defaults;
- * hiddenModels / favouriteModels keep only unique non-empty ids.
+ * hiddenModels / favouriteModels keep only unique non-empty ids; keymap
+ * overrides are validated per platform (malformed/reserved/conflicting entries
+ * are ignored per action so that action falls back to its defaults).
+ * `isMac` only affects keymap chord canonicalization; callers may pass it
+ * explicitly for deterministic tests.
  */
-export function parsePreferences(raw: unknown): UiPreferences {
+export function parsePreferences(raw: unknown, isMac = detectMacForPreferences()): UiPreferences {
   if (!isRecord(raw)) return defaultPreferences();
   const zoomOk = ZOOM_OPTIONS.some(([value]) => value === raw.zoom);
   const schemeOk = raw.colorScheme === 'dark' || raw.colorScheme === 'light' || raw.colorScheme === 'system';
@@ -213,6 +228,7 @@ export function parsePreferences(raw: unknown): UiPreferences {
     sidebarVisible: boolOr(raw.sidebarVisible, DEFAULT_PREFERENCES.sidebarVisible),
     openTabs,
     activeTabId,
+    keymapOverrides: sanitizeKeymapOverrides(raw.keymapOverrides, isMac),
   };
 }
 
@@ -223,6 +239,7 @@ export function defaultPreferences(): UiPreferences {
     hiddenModels: [],
     favouriteModels: [],
     openTabs: [],
+    keymapOverrides: {},
   };
 }
 
@@ -241,13 +258,30 @@ function defaultStorage(): PreferenceStorage | null {
   }
 }
 
+/**
+ * Platform probe for keymap chord canonicalization while loading preferences.
+ * Kept local so the preferences module stays free of other UI imports; the
+ * Settings Shortcuts editor and App use the same user-agent test.
+ */
+function detectMacForPreferences(): boolean {
+  try {
+    if (typeof navigator === 'undefined') return false;
+    return /Mac/i.test(navigator.userAgent || '');
+  } catch {
+    return false;
+  }
+}
+
 /** Load validated preferences from localStorage (defaults on missing/corrupt/errors). */
-export function loadPreferences(storage: PreferenceStorage | null = defaultStorage()): UiPreferences {
+export function loadPreferences(
+  storage: PreferenceStorage | null = defaultStorage(),
+  isMac = detectMacForPreferences(),
+): UiPreferences {
   if (storage === null) return defaultPreferences();
   try {
     const raw = storage.getItem(PREFS_STORAGE_KEY);
     if (raw === null || raw.trim().length === 0) return defaultPreferences();
-    return parsePreferences(JSON.parse(raw) as unknown);
+    return parsePreferences(JSON.parse(raw) as unknown, isMac);
   } catch {
     return defaultPreferences();
   }

@@ -1,0 +1,419 @@
+// @vitest-environment jsdom
+// T39 DOM-level tests: Settings → Shortcuts is a real editable keymap editor.
+// Records replacements/additions, cancels on Esc, unbinds (button + Backspace),
+// resets per action + all, refuses conflicts/reserved/modifier-less chords with
+// inline + toast errors, shows Fixed rows without edit controls, and captures
+// keys before the shell (bubble) handler can see them. The panel is rendered
+// with a tiny stateful harness that mirrors App's `onChangePreferences`.
+import { act, createElement, useState } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ShortcutsPanel } from '../components/SettingsPanels';
+import { DEFAULT_PREFERENCES, type UiPreferences } from '../lib/preferences';
+import type { KeymapOverrides } from '../lib/keymap';
+import { subscribeToasts, type ToastKind } from '../lib/toastBus';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const MAC_UA =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36';
+
+interface HarnessProps {
+  initial?: KeymapOverrides;
+  onChange: (patch: Partial<UiPreferences>) => void;
+}
+
+function Harness({ initial, onChange }: HarnessProps) {
+  const [prefs, setPrefs] = useState<UiPreferences>({
+    ...DEFAULT_PREFERENCES,
+    keymapOverrides: initial ?? {},
+  });
+  return createElement(ShortcutsPanel, {
+    preferences: prefs,
+    onChangePreferences: (patch: Partial<UiPreferences>) => {
+      onChange(patch);
+      setPrefs((prev) => ({ ...prev, ...patch }));
+    },
+  });
+}
+
+describe('ShortcutsPanel — editable keymap editor (T39)', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+  let changes: Array<Partial<UiPreferences>>;
+  let toasts: Array<{ kind: ToastKind; text: string }>;
+  let unsubscribe: () => void;
+
+  beforeEach(() => {
+    // Render as macOS so glyph keycaps and the mac default pairs are deterministic.
+    vi.spyOn(window.navigator, 'userAgent', 'get').mockReturnValue(MAC_UA);
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    changes = [];
+    toasts = [];
+    unsubscribe = subscribeToasts((kind, text) => {
+      toasts.push({ kind, text });
+    });
+  });
+
+  afterEach(() => {
+    unsubscribe();
+    act(() => root.unmount());
+    container.remove();
+    vi.restoreAllMocks();
+  });
+
+  function renderPanel(initial: KeymapOverrides = {}) {
+    act(() => {
+      root.render(
+        createElement(Harness, {
+          initial,
+          onChange: (patch: Partial<UiPreferences>) => changes.push(patch),
+        }),
+      );
+    });
+  }
+
+  function row(actionId: string): HTMLElement {
+    const element = container.querySelector<HTMLElement>(`[data-shortcut-row="${actionId}"]`);
+    if (element === null) throw new Error(`Missing shortcut row ${actionId}`);
+    return element;
+  }
+
+  function button(selector: string): HTMLButtonElement {
+    const element = container.querySelector<HTMLButtonElement>(selector);
+    if (element === null) throw new Error(`Missing button ${selector}`);
+    return element;
+  }
+
+  function click(element: HTMLElement | null): void {
+    if (element === null) throw new Error('Cannot click a missing element');
+    act(() => {
+      element.click();
+    });
+  }
+
+  function press(init: KeyboardEventInit & { key: string }): KeyboardEvent {
+    const event = new KeyboardEvent('keydown', {
+      bubbles: true,
+      cancelable: true,
+      ...init,
+    });
+    act(() => {
+      window.dispatchEvent(event);
+    });
+    return event;
+  }
+
+  function lastOverrides(): KeymapOverrides | null {
+    const patch = changes[changes.length - 1];
+    if (patch === undefined || patch.keymapOverrides === undefined) return null;
+    return patch.keymapOverrides;
+  }
+
+  it('renders six groups, 23 editable rows and 14 fixed rows; fixed rows have no edit controls', () => {
+    renderPanel();
+    expect(Array.from(container.querySelectorAll('.shortcut-group-title')).map((el) => el.textContent?.trim())).toEqual([
+      'General',
+      'Tabs',
+      'Sessions',
+      'Composer',
+      'Models',
+      'Terminal',
+    ]);
+    const editable = container.querySelectorAll('.shortcut-edit-row');
+    const fixed = container.querySelectorAll('.shortcut-fixed-row');
+    expect(editable).toHaveLength(23);
+    expect(fixed).toHaveLength(14);
+    // Default palette row shows the current keycap and the action buttons.
+    const palette = row('commandPalette');
+    expect(palette.textContent).toContain('Command palette');
+    expect(palette.textContent).toContain('⇧⌘P');
+    expect(palette.querySelector('[data-shortcut-edit="commandPalette"]')?.textContent).toContain('Edit');
+    expect(palette.querySelector('[data-shortcut-add="commandPalette"]')).not.toBeNull();
+    expect(palette.querySelector('[data-shortcut-unbind="commandPalette"]')).not.toBeNull();
+    expect(palette.querySelector('[data-shortcut-reset="commandPalette"]')).toBeNull();
+    // No Reset buttons and no Custom badges at defaults; count is "All defaults".
+    expect(container.querySelectorAll('[data-shortcut-reset]')).toHaveLength(0);
+    expect(container.querySelectorAll('.shortcut-edit-row .badge')).toHaveLength(0);
+    expect(container.querySelector('.shortcuts-custom-count')?.textContent).toBe('All defaults');
+    expect(button('[data-shortcut-reset-all]').disabled).toBe(true);
+
+    // Fixed rows carry a Fixed badge, real keycaps and no interactive controls.
+    for (const fixedRow of Array.from(fixed)) {
+      expect(fixedRow.textContent, fixedRow.getAttribute('data-shortcut-row') ?? '').toContain('Fixed');
+      expect(fixedRow.querySelectorAll('button')).toHaveLength(0);
+      expect(fixedRow.querySelectorAll('kbd.shortcut-key').length).toBeGreaterThan(0);
+    }
+    const zoom = row('fixed:zoom');
+    expect(zoom.textContent).toContain('⌘=');
+    expect(zoom.textContent).toContain('⌘0');
+    const stop = row('fixed:stopTurn');
+    expect(stop.textContent).toContain('Esc');
+    expect(stop.textContent).toContain('Ctrl+G');
+    const composer = row('fixed:composerQueue');
+    expect(composer.textContent).toContain('⌥Enter');
+    expect(composer.textContent).toContain('Fixed');
+    // Fixed rows are not editable: no edit button selectors exist for them.
+    expect(container.querySelector('[data-shortcut-edit="fixed:zoom"]')).toBeNull();
+  });
+
+  it('records a replacement chord, saves immediately, and Reset restores the default', () => {
+    renderPanel();
+    click(button('[data-shortcut-edit="commandPalette"]'));
+    expect(row('commandPalette').classList.contains('is-recording')).toBe(true);
+    expect(row('commandPalette').textContent).toContain('Recording');
+    expect(row('commandPalette').textContent).toContain('Press keys…');
+    expect(button('[data-shortcut-cancel]').textContent).toContain('Cancel');
+
+    // ⌥⌘P (code KeyP, key 'π' would be produced with Option on macOS — the
+    // recorder uses event.code so it still captures P).
+    press({ key: 'π', code: 'KeyP', metaKey: true, altKey: true });
+    expect(lastOverrides()).toEqual({ commandPalette: ['Mod+Alt+P'] });
+    const palette = row('commandPalette');
+    expect(palette.classList.contains('is-recording')).toBe(false);
+    expect(palette.textContent).toContain('⌥⌘P');
+    expect(palette.textContent).not.toContain('⇧⌘P');
+    expect(palette.textContent).toContain('Custom');
+    expect(palette.querySelector('[data-shortcut-reset="commandPalette"]')).not.toBeNull();
+    expect(container.querySelector('.shortcuts-custom-count')?.textContent).toBe('1 customized');
+    expect(button('[data-shortcut-reset-all]').disabled).toBe(false);
+
+    click(button('[data-shortcut-reset="commandPalette"]'));
+    expect(lastOverrides()).toEqual({});
+    expect(row('commandPalette').textContent).toContain('⇧⌘P');
+    expect(row('commandPalette').textContent).not.toContain('Custom');
+    expect(container.querySelector('.shortcuts-custom-count')?.textContent).toBe('All defaults');
+    expect(button('[data-shortcut-reset-all]').disabled).toBe(true);
+  });
+
+  it('records a second chord with Add, then replaces one slot via its keycap', () => {
+    renderPanel();
+    click(button('[data-shortcut-add="commandPalette"]'));
+    expect(row('commandPalette').textContent).toContain('Recording');
+    press({ key: 'P', code: 'KeyP', metaKey: true, altKey: true });
+    expect(lastOverrides()).toEqual({ commandPalette: ['Mod+Shift+P', 'Mod+Alt+P'] });
+    const palette = row('commandPalette');
+    const keycaps = Array.from(palette.querySelectorAll<HTMLButtonElement>('.shortcut-key-button'));
+    expect(keycaps.map((el) => el.textContent)).toEqual(['⇧⌘P', '⌥⌘P']);
+    expect(palette.querySelector('[data-shortcut-add="commandPalette"]')).toBeNull();
+    expect(palette.querySelectorAll('[data-shortcut-edit="commandPalette"]')).toHaveLength(1);
+
+    // Clicking the second keycap records a replacement for that slot only.
+    click(keycaps[1]);
+    expect(row('commandPalette').textContent).toContain('Recording');
+    press({ key: 'O', code: 'KeyO', metaKey: true, altKey: true });
+    expect(lastOverrides()).toEqual({ commandPalette: ['Mod+Shift+P', 'Mod+Alt+O'] });
+    expect(
+      Array.from(row('commandPalette').querySelectorAll('.shortcut-key-button')).map(
+        (el) => el.textContent,
+      ),
+    ).toEqual(['⇧⌘P', '⌥⌘O']);
+
+    // Clicking the first keycap records a replacement for the first slot.
+    click(row('commandPalette').querySelectorAll<HTMLButtonElement>('.shortcut-key-button')[0]);
+    press({ key: 'I', code: 'KeyI', metaKey: true, altKey: true });
+    expect(lastOverrides()).toEqual({ commandPalette: ['Mod+Alt+I', 'Mod+Alt+O'] });
+    // Reset restores both default chords.
+    click(button('[data-shortcut-reset="commandPalette"]'));
+    expect(lastOverrides()).toEqual({});
+    expect(
+      Array.from(row('commandPalette').querySelectorAll('.shortcut-key-button')).map(
+        (el) => el.textContent,
+      ),
+    ).toEqual(['⇧⌘P']);
+  });
+
+  it('Edit on a multi-chord action replaces all its chords; a keycap click replaces one slot', () => {
+    renderPanel();
+    // newSession defaults to ⌘T + ⌘N → Edit records one replacement chord.
+    click(button('[data-shortcut-edit="newSession"]'));
+    expect(row('newSession').textContent).toContain('replaces all chords');
+    expect(row('newSession').textContent).toContain('Recording');
+    // Both default keycaps are hidden while replacing all chords.
+    expect(row('newSession').querySelectorAll('.shortcut-key-button')).toHaveLength(0);
+    press({ key: 'N', code: 'KeyN', metaKey: true, altKey: true });
+    expect(lastOverrides()).toEqual({ newSession: ['Mod+Alt+N'] });
+    expect(row('newSession').textContent).toContain('⌥⌘N');
+    expect(row('newSession').textContent).not.toContain('⌘T');
+    expect(
+      Array.from(row('newSession').querySelectorAll('.shortcut-key-button')).map(
+        (el) => el.textContent,
+      ),
+    ).toEqual(['⌥⌘N']);
+    // Conflicting replace-all still names the other action and changes nothing.
+    click(button('[data-shortcut-edit="newSession"]'));
+    press({ key: 'b', code: 'KeyB', metaKey: true });
+    expect(row('newSession').querySelector('[role="alert"]')?.textContent).toContain('Home');
+    expect(lastOverrides()).toEqual({ newSession: ['Mod+Alt+N'] });
+    press({ key: 'Escape', code: 'Escape' });
+    expect(row('newSession').classList.contains('is-recording')).toBe(false);
+
+    // Reset restores both defaults; clicking one keycap replaces only that slot.
+    click(button('[data-shortcut-reset="newSession"]'));
+    expect(lastOverrides()).toEqual({});
+    const keycaps = row('newSession').querySelectorAll<HTMLButtonElement>('.shortcut-key-button');
+    expect(Array.from(keycaps).map((el) => el.textContent)).toEqual(['⌘T', '⌘N']);
+    click(keycaps[1]);
+    expect(row('newSession').textContent).not.toContain('replaces all chords');
+    press({ key: 'N', code: 'KeyN', metaKey: true, altKey: true });
+    expect(lastOverrides()).toEqual({ newSession: ['Mod+T', 'Mod+Alt+N'] });
+    expect(
+      Array.from(row('newSession').querySelectorAll('.shortcut-key-button')).map((el) => el.textContent),
+    ).toEqual(['⌘T', '⌥⌘N']);
+  });
+
+  it('refuses conflicts with another action inline + toast, stays recording, and never saves', () => {
+    renderPanel();
+    click(button('[data-shortcut-edit="commandPalette"]'));
+    // ⌘B is Home's default.
+    press({ key: 'b', code: 'KeyB', metaKey: true });
+    expect(changes).toHaveLength(0);
+    expect(row('commandPalette').classList.contains('is-recording')).toBe(true);
+    const error = row('commandPalette').querySelector('[role="alert"]');
+    expect(error?.textContent).toContain('Home');
+    expect(error?.textContent).toContain('⌘B');
+    expect(error?.textContent).toContain('already used');
+    expect(toasts).toHaveLength(1);
+    expect(toasts[0]).toMatchObject({ kind: 'error' });
+    expect(toasts[0]?.text).toContain('Home');
+    // The default chords are still intact — a rejected recording never writes.
+    expect(lastOverrides()).toBeNull();
+
+    // A reserved chord is refused too, naming the reservation.
+    press({ key: 'q', code: 'KeyQ', metaKey: true });
+    expect(changes).toHaveLength(0);
+    expect(row('commandPalette').textContent).toContain('reserved');
+    expect(toasts[toasts.length - 1]?.kind).toBe('error');
+
+    // A modifier-less printable key is refused as invalid.
+    press({ key: 'p', code: 'KeyP' });
+    expect(changes).toHaveLength(0);
+    expect(row('commandPalette').textContent).toMatch(/modifier/);
+
+    // Esc cancels: recording ends, the inline error clears, nothing is saved.
+    const escape = press({ key: 'Escape', code: 'Escape' });
+    expect(escape.defaultPrevented).toBe(true);
+    expect(row('commandPalette').classList.contains('is-recording')).toBe(false);
+    expect(row('commandPalette').querySelector('[role="alert"]')).toBeNull();
+    expect(changes).toHaveLength(0);
+    expect(row('commandPalette').textContent).toContain('⇧⌘P');
+
+    // A valid chord after the conflict saves normally and clears the error.
+    click(button('[data-shortcut-edit="commandPalette"]'));
+    press({ key: 'b', code: 'KeyB', metaKey: true });
+    expect(row('commandPalette').querySelector('[role="alert"]')).not.toBeNull();
+    press({ key: 'P', code: 'KeyP', metaKey: true, altKey: true });
+    expect(lastOverrides()).toEqual({ commandPalette: ['Mod+Alt+P'] });
+    expect(row('commandPalette').querySelector('[role="alert"]')).toBeNull();
+    expect(row('commandPalette').textContent).toContain('⌥⌘P');
+  });
+
+  it('cancels recording on Esc without touching the keymap, and captures keys before the shell', () => {
+    renderPanel();
+    const bubbleSpy = vi.fn();
+    window.addEventListener('keydown', bubbleSpy);
+    try {
+      click(button('[data-shortcut-edit="commandPalette"]'));
+      // Any key, including letters/Enter/Tab, is captured before App's bubble handler.
+      const letter = press({ key: 'p', code: 'KeyP' });
+      expect(letter.defaultPrevented).toBe(true);
+      expect(bubbleSpy).not.toHaveBeenCalled();
+      expect(changes).toHaveLength(0);
+      const escape = press({ key: 'Escape', code: 'Escape' });
+      expect(escape.defaultPrevented).toBe(true);
+      expect(bubbleSpy).not.toHaveBeenCalled();
+      expect(changes).toHaveLength(0);
+      expect(row('commandPalette').classList.contains('is-recording')).toBe(false);
+      // Once recording ends, the shell listener (bubble) sees keys again.
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', bubbles: true }));
+      });
+      expect(bubbleSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      window.removeEventListener('keydown', bubbleSpy);
+    }
+  });
+
+  it('unbinds via the Unbind button and via Backspace while recording; Reset all clears every override', () => {
+    renderPanel();
+    // Unbind button on a default action.
+    click(button('[data-shortcut-unbind="toggleHome"]'));
+    expect(lastOverrides()).toEqual({ toggleHome: [] });
+    expect(row('toggleHome').textContent).toContain('Not bound');
+    expect(row('toggleHome').querySelector('[data-shortcut-unbind="toggleHome"]')).toBeNull();
+    expect(row('toggleHome').querySelector('[data-shortcut-reset="toggleHome"]')).not.toBeNull();
+    expect(row('toggleHome').querySelector('[data-shortcut-edit="toggleHome"]')?.textContent).toContain(
+      'Record',
+    );
+
+    // Backspace while recording unbinds that action instead of recording a chord.
+    click(button('[data-shortcut-edit="quickOpen"]'));
+    const backspace = press({ key: 'Backspace', code: 'Backspace' });
+    expect(backspace.defaultPrevented).toBe(true);
+    expect(lastOverrides()).toEqual({ toggleHome: [], quickOpen: [] });
+    expect(row('quickOpen').textContent).toContain('Not bound');
+    expect(row('quickOpen').classList.contains('is-recording')).toBe(false);
+
+    // Re-record an unbound action: Edit acts as "add the first chord".
+    click(button('[data-shortcut-edit="quickOpen"]'));
+    press({ key: 'P', code: 'KeyP', metaKey: true, altKey: true });
+    expect(lastOverrides()).toEqual({
+      toggleHome: [],
+      quickOpen: ['Mod+Alt+P'],
+    });
+    expect(row('quickOpen').textContent).toContain('⌥⌘P');
+    expect(row('quickOpen').textContent).not.toContain('Not bound');
+    expect(container.querySelector('.shortcuts-custom-count')?.textContent).toBe('2 customized');
+
+    // Delete while recording also unbinds.
+    click(button('[data-shortcut-edit="quickOpen"]'));
+    press({ key: 'Delete', code: 'Delete' });
+    expect(lastOverrides()).toEqual({ toggleHome: [], quickOpen: [] });
+
+    // Reset all clears every override in one write, regardless of selection.
+    click(button('[data-shortcut-edit="closeTab"]'));
+    press({ key: 'W', code: 'KeyW', metaKey: true, altKey: true });
+    expect(lastOverrides()).toEqual({
+      toggleHome: [],
+      quickOpen: [],
+      closeTab: ['Mod+Alt+W'],
+    });
+    click(button('[data-shortcut-reset-all]'));
+    expect(lastOverrides()).toEqual({});
+    expect(container.querySelector('.shortcuts-custom-count')?.textContent).toBe('All defaults');
+    expect(row('toggleHome').textContent).toContain('⌘B');
+    expect(row('quickOpen').textContent).toContain('⌘P');
+    expect(row('closeTab').textContent).toContain('⌘W');
+    expect(toasts.some((toast) => /reset/i.test(toast.text))).toBe(true);
+    // Recording is not possible while Reset all is armed; button disabled at defaults.
+    expect(button('[data-shortcut-reset-all]').disabled).toBe(true);
+  });
+
+  it('shows pre-existing overrides and unbinds from persisted preferences', () => {
+    renderPanel({
+      commandPalette: ['Mod+Alt+P'],
+      toggleHome: [],
+      newSession: ['Mod+T', 'Mod+Alt+N'],
+    });
+    expect(row('commandPalette').textContent).toContain('⌥⌘P');
+    expect(row('commandPalette').textContent).toContain('Custom');
+    expect(row('toggleHome').textContent).toContain('Not bound');
+    expect(
+      Array.from(row('newSession').querySelectorAll('.shortcut-key-button')).map(
+        (el) => el.textContent,
+      ),
+    ).toEqual(['⌘T', '⌥⌘N']);
+    expect(row('newSession').querySelector('[data-shortcut-add="newSession"]')).toBeNull();
+    expect(container.querySelector('.shortcuts-custom-count')?.textContent).toBe('3 customized');
+
+    // A conflicting override persisted outside the editor is ignored for display.
+    act(() => root.unmount());
+    root = createRoot(container);
+    renderPanel({ commandPalette: ['Mod+B'] });
+    expect(row('commandPalette').textContent).toContain('⇧⌘P');
+    expect(row('commandPalette').textContent).not.toContain('Custom');
+    expect(container.querySelector('.shortcuts-custom-count')?.textContent).toBe('All defaults');
+  });
+});
