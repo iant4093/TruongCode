@@ -275,7 +275,8 @@ function SidebarImpl({
                     className="nav-item sidebar-tab"
                     data-tab-id={tab.id}
                     data-session-id={tab.sessionId}
-                    title={tab.title}
+                    data-unread={tab.unread ? 'true' : undefined}
+                    title={tab.unread ? `${tab.title} · Unread` : tab.title}
                     disabled={pending || locked}
                     onClick={() => onSelectTab(tab.id)}
                     onKeyDown={(event) => {
@@ -293,6 +294,14 @@ function SidebarImpl({
                       <Loader2 size={13} className="spin sidebar-tab-busy" aria-label="Turn running" />
                     ) : (
                       <MessageSquare size={13} aria-hidden="true" />
+                    )}
+                    {tab.unread && !tab.busy && (
+                      <span
+                        className="tab-unread-dot sidebar-tab-unread"
+                        data-testid={`tab-unread-${tab.sessionId}`}
+                        aria-label="Unread"
+                        title="Unread"
+                      />
                     )}
                     <span className="sidebar-tab-title">{tab.title}</span>
                   </button>

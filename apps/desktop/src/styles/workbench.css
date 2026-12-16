@@ -17185,3 +17185,22 @@ html[data-resolved-scheme='light'] .session-row-running,
 html[data-resolved-scheme='light'] .session-result-running {
   color: #2f7a4b;
 }
+
+/* ===== T64: unread dot on open tabs (hidden finish in another workspace) ===== */
+.tab-unread-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--info-text);
+  box-shadow: 0 0 0 2px rgba(156, 196, 240, 0.14);
+}
+.sidebar-tab-unread {
+  margin-left: -1px;
+}
+.top-tab-unread {
+  margin-left: 1px;
+}
+html[data-resolved-scheme='light'] .tab-unread-dot {
+  box-shadow: 0 0 0 2px rgba(45, 93, 149, 0.12);
+}

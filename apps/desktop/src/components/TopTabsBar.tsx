@@ -150,10 +150,13 @@ export function TopTabsBar({
                 role="tab"
                 aria-selected={tab.active}
                 tabIndex={tab.active ? 0 : -1}
-                title={tab.title}
+                title={tab.unread ? `${tab.title} · Unread` : tab.title}
                 data-tab-id={tab.id}
                 data-session-id={tab.sessionId}
-                className={`top-tab${tab.active ? ' is-active' : ''}${tab.busy ? ' is-busy' : ''}`}
+                data-unread={tab.unread ? 'true' : undefined}
+                className={`top-tab${tab.active ? ' is-active' : ''}${tab.busy ? ' is-busy' : ''}${
+                  tab.unread ? ' is-unread' : ''
+                }`}
                 onClick={() => onSelectTab(tab.id)}
                 onAuxClick={(event) => {
                   if (event.button === 1) {
@@ -184,6 +187,14 @@ export function TopTabsBar({
                 }}
               >
                 {tab.busy && <span className="top-tab-busy" aria-label="Turn running" />}
+                {tab.unread && !tab.busy && (
+                  <span
+                    className="tab-unread-dot top-tab-unread"
+                    data-testid={`tab-unread-${tab.sessionId}`}
+                    aria-label="Unread"
+                    title="Unread"
+                  />
+                )}
                 <span className="top-tab-title">{tab.title}</span>
                 <button
                   type="button"

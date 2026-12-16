@@ -10,10 +10,11 @@
 //! sidecar is involved.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use opencode_core::event::AgentEvent;
 use opencode_core::permission::PermissionRequest;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 /// Tauri event name for every forwarded [`AgentEvent`].
@@ -106,11 +107,34 @@ impl EventSink for PermissionCaptureSink {
 /// (or shut the runtime down through [`crate::AppRuntime::shutdown`]).
 pub struct BridgeHandle {
     task: JoinHandle<()>,
+    control: mpsc::Sender<BridgeControl>,
+}
+
+/// Control messages for the bridge task (T64: deterministic flush before stop).
+enum BridgeControl {
+    /// Forward every event already queued in the broadcast channel, then ack.
+    Flush(oneshot::Sender<()>),
 }
 
 impl BridgeHandle {
-    /// Abort the bridge task and wait until it is gone.
+    /// Flush events already published into the broadcast channel, then abort
+    /// the bridge task and wait until it is gone.
+    ///
+    /// T64 retires a background turn's runtime as soon as the turn task exits.
+    /// `TurnFinished` (and the last deltas/tool events) are published just
+    /// before that, but the bridge task may not have forwarded them yet; the
+    /// flush makes sure they still reach the frontend before the bridge dies.
+    /// The flush is bounded so a stuck sink can never hang retirement.
     pub async fn stop(self) {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        if self
+            .control
+            .send(BridgeControl::Flush(ack_tx))
+            .await
+            .is_ok()
+        {
+            let _ = tokio::time::timeout(Duration::from_millis(750), ack_rx).await;
+        }
         self.task.abort();
         let _ = self.task.await;
     }
@@ -127,21 +151,56 @@ pub fn spawn_event_bridge(
     mut receiver: broadcast::Receiver<AgentEvent>,
     sink: Arc<dyn EventSink>,
 ) -> BridgeHandle {
+    let (control_tx, mut control_rx) = mpsc::channel::<BridgeControl>(1);
     let task = tokio::spawn(async move {
+        let mut control_open = true;
         loop {
-            match receiver.recv().await {
-                Ok(event) => sink.emit(&event),
-                Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    tracing::warn!(
-                        skipped,
-                        "agent event stream lagged; some events were dropped"
-                    );
+            tokio::select! {
+                biased;
+                control = control_rx.recv(), if control_open => {
+                    match control {
+                        Some(BridgeControl::Flush(ack)) => {
+                            // Drain everything already published (including events
+                            // that arrived while the control message was processed).
+                            loop {
+                                match receiver.try_recv() {
+                                    Ok(event) => sink.emit(&event),
+                                    Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                                        tracing::warn!(
+                                            skipped,
+                                            "agent event stream lagged; some events were dropped"
+                                        );
+                                    }
+                                    Err(
+                                        broadcast::error::TryRecvError::Empty
+                                        | broadcast::error::TryRecvError::Closed,
+                                    ) => break,
+                                }
+                            }
+                            let _ = ack.send(());
+                        }
+                        None => control_open = false,
+                    }
                 }
-                Err(broadcast::error::RecvError::Closed) => break,
+                message = receiver.recv() => {
+                    match message {
+                        Ok(event) => sink.emit(&event),
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(
+                                skipped,
+                                "agent event stream lagged; some events were dropped"
+                            );
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
             }
         }
     });
-    BridgeHandle { task }
+    BridgeHandle {
+        task,
+        control: control_tx,
+    }
 }
 
 #[cfg(test)]
@@ -188,6 +247,40 @@ mod tests {
         assert_eq!(sink.events(), vec![updated, finished]);
 
         bridge.stop().await;
+    }
+
+    /// T64: retiring a background runtime right after its turn finished must
+    /// still deliver the final events (`TurnFinished`) that were published just
+    /// before `stop`; the bridge flushes queued events before aborting.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_flushes_events_published_just_before_it() {
+        let bus = EventBus::new(32);
+        let receiver = bus.subscribe();
+        let sink = Arc::new(RecordingSink::new());
+        let event_sink: Arc<dyn EventSink> = sink.clone();
+        let bridge = spawn_event_bridge(receiver, event_sink);
+
+        let session_id = Uuid::new_v4();
+        let mut expected = Vec::new();
+        for index in 0..8u32 {
+            let event = AgentEvent::TextDelta {
+                session_id,
+                message_id: Uuid::new_v4(),
+                delta: format!("chunk {index}"),
+            };
+            bus.publish(event.clone());
+            expected.push(event);
+        }
+        let finished = AgentEvent::TurnFinished {
+            session_id,
+            steps: 1,
+            reason: TurnStopReason::Completed,
+        };
+        bus.publish(finished.clone());
+        expected.push(finished);
+
+        bridge.stop().await;
+        assert_eq!(sink.events(), expected);
     }
 }
 

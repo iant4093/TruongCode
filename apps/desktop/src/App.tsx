@@ -437,13 +437,14 @@ import {
 } from './lib/workbench';
 import {
   backgroundTurnNotice,
-  isBusySwitchRefusal,
+  isTransientSwitchError,
   isViewingOtherWhileRunning,
   mergeLiveTurns,
   overlayLiveSessionExtras,
   runningElsewhereNotice,
   runningSessionIdFor,
   runningSessionLabel,
+  sessionWorkspaceDiffersFrom,
 } from './lib/backgroundSessions';
 import {
   DeltaCoalescer,
@@ -2764,6 +2765,28 @@ export function App() {
     };
   }
 
+  /**
+   * T64: whether `sessionId` is known to belong to a different workspace than
+   * the one currently displayed. The current workspace's session list wins;
+   * otherwise the cross-project Home overview (and the hidden live cache for
+   * the running session) identify the workspace.
+   */
+  function sessionIsInAnotherWorkspace(sessionId: string): boolean {
+    const cur = ref.current;
+    const hidden = hiddenRunningRef.current;
+    return sessionWorkspaceDiffersFrom(sessionId, {
+      workspacePath: cur.board.workspacePath,
+      activeSessionId: cur.board.activeSessionId,
+      activeSession: cur.board.activeSession,
+      sessionIds: cur.board.sessions.map((session) => session.id),
+      overviewSessions: cur.overview?.sessions ?? [],
+      hiddenSession:
+        hidden === null
+          ? null
+          : { sessionId: hidden.sessionId, workspacePath: hidden.workspacePath },
+    });
+  }
+
   /** Current title for a session id (workspace list, Home overview, cache). */
   function sessionTitleForId(sessionId: string | null): string {
     if (sessionId === null) return 'Untitled';
@@ -2989,10 +3012,21 @@ export function App() {
           ? []
           : sessionSubtreeIds(cur.board.sessions, runningSession)),
       ];
+      // T64: while a turn runs, its subagent children live in the running
+      // workspace — they are not in the displayed workspace's session list
+      // when another workspace is shown. Any prompt from a session that is not
+      // part of the displayed workspace's list belongs to the (single) running
+      // turn's subtree, so it stays answerable; unknown prompts from the
+      // displayed workspace are still denied as abandoned.
+      const runningChildFromOtherWorkspace =
+        runningSession !== null &&
+        request.session_id !== cur.board.activeSessionId &&
+        !cur.board.sessions.some((session) => session.id === request.session_id);
       if (
         cur.board.activeSessionId !== null &&
         request.session_id !== cur.board.activeSessionId &&
-        !allowedPromptSessions.includes(request.session_id)
+        !allowedPromptSessions.includes(request.session_id) &&
+        !runningChildFromOtherWorkspace
       ) {
         void replyPermission(request.id, 'deny').catch(() => undefined);
         return;
@@ -3660,12 +3694,12 @@ export function App() {
     ) {
       return;
     }
-    // T22: a new tab/session must not silently cancel the active turn (the
-    // host's begin_transition would cancel it). Block with a quiet toast.
-    if (cur.board.busy || cur.board.cancelling) {
-      pushToast('info', 'Turn is running.');
-      return;
-    }
+    // T64: a new empty session can be created + displayed while a turn runs
+    // (the host creates it in the displayed workspace without cancelling the
+    // running turn). Capture the running session's live view first so
+    // returning mid-turn keeps the in-flight streaming; the running indicator,
+    // notice and Go to running stay active while the new session is shown.
+    captureHiddenRunningView();
     update((s) => ({ ...s, pendingSessionId: '__new__' }));
     try {
       const detail = await newSession();
@@ -3728,9 +3762,18 @@ export function App() {
       }));
       return;
     }
-    // T56: switching to a sibling session while a turn runs must not cancel
-    // it. Capture the running session's live view so returning mid-turn keeps
-    // the in-flight streaming; the host refuses cross-model targets cleanly.
+    // T64: tabs / Go to running / session links may point at a session in
+    // another workspace. The cross-workspace opener snapshots that workspace,
+    // keeps a running turn alive (view-while-running) and handles pending
+    // delete flush, drafts, unread and tab sync.
+    if (sessionIsInAnotherWorkspace(sessionId)) {
+      await handleOpenSession(sessionId);
+      return;
+    }
+    // T56/T64: switching to a sibling session while a turn runs must not
+    // cancel it. Capture the running session's live view so returning mid-turn
+    // keeps the in-flight streaming; the host builds a display runtime for
+    // another model/workspace without touching the running runtime.
     captureHiddenRunningView();
     update((s) => ({ ...s, pendingSessionId: sessionId }));
     try {
@@ -3761,9 +3804,9 @@ export function App() {
       clearSessionUnread(detail.session.id);
     } catch (reason) {
       const message = describeError(reason);
-      if (isBusySwitchRefusal(message)) {
-        // T56: another-model refusal while a turn runs — clean quiet toast and
-        // the running turn + displayed session stay exactly as they were.
+      if (isTransientSwitchError(message)) {
+        // T64: only a concurrent lifecycle/display switch is refused this way;
+        // show it quietly and leave the running turn + displayed session as-is.
         update((s) => ({ ...s, pendingSessionId: null }));
         pushToast('info', message);
       } else {
@@ -4957,10 +5000,10 @@ export function App() {
       if (cur.pendingSessionId !== null || cur.resyncing || cur.workspaceBusy) return;
     }
     flushPendingDeltas();
-    // T56: keep the running session's live view when switching away so a
-    // mid-turn return shows the in-flight text; same-workspace same-model
-    // targets load without cancelling, other workspaces/models are refused
-    // cleanly by the host.
+    // T56/T64: keep the running session's live view when switching away so a
+    // mid-turn return shows the in-flight text. Same-workspace/same-model
+    // targets reuse the current runtime; another model or another workspace
+    // builds a display runtime while the running turn keeps streaming.
     captureHiddenRunningView();
     update((s) => ({
       ...s,
@@ -5012,10 +5055,10 @@ export function App() {
     } catch (reason) {
       const message = describeError(reason);
       update((s) => ({ ...s, pendingSessionId: null }));
-      if (isBusySwitchRefusal(message)) {
-        // T56: cross-workspace / another-model refusal while a turn runs keeps
-        // the running turn and the displayed session intact; show the host's
-        // clean message (also for session-link chips — never "unavailable").
+      if (isTransientSwitchError(message)) {
+        // T64: only a concurrent lifecycle/display switch is refused this
+        // way; show the host's clean message (also for session-link chips —
+        // never "unavailable") and keep the running turn + displayed session.
         pushToast('info', message);
       } else if (fromMention) {
         // T44: clickable session links surface a clean message for deleted or
@@ -5215,9 +5258,10 @@ export function App() {
     }));
   }
 
-  /** Switch to a tab by id. T56: switching tabs while a turn runs is allowed —
-   *  the host displays the target session without cancelling the running turn
-   *  (same workspace + model); a cross-model target is refused cleanly. */
+  /** Switch to a tab by id. T56/T64: switching tabs while a turn runs is
+   *  allowed for any target — same runtime, another model, a new session or
+   *  another workspace (cross-workspace tabs delegate to the cross-workspace
+   *  opener); the running turn keeps running. */
   async function activateTabRecord(tabId: string) {
     const cur = ref.current;
     if (cur.phase !== 'ready' || cur.setupReconfigure) return;
@@ -7847,12 +7891,18 @@ export function App() {
   // tabs strip. The running session's tab shows the busy dot even when hidden.
   const tabViews: TabView[] = state.preferences.openTabs.map((tab) => {
     const active = tab.id === state.preferences.activeTabId;
+    const muted = state.sessionUi.muted.includes(tab.sessionId);
     return {
       id: tab.id,
       sessionId: tab.sessionId,
       title: tabTitleFor(tab.sessionId),
       active,
       busy: runningSessionId !== null && tab.sessionId === runningSessionId,
+      // T64: a hidden finish marks the session unread; its tab carries the same
+      // dot as the sidebar/Home rows so a cross-workspace finished turn stays
+      // noticeable even when its workspace is not the displayed one. Muted
+      // sessions keep the mark but hide the dot (T31).
+      unread: state.sessionUi.unread.includes(tab.sessionId) && !muted,
     };
   });
   const statusText = streamingLabel(board);
