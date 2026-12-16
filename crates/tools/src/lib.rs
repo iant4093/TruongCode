@@ -18,4 +18,5 @@ pub mod skill;
 pub mod todowrite;
 pub mod truncate;
 pub mod webfetch;
+pub mod websearch;
 pub mod write;

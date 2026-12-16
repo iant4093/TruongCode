@@ -324,6 +324,8 @@ export function summarizeToolCall(name: string, args: unknown): string {
       return path ? truncate(path, 84) : '.';
     case 'webfetch':
       return truncate(argString(args, 'url') ?? '', 96);
+    case 'websearch':
+      return truncate(argString(args, 'query') ?? '', 96);
     case 'todowrite': {
       const todos =
         args !== null && typeof args === 'object'

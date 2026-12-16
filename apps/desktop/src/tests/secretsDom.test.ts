@@ -163,6 +163,12 @@ describe('SecretsPanel — list (T107)', () => {
     expect(globalRows[1]?.querySelector('.secrets-updated')?.textContent).toBe('Updated 1m ago');
     // No input prefilled with any value in the list view.
     expect(container.querySelectorAll('input')).toHaveLength(0);
+    // The footnote points at the optional websearch keys while making clear
+    // that keyless search works without them.
+    const footnote = container.querySelector('.secrets-footnote')?.textContent ?? '';
+    expect(footnote).toContain('TAVILY_API_KEY');
+    expect(footnote).toContain('EXA_API_KEY');
+    expect(footnote).toContain('keyless web search works without them');
 
     const projectRows = Array.from(
       projectSection.querySelectorAll<HTMLLIElement>('li.secrets-row'),

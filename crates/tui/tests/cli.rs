@@ -71,7 +71,7 @@ const FINAL_TEXT: &str =
 const AGENTS_INSTRUCTIONS: &str =
     "CLI end-to-end instruction marker: always confirm before editing.";
 
-const BUILTIN_TOOL_NAMES: [&str; 13] = [
+const BUILTIN_TOOL_NAMES: [&str; 14] = [
     "read",
     "write",
     "edit",
@@ -84,6 +84,7 @@ const BUILTIN_TOOL_NAMES: [&str; 13] = [
     "bash_wait",
     "bash_kill",
     "webfetch",
+    "websearch",
     "todowrite",
 ];
 
@@ -2041,6 +2042,7 @@ async fn run_plan_mode_with_model_override_is_read_only() {
                 "grep",
                 "list",
                 "webfetch",
+                "websearch",
                 "todowrite",
                 "subagent"
             ],
@@ -3165,6 +3167,7 @@ async fn runtime_custom_primary_runner_uses_prompt_tools_model_temperature_and_s
         "apply_patch",
         "bash",
         "webfetch",
+        "websearch",
         "todowrite",
         "skill",
     ] {

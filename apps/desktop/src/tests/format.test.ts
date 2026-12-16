@@ -174,6 +174,14 @@ describe('tool argument summaries', () => {
     );
   });
 
+  it('summarizes a websearch query and ignores the optional provider', () => {
+    expect(
+      summarizeToolCall('websearch', { query: 'opencode official website', provider: 'tavily' }),
+    ).toBe('opencode official website');
+    expect(summarizeToolCall('websearch', { query: '  rust news  ' })).toBe('rust news');
+    expect(summarizeToolCall('websearch', { provider: 'exa' })).toBe('');
+  });
+
   it('falls back to the first string argument and never throws', () => {
     expect(summarizeToolCall('custom_tool', { count: 3, query: 'find me' })).toBe('find me');
     expect(summarizeToolCall('custom_tool', null)).toBe('');

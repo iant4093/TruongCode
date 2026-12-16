@@ -1036,7 +1036,15 @@ async fn run_continue_preserves_model_and_mode_and_persists_explicit_overrides()
     assert_exit(&out, 0, "turn four --mode plan");
     let body = s4.recorded_requests()[0].json();
     let tools = sorted_tool_names(&body);
-    for expected in ["read", "glob", "grep", "list", "webfetch", "subagent"] {
+    for expected in [
+        "read",
+        "glob",
+        "grep",
+        "list",
+        "webfetch",
+        "websearch",
+        "subagent",
+    ] {
         assert!(
             tools.iter().any(|name| name == expected),
             "plan mode keeps read-only tool `{expected}`: {tools:?}"

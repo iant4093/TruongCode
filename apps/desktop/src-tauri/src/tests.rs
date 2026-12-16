@@ -3968,7 +3968,7 @@ async fn browser_tools_are_registered_on_the_desktop_runtime() {
         );
     }
     // Built-in tools are still present alongside the browser set.
-    for builtin in ["read", "write", "webfetch", "todowrite"] {
+    for builtin in ["read", "write", "webfetch", "websearch", "todowrite"] {
         assert!(
             names.iter().any(|name| name == builtin),
             "{builtin} missing"
@@ -3984,6 +3984,39 @@ async fn browser_tools_are_registered_on_the_desktop_runtime() {
         "no browser manager -> no browser tools: {plain_names:?}"
     );
     plain.shutdown().await;
+}
+
+/// T110: the desktop runtime (shared `Runtime::build` plus the desktop-only
+/// browser/question tools) registers the read-only `websearch` tool with the
+/// existing `Webfetch` permission action and the `{query}` schema.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn desktop_runtime_registers_read_only_websearch_tool() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, _sink) = start_runtime(&fixture).await;
+
+    let names = runtime.active_tool_names().await;
+    assert!(
+        names.iter().any(|name| name == "websearch"),
+        "desktop runtime is missing websearch: {names:?}"
+    );
+    let tool = runtime
+        .active_tool("websearch")
+        .await
+        .expect("websearch is in the desktop live tool set");
+    assert_eq!(tool.name(), "websearch");
+    assert_eq!(tool.definition().name, "websearch");
+    assert_eq!(tool.permission_action(), Some(PermissionAction::Webfetch));
+    assert!(tool.is_read_only());
+    let parameters = tool.definition().parameters;
+    assert_eq!(parameters["required"], json!(["query"]));
+    assert_eq!(
+        parameters["properties"]["provider"]["enum"],
+        json!(["tavily", "exa"])
+    );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
 }
 
 /// T38: the browser IPC commands are registered with the documented wire
@@ -13809,6 +13842,7 @@ async fn general_subagent_child_edits_a_real_file_on_its_own_provider_and_automa
         "list",
         "bash",
         "webfetch",
+        "websearch",
         "todowrite",
     ] {
         assert!(
@@ -24415,6 +24449,7 @@ async fn custom_primary_agent_runs_the_main_turn_with_override_prompt_tools_and_
         "apply_patch",
         "bash",
         "webfetch",
+        "websearch",
         "todowrite",
     ] {
         assert!(

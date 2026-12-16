@@ -89,7 +89,7 @@ pub fn agents_list(paths: &ConfigPaths) -> Result<AgentsList, ConfigError> {
             scope: "builtin".to_owned(),
             built_in: true,
             model: config.agents.explore.clone(),
-            tools: "Read-only tools only (read, glob, grep, list, webfetch, …); no edits or shell"
+            tools: "Read-only tools only (read, glob, grep, list, webfetch, websearch, …); no edits or shell"
                 .to_owned(),
         },
         AgentRow {
