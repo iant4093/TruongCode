@@ -53,7 +53,7 @@ pub async fn send_prompt(
         Some(attachments) if !attachments.is_empty() => {
             state
                 .inner()
-                .send_prompt_with_attachments(&prompt, &attachments)
+                .send_prompt_with_attachments(&prompt, attachments)
                 .await
         }
         _ => state.inner().send_prompt(&prompt).await,

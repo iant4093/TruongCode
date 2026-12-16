@@ -305,6 +305,7 @@ function TurnCardImpl({
   sessionLinks,
   onOpenSessionLink,
   onQuote,
+  sendingImage = false,
 }: {
   turn: TurnView;
   selectedCallId: string | null;
@@ -319,6 +320,13 @@ function TurnCardImpl({
   onOpenSessionLink: (sessionId: string) => void;
   /** T46: add a selected passage or whole message to the composer's quote cards. */
   onQuote: (draft: QuoteDraft) => void;
+  /**
+   * T63: this turn's `send_prompt` request (carrying image attachments) is
+   * still in flight. While the optimistic bubble is already on screen, show
+   * `Sending image…` instead of `Waiting for the first token…` so the host/IPC
+   * + validation phase is not mistaken for a stuck provider.
+   */
+  sendingImage?: boolean;
 }) {
   const feed = useMemo(() => turnFeed(turn), [turn]);
   // T46 source anchors recorded with a quote: the request message for user
@@ -338,6 +346,9 @@ function TurnCardImpl({
     turn.blocks.length === 0 &&
     turn.tools.length === 0 &&
     turn.notices.length === 0;
+  // T63: only an in-flight send that actually carries images uses the
+  // `Sending image…` wording; text-only sends keep `Waiting for the first token…`.
+  const sendingImages = sendingImage && (turn.request?.images?.length ?? 0) > 0;
   // Only the trailing text block of a still-streaming turn is in progress;
   // earlier text blocks (before a tool/compaction/another message) are final
   // and keep their MarkdownView while the turn streams on.
@@ -583,6 +594,15 @@ function TurnCardImpl({
           <div className="steer-pending-row" role="status" data-testid="steer-pending">
             <CornerDownRight size={12} strokeWidth={1.8} aria-hidden="true" />
             <span>Applies at the next step…</span>
+          </div>
+        ) : waiting && sendingImages ? (
+          <div className="thinking-row image-sending-row" role="status" data-testid="image-sending">
+            <span className="thinking-dots" aria-hidden="true">
+              <span />
+              <span />
+              <span />
+            </span>
+            <span className="muted">Sending image…</span>
           </div>
         ) : waiting ? (
           <div className="thinking-row" role="status">

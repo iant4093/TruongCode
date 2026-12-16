@@ -55,7 +55,7 @@ use opencode_core::mode::AgentMode;
 use opencode_core::now_millis;
 
 use crate::app::SESSION_TITLE_MAX_CHARS;
-use crate::attachments::{sanitize_display_name, validate_attachments, AttachmentInput};
+use crate::attachments::{sanitize_display_name, validate_attachments_owned, AttachmentInput};
 use crate::export_file::MAX_SESSION_EXPORT_BYTES;
 
 /// Maximum accepted import payload (32 MiB), aligned with the T20 export cap.
@@ -353,7 +353,7 @@ fn validate_parts(
         }
     }
     if !images.is_empty() {
-        let validated = validate_attachments(&images).map_err(|error| {
+        let validated = validate_attachments_owned(images).map_err(|error| {
             format!("Message {position} has an invalid image attachment: {error}")
         })?;
         for (part_index, validated_image) in image_positions.into_iter().zip(validated) {

@@ -492,6 +492,13 @@ interface AppState {
    */
   pendingImages: PendingImage[];
   /**
+   * T63: optimistic turn whose `send_prompt` request (carrying images) is
+   * still in flight. The turn card shows `Sending image…` until the host
+   * accepts the payload (or first token/turn events arrive); cleared in the
+   * send's `finally`, so a rejected send falls back to its restored draft.
+   */
+  sendingTurnId: string | null;
+  /**
    * T46: quoted passages attached to the composer. In-memory only (like
    * `pendingImages`): cleared on a session switch and after a successful
    * send/queue, restored when a send fails. Drafts persist the raw text only.
@@ -735,6 +742,7 @@ function initialAppState(): AppState {
     historyCursor: null,
     historyDraft: '',
     pendingImages: [],
+    sendingTurnId: null,
     quotes: [],
     historyNavSignal: 0,
     focusSignal: 0,
@@ -1010,6 +1018,8 @@ export function App() {
   const lastResyncAtRef = useRef(0);
   const resyncInFlightRef = useRef(false);
   const resyncQueuedRef = useRef(false);
+  /** T63: synchronous guard so a double-click/double-Enter cannot start two sends. */
+  const sendInFlightRef = useRef(false);
   const lastPermissionIdRef = useRef<string | null>(null);
   const toastSeqRef = useRef(0);
   const toastTimersRef = useRef<Map<number, number>>(new Map());
@@ -3362,13 +3372,23 @@ export function App() {
     ) {
       return;
     }
+    // T63: `board.busy` only flips when the optimistic turn is committed below;
+    // this synchronous guard closes the async gap (MCP prompt expansion + the
+    // optimistic update) so a double-click or repeated Enter cannot start two
+    // sends — and therefore cannot upload the same image twice.
+    if (sendInFlightRef.current) return;
+    sendInFlightRef.current = true;
     // T57: resolve a leading MCP prompt command (`/server:prompt args…`) to
     // the rendered `prompts/get` text before anything is cleared or sent; a
     // validation/transport error keeps the draft untouched and toasts.
     const expanded = await expandMcpPromptDraft(cur.draft);
-    if (expanded !== null && 'busy' in expanded) return;
+    if (expanded !== null && 'busy' in expanded) {
+      sendInFlightRef.current = false;
+      return;
+    }
     if (expanded !== null && 'error' in expanded) {
       pushToast('error', expanded.error);
+      sendInFlightRef.current = false;
       return;
     }
     // T46: compose the quoted context once, at the send boundary. The raw
@@ -3419,6 +3439,7 @@ export function App() {
     update((s) => ({
       ...s,
       board: optimistic,
+      sendingTurnId: turnId,
       draft: '',
       pendingImages: [],
       quotes: [],
@@ -3480,6 +3501,12 @@ export function App() {
         historyDraft: '',
       }));
       void resync();
+    } finally {
+      // T63: the host has accepted or rejected the payload (or the turn ended
+      // first). Clear the in-flight guard and the `Sending image…` status; the
+      // turn card then shows the normal provider wait or the restored draft.
+      sendInFlightRef.current = false;
+      update((s) => (s.sendingTurnId === null ? s : { ...s, sendingTurnId: null }));
     }
   }
 
@@ -9066,6 +9093,7 @@ export function App() {
                           sessionLinks={sessionLinkIndex}
                           onOpenSessionLink={handleOpenSessionLink}
                           onQuote={handleAddQuote}
+                          sendingImage={state.sendingTurnId === turn.id}
                         />
                       ))}
                     </div>

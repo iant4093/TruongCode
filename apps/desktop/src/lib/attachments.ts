@@ -11,6 +11,36 @@
 // retained when `send_prompt` rejects.
 
 import type { ImageAttachmentInput, ReadImageAttachment } from '../contract';
+import {
+  base64FromDataUrl,
+  optimizeImageData,
+  sniffBase64ImageMime,
+  type ImageOptimizationInfo,
+  type OptimizeImageResult,
+} from './imageOptimize';
+
+// T63: the pure image-optimization policy and its byte helpers live in
+// `imageOptimize.ts`; re-export them here so the composer and the existing
+// attachment tests keep one import surface.
+export {
+  IMAGE_OPTIMIZE_POLICY,
+  OPTIMIZED_MAX_BYTES,
+  base64FromDataUrl,
+  base64ToBlob,
+  chooseOptimizedCandidate,
+  fitWithin,
+  formatImageSize,
+  imageOptimizationNote,
+  imageOptimizationSummary,
+  planImageOptimization,
+  shouldOptimizeImage,
+  sniffBase64ImageMime,
+  type ImageDimensions,
+  type ImageOptimizationInfo,
+  type ImageOptimizeInput,
+  type OptimizedImageMime,
+  type OptimizeStep,
+} from './imageOptimize';
 
 /** Maximum images staged / sent per message (matches the Rust host). */
 export const MAX_IMAGE_COUNT = 4;
@@ -55,6 +85,8 @@ export interface IncomingImage {
   name: string;
   size: number;
   data: string;
+  /** T63: present only when the image was downscaled/re-encoded before staging. */
+  optimization?: ImageOptimizationInfo;
 }
 
 /** One staged composer attachment (in-memory only, never persisted). */
@@ -68,7 +100,14 @@ export interface PendingImage {
   data: string;
   /** `data:image/...;base64,...` URL used for the local thumbnail only. */
   previewUrl: string;
+  /** T63: original dimensions/bytes when the staged bytes were downscaled or re-encoded. */
+  optimization?: ImageOptimizationInfo;
 }
+
+/** `ReadImageAttachment` plus the T63 optimization metadata when bytes changed. */
+export type StagedReadAttachment = ReadImageAttachment & {
+  optimization?: ImageOptimizationInfo;
+};
 
 export interface StageResult {
   images: PendingImage[];
@@ -159,18 +198,6 @@ export function displayImageName(raw: string | null | undefined): string {
   return cleaned.length > 0 ? cleaned : 'image';
 }
 
-/** Human-readable raw byte size: `512 B`, `1.5 KB`, `8 MB`. */
-export function formatImageSize(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
-  if (bytes < 1024) return `${Math.round(bytes)} B`;
-  if (bytes < 1024 * 1024) {
-    const kb = bytes / 1024;
-    return `${kb >= 10 ? Math.round(kb) : kb.toFixed(1).replace(/\.0$/, '')} KB`;
-  }
-  const mb = bytes / (1024 * 1024);
-  return `${mb >= 10 ? Math.round(mb) : mb.toFixed(1).replace(/\.0$/, '')} MB`;
-}
-
 /** `data:` URL for one image part (used for transcript thumbnails/previews). */
 export function imageDataUrl(mediaType: string, data: string): string {
   return `data:${mediaType};base64,${data}`;
@@ -256,6 +283,7 @@ export function stageImages(
       size: candidate.size,
       data: candidate.data,
       previewUrl: imageDataUrl(mediaType, candidate.data),
+      ...(candidate.optimization ? { optimization: candidate.optimization } : {}),
     });
     total += candidate.size;
   });
@@ -265,7 +293,7 @@ export function stageImages(
 /** Stage already-host-validated `read_image_attachment` results (picker path). */
 export function stageReadAttachments(
   existing: readonly PendingImage[],
-  read: readonly ReadImageAttachment[],
+  read: readonly StagedReadAttachment[],
   makeId: (index: number) => string,
 ): StageResult {
   return stageImages(
@@ -275,9 +303,54 @@ export function stageReadAttachments(
       name: item.name,
       size: item.size,
       data: item.data,
+      ...(item.optimization ? { optimization: item.optimization } : {}),
     })),
     makeId,
   );
+}
+
+/**
+ * T63: optimize one host-validated picker read before staging. The native
+ * dialog path hands us base64 from `read_image_attachment`; when the image is
+ * large (or over 2048 px), re-encode/downscale it in the WebView so the
+ * `send_prompt` IPC payload, SQLite row and provider upload shrink. Falls back
+ * to the original bytes unchanged whenever optimization is unavailable/fails.
+ */
+export async function optimizeReadAttachment(
+  read: ReadImageAttachment,
+): Promise<StagedReadAttachment> {
+  const mediaType = normalizeImageMime(read.media_type);
+  if (mediaType === null) return read;
+  const optimized: OptimizeImageResult = await optimizeImageData({
+    mediaType,
+    data: read.data,
+    size: read.size,
+  });
+  return {
+    ...read,
+    media_type: optimized.media_type,
+    data: optimized.data,
+    size: optimized.size,
+    ...(optimized.optimization ? { optimization: optimized.optimization } : {}),
+  };
+}
+
+/**
+ * T63: picker path optimized staging — one `read_image_attachment` result per
+ * selected file, optimized sequentially (bounded memory) then staged through
+ * the same caps as every other path. `stageReadAttachments` stays synchronous
+ * and unchanged for callers that already hold final bytes.
+ */
+export async function stageReadAttachmentFiles(
+  existing: readonly PendingImage[],
+  read: readonly ReadImageAttachment[],
+  makeId: (index: number) => string,
+): Promise<StageResult> {
+  const optimized: StagedReadAttachment[] = [];
+  for (const item of read) {
+    optimized.push(await optimizeReadAttachment(item));
+  }
+  return stageReadAttachments(existing, optimized, makeId);
 }
 
 // ---------------------------------------------------------------------------
@@ -304,63 +377,14 @@ function readFileAsDataUrl(file: File): Promise<string> {
   });
 }
 
-/** Extract raw base64 from a `data:<mime>;base64,...` URL, or null. */
-export function base64FromDataUrl(dataUrl: string): string | null {
-  if (typeof dataUrl !== 'string') return null;
-  const comma = dataUrl.indexOf(',');
-  if (comma < 0) return null;
-  const header = dataUrl.slice(0, comma);
-  if (!/;base64$/i.test(header)) return null;
-  const data = dataUrl.slice(comma + 1);
-  return data.length > 0 ? data : null;
-}
-
-const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-const GIF_SIGNATURES = ['GIF87a', 'GIF89a'];
-
-/**
- * Sniff the image type from the first bytes of a base64 payload (same magic
- * signatures as the Rust host) so dropped/pasted files with a lying MIME type
- * are rejected before staging. Returns null when the prefix is unreadable or
- * not one of the allowed image formats.
- */
-export function sniffBase64ImageMime(data: string): ImageMime | null {
-  if (typeof data !== 'string' || data.length < 8 || typeof atob !== 'function') return null;
-  let bytes: Uint8Array;
-  try {
-    const binary = atob(data.slice(0, 24));
-    bytes = new Uint8Array(binary.length);
-    for (let index = 0; index < binary.length; index += 1) {
-      bytes[index] = binary.charCodeAt(index);
-    }
-  } catch {
-    return null;
-  }
-  if (bytes.length >= 8 && PNG_SIGNATURE.every((byte, index) => bytes[index] === byte)) {
-    return 'image/png';
-  }
-  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
-    return 'image/jpeg';
-  }
-  if (bytes.length >= 6) {
-    const head = String.fromCharCode(...bytes.slice(0, 6));
-    if (GIF_SIGNATURES.includes(head)) return 'image/gif';
-  }
-  if (
-    bytes.length >= 12 &&
-    String.fromCharCode(...bytes.slice(0, 4)) === 'RIFF' &&
-    String.fromCharCode(...bytes.slice(8, 12)) === 'WEBP'
-  ) {
-    return 'image/webp';
-  }
-  return null;
-}
-
 /**
  * Read browser `File` objects (drop / paste / hidden file-input fallback) into
  * validated incoming images + short errors. Type/size are checked before any
  * read; the base64 payload is sniffed against the declared MIME; files are read
- * one at a time via FileReader so huge batches cannot lock the UI.
+ * one at a time via FileReader so huge batches cannot lock the UI. T63: each
+ * validated file is then optimized (downscaled/re-encoded WebP when large)
+ * before it is returned for staging; small images and all fallback paths keep
+ * the original bytes byte-identical.
  */
 export async function readImageFiles(files: readonly File[]): Promise<{
   images: IncomingImage[];
@@ -394,7 +418,14 @@ export async function readImageFiles(files: readonly File[]): Promise<{
         errors.push(IMAGE_ERRORS.mismatch);
         continue;
       }
-      images.push({ media_type: mediaType, name: displayImageName(file.name), size, data });
+      const optimized = await optimizeImageData({ mediaType, data, size, blob: file });
+      images.push({
+        media_type: optimized.media_type,
+        name: displayImageName(file.name),
+        size: optimized.size,
+        data: optimized.data,
+        ...(optimized.optimization ? { optimization: optimized.optimization } : {}),
+      });
     } catch {
       errors.push(IMAGE_ERRORS.unreadable);
     }

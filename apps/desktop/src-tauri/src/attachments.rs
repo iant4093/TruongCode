@@ -77,8 +77,21 @@ pub struct ReadImageAttachment {
 /// Validate raw attachment inputs and convert them to core image attachments.
 ///
 /// An empty slice is valid and returns an empty vector (text-only sends are
-/// unchanged). Every error is a short, clean user-facing string.
+/// unchanged). Every error is a short, clean user-facing string. Borrowed
+/// callers clone the inputs first; the `send_prompt` hot path uses
+/// [`validate_attachments_owned`] to move the (potentially multi-megabyte)
+/// base64 strings instead of cloning them.
 pub fn validate_attachments(inputs: &[AttachmentInput]) -> Result<Vec<ImageAttachment>, String> {
+    validate_attachments_owned(inputs.to_vec())
+}
+
+/// T63: owned variant of [`validate_attachments`] — identical validation,
+/// but the base64 payloads are moved into the resulting [`ImageAttachment`]s
+/// instead of being cloned (one fewer multi-MiB allocation/copy per image on
+/// the `send_prompt` path).
+pub fn validate_attachments_owned(
+    inputs: Vec<AttachmentInput>,
+) -> Result<Vec<ImageAttachment>, String> {
     if inputs.len() > MAX_ATTACHMENTS {
         return Err(ERR_TOO_MANY_IMAGES.to_owned());
     }
@@ -113,7 +126,7 @@ pub fn validate_attachments(inputs: &[AttachmentInput]) -> Result<Vec<ImageAttac
         }
         images.push(ImageAttachment {
             media_type,
-            data: input.data.clone(),
+            data: input.data,
             name: sanitize_display_name(input.name.as_deref()),
         });
     }
@@ -244,6 +257,22 @@ pub fn sanitize_display_name(name: Option<&str>) -> Option<String> {
 const BASE64_ALPHABET: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
+/// Invalid-byte sentinel in the decode lookup table.
+const BASE64_INVALID: u8 = 0xFF;
+
+/// 256-entry ASCII → 6-bit-value table (`BASE64_INVALID` for everything else,
+/// including padding and whitespace). Turns the per-character branch ladder of
+/// the original decoder into one indexed load per base64 character.
+const BASE64_DECODE: [u8; 256] = {
+    let mut table = [BASE64_INVALID; 256];
+    let mut index = 0usize;
+    while index < 64 {
+        table[BASE64_ALPHABET[index] as usize] = index as u8;
+        index += 1;
+    }
+    table
+};
+
 /// Encode bytes as standard padded base64.
 pub fn encode_base64(bytes: &[u8]) -> String {
     let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -268,17 +297,6 @@ pub fn encode_base64(bytes: &[u8]) -> String {
     encoded
 }
 
-fn base64_value(byte: u8) -> Option<u32> {
-    match byte {
-        b'A'..=b'Z' => Some(u32::from(byte - b'A')),
-        b'a'..=b'z' => Some(u32::from(byte - b'a') + 26),
-        b'0'..=b'9' => Some(u32::from(byte - b'0') + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    }
-}
-
 fn invalid_base64() -> String {
     "Image data is not valid base64.".to_owned()
 }
@@ -288,6 +306,11 @@ fn invalid_base64() -> String {
 /// Rejects whitespace/URL-safe characters, a length that is not a multiple of
 /// four, misplaced padding and invalid alphabet characters. Returns a clean
 /// validation message on failure.
+///
+/// T63: table-driven hot loop — the previous per-character `match` ladder
+/// dominated `validate_attachments` (≈70–85 ms for a 9 MiB payload in a
+/// release build); the decoded bytes, padding rules and error message are
+/// unchanged.
 pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
     let bytes = input.as_bytes();
     if bytes.is_empty() {
@@ -298,42 +321,51 @@ pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
     }
     let mut decoded = Vec::with_capacity(bytes.len() / 4 * 3);
     let quad_count = bytes.len() / 4;
+    let last_index = quad_count - 1;
     for (index, quad) in bytes.chunks_exact(4).enumerate() {
-        let is_last = index + 1 == quad_count;
-        if quad[0] == b'=' || quad[1] == b'=' {
+        let is_last = index == last_index;
+        let &[first, second, third, fourth] = quad else {
+            return Err(invalid_base64());
+        };
+        // `=` maps to BASE64_INVALID, so padding in the first two positions is
+        // rejected here together with every other non-alphabet byte.
+        let val0 = u32::from(BASE64_DECODE[usize::from(first)]);
+        let val1 = u32::from(BASE64_DECODE[usize::from(second)]);
+        let invalid = u32::from(BASE64_INVALID);
+        if val0 == invalid || val1 == invalid {
             return Err(invalid_base64());
         }
-        let (padding, val2, val3) = if quad[2] == b'=' {
-            if quad[3] != b'=' {
+        if third == b'=' {
+            // Two padding characters: only the final quad, and both `=`.
+            if fourth != b'=' || !is_last {
                 return Err(invalid_base64());
             }
-            (2usize, 0u32, 0u32)
-        } else if quad[3] == b'=' {
-            (
-                1usize,
-                base64_value(quad[2]).ok_or_else(invalid_base64)?,
-                0u32,
-            )
-        } else {
-            (
-                0usize,
-                base64_value(quad[2]).ok_or_else(invalid_base64)?,
-                base64_value(quad[3]).ok_or_else(invalid_base64)?,
-            )
-        };
-        if padding > 0 && !is_last {
+            let combined = (val0 << 18) | (val1 << 12);
+            decoded.push(((combined >> 16) & 0xFF) as u8);
+            continue;
+        }
+        let val2 = u32::from(BASE64_DECODE[usize::from(third)]);
+        if val2 == invalid {
             return Err(invalid_base64());
         }
-        let val0 = base64_value(quad[0]).ok_or_else(invalid_base64)?;
-        let val1 = base64_value(quad[1]).ok_or_else(invalid_base64)?;
+        if fourth == b'=' {
+            // One padding character: only the final quad.
+            if !is_last {
+                return Err(invalid_base64());
+            }
+            let combined = (val0 << 18) | (val1 << 12) | (val2 << 6);
+            decoded.push(((combined >> 16) & 0xFF) as u8);
+            decoded.push(((combined >> 8) & 0xFF) as u8);
+            continue;
+        }
+        let val3 = u32::from(BASE64_DECODE[usize::from(fourth)]);
+        if val3 == invalid {
+            return Err(invalid_base64());
+        }
         let combined = (val0 << 18) | (val1 << 12) | (val2 << 6) | val3;
         decoded.push(((combined >> 16) & 0xFF) as u8);
-        if padding < 2 {
-            decoded.push(((combined >> 8) & 0xFF) as u8);
-        }
-        if padding < 1 {
-            decoded.push((combined & 0xFF) as u8);
-        }
+        decoded.push(((combined >> 8) & 0xFF) as u8);
+        decoded.push((combined & 0xFF) as u8);
     }
     Ok(decoded)
 }
@@ -404,6 +436,49 @@ mod tests {
             );
         }
         assert!(decode_base64("").expect("empty decodes").is_empty());
+    }
+
+    #[test]
+    fn table_decoder_keeps_padding_and_alphabet_edges_strict() {
+        // Valid one/two/three-byte final quads and the non-canonical bits that
+        // the original decoder also accepted.
+        for (encoded, expected) in [
+            ("AA==", vec![0u8]),
+            ("AAA=", vec![0u8, 0u8]),
+            ("AAAA", vec![0u8, 0u8, 0u8]),
+            ("/w==", vec![0xFFu8]),
+            ("//8=", vec![0xFFu8, 0xFFu8]),
+            ("///9", vec![0xFFu8, 0xFFu8, 0xFD]),
+            ("Zg==", b"f".to_vec()),
+            ("Zm8=", b"fo".to_vec()),
+            ("Zm9v", b"foo".to_vec()),
+        ] {
+            assert_eq!(
+                decode_base64(encoded).expect("valid edge vector"),
+                expected,
+                "decoding {encoded}"
+            );
+        }
+        for bad in [
+            "A===",     // padding in the second position
+            "AA=A",     // padding followed by data
+            "AAA==",    // length not a multiple of four
+            "AA==AAAA", // padding on a non-final quad
+            "AAAA====", // padding starts a new quad
+            "====",     // only padding
+            "A A=",     // whitespace
+            "AAAA\n",   // trailing newline
+            "AAAA\0",   // trailing NUL (length)
+            "AAAA-___", // URL-safe alphabet
+        ] {
+            assert!(
+                decode_base64(bad).is_err(),
+                "expected `{bad:?}` to be rejected as invalid base64"
+            );
+        }
+        // A payload that is valid base64 but decodes to an invalid length in a
+        // non-final quad with padding is rejected as well.
+        assert!(decode_base64("AA==AAAA").is_err());
     }
 
     #[test]
@@ -515,6 +590,56 @@ mod tests {
                 .expect("16 MiB total allowed")
                 .len(),
             2
+        );
+    }
+
+    #[test]
+    fn owned_validation_matches_borrowed_and_moves_payloads() {
+        let png = encode_base64(&png_bytes(24));
+        let inputs = vec![
+            input("image/png", Some("red.png"), png.clone()),
+            input(
+                "image/jpeg",
+                Some("photo.jpg"),
+                encode_base64(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00]),
+            ),
+        ];
+        let borrowed = validate_attachments(&inputs).expect("borrowed valid");
+        let owned = validate_attachments_owned(inputs.clone()).expect("owned valid");
+        assert_eq!(borrowed, owned);
+        assert_eq!(owned[0].data, png);
+        assert_eq!(owned[0].name.as_deref(), Some("red.png"));
+
+        // Every error path produces the same clean message.
+        let bad_cases = vec![
+            vec![input("image/svg+xml", None, png.clone())],
+            vec![input("image/png", None, String::new())],
+            vec![input("image/png", None, "not-base64!!".to_owned())],
+            vec![input("image/png", None, encode_base64(b"plain text"))],
+            vec![input(
+                "image/png",
+                None,
+                "A".repeat(MAX_ENCODED_IMAGE_LEN + 4),
+            )],
+            vec![input("image/png", None, png.clone()); 5],
+        ];
+        for bad in bad_cases {
+            let borrowed_error = validate_attachments(&bad).expect_err("borrowed rejects");
+            let owned_error = validate_attachments_owned(bad).expect_err("owned rejects");
+            assert_eq!(borrowed_error, owned_error);
+        }
+
+        // Total cap still applies to the owned path (two 8 MiB images + 1 byte).
+        let max_image = encode_base64(&png_bytes(MAX_IMAGE_BYTES - PNG_HEADER.len()));
+        let tiny = encode_base64(&png_bytes(8));
+        let three = vec![
+            input("image/png", Some("a.png"), max_image.clone()),
+            input("image/png", Some("b.png"), max_image),
+            input("image/png", Some("c.png"), tiny),
+        ];
+        assert_eq!(
+            validate_attachments_owned(three).unwrap_err(),
+            ERR_TOTAL_TOO_LARGE
         );
     }
 
