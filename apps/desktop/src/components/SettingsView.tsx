@@ -100,6 +100,8 @@ export function SettingsView({
   permissionError,
   titleModelPending,
   titleModelError,
+  autoResumePending,
+  autoResumeError,
   subagentModelPending,
   subagentModelError,
   generalModelPending,
@@ -113,6 +115,7 @@ export function SettingsView({
   onShowAllModels,
   onSetProviderVisibility,
   onSetTitleModel,
+  onSetAutoResume,
   onSetSubagentModel,
   onSetGeneralModel,
   onSaveCustomCommand,
@@ -200,6 +203,8 @@ export function SettingsView({
   permissionError: string | null;
   titleModelPending: boolean;
   titleModelError: string | null;
+  autoResumePending: boolean;
+  autoResumeError: string | null;
   subagentModelPending: boolean;
   subagentModelError: string | null;
   generalModelPending: boolean;
@@ -214,6 +219,7 @@ export function SettingsView({
   onShowAllModels: () => void;
   onSetProviderVisibility: (providerId: string, visible: boolean) => void;
   onSetTitleModel: (model: string | null) => void;
+  onSetAutoResume: (enabled: boolean) => void;
   onSetSubagentModel: (model: string | null) => void;
   onSetGeneralModel: (model: string | null) => void;
   /** T79: save (create/edit) one custom command; resolves with the host error or null. */
@@ -416,6 +422,16 @@ export function SettingsView({
               preferences={preferences}
               sidebarShortcut={sidebarShortcut}
               onChangePreferences={onChangePreferences}
+              autoResume={overview?.auto_resume ?? true}
+              autoResumeReady={overview !== null}
+              autoResumePending={autoResumePending}
+              autoResumeError={
+                autoResumeError ??
+                (overview === null && overviewError !== null
+                  ? `Could not load the saved auto-resume setting: ${overviewError}`
+                  : null)
+              }
+              onSetAutoResume={onSetAutoResume}
               onOpenWorkspace={onOpenWorkspace}
               onOpenSetup={onOpenSetup}
               canChangeSetup={canChangeSetup}

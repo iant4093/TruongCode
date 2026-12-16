@@ -99,6 +99,7 @@ import {
   sendPrompt,
   sendPromptToSession,
   setAgent,
+  setAutoResume,
   signOutMcp,
   setGeneralModel,
   setModel,
@@ -531,6 +532,7 @@ import {
   dismissPermission,
   initialState,
   markSessionRunning,
+  markHiddenAutoResumeRunning,
   nextReasoningVariant,
   pushAlert,
   rollbackOptimisticTurn,
@@ -656,6 +658,9 @@ interface AppState {
   /** Title-generation model change in flight + inline error (T19). */
   titleModelPending: boolean;
   titleModelError: string | null;
+  /** T90: background-shell auto-resume preference change in flight + inline error. */
+  autoResumePending: boolean;
+  autoResumeError: string | null;
   /** Subagent (Explore) model change in flight + inline error (T41). */
   subagentModelPending: boolean;
   subagentModelError: string | null;
@@ -988,6 +993,8 @@ function initialAppState(): AppState {
     permissionError: null,
     titleModelPending: false,
     titleModelError: null,
+    autoResumePending: false,
+    autoResumeError: null,
     subagentModelPending: false,
     subagentModelError: null,
     generalModelPending: false,
@@ -2729,6 +2736,39 @@ export function App() {
     );
   }
 
+  // Settings → Preferences: T90 background-shell auto-resume. The host
+  // persists the global `auto_resume` key and applies it immediately without
+  // rebuilding the runtime or cancelling any turn, so this works while a turn
+  // is running; a pending debounce re-checks the flag before starting.
+  async function handleSetAutoResume(enabled: boolean) {
+    const cur = ref.current;
+    if (cur.phase !== 'ready' || cur.autoResumePending || isUpdateInFlight(cur.update.phase)) {
+      return;
+    }
+    if (enabled === (cur.settingsOverview?.auto_resume ?? true)) return;
+    settingsSeqRef.current += 1; // invalidate any in-flight overview refresh
+    update((s) => ({ ...s, autoResumePending: true, autoResumeError: null }));
+    try {
+      const overview = await setAutoResume(enabled);
+      update((s) => ({
+        ...s,
+        settingsOverview: overview,
+        autoResumePending: false,
+        autoResumeError: null,
+      }));
+      pushToast(
+        'success',
+        enabled
+          ? 'Background shells will auto-resume idle chats.'
+          : 'Background shell auto-resume is off; results wait for your next message.',
+      );
+    } catch (reason) {
+      const message = describeError(reason);
+      update((s) => ({ ...s, autoResumePending: false, autoResumeError: message }));
+      pushToast('error', `Could not update background auto-resume: ${message}`);
+    }
+  }
+
   // Settings → Models: dedicated title-generation model (T19). The host writes
   // the global `title_model` and rebuilds/adopts the runtime so the active
   // session's detached titler uses the chosen provider/model; the main chat
@@ -3850,6 +3890,20 @@ export function App() {
     // Tool lifecycle, step/turn finish, permissions, errors and other control
     // events must observe every delta that arrived before them — in order.
     flushPendingDeltas();
+    // T90: a background shell that finished while its chat was idle starts an
+    // automatic resume turn on the host (no local send). Its first event is the
+    // synthetic completion notice delivered as `steer_injected`; mark that
+    // known, non-displayed top-level session as running so the sidebar, Inbox
+    // and tabs show Working immediately, and so the normal hidden-finish path
+    // (unread mark + toast + background resync) applies when `turn_finished`
+    // arrives. See `markHiddenAutoResumeRunning` (subagent children and
+    // sessions from another workspace are left untouched).
+    if (event.type === 'steer_injected') {
+      update((s) => {
+        const nextBoard = markHiddenAutoResumeRunning(s.board, event);
+        return nextBoard === s.board ? s : { ...s, board: nextBoard };
+      });
+    }
     const cur = ref.current;
     if (cur.phase !== 'ready') return;
 
@@ -11184,6 +11238,8 @@ export function App() {
         permissionError={state.permissionError}
         titleModelPending={state.titleModelPending}
         titleModelError={state.titleModelError}
+        autoResumePending={state.autoResumePending}
+        autoResumeError={state.autoResumeError}
         subagentModelPending={state.subagentModelPending}
         subagentModelError={state.subagentModelError}
         generalModelPending={state.generalModelPending}
@@ -11197,6 +11253,7 @@ export function App() {
         onShowAllModels={handleShowAllModels}
         onSetProviderVisibility={handleSetProviderVisibility}
         onSetTitleModel={(model) => void handleSetTitleModel(model)}
+        onSetAutoResume={(enabled) => void handleSetAutoResume(enabled)}
         onSetSubagentModel={(model) => void handleSetSubagentModel(model)}
         onSetGeneralModel={(model) => void handleSetGeneralModel(model)}
         onSaveCustomCommand={handleSaveCustomCommand}

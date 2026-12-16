@@ -687,6 +687,18 @@ impl Runtime {
                 )?,
             },
         };
+        // T90: background shells write full logs under the same explicit (or
+        // environment-derived) state root as snapshots. `None` (no XDG/HOME)
+        // simply disables full logs; shells still run.
+        let background_log_root = options
+            .state_root
+            .clone()
+            .or_else(opencode_storage::snapshots::default_state_root)
+            .map(|state_root| opencode_core::background_shells::background_log_root(&state_root));
+        let bash_tool = match background_log_root {
+            Some(root) => BashTool::with_log_root(root),
+            None => BashTool::new(),
+        };
         let events = EventBus::new(EventBus::DEFAULT_CAPACITY);
         let permission_tracker = PermissionTracker::new();
 
@@ -722,7 +734,7 @@ impl Runtime {
             Arc::new(GlobTool::new()),
             Arc::new(GrepTool::new()),
             Arc::new(ListTool::new()),
-            Arc::new(BashTool::new()),
+            Arc::new(bash_tool),
             // T81: real background shells — `bash { background: true }` returns
             // a shell id; these three manage it. All three stay mutating (not
             // read-only) so Plan/Explore never advertise them, like `bash`.

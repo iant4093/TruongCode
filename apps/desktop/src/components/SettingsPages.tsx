@@ -159,6 +159,11 @@ export function PreferencesPanel({
   onOpenSetup,
   canChangeSetup,
   sidebarShortcut = '',
+  autoResume,
+  autoResumeReady,
+  autoResumePending,
+  autoResumeError,
+  onSetAutoResume,
 }: {
   phase: ShellPhase;
   board: WorkbenchState;
@@ -170,6 +175,14 @@ export function PreferencesPanel({
   canChangeSetup: boolean;
   /** T50: effective toggle-sidebar hint (`''` when unbound). */
   sidebarShortcut?: string;
+  /** T90: saved `auto_resume` preference (default on). */
+  autoResume: boolean;
+  /** False until the settings overview has loaded the saved preference. */
+  autoResumeReady: boolean;
+  /** True while `set_auto_resume` is in flight. */
+  autoResumePending: boolean;
+  autoResumeError: string | null;
+  onSetAutoResume: (enabled: boolean) => void;
 }) {
   const activeModel = board.models.find((model) => model.id === board.modelId) ?? null;
   const provider = activeModel === null ? null : providerLabel(activeModel.provider);
@@ -271,6 +284,30 @@ export function PreferencesPanel({
             label="Auto-accept permissions"
           />
         </Row>
+      </div>
+
+      <SectionTitle>Background shells</SectionTitle>
+      <div
+        className="card settings-pref-card"
+        role="group"
+        aria-label="Background shell preferences"
+      >
+        <Row
+          title="Auto-resume when a background shell finishes"
+          description="When a background command finishes while its chat is idle, start a new turn that delivers the result automatically (the same as OpenCode). Shells finishing together share one resume turn, oldest first. Inline bash_wait/bash_kill results never trigger a resume; with this off, results wait for your next message. CLI runs never auto-resume."
+        >
+          <ToggleSwitch
+            checked={autoResume}
+            onChange={onSetAutoResume}
+            label="Auto-resume when a background shell finishes"
+            disabled={!autoResumeReady || autoResumePending || locked}
+          />
+        </Row>
+        {autoResumeError && (
+          <div className="error-banner settings-error-row" role="alert">
+            <span>{autoResumeError}</span>
+          </div>
+        )}
       </div>
 
       <SectionTitle>Workspace</SectionTitle>

@@ -762,7 +762,7 @@ async fn terminal_ipc_commands_and_events_work_end_to_end() {
     }
 
     let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
-    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
     app.manage(Arc::clone(&runtime));
 
     let terminal_sink: Arc<dyn TerminalEventSink> =

@@ -646,16 +646,14 @@ async fn start_lab() -> Lab {
         .build(mock_context_with_updater_plugin())
         .expect("build mock Tauri application");
     let event_sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
-    let runtime = Arc::new(
-        AppRuntime::start(
-            fixture
-                .options()
-                .with_mcp_auth_sink(auth_sink.clone() as Arc<dyn McpAuthEventSink>)
-                .with_oauth_opener(opener),
-            event_sink,
-        )
-        .await,
-    );
+    let runtime = AppRuntime::start(
+        fixture
+            .options()
+            .with_mcp_auth_sink(auth_sink.clone() as Arc<dyn McpAuthEventSink>)
+            .with_oauth_opener(opener),
+        event_sink,
+    )
+    .await;
     app.manage(Arc::clone(&runtime));
     let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
         .build()

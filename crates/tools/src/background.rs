@@ -14,11 +14,25 @@
 //!
 //! stdout and stderr are drained concurrently into one shared, bounded
 //! in-memory tail ([`opencode_core::background_shells::BACKGROUND_OUTPUT_CAPACITY`]
-//! = 64 KiB). Older bytes are dropped, not persisted to a file. `bash_output`
+//! = 64 KiB). Older bytes are dropped from that tail. `bash_output`
 //! returns the **current tail** (never only new bytes since the previous read)
 //! and decodes it exactly like the foreground shell: lossy UTF-8, CR/CRLF
 //! normalized to LF, ANSI escapes stripped. A completion notice carries a
 //! shorter bounded tail (4 KiB raw).
+//!
+//! T90: when the `bash` tool was built with a log root (the runtime passes
+//! `<state_root>/opencode-rs/background-shells`), every captured chunk is ALSO
+//! appended to a private full log file
+//! `<log_root>/<session_uuid>/<shell_id>.log` (directories `0700`, file `0600`,
+//! created exclusively and never through a symlink). The log stores the exact
+//! raw stdout/stderr bytes in arrival order — ANSI escapes and CR/CRLF are
+//! preserved, unlike the decoded `bash_output` tail — capped at
+//! [`opencode_core::background_shells::BACKGROUND_LOG_CAP_BYTES`] (8 MiB) with
+//! one explicit truncation marker; the in-memory tail still keeps the newest
+//! 64 KiB. Log creation failure never blocks the shell: the shell simply runs
+//! without a `Full log:` line. Logs survive shell exit / turn end so they can
+//! be read later, and are removed on eviction, session deletion, workspace
+//! switch and app shutdown; a hard crash leaves them under the state dir.
 //!
 //! # Lifecycle
 //!
@@ -45,16 +59,23 @@
 //! them as synthetic user messages. `bash_wait` and `bash_kill` return the
 //! final result inline and claim the notice themselves, so a result is never
 //! reported twice. `bash_output` is a pure read: it does not claim the notice.
+//! T90: the desktop `AppRuntime` also subscribes to the registry's completion
+//! events and auto-resumes an idle session so the pending notice is delivered
+//! without a user prompt; inline `bash_wait`/`bash_kill` still suppress it
+//! because they claim the notice before the resume turn starts.
 
+use std::fs::{File, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use opencode_core::background_shells::{
-    command_preview, is_valid_shell_id, BackgroundShells, KillReason, ShellCompletion, ShellEntry,
-    ShellOutput, ShellStatus, BACKGROUND_OUTPUT_CAPACITY,
+    command_preview, is_valid_shell_id, shell_log_path, BackgroundShells, KillReason,
+    ShellCompletion, ShellEntry, ShellOutput, ShellStatus, BACKGROUND_LOG_CAP_BYTES,
+    BACKGROUND_LOG_TRUNCATION_MARKER, BACKGROUND_OUTPUT_CAPACITY,
 };
 use opencode_core::permission::PermissionAction;
 use opencode_core::tool::{Tool, ToolContext, ToolDefinition, ToolError, ToolOutput};
@@ -108,12 +129,15 @@ const OUTPUT_POLL_MS: u64 = 50;
 /// Called by [`crate::bash::BashTool`] after the workdir guard, permission
 /// check and cancellation check. `timeout_ms` is the optional background
 /// timeout (already clamped by the caller); `None` means no timeout.
+/// `log_root` is the optional full-log root directory (T90); `None` disables
+/// log files (direct tool callers and tests without an explicit state root).
 pub(crate) async fn spawn_background(
     command: &str,
     workdir: &Path,
     workspace_root: &Path,
     session_id: Uuid,
     timeout_ms: Option<u64>,
+    log_root: Option<&Path>,
 ) -> Result<ToolOutput, ToolError> {
     let registry = BackgroundShells::global();
     registry
@@ -150,15 +174,208 @@ pub(crate) async fn spawn_background(
         command.to_owned(),
         pid,
     ));
+    // T90: create the private full log file before supervision starts. A
+    // failure is non-fatal: the shell runs without a full log (no `Full log:`
+    // line, no path in metadata/output).
+    let log = log_root.and_then(
+        |root| match create_shell_log(root, session_id, entry.id()) {
+            Ok((path, log)) => {
+                entry.set_log_path(path);
+                Some(log)
+            }
+            // Graceful: the shell runs without a full log and no path is reported.
+            Err(_error) => None,
+        },
+    );
     if let Err(error) = registry.register(Arc::clone(&entry)) {
         // The slot was taken between the capacity check and registration:
-        // stop the just-spawned child so no unregistered process leaks.
+        // stop the just-spawned child so no unregistered process leaks, and
+        // remove the log file created for the failed registration.
         stop_unregistered_child(&mut child).await;
+        if let Some(path) = entry.log_path() {
+            let _ = std::fs::remove_file(path);
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::remove_dir(parent);
+            }
+        }
         return Err(ToolError::Other(error.to_string()));
     }
 
-    tokio::spawn(supervise(child, Arc::clone(&entry), timeout_ms));
+    tokio::spawn(supervise(child, Arc::clone(&entry), log, timeout_ms));
     Ok(render_spawn(&entry, workdir, timeout_ms))
+}
+
+// ---------------------------------------------------------------------------
+// T90: full log file
+// ---------------------------------------------------------------------------
+
+/// State of one shell's full log writer. `file` becomes `None` once the cap is
+/// reached (after the one-time truncation marker) or after a write failure, so
+/// further output is discarded without repeated syscalls.
+#[derive(Debug)]
+struct ShellLogState {
+    file: Option<File>,
+    written: u64,
+    truncated: bool,
+}
+
+/// Shared full-log writer used by both pipe readers (stdout and stderr append
+/// in arrival order, exactly like the in-memory tail).
+#[derive(Debug)]
+struct ShellLog {
+    state: Mutex<ShellLogState>,
+}
+
+impl ShellLog {
+    /// Append one captured chunk, enforcing the 8 MiB cap. Once the cap is
+    /// reached the truncation marker is written once and the file handle is
+    /// dropped; later chunks are ignored. Write errors are logged and disable
+    /// further logging without ever disturbing the shell.
+    fn append(&self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if state.file.is_none() {
+            return;
+        }
+        let remaining = BACKGROUND_LOG_CAP_BYTES.saturating_sub(state.written as usize);
+        let take = remaining.min(bytes.len());
+        if take > 0 {
+            let Some(file) = state.file.as_mut() else {
+                return;
+            };
+            if file.write_all(&bytes[..take]).is_err() {
+                state.file = None;
+                return;
+            }
+            state.written = state.written.saturating_add(take as u64);
+        }
+        if take < bytes.len() && !state.truncated {
+            state.truncated = true;
+            if let Some(file) = state.file.as_mut() {
+                let _ = file.write_all(BACKGROUND_LOG_TRUNCATION_MARKER.as_bytes());
+                let _ = file.flush();
+            }
+            state.file = None;
+        }
+    }
+}
+
+/// Create `dir` (and parents) with owner-only permissions, refusing a symlink
+/// or non-directory at the final component. The state root's own parents are
+/// trusted; the log root and per-session directory are ours and checked.
+fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    let metadata = match std::fs::symlink_metadata(dir) {
+        Ok(metadata) => Some(metadata),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect background log directory {}: {error}",
+                dir.display()
+            ))
+        }
+    };
+    match metadata {
+        Some(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing symlinked background log directory {}",
+                    dir.display()
+                ));
+            }
+            if !metadata.is_dir() {
+                return Err(format!(
+                    "background log path {} is not a directory",
+                    dir.display()
+                ));
+            }
+        }
+        None => {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.create(dir).map_err(|error| {
+                format!(
+                    "cannot create background log directory {}: {error}",
+                    dir.display()
+                )
+            })?;
+            let created = std::fs::symlink_metadata(dir).map_err(|error| {
+                format!(
+                    "cannot inspect created background log directory {}: {error}",
+                    dir.display()
+                )
+            })?;
+            if created.file_type().is_symlink() || !created.is_dir() {
+                return Err(format!(
+                    "background log directory {} was replaced while creating it",
+                    dir.display()
+                ));
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+/// Create the private full log file for `shell_id` under `log_root`:
+/// `<log_root>/<session_uuid>/<shell_id>.log`, mode `0600`, created
+/// exclusively (`create_new`; `O_NOFOLLOW` on Unix) so an existing file or
+/// symlink is never followed or overwritten. Directories are `0700`.
+fn create_shell_log(
+    log_root: &Path,
+    session_id: Uuid,
+    shell_id: &str,
+) -> Result<(PathBuf, Arc<ShellLog>), String> {
+    let path = shell_log_path(log_root, session_id, shell_id)
+        .ok_or_else(|| format!("invalid shell id `{shell_id}` for a log path"))?;
+    ensure_private_dir(log_root)?;
+    let session_dir = path
+        .parent()
+        .ok_or_else(|| "background log path has no session directory".to_owned())?;
+    ensure_private_dir(session_dir)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(&path).map_err(|error| {
+        format!(
+            "cannot create background shell log {}: {error}",
+            path.display()
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // `mode` is subject to the process umask; set it explicitly so the log
+        // is always owner-only.
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok((
+        path,
+        Arc::new(ShellLog {
+            state: Mutex::new(ShellLogState {
+                file: Some(file),
+                written: 0,
+                truncated: false,
+            }),
+        }),
+    ))
 }
 
 /// Remove provider API-key variables from a background shell's inherited
@@ -179,11 +396,16 @@ async fn stop_unregistered_child(child: &mut Child) {
 }
 
 /// Supervise one background shell until it exits or is killed.
-async fn supervise(mut child: Child, entry: Arc<ShellEntry>, timeout_ms: Option<u64>) {
+async fn supervise(
+    mut child: Child,
+    entry: Arc<ShellEntry>,
+    log: Option<Arc<ShellLog>>,
+    timeout_ms: Option<u64>,
+) {
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let mut stdout_reader = tokio::spawn(read_pipe(stdout, Arc::clone(&entry)));
-    let mut stderr_reader = tokio::spawn(read_pipe(stderr, Arc::clone(&entry)));
+    let mut stdout_reader = tokio::spawn(read_pipe(stdout, Arc::clone(&entry), log.clone()));
+    let mut stderr_reader = tokio::spawn(read_pipe(stderr, Arc::clone(&entry), log));
 
     let kill_task = tokio::spawn(handle_kill_requests(Arc::clone(&entry)));
     let timeout_task = timeout_ms.map(|timeout_ms| {
@@ -225,7 +447,9 @@ async fn supervise(mut child: Child, entry: Arc<ShellEntry>, timeout_ms: Option<
 }
 
 /// Read one pipe until EOF or error, appending every chunk to the bounded tail.
-async fn read_pipe<R>(pipe: Option<R>, entry: Arc<ShellEntry>)
+/// T90: the same chunk is appended to the full log file when one exists; the
+/// log writer enforces its cap and never fails the reader.
+async fn read_pipe<R>(pipe: Option<R>, entry: Arc<ShellEntry>, log: Option<Arc<ShellLog>>)
 where
     R: tokio::io::AsyncRead + Unpin,
 {
@@ -236,7 +460,12 @@ where
     loop {
         match pipe.read(&mut buffer).await {
             Ok(0) => break,
-            Ok(count) => entry.append_output(&buffer[..count]),
+            Ok(count) => {
+                entry.append_output(&buffer[..count]);
+                if let Some(log) = &log {
+                    log.append(&buffer[..count]);
+                }
+            }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
@@ -362,6 +591,20 @@ fn render_spawn(entry: &Arc<ShellEntry>, workdir: &Path, timeout_ms: Option<u64>
         Some(pid) => format!("PID: {pid}"),
         None => "PID: unknown".to_owned(),
     };
+    let log_line = match entry.log_path() {
+        Some(path) => format!("Full log: {}\n", opencode_core::normalize_path(path)),
+        None => String::new(),
+    };
+    let capacity = BACKGROUND_OUTPUT_CAPACITY;
+    let output_line = if entry.log_path().is_some() {
+        format!(
+            "Output: in-memory tail buffer (last {capacity} bytes kept); full output is written to the log file"
+        )
+    } else {
+        format!(
+            "Output: in-memory tail buffer (last {capacity} bytes kept; no full log file is written)"
+        )
+    };
     let content = format!(
         "Background shell started; the command is running.\n\
 Shell ID: {id}\n\
@@ -369,14 +612,14 @@ Shell ID: {id}\n\
 Status: running\n\
 Command: {command}\n\
 Workdir: {workdir}\n\
-Output: in-memory tail buffer (last {capacity} bytes kept; no full log file is written)\n\
+{log_line}\
+{output_line}\n\
 {timeout_line}\n\
 \n\
 You will be notified automatically when this shell exits; the notice includes its status and bounded output tail. Use bash_output {{ \"shell_id\": \"{id}\" }} to read the current output tail while it runs, or bash_wait {{ \"shell_id\": \"{id}\" }} to block until it exits. Do not poll with bash_output or sleep in a loop; keep working on anything that does not depend on the result.",
         id = entry.id(),
         command = command_preview(entry.command(), 200),
         workdir = opencode_core::normalize_path(workdir),
-        capacity = BACKGROUND_OUTPUT_CAPACITY,
     );
     ToolOutput {
         content,
@@ -393,6 +636,8 @@ You will be notified automatically when this shell exits; the notice includes it
             "started_at": entry.started_at(),
             "timeout_ms": timeout_ms,
             "output_buffer_bytes": BACKGROUND_OUTPUT_CAPACITY,
+            "log_path": entry.log_path().map(opencode_core::normalize_path),
+            "log_cap_bytes": entry.log_path().map(|_| BACKGROUND_LOG_CAP_BYTES),
         }),
         truncated: false,
         images: Vec::new(),
@@ -445,7 +690,13 @@ fn render_shell(
         "Command: {}\n",
         command_preview(entry.command(), 200)
     ));
-    push_output_tail(&mut content, &output);
+    if let Some(path) = entry.log_path() {
+        content.push_str(&format!(
+            "Full log: {}\n",
+            opencode_core::normalize_path(path)
+        ));
+    }
+    push_output_tail(&mut content, &output, entry.log_path().is_some());
     if !footer.is_empty() {
         content.push('\n');
         content.push_str(footer);
@@ -471,22 +722,31 @@ fn render_shell(
             "returned_output_bytes": output.returned_bytes,
             "dropped_output_bytes": output.dropped_bytes,
             "truncated": output.truncated,
+            "log_path": entry.log_path().map(opencode_core::normalize_path),
+            "log_cap_bytes": entry.log_path().map(|_| BACKGROUND_LOG_CAP_BYTES),
         }),
         truncated: output.truncated,
         images: Vec::new(),
     }
 }
 
-fn push_output_tail(content: &mut String, output: &ShellOutput) {
+fn push_output_tail(content: &mut String, output: &ShellOutput, has_full_log: bool) {
     if output.total_bytes == 0 {
         content.push_str("Output: (no output yet)\n");
         return;
     }
     if output.truncated {
-        content.push_str(&format!(
-            "Output tail (last {} of {} retained bytes; {} bytes total; truncated — older output was not kept):\n",
-            output.returned_bytes, output.retained_bytes, output.total_bytes
-        ));
+        if has_full_log {
+            content.push_str(&format!(
+                "Output tail (last {} of {} retained bytes; {} bytes total; truncated — earlier output is in the full log file):\n",
+                output.returned_bytes, output.retained_bytes, output.total_bytes
+            ));
+        } else {
+            content.push_str(&format!(
+                "Output tail (last {} of {} retained bytes; {} bytes total; truncated — older output was not kept):\n",
+                output.returned_bytes, output.retained_bytes, output.total_bytes
+            ));
+        }
     } else {
         content.push_str(&format!("Output tail ({} bytes):\n", output.returned_bytes));
     }
@@ -560,7 +820,9 @@ impl Tool for BashOutputTool {
             "Read the status and current output tail of a background shell started with \
              `bash { background: true }`. Returns status (running/exited/killed/timed_out), exit \
              code when finished, PID, command and the tail of the bounded in-memory output buffer \
-             (last 64 KiB retained). Repeated calls return the current tail, not only new output \
+             (last 64 KiB retained); when a full log file exists the result also shows \
+             `Full log: <path>` (raw output up to 8 MiB, kept until session shutdown). \
+             Repeated calls return the current tail, not only new output \
              since the previous call. Use `bash_wait` to block until the shell exits; do not poll \
              in a loop. Reading output does not suppress the automatic completion notice.",
             json!({
@@ -711,8 +973,8 @@ impl Tool for BashWaitTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition::new(
             "bash_wait",
-            "Wait until a background shell exits or the timeout elapses, then return its status, \
-             exit code and output tail. Returning the final result here claims the completion \
+             "Wait until a background shell exits or the timeout elapses, then return its status, \
+             exit code, output tail and full-log path when available. Returning the final result here claims the completion \
              notice, so the shell is not announced again. If the timeout elapses first the shell \
              is still running, no notice is claimed, and the result has status running with \
              timed_out=true; call bash_wait again later instead of polling. Use it only when you \
@@ -847,7 +1109,8 @@ impl Tool for BashKillTool {
             "bash_kill",
             "Stop a background shell started with `bash { background: true }`. Sends SIGTERM to \
              the shell's whole process group, then SIGKILL after a short grace period, waits for \
-             it to exit and returns the final status and output tail. Killing an already-finished \
+             it to exit and returns the final status, output tail and full-log path when available. \
+             Killing an already-finished \
              shell returns its final result. This claims the completion notice (no duplicate \
              notice follows).",
             json!({

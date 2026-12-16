@@ -1113,6 +1113,43 @@ impl AgentRunner {
         prompt: &str,
         images: Vec<ImageAttachment>,
     ) -> Result<TurnOutcome, AgentError> {
+        self.run_turn_inner(Some(prompt), images).await
+    }
+
+    /// T90: run a **background-resume turn** for this runner's session.
+    ///
+    /// Identical to [`AgentRunner::run_turn`] except that it persists **no
+    /// new user prompt**: the turn exists only to deliver pending
+    /// background-shell completion notices (claimed at the first step boundary
+    /// through the normal [`crate::background_shells::BackgroundShells`]
+    /// pipeline, persisted as synthetic `Role::User` messages and announced
+    /// with [`AgentEvent::SteerInjected`]) and to let the model react to them.
+    /// The desktop `AppRuntime` starts such a turn when a background shell
+    /// finishes while its session is idle; `run` CLI callers never do.
+    ///
+    /// If no notice is pending when the turn reaches its first step boundary
+    /// (for example the session was deleted or an inline `bash_wait`/`bash_kill`
+    /// claimed the only notice in the meantime), the turn finishes cleanly with
+    /// [`TurnStopReason::Completed`] and zero steps **without calling the
+    /// provider** and without persisting anything: a resume turn is never a
+    /// duplicate answer to the previous prompt.
+    ///
+    /// Cancellation is not an error: a pre-cancelled turn persists nothing and
+    /// leaves pending notices unclaimed; a cancel after the first boundary
+    /// keeps whatever notice was already persisted (at-most-once claim).
+    pub async fn run_background_resume_turn(&self) -> Result<TurnOutcome, AgentError> {
+        self.run_turn_inner(None, Vec::new()).await
+    }
+
+    /// Shared implementation of user turns (`prompt = Some`) and T90
+    /// background-resume turns (`prompt = None`). A resume turn skips the
+    /// initial user message and must have claimed at least one completion
+    /// notice at its first step boundary before calling the provider.
+    async fn run_turn_inner(
+        &self,
+        prompt: Option<&str>,
+        images: Vec<ImageAttachment>,
+    ) -> Result<TurnOutcome, AgentError> {
         let config = &self.config;
         let session_id = config.session_id;
 
@@ -1144,7 +1181,10 @@ impl AgentRunner {
             Ok(messages) => messages,
             Err(error) => return Err(self.abort_turn(0, error)),
         };
-        let user_message = {
+        // `prompt = None` is the T90 background-resume turn: no user prompt is
+        // persisted (the only user-role messages it may add are the synthetic
+        // shell completion notices claimed at the first step boundary).
+        if let Some(prompt) = prompt {
             let mut parts = Vec::with_capacity(1 + images.len());
             // A text-only prompt keeps its single `Text` part exactly as before
             // (including an empty string, which direct callers may pass). With
@@ -1157,12 +1197,12 @@ impl AgentRunner {
                 data: image.data,
                 name: image.name,
             }));
-            Message::new(session_id, Role::User, parts, now_millis())
-        };
-        if let Err(error) = config.store.save_message(&user_message) {
-            return Err(self.abort_turn(0, error));
+            let user_message = Message::new(session_id, Role::User, parts, now_millis());
+            if let Err(error) = config.store.save_message(&user_message) {
+                return Err(self.abort_turn(0, error));
+            }
+            history.push(user_message);
         }
-        history.push(user_message);
 
         // First user prompt of the session, used for the title fallback.
         let first_user_prompt = first_user_prompt(&history);
@@ -1194,8 +1234,24 @@ impl AgentRunner {
             // step's provider stream was in flight) as synthetic user messages
             // so the model sees them before this step's request is built.
             let notices = background_shells::global().take_pending_notices(session_id);
+            let persisted_notices = notices.len();
             if let Err(error) = self.persist_background_notices(&mut history, session_id, notices) {
                 return Err(self.abort_turn(steps, error));
+            }
+            // T90: a background-resume turn exists only to deliver pending
+            // completion notices. If none were claimable at the first boundary
+            // (the session/shells were removed, an inline bash_wait/bash_kill
+            // claimed the notice, or a racing user turn already consumed it),
+            // finish cleanly without a provider call so the previous user
+            // prompt is never answered twice. A steer accepted in the tiny
+            // window before this boundary still keeps the turn alive so the
+            // user's text is delivered rather than dropped.
+            if prompt.is_none()
+                && steps == 0
+                && persisted_notices == 0
+                && self.steer.with(|state| state.pending()) == 0
+            {
+                return Ok(self.finish_turn(0, TurnStopReason::Completed, None));
             }
 
             // T55: step boundary. Inject steers that were accepted while the

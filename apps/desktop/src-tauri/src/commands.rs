@@ -253,6 +253,18 @@ pub async fn set_title_model(
     state.inner().set_title_model(model.as_deref()).await
 }
 
+/// T90: enable/disable automatic background-shell resume (`auto_resume` in the
+/// global config, default on). Persists the preference and applies it
+/// immediately to the live host without rebuilding the runtime or disturbing
+/// running turns; resolves with the refreshed settings overview.
+#[tauri::command]
+pub async fn set_auto_resume(
+    state: State<'_, Arc<AppRuntime>>,
+    enabled: bool,
+) -> Result<SettingsOverview, String> {
+    state.inner().set_auto_resume(enabled).await
+}
+
 /// Set the Explore subagent model (`null`/blank = Automatic); persists
 /// `[agents.explore] model` in the global config, rebuilds the runtime so
 /// Explore subagents pick it up, and resolves with the refreshed overview.

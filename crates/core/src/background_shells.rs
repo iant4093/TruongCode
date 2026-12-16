@@ -16,12 +16,22 @@
 //!   workspace root, so session A can never read session B's shells and a
 //!   shell cannot be reached from another workspace.
 //! * Output is an in-memory **tail** ring of [`BACKGROUND_OUTPUT_CAPACITY`]
-//!   bytes (64 KiB). Older bytes are dropped and counted; no full log file is
-//!   written. Readers can ask for a smaller trailing window.
+//!   bytes (64 KiB). Older bytes are dropped and counted. T90 adds an optional
+//!   **full log file** per shell (written by the tools crate under
+//!   `<state_root>/opencode-rs/background-shells/<session_uuid>/<shell_id>.log`,
+//!   capped at [`BACKGROUND_LOG_CAP_BYTES`]); this registry only records the
+//!   path so notices/output can mention it and so eviction/shutdown removes the
+//!   file. Readers can ask for a smaller trailing window.
 //! * A shell transitions to exactly one [`ShellCompletion`] (`exited`,
 //!   `killed`, `timed_out`). The first completion wins. Completion is
 //!   broadcast through a `tokio::sync::watch` channel so `bash_wait`,
 //!   `bash_kill` and shutdown can await it race-free.
+//! * T90: [`BackgroundShells::subscribe_completions`] additionally broadcasts a
+//!   [`BackgroundCompletionEvent`] whenever a registered shell records its
+//!   terminal completion. The desktop `AppRuntime` subscribes to auto-resume an
+//!   idle session; the event is additive and does not change the notice claim
+//!   contract (a shell still produces at most one notice, and inline
+//!   `bash_wait`/`bash_kill` still suppress it).
 //! * A finished shell produces exactly one completion notice. The runner
 //!   claims it via [`BackgroundShells::take_pending_notices`]; `bash_wait` and
 //!   `bash_kill` claim it inline via [`ShellEntry::claim_notice`] because they
@@ -29,8 +39,12 @@
 //!   most once.
 //! * Entries are retained after exit (bounded to [`MAX_SHELLS_PER_SESSION`]
 //!   per session; finished entries are evicted oldest-first when the session is
-//!   full) so `bash_output` can still read the final tail. `Runtime::shutdown`
-//!   (and desktop session deletion) kill running shells and remove entries.
+//!   full) so `bash_output` can still read the final tail. Evicting an entry
+//!   removes its full log file. `Runtime::shutdown` (and desktop session
+//!   deletion / workspace switch / app shutdown) kill running shells, remove
+//!   entries and delete their session log directories. A hard app crash cannot
+//!   run that cleanup, so state-dir log files remain until the next cleanup or
+//!   manual removal (documented limit).
 //!
 //! The process spawn/kill mechanics, bounded output decoding and the
 //! `bash_output` / `bash_wait` / `bash_kill` tools live in
@@ -42,7 +56,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 
 use crate::now_millis;
@@ -52,6 +66,29 @@ pub const BACKGROUND_OUTPUT_CAPACITY: usize = 64 * 1024;
 
 /// Bytes of output tail included in a completion notice.
 pub const NOTICE_OUTPUT_TAIL_BYTES: usize = 4 * 1024;
+
+/// Maximum raw bytes written to one background shell's full log file (8 MiB).
+/// Once reached, [`BACKGROUND_LOG_TRUNCATION_MARKER`] is appended once and
+/// further output is not recorded (the in-memory tail still keeps the newest
+/// 64 KiB).
+pub const BACKGROUND_LOG_CAP_BYTES: usize = 8 * 1024 * 1024;
+
+/// Marker appended once to a full log file when [`BACKGROUND_LOG_CAP_BYTES`]
+/// is reached.
+pub const BACKGROUND_LOG_TRUNCATION_MARKER: &str =
+    "\n... [background shell log truncated at 8 MiB; further output was not recorded] ...\n";
+
+/// Directory (under `<state_root>/opencode-rs/`) that holds per-session full
+/// background shell logs.
+pub const BACKGROUND_SHELL_LOG_DIR: &str = "background-shells";
+
+/// Debounce shared by the desktop/TUI auto-resume schedulers: shell
+/// completions observed within this window are delivered by one resume turn,
+/// oldest-first, instead of one turn per shell.
+pub const BACKGROUND_RESUME_DEBOUNCE: Duration = Duration::from_millis(150);
+
+/// Capacity of the completion-event broadcast channel.
+pub const COMPLETION_EVENT_CAPACITY: usize = 256;
 
 /// Maximum number of shell entries retained per session (running + finished).
 ///
@@ -75,9 +112,9 @@ const SHELL_ID_HEX_LEN: usize = 8;
 pub const BACKGROUND_SHELLS_PROMPT: &str = "\
 ## Background shells
 
-`bash` accepts `background: true` to start a long-running command (a dev server, watcher, or slow build) without blocking the turn. It returns immediately with a shell id and PID. A background command has **no timeout by default**; pass `timeout_ms` to stop it automatically and use `bash_kill { \"shell_id\": \"sh_…\" }` to stop it yourself. Background output is kept in a bounded in-memory tail (the last 64 KiB) — older output is discarded and no full log file is written.
+`bash` accepts `background: true` to start a long-running command (a dev server, watcher, or slow build) without blocking the turn. It returns immediately with a shell id and PID. A background command has **no timeout by default**; pass `timeout_ms` to stop it automatically and use `bash_kill { \"shell_id\": \"sh_…\" }` to stop it yourself. Background output is kept in a bounded in-memory tail (the last 64 KiB) and the full output is also written to a local log file (capped at 8 MiB) whose path is returned as `Full log: <path>`; older tail bytes are discarded from the model-visible tail, while the log keeps the earlier output until the cap.
 
-Use `bash_output { \"shell_id\": \"sh_…\" }` to read the current output tail while it runs, and `bash_wait { \"shell_id\": \"sh_…\" }` to block until it exits (or its timeout elapses). Do not poll with `bash_output` or sleep in a loop: when a background shell exits you receive a `<background-result shell_id=\"…\" status=\"…\" exit_code=\"…\">` message in the conversation automatically. `bash_wait` / `bash_kill` return the final result inline and suppress that notice. Keep working on anything that does not depend on the result; only start a long-running server when the user asked for one.";
+Use `bash_output { \"shell_id\": \"sh_…\" }` to read the current output tail while it runs, and `bash_wait { \"shell_id\": \"sh_…\" }` to block until it exits (or its timeout elapses). Do not poll with `bash_output` or sleep in a loop: when a background shell exits you receive a `<background-result shell_id=\"…\" status=\"…\" exit_code=\"…\">` message in the conversation automatically. `bash_wait` / `bash_kill` return the final result inline and suppress that notice. In the desktop app, a shell that finishes while its session is idle automatically resumes that session so you can react to the notice; keep working on anything that does not depend on the result, and only start a long-running server when the user asked for one.";
 
 /// Lifecycle state of one background shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -214,6 +251,69 @@ impl OutputTail {
     }
 }
 
+/// T90: completion broadcast emitted when a registered shell records its
+/// terminal state. Subscribers (the desktop `AppRuntime`, the TUI host) use it
+/// to schedule an auto-resume turn for an idle session; the completion notice
+/// itself still flows through [`BackgroundShells::take_pending_notices`], so a
+/// subscriber must never assume the notice is unclaimed (inline `bash_wait` /
+/// `bash_kill` or a running turn's step boundary may claim it first).
+///
+/// The event carries no output; consumers read the bounded tail from the
+/// registry/notice at resume time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackgroundCompletionEvent {
+    /// Session that owns the shell.
+    pub session_id: Uuid,
+    /// Canonical workspace root the shell was started in.
+    pub workspace_root: PathBuf,
+    /// Shell id (`sh_…`).
+    pub shell_id: String,
+    /// Terminal completion record.
+    pub completion: ShellCompletion,
+}
+
+impl BackgroundCompletionEvent {
+    /// Terminal status (`exited`, `killed` or `timed_out`).
+    pub fn status(&self) -> ShellStatus {
+        self.completion.status
+    }
+
+    /// Exit code when the child exited normally.
+    pub fn exit_code(&self) -> Option<i32> {
+        self.completion.exit_code
+    }
+}
+
+/// `<state_root>/opencode-rs/background-shells`: root directory for the full
+/// per-shell log files under an explicit state root.
+///
+/// The runtime resolves the process state root (`XDG_STATE_HOME` or
+/// `$HOME/.local/state`) and passes this directory to the `bash` tool so tests
+/// and embedders inject a private temp root instead of the ambient environment.
+pub fn background_log_root(state_root: &Path) -> PathBuf {
+    state_root
+        .join("opencode-rs")
+        .join(BACKGROUND_SHELL_LOG_DIR)
+}
+
+/// Directory holding the full logs for one session:
+/// `<log_root>/<session_uuid>`. `session_uuid` is a [`Uuid`], so the path can
+/// never escape the log root.
+pub fn session_log_dir(log_root: &Path, session_id: Uuid) -> PathBuf {
+    log_root.join(session_id.to_string())
+}
+
+/// Path of one shell's full log: `<log_root>/<session_uuid>/<shell_id>.log`.
+///
+/// Returns `None` when `shell_id` is malformed (`sh_` + 8 lowercase hex); the
+/// path is only ever built from a generated, validated id.
+pub fn shell_log_path(log_root: &Path, session_id: Uuid, shell_id: &str) -> Option<PathBuf> {
+    if !is_valid_shell_id(shell_id) {
+        return None;
+    }
+    Some(session_log_dir(log_root, session_id).join(format!("{shell_id}.log")))
+}
+
 /// Shared state of one background shell.
 ///
 /// Created by the `bash` tool after spawning the child; the supervisor task in
@@ -233,6 +333,11 @@ pub struct ShellEntry {
     kill: watch::Sender<Option<KillReason>>,
     notice_claimed: AtomicBool,
     notification_id: Uuid,
+    /// T90: path of the optional full log file (set once by the tool after the
+    /// file exists). `None` when no log root was configured or creation failed.
+    log_path: OnceLock<PathBuf>,
+    /// T90: completion-event sink installed by the registry at registration.
+    completion_events: Mutex<Option<broadcast::Sender<BackgroundCompletionEvent>>>,
 }
 
 impl ShellEntry {
@@ -262,6 +367,8 @@ impl ShellEntry {
             kill,
             notice_claimed: AtomicBool::new(false),
             notification_id: Uuid::new_v4(),
+            log_path: OnceLock::new(),
+            completion_events: Mutex::new(None),
         }
     }
 
@@ -300,6 +407,28 @@ impl ShellEntry {
     /// persisted twice.
     pub fn notification_id(&self) -> Uuid {
         self.notification_id
+    }
+
+    /// Record the full log file path for this shell (first call wins). Called
+    /// by the `bash` tool after creating the private log file.
+    pub fn set_log_path(&self, path: PathBuf) {
+        let _ = self.log_path.set(path);
+    }
+
+    /// Path of the shell's full log file, when one was created. Kept after the
+    /// shell exits so `bash_output` / notices can point at it; removed when the
+    /// entry is evicted or its session/workspace/registry is shut down.
+    pub fn log_path(&self) -> Option<&Path> {
+        self.log_path.get().map(PathBuf::as_path)
+    }
+
+    /// Install the registry's completion-event sender (registration only; a
+    /// shell finished before registration never replays an event).
+    fn set_completion_sink(&self, sink: broadcast::Sender<BackgroundCompletionEvent>) {
+        match self.completion_events.lock() {
+            Ok(mut slot) => *slot = Some(sink),
+            Err(poisoned) => *poisoned.into_inner() = Some(sink),
+        }
     }
 
     fn lock_output(&self) -> MutexGuard<'_, OutputTail> {
@@ -389,7 +518,7 @@ impl ShellEntry {
             // A terminal completion must never claim to be still running.
             completion.status = ShellStatus::Exited;
         }
-        let _ = self.completion.send_if_modified(|slot| {
+        let recorded = self.completion.send_if_modified(|slot| {
             if slot.is_none() {
                 *slot = Some(completion);
                 true
@@ -397,6 +526,22 @@ impl ShellEntry {
                 false
             }
         });
+        if recorded {
+            let event = BackgroundCompletionEvent {
+                session_id: self.session_id,
+                workspace_root: self.workspace_root.clone(),
+                shell_id: self.id.clone(),
+                completion,
+            };
+            let sender = match self.completion_events.lock() {
+                Ok(slot) => slot.clone(),
+                Err(poisoned) => poisoned.into_inner().clone(),
+            };
+            if let Some(sender) = sender {
+                // No subscribers is fine: the notice pipeline is independent.
+                let _ = sender.send(event);
+            }
+        }
     }
 
     /// Ask the supervisor to terminate the shell. The first reason wins;
@@ -474,6 +619,10 @@ pub struct BackgroundNotice {
     pub total_output_bytes: u64,
     /// `true` when not all output is included in `output_tail`.
     pub truncated: bool,
+    /// T90: normalized path of the full log file, when one was created. Local
+    /// state-dir path (never user-workspace content); included so the model can
+    /// point the user at the full output when the bounded tail is not enough.
+    pub log_path: Option<String>,
 }
 
 impl BackgroundNotice {
@@ -533,6 +682,9 @@ impl BackgroundNotice {
             "Command: {}\n",
             command_preview(&self.command, 200)
         ));
+        if let Some(log_path) = &self.log_path {
+            rendered.push_str(&format!("Full log: {log_path}\n"));
+        }
 
         let trimmed_tail = self.output_tail.trim_end_matches('\n');
         if trimmed_tail.trim().is_empty() {
@@ -576,9 +728,18 @@ pub fn global() -> &'static BackgroundShells {
 }
 
 /// Process-global, session-scoped background shell registry.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct BackgroundShells {
     inner: Mutex<HashMap<Uuid, Vec<Arc<ShellEntry>>>>,
+    /// T90: completion broadcast. Cloned into each registered entry so a
+    /// terminal transition reaches subscribers without the registry polling.
+    completions: broadcast::Sender<BackgroundCompletionEvent>,
+}
+
+impl Default for BackgroundShells {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl BackgroundShells {
@@ -591,7 +752,24 @@ impl BackgroundShells {
     /// A fresh, isolated registry (used by unit tests that must not share
     /// state with the global one).
     pub fn new() -> Self {
-        Self::default()
+        let (completions, _) = broadcast::channel(COMPLETION_EVENT_CAPACITY.max(1));
+        Self {
+            inner: Mutex::new(HashMap::new()),
+            completions,
+        }
+    }
+
+    /// T90: subscribe to terminal completion events for shells registered in
+    /// this registry from now on.
+    ///
+    /// Subscribe **before** spawning the shells whose completions matter: only
+    /// transitions recorded by a registered shell are broadcast, and a shell
+    /// that already finished does not replay an event when it is registered.
+    /// The channel is a lossy broadcast ring (a slow subscriber sees `Lagged`
+    /// and can recover pending notices from [`Self::take_pending_notices`]);
+    /// completion events never carry output and never claim the notice.
+    pub fn subscribe_completions(&self) -> broadcast::Receiver<BackgroundCompletionEvent> {
+        self.completions.subscribe()
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<Uuid, Vec<Arc<ShellEntry>>>> {
@@ -602,53 +780,71 @@ impl BackgroundShells {
 
     /// Make room for one more shell in `session_id`, evicting the oldest
     /// finished entries when the session is at [`MAX_SHELLS_PER_SESSION`].
+    /// T90: an evicted entry's full log file (and its now-empty session log
+    /// directory) is removed.
     pub fn ensure_capacity(&self, session_id: Uuid) -> Result<(), ShellRegistryError> {
-        let mut inner = self.lock();
-        let entries = inner.entry(session_id).or_default();
-        while entries.len() >= MAX_SHELLS_PER_SESSION {
-            match entries
-                .iter()
-                .position(|entry| entry.status().is_finished())
-            {
-                Some(index) => {
-                    entries.remove(index);
+        let mut evicted: Vec<Arc<ShellEntry>> = Vec::new();
+        let result = {
+            let mut inner = self.lock();
+            let entries = inner.entry(session_id).or_default();
+            loop {
+                if entries.len() < MAX_SHELLS_PER_SESSION {
+                    break Ok(());
                 }
-                None => {
-                    return Err(ShellRegistryError::TooManyRunning {
-                        limit: MAX_SHELLS_PER_SESSION,
-                    })
+                match entries
+                    .iter()
+                    .position(|entry| entry.status().is_finished())
+                {
+                    Some(index) => evicted.push(entries.remove(index)),
+                    None => {
+                        break Err(ShellRegistryError::TooManyRunning {
+                            limit: MAX_SHELLS_PER_SESSION,
+                        })
+                    }
                 }
             }
-        }
-        Ok(())
+        };
+        remove_entry_logs(&evicted);
+        result
     }
 
     /// Register a newly spawned shell. Evicts the oldest finished entries of
-    /// the same session when needed.
+    /// the same session when needed (T90: removing the evicted entries' log
+    /// files). Installs the completion-event sink so later terminal transitions
+    /// are broadcast to [`Self::subscribe_completions`] subscribers.
     pub fn register(&self, entry: Arc<ShellEntry>) -> Result<(), ShellRegistryError> {
         let session_id = entry.session_id;
-        let mut inner = self.lock();
-        let entries = inner.entry(session_id).or_default();
-        if entries.iter().any(|existing| existing.id() == entry.id()) {
-            return Err(ShellRegistryError::DuplicateId(entry.id().to_owned()));
-        }
-        while entries.len() >= MAX_SHELLS_PER_SESSION {
-            match entries
-                .iter()
-                .position(|existing| existing.status().is_finished())
-            {
-                Some(index) => {
-                    entries.remove(index);
+        entry.set_completion_sink(self.completions.clone());
+        let mut evicted: Vec<Arc<ShellEntry>> = Vec::new();
+        let result = {
+            let mut inner = self.lock();
+            let entries = inner.entry(session_id).or_default();
+            if entries.iter().any(|existing| existing.id() == entry.id()) {
+                Err(ShellRegistryError::DuplicateId(entry.id().to_owned()))
+            } else {
+                let mut outcome = Ok(());
+                while entries.len() >= MAX_SHELLS_PER_SESSION {
+                    match entries
+                        .iter()
+                        .position(|existing| existing.status().is_finished())
+                    {
+                        Some(index) => evicted.push(entries.remove(index)),
+                        None => {
+                            outcome = Err(ShellRegistryError::TooManyRunning {
+                                limit: MAX_SHELLS_PER_SESSION,
+                            });
+                            break;
+                        }
+                    }
                 }
-                None => {
-                    return Err(ShellRegistryError::TooManyRunning {
-                        limit: MAX_SHELLS_PER_SESSION,
-                    })
+                if outcome.is_ok() {
+                    entries.push(entry);
                 }
+                outcome
             }
-        }
-        entries.push(entry);
-        Ok(())
+        };
+        remove_entry_logs(&evicted);
+        result
     }
 
     /// Look up a shell by id, restricted to its owning session and workspace.
@@ -713,6 +909,7 @@ impl BackgroundShells {
                 output_tail_bytes: output.returned_bytes,
                 total_output_bytes: output.total_bytes,
                 truncated: output.truncated,
+                log_path: entry.log_path().map(crate::normalize_path),
             });
         }
         notices.sort_by(|left, right| {
@@ -773,7 +970,9 @@ impl BackgroundShells {
                 .collect()
         };
         let killed = self.terminate_and_wait(&entries, grace).await;
-        self.remove_workspace(workspace_root);
+        let removed = self.remove_workspace(workspace_root);
+        // T90: full log files are removed with the workspace's shells.
+        remove_entry_logs(&removed);
         killed
     }
 
@@ -797,10 +996,14 @@ impl BackgroundShells {
                 .collect()
         };
         let killed = self.terminate_and_wait(&entries, grace).await;
-        let mut inner = self.lock();
-        for session in sessions {
-            inner.remove(session);
+        {
+            let mut inner = self.lock();
+            for session in sessions {
+                inner.remove(session);
+            }
         }
+        // T90: remove the deleted sessions' full log files and directories.
+        remove_entry_logs(&entries);
         killed
     }
 
@@ -813,6 +1016,8 @@ impl BackgroundShells {
         };
         let killed = self.terminate_and_wait(&entries, grace).await;
         self.lock().clear();
+        // T90: every registry log is removed with its entry.
+        remove_entry_logs(&entries);
         killed
     }
 
@@ -836,23 +1041,70 @@ impl BackgroundShells {
         running.len()
     }
 
-    fn remove_workspace(&self, workspace_root: &Path) {
+    fn remove_workspace(&self, workspace_root: &Path) -> Vec<Arc<ShellEntry>> {
         let mut inner = self.lock();
+        let mut removed = Vec::new();
         inner.retain(|_, entries| {
-            entries.retain(|entry| entry.workspace_root() != workspace_root);
+            entries.retain(|entry| {
+                if entry.workspace_root() == workspace_root {
+                    removed.push(Arc::clone(entry));
+                    false
+                } else {
+                    true
+                }
+            });
             !entries.is_empty()
         });
+        removed
     }
 
     /// Remove a session's finished entries without touching running shells
-    /// (used by tests to keep the global registry clean).
+    /// (used by tests to keep the global registry clean). T90: the removed
+    /// entries' log files are removed too.
     pub fn remove_finished(&self, session_id: Uuid) {
-        let mut inner = self.lock();
-        if let Some(entries) = inner.get_mut(&session_id) {
-            entries.retain(|entry| entry.status().is_running());
-        }
-        if inner.get(&session_id).is_some_and(Vec::is_empty) {
-            inner.remove(&session_id);
+        let removed = {
+            let mut inner = self.lock();
+            let mut removed = Vec::new();
+            if let Some(entries) = inner.get_mut(&session_id) {
+                entries.retain(|entry| {
+                    if entry.status().is_running() {
+                        true
+                    } else {
+                        removed.push(Arc::clone(entry));
+                        false
+                    }
+                });
+            }
+            if inner.get(&session_id).is_some_and(Vec::is_empty) {
+                inner.remove(&session_id);
+            }
+            removed
+        };
+        remove_entry_logs(&removed);
+    }
+}
+
+/// T90: best-effort removal of a shell's full log file and its session log
+/// directory (only when the parent directory is a UUID-named session dir, so a
+/// hostile path can never make this delete anything outside the log root).
+fn remove_entry_logs(entries: &[Arc<ShellEntry>]) {
+    for entry in entries {
+        let Some(path) = entry.log_path() else {
+            continue;
+        };
+        let _ = std::fs::remove_file(path);
+        let Some(parent) = path.parent() else {
+            continue;
+        };
+        let is_session_dir = parent
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| Uuid::parse_str(name).ok())
+            .is_some();
+        if is_session_dir {
+            // Fails harmlessly when other shells in the same session still have
+            // log files; the last removal empties and deletes the directory.
+            let _ = std::fs::remove_dir(parent);
         }
     }
 }
@@ -1304,5 +1556,227 @@ mod tests {
         assert!(!policy_name_matches("read", "bash_output"));
         assert!(!policy_name_matches("bash_output", "bash_wait"));
         assert!(!policy_name_matches("bash", "bashx"));
+    }
+
+    #[test]
+    fn completion_events_broadcast_registered_transitions_once_and_never_claim_notices() {
+        let registry = BackgroundShells::new();
+        let mut events = registry.subscribe_completions();
+        let session = Uuid::new_v4();
+        let workspace = Path::new("/tmp/ws-events");
+
+        // A shell that finished before registration does not replay an event
+        // when it is registered (subscribers only observe live transitions).
+        let pre_finished = completed_entry(session, workspace, "echo pre", 0);
+        registry
+            .register(Arc::clone(&pre_finished))
+            .expect("register pre-finished");
+        assert!(
+            events.try_recv().is_err(),
+            "pre-finished registration must not emit a completion event"
+        );
+
+        let running = Arc::new(ShellEntry::new(session, workspace, "sleep 1", Some(123)));
+        registry
+            .register(Arc::clone(&running))
+            .expect("register running");
+        running.append_output(b"event output\n");
+        let completion = ShellCompletion {
+            status: ShellStatus::Exited,
+            exit_code: Some(3),
+            signal: None,
+            completed_at: running.started_at() + 12,
+        };
+        running.finish(completion);
+
+        let event = events.try_recv().expect("completion event broadcast");
+        assert_eq!(event.session_id, session);
+        assert_eq!(event.workspace_root, workspace);
+        assert_eq!(event.shell_id, running.id());
+        assert_eq!(event.status(), ShellStatus::Exited);
+        assert_eq!(event.exit_code(), Some(3));
+        assert_eq!(event.completion, completion);
+
+        // First completion wins: a second finish never broadcasts again.
+        running.finish(ShellCompletion {
+            status: ShellStatus::Killed,
+            exit_code: None,
+            signal: Some(9),
+            completed_at: running.started_at() + 99,
+        });
+        assert!(
+            events.try_recv().is_err(),
+            "a duplicate finish must not broadcast a second event"
+        );
+
+        // The event is only a wake-up: both notices are still unclaimed.
+        assert_eq!(registry.pending_notice_count(session), 2);
+        let notices = registry.take_pending_notices(session);
+        assert_eq!(notices.len(), 2);
+        assert!(notices.iter().any(|notice| notice.shell_id == running.id()));
+    }
+
+    #[test]
+    fn notice_and_render_point_at_the_full_log_when_one_exists() {
+        let registry = BackgroundShells::new();
+        let session = Uuid::new_v4();
+        let entry = Arc::new(ShellEntry::new(session, "/tmp/ws", "echo log", None));
+        let path = PathBuf::from(format!(
+            "/state/opencode-rs/background-shells/{session}/{}.log",
+            entry.id()
+        ));
+        entry.set_log_path(path.clone());
+        // First call wins; a second path is ignored.
+        entry.set_log_path(PathBuf::from("/tmp/ignored.log"));
+        assert_eq!(entry.log_path(), Some(path.as_path()));
+        entry.append_output(b"logged line\n");
+        entry.finish(ShellCompletion {
+            status: ShellStatus::Exited,
+            exit_code: Some(0),
+            signal: None,
+            completed_at: entry.started_at() + 5,
+        });
+        registry.register(Arc::clone(&entry)).expect("register");
+        let notices = registry.take_pending_notices(session);
+        assert_eq!(notices.len(), 1);
+        let notice = &notices[0];
+        assert_eq!(
+            notice.log_path.as_deref(),
+            Some(crate::normalize_path(&path).as_str())
+        );
+        let rendered = notice.render();
+        assert!(rendered.contains(&format!("Full log: {}\n", crate::normalize_path(&path))));
+        assert!(rendered.contains("logged line"));
+        assert!(rendered.ends_with("</background-result>"));
+
+        // Without a log the notice/render stay exactly as before T90.
+        let plain = ShellEntry::new(Uuid::new_v4(), "/tmp/ws", "echo plain", None);
+        assert!(plain.log_path().is_none());
+        let registry_plain = BackgroundShells::new();
+        let plain = Arc::new(plain);
+        plain.finish(ShellCompletion {
+            status: ShellStatus::Exited,
+            exit_code: Some(0),
+            signal: None,
+            completed_at: plain.started_at() + 1,
+        });
+        registry_plain
+            .register(Arc::clone(&plain))
+            .expect("register plain");
+        let plain_notice = registry_plain
+            .take_pending_notices(plain.session_id())
+            .remove(0);
+        assert!(plain_notice.log_path.is_none());
+        assert!(!plain_notice.render().contains("Full log:"));
+    }
+
+    #[test]
+    fn log_paths_are_state_dir_scoped_and_reject_malformed_shell_ids() {
+        let state_root = Path::new("/tmp/state-root");
+        let root = background_log_root(state_root);
+        assert_eq!(
+            root,
+            PathBuf::from("/tmp/state-root/opencode-rs/background-shells")
+        );
+        let session = Uuid::new_v4();
+        let path = shell_log_path(&root, session, "sh_deadbeef").expect("valid id path");
+        assert_eq!(path, root.join(session.to_string()).join("sh_deadbeef.log"));
+        assert!(shell_log_path(&root, session, "../escape").is_none());
+        assert!(shell_log_path(&root, session, "sh_DEADBEEF").is_none());
+        assert!(shell_log_path(&root, session, "").is_none());
+    }
+
+    #[test]
+    fn eviction_and_remove_finished_clean_up_full_log_files_and_session_dirs() {
+        let base = std::env::temp_dir().join(format!("opencode-bg-log-evict-{}", Uuid::new_v4()));
+        let session = Uuid::new_v4();
+        let workspace = Path::new("/tmp/ws-logs");
+        let registry = BackgroundShells::new();
+        let mut entries = Vec::new();
+        for index in 0..MAX_SHELLS_PER_SESSION {
+            let entry = completed_entry(session, workspace, "echo x", index as i32);
+            let path = shell_log_path(&base, session, entry.id()).expect("valid shell id");
+            std::fs::create_dir_all(path.parent().expect("session log dir"))
+                .expect("create session log dir");
+            std::fs::write(&path, b"full log\n").expect("write log");
+            entry.set_log_path(path);
+            registry.register(Arc::clone(&entry)).expect("register");
+            entries.push(entry);
+        }
+        let first_path = entries[0]
+            .log_path()
+            .expect("first entry has a log")
+            .to_path_buf();
+        assert!(first_path.exists());
+
+        // One more finished shell evicts the oldest finished entry and its log.
+        let newest = completed_entry(session, workspace, "echo newest", 0);
+        let newest_path = shell_log_path(&base, session, newest.id()).expect("valid id");
+        std::fs::create_dir_all(newest_path.parent().expect("dir")).expect("create dir");
+        std::fs::write(&newest_path, b"newest\n").expect("write newest log");
+        newest.set_log_path(newest_path.clone());
+        registry
+            .register(Arc::clone(&newest))
+            .expect("evict + register");
+        assert_eq!(registry.len(session), MAX_SHELLS_PER_SESSION);
+        assert!(
+            !first_path.exists(),
+            "evicting the oldest finished shell removes its full log file"
+        );
+        assert!(newest_path.exists());
+
+        // remove_finished drops the remaining finished logs and the session dir.
+        let session_dir = session_log_dir(&base, session);
+        assert!(session_dir.is_dir());
+        registry.remove_finished(session);
+        assert!(registry.is_empty(session));
+        assert!(!newest_path.exists());
+        assert!(!session_dir.exists(), "empty session log dir is removed");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn shutdown_session_removes_the_sessions_full_logs_and_directory() {
+        let base =
+            std::env::temp_dir().join(format!("opencode-bg-log-shutdown-{}", Uuid::new_v4()));
+        let session = Uuid::new_v4();
+        let other_session = Uuid::new_v4();
+        let registry = BackgroundShells::new();
+        let mut paths = Vec::new();
+        for (owner, command) in [
+            (session, "echo one"),
+            (session, "echo two"),
+            (other_session, "echo other"),
+        ] {
+            let entry = completed_entry(owner, Path::new("/tmp/ws-logs"), command, 0);
+            let path = shell_log_path(&base, owner, entry.id()).expect("valid id");
+            std::fs::create_dir_all(path.parent().expect("session dir")).expect("create dir");
+            std::fs::write(&path, b"log\n").expect("write log");
+            entry.set_log_path(path.clone());
+            registry.register(Arc::clone(&entry)).expect("register");
+            paths.push((owner, path));
+        }
+        let other_path = paths
+            .iter()
+            .find(|(owner, _)| *owner == other_session)
+            .map(|(_, path)| path.clone())
+            .expect("other session log");
+
+        let killed = registry
+            .shutdown_session(session, Duration::from_millis(50))
+            .await;
+        assert_eq!(killed, 0, "all entries were already finished");
+        assert!(registry.is_empty(session));
+        assert!(
+            !session_log_dir(&base, session).exists(),
+            "the deleted session's log directory is removed"
+        );
+        assert!(other_path.exists(), "another session's log is untouched");
+        assert_eq!(registry.len(other_session), 1);
+
+        let _ = registry.shutdown_all(Duration::from_millis(50)).await;
+        assert!(!other_path.exists());
+        assert!(!session_log_dir(&base, other_session).exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

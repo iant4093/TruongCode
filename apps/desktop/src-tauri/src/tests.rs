@@ -1098,7 +1098,7 @@ impl SetupFixture {
 // Runtime helpers
 // ---------------------------------------------------------------------------
 
-async fn start_runtime(fixture: &WorkspaceFixture) -> (AppRuntime, Arc<RecordingSink>) {
+async fn start_runtime(fixture: &WorkspaceFixture) -> (Arc<AppRuntime>, Arc<RecordingSink>) {
     let sink = Arc::new(RecordingSink::new());
     let event_sink: Arc<dyn EventSink> = sink.clone();
     let runtime = AppRuntime::start(fixture.options(), event_sink).await;
@@ -7398,7 +7398,7 @@ async fn composer_menu_and_invoke_mcp_prompt_ipc_round_trip() {
         .build(mock_context_with_updater_plugin())
         .expect("build mock Tauri application");
     let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
-    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
     app.manage(Arc::clone(&runtime));
     let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
         .build()
@@ -7726,7 +7726,7 @@ async fn review_session_ipc_command_is_registered_with_the_documented_wire_shape
         .expect("build mock Tauri application");
     let sink = Arc::new(RecordingSink::new());
     let event_sink: Arc<dyn EventSink> = sink.clone();
-    let runtime = Arc::new(AppRuntime::start(fixture.options(), event_sink).await);
+    let runtime = AppRuntime::start(fixture.options(), event_sink).await;
     app.manage(Arc::clone(&runtime));
     let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
         .build()
@@ -8131,8 +8131,7 @@ async fn review_changes_ipc_command_has_the_source_aware_wire_shape() {
     let app = crate::with_commands(mock_builder())
         .build(mock_context_with_updater_plugin())
         .expect("build mock Tauri application");
-    let runtime =
-        Arc::new(AppRuntime::start(fixture.options(), Arc::new(RecordingSink::new())).await);
+    let runtime = AppRuntime::start(fixture.options(), Arc::new(RecordingSink::new())).await;
     app.manage(Arc::clone(&runtime));
     let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
         .build()
@@ -8702,7 +8701,7 @@ async fn tauri_ipc_commands_and_agent_event_channel_work_end_to_end() {
         }
     });
     let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
-    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
     app.manage(Arc::clone(&runtime));
     let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
         .build()
@@ -8954,7 +8953,7 @@ async fn updater_ipc_commands_are_registered_and_report_unavailable_feed() {
         .build(mock_context_with_updater_plugin())
         .expect("build mock Tauri application");
     let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
-    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
     app.manage(Arc::clone(&runtime));
     let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
         .build()
@@ -9545,7 +9544,7 @@ async fn setup_ipc_commands_are_registered_with_the_documented_wire_shape() {
         .build(mock_context_with_updater_plugin())
         .expect("build mock Tauri application");
     let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
-    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
     app.manage(Arc::clone(&runtime));
     let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
         .build()
@@ -10235,7 +10234,7 @@ async fn composer_and_compact_ipc_commands_are_registered_with_the_documented_wi
         .build(mock_context_with_updater_plugin())
         .expect("build mock Tauri application");
     let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
-    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
     app.manage(Arc::clone(&runtime));
     let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
         .build()
@@ -10315,7 +10314,7 @@ async fn list_projects_ipc_command_is_registered_with_the_documented_wire_shape(
         .build(mock_context_with_updater_plugin())
         .expect("build mock Tauri application");
     let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
-    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
     app.manage(Arc::clone(&runtime));
     let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
         .build()
@@ -10396,7 +10395,7 @@ async fn home_and_cross_workspace_session_ipc_commands_are_registered_with_the_d
         .build(mock_context_with_updater_plugin())
         .expect("build mock Tauri application");
     let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
-    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
     app.manage(Arc::clone(&runtime));
     let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
         .build()
@@ -10531,7 +10530,7 @@ async fn rename_and_export_ipc_commands_are_registered_with_the_documented_wire_
         .build(mock_context_with_updater_plugin())
         .expect("build mock Tauri application");
     let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
-    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
     app.manage(Arc::clone(&runtime));
     let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
         .build()
@@ -10755,7 +10754,7 @@ async fn set_reasoning_effort_ipc_command_is_registered_with_the_documented_wire
         .build(mock_context_with_updater_plugin())
         .expect("build mock Tauri application");
     let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
-    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
     app.manage(Arc::clone(&runtime));
     let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
         .build()
@@ -10869,7 +10868,7 @@ async fn fork_delete_and_workspace_relative_path_ipc_commands_are_registered_wit
         .build(mock_context_with_updater_plugin())
         .expect("build mock Tauri application");
     let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
-    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
     app.manage(Arc::clone(&runtime));
     let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
         .build()
@@ -11180,20 +11179,21 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
         .build(mock_context_with_updater_plugin())
         .expect("build mock Tauri application");
     let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
-    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
     app.manage(Arc::clone(&runtime));
     let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
         .build()
         .expect("create mock webview");
 
-    // `get_settings_overview` (no args): config path + 3 model-role settings +
-    // custom agents/commands/skills rows/notices + 9 permissions + global MCP
-    // servers.
+    // `get_settings_overview` (no args): config path + auto_resume + 3
+    // model-role settings + custom agents/commands/skills rows/notices + 9
+    // permissions + global MCP servers.
     let overview = invoke_ipc(&webview, "get_settings_overview", json!({}))
         .expect("get_settings_overview IPC ok");
     let object = overview.as_object().expect("overview object");
-    assert_eq!(object.len(), 13, "exact overview keys: {object:?}");
+    assert_eq!(object.len(), 14, "exact overview keys: {object:?}");
     assert!(object.contains_key("config_path"));
+    assert_eq!(object.get("auto_resume"), Some(&json!(true)));
     assert!(object.contains_key("title_model"));
     assert!(object.contains_key("subagent_model"));
     assert!(object.contains_key("general_model"));
@@ -14475,7 +14475,7 @@ async fn mcp_management_ipc_commands_are_registered_with_the_documented_wire_sha
         .build(mock_context_with_updater_plugin())
         .expect("build mock Tauri application");
     let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
-    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
     app.manage(Arc::clone(&runtime));
     let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
         .build()
@@ -15017,7 +15017,7 @@ async fn complete_setup_ipc_accepts_the_camel_case_custom_provider_payload() {
         .build(mock_context_with_updater_plugin())
         .expect("build mock Tauri application");
     let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
-    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
     app.manage(Arc::clone(&runtime));
     let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
         .build()
@@ -15226,7 +15226,7 @@ async fn workspace_file_ipc_commands_search_and_read_are_registered_and_guarded(
         .build(mock_context_with_updater_plugin())
         .expect("build mock Tauri application");
     let sink: Arc<dyn EventSink> = Arc::new(RecordingSink::new());
-    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
     app.manage(Arc::clone(&runtime));
     let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
         .build()
@@ -15299,7 +15299,7 @@ async fn workspace_media_ipc_command_is_registered_guarded_and_returns_base64() 
         .build(mock_context_with_updater_plugin())
         .expect("build mock Tauri application");
     let sink: Arc<dyn EventSink> = Arc::new(RecordingSink::new());
-    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
     app.manage(Arc::clone(&runtime));
     let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
         .build()
@@ -15399,7 +15399,7 @@ async fn workspace_media_t83_and_stat_ipc_commands_are_registered_guarded_and_ty
         .build(mock_context_with_updater_plugin())
         .expect("build mock Tauri application");
     let sink: Arc<dyn EventSink> = Arc::new(RecordingSink::new());
-    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
     app.manage(Arc::clone(&runtime));
     let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
         .build()
@@ -15555,7 +15555,7 @@ async fn open_in_and_tree_ipc_commands_are_registered_and_guard_paths() {
         .build(mock_context_with_updater_plugin())
         .expect("build mock Tauri application");
     let sink: Arc<dyn EventSink> = Arc::new(RecordingSink::new());
-    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
     app.manage(Arc::clone(&runtime));
     let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
         .build()
@@ -15864,7 +15864,7 @@ async fn session_search_ipc_command_is_registered_and_returns_wire_shape() {
         .build(mock_context_with_updater_plugin())
         .expect("build mock Tauri application");
     let sink: Arc<dyn EventSink> = Arc::new(RecordingSink::new());
-    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
     app.manage(Arc::clone(&runtime));
     let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
         .build()
@@ -16700,7 +16700,7 @@ enabled = false
         .build(mock_context_with_updater_plugin())
         .expect("build mock Tauri application");
     let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
-    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
     app.manage(Arc::clone(&runtime));
     let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
         .build()
@@ -17338,7 +17338,7 @@ async fn worktrees_ipc_commands_round_trip_and_return_clean_errors() {
         .build(mock_context_with_updater_plugin())
         .expect("build mock Tauri application");
     let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
-    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
     app.manage(Arc::clone(&runtime));
     let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
         .build()
@@ -17533,7 +17533,7 @@ async fn worktree_startup_settings_and_create_run_through_ipc() {
         .build(mock_context_with_updater_plugin())
         .expect("build mock Tauri application");
     let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
-    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
     app.manage(Arc::clone(&runtime));
     let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
         .build()
@@ -17787,7 +17787,7 @@ async fn send_prompt_ipc_with_image_attachments_reaches_provider_persists_and_ex
         .build(mock_context_with_updater_plugin())
         .expect("build mock Tauri application");
     let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
-    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
     app.manage(Arc::clone(&runtime));
     let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
         .build()
@@ -17943,7 +17943,7 @@ async fn send_prompt_ipc_rejects_invalid_attachments_before_any_turn_starts() {
         .build(mock_context_with_updater_plugin())
         .expect("build mock Tauri application");
     let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
-    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
     app.manage(Arc::clone(&runtime));
     let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
         .build()
@@ -18696,7 +18696,7 @@ async fn fork_from_message_and_rewind_ipc_commands_are_registered_with_the_docum
         .build(mock_context_with_updater_plugin())
         .expect("build mock Tauri application");
     let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
-    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
     app.manage(Arc::clone(&runtime));
     let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
         .build()
@@ -18943,7 +18943,7 @@ impl QuestionEventSink for RecordingQuestionSink {
 async fn start_runtime_with_questions(
     fixture: &WorkspaceFixture,
     broker: Arc<QuestionBroker>,
-) -> (AppRuntime, Arc<RecordingSink>) {
+) -> (Arc<AppRuntime>, Arc<RecordingSink>) {
     let sink = Arc::new(RecordingSink::new());
     let event_sink: Arc<dyn EventSink> = sink.clone();
     let runtime = AppRuntime::start(
@@ -19599,13 +19599,11 @@ async fn question_ipc_commands_and_events_round_trip_through_the_mock_tauri_runt
     let broker = Arc::new(QuestionBroker::new(question_sink));
     let sink = Arc::new(RecordingSink::new());
     let event_sink: Arc<dyn EventSink> = sink.clone();
-    let runtime = Arc::new(
-        AppRuntime::start(
-            fixture.options().with_questions(Arc::clone(&broker)),
-            event_sink,
-        )
-        .await,
-    );
+    let runtime = AppRuntime::start(
+        fixture.options().with_questions(Arc::clone(&broker)),
+        event_sink,
+    )
+    .await;
     app.manage(Arc::clone(&runtime));
     let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
         .build()
@@ -21753,7 +21751,7 @@ async fn background_session_viewing_round_trips_through_mock_tauri_ipc() {
         }
     });
     let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
-    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
     app.manage(Arc::clone(&runtime));
     let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
         .build()
@@ -22381,7 +22379,7 @@ async fn t64_any_session_ipc_wire_different_model_new_session_and_cross_workspac
         }
     });
     let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
-    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
     app.manage(Arc::clone(&runtime));
     let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
         .build()
@@ -23498,7 +23496,7 @@ async fn t70_concurrent_ipc_wire_running_session_ids_and_send_prompt_to_session(
         }
     });
     let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
-    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
     app.manage(Arc::clone(&runtime));
     let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
         .build()
@@ -24471,7 +24469,7 @@ async fn custom_primary_agent_ipc_commands_round_trip_with_the_documented_wire_s
         .build(mock_context_with_updater_plugin())
         .expect("build mock Tauri application");
     let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
-    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
     app.manage(Arc::clone(&runtime));
     let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
         .build()
@@ -24576,7 +24574,7 @@ async fn custom_primary_agent_ipc_commands_round_trip_with_the_documented_wire_s
         "---\ndescription: Coach\nmode: primary\n---\nBUSY_COACH_PROMPT\n",
     );
     let busy_runtime =
-        Arc::new(AppRuntime::start(busy_fixture.options(), Arc::new(RecordingSink::new())).await);
+        AppRuntime::start(busy_fixture.options(), Arc::new(RecordingSink::new())).await;
     let busy_app = crate::with_commands(mock_builder())
         .build(mock_context_with_updater_plugin())
         .expect("build busy mock Tauri application");
@@ -25176,7 +25174,7 @@ async fn new_thread_and_empty_session_ipc_commands_are_registered() {
         .build(mock_context_with_updater_plugin())
         .expect("build mock Tauri application");
     let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
-    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
     app.manage(Arc::clone(&runtime));
     let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
         .build()
@@ -25736,7 +25734,7 @@ async fn custom_command_ipc_save_delete_and_composer_menu_refresh_wire() {
         .build(mock_context_with_updater_plugin())
         .expect("build mock Tauri application");
     let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
-    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
     app.manage(Arc::clone(&runtime));
     let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
         .build()
@@ -26837,7 +26835,7 @@ async fn targeted_stop_and_steer_commands_round_trip_through_mock_tauri_ipc() {
         }
     });
     let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
-    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
     app.manage(Arc::clone(&runtime));
     let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
         .build()
@@ -27505,7 +27503,7 @@ async fn custom_agent_ipc_save_edit_delete_round_trip_and_overview_wire_shape() 
         .build(mock_context_with_updater_plugin())
         .expect("build mock Tauri application");
     let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
-    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
     app.manage(Arc::clone(&runtime));
     let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
         .build()
@@ -28258,6 +28256,14 @@ async fn background_notice_is_delivered_on_the_next_desktop_turn() {
     let fixture = WorkspaceFixture::new(&provider.base_url);
     allow_shell_permissions(&fixture);
     let (runtime, sink) = start_runtime(&fixture).await;
+    // T90: auto-resume is ON by default. Disable it for this T81 test so it
+    // keeps covering the fallback path — a pending notice delivered by the
+    // next user turn — while the T90 tests below cover automatic resume.
+    let overview = runtime
+        .set_auto_resume(false)
+        .await
+        .expect("disable background auto-resume");
+    assert!(!overview.auto_resume);
 
     let accepted = runtime
         .send_prompt("start a slow shell in the background")
@@ -28426,6 +28432,1380 @@ async fn deleting_a_session_kills_its_background_shells() {
     );
     wait_until_test_process_dead(pid).await;
     runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// T90: background-shell completion auto-resume + full logs
+// ---------------------------------------------------------------------------
+
+use opencode_core::background_shells::{BackgroundShells, BACKGROUND_RESUME_DEBOUNCE};
+use opencode_core::event::EventBus;
+use opencode_core::file_tracker::{FileRecord as T90FileRecord, FileTracker as T90FileTracker};
+use opencode_core::permission::{
+    PermissionError as T90PermissionError, PermissionRequest as T90PermissionRequest,
+    PermissionRequester as T90PermissionRequester,
+};
+use opencode_core::snapshot::{
+    SnapshotError as T90SnapshotError, SnapshotManager as T90SnapshotManager,
+    SnapshotRecord as T90SnapshotRecord,
+};
+use opencode_core::tool::{Tool as T90Tool, ToolContext as T90ToolContext};
+use opencode_tools::background::{
+    BashKillTool as T90BashKillTool, BashWaitTool as T90BashWaitTool,
+};
+use tokio_util::sync::CancellationToken as T90CancellationToken;
+
+/// T90: text parts of a persisted message joined (for notice/answer assertions).
+fn t90_message_text(message: &crate::dto::MessageDto) -> String {
+    message
+        .parts
+        .iter()
+        .filter_map(|part| match part {
+            MessagePart::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+/// T90: provider request bodies excluding detached title-generation calls.
+fn t90_turn_requests(provider: &MockProvider) -> Vec<String> {
+    provider
+        .requests()
+        .into_iter()
+        .filter(|body| !body.contains("You create short titles"))
+        .collect()
+}
+
+/// T90: number of `TurnFinished` events for `session_id` in `events`.
+fn t90_turn_finished_count(events: &[AgentEvent], session_id: Uuid) -> usize {
+    events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                AgentEvent::TurnFinished { session_id: id, .. } if *id == session_id
+            )
+        })
+        .count()
+}
+
+/// T90: `Shell ID: sh_…` from a `bash` tool output block.
+fn t90_shell_id_in_output(output: &str) -> Option<String> {
+    output
+        .lines()
+        .find_map(|line| line.strip_prefix("Shell ID: "))
+        .map(|id| id.trim().to_owned())
+}
+
+/// T90: first `prefix` line value in a tool output block (e.g. `Full log: …`).
+fn t90_line_value(output: &str, prefix: &str) -> Option<String> {
+    output
+        .lines()
+        .find_map(|line| line.strip_prefix(prefix))
+        .map(|value| value.trim().to_owned())
+}
+
+/// T90: all background `bash` shell ids from tool results for `session_id`.
+fn t90_shell_ids_from_events(events: &[AgentEvent], session_id: Uuid) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::ToolCallCompleted {
+                session_id: id,
+                name,
+                output,
+                is_error,
+                ..
+            } if *id == session_id && name == "bash" && !*is_error => {
+                t90_shell_id_in_output(output)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// T90: poll until exactly `expected` notices are pending for `session_id`.
+async fn t90_wait_for_pending_notices(session_id: Uuid, expected: usize, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let count = BackgroundShells::global().pending_notice_count(session_id);
+        if count == expected {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "expected {expected} pending notice(s) for session {session_id}, found {count}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// T90: private full-log session directory under the fixture's state root.
+fn t90_log_session_dir(fixture: &WorkspaceFixture, session_id: Uuid) -> PathBuf {
+    fixture
+        .state_root
+        .join("opencode-rs")
+        .join("background-shells")
+        .join(session_id.to_string())
+}
+
+// Minimal ToolContext collaborators for invoking `bash_wait`/`bash_kill`
+// directly (inline claim) against a shell registered by a real desktop turn.
+// The inline tools never touch the file tracker or snapshots.
+struct T90StubRequester;
+
+#[async_trait::async_trait]
+impl T90PermissionRequester for T90StubRequester {
+    async fn request(
+        &self,
+        _request: T90PermissionRequest,
+    ) -> Result<PermissionDecision, T90PermissionError> {
+        Ok(PermissionDecision::Allow)
+    }
+}
+
+struct T90StubFileTracker;
+
+impl T90FileTracker for T90StubFileTracker {
+    fn record(&self, _path: &Path, _hash: &str) {}
+    fn get(&self, _path: &Path) -> Option<T90FileRecord> {
+        None
+    }
+    fn invalidate(&self, _path: &Path) {}
+    fn clear(&self) {}
+}
+
+struct T90StubSnapshots;
+
+#[async_trait::async_trait]
+impl T90SnapshotManager for T90StubSnapshots {
+    async fn snapshot(
+        &self,
+        session_id: Uuid,
+        message_id: Uuid,
+        paths: &[PathBuf],
+    ) -> Result<T90SnapshotRecord, T90SnapshotError> {
+        Ok(T90SnapshotRecord {
+            id: Uuid::new_v4(),
+            session_id,
+            message_id,
+            git_tree_oid: String::new(),
+            files: paths
+                .iter()
+                .map(|path| opencode_core::normalize_path(path))
+                .collect(),
+            created_at: opencode_core::now_millis(),
+        })
+    }
+
+    async fn restore(&self, _snapshot_id: Uuid) -> Result<(), T90SnapshotError> {
+        Ok(())
+    }
+
+    async fn latest(
+        &self,
+        _session_id: Uuid,
+    ) -> Result<Option<T90SnapshotRecord>, T90SnapshotError> {
+        Ok(None)
+    }
+}
+
+fn t90_inline_tool_context(fixture: &WorkspaceFixture, session_id: Uuid) -> T90ToolContext {
+    let workspace = fixture
+        .workspace
+        .canonicalize()
+        .expect("canonicalize fixture workspace");
+    T90ToolContext {
+        session_id,
+        message_id: Uuid::new_v4(),
+        call_id: "t90-inline".to_owned(),
+        workspace_root: workspace.clone(),
+        working_dir: workspace,
+        agent_mode: AgentMode::Build,
+        cancel: T90CancellationToken::new(),
+        file_tracker: Arc::new(T90StubFileTracker),
+        snapshots: Arc::new(T90StubSnapshots),
+        lsp_client: None,
+        permission_requester: Arc::new(T90StubRequester),
+        events: EventBus::default(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_shell_completion_auto_resumes_idle_session_with_notice_and_full_log() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(bash_background_tool_turn(
+            "sleep 0.6; printf 'AUTO_DONE\\n'",
+        )),
+        ScriptedTurn::new(text_turn("started the background shell")),
+        ScriptedTurn::new(text_turn("the background shell printed AUTO_DONE")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    allow_shell_permissions(&fixture);
+    let (runtime, sink) = start_runtime(&fixture).await;
+    assert!(
+        runtime
+            .settings_overview()
+            .await
+            .expect("settings overview")
+            .auto_resume,
+        "auto-resume defaults ON (OpenCode parity)"
+    );
+
+    let accepted = runtime
+        .send_prompt("start a slow shell in the background")
+        .await
+        .expect("prompt accepted");
+    let first = wait_for_turn_finished(&sink, accepted.session_id, EVENT_TIMEOUT).await;
+    assert!(
+        matches!(
+            first,
+            AgentEvent::TurnFinished {
+                reason: TurnStopReason::Completed,
+                steps: 2,
+                ..
+            }
+        ),
+        "turn 1 is background bash + final answer: {first:?}"
+    );
+    let mark = sink.events().len();
+
+    // The shell exits while the session is idle; a new turn starts on its own.
+    let second = wait_for_event_after(
+        &sink,
+        mark,
+        |event| {
+            matches!(
+                event,
+                AgentEvent::TurnFinished {
+                    session_id,
+                    reason: TurnStopReason::Completed,
+                    steps: 1,
+                    ..
+                } if *session_id == accepted.session_id
+            )
+        },
+        EVENT_TIMEOUT,
+    )
+    .await
+    .expect("auto-resume turn finished");
+    assert!(matches!(
+        second,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Completed,
+            steps: 1,
+            ..
+        }
+    ));
+
+    // Exactly one auto turn, carrying the notice in its first provider request.
+    let requests = t90_turn_requests(&provider);
+    assert_eq!(requests.len(), 3, "turn 1 (2 requests) + one auto turn (1)");
+    let auto_request = &requests[2];
+    assert!(
+        auto_request.contains("<background-result"),
+        "the auto turn request carries the completion notice"
+    );
+    assert!(auto_request.contains("AUTO_DONE"));
+    assert!(
+        auto_request.contains("exit_code=") && auto_request.contains("exited"),
+        "the notice carries status and exit code: {auto_request}"
+    );
+    let log_path_text = auto_request
+        .find("Full log: /")
+        .and_then(|start| auto_request.get(start + "Full log: ".len()..))
+        .and_then(|rest| rest.split('\\').next())
+        .map(|path| path.trim().to_owned())
+        .unwrap_or_default();
+    assert!(
+        log_path_text.contains("background-shells"),
+        "the notice names the full log path: {auto_request}"
+    );
+
+    // Event stream: synthetic notice (SteerInjected), then the normal turn end.
+    let events = sink.events();
+    let after = &events[mark..];
+    let injected = after
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::SteerInjected {
+                session_id,
+                message_id,
+                text,
+            } if *session_id == accepted.session_id => Some((*message_id, text.clone())),
+            _ => None,
+        })
+        .expect("synthetic notice SteerInjected event");
+    assert!(injected.1.contains("AUTO_DONE"));
+    assert!(injected.1.contains("Full log: "));
+    assert!(
+        after.iter().all(|event| !matches!(
+            event,
+            AgentEvent::Error { .. } | AgentEvent::PermissionRequested { .. }
+        )),
+        "the auto turn runs with the session's normal permissions and no error: {after:?}"
+    );
+    assert_eq!(
+        t90_turn_finished_count(&events, accepted.session_id),
+        2,
+        "turn 1 + auto turn; no duplicate turns"
+    );
+
+    // Persisted transcript: original user prompt, assistant tool call/tool
+    // result/answer, synthetic notice, auto assistant answer.
+    let snapshot = runtime
+        .bootstrap()
+        .await
+        .expect("bootstrap after auto turn");
+    assert_eq!(
+        snapshot.session.as_ref().map(|session| session.id),
+        Some(accepted.session_id)
+    );
+    let messages = &snapshot.messages;
+    let notice_index = messages
+        .iter()
+        .position(|message| message.id == injected.0)
+        .expect("the synthetic notice is persisted with its stable notification id");
+    assert_eq!(messages[notice_index].role, Role::User);
+    assert!(t90_message_text(&messages[notice_index]).contains("AUTO_DONE"));
+    assert!(
+        messages[notice_index + 1..].iter().any(|message| {
+            message.role == Role::Assistant
+                && t90_message_text(message).contains("the background shell printed AUTO_DONE")
+        }),
+        "the auto turn's model answer follows the notice in the persisted transcript"
+    );
+    assert_eq!(
+        BackgroundShells::global().pending_notice_count(accepted.session_id),
+        0,
+        "the notice was claimed and delivered exactly once"
+    );
+
+    // Full log file: state-dir path from the spawn output, exact raw content,
+    // owner-only mode, and removed when the session shuts down.
+    let spawn_output = events
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::ToolCallCompleted {
+                session_id,
+                name,
+                output,
+                is_error,
+                ..
+            } if *session_id == accepted.session_id && name == "bash" && !*is_error => {
+                Some(output.clone())
+            }
+            _ => None,
+        })
+        .expect("background bash tool result");
+    let log_path =
+        t90_line_value(&spawn_output, "Full log: ").expect("Full log line in spawn output");
+    let shell_id = t90_shell_id_in_output(&spawn_output).expect("shell id");
+    let expected_path =
+        t90_log_session_dir(&fixture, accepted.session_id).join(format!("{shell_id}.log"));
+    assert_eq!(log_path, opencode_core::normalize_path(&expected_path));
+    assert_eq!(
+        std::fs::read_to_string(&expected_path).expect("read full log"),
+        "AUTO_DONE\n",
+        "the full log keeps the exact captured output"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&expected_path)
+            .expect("log metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "full log is owner-only");
+    }
+    let workspace = fixture
+        .workspace
+        .canonicalize()
+        .expect("canonical workspace");
+    let entry = BackgroundShells::global()
+        .find(accepted.session_id, &workspace, &shell_id)
+        .expect("entry retained after exit");
+    assert_eq!(injected.0, entry.notification_id());
+    runtime.shutdown().await;
+    assert!(
+        !t90_log_session_dir(&fixture, accepted.session_id).exists(),
+        "app shutdown removes the session's full log directory"
+    );
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hidden_session_auto_resume_runs_without_switching_display_and_finishes_hidden() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(bash_background_tool_turn(
+            "sleep 0.6; printf 'HIDDEN_AUTO_DONE\\n'",
+        )),
+        ScriptedTurn::new(text_turn("A started the shell")),
+        // Hold the auto turn open so the test can observe it running hidden.
+        ScriptedTurn::delayed(
+            text_turn("auto answer in hidden session A"),
+            Duration::from_millis(400),
+        ),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    allow_shell_permissions(&fixture);
+    let (runtime, sink) = start_runtime(&fixture).await;
+
+    let session_a = runtime.new_session().await.expect("session A").session.id;
+    runtime
+        .load_session(&session_a.to_string())
+        .await
+        .expect("display A");
+    let accepted = runtime
+        .send_prompt("start a shell in A")
+        .await
+        .expect("prompt in A");
+    assert_eq!(accepted.session_id, session_a);
+    wait_for_turn_finished(&sink, session_a, EVENT_TIMEOUT).await;
+
+    // The user moves to session B before the shell exits. The auto turn for A
+    // must run hidden: B stays displayed and idle; A is reported running.
+    let session_b = runtime.new_session().await.expect("session B").session.id;
+    assert_ne!(session_a, session_b);
+    let mark = sink.events().len();
+    wait_for_event_after(
+        &sink,
+        mark,
+        |event| matches!(event, AgentEvent::SteerInjected { session_id, .. } if *session_id == session_a),
+        EVENT_TIMEOUT,
+    )
+    .await
+    .expect("auto notice injected in hidden session A");
+
+    let deadline = Instant::now() + EVENT_TIMEOUT;
+    loop {
+        let snapshot = runtime
+            .bootstrap()
+            .await
+            .expect("bootstrap while auto turn runs");
+        assert_eq!(
+            snapshot.session.as_ref().map(|session| session.id),
+            Some(session_b),
+            "the displayed session never changes"
+        );
+        assert!(!snapshot.busy, "displayed session B stays idle");
+        if snapshot
+            .running_session_ids
+            .contains(&session_a.to_string())
+        {
+            let (auto_running, _) = runtime.auto_resume_debug().await;
+            assert!(
+                auto_running.contains(&session_a),
+                "the running turn for A is tracked as auto-resumed"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "auto turn for hidden session A never appeared in running_session_ids"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let finished = wait_for_event_after(
+        &sink,
+        mark,
+        |event| matches!(event, AgentEvent::TurnFinished { session_id, .. } if *session_id == session_a),
+        EVENT_TIMEOUT,
+    )
+    .await
+    .expect("hidden auto turn finished");
+    assert!(
+        matches!(
+            finished,
+            AgentEvent::TurnFinished {
+                reason: TurnStopReason::Completed,
+                steps: 1,
+                ..
+            }
+        ),
+        "one-step auto turn: {finished:?}"
+    );
+    assert!(
+        t90_turn_requests(&provider)[2].contains("HIDDEN_AUTO_DONE"),
+        "the hidden auto turn request carried the notice"
+    );
+    let snapshot = runtime
+        .bootstrap()
+        .await
+        .expect("bootstrap after hidden auto finish");
+    assert_eq!(
+        snapshot.session.as_ref().map(|session| session.id),
+        Some(session_b)
+    );
+    assert!(!snapshot.busy);
+    assert!(snapshot.running_session_ids.is_empty());
+    let (auto_running, scheduled) = runtime.auto_resume_debug().await;
+    assert!(
+        auto_running.is_empty(),
+        "auto flag cleared when the turn settled"
+    );
+    assert!(scheduled.is_empty(), "no debounce task is left scheduled");
+
+    // The hidden transcript was persisted and is shown when A is opened.
+    let detail = runtime
+        .load_session(&session_a.to_string())
+        .await
+        .expect("load hidden session A");
+    assert!(
+        detail
+            .messages
+            .iter()
+            .any(|message| message.role == Role::User
+                && t90_message_text(message).contains("HIDDEN_AUTO_DONE")),
+        "hidden auto turn persisted the synthetic notice"
+    );
+    assert!(
+        detail
+            .messages
+            .iter()
+            .any(|message| message.role == Role::Assistant
+                && t90_message_text(message).contains("auto answer in hidden session A")),
+        "hidden auto turn persisted the assistant answer"
+    );
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multiple_shells_finishing_together_auto_resume_once_with_all_notices_oldest_first() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(bash_background_tool_turn(
+            "while [ ! -f t90_gate.txt ]; do sleep 0.01; done; printf 'BATCH_ONE\\n'",
+        )),
+        ScriptedTurn::new(text_turn("started the awaiting shell")),
+        ScriptedTurn::new(bash_background_tool_turn(
+            "sleep 1.2; touch t90_gate.txt; sleep 0.05; printf 'BATCH_TWO\\n'",
+        )),
+        ScriptedTurn::new(text_turn("started the gate shell")),
+        ScriptedTurn::new(text_turn("both shells finished: BATCH_ONE and BATCH_TWO")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    allow_shell_permissions(&fixture);
+    let (runtime, sink) = start_runtime(&fixture).await;
+
+    // Turn 1 starts the awaiting shell.
+    let accepted = runtime
+        .send_prompt("start the first shell")
+        .await
+        .expect("prompt 1");
+    let session_id = accepted.session_id;
+    let first = wait_for_turn_finished(&sink, session_id, EVENT_TIMEOUT).await;
+    assert!(matches!(
+        first,
+        AgentEvent::TurnFinished {
+            steps: 2,
+            reason: TurnStopReason::Completed,
+            ..
+        }
+    ));
+    // Turn 2 starts the gate shell; it releases shell 1 after 1.2 s so both
+    // completions land inside the same 150 ms debounce window.
+    let mark_second = sink.events().len();
+    let accepted_second = runtime
+        .send_prompt("start the second shell")
+        .await
+        .expect("prompt 2");
+    assert_eq!(accepted_second.session_id, session_id);
+    let second = wait_for_event_after(
+        &sink,
+        mark_second,
+        |event| matches!(event, AgentEvent::TurnFinished { session_id: id, .. } if *id == session_id),
+        EVENT_TIMEOUT,
+    )
+    .await
+    .expect("turn 2 finished");
+    assert!(matches!(
+        second,
+        AgentEvent::TurnFinished {
+            steps: 2,
+            reason: TurnStopReason::Completed,
+            ..
+        }
+    ));
+    let mark_auto = sink.events().len();
+    let auto = wait_for_event_after(
+        &sink,
+        mark_auto,
+        |event| matches!(event, AgentEvent::TurnFinished { session_id: id, .. } if *id == session_id),
+        EVENT_TIMEOUT,
+    )
+    .await
+    .expect("batched auto-resume turn finished");
+    assert!(
+        matches!(
+            auto,
+            AgentEvent::TurnFinished {
+                steps: 1,
+                reason: TurnStopReason::Completed,
+                ..
+            }
+        ),
+        "one batched provider step answers both notices: {auto:?}"
+    );
+
+    let requests = t90_turn_requests(&provider);
+    assert_eq!(
+        requests.len(),
+        5,
+        "turn 1 (2) + turn 2 (2) + ONE batched auto turn (1)"
+    );
+    let auto_request = &requests[4];
+    let shell_ids = t90_shell_ids_from_events(&sink.events(), session_id);
+    assert_eq!(shell_ids.len(), 2);
+    assert!(auto_request.contains(&shell_ids[0]));
+    assert!(auto_request.contains(&shell_ids[1]));
+    // Parse the request body so the notice count only covers conversation
+    // messages (the system prompt also mentions the `<background-result>` tag).
+    let auto_body: Value = serde_json::from_str(auto_request).expect("auto request is JSON");
+    let auto_notice_text: String = auto_body["messages"]
+        .as_array()
+        .expect("messages array")
+        .iter()
+        .filter_map(|message| {
+            if message["role"] != "user" {
+                return None;
+            }
+            let text = message["content"]
+                .as_array()?
+                .iter()
+                .filter_map(|part| part["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("");
+            text.contains("<background-result").then_some(text)
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    // Consecutive synthetic user messages may be merged into one provider
+    // user message; count the notices inside the conversation text itself.
+    let notice_count = auto_notice_text
+        .matches("<background-result shell_id=")
+        .count();
+    assert_eq!(
+        notice_count, 2,
+        "both notices ride the single auto turn; text={auto_notice_text:?} ids={shell_ids:?}"
+    );
+    let one_index = auto_notice_text
+        .find("BATCH_ONE")
+        .expect("BATCH_ONE notice");
+    let two_index = auto_notice_text
+        .find("BATCH_TWO")
+        .expect("BATCH_TWO notice");
+    assert!(
+        one_index < two_index,
+        "notices are oldest-first (BATCH_ONE completed first)"
+    );
+    assert!(auto_notice_text.contains(&shell_ids[0]));
+    assert!(auto_notice_text.contains(&shell_ids[1]));
+    assert_eq!(
+        t90_turn_finished_count(&sink.events(), session_id),
+        3,
+        "two user turns + one batched auto turn (never one auto turn per shell)"
+    );
+    assert_eq!(
+        BackgroundShells::global().pending_notice_count(session_id),
+        0
+    );
+    let (auto_running, scheduled) = runtime.auto_resume_debug().await;
+    assert!(auto_running.is_empty());
+    assert!(scheduled.is_empty());
+    // No follow-up auto turn arrives after the batch.
+    tokio::time::sleep(BACKGROUND_RESUME_DEBOUNCE * 3).await;
+    assert_eq!(t90_turn_requests(&provider).len(), 5);
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inline_bash_wait_and_bash_kill_claim_suppress_auto_resume() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(bash_background_tool_turn(
+            "sleep 0.4; printf 'WAIT_INLINE_DONE\\n'",
+        )),
+        ScriptedTurn::new(text_turn("started the wait shell")),
+        ScriptedTurn::new(bash_background_tool_turn("sleep 30")),
+        ScriptedTurn::new(text_turn("started the kill shell")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    allow_shell_permissions(&fixture);
+    let (runtime, sink) = start_runtime(&fixture).await;
+    let workspace = fixture
+        .workspace
+        .canonicalize()
+        .expect("canonical workspace");
+
+    // 1. Inline `bash_wait` from idle: it waits for exit and claims the notice.
+    let accepted = runtime
+        .send_prompt("start a shell then I will wait for it")
+        .await
+        .expect("prompt 1");
+    wait_for_turn_finished(&sink, accepted.session_id, EVENT_TIMEOUT).await;
+    let shell_id = t90_shell_ids_from_events(&sink.events(), accepted.session_id)
+        .into_iter()
+        .next()
+        .expect("first shell id");
+    let ctx = t90_inline_tool_context(&fixture, accepted.session_id);
+    let waited = T90BashWaitTool::new()
+        .execute(json!({ "shell_id": shell_id, "timeout_ms": 8000 }), &ctx)
+        .await
+        .expect("inline bash_wait");
+    assert!(
+        waited.content.contains("WAIT_INLINE_DONE"),
+        "{}",
+        waited.content
+    );
+    let entry = BackgroundShells::global()
+        .find(accepted.session_id, &workspace, &shell_id)
+        .expect("wait shell entry");
+    assert!(entry.notice_claimed(), "inline bash_wait claims the notice");
+    assert_eq!(
+        BackgroundShells::global().pending_notice_count(accepted.session_id),
+        0
+    );
+    tokio::time::sleep(BACKGROUND_RESUME_DEBOUNCE * 4 + Duration::from_millis(100)).await;
+    assert_eq!(
+        t90_turn_requests(&provider).len(),
+        2,
+        "inline bash_wait must suppress the auto-resume turn"
+    );
+    assert_eq!(
+        t90_turn_finished_count(&sink.events(), accepted.session_id),
+        1
+    );
+    let (auto_running, scheduled) = runtime.auto_resume_debug().await;
+    assert!(auto_running.is_empty());
+    assert!(scheduled.is_empty());
+
+    // 2. Inline `bash_kill` from idle: kills the running shell and claims its notice.
+    let mark = sink.events().len();
+    let accepted_second = runtime
+        .send_prompt("start a shell I will kill inline")
+        .await
+        .expect("prompt 2");
+    assert_eq!(accepted_second.session_id, accepted.session_id);
+    let second_finished = wait_for_event_after(
+        &sink,
+        mark,
+        |event| matches!(event, AgentEvent::TurnFinished { session_id: id, .. } if *id == accepted.session_id),
+        EVENT_TIMEOUT,
+    )
+    .await
+    .expect("turn 2 finished");
+    assert!(matches!(
+        second_finished,
+        AgentEvent::TurnFinished {
+            steps: 2,
+            reason: TurnStopReason::Completed,
+            ..
+        }
+    ));
+    let kill_shell_id = {
+        let events = sink.events();
+        let after = &events[mark..];
+        t90_shell_ids_from_events(after, accepted.session_id)
+            .into_iter()
+            .next()
+            .expect("second shell id")
+    };
+    let killed = T90BashKillTool::new()
+        .execute(json!({ "shell_id": kill_shell_id }), &ctx)
+        .await
+        .expect("inline bash_kill");
+    assert!(
+        killed.content.contains("Kill result:"),
+        "{}",
+        killed.content
+    );
+    assert!(
+        killed.content.contains("Status: killed"),
+        "{}",
+        killed.content
+    );
+    let kill_entry = BackgroundShells::global()
+        .find(accepted.session_id, &workspace, &kill_shell_id)
+        .expect("kill shell entry");
+    assert!(
+        kill_entry.notice_claimed(),
+        "inline bash_kill claims the notice"
+    );
+    assert_eq!(
+        BackgroundShells::global().pending_notice_count(accepted.session_id),
+        0
+    );
+    tokio::time::sleep(BACKGROUND_RESUME_DEBOUNCE * 4 + Duration::from_millis(100)).await;
+    assert_eq!(
+        t90_turn_requests(&provider).len(),
+        4,
+        "inline bash_kill must suppress the auto-resume turn"
+    );
+    assert_eq!(
+        t90_turn_finished_count(&sink.events(), accepted.session_id),
+        2,
+        "only the two user turns ran"
+    );
+    let (auto_running, scheduled) = runtime.auto_resume_debug().await;
+    assert!(auto_running.is_empty());
+    assert!(scheduled.is_empty());
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn user_prompt_racing_the_auto_resume_delivers_the_notice_in_that_turn_only() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(bash_background_tool_turn(
+            "sleep 0.7; printf 'RACE_DONE\\n'",
+        )),
+        ScriptedTurn::new(text_turn("started the race shell")),
+        ScriptedTurn::new(text_turn("the user turn saw RACE_DONE")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    allow_shell_permissions(&fixture);
+    let (runtime, sink) = start_runtime(&fixture).await;
+    let accepted = runtime
+        .send_prompt("start a shell that finishes soon")
+        .await
+        .expect("prompt 1");
+    wait_for_turn_finished(&sink, accepted.session_id, EVENT_TIMEOUT).await;
+
+    // The shell exits while idle and the debounce timer starts; the user sends
+    // a prompt before it fires. That user turn claims the notice at its first
+    // step boundary, so no second (auto) turn may start.
+    t90_wait_for_pending_notices(accepted.session_id, 1, EVENT_TIMEOUT).await;
+    let mark = sink.events().len();
+    let second = runtime
+        .send_prompt("what did the shell print?")
+        .await
+        .expect("user prompt sent before the auto-resume debounce fires");
+    assert_eq!(second.session_id, accepted.session_id);
+    let finished = wait_for_event_after(
+        &sink,
+        mark,
+        |event| matches!(event, AgentEvent::TurnFinished { session_id: id, .. } if *id == accepted.session_id),
+        EVENT_TIMEOUT,
+    )
+    .await
+    .expect("user turn finished");
+    assert!(
+        matches!(
+            finished,
+            AgentEvent::TurnFinished {
+                steps: 1,
+                reason: TurnStopReason::Completed,
+                ..
+            }
+        ),
+        "notice delivered in the user turn's first step: {finished:?}"
+    );
+    tokio::time::sleep(BACKGROUND_RESUME_DEBOUNCE * 4 + Duration::from_millis(100)).await;
+    let requests = t90_turn_requests(&provider);
+    assert_eq!(
+        requests.len(),
+        3,
+        "turn 1 (2) + the user's second turn (1); no auto turn"
+    );
+    let user_request = &requests[2];
+    assert!(user_request.contains("<background-result"));
+    assert!(user_request.contains("RACE_DONE"));
+    assert!(user_request.contains("what did the shell print?"));
+    assert_eq!(
+        t90_turn_finished_count(&sink.events(), accepted.session_id),
+        2,
+        "no second turn was started for the same notice"
+    );
+    assert_eq!(
+        BackgroundShells::global().pending_notice_count(accepted.session_id),
+        0
+    );
+    let (auto_running, scheduled) = runtime.auto_resume_debug().await;
+    assert!(auto_running.is_empty());
+    assert!(
+        scheduled.is_empty(),
+        "the raced debounce attempt cleaned itself up"
+    );
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_resume_at_the_concurrency_cap_leaves_notices_pending_for_the_next_user_turn() {
+    let mut scripts = vec![
+        ScriptedTurn::new(bash_background_tool_turn("sleep 1.4; printf 'CAP_DONE\\n'")),
+        ScriptedTurn::new(text_turn("started the cap shell")),
+    ];
+    // Four slow turns that hold all MAX_CONCURRENT_TURNS (4) slots when the
+    // shell exits.
+    for index in 0..4 {
+        scripts.push(ScriptedTurn::delayed(
+            text_turn(&format!("slow turn {index}")),
+            Duration::from_millis(2000),
+        ));
+    }
+    scripts.push(ScriptedTurn::new(text_turn(
+        "the next user turn saw CAP_DONE",
+    )));
+    let provider = MockProvider::start(scripts).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    allow_shell_permissions(&fixture);
+    let (runtime, sink) = start_runtime(&fixture).await;
+
+    let session_a = runtime.new_session().await.expect("session A").session.id;
+    runtime
+        .load_session(&session_a.to_string())
+        .await
+        .expect("display A");
+    let accepted = runtime
+        .send_prompt("start the cap shell in A")
+        .await
+        .expect("prompt in A");
+    assert_eq!(accepted.session_id, session_a);
+    wait_for_turn_finished(&sink, session_a, EVENT_TIMEOUT).await;
+
+    // Fill the remaining 3 slots + the free 4th slot with slow hidden turns.
+    let mut slow_sessions = Vec::new();
+    for index in 0..4 {
+        let session = runtime
+            .new_session()
+            .await
+            .unwrap_or_else(|error| panic!("slow session {index}: {error}"))
+            .session
+            .id;
+        runtime
+            .send_prompt_to_session(&session.to_string(), &format!("slow turn {index}"))
+            .await
+            .unwrap_or_else(|error| panic!("start slow turn {index}: {error}"));
+        slow_sessions.push(session);
+    }
+    // Wait until all four turns are genuinely in flight before the shell exits.
+    let deadline = Instant::now() + EVENT_TIMEOUT;
+    loop {
+        let snapshot = runtime.bootstrap().await.expect("bootstrap");
+        if snapshot.running_session_ids.len() == 4 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "expected 4 running turns, saw {:?}",
+            snapshot.running_session_ids
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // The shell exits while all 4 slots are taken: the debounce fires at the
+    // cap, refuses to start, and leaves the notice pending (no retry loop).
+    t90_wait_for_pending_notices(session_a, 1, EVENT_TIMEOUT).await;
+    tokio::time::sleep(BACKGROUND_RESUME_DEBOUNCE + Duration::from_millis(350)).await;
+    assert_eq!(
+        t90_turn_requests(&provider).len(),
+        6,
+        "no auto turn may start while 4 turns are running"
+    );
+    assert_eq!(
+        BackgroundShells::global().pending_notice_count(session_a),
+        1,
+        "the notice stays pending at the cap"
+    );
+    let (auto_running, scheduled) = runtime.auto_resume_debug().await;
+    assert!(
+        auto_running.is_empty(),
+        "no auto turn was recorded as running"
+    );
+    assert!(
+        scheduled.is_empty(),
+        "the refused debounce attempt cleaned up"
+    );
+    assert_eq!(
+        t90_turn_finished_count(&sink.events(), session_a),
+        1,
+        "A only has turn 1 so far"
+    );
+
+    // Let the slow turns finish; nothing auto-starts for A afterwards.
+    wait_until_idle(&runtime, Duration::from_secs(8)).await;
+    assert_eq!(
+        BackgroundShells::global().pending_notice_count(session_a),
+        1,
+        "finishing other turns does not auto-start a retry"
+    );
+    assert_eq!(t90_turn_requests(&provider).len(), 6);
+
+    // The next user turn in A receives the still-pending notice.
+    let mark = sink.events().len();
+    let next = runtime
+        .send_prompt_to_session(&session_a.to_string(), "what did the cap shell print?")
+        .await
+        .expect("next user prompt in A");
+    assert_eq!(next.session_id, session_a);
+    let finished = wait_for_event_after(
+        &sink,
+        mark,
+        |event| matches!(event, AgentEvent::TurnFinished { session_id: id, .. } if *id == session_a),
+        EVENT_TIMEOUT,
+    )
+    .await
+    .expect("user turn in A finished");
+    assert!(matches!(
+        finished,
+        AgentEvent::TurnFinished {
+            steps: 1,
+            reason: TurnStopReason::Completed,
+            ..
+        }
+    ));
+    let requests = t90_turn_requests(&provider);
+    assert_eq!(requests.len(), 7);
+    assert!(requests[6].contains("<background-result"));
+    assert!(requests[6].contains("CAP_DONE"));
+    assert!(requests[6].contains("what did the cap shell print?"));
+    assert_eq!(
+        BackgroundShells::global().pending_notice_count(session_a),
+        0
+    );
+    let _ = slow_sessions;
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_before_shell_exit_does_not_auto_resume() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(bash_background_tool_turn(
+            "sleep 0.5; printf 'SHUTDOWN_DONE\\n'",
+        )),
+        ScriptedTurn::new(text_turn("started the shutdown shell")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    allow_shell_permissions(&fixture);
+    let (runtime, sink) = start_runtime(&fixture).await;
+    let accepted = runtime
+        .send_prompt("start a shell then shut down")
+        .await
+        .expect("prompt");
+    wait_for_turn_finished(&sink, accepted.session_id, EVENT_TIMEOUT).await;
+    let mark = sink.events().len();
+    runtime.shutdown().await;
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    let requests = t90_turn_requests(&provider);
+    assert_eq!(requests.len(), 2, "no auto turn after app shutdown");
+    let events = sink.events();
+    assert!(
+        events[mark..].iter().all(|event| !matches!(
+            event,
+            AgentEvent::TurnFinished { .. }
+                | AgentEvent::SteerInjected { .. }
+                | AgentEvent::StepFinished { .. }
+        )),
+        "shutdown must not emit a new turn: {:?}",
+        &events[mark..]
+    );
+    assert_eq!(
+        BackgroundShells::global().pending_notice_count(accepted.session_id),
+        0,
+        "shutdown clears the workspace's shell entries"
+    );
+    assert!(!t90_log_session_dir(&fixture, accepted.session_id).exists());
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deleting_the_session_before_the_shell_exits_does_not_auto_resume_and_removes_logs() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(bash_background_tool_turn(
+            "sleep 0.5; printf 'DELETE_DONE\\n'",
+        )),
+        ScriptedTurn::new(text_turn("started the delete shell")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    allow_shell_permissions(&fixture);
+    let (runtime, sink) = start_runtime(&fixture).await;
+    let accepted = runtime
+        .send_prompt("start a shell then delete this session")
+        .await
+        .expect("prompt");
+    wait_for_turn_finished(&sink, accepted.session_id, EVENT_TIMEOUT).await;
+    let log_dir = t90_log_session_dir(&fixture, accepted.session_id);
+    assert!(
+        log_dir.is_dir(),
+        "the shell's full log directory exists before delete"
+    );
+    let mark = sink.events().len();
+    runtime
+        .delete_session(&accepted.session_id.to_string())
+        .await
+        .expect("delete session");
+    assert!(
+        !log_dir.exists(),
+        "deleting the session removes its log directory"
+    );
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    let requests = t90_turn_requests(&provider);
+    assert_eq!(requests.len(), 2, "no auto turn for a deleted session");
+    let events = sink.events();
+    assert!(
+        events[mark..].iter().all(|event| !matches!(
+            event,
+            AgentEvent::TurnFinished { .. }
+                | AgentEvent::SteerInjected { .. }
+                | AgentEvent::StepFinished { .. }
+        )),
+        "a deleted session must not start a turn: {:?}",
+        &events[mark..]
+    );
+    assert!(runtime
+        .list_sessions()
+        .await
+        .expect("list sessions")
+        .iter()
+        .all(|session| session.id != accepted.session_id));
+    let (auto_running, scheduled) = runtime.auto_resume_debug().await;
+    assert!(auto_running.is_empty());
+    assert!(scheduled.is_empty());
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn switching_workspace_before_the_shell_exits_does_not_auto_resume_and_removes_logs() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(bash_background_tool_turn(
+            "sleep 0.6; printf 'WS_SWITCH_DONE\\n'",
+        )),
+        ScriptedTurn::new(text_turn("started the workspace shell")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    allow_shell_permissions(&fixture);
+    let (runtime, sink) = start_runtime(&fixture).await;
+    let accepted = runtime
+        .send_prompt("start a shell then switch workspace")
+        .await
+        .expect("prompt");
+    wait_for_turn_finished(&sink, accepted.session_id, EVENT_TIMEOUT).await;
+    let log_dir = t90_log_session_dir(&fixture, accepted.session_id);
+    assert!(log_dir.is_dir());
+    let second_workspace = fixture.add_workspace("second-workspace");
+    let mark = sink.events().len();
+    runtime
+        .open_workspace(&second_workspace.to_string_lossy())
+        .await
+        .expect("open second workspace");
+    assert!(
+        !log_dir.exists(),
+        "workspace switch stops old shells and removes their log directory"
+    );
+    tokio::time::sleep(Duration::from_millis(750)).await;
+    let requests = t90_turn_requests(&provider);
+    assert_eq!(requests.len(), 2, "no auto turn after a workspace switch");
+    let events = sink.events();
+    assert!(
+        events[mark..].iter().all(|event| !matches!(
+            event,
+            AgentEvent::TurnFinished { .. }
+                | AgentEvent::SteerInjected { .. }
+                | AgentEvent::StepFinished { .. }
+        )),
+        "no turn may start for a session left in the old workspace: {:?}",
+        &events[mark..]
+    );
+    let snapshot = runtime.bootstrap().await.expect("bootstrap after switch");
+    assert!(
+        snapshot.session.is_none(),
+        "the second workspace starts on a new thread"
+    );
+    assert!(snapshot.running_session_ids.is_empty());
+    let (auto_running, scheduled) = runtime.auto_resume_debug().await;
+    assert!(auto_running.is_empty());
+    assert!(scheduled.is_empty());
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_resume_toggle_persists_applies_immediately_and_is_honored_after_restart() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(bash_background_tool_turn("sleep 0.5; printf 'OFF_DONE\\n'")),
+        ScriptedTurn::new(text_turn("started the disabled-mode shell")),
+        ScriptedTurn::new(text_turn("user turn saw OFF_DONE")),
+        ScriptedTurn::new(bash_background_tool_turn("sleep 0.5; printf 'ON_DONE\\n'")),
+        ScriptedTurn::new(text_turn("started the enabled-mode shell")),
+        ScriptedTurn::new(text_turn("auto turn saw ON_DONE")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    allow_shell_permissions(&fixture);
+    let (runtime, sink) = start_runtime(&fixture).await;
+    assert!(
+        runtime
+            .settings_overview()
+            .await
+            .expect("overview")
+            .auto_resume,
+        "default is ON"
+    );
+    let config_before = read_global_config(&fixture.paths.global_config).expect("global config");
+    assert_eq!(
+        config_before
+            .get("permissions")
+            .and_then(|value| value.as_table())
+            .and_then(|table| table.get("shell")),
+        Some(&toml::Value::String("allow".to_owned())),
+        "other global keys are present before the toggle"
+    );
+
+    // Switch OFF while turn 1 is running: it must not cancel turn 1, it must
+    // persist `auto_resume = false` immediately, and it must prevent the auto
+    // turn once the shell exits while idle.
+    let accepted = runtime
+        .send_prompt("start a shell with auto-resume disabled")
+        .await
+        .expect("prompt 1");
+    let overview = runtime
+        .set_auto_resume(false)
+        .await
+        .expect("disable auto-resume");
+    assert!(
+        !overview.auto_resume,
+        "overview reflects the disabled toggle"
+    );
+    let raw =
+        read_global_config(&fixture.paths.global_config).expect("global config after disable");
+    assert_eq!(raw.get("auto_resume"), Some(&toml::Value::Boolean(false)));
+    assert_eq!(
+        raw.get("permissions")
+            .and_then(|value| value.as_table())
+            .and_then(|table| table.get("shell")),
+        Some(&toml::Value::String("allow".to_owned())),
+        "the toggle preserves every unrelated config key"
+    );
+    let first = wait_for_turn_finished(&sink, accepted.session_id, EVENT_TIMEOUT).await;
+    assert!(
+        matches!(
+            first,
+            AgentEvent::TurnFinished {
+                steps: 2,
+                reason: TurnStopReason::Completed,
+                ..
+            }
+        ),
+        "disabling auto-resume never cancels the running user turn: {first:?}"
+    );
+    t90_wait_for_pending_notices(accepted.session_id, 1, EVENT_TIMEOUT).await;
+    tokio::time::sleep(BACKGROUND_RESUME_DEBOUNCE * 4 + Duration::from_millis(100)).await;
+    assert_eq!(
+        t90_turn_requests(&provider).len(),
+        2,
+        "disabled auto-resume leaves the notice pending (no auto turn)"
+    );
+    assert_eq!(
+        t90_turn_finished_count(&sink.events(), accepted.session_id),
+        1
+    );
+
+    // With auto-resume off, the next user turn still receives the notice.
+    let mark = sink.events().len();
+    let second = runtime
+        .send_prompt("what did the disabled-mode shell print?")
+        .await
+        .expect("prompt 2");
+    assert_eq!(second.session_id, accepted.session_id);
+    wait_for_event_after(
+        &sink,
+        mark,
+        |event| matches!(event, AgentEvent::TurnFinished { session_id: id, .. } if *id == accepted.session_id),
+        EVENT_TIMEOUT,
+    )
+    .await
+    .expect("user turn 2 finished");
+    let requests = t90_turn_requests(&provider);
+    assert!(
+        requests[2].contains("OFF_DONE")
+            && requests[2].contains("what did the disabled-mode shell print?")
+    );
+    assert_eq!(requests.len(), 3);
+
+    // Switch ON again: a later completion auto-resumes again.
+    let overview = runtime
+        .set_auto_resume(true)
+        .await
+        .expect("enable auto-resume");
+    assert!(overview.auto_resume);
+    let raw = read_global_config(&fixture.paths.global_config).expect("global config after enable");
+    assert_eq!(raw.get("auto_resume"), Some(&toml::Value::Boolean(true)));
+    let mark_third = sink.events().len();
+    let third = runtime
+        .send_prompt("start a shell with auto-resume enabled")
+        .await
+        .expect("prompt 3");
+    assert_eq!(third.session_id, accepted.session_id);
+    wait_for_event_after(
+        &sink,
+        mark_third,
+        |event| matches!(event, AgentEvent::TurnFinished { session_id: id, .. } if *id == accepted.session_id),
+        EVENT_TIMEOUT,
+    )
+    .await
+    .expect("turn 3 finished");
+    let mark_auto = sink.events().len();
+    let auto = wait_for_event_after(
+        &sink,
+        mark_auto,
+        |event| matches!(event, AgentEvent::TurnFinished { session_id: id, .. } if *id == accepted.session_id),
+        EVENT_TIMEOUT,
+    )
+    .await
+    .expect("auto turn after re-enabling");
+    assert!(matches!(
+        auto,
+        AgentEvent::TurnFinished {
+            steps: 1,
+            reason: TurnStopReason::Completed,
+            ..
+        }
+    ));
+    let requests = t90_turn_requests(&provider);
+    assert_eq!(
+        requests.len(),
+        6,
+        "turn 1 (2) + user 2 (1) + turn 3 (2) + auto (1)"
+    );
+    assert!(requests[5].contains("ON_DONE"));
+    assert_eq!(
+        BackgroundShells::global().pending_notice_count(accepted.session_id),
+        0
+    );
+
+    // Persist OFF, shut down and start a fresh runtime on the same fixture:
+    // the preference survives a restart and the new host does not auto-resume.
+    runtime
+        .set_auto_resume(false)
+        .await
+        .expect("disable before restart");
+    runtime.shutdown().await;
+    let restart_sink: Arc<dyn EventSink> = Arc::new(RecordingSink::new());
+    let restarted = AppRuntime::start(fixture.options(), restart_sink).await;
+    assert!(
+        !restarted
+            .settings_overview()
+            .await
+            .expect("overview after restart")
+            .auto_resume,
+        "auto_resume=false persists across an app restart"
+    );
+    restarted.shutdown().await;
     provider.shutdown().await;
 }
 
@@ -28952,7 +30332,7 @@ async fn custom_skill_ipc_save_edit_delete_round_trip_and_overview_wire_shape() 
         .build(mock_context_with_updater_plugin())
         .expect("build mock Tauri application");
     let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
-    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
     app.manage(Arc::clone(&runtime));
     let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
         .build()
@@ -30825,7 +32205,7 @@ async fn move_session_ipc_commands_are_registered_with_the_documented_wire_shape
         .build(mock_context_with_updater_plugin())
         .expect("build mock Tauri application");
     let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
-    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
     app.manage(Arc::clone(&runtime));
     let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
         .build()

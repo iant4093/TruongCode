@@ -1374,6 +1374,14 @@ export interface SettingsOverview {
    */
   title_model: string | null;
   /**
+   * T90: automatic background-shell resume preference, read from the global
+   * `auto_resume` key (default `true`). When on, a background shell that
+   * finishes while its session is idle in the active workspace starts a new
+   * turn delivering the pending `<background-result …>` notice(s); when off,
+   * notices stay pending for the next user turn.
+   */
+  auto_resume: boolean;
+  /**
    * Subagent (Explore) model id (T41), read from the global
    * `[agents.explore] model`, or `null` for Automatic (the chat model). A
    * project `opencode.toml` explore model can still override it at runtime;
@@ -1757,6 +1765,17 @@ export function setPermission(
  */
 export function setTitleModel(model: string | null): Promise<SettingsOverview> {
   return invoke<SettingsOverview>('set_title_model', { model });
+}
+
+/**
+ * T90: enable/disable automatic background-shell resume (`auto_resume` in the
+ * global config, default on). Persists the preference and applies it
+ * immediately on the running host: no runtime rebuild, no running turn is
+ * cancelled, and pending debounce timers re-check the flag before starting.
+ * Resolves with the refreshed overview.
+ */
+export function setAutoResume(enabled: boolean): Promise<SettingsOverview> {
+  return invoke<SettingsOverview>('set_auto_resume', { enabled });
 }
 
 /**

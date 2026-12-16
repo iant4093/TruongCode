@@ -150,6 +150,33 @@ export function markSessionRunning(state: WorkbenchState, sessionId: string): Wo
   };
 }
 
+/**
+ * T90: react to the first event of a host-started background-shell auto-resume
+ * turn. Such a turn is not started by any local send, so the running set does
+ * not know about it. The synthetic completion notice is admitted as
+ * `steer_injected`; when it belongs to a **known, non-displayed, top-level**
+ * session that is not already running, add it to the running set so the
+ * sidebar/Inbox/tabs show Working and `turn_finished` takes the normal hidden
+ * finish path (unread mark + toast + hidden resync).
+ *
+ * Returns `state` unchanged for the displayed session (its transcript is
+ * updated directly), an already-running session (normal T70 steer / hidden
+ * queue drain), a subagent child, an unknown session, or any other event.
+ */
+export function markHiddenAutoResumeRunning(
+  state: WorkbenchState,
+  event: AgentEvent,
+): WorkbenchState {
+  if (event.type !== 'steer_injected') return state;
+  if (state.activeSessionId === event.session_id) return state;
+  if (runningSessionIdsOf(state).includes(event.session_id)) return state;
+  const knownTopLevel = state.sessions.some(
+    (session) => session.id === event.session_id && session.parent_id === null,
+  );
+  if (!knownTopLevel) return state;
+  return markSessionRunning(state, event.session_id);
+}
+
 export function initialState(): WorkbenchState {
   return {
     workspacePath: '',
