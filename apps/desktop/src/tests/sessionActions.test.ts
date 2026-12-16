@@ -1,26 +1,45 @@
 // Pure helpers behind the session row action menu and delete confirmation
-// (T6.2, extended T20 with Pin/Archive/Copy/Save JSON). No DOM or Tauri required.
+// (T6.2, extended T20 with Pin/Archive/Copy/Save JSON and T31 with Mark
+// unread / Mute / Hide + undoable-delete copy). No DOM or Tauri required.
 import { describe, expect, it } from 'vitest';
+import { DELETE_UNDO_MS, DELETE_UNDO_SECONDS } from '../lib/pendingDelete';
 import {
   deleteConfirmCopy,
   sessionMenuSections,
   type SessionMenuOptions,
 } from '../lib/sessionActions';
 
-const TOP_LEVEL: SessionMenuOptions = { pinned: false, archived: false, isChild: false };
+const TOP_LEVEL: SessionMenuOptions = {
+  pinned: false,
+  archived: false,
+  unread: false,
+  muted: false,
+  hidden: false,
+  isChild: false,
+};
 const flat = (options: SessionMenuOptions = TOP_LEVEL) =>
   sessionMenuSections(options).flatMap((section) => section.items);
 
 describe('sessionMenuSections', () => {
   it('lists the full top-level menu in fixed groups with real actions only', () => {
     const sections = sessionMenuSections(TOP_LEVEL);
-    expect(sections.map((section) => section.id)).toEqual(['manage', 'copy', 'export', 'danger']);
+    expect(sections.map((section) => section.id)).toEqual([
+      'manage',
+      'organize',
+      'copy',
+      'export',
+      'danger',
+    ]);
     expect(sections.find((section) => section.id === 'copy')?.label).toBe('Copy');
+    expect(sections.find((section) => section.id === 'organize')?.label).toBeUndefined();
     expect(flat().map((item) => item.id)).toEqual([
       'rename',
       'fork',
       'pin',
       'archive',
+      'unread',
+      'mute',
+      'hide',
       'copy-id',
       'copy-title',
       'copy-project',
@@ -32,6 +51,9 @@ describe('sessionMenuSections', () => {
       'Fork session',
       'Pin to top',
       'Archive session',
+      'Mark as unread',
+      'Mute',
+      'Hide',
       'Copy session ID',
       'Copy session title',
       'Copy project path',
@@ -47,22 +69,37 @@ describe('sessionMenuSections', () => {
   });
 
   it('flips the Pin and Archive labels for already-pinned / archived rows', () => {
-    const labels = flat({ pinned: true, archived: false, isChild: false }).map((item) => item.label);
+    const labels = flat({ ...TOP_LEVEL, pinned: true }).map((item) => item.label);
     expect(labels).toContain('Unpin from top');
     expect(labels).not.toContain('Pin to top');
     expect(labels).toContain('Archive session');
-    const archivedLabels = flat({ pinned: false, archived: true, isChild: false }).map(
-      (item) => item.label,
-    );
+    const archivedLabels = flat({ ...TOP_LEVEL, archived: true }).map((item) => item.label);
     expect(archivedLabels).not.toContain('Archive session');
     expect(archivedLabels).toContain('Unarchive session');
-    const both = flat({ pinned: true, archived: true, isChild: false }).map((item) => item.label);
+    const both = flat({ ...TOP_LEVEL, pinned: true, archived: true }).map((item) => item.label);
     expect(both).toContain('Unpin from top');
     expect(both).toContain('Unarchive session');
   });
 
-  it('omits Pin/Archive for subagent child rows but keeps Copy/Save JSON/Delete', () => {
-    const ids = flat({ pinned: false, archived: false, isChild: true }).map((item) => item.id);
+  it('flips Mark as unread / Mute / Hide labels for rows already in that state (T31)', () => {
+    const labels = flat({ ...TOP_LEVEL, unread: true, muted: true, hidden: true }).map(
+      (item) => item.label,
+    );
+    expect(labels).toContain('Mark as read');
+    expect(labels).not.toContain('Mark as unread');
+    expect(labels).toContain('Unmute');
+    expect(labels).not.toContain('Mute');
+    expect(labels).toContain('Unhide');
+    expect(labels).not.toContain('Hide');
+    // Default labels are the "turn it on" verbs.
+    const defaults = flat().map((item) => item.label);
+    expect(defaults).toContain('Mark as unread');
+    expect(defaults).toContain('Mute');
+    expect(defaults).toContain('Hide');
+  });
+
+  it('omits Pin/Archive and the T31 organize actions for subagent child rows', () => {
+    const ids = flat({ ...TOP_LEVEL, isChild: true }).map((item) => item.id);
     expect(ids).toEqual([
       'rename',
       'fork',
@@ -74,9 +111,18 @@ describe('sessionMenuSections', () => {
     ]);
     expect(ids).not.toContain('pin');
     expect(ids).not.toContain('archive');
+    expect(ids).not.toContain('unread');
+    expect(ids).not.toContain('mute');
+    expect(ids).not.toContain('hide');
+    expect(sessionMenuSections({ ...TOP_LEVEL, isChild: true }).map((s) => s.id)).toEqual([
+      'manage',
+      'copy',
+      'export',
+      'danger',
+    ]);
   });
 
-  it('accurately describes clipboard, path, JSON-file and archive behavior', () => {
+  it('accurately describes clipboard, path, JSON-file, archive, unread, mute and hide behavior', () => {
     const byId = Object.fromEntries(flat().map((item) => [item.id, item]));
     expect(byId['copy-id']?.description).toContain('UUID');
     expect(byId['copy-id']?.description).toBe('Copy full UUID');
@@ -87,20 +133,41 @@ describe('sessionMenuSections', () => {
     expect(byId['save-json']?.label).toBe('Save session JSON…');
     expect(byId.archive?.description).toMatch(/nothing is deleted/i);
     expect(byId.archive?.description).toContain('Hide');
-    expect(flat({ pinned: false, archived: true, isChild: false })[3]?.description).toContain(
-      'Show in sidebar',
+    expect(flat({ ...TOP_LEVEL, archived: true })[3]?.description).toContain('Show in sidebar');
+    // T31 organize actions: each description states the real local effect.
+    expect(byId.unread?.description).toBe('Show an unread dot');
+    expect(flat({ ...TOP_LEVEL, unread: true }).find((item) => item.id === 'unread')?.description).toBe(
+      'Clear the unread mark',
+    );
+    expect(byId.mute?.description).toMatch(/no notifications or sounds/i);
+    expect(byId.mute?.description).toContain('this session');
+    expect(flat({ ...TOP_LEVEL, muted: true }).find((item) => item.id === 'mute')?.description).toMatch(
+      /notify for this session again/i,
+    );
+    expect(byId.hide?.description).toMatch(/nothing is deleted/i);
+    expect(byId.hide?.description).toContain('Remove from sidebar, Home and Search');
+    expect(flat({ ...TOP_LEVEL, hidden: true }).find((item) => item.id === 'hide')?.description).toContain(
+      'Show in sidebar, Home and Search again',
     );
   });
 });
 
 describe('deleteConfirmCopy', () => {
-  it('names the session and warns that messages and snapshots cannot be recovered', () => {
+  it('names the session, states what is deleted and advertises the 8 s undo window', () => {
     const copy = deleteConfirmCopy('Harden the AgentRunner step counter', false, 3);
     expect(copy.heading).toBe('Delete session?');
     expect(copy.description).toContain('“Harden the AgentRunner step counter”');
     expect(copy.description).toContain('messages and snapshots');
-    expect(copy.description).toContain('cannot be undone');
+    expect(copy.description).toContain('will be deleted');
+    expect(copy.description).toContain('Undo for 8 seconds.');
+    // T31: deletion is undoable for the undo window — copy must not claim it is
+    // permanent or impossible to undo.
+    expect(copy.description).not.toMatch(/permanent/i);
+    expect(copy.description).not.toMatch(/cannot be undone/i);
     expect(copy.footnote).toBe('The current thread stays open.');
+    expect(DELETE_UNDO_MS).toBe(8000);
+    expect(DELETE_UNDO_SECONDS).toBe(8);
+    expect(DELETE_UNDO_SECONDS * 1000).toBe(DELETE_UNDO_MS);
   });
 
   it('explains the fallback when deleting the active thread and others remain', () => {

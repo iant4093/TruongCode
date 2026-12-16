@@ -1,8 +1,10 @@
-// Quiet per-row session actions menu (T6.2, extended T20): a compact
+// Quiet per-row session actions menu (T6.2, extended T20 + T31): a compact
 // fixed-position portal anchored to the row's ⋯ button with grouped real
-// actions — Rename / Fork / Pin / Archive, Copy session ID / title / project
-// path, Save session JSON… (native save dialog → Rust atomic write) and Delete
-// session… with confirmation. The active thread is marked "Current"; keyboard
+// actions — Rename / Fork / Pin / Archive, Mark unread/read, Mute/Unmute,
+// Hide/Unhide, Copy session ID / title / project path, Save session JSON…
+// (native save dialog → Rust atomic write) and Delete session… with undoable
+// confirmation. The active thread is marked "Current" and the header carries
+// state flags (Archived / Unread / Muted / Hidden); keyboard
 // navigation (ArrowUp/Down/Home/End, Enter/Space, Esc, Tab), click-away and
 // focus-out dismissal and aria menu semantics all match the original menu.
 // App owns the handlers and restores focus to the anchor on dismiss.
@@ -12,10 +14,16 @@ import { createPortal } from 'react-dom';
 import {
   Archive,
   ArchiveRestore,
+  Bell,
+  BellOff,
+  Eye,
+  EyeOff,
   FileDown,
   Folder,
   GitFork,
   Hash,
+  Mail,
+  MailOpen,
   Pencil,
   Pin,
   PinOff,
@@ -39,6 +47,9 @@ const ACTION_ICONS: Record<SessionActionId, typeof Pencil> = {
   fork: GitFork,
   pin: Pin,
   archive: Archive,
+  unread: Mail,
+  mute: BellOff,
+  hide: EyeOff,
   'copy-id': Hash,
   'copy-title': Type,
   'copy-project': Folder,
@@ -46,10 +57,21 @@ const ACTION_ICONS: Record<SessionActionId, typeof Pencil> = {
   delete: Trash2,
 };
 
-/** State-dependent icon for the two toggle actions. */
-function actionIcon(id: SessionActionId, pinned: boolean, archived: boolean) {
-  if (id === 'pin') return pinned ? PinOff : Pin;
-  if (id === 'archive') return archived ? ArchiveRestore : Archive;
+interface ToggleStates {
+  pinned: boolean;
+  archived: boolean;
+  unread: boolean;
+  muted: boolean;
+  hidden: boolean;
+}
+
+/** State-dependent icon for the toggle actions (icon shows the action's result). */
+function actionIcon(id: SessionActionId, state: ToggleStates) {
+  if (id === 'pin') return state.pinned ? PinOff : Pin;
+  if (id === 'archive') return state.archived ? ArchiveRestore : Archive;
+  if (id === 'unread') return state.unread ? MailOpen : Mail;
+  if (id === 'mute') return state.muted ? Bell : BellOff;
+  if (id === 'hide') return state.hidden ? Eye : EyeOff;
   return ACTION_ICONS[id];
 }
 
@@ -60,6 +82,9 @@ export function SessionMenu({
   isActive,
   pinned,
   archived,
+  unread,
+  muted,
+  hidden,
   onClose,
   onAction,
 }: {
@@ -74,6 +99,12 @@ export function SessionMenu({
   pinned: boolean;
   /** True when the session is currently archived (label flips to Unarchive session). */
   archived: boolean;
+  /** T31: true when the session carries an unread mark (label flips to Mark as read). */
+  unread: boolean;
+  /** T31: true when the session is muted (label flips to Unmute). */
+  muted: boolean;
+  /** T31: true when the session is hidden (label flips to Unhide). */
+  hidden: boolean;
   /** `restoreFocus` true for Esc/Tab (restore the anchor), false for click-away. */
   onClose: (restoreFocus: boolean) => void;
   onAction: (action: SessionActionId) => void;
@@ -87,8 +118,12 @@ export function SessionMenu({
   const sections = sessionMenuSections({
     pinned,
     archived,
+    unread,
+    muted,
+    hidden,
     isChild: session.parent_id !== null,
   });
+  const toggleStates: ToggleStates = { pinned, archived, unread, muted, hidden };
   const flatItems = sections.flatMap((section) => section.items);
   const indexById = new Map(flatItems.map((item, index) => [item.id, index]));
 
@@ -105,8 +140,8 @@ export function SessionMenu({
           {
             width: 280,
             minWidth: 258,
-            maxHeight: 480,
-            estimatedHeight: measured > 0 ? measured : 390,
+            maxHeight: 520,
+            estimatedHeight: measured > 0 ? measured : 500,
           },
         );
         setPosition({
@@ -138,7 +173,7 @@ export function SessionMenu({
       const placement = placePopover(
         anchor.getBoundingClientRect(),
         { width: window.innerWidth, height: window.innerHeight },
-        { minWidth: 258, preferredWidth: 280, maxHeight: 480, estimatedHeight: 390 },
+        { minWidth: 258, preferredWidth: 280, maxHeight: 520, estimatedHeight: 500 },
       );
       setPosition({
         left: placement.left,
@@ -238,6 +273,9 @@ export function SessionMenu({
           <span className="session-menu-title">{title}</span>
           {isActive && <span className="project-menu-current">Current</span>}
           {archived && <span className="session-menu-flag">Archived</span>}
+          {unread && <span className="session-menu-flag">Unread</span>}
+          {muted && <span className="session-menu-flag">Muted</span>}
+          {hidden && <span className="session-menu-flag">Hidden</span>}
         </span>
         <span className="session-menu-meta">{sessionMeta(session)}</span>
       </div>
@@ -250,7 +288,7 @@ export function SessionMenu({
             </div>
           )}
           {section.items.map((item) => {
-            const Icon = actionIcon(item.id, pinned, archived);
+            const Icon = actionIcon(item.id, toggleStates);
             const index = indexById.get(item.id) ?? 0;
             return (
               <button

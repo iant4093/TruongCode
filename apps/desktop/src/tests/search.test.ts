@@ -9,6 +9,7 @@ import {
   SEARCH_QUERY_MAX_CHARS,
   SEARCH_RESULT_LIMIT,
   archivedSearchHitCount,
+  hiddenSearchHitCount,
   highlightSegments,
   matchCountLabel,
   normalizeSearchQuery,
@@ -273,6 +274,74 @@ describe('visibleSearchHits (archive filter + pinned ordering)', () => {
       showArchived: false,
     });
     expect(onlyArchived).toEqual([]);
+  });
+});
+
+describe('visibleSearchHits hidden filter (T31)', () => {
+  const hits = [
+    hit({ id: 'a', title: 'A (best)', score: 1_000_021, updated_at: NOW - 10 }),
+    hit({ id: 'b', title: 'B hidden', score: 1_000_011, updated_at: NOW - 20 }),
+    hit({ id: 'c', title: 'C', score: 30, updated_at: NOW - 30 }),
+    hit({ id: 'd', title: 'D pinned hidden archived', score: 20, updated_at: NOW - 40 }),
+  ];
+
+  it('hides hidden hits by default without touching archived behavior', () => {
+    const visible = visibleSearchHits(hits, {
+      archivedIds: ['d'],
+      hiddenIds: ['b', 'd'],
+      showArchived: false,
+      showHidden: false,
+    });
+    expect(visible.map((entry) => entry.id)).toEqual(['a', 'c']);
+  });
+
+  it('includes hidden hits only when Show hidden is on', () => {
+    const hiddenOn = visibleSearchHits(hits, {
+      archivedIds: ['d'],
+      hiddenIds: ['b', 'd'],
+      showArchived: false,
+      showHidden: true,
+    });
+    expect(hiddenOn.map((entry) => entry.id)).toEqual(['a', 'b', 'c']);
+    // Both toggles: everything visible, pinned first, stable.
+    const both = visibleSearchHits(hits, {
+      archivedIds: ['d'],
+      hiddenIds: ['b', 'd'],
+      pinnedIds: ['c', 'd'],
+      showArchived: true,
+      showHidden: true,
+    });
+    expect(both.map((entry) => entry.id)).toEqual(['c', 'd', 'a', 'b']);
+    // Archived still filters the hidden-on set.
+    const hiddenOnArchivedOff = visibleSearchHits(hits, {
+      archivedIds: ['d'],
+      hiddenIds: ['b', 'd'],
+      showArchived: false,
+      showHidden: true,
+    });
+    expect(hiddenOnArchivedOff.map((entry) => entry.id)).toEqual(['a', 'b', 'c']);
+  });
+
+  it('omitting hiddenIds/showHidden keeps the T20 call shape valid', () => {
+    const visible = visibleSearchHits(hits, { archivedIds: ['d'], showArchived: false });
+    expect(visible.map((entry) => entry.id)).toEqual(['a', 'b', 'c']);
+    const all = visibleSearchHits(hits, { archivedIds: ['d'], showArchived: true });
+    expect(all.map((entry) => entry.id)).toEqual(['a', 'b', 'c', 'd']);
+  });
+
+  it('never mutates inputs and counts hidden hits for Show hidden (N)', () => {
+    const input = [...hits];
+    visibleSearchHits(input, {
+      archivedIds: ['d'],
+      hiddenIds: ['b', 'd'],
+      showArchived: true,
+      showHidden: true,
+    });
+    expect(input.map((entry) => entry.id)).toEqual(['a', 'b', 'c', 'd']);
+    expect(hiddenSearchHitCount(hits, ['b', 'd'])).toBe(2);
+    expect(hiddenSearchHitCount(hits, ['b', 'not-a-hit'])).toBe(1);
+    expect(hiddenSearchHitCount(hits, [])).toBe(0);
+    expect(hiddenSearchHitCount([], ['a'])).toBe(0);
   });
 });
 

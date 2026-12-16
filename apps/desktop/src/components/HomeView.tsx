@@ -10,7 +10,7 @@ import { CircleHelp, ExternalLink, Folder, FolderOpen, Plus, Search, Settings as
 import type { HomeOverview, HomeSession, ProjectDto } from '../contract';
 import { groupSessionRecents } from '../lib/home';
 import { sameProjectPath } from '../lib/projects';
-import { excludeArchived } from '../lib/sessionState';
+import { excludeArchived, excludeHidden } from '../lib/sessionState';
 import { openExternalUrl } from '../lib/tauri';
 import type { ContextMenuPoint } from '../lib/contextMenu';
 import { pointFromElement } from '../lib/fieldEdit';
@@ -40,6 +40,10 @@ export function HomeView({
   onOpenSettings,
   pinnedIds = [],
   archivedIds = [],
+  unreadIds = [],
+  mutedIds = [],
+  hiddenIds = [],
+  pendingDeletedIds = [],
   onOpenSessionMenu,
   onProjectMenu,
 }: {
@@ -65,6 +69,14 @@ export function HomeView({
   pinnedIds?: readonly string[];
   /** Archived session ids (T20): hidden from Home recents. */
   archivedIds?: readonly string[];
+  /** T31: unread marks; muted rows hide the unread dot. */
+  unreadIds?: readonly string[];
+  /** T31: muted ids (BellOff marker). */
+  mutedIds?: readonly string[];
+  /** T31: hidden ids — omitted from Home recents (Search → Show hidden restores). */
+  hiddenIds?: readonly string[];
+  /** T31: pending-delete ids — optimistically hidden until the undo window ends. */
+  pendingDeletedIds?: readonly string[];
   /** T27: open the session actions menu at the right-click pointer. */
   onOpenSessionMenu?: (session: HomeSession, anchor: HTMLElement, point: ContextMenuPoint) => void;
   /** T27: open the project row context menu at the right-click pointer. */
@@ -74,7 +86,18 @@ export function HomeView({
   const [now] = useState(() => Date.now());
   const projects = overview?.projects ?? [];
   const allSessions = overview?.sessions ?? [];
-  const sessions = useMemo(() => excludeArchived(allSessions, archivedIds), [allSessions, archivedIds]);
+  const sessions = useMemo(() => {
+    const pending = new Set(pendingDeletedIds);
+    return excludeHidden(excludeArchived(allSessions, archivedIds), hiddenIds).filter(
+      (session) => !pending.has(session.id),
+    );
+  }, [allSessions, archivedIds, hiddenIds, pendingDeletedIds]);
+  const allPending =
+    allSessions.length > 0 && allSessions.every((session) => pendingDeletedIds.includes(session.id));
+  const allHidden =
+    allSessions.length > 0 && allSessions.every((session) => hiddenIds.includes(session.id));
+  const allArchived =
+    allSessions.length > 0 && allSessions.every((session) => archivedIds.includes(session.id));
   const current =
     currentWorkspacePath.trim().length > 0 ? currentWorkspacePath : (overview?.workspace_path ?? '');
   const groups = useMemo(
@@ -246,10 +269,16 @@ export function HomeView({
               <h2 id="home-recents-title" className="sr-only">
                 Recent sessions
               </h2>
-              {allSessions.length === 0 ? (
+              {allSessions.length === 0 || allPending ? (
                 <p className="home-empty">No sessions yet.</p>
               ) : sessions.length === 0 ? (
-                <p className="home-empty">All sessions archived.</p>
+                <p className="home-empty">
+                  {allHidden
+                    ? 'All sessions hidden. Restore them in Search.'
+                    : allArchived
+                      ? 'All sessions archived.'
+                      : 'No sessions.'}
+                </p>
               ) : groups.length === 0 ? (
                 <p className="home-empty">No recent sessions.</p>
               ) : (
@@ -264,6 +293,10 @@ export function HomeView({
                           now={now}
                           loading={pendingSessionId === session.id}
                           pinned={pinnedIds.includes(session.id)}
+                          unread={
+                            unreadIds.includes(session.id) && !mutedIds.includes(session.id)
+                          }
+                          muted={mutedIds.includes(session.id)}
                           onOpen={onOpenSession}
                           onOpenMenu={onOpenSessionMenu}
                         />

@@ -1,24 +1,45 @@
-// Local session UI overlay (T20): pinned + archived ids persisted in
-// localStorage, pinned-first ordering and archived visibility rules. Pure
-// helpers with an injected storage surface — no DOM/Tauri required.
+// Local session UI overlay (T20 + T31): pinned, archived, unread, muted and
+// hidden ids persisted in localStorage, pinned-first ordering, visibility rules
+// (encoded in one overlay state), unread clearing, mute/silence resolution and
+// undoable-delete visibility. Pure helpers with an injected storage surface —
+// no DOM/Tauri required.
 import { describe, expect, it } from 'vitest';
 import {
   MAX_SESSION_STATE_IDS,
   SESSION_STATE_STORAGE_KEY,
   emptySessionUiState,
   excludeArchived,
+  excludeHidden,
+  excludeSessionOverlay,
   filterVisibleSessions,
+  forgetSessions,
   isSessionArchived,
+  isSessionHidden,
+  isSessionMuted,
   isSessionPinned,
+  isSessionSilenced,
+  isSessionUnread,
   loadSessionState,
+  markSessionRead,
+  markSessionUnread,
   orderPinnedFirst,
   parseSessionState,
   saveSessionState,
+  shouldMarkUnreadOnTurnFinish,
+  showsUnreadIndicator,
   toggleArchived,
+  toggleHidden,
+  toggleMuted,
   togglePinned,
+  toggleUnread,
   type SessionStateStorage,
   type SessionUiState,
 } from '../lib/sessionState';
+
+/** Build a full overlay state from a partial (T20-style literal + T31 defaults). */
+function ui(patch: Partial<SessionUiState> = {}): SessionUiState {
+  return { ...emptySessionUiState(), ...patch };
+}
 
 function memoryStorage(seed: Record<string, string> = {}): SessionStateStorage & {
   data: Record<string, string>;
@@ -39,32 +60,75 @@ describe('parseSessionState / storage', () => {
       parseSessionState({
         pinned: [' a ', 'b', 'a', '', 7, null, '  '],
         archived: ['c', 'c'],
+        unread: ['u1', 'u1', ' u2 '],
+        muted: ['m1', 42],
+        hidden: ['h1', 'h1', ''],
         other: ['ignored'],
       }),
-    ).toEqual({ pinned: ['a', 'b'], archived: ['c'] });
+    ).toEqual({
+      pinned: ['a', 'b'],
+      archived: ['c'],
+      unread: ['u1', 'u2'],
+      muted: ['m1'],
+      hidden: ['h1'],
+    });
   });
 
-  it('falls back to the empty state for non-object/corrupt shapes', () => {
-    const empty = { pinned: [], archived: [] };
+  it('backward-compatibly parses a T20 payload (pinned/archived only)', () => {
+    const legacy = parseSessionState({ pinned: ['p1'], archived: ['a1'] });
+    expect(legacy).toEqual({
+      pinned: ['p1'],
+      archived: ['a1'],
+      unread: [],
+      muted: [],
+      hidden: [],
+    });
+    // Stored T20 JSON under the same v1 key still loads.
+    const storage = memoryStorage({
+      [SESSION_STATE_STORAGE_KEY]: JSON.stringify({ pinned: ['p1'], archived: ['a1'] }),
+    });
+    expect(loadSessionState(storage)).toEqual(legacy);
+  });
+
+  it('falls back per field to the empty state for non-object/corrupt shapes', () => {
+    const empty = emptySessionUiState();
     expect(parseSessionState(null)).toEqual(empty);
     expect(parseSessionState([])).toEqual(empty);
     expect(parseSessionState('pinned')).toEqual(empty);
     expect(parseSessionState({ pinned: 'a', archived: 42 })).toEqual(empty);
+    expect(parseSessionState({ pinned: 'a', unread: 'u', muted: {}, hidden: null })).toEqual(empty);
+    // One bad list never discards the valid lists beside it.
+    expect(parseSessionState({ unread: ['u1'], muted: 'm1', hidden: ['h1'] })).toEqual(
+      ui({ unread: ['u1'], hidden: ['h1'] }),
+    );
     expect(emptySessionUiState()).not.toBe(emptySessionUiState());
   });
 
-  it('caps each id list so a hostile value cannot grow unbounded', () => {
+  it('caps every id list so a hostile value cannot grow unbounded', () => {
     const many = Array.from({ length: MAX_SESSION_STATE_IDS + 25 }, (_, index) => `id-${index}`);
-    const parsed = parseSessionState({ pinned: many, archived: many });
-    expect(parsed.pinned).toHaveLength(MAX_SESSION_STATE_IDS);
-    expect(parsed.archived).toHaveLength(MAX_SESSION_STATE_IDS);
-    expect(parsed.pinned[0]).toBe('id-0');
-    expect(parsed.pinned[parsed.pinned.length - 1]).toBe(`id-${MAX_SESSION_STATE_IDS - 1}`);
+    const parsed = parseSessionState({
+      pinned: many,
+      archived: many,
+      unread: many,
+      muted: many,
+      hidden: many,
+    });
+    for (const list of [parsed.pinned, parsed.archived, parsed.unread, parsed.muted, parsed.hidden]) {
+      expect(list).toHaveLength(MAX_SESSION_STATE_IDS);
+      expect(list[0]).toBe('id-0');
+      expect(list[list.length - 1]).toBe(`id-${MAX_SESSION_STATE_IDS - 1}`);
+    }
   });
 
   it('round-trips through the injected storage under the documented key', () => {
     const storage = memoryStorage();
-    const state: SessionUiState = { pinned: ['p1'], archived: ['a1', 'a2'] };
+    const state: SessionUiState = {
+      pinned: ['p1'],
+      archived: ['a1', 'a2'],
+      unread: ['u1'],
+      muted: ['m1'],
+      hidden: ['h1'],
+    };
     expect(saveSessionState(state, storage)).toBe(true);
     expect(JSON.parse(storage.data[SESSION_STATE_STORAGE_KEY] as string)).toEqual(state);
     expect(loadSessionState(storage)).toEqual(state);
@@ -97,12 +161,12 @@ describe('parseSessionState / storage', () => {
   });
 });
 
-describe('togglePinned / toggleArchived / predicates', () => {
+describe('togglePinned / toggleArchived / toggleUnread / toggleMuted / toggleHidden', () => {
   it('adds then removes an id without mutating the previous state', () => {
-    const base: SessionUiState = { pinned: ['a'], archived: [] };
+    const base = ui({ pinned: ['a'] });
     const pinned = togglePinned(base, 'b');
-    expect(pinned).toEqual({ pinned: ['a', 'b'], archived: [] });
-    expect(base).toEqual({ pinned: ['a'], archived: [] });
+    expect(pinned).toEqual(ui({ pinned: ['a', 'b'] }));
+    expect(base).toEqual(ui({ pinned: ['a'] }));
     expect(isSessionPinned(pinned, 'b')).toBe(true);
     const unpinned = togglePinned(pinned, 'a');
     expect(unpinned.pinned).toEqual(['b']);
@@ -117,6 +181,30 @@ describe('togglePinned / toggleArchived / predicates', () => {
     expect(toggleArchived(archived, '   ').archived).toEqual(['a1']);
     expect(togglePinned(base, '').pinned).toEqual([]);
     expect(toggleArchived(archived, 'a1').archived).toEqual([]);
+    expect(toggleUnread(base, '  ').unread).toEqual([]);
+    expect(toggleMuted(base, '').muted).toEqual([]);
+    expect(toggleHidden(base, '').hidden).toEqual([]);
+  });
+
+  it('toggles unread, mute and hide independently of each other and pin/archive', () => {
+    let state = emptySessionUiState();
+    state = toggleUnread(state, 's1');
+    expect(isSessionUnread(state, 's1')).toBe(true);
+    expect(isSessionMuted(state, 's1')).toBe(false);
+    expect(isSessionHidden(state, 's1')).toBe(false);
+    state = toggleMuted(state, 's1');
+    state = toggleHidden(state, 's1');
+    state = togglePinned(state, 's1');
+    state = toggleArchived(state, 's1');
+    expect(state).toEqual(ui({ pinned: ['s1'], archived: ['s1'], unread: ['s1'], muted: ['s1'], hidden: ['s1'] }));
+    // Removing one leaves the others untouched.
+    expect(toggleUnread(state, 's1')).toEqual(
+      ui({ pinned: ['s1'], archived: ['s1'], muted: ['s1'], hidden: ['s1'] }),
+    );
+    expect(toggleMuted(state, 's1').muted).toEqual([]);
+    expect(toggleHidden(state, 's1').hidden).toEqual([]);
+    expect(isSessionMuted(toggleMuted(state, 's1'), 's1')).toBe(false);
+    expect(isSessionHidden(toggleHidden(state, 's1'), 's1')).toBe(false);
   });
 
   it('caps the id list when toggling more ids than the limit', () => {
@@ -127,6 +215,12 @@ describe('togglePinned / toggleArchived / predicates', () => {
     expect(state.pinned).toHaveLength(MAX_SESSION_STATE_IDS);
     expect(state.pinned[0]).toBe('id-5');
     expect(state.pinned[state.pinned.length - 1]).toBe(`id-${MAX_SESSION_STATE_IDS + 4}`);
+    let unread = emptySessionUiState();
+    for (let index = 0; index < MAX_SESSION_STATE_IDS + 5; index += 1) {
+      unread = toggleUnread(unread, `u-${index}`);
+    }
+    expect(unread.unread).toHaveLength(MAX_SESSION_STATE_IDS);
+    expect(unread.unread[0]).toBe('u-5');
   });
 
   it('keeps pin and archive lists independent', () => {
@@ -134,7 +228,124 @@ describe('togglePinned / toggleArchived / predicates', () => {
     state = toggleArchived(state, 's1');
     expect(isSessionPinned(state, 's1')).toBe(true);
     expect(isSessionArchived(state, 's1')).toBe(true);
-    expect(togglePinned(state, 's1')).toEqual({ pinned: [], archived: ['s1'] });
+    expect(togglePinned(state, 's1')).toEqual(ui({ archived: ['s1'] }));
+  });
+});
+
+describe('markSessionRead / markSessionUnread', () => {
+  it('adds a manual unread mark once and keeps the same state when already marked', () => {
+    const base = emptySessionUiState();
+    const marked = markSessionUnread(base, ' a ');
+    expect(marked.unread).toEqual(['a']);
+    expect(base.unread).toEqual([]);
+    expect(markSessionUnread(marked, 'a')).toBe(marked);
+    expect(markSessionUnread(base, '')).toBe(base);
+    expect(markSessionUnread(base, '   ')).toBe(base);
+  });
+
+  it('clears the unread mark once and returns the same state when not marked', () => {
+    const marked = ui({ unread: ['a', 'b'] });
+    const read = markSessionRead(marked, 'a');
+    expect(read.unread).toEqual(['b']);
+    expect(marked.unread).toEqual(['a', 'b']);
+    expect(markSessionRead(read, 'a')).toBe(read);
+    expect(markSessionRead(read, '')).toBe(read);
+    expect(markSessionRead(emptySessionUiState(), 'a').unread).toEqual([]);
+  });
+
+  it('caps manual marks at MAX_SESSION_STATE_IDS, dropping the oldest', () => {
+    let state = emptySessionUiState();
+    for (let index = 0; index < MAX_SESSION_STATE_IDS + 2; index += 1) {
+      state = markSessionUnread(state, `u-${index}`);
+    }
+    expect(state.unread).toHaveLength(MAX_SESSION_STATE_IDS);
+    expect(state.unread[0]).toBe('u-2');
+    expect(state.unread[state.unread.length - 1]).toBe(`u-${MAX_SESSION_STATE_IDS + 1}`);
+  });
+});
+
+describe('showsUnreadIndicator / isSessionSilenced', () => {
+  it('hides the unread dot while muted but keeps the mark', () => {
+    const marked = ui({ unread: ['s1'] });
+    expect(showsUnreadIndicator(marked, 's1')).toBe(true);
+    const muted = toggleMuted(marked, 's1');
+    expect(isSessionUnread(muted, 's1')).toBe(true);
+    expect(showsUnreadIndicator(muted, 's1')).toBe(false);
+    // Unmuting reveals the still-present mark (OpenCode's recent-status map).
+    expect(showsUnreadIndicator(toggleMuted(muted, 's1'), 's1')).toBe(true);
+    expect(showsUnreadIndicator(emptySessionUiState(), 's1')).toBe(false);
+  });
+
+  it('silences a muted session directly or through any ancestor', () => {
+    const sessions = [
+      { id: 'root', parent_id: null },
+      { id: 'child', parent_id: 'root' },
+      { id: 'grandchild', parent_id: 'child' },
+      { id: 'other', parent_id: null },
+    ];
+    const mutedRoot = ui({ muted: ['root'] });
+    expect(isSessionSilenced(mutedRoot, 'root', sessions)).toBe(true);
+    expect(isSessionSilenced(mutedRoot, 'child', sessions)).toBe(true);
+    expect(isSessionSilenced(mutedRoot, 'grandchild', sessions)).toBe(true);
+    expect(isSessionSilenced(mutedRoot, 'other', sessions)).toBe(false);
+    expect(isSessionSilenced(ui({ muted: ['child'] }), 'grandchild', sessions)).toBe(true);
+    expect(isSessionSilenced(ui({ muted: ['grandchild'] }), 'root', sessions)).toBe(false);
+    expect(isSessionSilenced(mutedRoot, null, sessions)).toBe(false);
+    expect(isSessionSilenced(mutedRoot, '', sessions)).toBe(false);
+    // Unknown ids never loop forever or match unrelated mutes.
+    expect(isSessionSilenced(ui({ muted: ['missing'] }), 'missing', sessions)).toBe(true);
+    expect(isSessionSilenced(ui({ muted: ['other'] }), 'unknown', sessions)).toBe(false);
+    // Cycles in hostile data terminate.
+    const cyclic = [
+      { id: 'a', parent_id: 'b' },
+      { id: 'b', parent_id: 'a' },
+    ];
+    expect(isSessionSilenced(ui({ muted: ['zzz'] }), 'a', cyclic)).toBe(false);
+  });
+});
+
+describe('shouldMarkUnreadOnTurnFinish', () => {
+  it('marks a non-cancelled turn unread only when the thread is not being viewed', () => {
+    expect(shouldMarkUnreadOnTurnFinish({ reason: 'completed', view: 'home', documentHidden: false })).toBe(true);
+    expect(shouldMarkUnreadOnTurnFinish({ reason: 'completed', view: 'search', documentHidden: false })).toBe(true);
+    expect(shouldMarkUnreadOnTurnFinish({ reason: 'completed', view: 'settings', documentHidden: false })).toBe(true);
+    expect(shouldMarkUnreadOnTurnFinish({ reason: 'completed', view: 'workbench', documentHidden: true })).toBe(true);
+    expect(shouldMarkUnreadOnTurnFinish({ reason: 'error', view: 'home', documentHidden: false })).toBe(true);
+    expect(shouldMarkUnreadOnTurnFinish({ reason: 'max_steps', view: 'home', documentHidden: false })).toBe(true);
+    // Viewing the workbench with a visible window means the user saw it.
+    expect(shouldMarkUnreadOnTurnFinish({ reason: 'completed', view: 'workbench', documentHidden: false })).toBe(false);
+    expect(shouldMarkUnreadOnTurnFinish({ reason: 'error', view: 'workbench', documentHidden: false })).toBe(false);
+    // A turn the user cancelled stays read.
+    expect(shouldMarkUnreadOnTurnFinish({ reason: 'cancelled', view: 'home', documentHidden: true })).toBe(false);
+    expect(shouldMarkUnreadOnTurnFinish({ reason: 'cancelled', view: 'workbench', documentHidden: false })).toBe(false);
+  });
+});
+
+describe('forgetSessions', () => {
+  it('removes deleted ids from every overlay list and keeps the rest', () => {
+    const state = ui({
+      pinned: ['a', 'b'],
+      archived: ['b', 'c'],
+      unread: ['a', 'c'],
+      muted: ['b'],
+      hidden: ['a', 'c'],
+    });
+    expect(forgetSessions(state, ['a', 'zzz'])).toEqual(
+      ui({
+        pinned: ['b'],
+        archived: ['b', 'c'],
+        unread: ['c'],
+        muted: ['b'],
+        hidden: ['c'],
+      }),
+    );
+    // State is never mutated and no-match/empty inputs keep the same reference.
+    expect(state.pinned).toEqual(['a', 'b']);
+    expect(forgetSessions(state, ['nope'])).toBe(state);
+    expect(forgetSessions(state, [])).toBe(state);
+    expect(forgetSessions(state, ['  ', ''])).toBe(state);
+    // A full cleanup empties every list.
+    expect(forgetSessions(state, ['a', 'b', 'c'])).toEqual(emptySessionUiState());
   });
 });
 
@@ -149,12 +360,40 @@ describe('orderPinnedFirst', () => {
   });
 });
 
-describe('excludeArchived', () => {
+describe('excludeArchived / excludeHidden / excludeSessionOverlay', () => {
   it('drops archived ids and leaves other sessions in order', () => {
     const sessions = [{ id: 'a' }, { id: 'b' }, { id: 'c' }];
     expect(excludeArchived(sessions, ['b']).map((session) => session.id)).toEqual(['a', 'c']);
     expect(excludeArchived(sessions, ['zzz']).map((session) => session.id)).toEqual(['a', 'b', 'c']);
     expect(excludeArchived(sessions, [])).not.toBe(sessions);
+  });
+
+  it('drops hidden ids and leaves other sessions in order', () => {
+    const sessions = [{ id: 'a' }, { id: 'b' }, { id: 'c' }];
+    expect(excludeHidden(sessions, ['b']).map((session) => session.id)).toEqual(['a', 'c']);
+    expect(excludeHidden(sessions, ['zzz']).map((session) => session.id)).toEqual(['a', 'b', 'c']);
+    expect(excludeHidden(sessions, [])).not.toBe(sessions);
+  });
+
+  it('drops archived + hidden + pending-deleted ids together (palette/Home)', () => {
+    const sessions = [{ id: 'a' }, { id: 'b' }, { id: 'c' }, { id: 'd' }, { id: 'e' }];
+    const state = ui({ archived: ['b'], hidden: ['c'] });
+    expect(excludeSessionOverlay(sessions, state, ['d']).map((session) => session.id)).toEqual([
+      'a',
+      'e',
+    ]);
+    expect(excludeSessionOverlay(sessions, state).map((session) => session.id)).toEqual([
+      'a',
+      'd',
+      'e',
+    ]);
+    expect(excludeSessionOverlay(sessions, emptySessionUiState(), ['a', 'e']).map((session) => session.id)).toEqual([
+      'b',
+      'c',
+      'd',
+    ]);
+    expect(excludeSessionOverlay(sessions, emptySessionUiState())).toEqual(sessions);
+    expect(excludeSessionOverlay(sessions, emptySessionUiState())).not.toBe(sessions);
   });
 });
 
@@ -167,12 +406,12 @@ describe('filterVisibleSessions (sidebar)', () => {
   ];
 
   it('hides archived threads and children of archived parents', () => {
-    const state: SessionUiState = { pinned: [], archived: ['parent-a'] };
+    const state = ui({ archived: ['parent-a'] });
     expect(filterVisibleSessions(sessions, state).map((session) => session.id)).toEqual([
       'parent-b',
       'parent-c',
     ]);
-    expect(filterVisibleSessions(sessions, { pinned: [], archived: ['child-a1'] }).map((s) => s.id)).toEqual([
+    expect(filterVisibleSessions(sessions, ui({ archived: ['child-a1'] })).map((s) => s.id)).toEqual([
       'parent-a',
       'parent-b',
       'parent-c',
@@ -180,13 +419,32 @@ describe('filterVisibleSessions (sidebar)', () => {
     expect(filterVisibleSessions(sessions, emptySessionUiState())).toEqual(sessions);
   });
 
-  it('keeps the active archived session visible until the user leaves it', () => {
-    const state: SessionUiState = { pinned: [], archived: ['parent-b'] };
+  it('hides hidden threads and children of hidden parents (T31)', () => {
+    const state = ui({ hidden: ['parent-a'] });
+    expect(filterVisibleSessions(sessions, state).map((session) => session.id)).toEqual([
+      'parent-b',
+      'parent-c',
+    ]);
+    expect(filterVisibleSessions(sessions, ui({ hidden: ['child-a1'] })).map((s) => s.id)).toEqual([
+      'parent-a',
+      'parent-b',
+      'parent-c',
+    ]);
+    // Mute/unread never hide a row.
+    expect(
+      filterVisibleSessions(sessions, ui({ muted: ['parent-b'], unread: ['parent-c'] })).map(
+        (s) => s.id,
+      ),
+    ).toEqual(['parent-a', 'child-a1', 'parent-b', 'parent-c']);
+  });
+
+  it('keeps the active archived/hidden session visible until the user leaves it', () => {
+    const state = ui({ archived: ['parent-b'] });
     expect(
       filterVisibleSessions(sessions, state, 'parent-b').map((session) => session.id),
     ).toEqual(['parent-a', 'child-a1', 'parent-b', 'parent-c']);
     // An archived child of an active archived parent also stays reachable.
-    const childArchived: SessionUiState = { pinned: [], archived: ['parent-a', 'child-a1'] };
+    const childArchived = ui({ archived: ['parent-a', 'child-a1'] });
     expect(
       filterVisibleSessions(sessions, childArchived, 'child-a1').map((session) => session.id),
     ).toEqual(['child-a1', 'parent-b', 'parent-c']);
@@ -194,5 +452,39 @@ describe('filterVisibleSessions (sidebar)', () => {
     expect(
       filterVisibleSessions(sessions, childArchived, null).map((session) => session.id),
     ).toEqual(['parent-b', 'parent-c']);
+    // Hidden behaves like archived for the active row.
+    const hiddenState = ui({ hidden: ['parent-b'] });
+    expect(
+      filterVisibleSessions(sessions, hiddenState, 'parent-b').map((session) => session.id),
+    ).toEqual(['parent-a', 'child-a1', 'parent-b', 'parent-c']);
+    expect(
+      filterVisibleSessions(sessions, hiddenState, null).map((session) => session.id),
+    ).toEqual(['parent-a', 'child-a1', 'parent-c']);
+  });
+
+  it('never keeps a pending-deleted thread (or its children) visible (T31)', () => {
+    // Even the active thread is removed from the rail during its undo window.
+    expect(
+      filterVisibleSessions(sessions, emptySessionUiState(), 'parent-a', ['parent-a', 'child-a1']).map(
+        (session) => session.id,
+      ),
+    ).toEqual(['parent-b', 'parent-c']);
+    // Pending deletion of a parent hides its children too.
+    expect(
+      filterVisibleSessions(sessions, emptySessionUiState(), null, ['parent-a']).map(
+        (session) => session.id,
+      ),
+    ).toEqual(['parent-b', 'parent-c']);
+    // A pending child leaves the parent visible.
+    expect(
+      filterVisibleSessions(sessions, emptySessionUiState(), null, ['child-a1']).map(
+        (session) => session.id,
+      ),
+    ).toEqual(['parent-a', 'parent-b', 'parent-c']);
+    // Combined overlay + pending: keepId still only protects active non-pending rows.
+    const state = ui({ archived: ['parent-b'], hidden: ['parent-c'] });
+    expect(
+      filterVisibleSessions(sessions, state, 'parent-b', ['parent-a']).map((session) => session.id),
+    ).toEqual(['parent-b']);
   });
 });

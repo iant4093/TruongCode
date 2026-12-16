@@ -3,7 +3,7 @@
 // archived/pinned ordering over ranked hits. No DOM or Tauri access.
 
 import type { SearchHighlight, SearchSource, SessionSearchHit } from '../contract';
-import { excludeArchived, orderPinnedFirst } from './sessionState';
+import { excludeArchived, excludeHidden, orderPinnedFirst } from './sessionState';
 
 /** Shortest trimmed query (Unicode characters) that runs a host search. */
 export const SEARCH_MIN_QUERY_CHARS = 2;
@@ -132,25 +132,32 @@ export function sourceLabel(source: SearchSource): string {
   return SOURCE_LABELS[source] ?? source;
 }
 
-/** Filtering/order options for search hits, mirroring the T20 overlay. */
+/** Filtering/order options for search hits, mirroring the T20 + T31 overlay. */
 export interface SearchHitFilterOptions {
   archivedIds: readonly string[];
+  /** Hidden session ids (T31): hidden unless "Show hidden" is on. */
+  hiddenIds?: readonly string[];
   /** Pinned session ids (T20): pinned hits sort first, stable. */
   pinnedIds?: readonly string[];
   /** Include archived hits (the "Show archived" toggle). */
   showArchived: boolean;
+  /** Include hidden hits (the "Show hidden" toggle, T31). */
+  showHidden?: boolean;
 }
 
 /**
- * Archived hits are hidden unless "Show archived" is on; within the visible
- * set the host's relevance order is preserved and pinned sessions sort first
- * (T20) via a stable sort. Inputs are never mutated.
+ * Archived hits are hidden unless "Show archived" is on; hidden hits are hidden
+ * unless "Show hidden" is on (T31); within the visible set the host's relevance
+ * order is preserved and pinned sessions sort first (T20) via a stable sort.
+ * Inputs are never mutated.
  */
 export function visibleSearchHits(
   hits: readonly SessionSearchHit[],
   options: SearchHitFilterOptions,
 ): SessionSearchHit[] {
-  const kept = options.showArchived ? [...hits] : excludeArchived(hits, options.archivedIds);
+  let kept: SessionSearchHit[] = [...hits];
+  if (!options.showArchived) kept = excludeArchived(kept, options.archivedIds);
+  if (!options.showHidden) kept = excludeHidden(kept, options.hiddenIds ?? []);
   return orderPinnedFirst(kept, options.pinnedIds ?? []);
 }
 
@@ -164,6 +171,20 @@ export function archivedSearchHitCount(
   let count = 0;
   for (const hit of hits) {
     if (archived.has(hit.id)) count += 1;
+  }
+  return count;
+}
+
+/** How many of these hits are hidden (the "Show hidden (N)" count, T31). */
+export function hiddenSearchHitCount(
+  hits: readonly SessionSearchHit[],
+  hiddenIds: readonly string[],
+): number {
+  if (hits.length === 0 || hiddenIds.length === 0) return 0;
+  const hidden = new Set(hiddenIds);
+  let count = 0;
+  for (const hit of hits) {
+    if (hidden.has(hit.id)) count += 1;
   }
   return count;
 }

@@ -163,7 +163,7 @@ import {
 } from './lib/format';
 import { buildDesktopCommands, commandPrefill } from './lib/composer';
 import { sameProjectPath, shellBreadcrumb } from './lib/projects';
-import { adjacentSessionId, sessionTitle } from './lib/sessions';
+import { adjacentSessionId, fallbackSessionId, sessionSubtreeIds, sessionTitle } from './lib/sessions';
 import { paletteCommands, type PaletteCommandId } from './lib/palette';
 import { stepFindIndex } from './lib/find';
 import { scanTranscriptFind, type FindOverlayRect } from './lib/findDom';
@@ -242,16 +242,34 @@ import {
   sessionExportSavedToast,
 } from './lib/sessionExport';
 import {
-  excludeArchived,
+  excludeSessionOverlay,
   filterVisibleSessions,
+  forgetSessions,
   isSessionArchived,
+  isSessionHidden,
+  isSessionMuted,
   isSessionPinned,
+  isSessionSilenced,
+  isSessionUnread,
   loadSessionState,
+  markSessionRead,
+  markSessionUnread,
   saveSessionState,
+  shouldMarkUnreadOnTurnFinish,
   toggleArchived,
+  toggleHidden,
+  toggleMuted,
   togglePinned,
+  toggleUnread,
   type SessionUiState,
 } from './lib/sessionState';
+import {
+  DELETE_UNDO_LABEL,
+  SESSION_DELETED_TOAST,
+  createPendingDeleteController,
+  type PendingDeleteController,
+  type PendingDeleteEntry,
+} from './lib/pendingDelete';
 import { copyToClipboard } from './lib/clipboard';
 import {
   projectMenuSections,
@@ -313,10 +331,19 @@ import {
 type Phase = 'loading' | 'setup' | 'ready';
 type ToastKind = NoticeKind;
 
+interface ToastAction {
+  label: string;
+  onClick: () => void;
+  /** Accessible name when the visible label is short (e.g. Undo). */
+  ariaLabel?: string;
+}
+
 interface Toast {
   id: number;
   kind: ToastKind;
   text: string;
+  /** T31: optional inline action (Undo on the session-deleted toast). */
+  action?: ToastAction;
 }
 
 interface AppState {
@@ -416,6 +443,8 @@ interface AppState {
   deleteTarget: { id: string; title: string } | null;
   deleting: boolean;
   deleteError: string | null;
+  /** T31: session tree hidden while its 8 s Undo window is open (not persisted). */
+  pendingDelete: PendingDeleteEntry | null;
   modePending: boolean;
   undoing: boolean;
   resyncing: boolean;
@@ -449,6 +478,8 @@ interface AppState {
 const nativeMacTitlebar =
   typeof navigator !== 'undefined' && /Mac/.test(navigator.platform);
 const windowsCaption = !nativeMacTitlebar && isWindowsPlatform();
+
+const NO_SESSION_IDS: string[] = [];
 
 const TOAST_ICONS: Record<ToastKind, typeof Info> = {
   info: Info,
@@ -577,6 +608,7 @@ function initialAppState(): AppState {
     deleteTarget: null,
     deleting: false,
     deleteError: null,
+    pendingDelete: null,
     modePending: false,
     undoing: false,
     resyncing: false,
@@ -731,6 +763,16 @@ export function App() {
   const lastPermissionIdRef = useRef<string | null>(null);
   const toastSeqRef = useRef(0);
   const toastTimersRef = useRef<Map<number, number>>(new Map());
+  /** T31: toast id of the open session-deleted Undo toast (dismissed on commit/undo). */
+  const undoToastIdRef = useRef<number | null>(null);
+  /** T31: the pending delete controller (one 8 s undo window at a time). */
+  const pendingDeleteControllerRef = useRef<PendingDeleteController | null>(null);
+  /**
+   * T31: session id for which we navigated to Home because deleting the active
+   * thread left no fallback. Its commit snapshot then lands the new-thread
+   * state and returns to the workbench; failure/undo returns there too.
+   */
+  const pendingDeleteHomeRef = useRef<string | null>(null);
   const deltaCoalescerRef = useRef<DeltaCoalescer | null>(null);
   /** Element focused before the model picker opened (restored on dismiss). */
   const modelPickerReturnFocusRef = useRef<HTMLElement | null>(null);
@@ -763,14 +805,34 @@ export function App() {
   }, [state.phase, update]);
 
   // --- Toasts --------------------------------------------------------------
-  function pushToast(kind: ToastKind, text: string) {
+  /**
+   * Push one toast. T31: optional inline action (Undo) and `duration: null` for
+   * a caller-managed toast; the session undo toast's lifetime is owned by the
+   * pending-delete controller so the Undo button is available for exactly the
+   * 8 s window.
+   */
+  function pushToast(
+    kind: ToastKind,
+    text: string,
+    options: { action?: ToastAction; duration?: number | null } = {},
+  ): number {
     const id = (toastSeqRef.current += 1);
-    update((s) => ({ ...s, toasts: [...s.toasts, { id, kind, text }] }));
-    const timer = window.setTimeout(() => {
-      toastTimersRef.current.delete(id);
-      update((s) => ({ ...s, toasts: s.toasts.filter((toast) => toast.id !== id) }));
-    }, 4800);
-    toastTimersRef.current.set(id, timer);
+    update((s) => ({
+      ...s,
+      toasts: [
+        ...s.toasts,
+        { id, kind, text, ...(options.action !== undefined ? { action: options.action } : {}) },
+      ],
+    }));
+    const duration = options.duration === undefined ? 4800 : options.duration;
+    if (duration !== null) {
+      const timer = window.setTimeout(() => {
+        toastTimersRef.current.delete(id);
+        update((s) => ({ ...s, toasts: s.toasts.filter((toast) => toast.id !== id) }));
+      }, duration);
+      toastTimersRef.current.set(id, timer);
+    }
+    return id;
   }
 
   function dismissToast(id: number) {
@@ -780,6 +842,53 @@ export function App() {
       toastTimersRef.current.delete(id);
     }
     update((s) => ({ ...s, toasts: s.toasts.filter((toast) => toast.id !== id) }));
+  }
+
+  /**
+   * T31 undoable delete: lazily created once so the hooks always see the
+   * latest closures. `onArm` hides the tree + raises the Undo toast, `onCommit`
+   * calls the real `delete_session` when the 8 s window closes (or is flushed
+   * before a workspace switch), `onUndo` restores with no backend delete.
+   */
+  function getPendingDeleteController(): PendingDeleteController {
+    if (pendingDeleteControllerRef.current === null) {
+      pendingDeleteControllerRef.current = createPendingDeleteController({
+        onArm: (entry) => {
+          update((s) => ({
+            ...s,
+            pendingDelete: entry,
+            deleteTarget: null,
+            deleting: false,
+            deleteError: null,
+            sessionMenu: null,
+            projectMenuAnchor: null,
+          }));
+          undoToastIdRef.current = pushToast('success', SESSION_DELETED_TOAST, {
+            action: {
+              label: DELETE_UNDO_LABEL,
+              ariaLabel: 'Undo delete session',
+              onClick: () => {
+                void getPendingDeleteController().undo();
+              },
+            },
+            duration: null,
+          });
+        },
+        onDismiss: () => {
+          const id = undoToastIdRef.current;
+          undoToastIdRef.current = null;
+          if (id !== null) dismissToast(id);
+        },
+        onCommit: (entry) => commitPendingDelete(entry),
+        onUndo: (entry) => undoPendingDelete(entry),
+      });
+    }
+    return pendingDeleteControllerRef.current;
+  }
+
+  /** Commit any open undo window now (used before switching workspaces). */
+  async function flushPendingDelete(): Promise<void> {
+    await pendingDeleteControllerRef.current?.flush();
   }
 
   // --- Resync (bootstrap is the source of truth after a turn / reconnect) --
@@ -1398,16 +1507,41 @@ export function App() {
     }
   }
 
-  /** Send an OS notification only when the kind is enabled AND the app is away. */
-  function maybeNotifyDesktop(kind: DesktopNotificationKind, context: NotificationContext): void {
+  /**
+   * T31: true when `sessionId` (or any ancestor) is muted. OpenCode silences a
+   * session muted itself or through its root, so a muted parent also silences
+   * its subagents' OS notifications and sounds. `sessions` spans the board and
+   * the Home overview so cross-workspace rows resolve too.
+   */
+  function isSilencedNow(sessionId: string | null | undefined): boolean {
+    if (typeof sessionId !== 'string' || sessionId.length === 0) return false;
+    const cur = ref.current;
+    const sessions: { id: string; parent_id?: string | null }[] = [...cur.board.sessions];
+    if (cur.board.activeSession && !sessions.some((s) => s.id === cur.board.activeSession?.id)) {
+      sessions.push(cur.board.activeSession);
+    }
+    for (const session of cur.overview?.sessions ?? []) {
+      if (!sessions.some((s) => s.id === session.id)) sessions.push(session);
+    }
+    return isSessionSilenced(cur.sessionUi, sessionId, sessions);
+  }
+
+  /** Send an OS notification only when enabled, unmuted AND the app is away. */
+  function maybeNotifyDesktop(
+    kind: DesktopNotificationKind,
+    context: NotificationContext,
+    sessionId?: string | null,
+  ): void {
     const cur = ref.current;
     const hidden = typeof document !== 'undefined' && document.hidden;
+    const muted = isSilencedNow(sessionId);
     if (
       !shouldSendDesktopNotification({
         kind,
         prefs: cur.preferences,
         windowFocused: windowFocusedRef.current,
         documentHidden: hidden,
+        muted,
       })
     ) {
       return;
@@ -1415,8 +1549,9 @@ export function App() {
     void notifyDesktop(kind, context);
   }
 
-  /** Play the in-app chime when the user enabled it for this event. */
-  function maybePlaySound(kind: UiSoundKind): void {
+  /** Play the in-app chime when enabled for this event and the session is not muted. */
+  function maybePlaySound(kind: UiSoundKind, sessionId?: string | null): void {
+    if (isSilencedNow(sessionId)) return;
     if (soundEnabled(ref.current.preferences, kind)) playUiSound(kind);
   }
 
@@ -1962,8 +2097,12 @@ export function App() {
       // Real prompt (not auto-accepted): subtle chime while focused; an OS
       // notification only when the app is unfocused/hidden and Permissions
       // notifications are enabled. Bodies never include the full target.
-      maybePlaySound('permissions');
-      maybeNotifyDesktop('permissions', { toolLabel: permissionActionLabel(request.action) });
+      maybePlaySound('permissions', request.session_id);
+      maybeNotifyDesktop(
+        'permissions',
+        { toolLabel: permissionActionLabel(request.action) },
+        request.session_id,
+      );
       // One modal owns focus: close the workspace dialog, back out of an
       // unconfirmed update restart, dismiss the palette / rename dialog / project
       // menu and bring the workbench into view if the user is in Settings.
@@ -2056,18 +2195,35 @@ export function App() {
         }
       }
       // Notifications: only for the active session, and cancellation stays
-      // silent. Completed turns use Agent; error / max-steps use Errors.
+      // silent. Completed turns use Agent; error / max-steps use Errors. T31:
+      // a muted session (or one under a muted root) suppresses both the OS
+      // notification and the chime — the in-app transcript is unaffected.
       if (event.session_id === cur.board.activeSessionId) {
         if (event.reason === 'completed') {
-          maybePlaySound('agent');
-          maybeNotifyDesktop('agent', { sessionTitle: activeSessionTitle() });
+          maybePlaySound('agent', event.session_id);
+          maybeNotifyDesktop('agent', { sessionTitle: activeSessionTitle() }, event.session_id);
         } else if (isErrorStopReason(event.reason)) {
           const now = Date.now();
           if (now - lastErrorNotifyAtRef.current > 1500) {
             lastErrorNotifyAtRef.current = now;
-            maybePlaySound('errors');
-            maybeNotifyDesktop('errors', { sessionTitle: activeSessionTitle() });
+            maybePlaySound('errors', event.session_id);
+            maybeNotifyDesktop('errors', { sessionTitle: activeSessionTitle() }, event.session_id);
           }
+        }
+        // T31 unread (OpenCode's viewed watermark): a turn that finishes while
+        // the user is not looking at the thread (Home/Search/Settings, or the
+        // window is hidden) leaves an unread mark; cancelled turns never do.
+        // Muted threads keep the mark but hide the dot (showsUnreadIndicator).
+        if (
+          cur.board.activeSessionId !== null &&
+          event.session_id === cur.board.activeSessionId &&
+          shouldMarkUnreadOnTurnFinish({
+            reason: event.reason,
+            view: cur.view,
+            documentHidden: typeof document !== 'undefined' && document.hidden,
+          })
+        ) {
+          markUnreadFor(event.session_id);
         }
       }
       // The bridge drops events on broadcast lag; bootstrap rebuilds the final
@@ -2085,8 +2241,9 @@ export function App() {
       const now = Date.now();
       if (now - lastErrorNotifyAtRef.current > 1500) {
         lastErrorNotifyAtRef.current = now;
-        maybePlaySound('errors');
-        maybeNotifyDesktop('errors', { sessionTitle: activeSessionTitle() });
+        const sessionId = event.session_id ?? cur.board.activeSessionId;
+        maybePlaySound('errors', sessionId);
+        maybeNotifyDesktop('errors', { sessionTitle: activeSessionTitle() }, sessionId);
       }
     }
   }
@@ -2468,12 +2625,19 @@ export function App() {
     ) {
       return;
     }
+    if (cur.pendingDelete !== null && cur.pendingDelete.hiddenIds.includes(sessionId)) {
+      pushToast('info', 'Session deleted.');
+      return;
+    }
     if ((cur.board.busy || cur.board.cancelling) && sessionId !== cur.board.activeSessionId) {
       pushToast('info', 'Turn is running.');
       return;
     }
     if (sessionId === cur.board.activeSessionId) {
       ensureTabForSession(sessionId);
+      // T31: selecting the already-active thread still counts as opening it and
+      // clears its manual unread mark (OpenCode clears on open/select).
+      clearSessionUnread(sessionId);
       update((s) => ({
         ...s,
         view: 'workbench',
@@ -2498,6 +2662,9 @@ export function App() {
         showJump: false,
         focusSignal: focusComposer ? s.focusSignal + 1 : s.focusSignal,
       }));
+      // T31: opening a session marks it read.
+      clearSessionUnread(sessionId);
+      clearSessionUnread(detail.session.id);
     } catch (reason) {
       update((s) => ({
         ...s,
@@ -2595,6 +2762,15 @@ export function App() {
       case 'archive':
         handleToggleArchived(sessionId);
         return;
+      case 'unread':
+        handleToggleUnread(sessionId);
+        return;
+      case 'mute':
+        handleToggleMuted(sessionId);
+        return;
+      case 'hide':
+        handleToggleHidden(sessionId);
+        return;
       case 'copy-id':
         void copySessionValue(
           sessionId,
@@ -2630,7 +2806,7 @@ export function App() {
     }
   }
 
-  /** Persist the local pin/archive overlay (presentation-only localStorage, T20). */
+  /** Persist the local pin/archive/unread/mute/hide overlay (presentation-only localStorage, T20 + T31). */
   function commitSessionUi(next: SessionUiState) {
     saveSessionState(next);
     update((s) => ({ ...s, sessionUi: next }));
@@ -2663,11 +2839,75 @@ export function App() {
     pushToast('success', 'Session unarchived.');
   }
 
+  /** Search → Show hidden → Unhide (T31): restore a hidden session. */
+  function handleUnhideSession(sessionId: string) {
+    const cur = ref.current;
+    if (!isSessionHidden(cur.sessionUi, sessionId)) return;
+    commitSessionUi(toggleHidden(cur.sessionUi, sessionId));
+    pushToast('success', 'Session unhidden.');
+  }
+
+  /** T31: add a manual unread mark (same reference when already marked). */
+  function markUnreadFor(sessionId: string) {
+    const cur = ref.current;
+    const next = markSessionUnread(cur.sessionUi, sessionId);
+    if (next !== cur.sessionUi) commitSessionUi(next);
+  }
+
+  /**
+   * T31: opening/viewing a thread clears its manual/auto unread mark
+   * (OpenCode's viewed watermark + `unread::read`). No-op when not marked.
+   */
+  function clearSessionUnread(sessionId: string | null | undefined) {
+    if (typeof sessionId !== 'string' || sessionId.length === 0) return;
+    const cur = ref.current;
+    const next = markSessionRead(cur.sessionUi, sessionId);
+    if (next !== cur.sessionUi) commitSessionUi(next);
+  }
+
+  /**
+   * T31 menu action: Mark as unread / Mark as read. Marking the *active* thread
+   * unread while it is on screen stays marked until it is selected again or
+   * the user returns to the workbench (the view effect clears only on a route
+   * change, not when this state updates).
+   */
+  function handleToggleUnread(sessionId: string) {
+    const cur = ref.current;
+    const next = toggleUnread(cur.sessionUi, sessionId);
+    commitSessionUi(next);
+    pushToast('success', isSessionUnread(next, sessionId) ? 'Marked as unread.' : 'Marked as read.');
+  }
+
+  /** T31 menu action: Mute / Unmute. Persists until unmuted; never auto-clears. */
+  function handleToggleMuted(sessionId: string) {
+    const cur = ref.current;
+    const next = toggleMuted(cur.sessionUi, sessionId);
+    commitSessionUi(next);
+    pushToast('success', isSessionMuted(next, sessionId) ? 'Session muted.' : 'Session unmuted.');
+  }
+
+  /** T31 menu action: Hide / Unhide. The active row stays visible until switched away. */
+  function handleToggleHidden(sessionId: string) {
+    const cur = ref.current;
+    const next = toggleHidden(cur.sessionUi, sessionId);
+    commitSessionUi(next);
+    pushToast(
+      'success',
+      isSessionHidden(next, sessionId)
+        ? 'Session hidden. Restore it from Search sessions → Show hidden.'
+        : 'Session unhidden.',
+    );
+  }
+
   // Rename targets the active session through the existing modal. For a
   // non-active row, open that thread first (so the modal edits the right one)
   // and only then show the modal.
   async function handleSessionMenuRename(sessionId: string) {
     let cur = ref.current;
+    if (cur.pendingDelete !== null && cur.pendingDelete.hiddenIds.includes(sessionId)) {
+      pushToast('info', 'Session deleted.');
+      return;
+    }
     const inBoard =
       cur.board.sessions.some((entry) => entry.id === sessionId) ||
       cur.board.activeSessionId === sessionId;
@@ -2701,6 +2941,10 @@ export function App() {
     const target = sessionId ?? cur.board.activeSessionId;
     if (target === null || target === undefined) {
       pushToast('info', 'Start a conversation before forking.');
+      return;
+    }
+    if (cur.pendingDelete !== null && cur.pendingDelete.hiddenIds.includes(target)) {
+      pushToast('info', 'Session deleted.');
       return;
     }
     const inBoard =
@@ -2792,6 +3036,10 @@ export function App() {
       pushToast('info', 'Start a conversation before deleting.');
       return;
     }
+    if (cur.pendingDelete !== null && cur.pendingDelete.hiddenIds.includes(sessionId)) {
+      pushToast('info', 'Session deleted.');
+      return;
+    }
     const inBoard =
       cur.board.sessions.some((entry) => entry.id === sessionId) ||
       cur.board.activeSessionId === sessionId;
@@ -2839,6 +3087,23 @@ export function App() {
     }));
   }
 
+  /** Build the pending-delete entry for `target` (target + transitive children). */
+  function pendingDeleteEntry(target: { id: string; title: string }): PendingDeleteEntry {
+    const cur = ref.current;
+    const hiddenIds = sessionSubtreeIds(cur.board.sessions, target.id);
+    if (!hiddenIds.includes(target.id)) hiddenIds.push(target.id);
+    const wasActive =
+      cur.board.activeSessionId !== null && hiddenIds.includes(cur.board.activeSessionId);
+    return { sessionId: target.id, title: target.title, hiddenIds, wasActive };
+  }
+
+  /**
+   * T31 confirm: close the confirmation and arm the 8 s Undo window. No
+   * backend delete is sent here: the target tree is hidden optimistically,
+   * the `Session deleted.` toast offers Undo, and the real `delete_session`
+   * runs only when the window closes (`commitPendingDelete`). A running turn
+   * blocks the confirm inline so the undo window can never cancel a live turn.
+   */
   async function confirmDeleteSession() {
     const cur = ref.current;
     const target = cur.deleteTarget;
@@ -2847,26 +3112,91 @@ export function App() {
       update((s) => ({ ...s, deleteError: 'The workspace is busy; try again in a moment.' }));
       return;
     }
+    if (cur.board.busy || cur.board.cancelling) {
+      update((s) => ({
+        ...s,
+        deleteError: 'Turn is running. Stop it first, then delete.',
+      }));
+      return;
+    }
+    const entry = pendingDeleteEntry(target);
     update((s) => ({ ...s, deleting: true, deleteError: null }));
     try {
-      const snapshot = await deleteSession(target.id);
-      // T23: a deleted thread's queued follow-ups must never linger or send.
-      // Child sessions are cascade-deleted by the host, so clear theirs too.
-      const removedSessionIds = [
-        target.id,
-        ...ref.current.board.sessions
-          .filter((session) => session.parent_id === target.id)
-          .map((session) => session.id),
-      ];
+      pendingDeleteHomeRef.current = null;
+      // One undo window at a time: a previously pending delete is committed
+      // first (its Undo is gone), then this target is armed.
+      await getPendingDeleteController().arm(entry);
+    } catch (reason) {
+      update((s) => ({
+        ...s,
+        deleting: false,
+        deleteError: describeError(reason),
+      }));
+      return;
+    }
+    if (entry.wasActive) void navigateAfterPendingDelete(entry);
+  }
+
+  /**
+   * T31: after hiding the active thread, show a sensible fallback immediately
+   * — the newest remaining top-level thread (matching the host's own fallback),
+   * or Home when none remain. Nothing is deleted yet. If the thread was not
+   * active (or the user is not on the workbench) the current view is kept.
+   */
+  async function navigateAfterPendingDelete(entry: PendingDeleteEntry) {
+    const cur = ref.current;
+    if (cur.view !== 'workbench') return;
+    if (
+      cur.board.activeSessionId !== null &&
+      !entry.hiddenIds.includes(cur.board.activeSessionId)
+    ) {
+      return;
+    }
+    const next = fallbackSessionId(cur.board.sessions, entry.hiddenIds);
+    if (next !== null) {
+      await handleSelectSession(next, { focusComposer: false });
+      return;
+    }
+    // Last top-level thread: show Home while the backend still holds the
+    // pending thread active; the commit snapshot lands the clean new-thread
+    // state (or failure/undo returns to the restored thread).
+    pendingDeleteHomeRef.current = entry.sessionId;
+    update((s) => ({
+      ...s,
+      view: 'home',
+      projectMenuAnchor: null,
+      sessionMenu: null,
+      searchInitialQuery: '',
+    }));
+    void refreshHomeOverview(true);
+  }
+
+  /**
+   * T31 commit (undo window closed / flushed): send the real `delete_session`.
+   * On success: apply the host fallback snapshot when the active thread was in
+   * the deleted tree, otherwise drop the tree locally; then clear queues, tabs,
+   * pin/archive/unread/mute/hide marks and refresh overview/projects. On
+   * failure: restore the rows/selection and raise an error toast — nothing is
+   * left optimistically hidden.
+   */
+  async function commitPendingDelete(entry: PendingDeleteEntry): Promise<void> {
+    try {
+      const snapshot = await deleteSession(entry.sessionId);
+      const removedIds = new Set(entry.hiddenIds);
+      for (const id of sessionSubtreeIds(ref.current.board.sessions, entry.sessionId)) {
+        removedIds.add(id);
+      }
+      const removed = [...removedIds];
+      // T23: a deleted tree's queued follow-ups must never linger or send.
       let cleanedQueues = queuesRef.current;
-      for (const removedId of removedSessionIds) {
+      for (const removedId of removed) {
         cleanedQueues = clearQueuedPrompts(cleanedQueues, removedId);
         heldQueuesRef.current.delete(queueStorageKey(removedId));
       }
       commitQueues(cleanedQueues);
       if (
         pendingDrainRef.current !== null &&
-        removedSessionIds.includes(pendingDrainRef.current.sessionId)
+        removedIds.has(pendingDrainRef.current.sessionId)
       ) {
         pendingDrainRef.current = null;
         clearDrainTimer();
@@ -2874,47 +3204,111 @@ export function App() {
       lastResyncAtRef.current = Date.now();
       lastTurnCountRef.current = 0;
       lastSessionKeyRef.current = null;
-      // Deleting a non-active session keeps the current composer untouched; a
-      // fallback session (or the empty new-thread state) restores its draft.
-      const sameSession =
-        (snapshot.session?.id ?? null) === ref.current.board.activeSessionId;
-      const nextDraft = sameSession
-        ? ref.current.draft
-        : draftForSession(snapshot.session?.id ?? null);
-      update((s) => ({
-        ...s,
-        board: stateFromSnapshot(snapshot, undefined, { fresh: true }),
-        draft: nextDraft,
-        historyCursor: sameSession ? s.historyCursor : null,
-        historyDraft: sameSession ? s.historyDraft : '',
-        deleteTarget: null,
-        deleting: false,
-        deleteError: null,
-        view: 'workbench',
-        inspectorOpen: false,
-        followLatest: true,
-        showJump: false,
-        pendingSessionId: null,
-        focusSignal: s.focusSignal + 1,
-      }));
+      const activeNow = ref.current.board.activeSessionId;
+      const activeRemoved = activeNow !== null && removedIds.has(activeNow);
+      const navigatedHome = pendingDeleteHomeRef.current === entry.sessionId;
+      pendingDeleteHomeRef.current = null;
+      if (activeRemoved) {
+        // The host picked the fallback (newest remaining top-level) or the
+        // clean new-thread state; adopt its snapshot exactly like T6.2 did.
+        const sameSession = (snapshot.session?.id ?? null) === activeNow;
+        const nextDraft = sameSession
+          ? ref.current.draft
+          : draftForSession(snapshot.session?.id ?? null);
+        update((s) => ({
+          ...s,
+          board: stateFromSnapshot(snapshot, undefined, { fresh: true }),
+          draft: nextDraft,
+          historyCursor: sameSession ? s.historyCursor : null,
+          historyDraft: sameSession ? s.historyDraft : '',
+          pendingDelete: null,
+          deleting: false,
+          deleteError: null,
+          ...(navigatedHome && s.view === 'home' ? { view: 'workbench' as const } : null),
+          inspectorOpen: false,
+          followLatest: true,
+          showJump: false,
+          pendingSessionId: null,
+          focusSignal: s.focusSignal + 1,
+        }));
+      } else {
+        // Deleting a non-active thread keeps the active transcript, draft and
+        // view untouched; only the deleted tree leaves the session list.
+        update((s) => ({
+          ...s,
+          board: {
+            ...s.board,
+            sessions: s.board.sessions.filter((session) => !removedIds.has(session.id)),
+          },
+          pendingDelete: null,
+          deleting: false,
+          deleteError: null,
+        }));
+      }
+      // T20/T31 overlay cleanup happens only now that the delete committed.
+      const uiBefore = ref.current.sessionUi;
+      const uiNext = forgetSessions(uiBefore, removed);
+      if (uiNext !== uiBefore) commitSessionUi(uiNext);
+      // T22: drop the deleted tree's tabs now; the sync effect re-points the
+      // active tab to the fallback/new thread.
+      const prefsNow = ref.current.preferences;
+      const nextTabs = prefsNow.openTabs.filter((tab) => !removedIds.has(tab.sessionId));
+      if (nextTabs.length !== prefsNow.openTabs.length) {
+        const activeTab = prefsNow.openTabs.find((tab) => tab.id === prefsNow.activeTabId);
+        updatePreferences({
+          openTabs: nextTabs,
+          ...(activeTab !== undefined && removedIds.has(activeTab.sessionId)
+            ? { activeTabId: null }
+            : null),
+        });
+      }
       void refreshProjects(true);
       void refreshHomeOverview(true);
       void refreshComposerMenu(true);
-      // T22: drop any tabs for the deleted session; the effect re-syncs the
-      // active tab to whatever session the host activated next.
-      const prefsNow = ref.current.preferences;
-      const nextTabs = prefsNow.openTabs.filter((tab) => tab.sessionId !== target.id);
-      if (nextTabs.length !== prefsNow.openTabs.length) {
-        updatePreferences({ openTabs: nextTabs });
-      }
-      pushToast('success', 'Session deleted.');
     } catch (reason) {
+      // Backend refused or failed: bring the tree back and say so plainly.
+      const navigatedHome = pendingDeleteHomeRef.current === entry.sessionId;
+      pendingDeleteHomeRef.current = null;
       update((s) => ({
         ...s,
+        pendingDelete: null,
         deleting: false,
-        deleteError: describeError(reason),
+        deleteError: null,
+        ...(navigatedHome && s.view === 'home' ? { view: 'workbench' as const } : null),
       }));
+      pushToast('error', `Could not delete the session: ${describeError(reason)}`);
+      void refreshHomeOverview(true);
+      void refreshProjects(true);
     }
+  }
+
+  /**
+   * T31 Undo: the backend never saw a delete, so restoring is purely local —
+   * unhide the tree and put the active selection back on it when it was the
+   * thread that was active. No delete IPC is sent. If the user has started a
+   * turn in the fallback thread, switching back is refused with a toast (the
+   * row is still restored).
+   */
+  async function undoPendingDelete(entry: PendingDeleteEntry) {
+    const navigatedHome = pendingDeleteHomeRef.current === entry.sessionId;
+    pendingDeleteHomeRef.current = null;
+    update((s) => ({
+      ...s,
+      pendingDelete: null,
+      ...(navigatedHome && s.view === 'home' ? { view: 'workbench' as const } : null),
+    }));
+    const cur = ref.current;
+    if (cur.board.activeSessionId === entry.sessionId) {
+      if (cur.view !== 'workbench') update((s) => ({ ...s, view: 'workbench' }));
+      return;
+    }
+    if (!entry.wasActive) return;
+    if (cur.board.busy || cur.board.cancelling) {
+      pushToast('info', 'Turn is running.');
+      return;
+    }
+    if (cur.pendingSessionId !== null || cur.resyncing || cur.workspaceBusy) return;
+    await handleSelectSession(entry.sessionId, { focusComposer: false });
   }
 
   // --- Project switcher / workspace ---------------------------------------
@@ -2959,6 +3353,15 @@ export function App() {
     // the workbench (from Home/Search this is also the "open current project"
     // action), returning focus to the composer.
     if (sameProjectPath(path, cur.board.workspacePath)) {
+      // T31: never re-open the workbench on a thread whose delete is pending.
+      if (
+        cur.pendingDelete !== null &&
+        cur.board.activeSessionId !== null &&
+        cur.pendingDelete.hiddenIds.includes(cur.board.activeSessionId)
+      ) {
+        pushToast('info', 'Session deleted.');
+        return;
+      }
       update((s) => ({
         ...s,
         view: 'workbench',
@@ -2983,7 +3386,7 @@ export function App() {
   // list refreshes. Failures surface as a clean toast and refresh the lists so
   // stale rows disappear.
   async function handleOpenSession(sessionId: string) {
-    const cur = ref.current;
+    let cur = ref.current;
     if (
       cur.phase !== 'ready' ||
       cur.pendingSessionId !== null ||
@@ -2993,9 +3396,21 @@ export function App() {
     ) {
       return;
     }
+    if (cur.pendingDelete !== null && cur.pendingDelete.hiddenIds.includes(sessionId)) {
+      pushToast('info', 'Session deleted.');
+      return;
+    }
     if ((cur.board.busy || cur.board.cancelling) && sessionId !== cur.board.activeSessionId) {
       pushToast('info', 'Turn is running.');
       return;
+    }
+    // T31: opening another workspace's thread must not leave a pending delete
+    // pointing at the old workspace (delete_session is workspace-scoped), so
+    // the undo window is committed before the runtime switches.
+    if (cur.pendingDelete !== null) {
+      await flushPendingDelete();
+      cur = ref.current;
+      if (cur.pendingSessionId !== null || cur.resyncing || cur.workspaceBusy) return;
     }
     flushPendingDeltas();
     update((s) => ({ ...s, pendingSessionId: sessionId, projectMenuAnchor: null }));
@@ -3023,6 +3438,9 @@ export function App() {
         searchInitialQuery: '',
         focusSignal: s.focusSignal + 1,
       }));
+      // T31: opening a cross-workspace session marks it read too.
+      clearSessionUnread(sessionId);
+      clearSessionUnread(snapshot.session?.id);
       void refreshProjects(true);
       void refreshComposerMenu(true);
       void refreshHomeOverview(true);
@@ -3206,8 +3624,15 @@ export function App() {
     const prefs = cur.preferences;
     const tab = prefs.openTabs.find((entry) => entry.id === tabId);
     if (!tab) return;
+    // T31: a pending-deleted thread's tab stays visible until commit but can't
+    // be re-opened during the undo window (that would resurrect it).
+    if (cur.pendingDelete !== null && cur.pendingDelete.hiddenIds.includes(tab.sessionId)) {
+      pushToast('info', 'Session deleted.');
+      return;
+    }
     if (tab.sessionId === cur.board.activeSessionId) {
       updatePreferences({ activeTabId: tab.id });
+      clearSessionUnread(tab.sessionId);
       update((s) => ({
         ...s,
         view: 'workbench',
@@ -4148,6 +4573,10 @@ export function App() {
   async function submitWorkspace(path: string) {
     flushPendingDeltas();
     if (ref.current.workspaceBusy) return;
+    // T31: delete_session is workspace-scoped — commit an open undo window
+    // before the runtime switches projects.
+    if (ref.current.pendingDelete !== null) await flushPendingDelete();
+    if (ref.current.workspaceBusy) return;
     update((s) => ({ ...s, workspaceBusy: true, workspaceError: null }));
     try {
       const snapshot = await openWorkspace(path);
@@ -4702,6 +5131,14 @@ export function App() {
 
   function handleOpenWorkbench() {
     if (isUpdateInFlight(ref.current.update.phase)) return;
+    if (
+      ref.current.pendingDelete !== null &&
+      ref.current.board.activeSessionId !== null &&
+      ref.current.pendingDelete.hiddenIds.includes(ref.current.board.activeSessionId)
+    ) {
+      pushToast('info', 'Session deleted.');
+      return;
+    }
     update((s) => ({
       ...s,
       view: 'workbench',
@@ -5373,18 +5810,25 @@ export function App() {
   // session exists). The strip renders only while non-empty.
   const activeQueue = queueForSession(queues, board.activeSessionId);
   const queueLocked = state.resyncing || state.pendingSessionId !== null;
-  // Sidebar-visible sessions (T20): archived threads (and children of archived
-  // parents) are hidden, except the active one which stays visible until the
-  // user switches away; pinned threads sort first in the rail navigation too.
+  // T31: the target tree stays optimistically hidden from every list while its
+  // 8 s Undo window is open (never persisted: a reload shows the thread again).
+  const pendingDeletedIds = state.pendingDelete?.hiddenIds ?? NO_SESSION_IDS;
+  // Sidebar-visible sessions (T20 + T31): archived/hidden threads (and children
+  // of archived/hidden parents) are hidden, except the active one which stays
+  // visible until the user switches away; pending-deleted threads are never
+  // kept. Pinned threads sort first in the rail navigation too.
   const visibleSessions = filterVisibleSessions(
     board.sessions,
     state.sessionUi,
     board.activeSessionId,
+    pendingDeletedIds,
   );
-  // Palette "Recent sessions": archived threads are hidden; pinned sort first.
-  const paletteSessions = excludeArchived(
+  // Palette "Recent sessions": archived + hidden + pending-delete threads are
+  // hidden; pinned sort first.
+  const paletteSessions = excludeSessionOverlay(
     state.overview?.sessions ?? NO_SESSIONS,
-    state.sessionUi.archived,
+    state.sessionUi,
+    pendingDeletedIds,
   );
   const turns = board.turns;
   const telemetry = useMemo(() => totalUsage(turns), [turns]);
@@ -5435,7 +5879,10 @@ export function App() {
         (board.activeSession?.id === state.sessionMenu.sessionId ? board.activeSession : null));
   const deleteRemainingCount = state.deleteTarget
     ? board.sessions.filter(
-        (session) => session.parent_id === null && session.id !== state.deleteTarget?.id,
+        (session) =>
+          session.parent_id === null &&
+          session.id !== state.deleteTarget?.id &&
+          !pendingDeletedIds.includes(session.id),
       ).length
     : 0;
   const paletteCommandList = paletteCommands({
@@ -5483,6 +5930,30 @@ export function App() {
   // T27: context-menu modules (edit/link/message menus) emit toasts through a
   // tiny bridge; forward them to the existing toast stack (one subscription).
   useEffect(() => subscribeToasts((kind, text) => pushToast(kind, text)), []);
+
+  // T31: opening/viewing the workbench thread clears its unread mark. Runs only
+  // when the route/session changes (not when the mark itself changes), so
+  // "Mark as unread" on the active thread stays visible until it is reopened.
+  useEffect(() => {
+    if (state.phase !== 'ready' || state.setupReconfigure) return;
+    if (state.view !== 'workbench') return;
+    const activeId = state.board.activeSessionId;
+    if (activeId === null) return;
+    if (state.pendingDelete?.hiddenIds.includes(activeId)) return;
+    clearSessionUnread(activeId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [state.phase, state.view, state.board.activeSessionId, state.setupReconfigure]);
+
+  // T31: leaving the app (unmount/reload) only cancels the undo timer — nothing
+  // was sent to the backend, so the pending thread is still there next launch.
+  useEffect(
+    () => () => {
+      pendingDeleteControllerRef.current?.dispose();
+      pendingDeleteControllerRef.current = null;
+      pendingDeleteHomeRef.current = null;
+    },
+    [],
+  );
 
   // T17: when find opens, focus (and select on mod+f) the compact input.
   useEffect(() => {
@@ -6393,6 +6864,10 @@ export function App() {
       onOpenSettings={onOpenSettingsStable}
       pinnedIds={state.sessionUi.pinned}
       archivedIds={state.sessionUi.archived}
+      unreadIds={state.sessionUi.unread}
+      mutedIds={state.sessionUi.muted}
+      hiddenIds={state.sessionUi.hidden}
+      pendingDeletedIds={pendingDeletedIds}
       onOpenSessionMenu={openSessionRowContextMenu}
       onProjectMenu={openProjectRowContextMenu}
     />
@@ -6409,8 +6884,13 @@ export function App() {
       searchShortcut={SHORTCUTS.search}
       pinnedIds={state.sessionUi.pinned}
       archivedIds={state.sessionUi.archived}
+      unreadIds={state.sessionUi.unread}
+      mutedIds={state.sessionUi.muted}
+      hiddenIds={state.sessionUi.hidden}
+      pendingDeletedIds={pendingDeletedIds}
       onOpenSession={(sessionId) => void handleOpenSession(sessionId)}
       onUnarchive={handleUnarchiveSession}
+      onUnhide={handleUnhideSession}
       onRetry={() => void refreshHomeOverview(true)}
       onOpenSessionMenu={openSessionRowContextMenu}
     />
@@ -6460,6 +6940,8 @@ export function App() {
             phase={state.phase}
             sessions={visibleSessions}
             pinnedIds={state.sessionUi.pinned}
+            unreadIds={state.sessionUi.unread}
+            mutedIds={state.sessionUi.muted}
             activeSessionId={board.activeSessionId}
             workspacePath={board.workspacePath}
             pendingSessionId={state.pendingSessionId}
@@ -6576,6 +7058,9 @@ export function App() {
           isActive={board.activeSessionId === sessionMenuSession.id}
           pinned={isSessionPinned(state.sessionUi, sessionMenuSession.id)}
           archived={isSessionArchived(state.sessionUi, sessionMenuSession.id)}
+          unread={isSessionUnread(state.sessionUi, sessionMenuSession.id)}
+          muted={isSessionMuted(state.sessionUi, sessionMenuSession.id)}
+          hidden={isSessionHidden(state.sessionUi, sessionMenuSession.id)}
           onClose={(restoreFocus) => closeSessionMenu(restoreFocus)}
           onAction={(action) => handleSessionAction(action)}
         />
@@ -6669,6 +7154,16 @@ export function App() {
             >
               <Icon size={15} aria-hidden="true" />
               <span className="toast-text">{toast.text}</span>
+              {toast.action && (
+                <button
+                  type="button"
+                  className="toast-action"
+                  aria-label={toast.action.ariaLabel ?? toast.action.label}
+                  onClick={toast.action.onClick}
+                >
+                  {toast.action.label}
+                </button>
+              )}
               <button
                 type="button"
                 className="icon-button toast-close"

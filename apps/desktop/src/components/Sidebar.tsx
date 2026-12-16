@@ -10,6 +10,7 @@
 // with the traffic lights); the brand row's empty area is also a drag region.
 import { memo, useMemo } from 'react';
 import {
+  BellOff,
   ChevronsUpDown,
   Copy,
   CornerDownRight,
@@ -52,6 +53,8 @@ function SidebarImpl({
   phase,
   sessions,
   pinnedIds,
+  unreadIds,
+  mutedIds,
   activeSessionId,
   workspacePath,
   pendingSessionId,
@@ -80,6 +83,10 @@ function SidebarImpl({
   sessions: readonly SessionDto[];
   /** Pinned top-level session ids (T20): shown first with a small pin icon. */
   pinnedIds: readonly string[];
+  /** T31: manual/auto unread marks (suppressed on muted rows). */
+  unreadIds: readonly string[];
+  /** T31: muted session ids (subtle BellOff marker in the row). */
+  mutedIds: readonly string[];
   activeSessionId: string | null;
   workspacePath: string;
   pendingSessionId: string | null;
@@ -326,6 +333,8 @@ function SidebarImpl({
               const title = sessionTitle(row.session);
               const menuOpen = sessionMenuId === row.session.id;
               const pinned = !row.isChild && pinnedIds.includes(row.session.id);
+              const muted = mutedIds.includes(row.session.id);
+              const unread = !row.isChild && unreadIds.includes(row.session.id) && !muted;
               return (
                 <div
                   key={row.session.id}
@@ -346,11 +355,15 @@ function SidebarImpl({
                     type="button"
                     className={`nav-item session-row${active ? ' is-active' : ''}${
                       row.isChild ? ' is-child' : ''
-                    }${loading ? ' is-loading' : ''}`}
-                    aria-current={active ? 'true' : undefined}
-                    title={`${title}${pinned ? ' · Pinned' : ''} — ${
-                      loading ? 'Opening…' : sessionMeta(row.session)
+                    }${loading ? ' is-loading' : ''}${unread ? ' is-unread' : ''}${
+                      muted ? ' is-muted' : ''
                     }`}
+                    aria-current={active ? 'true' : undefined}
+                    data-unread={unread ? 'true' : undefined}
+                    data-muted={muted ? 'true' : undefined}
+                    title={`${title}${pinned ? ' · Pinned' : ''}${unread ? ' · Unread' : ''}${
+                      muted ? ' · Muted' : ''
+                    } — ${loading ? 'Opening…' : sessionMeta(row.session)}`}
                     disabled={!ready || pending || locked}
                     onClick={() => onSelectSession(row.session.id)}
                     onKeyDown={(event) => {
@@ -373,10 +386,27 @@ function SidebarImpl({
                         <MessageSquare size={14} />
                       )}
                     </span>
+                    {unread && (
+                      <span
+                        className="session-row-unread-dot"
+                        data-testid={`session-unread-dot-${row.session.id}`}
+                        aria-hidden="true"
+                      />
+                    )}
                     <span className="session-row-title">{title}</span>
                     {pinned && (
                       <span className="session-row-pin" aria-hidden="true" title="Pinned">
                         <Pin size={11} strokeWidth={1.8} />
+                      </span>
+                    )}
+                    {muted && (
+                      <span
+                        className="session-row-muted"
+                        data-testid={`session-muted-icon-${row.session.id}`}
+                        aria-hidden="true"
+                        title="Muted"
+                      >
+                        <BellOff size={11} strokeWidth={1.8} />
                       </span>
                     )}
                   </button>

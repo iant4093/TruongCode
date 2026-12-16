@@ -3,8 +3,10 @@ import type { SessionDto } from '../contract';
 import {
   SESSION_TITLE_MAX_CHARS,
   adjacentSessionId,
+  fallbackSessionId,
   filterSessionRows,
   layoutSessions,
+  sessionSubtreeIds,
   sessionTitle,
   sortSessionsNewestFirst,
   upsertSession,
@@ -293,5 +295,64 @@ describe('validateSessionTitle (rename dialog)', () => {
     expect(validateSessionTitle(`  ${'a'.repeat(SESSION_TITLE_MAX_CHARS + 1)}  `)).toBe(
       'Session title must be 120 characters or fewer.',
     );
+  });
+});
+
+describe('sessionSubtreeIds (T31 pending-delete / cleanup tree)', () => {
+  const tree = [
+    { id: 'root', parent_id: null },
+    { id: 'child-1', parent_id: 'root' },
+    { id: 'child-2', parent_id: 'root' },
+    { id: 'grandchild', parent_id: 'child-1' },
+    { id: 'other', parent_id: null },
+    { id: 'other-child', parent_id: 'other' },
+  ];
+
+  it('returns the root plus every transitive descendant, root first', () => {
+    expect(sessionSubtreeIds(tree, 'root')).toEqual(['root', 'child-1', 'child-2', 'grandchild']);
+    expect(sessionSubtreeIds(tree, 'child-1')).toEqual(['child-1', 'grandchild']);
+    expect(sessionSubtreeIds(tree, 'grandchild')).toEqual(['grandchild']);
+    expect(sessionSubtreeIds(tree, 'missing')).toEqual(['missing']);
+  });
+
+  it('handles hostile cycles and duplicate parent links without looping', () => {
+    const cyclic = [
+      { id: 'a', parent_id: 'b' },
+      { id: 'b', parent_id: 'a' },
+      { id: 'c', parent_id: 'a' },
+    ];
+    // The cycle edge b→a is a valid child link, so b is included once; the
+    // back-edge a→b is ignored because a was already seen.
+    expect(sessionSubtreeIds(cyclic, 'a')).toEqual(['a', 'b', 'c']);
+    expect(sessionSubtreeIds(cyclic, 'c')).toEqual(['c']);
+    expect(sessionSubtreeIds([], 'x')).toEqual(['x']);
+  });
+});
+
+describe('fallbackSessionId (T31 active-delete navigation)', () => {
+  const makeSession = (id: string, updatedAt: number, parentId: string | null = null): SessionDto => {
+    const base = session({ id });
+    return {
+      ...base,
+      parent_id: parentId,
+      updated_at: updatedAt,
+      created_at: updatedAt,
+    };
+  };
+  const sessions = [
+    makeSession('old', 100),
+    makeSession('new', 300),
+    makeSession('mid', 200),
+    makeSession('child-newest', 999, 'old'),
+  ];
+
+  it('returns the newest remaining top-level thread, matching the host fallback', () => {
+    expect(fallbackSessionId(sessions)).toBe('new');
+    expect(fallbackSessionId(sessions, ['new'])).toBe('mid');
+    expect(fallbackSessionId(sessions, ['new', 'mid'])).toBe('old');
+    // Children are never a fallback (the host activates top-level threads only).
+    expect(fallbackSessionId(sessions, ['new', 'mid', 'old'])).toBeNull();
+    expect(fallbackSessionId([], [])).toBeNull();
+    expect(fallbackSessionId(sessions, ['child-newest'])).toBe('new');
   });
 });
