@@ -52,6 +52,7 @@ pub mod setup;
 pub mod terminal;
 pub mod updater;
 pub mod workspace_files;
+pub mod workspace_watch;
 pub mod worktrees;
 
 #[cfg(test)]
@@ -64,6 +65,8 @@ mod mcp_live_tests;
 mod terminal_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod workspace_watch_tests;
 
 pub use app::{AppRuntime, DesktopOptions, WORKSPACE_ENV_VAR};
 pub use attachments::{AttachmentInput, ReadImageAttachment};
@@ -96,7 +99,7 @@ pub use commands::{
     set_reasoning_effort, set_subagent_model, set_title_model, set_worktree_startup, sign_out_mcp,
     skip_question, start_mcp_oauth, steer_prompt, steer_session_prompt, stop_session_turn,
     switch_mode, undo_snapshot, upsert_mcp_server, workspace_file_stat, workspace_relative_path,
-    write_session_export,
+    workspace_watch_status, write_session_export,
 };
 pub use dto::{
     ComposerCommand, ComposerMcpPrompt, ComposerMcpPromptArgument, ComposerMenu,
@@ -143,6 +146,11 @@ pub use workspace_files::{
     WorkspaceFileContent, WorkspaceFileMatch, WorkspaceFileStat, WorkspaceMedia,
     WorkspaceTreeListing,
 };
+pub use workspace_watch::{
+    NullWorkspaceFilesSink, TauriWorkspaceFilesSink, WorkspaceChangeKind, WorkspaceFileChange,
+    WorkspaceFilesChangedEvent, WorkspaceFilesEventSink, WorkspaceWatchStatus, WorkspaceWatcher,
+    WORKSPACE_FILES_CHANGED_EVENT,
+};
 pub use worktrees::{
     WorktreeCreateResult, WorktreeError, WorktreeInfo, WorktreeList, WorktreeSettings,
     WorktreeStartupResult, WorktreeStartupStatus,
@@ -175,6 +183,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             // T67: MCP OAuth sign-in state changes go only to the `main` webview.
             let mcp_auth_sink: Arc<dyn mcp_auth::McpAuthEventSink> =
                 Arc::new(mcp_auth::TauriMcpAuthSink::new(handle.clone()));
+            // T105: debounced workspace filesystem changes go only to the `main`
+            // webview as `workspace-files-changed`.
+            let workspace_watch_sink: Arc<dyn workspace_watch::WorkspaceFilesEventSink> = Arc::new(
+                workspace_watch::TauriWorkspaceFilesSink::new(handle.clone()),
+            );
             // Build the in-process runtime before the window is shown so the
             // event bridge is subscribed before any session can be created.
             // Missing config/auth is stored as a clean startup error.
@@ -182,7 +195,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 DesktopOptions::default()
                     .with_browser(Arc::clone(&browser))
                     .with_questions(Arc::clone(&questions))
-                    .with_mcp_auth_sink(mcp_auth_sink),
+                    .with_mcp_auth_sink(mcp_auth_sink)
+                    .with_workspace_watch_sink(workspace_watch_sink),
                 sink,
             ));
             // T90: `AppRuntime::start` already returns an `Arc<AppRuntime>`
@@ -364,6 +378,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             read_workspace_file,
             read_workspace_media,
             workspace_file_stat,
+            workspace_watch_status,
             list_workspace_tree,
             open_in_editors,
             open_in_editor,

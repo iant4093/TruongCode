@@ -2895,6 +2895,80 @@ export function workspaceFileStat(path: string): Promise<WorkspaceFileStat> {
 }
 
 // ---------------------------------------------------------------------------
+// T105 — real workspace filesystem watcher (`workspace-files-changed`)
+// ---------------------------------------------------------------------------
+
+/**
+ * T105: Tauri event emitted (main webview only) with one debounced,
+ * coalesced batch of workspace filesystem changes. The host watches the
+ * **active/displayed** workspace recursively with `notify`, ignores noisy dirs
+ * (`.git`, `node_modules`, `target`, `dist`, `build`, `.next`, `.turbo`,
+ * `.cache`, `vendor`, `.truongcode`, `__pycache__`, `.venv`) and OS noise
+ * files, and only ever includes workspace-relative paths.
+ */
+export const WORKSPACE_FILES_CHANGED_EVENT_NAME = 'workspace-files-changed';
+
+/** Coarse workspace change kind. `renamed` may be unpaired (macOS FSEvents). */
+export type WorkspaceChangeKind = 'created' | 'changed' | 'removed' | 'renamed' | 'any';
+
+/** One changed path in a `workspace-files-changed` batch. */
+export interface WorkspaceFileChange {
+  /** Workspace-relative `/`-separated path (or `.` for a rescan wildcard). */
+  path: string;
+  kind: WorkspaceChangeKind;
+  /** Previous workspace-relative path for a paired rename (inotify/Windows). */
+  from?: string | null;
+}
+
+/**
+ * T105 `workspace-files-changed` payload. `count` is the number of distinct
+ * paths tracked in the batch; `paths` holds at most 200 sorted entries;
+ * `truncated` is true when the batch was capped (the UI then refreshes every
+ * visible surface / probes the open file instead of relying on a path match);
+ * `seq` is a per-watcher strictly increasing batch number starting at 1.
+ */
+export interface WorkspaceFilesChangedEvent {
+  /** Normalized canonical workspace root — matches `workspacePath`. */
+  workspace: string;
+  paths: WorkspaceFileChange[];
+  count: number;
+  truncated: boolean;
+  seq: number;
+}
+
+/**
+ * T105: subscribe to `workspace-files-changed` (main webview only). Returns
+ * the unlisten function. Payload is validated again in `lib/workspaceWatch.ts`.
+ */
+export function listenWorkspaceFilesChanged(
+  handler: (event: WorkspaceFilesChangedEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<WorkspaceFilesChangedEvent>(WORKSPACE_FILES_CHANGED_EVENT_NAME, (event) =>
+    handler(event.payload),
+  );
+}
+
+/**
+ * T105: `workspace_watch_status` QA/debug payload (active watcher state,
+ * canonical root, last non-fatal start error, ignore list and debounce/cap
+ * limits). No content or secrets. Local-only.
+ */
+export interface WorkspaceWatchStatus {
+  active: boolean;
+  workspace: string | null;
+  error: string | null;
+  ignored_dirs: string[];
+  debounce_ms: number;
+  max_batch_ms: number;
+  max_paths: number;
+}
+
+/** T105: active workspace-watcher state (QA/debug; mirrors `workspace_watch_status`). */
+export function workspaceWatchStatus(): Promise<WorkspaceWatchStatus> {
+  return invoke<WorkspaceWatchStatus>('workspace_watch_status');
+}
+
+// ---------------------------------------------------------------------------
 // T32 — Open-in + workspace Files tree
 // ---------------------------------------------------------------------------
 

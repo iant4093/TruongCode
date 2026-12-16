@@ -688,7 +688,8 @@ impl WorkspaceFixture {
         &self.paths
     }
 
-    fn add_workspace(&self, name: &str) -> PathBuf {
+    /// T105: a second workspace root under the same temp fixture.
+    pub(crate) fn add_workspace(&self, name: &str) -> PathBuf {
         let workspace = self
             .workspace
             .parent()
@@ -697,6 +698,11 @@ impl WorkspaceFixture {
         std::fs::create_dir_all(&workspace).expect("create second workspace");
         write_project_config(&workspace);
         workspace
+    }
+
+    /// T105: the fixture's first workspace root (raw, not yet canonicalized).
+    pub(crate) fn workspace_root(&self) -> &Path {
+        &self.workspace
     }
 
     fn write_workspace_file(&self, name: &str, content: &str) {

@@ -94,6 +94,9 @@ htmd = "=0.7.0"
 # PDF text extraction (T108)
 pdf-extract = "=0.12.1"
 
+# T105: native filesystem notifications for the active workspace watcher
+notify = "=9.0.0"
+
 # CLI & TUI
 clap = { version = "=4.6.10", features = ["derive", "env"] }
 ratatui = "=0.30.2"

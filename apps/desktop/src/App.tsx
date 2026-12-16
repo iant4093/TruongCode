@@ -72,6 +72,7 @@ import {
   listenMcpAuthChanged,
   listenMcpCatalogChanged,
   listenQuestionEvents,
+  listenWorkspaceFilesChanged,
   listenUpdateProgress,
   loadSession,
   beginNewThread,
@@ -149,6 +150,7 @@ import {
   type SetupInfo,
   type SteerPromptResult,
   type UpdateProgress,
+  type WorkspaceFilesChangedEvent,
   type WorkspaceSnapshot,
   type WorktreeCreateResult,
   type WorktreeInfo,
@@ -282,6 +284,13 @@ import {
   type WorkspaceDockState,
   type WorkspaceDockTab,
 } from './lib/workspaceDock';
+import {
+  createWorkspaceWatchScheduler,
+  parseWorkspaceFilesChangedEvent,
+  workspaceWatchTargets,
+  type WorkspaceWatchMatch,
+  type WorkspaceWatchScheduler,
+} from './lib/workspaceWatch';
 import { homeSessionToDto } from './lib/home';
 import {
   collectSidebarProjects,
@@ -821,6 +830,18 @@ interface AppState {
   fileViewerFile: WorkspaceFileContent | null;
   fileViewerLoading: boolean;
   fileViewerError: string | null;
+  /**
+   * T105: the latest App-debounced filesystem-watch match for the open
+   * FileViewer. `seq` only ever increases; the viewer ignores the value it
+   * mounted with. `kind` is a coarse hint confirmed by `workspace_file_stat`.
+   */
+  fileViewerWatch: { seq: number; kind: WorkspaceWatchMatch };
+  /** T105: bumped (debounced) when the Files tab is open and the workspace changed. */
+  filesWatchTick: number;
+  /** T105: bumped (debounced) when Quick Open is open and the workspace changed. */
+  quickOpenWatchTick: number;
+  /** T105: bumped (debounced) when the palette is open and the workspace changed. */
+  paletteWatchTick: number;
 }
 
 const nativeMacTitlebar =
@@ -1091,6 +1112,10 @@ function initialAppState(): AppState {
     fileViewerFile: null,
     fileViewerLoading: false,
     fileViewerError: null,
+    fileViewerWatch: { seq: 0, kind: 'changed' },
+    filesWatchTick: 0,
+    quickOpenWatchTick: 0,
+    paletteWatchTick: 0,
   };
 }
 
@@ -1359,6 +1384,39 @@ export function App() {
   const browserTriggerRef = useRef<HTMLButtonElement | null>(null);
   const reviewWasBusyRef = useRef(false);
   const fileViewerRequestRef = useRef(0);
+  // T105: debounce scheduler for `workspace-files-changed` matches. Created once;
+  // the callbacks read the latest state through `ref` and re-check both the
+  // workspace and that the surface is still open before bumping a signal.
+  const watchSchedulerRef = useRef<WorkspaceWatchScheduler | null>(null);
+  if (watchSchedulerRef.current === null) {
+    watchSchedulerRef.current = createWorkspaceWatchScheduler({
+      onViewerMatch: (kind, workspace) => {
+        const cur = ref.current;
+        if (cur.board.workspacePath !== workspace) return;
+        if (cur.view !== 'workbench' || !cur.fileViewerOpen || cur.fileViewerPath.length === 0) {
+          return;
+        }
+        update((s) => ({
+          ...s,
+          fileViewerWatch: { seq: s.fileViewerWatch.seq + 1, kind },
+        }));
+      },
+      onSurfaceRefresh: (surface, workspace) => {
+        const cur = ref.current;
+        if (cur.board.workspacePath !== workspace) return;
+        if (surface === 'tree') {
+          if (cur.view !== 'workbench' || !dockTabOpen(cur.workspaceDock, 'files')) return;
+          update((s) => ({ ...s, filesWatchTick: s.filesWatchTick + 1 }));
+        } else if (surface === 'quickOpen') {
+          if (!cur.quickOpenOpen) return;
+          update((s) => ({ ...s, quickOpenWatchTick: s.quickOpenWatchTick + 1 }));
+        } else {
+          if (!cur.paletteOpen) return;
+          update((s) => ({ ...s, paletteWatchTick: s.paletteWatchTick + 1 }));
+        }
+      },
+    });
+  }
   const filesButtonRef = useRef<HTMLButtonElement | null>(null);
   /** T72: Inspector's dock trigger + the single dock toggle (focus restore). */
   const inspectorTriggerRef = useRef<HTMLButtonElement | null>(null);
@@ -1413,6 +1471,7 @@ export function App() {
     handleQuestionResolved,
     handleMcpAuthEvent,
     handleMcpCatalogEvent,
+    handleWorkspaceFilesChanged,
     handleWindowFocus,
     handleUpdateProgress,
     handleKeydown,
@@ -3538,6 +3597,41 @@ export function App() {
     if (ref.current.view === 'settings') {
       void refreshSettingsOverview();
     }
+  }
+
+  // --- T105: real workspace filesystem watcher ------------------------------
+  // `workspace-files-changed` arrives once per debounced host batch for the
+  // active workspace. This handler validates/matches the payload, ignores other
+  // workspaces and closed surfaces, and bumps per-surface refresh signals:
+  //  * FileViewer: 80 ms debounce (merging matches) → `fileViewerWatch`; the
+  //    viewer confirms with its T83 stat probe and auto-refreshes text or marks
+  //    media/removed stale.
+  //  * Files tree: 150 ms debounce → `filesWatchTick` → FilesPanel refetches
+  //    `list_workspace_tree` in place (expanded dirs/selection kept).
+  //  * Quick Open / palette: 150 ms debounce → refetch only while open.
+  // No toasts, no runtime calls, no polling replacement: the T83 1.8 s stat
+  // poll is still the reconciliation fallback.
+  function handleWorkspaceFilesChanged(rawEvent: WorkspaceFilesChangedEvent): void {
+    const event = parseWorkspaceFilesChangedEvent(rawEvent);
+    if (event === null) return;
+    const cur = ref.current;
+    const targets = workspaceWatchTargets({
+      eventWorkspace: event.workspace,
+      currentWorkspace: cur.board.workspacePath,
+      viewerOpen: cur.view === 'workbench' && cur.fileViewerOpen,
+      viewerPath: cur.fileViewerPath,
+      filesTabOpen: cur.view === 'workbench' && dockTabOpen(cur.workspaceDock, 'files'),
+      quickOpenOpen: cur.quickOpenOpen,
+      paletteOpen: cur.paletteOpen,
+      event,
+    });
+    const scheduler = watchSchedulerRef.current;
+    if (scheduler === null) return;
+    const workspace = cur.board.workspacePath;
+    if (targets.viewer !== null) scheduler.viewer(targets.viewer, workspace);
+    if (targets.tree) scheduler.surface('tree', workspace);
+    if (targets.quickOpen) scheduler.surface('quickOpen', workspace);
+    if (targets.palette) scheduler.surface('palette', workspace);
   }
 
   function mcpAuthActionGuard(message: string): string | null {
@@ -10869,6 +10963,7 @@ export function App() {
     handleQuestionResolved,
     handleMcpAuthEvent,
     handleMcpCatalogEvent,
+    handleWorkspaceFilesChanged,
     handleWindowFocus,
     handleUpdateProgress,
     handleKeydown,
@@ -10886,6 +10981,7 @@ export function App() {
     let unlistenQuestions: (() => void) | null = null;
     let unlistenMcpAuth: (() => void) | null = null;
     let unlistenMcpCatalog: (() => void) | null = null;
+    let unlistenWorkspaceFiles: (() => void) | null = null;
 
     reducedMotionRef.current = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
@@ -11003,6 +11099,22 @@ export function App() {
       })
       .catch(() => undefined);
 
+    // T105: real workspace filesystem changes (debounced host batches). The
+    // handler refreshes the open FileViewer, Files tree, Quick Open and the
+    // palette's Files section; other workspaces and closed surfaces are
+    // ignored. Registered before `loadInitial` like the other live listeners.
+    void listenWorkspaceFilesChanged((payload) =>
+      actionsRef.current.handleWorkspaceFilesChanged(payload),
+    )
+      .then((stop) => {
+        if (disposed) {
+          stop();
+        } else {
+          unlistenWorkspaceFiles = stop;
+        }
+      })
+      .catch(() => undefined);
+
     void (async () => {
       try {
         // Subscribe before the first command so no runtime event can be missed.
@@ -11037,6 +11149,9 @@ export function App() {
       unlistenQuestions?.();
       unlistenMcpAuth?.();
       unlistenMcpCatalog?.();
+      unlistenWorkspaceFiles?.();
+      // T105: drop any pending filesystem-watch debounce timers on unmount.
+      watchSchedulerRef.current?.cancel();
       // Deliver the last buffered deltas before the shell unmounts, then stop.
       deltaCoalescerRef.current?.dispose();
       deltaCoalescerRef.current = null;
@@ -11795,6 +11910,7 @@ export function App() {
           open={filesDockActive}
           workspacePath={board.workspacePath}
           activePath={state.fileViewerOpen ? state.fileViewerPath : null}
+          watchTick={state.filesWatchTick}
           editors={state.openInEditors}
           revealLabel={REVEAL_LABEL}
           onClose={() => closeFilesPanel(true)}
@@ -12045,6 +12161,7 @@ export function App() {
               onClose={closeFileViewer}
               onRetry={retryFileViewer}
               onRefresh={refreshFileViewer}
+              watchEvent={state.fileViewerWatch}
               onOpenInEditor={(path, editorId) => {
                 void handleOpenInEditor(path, editorId);
               }}
@@ -12205,6 +12322,7 @@ export function App() {
 
       {state.quickOpenOpen && state.phase === 'ready' && !state.setupReconfigure && (
         <QuickOpen
+          watchTick={state.quickOpenWatchTick}
           onDismiss={() => closeQuickOpen(true)}
           onChoose={handleQuickOpenChoose}
           editors={state.openInEditors}
@@ -12220,6 +12338,7 @@ export function App() {
 
       {state.paletteOpen && state.phase === 'ready' && !state.setupReconfigure && (
         <CommandPalette
+          watchTick={state.paletteWatchTick}
           commands={paletteCommandList}
           sessions={paletteSessions}
           pinnedIds={state.sessionUi.pinned}

@@ -98,6 +98,7 @@ function fileSearchError(reason: unknown): string {
 }
 
 export function CommandPalette({
+  watchTick = 0,
   commands,
   sessions,
   pinnedIds = [],
@@ -107,6 +108,11 @@ export function CommandPalette({
   onOpenFile,
   searchFiles = searchWorkspaceFiles,
 }: {
+  /**
+   * T105: bumped by App (debounced) when the workspace filesystem changes
+   * while the palette is open; a non-empty query re-runs the Files search.
+   */
+  watchTick?: number;
   commands: readonly PaletteCommand[];
   sessions: readonly HomeSession[];
   /** Pinned session ids (T20): pinned recent sessions sort first. */
@@ -171,7 +177,7 @@ export function CommandPalette({
         });
     }, PALETTE_FILE_DEBOUNCE_MS);
     return () => window.clearTimeout(timer);
-  }, [trimmedQuery]);
+  }, [trimmedQuery, watchTick]);
 
   const results = useMemo(
     () =>

@@ -36,6 +36,7 @@ use crate::workspace_files::{
     WorkspaceFileContent, WorkspaceFileMatch, WorkspaceFileStat, WorkspaceMedia,
     WorkspaceTreeListing,
 };
+use crate::workspace_watch::WorkspaceWatchStatus;
 use crate::worktrees::{WorktreeCreateResult, WorktreeList, WorktreeSettings};
 
 /// Runtime snapshot for initial load and for recovering from a startup error.
@@ -1071,6 +1072,15 @@ pub async fn list_workspace_tree(
     limit: Option<usize>,
 ) -> Result<WorkspaceTreeListing, String> {
     state.inner().list_workspace_tree(limit).await
+}
+
+/// T105: active workspace filesystem-watcher state for QA/debug (watched
+/// workspace root, last non-fatal start error, ignore list and debounce/cap
+/// limits). Local-only — never exposed by the remote HTTP server; contains no
+/// file content or secrets.
+#[tauri::command]
+pub fn workspace_watch_status(state: State<'_, Arc<AppRuntime>>) -> WorkspaceWatchStatus {
+    state.inner().workspace_watch_status()
 }
 
 /// T32: installed editors for the Open in editor menu (`system` is always
