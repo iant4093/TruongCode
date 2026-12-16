@@ -22,6 +22,8 @@ export const MAX_SLASH_ITEMS = 16;
 
 /** Placeholder for the workbench composer, matching opencode's prompt. */
 export const COMPOSER_PLACEHOLDER = 'Ask anything…';
+/** Placeholder while a turn is running: Enter queues instead of sending (T23). */
+export const COMPOSER_QUEUE_PLACEHOLDER = 'Queue a follow-up…';
 
 /** Prompt prefilled by `/review` (fills the draft only; never sent). */
 export const REVIEW_PROMPT =

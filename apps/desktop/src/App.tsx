@@ -105,6 +105,7 @@ import { NoticeBanner } from './components/Notice';
 import { PermissionModal } from './components/PermissionModal';
 import { PROJECT_MENU_ID, ProjectMenu } from './components/ProjectMenu';
 import { QuickOpen } from './components/QuickOpen';
+import { QueuedFollowUps } from './components/QueuedFollowUps';
 import { RenameSessionModal } from './components/RenameSessionModal';
 import { SearchView } from './components/SearchView';
 import { SESSION_MENU_ID, SessionMenu } from './components/SessionMenu';
@@ -177,6 +178,25 @@ import {
   type DraftMap,
   type HistoryDirection,
 } from './lib/drafts';
+import {
+  MAX_QUEUE_ITEMS,
+  NEW_THREAD_QUEUE_KEY,
+  clearQueuedPrompts,
+  enqueuePrompt,
+  loadQueueStore,
+  migrateNewThreadQueue,
+  moveQueuedPrompt,
+  queueForSession,
+  queueStorageKey,
+  removeQueuedPrompt,
+  restoreQueuedPrompt,
+  saveQueueStore,
+  shouldAutoDrainFollowUp,
+  updateQueuedPrompt,
+  type QueueDirection,
+  type QueueStore,
+  type QueuedPrompt,
+} from './lib/followups';
 import type { SessionActionId } from './lib/sessionActions';
 import {
   defaultSessionExportPath,
@@ -503,6 +523,67 @@ export function App() {
     return draftForSessionId(draftsRef.current, sessionId);
   }
 
+  // --- Queued follow-ups store (T23) ---------------------------------------
+  // Per-session FIFO queues persist in localStorage (`new` + `session:<id>`
+  // buckets; lib/followups validates every read/write). The ref mirrors state
+  // for async handlers, so a send never reads a stale queue.
+  const [queues, setQueues] = useState<QueueStore>(() => loadQueueStore());
+  const queuesRef = useRef<QueueStore>(queues);
+  const commitQueues = useCallback((next: QueueStore) => {
+    if (next === queuesRef.current) return;
+    queuesRef.current = next;
+    setQueues(next);
+    saveQueueStore(next);
+  }, []);
+  // Buckets whose auto-drain was suspended by an explicit Stop/cancel. A
+  // manual Send next / Alt+Enter (or a new direct send) resumes them.
+  const heldQueuesRef = useRef<Set<string>>(new Set());
+  // Set by an eligible `turn_finished`; consumed only once the follow-up
+  // resync has settled the workspace (busy false, active session confirmed).
+  const pendingDrainRef = useRef<{
+    sessionId: string;
+    reason: string;
+    attempts: number;
+    awaitingAdoption: boolean;
+  } | null>(null);
+  const drainTimerRef = useRef<number | null>(null);
+  /** Re-entrancy guard for one queued send at a time. */
+  const drainingRef = useRef(false);
+
+  /**
+   * T23: once a new-thread prompt is adopted by a freshly created session,
+   * move the remaining `new` bucket follow-ups, any draft typed while the send
+   * was in flight, and a held-queue flag onto that session's keys so nothing
+   * bleeds between threads. Returns how many queued prompts were migrated.
+   */
+  function migrateNewThreadData(sessionId: string): number {
+    const current = ref.current;
+    const toDraftKey = draftStorageKey(sessionId);
+    const newDraftKey = draftStorageKey(null);
+    // The composer draft in memory belongs to the new thread only while no
+    // session (or this freshly created session, adopted by `session_created`)
+    // is active. If the user switched away meanwhile, preserve the saved `new`
+    // draft from the store instead of copying another thread's draft.
+    const belongsHere =
+      current.board.activeSessionId === null || current.board.activeSessionId === sessionId;
+    const savedNewDraft = draftsRef.current[newDraftKey] ?? '';
+    const draftToKeep = belongsHere ? current.draft : savedNewDraft;
+    let movedDraft = clearDraftEntry(draftsRef.current, newDraftKey);
+    if (draftToKeep.length > 0) {
+      movedDraft = setDraftEntry(movedDraft, toDraftKey, draftToKeep);
+    }
+    if (movedDraft !== draftsRef.current) {
+      draftsRef.current = movedDraft;
+      saveDrafts(movedDraft);
+    }
+    const migrated = migrateNewThreadQueue(queuesRef.current, sessionId);
+    if (migrated.store !== queuesRef.current) commitQueues(migrated.store);
+    if (heldQueuesRef.current.delete(NEW_THREAD_QUEUE_KEY)) {
+      heldQueuesRef.current.add(queueStorageKey(sessionId));
+    }
+    return migrated.moved;
+  }
+
   // --- DOM / bookkeeping refs ---------------------------------------------
   // Window focus is tracked from window focus/blur events (not just
   // document.hasFocus at send time) so unfocused desktop notifications and
@@ -574,6 +655,7 @@ export function App() {
       return;
     }
     resyncInFlightRef.current = true;
+    let resyncOk = true;
     update((s) => ({ ...s, resyncing: true }));
     try {
       const snapshot = await bootstrap();
@@ -593,6 +675,7 @@ export function App() {
       void refreshProjects(true);
       void refreshHomeOverview(true);
     } catch (reason) {
+      resyncOk = false;
       update((s) => ({
         ...s,
         board: pushAlert(
@@ -607,8 +690,368 @@ export function App() {
     }
     if (resyncQueuedRef.current) {
       resyncQueuedRef.current = false;
-      void resync();
+      await resync();
+      return;
     }
+    // T23: auto-drain only after bootstrap has settled the workspace, never
+    // against a half-updated snapshot. If the refresh failed, the queue stays
+    // visible for the user to resume rather than sending blind.
+    if (resyncOk) {
+      settleAutoDrain();
+    } else {
+      pendingDrainRef.current = null;
+      clearDrainTimer();
+    }
+  }
+
+  // --- Queued follow-ups orchestration (T23) -------------------------------
+  function clearDrainTimer() {
+    if (drainTimerRef.current !== null) {
+      window.clearTimeout(drainTimerRef.current);
+      drainTimerRef.current = null;
+    }
+  }
+
+  /**
+   * Retry a post-turn resync when bootstrap raced the spawned turn task that
+   * clears `busy` right after emitting `turn_finished`.
+   */
+  function scheduleDrainRetry(delay: number) {
+    clearDrainTimer();
+    drainTimerRef.current = window.setTimeout(() => {
+      drainTimerRef.current = null;
+      if (pendingDrainRef.current === null) return;
+      // A resync already in flight settles the drain when it finishes.
+      if (ref.current.resyncing) return;
+      void resync();
+    }, delay);
+  }
+
+  /**
+   * Consume a pending auto-drain once the workspace has settled: the finished
+   * turn must belong to the active session, no manual Stop may be holding the
+   * queue, the workspace must be idle and a prompt must be waiting. When
+   * bootstrap still reports busy (the turn task clears `busy` just after
+   * emitting `turn_finished`) the resync is retried a bounded number of times;
+   * after that the queue stays visible for the user to resume manually.
+   */
+  function settleAutoDrain() {
+    const pending = pendingDrainRef.current;
+    if (pending === null || drainingRef.current) return;
+    const cur = ref.current;
+    if (cur.phase !== 'ready') return;
+    if (cur.pendingSessionId !== null) {
+      // A session switch is in flight; never auto-send into the old thread.
+      pendingDrainRef.current = null;
+      clearDrainTimer();
+      return;
+    }
+    const bucket = queueStorageKey(pending.sessionId);
+    if (heldQueuesRef.current.has(bucket)) {
+      pendingDrainRef.current = null;
+      clearDrainTimer();
+      return;
+    }
+    if (cur.board.activeSessionId !== pending.sessionId) {
+      // A new-thread send may not have adopted its session yet: wait briefly.
+      if (
+        cur.board.activeSessionId === null &&
+        (cur.board.busy || pending.awaitingAdoption)
+      ) {
+        if (pending.attempts >= 12) {
+          pendingDrainRef.current = null;
+          clearDrainTimer();
+          return;
+        }
+        pending.attempts += 1;
+        scheduleDrainRetry(120);
+        return;
+      }
+      // The user switched threads: never send another session's prompt here.
+      pendingDrainRef.current = null;
+      clearDrainTimer();
+      return;
+    }
+    if (cur.resyncing) return; // the in-flight resync settles again when done
+    if (cur.board.cancelling) {
+      pendingDrainRef.current = null;
+      clearDrainTimer();
+      return;
+    }
+    if (cur.board.busy) {
+      if (pending.attempts >= 12) {
+        pendingDrainRef.current = null;
+        clearDrainTimer();
+        return;
+      }
+      pending.attempts += 1;
+      scheduleDrainRetry(150);
+      return;
+    }
+    if (currentPermission(cur.board.permissions) !== null) return;
+    const queued = queueForSession(queuesRef.current, pending.sessionId);
+    if (
+      queued.length === 0 &&
+      pending.awaitingAdoption &&
+      pending.attempts < 12 &&
+      queueForSession(queuesRef.current, null).length > 0
+    ) {
+      // The new-thread first turn finished before `send_prompt` returned, so
+      // the follow-ups are still under the `new` bucket; wait for adoption.
+      pending.attempts += 1;
+      scheduleDrainRetry(120);
+      return;
+    }
+    if (queued.length === 0) {
+      pendingDrainRef.current = null;
+      return;
+    }
+    const first = queued[0];
+    if (first === undefined) {
+      pendingDrainRef.current = null;
+      return;
+    }
+    pendingDrainRef.current = null;
+    clearDrainTimer();
+    void sendQueuedPrompt(pending.sessionId, first, { auto: true });
+  }
+
+  /**
+   * Send one queued prompt to the active session. The item is removed
+   * optimistically and restored at the head if `send_prompt` rejects (kept in
+   * the queue + error toast so the user can retry or remove it). History is
+   * recorded only after a successful send; session adoption migrates the
+   * remaining `new`-bucket follow-ups onto the created session.
+   */
+  async function sendQueuedPrompt(
+    targetSessionId: string | null,
+    item: QueuedPrompt,
+    options: { auto: boolean; focus?: boolean },
+  ): Promise<void> {
+    if (drainingRef.current) return;
+    const cur = ref.current;
+    if (
+      cur.phase !== 'ready' ||
+      cur.resyncing ||
+      cur.pendingSessionId !== null ||
+      cur.board.busy ||
+      cur.board.cancelling
+    ) {
+      return;
+    }
+    if (currentPermission(cur.board.permissions) !== null) return;
+    const expectedKey = queueStorageKey(targetSessionId);
+    // Never send a queued prompt into another session: the active bucket must
+    // still be the one this prompt belongs to.
+    if (queueStorageKey(cur.board.activeSessionId) !== expectedKey) return;
+    const queued = queueForSession(queuesRef.current, targetSessionId);
+    const current = queued.find((entry) => entry.id === item.id);
+    if (current === undefined) return;
+    drainingRef.current = true;
+    try {
+      commitQueues(removeQueuedPrompt(queuesRef.current, targetSessionId, current.id));
+      if (
+        pendingDrainRef.current !== null &&
+        queueStorageKey(pendingDrainRef.current.sessionId) === expectedKey
+      ) {
+        pendingDrainRef.current = null;
+      }
+      clearDrainTimer();
+      const before = ref.current;
+      const optimistic = beginOptimisticTurn(before.board, current.text, Date.now());
+      const turnId = optimistic.turns[optimistic.turns.length - 1]?.id ?? null;
+      update((s) => ({
+        ...s,
+        board: optimistic,
+        historyCursor: null,
+        historyDraft: '',
+        followLatest: true,
+        showJump: false,
+        ...(options.focus ? { focusSignal: s.focusSignal + 1 } : null),
+      }));
+      try {
+        const result = await sendPrompt(current.text);
+        // Prompt history records prompts when they are actually sent, never
+        // when they are merely queued.
+        const nextHistory = recordPrompt(promptHistoryRef.current, current.text);
+        promptHistoryRef.current = nextHistory;
+        savePromptHistory(nextHistory);
+        // The `session_created` event may adopt the new session before
+        // `send_prompt` resolves; the bucket we drained (`null` = new thread)
+        // still tells us whether the `new` queue must be migrated.
+        const wasNewThread = targetSessionId === null;
+        update((s) => ({ ...s, board: adoptSentSession(s.board, result.session_id) }));
+        const migrated = wasNewThread ? migrateNewThreadData(result.session_id) : 0;
+        lastResyncAtRef.current = Date.now();
+        // A held queue is resumed by an explicit queued send; a rare
+        // first-turn-finished race settles once the session is adopted.
+        afterSessionAdopted(result.session_id, migrated);
+      } catch (reason) {
+        const message = describeError(reason);
+        let next = ref.current.board;
+        if (turnId !== null) next = rollbackOptimisticTurn(next, turnId);
+        next = commandFailed(next, message);
+        update((s) => ({ ...s, board: next }));
+        // Keep the failed prompt at the head of its queue; auto-drain stops so
+        // it never spins, and the user can retry (`Send next`) or remove it.
+        commitQueues(restoreQueuedPrompt(queuesRef.current, targetSessionId, current));
+        pendingDrainRef.current = null;
+        clearDrainTimer();
+        pushToast(
+          'error',
+          options.auto
+            ? `Couldn’t send the queued follow-up: ${message} It’s still queued.`
+            : `Couldn’t send the queued follow-up: ${message}`,
+        );
+        void resync();
+      }
+    } finally {
+      drainingRef.current = false;
+    }
+  }
+
+  /**
+   * Post-adoption bookkeeping shared by direct and queued sends: the new
+   * session's queue is no longer held after a successful send, and a queued
+   * follow-up that was waiting on a first turn that already finished (rare
+   * new-thread race) is settled once the session is adopted.
+   */
+  function afterSessionAdopted(sessionId: string, migrated: number): void {
+    heldQueuesRef.current.delete(queueStorageKey(sessionId));
+    const cur = ref.current;
+    if (pendingDrainRef.current !== null || (migrated > 0 && !cur.board.busy)) {
+      if (migrated > 0 && !cur.board.busy && pendingDrainRef.current === null) {
+        pendingDrainRef.current = {
+          sessionId,
+          reason: 'completed',
+          attempts: 0,
+          awaitingAdoption: false,
+        };
+      }
+      scheduleDrainRetry(0);
+    }
+  }
+
+  /**
+   * Queue the composer draft as a follow-up (busy Enter, Alt+Enter, or the
+   * Queue button). The draft is cleared only after a successful enqueue and
+   * saved in the active session's queue. Alt+Enter is queue-first even while
+   * idle: the queue then drains immediately from the head.
+   */
+  function handleQueueDraft() {
+    flushPendingDeltas();
+    const cur = ref.current;
+    if (
+      cur.phase !== 'ready' ||
+      cur.resyncing ||
+      cur.pendingSessionId !== null ||
+      cur.draft.trim().length === 0
+    ) {
+      return;
+    }
+    const sessionId = cur.board.activeSessionId;
+    const result = enqueuePrompt(queuesRef.current, sessionId, cur.draft, {
+      now: Date.now(),
+    });
+    if (!result.ok) {
+      if (result.reason === 'full') {
+        pushToast(
+          'info',
+          `Queue is full (${MAX_QUEUE_ITEMS}) — send or remove a queued prompt first.`,
+        );
+      } else if (result.reason === 'too-long') {
+        pushToast('error', 'Prompt is too long to queue.');
+      }
+      return;
+    }
+    commitQueues(result.store);
+    persistDraftForSession(sessionId, '');
+    update((s) => ({
+      ...s,
+      draft: '',
+      historyCursor: null,
+      historyDraft: '',
+      focusSignal: s.focusSignal + 1,
+    }));
+    if (
+      !cur.board.busy &&
+      !cur.board.cancelling &&
+      currentPermission(cur.board.permissions) === null
+    ) {
+      heldQueuesRef.current.delete(queueStorageKey(sessionId));
+      pendingDrainRef.current = null;
+      clearDrainTimer();
+      void sendQueuedPrompt(sessionId, result.item, { auto: false });
+    }
+  }
+
+  /** "Send next" on the strip: resume a held queue (or retry a failed prompt). */
+  function handleSendNext() {
+    const cur = ref.current;
+    if (
+      cur.phase !== 'ready' ||
+      cur.board.busy ||
+      cur.resyncing ||
+      cur.pendingSessionId !== null ||
+      cur.board.cancelling ||
+      currentPermission(cur.board.permissions) !== null
+    ) {
+      return;
+    }
+    const sessionId = cur.board.activeSessionId;
+    const first = queueForSession(queuesRef.current, sessionId)[0];
+    if (first === undefined) return;
+    heldQueuesRef.current.delete(queueStorageKey(sessionId));
+    pendingDrainRef.current = null;
+    clearDrainTimer();
+    void sendQueuedPrompt(sessionId, first, { auto: false, focus: true });
+  }
+
+  function handleRemoveQueued(id: string) {
+    const sessionId = ref.current.board.activeSessionId;
+    const store = removeQueuedPrompt(queuesRef.current, sessionId, id);
+    if (store === queuesRef.current) return;
+    commitQueues(store);
+    if (queueForSession(queuesRef.current, sessionId).length === 0) {
+      heldQueuesRef.current.delete(queueStorageKey(sessionId));
+      if (
+        pendingDrainRef.current !== null &&
+        pendingDrainRef.current.sessionId === sessionId
+      ) {
+        pendingDrainRef.current = null;
+        clearDrainTimer();
+      }
+    }
+  }
+
+  function handleMoveQueued(id: string, direction: QueueDirection) {
+    const sessionId = ref.current.board.activeSessionId;
+    commitQueues(moveQueuedPrompt(queuesRef.current, sessionId, id, direction));
+  }
+
+  /** Inline edit save; returns a user-facing error or null on success. */
+  function handleEditQueued(id: string, text: string): string | null {
+    const sessionId = ref.current.board.activeSessionId;
+    const result = updateQueuedPrompt(queuesRef.current, sessionId, id, text);
+    if (!result.ok) {
+      if (result.reason === 'empty') return 'Prompt cannot be empty.';
+      if (result.reason === 'too-long') return 'Prompt is too long to queue.';
+      return 'This prompt is no longer queued.';
+    }
+    commitQueues(result.store);
+    return null;
+  }
+
+  function handleClearQueued() {
+    const sessionId = ref.current.board.activeSessionId;
+    const store = clearQueuedPrompts(queuesRef.current, sessionId);
+    commitQueues(store);
+    heldQueuesRef.current.delete(queueStorageKey(sessionId));
+    if (pendingDrainRef.current !== null && pendingDrainRef.current.sessionId === sessionId) {
+      pendingDrainRef.current = null;
+      clearDrainTimer();
+    }
+    update((s) => ({ ...s, focusSignal: s.focusSignal + 1 }));
   }
 
   // --- Composer menu (slash commands + @ workspace files) ------------------
@@ -1380,6 +1823,45 @@ export function App() {
     }
 
     if (event.type === 'turn_finished') {
+      // T23: decide whether the next queued follow-up may auto-send after this
+      // turn. The actual send waits for the follow-up resync to settle the
+      // workspace (busy false / session confirmed); a cancelled turn or an
+      // explicit Stop leaves the queue untouched for manual resume.
+      const finishedSessionId = event.session_id;
+      const finishedBucket = queueStorageKey(finishedSessionId);
+      const awaitingAdoption = cur.board.activeSessionId === null;
+      const sessionActive =
+        cur.board.activeSessionId === finishedSessionId ||
+        (awaitingAdoption && cur.board.busy);
+      if (event.reason === 'cancelled') {
+        heldQueuesRef.current.add(finishedBucket);
+      } else {
+        const queuedCount =
+          queueForSession(queuesRef.current, finishedSessionId).length +
+          (awaitingAdoption ? queueForSession(queuesRef.current, null).length : 0);
+        const manualStop =
+          heldQueuesRef.current.has(finishedBucket) ||
+          (awaitingAdoption && heldQueuesRef.current.has(NEW_THREAD_QUEUE_KEY));
+        if (
+          shouldAutoDrainFollowUp({
+            reason: event.reason,
+            queueCount: queuedCount,
+            sessionActive,
+            manualStop,
+            busy: false,
+            cancelling: false,
+            resyncing: false,
+            permissionPending: false,
+          })
+        ) {
+          pendingDrainRef.current = {
+            sessionId: finishedSessionId,
+            reason: event.reason,
+            attempts: 0,
+            awaitingAdoption,
+          };
+        }
+      }
       // Notifications: only for the active session, and cancellation stays
       // silent. Completed turns use Agent; error / max-steps use Errors.
       if (event.session_id === cur.board.activeSessionId) {
@@ -1490,12 +1972,29 @@ export function App() {
       cur.phase !== 'ready' ||
       cur.board.busy ||
       cur.resyncing ||
+      cur.pendingSessionId !== null ||
       currentPermission(cur.board.permissions) !== null ||
       cur.draft.trim().length === 0
     ) {
       return;
     }
     const prompt = cur.draft;
+    // Captured before the send: a `session_created` event may adopt a freshly
+    // created session while `send_prompt` is still in flight, so the board's
+    // active id at resolution time is not a reliable "was new thread" signal.
+    const startingSessionId = cur.board.activeSessionId;
+    // A direct send supersedes any pending auto-drain for this thread; the
+    // queue itself stays untouched and (after a successful natural turn) its
+    // head auto-sends next. Held-queue flags are cleared on success below.
+    if (
+      pendingDrainRef.current !== null &&
+      (queueStorageKey(pendingDrainRef.current.sessionId) ===
+        queueStorageKey(cur.board.activeSessionId) ||
+        (cur.board.activeSessionId === null && pendingDrainRef.current.awaitingAdoption))
+    ) {
+      pendingDrainRef.current = null;
+      clearDrainTimer();
+    }
     // Sending clears the current session's saved draft immediately (the host
     // now owns the prompt). History is only recorded after a successful send.
     persistDraftForSession(cur.board.activeSessionId, '');
@@ -1521,22 +2020,14 @@ export function App() {
       // A first message sent from the new-thread composer may have been
       // adopted into a freshly created session. Keep any text typed while the
       // send was in flight under the new session's key and drop the stale
-      // `new` bucket so drafts never bleed between threads.
-      const beforeAdopt = ref.current;
-      const adoptedBoard = adoptSentSession(beforeAdopt.board, result.session_id);
-      const fromKey = draftStorageKey(beforeAdopt.board.activeSessionId);
-      const toKey = draftStorageKey(adoptedBoard.activeSessionId);
-      if (fromKey !== toKey) {
-        let moved = clearDraftEntry(draftsRef.current, fromKey);
-        if (beforeAdopt.draft.length > 0) {
-          moved = setDraftEntry(moved, toKey, beforeAdopt.draft);
-        }
-        if (moved !== draftsRef.current) {
-          draftsRef.current = moved;
-          saveDrafts(moved);
-        }
-      }
+      // `new` bucket so drafts never bleed between threads; do the same for
+      // queued follow-ups (T23). The event may already have adopted the new
+      // session, so use the bucket captured before the send.
+      const wasNewThread = startingSessionId === null;
       update((s) => ({ ...s, board: adoptSentSession(s.board, result.session_id) }));
+      const migrated = wasNewThread ? migrateNewThreadData(result.session_id) : 0;
+      heldQueuesRef.current.delete(queueStorageKey(startingSessionId));
+      afterSessionAdopted(result.session_id, migrated);
       lastResyncAtRef.current = Date.now();
     } catch (reason) {
       let next = ref.current.board;
@@ -1564,6 +2055,12 @@ export function App() {
     flushPendingDeltas();
     const cur = ref.current;
     if (cur.phase !== 'ready' || !cur.board.busy || cur.board.cancelling) return;
+    // T23: an explicit Stop (composer Stop, Esc, Ctrl+G) suspends auto-drain
+    // for this session's queue. Queued prompts stay in the strip so the user
+    // can Send next / Alt+Enter to resume, or remove/clear them.
+    heldQueuesRef.current.add(queueStorageKey(cur.board.activeSessionId));
+    pendingDrainRef.current = null;
+    clearDrainTimer();
     update((s) => ({ ...s, board: setCancelling(s.board, true) }));
     try {
       const signalled = await cancelTurn();
@@ -2068,6 +2565,27 @@ export function App() {
     update((s) => ({ ...s, deleting: true, deleteError: null }));
     try {
       const snapshot = await deleteSession(target.id);
+      // T23: a deleted thread's queued follow-ups must never linger or send.
+      // Child sessions are cascade-deleted by the host, so clear theirs too.
+      const removedSessionIds = [
+        target.id,
+        ...ref.current.board.sessions
+          .filter((session) => session.parent_id === target.id)
+          .map((session) => session.id),
+      ];
+      let cleanedQueues = queuesRef.current;
+      for (const removedId of removedSessionIds) {
+        cleanedQueues = clearQueuedPrompts(cleanedQueues, removedId);
+        heldQueuesRef.current.delete(queueStorageKey(removedId));
+      }
+      commitQueues(cleanedQueues);
+      if (
+        pendingDrainRef.current !== null &&
+        removedSessionIds.includes(pendingDrainRef.current.sessionId)
+      ) {
+        pendingDrainRef.current = null;
+        clearDrainTimer();
+      }
       lastResyncAtRef.current = Date.now();
       lastTurnCountRef.current = 0;
       lastSessionKeyRef.current = null;
@@ -3462,7 +3980,9 @@ export function App() {
         cur.setupReconfigure ||
         // Composer popovers/dropdowns own their keys locally; never stop the
         // running turn out from under an open overlay.
-        document.querySelector('.composer-popup, .plus-menu, .composer-agent-menu, .dropdown-menu')
+        document.querySelector(
+          '.composer-popup, .plus-menu, .composer-agent-menu, .dropdown-menu, .followup-queue',
+        )
       ) {
         return;
       }
@@ -3711,6 +4231,24 @@ export function App() {
   const onSendStable = useCallback(() => {
     void handleSend();
   }, []);
+  const onQueueStable = useCallback(() => {
+    handleQueueDraft();
+  }, []);
+  const onQueueRemoveStable = useCallback((id: string) => {
+    handleRemoveQueued(id);
+  }, []);
+  const onQueueMoveStable = useCallback((id: string, direction: QueueDirection) => {
+    handleMoveQueued(id, direction);
+  }, []);
+  const onQueueEditStable = useCallback((id: string, text: string) => {
+    return handleEditQueued(id, text);
+  }, []);
+  const onQueueClearStable = useCallback(() => {
+    handleClearQueued();
+  }, []);
+  const onQueueSendNextStable = useCallback(() => {
+    handleSendNext();
+  }, []);
   const onCancelStable = useCallback(() => {
     void handleCancel();
   }, []);
@@ -3720,6 +4258,10 @@ export function App() {
 
   // --- Derived view state --------------------------------------------------
   const board = state.board;
+  // T23: queued follow-ups for the active session (the `new` bucket before any
+  // session exists). The strip renders only while non-empty.
+  const activeQueue = queueForSession(queues, board.activeSessionId);
+  const queueLocked = state.resyncing || state.pendingSessionId !== null;
   // Sidebar-visible sessions (T20): archived threads (and children of archived
   // parents) are hidden, except the active one which stays visible until the
   // user switches away; pinned threads sort first in the rail navigation too.
@@ -4424,6 +4966,19 @@ export function App() {
   const composerDock = (
     <div className="composer-dock">
       <div className="view-content">
+        {activeQueue.length > 0 && (
+          <QueuedFollowUps
+            items={activeQueue}
+            busy={board.busy}
+            cancelling={board.cancelling}
+            locked={queueLocked}
+            onRemove={onQueueRemoveStable}
+            onEdit={onQueueEditStable}
+            onMove={onQueueMoveStable}
+            onClear={onQueueClearStable}
+            onSendNext={onQueueSendNextStable}
+          />
+        )}
         <Composer
           value={state.draft}
           onChange={handleDraftChange}
@@ -4459,6 +5014,8 @@ export function App() {
           onCommand={onComposerCommandStable}
           onMenuOpen={handleComposerMenuOpen}
           onSend={onSendStable}
+          onQueue={onQueueStable}
+          queuedCount={activeQueue.length}
           onCancel={onCancelStable}
           showProjectRow={emptyThread}
           showAgent={state.preferences.showAgent}
