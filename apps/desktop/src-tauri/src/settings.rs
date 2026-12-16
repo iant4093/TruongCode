@@ -36,9 +36,9 @@ use crate::dto::{
     McpServerSettingDto, PermissionPatternDto, PermissionSettingDto, SettingsOverview,
 };
 
-/// The seven canonical permission actions exposed by the desktop editor.
-pub const PERMISSION_ACTIONS: [&str; 7] = [
-    "read", "edit", "glob", "grep", "shell", "webfetch", "subagent",
+/// The eight canonical permission actions exposed by the desktop editor.
+pub const PERMISSION_ACTIONS: [&str; 8] = [
+    "read", "edit", "glob", "grep", "shell", "webfetch", "subagent", "mcp",
 ];
 
 /// Accepted permission effects.
@@ -100,6 +100,7 @@ fn permission_keys(action: &str) -> &'static [&'static str] {
         "shell" => &["shell", "bash"],
         "webfetch" => &["webfetch"],
         "subagent" => &["subagent"],
+        "mcp" => &["mcp"],
         _ => &[],
     }
 }
