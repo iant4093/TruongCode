@@ -16,6 +16,62 @@ use tower::ServiceExt;
 use super::*;
 
 // ---------------------------------------------------------------------------
+// Image attachment redaction
+// ---------------------------------------------------------------------------
+
+#[test]
+fn remote_snapshot_replaces_image_bytes_with_short_text_placeholders() {
+    let mut snapshot = json!({
+        "messages": [
+            {
+                "id": "m1",
+                "role": "user",
+                "parts": [
+                    {"type": "text", "text": "look"},
+                    {
+                        "type": "image",
+                        "media_type": "image/png",
+                        "data": "iVBORw0KGgo=",
+                        "name": "red.png"
+                    },
+                    {"type": "image", "media_type": "image/jpeg", "data": "/9j/4AAQ"}
+                ]
+            },
+            {"id": "m2", "role": "assistant", "parts": [{"type": "text", "text": "ok"}]}
+        ]
+    });
+    super::redact_remote_image_parts(&mut snapshot);
+    assert_eq!(
+        snapshot["messages"][0]["parts"][0],
+        json!({"type": "text", "text": "look"})
+    );
+    assert_eq!(
+        snapshot["messages"][0]["parts"][1],
+        json!({"type": "text", "text": "[image: red.png]"})
+    );
+    assert_eq!(
+        snapshot["messages"][0]["parts"][2],
+        json!({"type": "text", "text": "[image]"})
+    );
+    assert_eq!(
+        snapshot["messages"][1]["parts"][0],
+        json!({"type": "text", "text": "ok"})
+    );
+    let rendered = snapshot.to_string();
+    assert!(!rendered.contains("iVBORw0KGgo="));
+    assert!(!rendered.contains("/9j/4AAQ"));
+    assert!(!rendered.contains("\"type\":\"image\""));
+
+    // Missing keys and unexpected shapes never panic.
+    let mut odd = json!({"messages": [{"role": "user"}, "not-an-object"], "other": 1});
+    super::redact_remote_image_parts(&mut odd);
+    assert_eq!(odd["other"], json!(1));
+    let mut empty = json!({});
+    super::redact_remote_image_parts(&mut empty);
+    assert_eq!(empty, json!({}));
+}
+
+// ---------------------------------------------------------------------------
 // Mock runtime backend
 // ---------------------------------------------------------------------------
 

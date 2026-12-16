@@ -10,9 +10,22 @@
 // text tail renders as plain text (no marked + DOMPurify per token). Every
 // completed block renders through the sanitized MarkdownView exactly once, and
 // the final assistant answer is full Markdown as soon as the turn completes.
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { MouseEvent as ReactMouseEvent } from 'react';
-import { Check, ChevronRight, Code, Copy, Minimize2, SquareCheckBig, TextSelect, X } from 'lucide-react';
+import { createPortal } from 'react-dom';
+import {
+  Check,
+  ChevronRight,
+  Code,
+  Copy,
+  ImageOff,
+  Minimize2,
+  SquareCheckBig,
+  TextSelect,
+  X,
+} from 'lucide-react';
+import type { ImageAttachmentInput } from '../contract';
+import { imageAltText, imageDataUrl } from '../lib/attachments';
 import { copyToClipboard } from '../lib/clipboard';
 import { messageMenuSections } from '../lib/contextMenu';
 import { composerFallback, findCodeBlockText, selectElementText } from '../lib/fieldEdit';
@@ -58,6 +71,134 @@ function StreamingText({ text }: { text: string }) {
   return <div className="md-streaming">{text}</div>;
 }
 
+interface PreviewImage {
+  src: string;
+  alt: string;
+}
+
+/**
+ * One user image attachment in the transcript: a constrained thumbnail button
+ * that opens the lightbox. `loading` shows a quiet shimmer until the data URL
+ * decodes; `error` swaps in an icon + filename fallback so a corrupt payload
+ * never leaves a broken-image glyph.
+ */
+function AttachmentThumb({
+  image,
+  onOpen,
+}: {
+  image: ImageAttachmentInput;
+  onOpen: (preview: PreviewImage, trigger: HTMLElement) => void;
+}) {
+  const [state, setState] = useState<'loading' | 'loaded' | 'error'>('loading');
+  const alt = imageAltText(image.name);
+  if (state === 'error') {
+    return (
+      <span
+        className="turn-attachment turn-attachment-fallback"
+        role="img"
+        aria-label={`${alt} — preview unavailable`}
+        title={alt}
+      >
+        <ImageOff size={16} aria-hidden="true" />
+        <span className="turn-attachment-fallback-name">{alt}</span>
+      </span>
+    );
+  }
+  const src = imageDataUrl(image.media_type, image.data);
+  return (
+    <button
+      type="button"
+      className={`turn-attachment${state === 'loading' ? ' is-loading' : ''}${
+        state === 'loaded' ? ' is-loaded' : ''
+      }`}
+      aria-label={`Preview image: ${alt}`}
+      title={`${alt} — click to preview`}
+      data-testid="turn-attachment"
+      onClick={(event) => onOpen({ src, alt }, event.currentTarget)}
+    >
+      <img
+        className="turn-attachment-image"
+        src={src}
+        alt={alt}
+        draggable={false}
+        onLoad={() => setState('loaded')}
+        onError={() => setState('error')}
+      />
+      {state === 'loading' && <span className="turn-attachment-loading" aria-hidden="true" />}
+    </button>
+  );
+}
+
+/**
+ * Simple full-image lightbox: backdrop click, the X button and Esc close it;
+ * focus moves to the close button on open and returns to the thumbnail that
+ * opened it on close. Only the close button is tabbable (Tab is trapped there),
+ * so keyboard focus cannot wander behind the overlay.
+ */
+function ImageLightbox({
+  preview,
+  onClose,
+}: {
+  preview: PreviewImage;
+  onClose: () => void;
+}) {
+  const closeRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    closeRef.current?.focus();
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        onClose();
+        return;
+      }
+      if (event.key === 'Tab') {
+        event.preventDefault();
+        closeRef.current?.focus();
+      }
+    };
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => document.removeEventListener('keydown', onKeyDown, true);
+  }, [onClose]);
+
+  return createPortal(
+    <div
+      className="image-lightbox-backdrop"
+      data-testid="image-lightbox-backdrop"
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <div
+        className="image-lightbox"
+        role="dialog"
+        aria-modal="true"
+        aria-label={`Image preview: ${preview.alt}`}
+        data-testid="image-lightbox"
+      >
+        <button
+          ref={closeRef}
+          type="button"
+          className="image-lightbox-close"
+          aria-label="Close image preview"
+          title="Close (Esc)"
+          onClick={onClose}
+        >
+          <X size={16} strokeWidth={2} aria-hidden="true" />
+        </button>
+        <img
+          className="image-lightbox-image"
+          src={preview.src}
+          alt={preview.alt}
+          draggable={false}
+        />
+        <div className="image-lightbox-caption">{preview.alt}</div>
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
 function TurnCardImpl({
   turn,
   selectedCallId,
@@ -85,6 +226,24 @@ function TurnCardImpl({
   const canCopy = copyText.length > 0;
   const [copyState, setCopyState] = useState<CopyState>('idle');
   const copyTimer = useRef<number | null>(null);
+  // T34: lightbox state lives per card; only one card's preview can be open and
+  // focus returns to the thumbnail that opened it.
+  const [preview, setPreview] = useState<PreviewImage | null>(null);
+  const previewTriggerRef = useRef<HTMLElement | null>(null);
+  const openPreview = useCallback((next: PreviewImage, trigger: HTMLElement) => {
+    previewTriggerRef.current = trigger;
+    setPreview(next);
+  }, []);
+  const closePreview = useCallback(() => {
+    setPreview(null);
+    const trigger = previewTriggerRef.current;
+    previewTriggerRef.current = null;
+    if (trigger && trigger.isConnected) {
+      trigger.focus();
+    } else {
+      composerFallback()?.focus();
+    }
+  }, []);
 
   useEffect(
     () => () => {
@@ -186,9 +345,33 @@ function TurnCardImpl({
     >
       {turn.request && (
         <div className="turn-request-row">
-          <div className="turn-bubble">{turn.request.text}</div>
+          <div
+            className={`turn-bubble${
+              (turn.request.images ?? []).length > 0 ? ' has-images' : ''
+            }${turn.request.text.length === 0 ? ' is-image-only' : ''}`}
+          >
+            {(turn.request.images ?? []).length > 0 && (
+              <div
+                className="turn-attachments"
+                role="group"
+                aria-label={`Attached images (${(turn.request.images ?? []).length})`}
+              >
+                {(turn.request.images ?? []).map((image, index) => (
+                  <AttachmentThumb
+                    key={`${index}:${image.name ?? ''}:${image.data.slice(0, 16)}`}
+                    image={image}
+                    onOpen={openPreview}
+                  />
+                ))}
+              </div>
+            )}
+            {turn.request.text.length > 0 && (
+              <div className="turn-bubble-text">{turn.request.text}</div>
+            )}
+          </div>
         </div>
       )}
+      {preview !== null && <ImageLightbox preview={preview} onClose={closePreview} />}
 
       <div className="turn-response">
         {waiting ? (

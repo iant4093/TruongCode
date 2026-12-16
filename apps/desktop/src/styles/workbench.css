@@ -13561,3 +13561,389 @@ html[data-resolved-scheme='light'] .settings-worktree-branch,
 html[data-resolved-scheme='light'] .worktree-menu-branch {
   color: #55524b;
 }
+
+/* ===== T34 attachments additions ===== */
+
+/* ==========================================================================
+   T34 — image attachments: composer staged strip, drop target, transcript
+   thumbnails and lightbox. Dark defaults use theme tokens; light overrides are
+   grouped at the end so they never leak into Dark.
+   ========================================================================== */
+
+.composer-card {
+  position: relative;
+}
+
+.composer-card.is-drop-target {
+  border-color: rgba(255, 255, 255, 0.48);
+  background: rgba(255, 255, 255, 0.075);
+}
+
+.composer-drop-hint {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 6px 8px;
+  border: 1px dashed var(--border-strong);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.4;
+  pointer-events: none;
+  user-select: none;
+}
+
+.composer-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 2px 2px 4px 0;
+}
+
+.composer-attachment {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 230px;
+  min-width: 0;
+  padding: 3px 4px 3px 3px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.composer-attachment-thumb {
+  display: block;
+  flex: none;
+  width: 38px;
+  height: 38px;
+  border-radius: 6px;
+  object-fit: cover;
+  background: rgba(255, 255, 255, 0.07);
+}
+
+.composer-attachment-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  line-height: 1.3;
+}
+
+.composer-attachment-name {
+  max-width: 118px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-primary);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.composer-attachment-size {
+  color: var(--text-muted);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.composer-attachment-remove {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.composer-attachment-remove:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.1);
+  color: var(--text-primary);
+}
+
+.composer-attachment-remove:focus-visible {
+  outline: 2px solid var(--border-strong);
+  outline-offset: 1px;
+}
+
+.composer-attachment-remove:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.composer-attachments-count {
+  margin-left: auto;
+  padding: 0 4px;
+  color: var(--text-muted);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Transcript user attachments */
+.turn-bubble.has-images {
+  max-width: min(86%, 680px);
+}
+
+.turn-bubble.is-image-only {
+  padding: 7px;
+}
+
+.turn-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-width: 100%;
+}
+
+.turn-bubble-text + .turn-bubble-text {
+  margin-top: 6px;
+}
+
+.turn-attachments + .turn-bubble-text {
+  margin-top: 8px;
+}
+
+.turn-attachment {
+  position: relative;
+  display: block;
+  flex: none;
+  max-width: 100%;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.05);
+  cursor: zoom-in;
+  line-height: 0;
+  transition: border-color 120ms ease, transform 120ms ease;
+}
+
+.turn-attachment:hover {
+  border-color: var(--border-strong);
+}
+
+.turn-attachment:focus-visible {
+  outline: 2px solid var(--border-strong);
+  outline-offset: 2px;
+}
+
+.turn-attachment-image {
+  display: block;
+  /* 218×158 content + the 1px button border = the 220×160 thumbnail bound. */
+  width: 218px;
+  max-width: 100%;
+  height: 158px;
+  object-fit: cover;
+  transition: opacity 140ms ease;
+}
+
+.turn-attachment.is-loading .turn-attachment-image {
+  opacity: 0.35;
+}
+
+.turn-attachment-loading {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    100deg,
+    rgba(255, 255, 255, 0.03) 20%,
+    rgba(255, 255, 255, 0.1) 42%,
+    rgba(255, 255, 255, 0.03) 64%
+  );
+  background-size: 220% 100%;
+  animation: tc-attachment-shimmer 1.3s ease-in-out infinite;
+  pointer-events: none;
+}
+
+@keyframes tc-attachment-shimmer {
+  0% {
+    background-position: 120% 0;
+  }
+  100% {
+    background-position: -120% 0;
+  }
+}
+
+.turn-attachment-fallback {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 220px;
+  padding: 9px 11px;
+  border-style: dashed;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.4;
+  cursor: default;
+}
+
+.turn-attachment-fallback-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Lightbox */
+.image-lightbox-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1700;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 32px;
+  background: rgba(0, 0, 0, 0.72);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+}
+
+.image-lightbox {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  max-width: min(92vw, 1100px);
+  max-height: 92vh;
+  padding: 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  background: var(--surface-omnibar);
+  box-shadow: 0 28px 80px rgba(0, 0, 0, 0.6);
+}
+
+.image-lightbox-image {
+  display: block;
+  max-width: min(86vw, 1040px);
+  max-height: calc(92vh - 96px);
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.image-lightbox-close {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: rgba(24, 24, 24, 0.82);
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.image-lightbox-close:hover {
+  background: rgba(48, 48, 48, 0.95);
+}
+
+.image-lightbox-close:focus-visible {
+  outline: 2px solid var(--border-strong);
+  outline-offset: 2px;
+}
+
+.image-lightbox-caption {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+html[data-resolved-scheme='light'] .composer-attachment {
+  background: #ffffff;
+  border-color: #d3cec4;
+}
+
+html[data-resolved-scheme='light'] .composer-attachment-thumb {
+  background: #f0ede7;
+}
+
+html[data-resolved-scheme='light'] .composer-attachment-remove:hover:not(:disabled) {
+  background: rgba(0, 0, 0, 0.07);
+}
+
+html[data-resolved-scheme='light'] .composer-card.is-drop-target {
+  border-color: #8f897d;
+  background: #f6f3ee;
+}
+
+html[data-resolved-scheme='light'] .composer-drop-hint {
+  border-color: #b3aea3;
+  background: #f6f3ee;
+  color: #4b4841;
+}
+
+html[data-resolved-scheme='light'] .turn-attachment {
+  border-color: #d3cec4;
+  background: #f3f0ea;
+}
+
+html[data-resolved-scheme='light'] .turn-attachment:hover {
+  border-color: #8f897d;
+}
+
+html[data-resolved-scheme='light'] .turn-attachment-loading {
+  background: linear-gradient(
+    100deg,
+    rgba(0, 0, 0, 0.03) 20%,
+    rgba(0, 0, 0, 0.08) 42%,
+    rgba(0, 0, 0, 0.03) 64%
+  );
+  background-size: 220% 100%;
+}
+
+html[data-resolved-scheme='light'] .image-lightbox-backdrop {
+  background: rgba(32, 29, 24, 0.55);
+}
+
+html[data-resolved-scheme='light'] .image-lightbox {
+  background: #ffffff;
+  border-color: #c9c4b9;
+  box-shadow: 0 24px 70px rgba(40, 35, 25, 0.22);
+}
+
+html[data-resolved-scheme='light'] .image-lightbox-close {
+  background: #ffffff;
+  border-color: #c9c4b9;
+  color: #1f1e1b;
+}
+
+html[data-resolved-scheme='light'] .image-lightbox-close:hover {
+  background: #f1eee8;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .turn-attachment,
+  .turn-attachment-image {
+    transition: none;
+  }
+  .turn-attachment-loading {
+    animation: none;
+  }
+}
+
+html[data-reduce-motion='true'] .turn-attachment,
+html[data-reduce-motion='true'] .turn-attachment-image {
+  transition: none;
+}
+
+html[data-reduce-motion='true'] .turn-attachment-loading {
+  animation: none;
+}

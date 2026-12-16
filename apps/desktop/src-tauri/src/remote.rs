@@ -91,8 +91,13 @@ impl RemoteBackend for AppRuntime {
     fn snapshot<'a>(&'a self) -> BoxFut<'a, Value> {
         Box::pin(async move {
             let snapshot = AppRuntime::snapshot(self).await?;
-            serde_json::to_value(snapshot)
-                .map_err(|error| format!("failed to encode state: {error}"))
+            let mut value = serde_json::to_value(snapshot)
+                .map_err(|error| format!("failed to encode state: {error}"))?;
+            // Image attachments stay on the desktop; the remote web client
+            // gets a short `[image: name]` placeholder instead of megabytes of
+            // base64 on every polled state response (see the helper docs).
+            redact_remote_image_parts(&mut value);
+            Ok(value)
         })
     }
     fn home_overview<'a>(&'a self) -> BoxFut<'a, Value> {
@@ -447,6 +452,44 @@ impl IntoResponse for ApiError {
 }
 
 type ApiResult = Result<Json<Value>, ApiError>;
+
+/// Replace image parts in a serialized remote snapshot with short text
+/// placeholders.
+///
+/// The remote control server serializes the same `WorkspaceSnapshot` DTO as
+/// the desktop, including every message part. Image attachments can be several
+/// megabytes each (up to 16 MiB raw per message), and the remote web UI renders
+/// text/tool content only, so forwarding raw base64 would bloat every polled
+/// `/api/state` response and send image payloads to a paired phone that cannot
+/// display them. Images on the desktop are never touched; the remote view sees
+/// `[image: name]` / `[image]` in place of the bytes. Remote prompts stay
+/// text-only (the `/api/prompt` body has no attachment field).
+pub(crate) fn redact_remote_image_parts(snapshot: &mut Value) {
+    let Some(messages) = snapshot.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for message in messages {
+        let Some(parts) = message.get_mut("parts").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for part in parts.iter_mut() {
+            let is_image = part.get("type").and_then(Value::as_str) == Some("image");
+            if !is_image {
+                continue;
+            }
+            let name = part
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty());
+            let label = match name {
+                Some(name) => format!("[image: {name}]"),
+                None => "[image]".to_owned(),
+            };
+            *part = json!({"type": "text", "text": label});
+        }
+    }
+}
 
 fn with_cookie(mut response: Response, cookie: &str) -> Response {
     if let Ok(value) = HeaderValue::from_str(cookie) {

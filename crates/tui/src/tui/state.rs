@@ -774,6 +774,20 @@ impl AppState {
                                 });
                             }
                             MessagePart::StepMeta { .. } => self.tokens.add_step_meta(part),
+                            // TUI has no image rendering: show a compact text
+                            // placeholder so user attachments are still visible
+                            // in the terminal transcript.
+                            MessagePart::Image { name, .. } => {
+                                let label = match name
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|candidate| !candidate.is_empty())
+                                {
+                                    Some(name) => format!("[image: {name}]"),
+                                    None => "[image]".to_owned(),
+                                };
+                                self.transcript.push(TranscriptEntry::User { text: label });
+                            }
                             _ => {}
                         }
                     }
@@ -2021,5 +2035,33 @@ mod tests {
         assert!(effects.is_empty());
         assert_eq!(state.composer.text(), format!("read {selected_path} "));
         assert!(matches!(state.overlay, Overlay::None));
+    }
+
+    #[test]
+    fn image_attachments_render_as_text_placeholders_in_the_user_transcript() {
+        let session = Uuid::new_v4();
+        let message = Message {
+            id: Uuid::new_v4(),
+            session_id: session,
+            role: Role::User,
+            parts: vec![
+                MessagePart::text("what is this?"),
+                MessagePart::image("image/png", "iVBORw0KGgo=", Some("red.png".to_owned())),
+                MessagePart::image("image/jpeg", "/9j/4AAQ", None),
+            ],
+            created_at: 1,
+        };
+        let mut state = state_for(session);
+        state.load_messages(&[message]);
+        assert_eq!(state.transcript.len(), 3);
+        assert!(
+            matches!(&state.transcript[0], TranscriptEntry::User { text } if text == "what is this?")
+        );
+        assert!(
+            matches!(&state.transcript[1], TranscriptEntry::User { text } if text == "[image: red.png]")
+        );
+        assert!(
+            matches!(&state.transcript[2], TranscriptEntry::User { text } if text == "[image]")
+        );
     }
 }

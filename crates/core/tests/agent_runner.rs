@@ -20,10 +20,10 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use opencode_core::agent::{
-    AgentError, AgentRunner, AgentRunnerConfig, AllowAllPermissionRequester, InMemoryMessageStore,
-    MessageStore, NoopFileTracker, NoopSnapshotManager, TurnOutcome, DEFAULT_COMPACTION_THRESHOLD,
-    DEFAULT_MAX_STEPS_PER_TURN, DEFAULT_TITLE_TIMEOUT, MAX_TOOL_OUTPUT_BYTES,
-    MAX_TOOL_OUTPUT_LINES,
+    AgentError, AgentRunner, AgentRunnerConfig, AllowAllPermissionRequester, ImageAttachment,
+    InMemoryMessageStore, MessageStore, NoopFileTracker, NoopSnapshotManager, TurnOutcome,
+    DEFAULT_COMPACTION_THRESHOLD, DEFAULT_MAX_STEPS_PER_TURN, DEFAULT_TITLE_TIMEOUT,
+    MAX_TOOL_OUTPUT_BYTES, MAX_TOOL_OUTPUT_LINES,
 };
 use opencode_core::event::{AgentEvent, EventBus, TurnStopReason};
 use opencode_core::file_tracker::FileTracker;
@@ -753,6 +753,16 @@ impl Harness {
 
     async fn run(&mut self, prompt: &str) -> Result<TurnOutcome, AgentError> {
         let outcome = self.runner.run_turn(prompt).await;
+        self.drain_events();
+        outcome
+    }
+
+    async fn run_with_images(
+        &mut self,
+        prompt: &str,
+        images: Vec<ImageAttachment>,
+    ) -> Result<TurnOutcome, AgentError> {
+        let outcome = self.runner.run_turn_with_images(prompt, images).await;
         self.drain_events();
         outcome
     }
@@ -3044,6 +3054,123 @@ async fn message_store_failures_map_to_typed_errors_and_finish_the_turn_as_error
 // ---------------------------------------------------------------------------
 // Thread-safety and trait-object checks
 // ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn image_attachments_are_persisted_after_the_text_part_and_reach_the_provider() {
+    let mut h = harness(Options::new(vec![Script::ok(vec![
+        text("It is red."),
+        done(),
+    ])]));
+    let images = vec![
+        ImageAttachment {
+            media_type: "image/png".to_owned(),
+            data: "iVBORw0KGgo=".to_owned(),
+            name: Some("red.png".to_owned()),
+        },
+        ImageAttachment {
+            media_type: "image/jpeg".to_owned(),
+            data: "/9j/4AAQ".to_owned(),
+            name: None,
+        },
+    ];
+
+    let outcome = h
+        .run_with_images("What colour is this?", images)
+        .await
+        .expect("turn completes");
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+    assert_eq!(outcome.final_text.as_deref(), Some("It is red."));
+
+    let messages = h.messages();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].role, Role::User);
+    assert_eq!(
+        messages[0].parts,
+        vec![
+            MessagePart::text("What colour is this?"),
+            MessagePart::image("image/png", "iVBORw0KGgo=", Some("red.png".to_owned())),
+            MessagePart::image("image/jpeg", "/9j/4AAQ", None),
+        ]
+    );
+    // The exact persisted user message (text followed by the two images) is
+    // what the provider request carries.
+    let requests = h.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].messages, vec![messages[0].clone()]);
+    assert!(errors(h.events()).is_empty());
+    assert_single_turn_finished(h.events(), 1, TurnStopReason::Completed);
+}
+
+#[tokio::test]
+async fn image_only_prompt_omits_the_text_part_and_still_runs_a_turn() {
+    let mut h = harness(Options::new(vec![Script::ok(vec![
+        text("A red square."),
+        done(),
+    ])]));
+    let image = ImageAttachment {
+        media_type: "image/png".to_owned(),
+        data: "iVBORw0KGgo=".to_owned(),
+        name: Some("red.png".to_owned()),
+    };
+
+    let outcome = h
+        .run_with_images("", vec![image])
+        .await
+        .expect("image-only turn completes");
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+    let messages = h.messages();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(
+        messages[0].parts,
+        vec![MessagePart::image(
+            "image/png",
+            "iVBORw0KGgo=",
+            Some("red.png".to_owned())
+        )]
+    );
+    assert_eq!(h.requests()[0].messages, vec![messages[0].clone()]);
+
+    // Text-only sends keep their single Text part (including the historical
+    // empty-string prompt behavior for direct runner callers).
+    let mut text_only = harness(Options::new(vec![Script::ok(vec![text("ok"), done()])]));
+    let outcome = text_only.run("hello").await.expect("text turn completes");
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+    assert_eq!(
+        text_only.messages()[0].parts,
+        vec![MessagePart::text("hello")]
+    );
+}
+
+#[tokio::test]
+async fn images_are_not_cache_breakpoints_but_preceding_text_is() {
+    let mut h = harness(
+        Options::new(vec![Script::ok(vec![text("ok"), done()])])
+            .with_model(model_with(true, false)),
+    );
+    let image = ImageAttachment {
+        media_type: "image/png".to_owned(),
+        data: "iVBORw0KGgo=".to_owned(),
+        name: None,
+    };
+
+    h.run_with_images("describe", vec![image])
+        .await
+        .expect("turn completes");
+    let requests = h.requests();
+    let user_message_id = h.messages()[0].id;
+    assert_eq!(
+        requests[0].prompt_cache_breakpoints,
+        vec![
+            opencode_core::provider::PromptCacheBreakpoint::SystemPrompt,
+            // Text is part 0, the image is part 1: the breakpoint stays on the
+            // text block and the image never receives cache_control.
+            opencode_core::provider::PromptCacheBreakpoint::Message {
+                message_id: user_message_id,
+                part_index: 0,
+            },
+        ]
+    );
+}
 
 #[test]
 fn agent_runner_and_config_are_send_and_sync() {

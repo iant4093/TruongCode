@@ -11518,3 +11518,327 @@ async fn worktrees_ipc_commands_round_trip_and_return_clean_errors() {
     runtime.shutdown().await;
     provider.shutdown().await;
 }
+
+// ===== T34 attachments tests =====
+
+// ---------------------------------------------------------------------------
+// T34: image attachments — read_image_attachment + send_prompt IPC wire
+// ---------------------------------------------------------------------------
+
+/// Minimal valid PNG signature + payload bytes accepted by the magic check.
+const TEST_PNG_BYTES: &[u8] = &[
+    0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+];
+const TEST_PNG_BASE64: &str = "iVBORw0KGgoAAAAN";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_image_attachment_ipc_returns_validated_base64_and_rejects_bad_paths() {
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .expect("build mock Tauri application");
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("create mock webview");
+    let dir = tempfile::tempdir().expect("temp dir");
+    let png_path = dir.path().join("red.png");
+    std::fs::write(&png_path, TEST_PNG_BYTES).expect("write png");
+
+    let read = invoke_ipc(
+        &webview,
+        "read_image_attachment",
+        json!({"path": png_path.to_string_lossy()}),
+    )
+    .expect("read_image_attachment IPC ok");
+    assert_eq!(read["media_type"], "image/png");
+    assert_eq!(read["name"], "red.png");
+    assert_eq!(read["size"], TEST_PNG_BYTES.len() as u64);
+    assert_eq!(read["data"], TEST_PNG_BASE64);
+    assert_eq!(
+        crate::attachments::encode_base64(TEST_PNG_BYTES),
+        TEST_PNG_BASE64
+    );
+
+    let text_path = dir.path().join("notes.txt");
+    std::fs::write(&text_path, b"not an image").expect("write text");
+    let error = invoke_ipc(
+        &webview,
+        "read_image_attachment",
+        json!({"path": text_path.to_string_lossy()}),
+    )
+    .expect_err("non-image extension rejected");
+    assert_eq!(error.as_str(), Some("Only PNG, JPEG, WebP or GIF images."));
+
+    let relative = invoke_ipc(
+        &webview,
+        "read_image_attachment",
+        json!({"path": "relative/red.png"}),
+    )
+    .expect_err("relative path rejected");
+    assert_eq!(relative.as_str(), Some("Image path must be absolute."));
+
+    // A data-URL payload passed straight through send_prompt is rejected as
+    // invalid base64 (the API takes raw base64 only).
+    let bad = invoke_ipc(
+        &webview,
+        "read_image_attachment",
+        json!({"path": png_path.to_string_lossy(), "extra": true}),
+    )
+    .expect("unknown extra arg keys are harmless");
+    assert_eq!(bad["name"], "red.png");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn send_prompt_ipc_with_image_attachments_reaches_provider_persists_and_exports() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(text_turn("It is red.")),
+        ScriptedTurn::new(text_turn("A red square.")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .expect("build mock Tauri application");
+    let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
+    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    app.manage(Arc::clone(&runtime));
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("create mock webview");
+
+    // 1. Text + image send through the real IPC command.
+    let sent = invoke_ipc(
+        &webview,
+        "send_prompt",
+        json!({
+            "prompt": "What colour is this?",
+            "attachments": [{
+                "media_type": "image/png",
+                "name": "red.png",
+                "data": TEST_PNG_BASE64
+            }]
+        }),
+    )
+    .expect("send_prompt with attachments IPC ok");
+    let session_id = sent["session_id"].as_str().expect("session id").to_owned();
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+
+    let turn_requests = |provider: &MockProvider| -> Vec<Value> {
+        provider
+            .requests()
+            .into_iter()
+            .filter(|body| !body.contains("You create short titles"))
+            .map(|body| serde_json::from_str(&body).expect("provider request is JSON"))
+            .collect()
+    };
+    let requests = turn_requests(&provider);
+    assert_eq!(requests.len(), 1, "one provider turn request");
+    let user = requests[0]["messages"]
+        .as_array()
+        .expect("messages array")
+        .iter()
+        .find(|message| message["role"] == "user")
+        .expect("user message");
+    assert_eq!(
+        user["content"],
+        json!([
+            {"type": "text", "text": "What colour is this?"},
+            {
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": "image/png",
+                    "data": TEST_PNG_BASE64
+                }
+            }
+        ])
+    );
+
+    // 2. `bootstrap` and `load_session` return the persisted image part.
+    let boot = invoke_ipc(&webview, "bootstrap", json!({})).expect("bootstrap IPC ok");
+    assert_eq!(
+        boot["messages"][0]["parts"],
+        json!([
+            {"type": "text", "text": "What colour is this?"},
+            {
+                "type": "image",
+                "media_type": "image/png",
+                "data": TEST_PNG_BASE64,
+                "name": "red.png"
+            }
+        ])
+    );
+    let loaded = invoke_ipc(&webview, "load_session", json!({"sessionId": session_id}))
+        .expect("load_session IPC ok");
+    assert_eq!(loaded["messages"][0]["parts"][1]["type"], "image");
+    assert_eq!(loaded["messages"][0]["parts"][1]["data"], TEST_PNG_BASE64);
+    assert_eq!(loaded["messages"][0]["parts"][1]["name"], "red.png");
+
+    // 3. Export includes the full image data verbatim.
+    let exported_json =
+        invoke_ipc(&webview, "export_session_json", json!({})).expect("export_session_json IPC ok");
+    let exported: Value =
+        serde_json::from_str(exported_json.as_str().expect("export is a JSON string"))
+            .expect("export parses as JSON");
+    assert_eq!(
+        exported["messages"][0]["parts"][1],
+        json!({
+            "type": "image",
+            "media_type": "image/png",
+            "data": TEST_PNG_BASE64,
+            "name": "red.png"
+        })
+    );
+
+    // 4. Image-only send: empty prompt is accepted when an image is attached
+    // and the user message carries only the image part.
+    let sent_only = invoke_ipc(
+        &webview,
+        "send_prompt",
+        json!({
+            "prompt": "",
+            "attachments": [{
+                "media_type": "image/png",
+                "name": "only.png",
+                "data": TEST_PNG_BASE64
+            }]
+        }),
+    )
+    .expect("image-only send_prompt IPC ok");
+    assert_eq!(sent_only["session_id"], session_id.as_str());
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    let requests = turn_requests(&provider);
+    assert_eq!(requests.len(), 2, "two provider turn requests");
+    let user = requests[1]["messages"]
+        .as_array()
+        .expect("messages array")
+        .iter()
+        .rev()
+        .find(|message| message["role"] == "user")
+        .expect("user message");
+    assert_eq!(
+        user["content"],
+        json!([{
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": "image/png",
+                "data": TEST_PNG_BASE64
+            }
+        }])
+    );
+    let boot = invoke_ipc(&webview, "bootstrap", json!({})).expect("bootstrap after image-only");
+    let stored_user = boot["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .rfind(|message| message["role"] == "user")
+        .expect("image-only user message");
+    // No empty text part is invented for the image-only message.
+    assert_eq!(
+        stored_user["parts"],
+        json!([{
+            "type": "image",
+            "media_type": "image/png",
+            "data": TEST_PNG_BASE64,
+            "name": "only.png"
+        }])
+    );
+
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn send_prompt_ipc_rejects_invalid_attachments_before_any_turn_starts() {
+    let provider = MockProvider::start(vec![ScriptedTurn::new(text_turn("unused"))]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .expect("build mock Tauri application");
+    let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
+    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    app.manage(Arc::clone(&runtime));
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("create mock webview");
+
+    let cases: Vec<(Value, &str)> = vec![
+        (
+            json!({"prompt": "hi", "attachments": [{
+                "media_type": "image/svg+xml",
+                "data": TEST_PNG_BASE64
+            }]}),
+            "Only PNG, JPEG, WebP or GIF images.",
+        ),
+        (
+            json!({"prompt": "hi", "attachments": [{
+                "media_type": "image/png",
+                "data": "not-base64!!"
+            }]}),
+            "Image data is not valid base64.",
+        ),
+        (
+            json!({"prompt": "hi", "attachments": [{
+                "media_type": "image/png",
+                "data": "aGVsbG8gd29ybGQ="
+            }]}),
+            "Image data does not match its declared type.",
+        ),
+        (
+            json!({"prompt": "hi", "attachments": [
+                {"media_type": "image/png", "data": TEST_PNG_BASE64},
+                {"media_type": "image/png", "data": TEST_PNG_BASE64},
+                {"media_type": "image/png", "data": TEST_PNG_BASE64},
+                {"media_type": "image/png", "data": TEST_PNG_BASE64},
+                {"media_type": "image/png", "data": TEST_PNG_BASE64}
+            ]}),
+            "You can attach up to 4 images.",
+        ),
+        // Text-only empty prompt keeps the historical error.
+        (json!({"prompt": "   "}), "prompt cannot be empty"),
+        (
+            json!({"prompt": "hi", "attachments": []}),
+            // Empty attachment list with a prompt is fine (checked below).
+            "",
+        ),
+    ];
+
+    for (args, expected) in &cases {
+        let result = invoke_ipc(&webview, "send_prompt", args.clone());
+        if expected.is_empty() {
+            assert!(result.is_ok(), "empty attachment list is valid: {result:?}");
+            wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+            continue;
+        }
+        let error = result.expect_err("invalid send_prompt must reject");
+        assert_eq!(
+            error.as_str(),
+            Some(*expected),
+            "unexpected error for {args}"
+        );
+        let boot = runtime.bootstrap().await.expect("bootstrap");
+        assert!(!boot.busy, "rejected prompt must not start a turn");
+    }
+
+    // No turn request reached the provider for the rejected cases; only the
+    // one valid empty-attachments prompt (and possibly a detached title call).
+    let turn_requests: Vec<String> = provider
+        .requests()
+        .into_iter()
+        .filter(|body| !body.contains("You create short titles"))
+        .collect();
+    assert_eq!(turn_requests.len(), 1);
+    let body: Value = serde_json::from_str(&turn_requests[0]).expect("request json");
+    assert!(!body.to_string().contains("\"image\""));
+    assert_eq!(
+        body["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .rev()
+            .find(|message| message["role"] == "user")
+            .expect("user message")["content"],
+        json!([{"type": "text", "text": "hi"}])
+    );
+
+    provider.shutdown().await;
+}

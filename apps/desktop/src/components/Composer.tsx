@@ -25,7 +25,13 @@ import {
   useRef,
   useState,
 } from 'react';
-import type { FormEvent, KeyboardEvent } from 'react';
+import type {
+  ChangeEvent,
+  ClipboardEvent as ReactClipboardEvent,
+  DragEvent as ReactDragEvent,
+  FormEvent,
+  KeyboardEvent,
+} from 'react';
 import {
   ArrowUp,
   Check,
@@ -39,17 +45,37 @@ import {
   Sparkles,
   Square,
   Terminal,
+  X,
 } from 'lucide-react';
 import {
+  pickImageFiles,
   pickWorkspaceFile,
+  readImageAttachment,
   workspaceRelativePath,
   type AgentMode,
   type ComposerCommand,
   type ComposerSkill,
   type ModelDto,
+  type ReadImageAttachment,
   type ReasoningEffort,
   type ReasoningVariant,
 } from '../contract';
+import {
+  IMAGE_ACCEPT,
+  IMAGE_ERRORS,
+  MAX_IMAGE_COUNT,
+  clipboardImageFiles,
+  droppedFiles,
+  formatImageSize,
+  removePendingImage,
+  resolveImageQueueAction,
+  stageImageFiles,
+  stageReadAttachments,
+  transferHasFiles,
+  uniqueErrors,
+  type PendingImage,
+  type StageResult,
+} from '../lib/attachments';
 import {
   COMPOSER_PLACEHOLDER,
   COMPOSER_QUEUE_PLACEHOLDER,
@@ -143,6 +169,8 @@ function ComposerImpl({
   showAgent = false,
   spellcheck = true,
   hiddenModelIds = [],
+  images,
+  onImagesChange,
 }: {
   value: string;
   onChange: (next: string) => void;
@@ -229,13 +257,25 @@ function ComposerImpl({
   spellcheck?: boolean;
   /** Model ids hidden in Settings → Models; filtered from the dropdown only. */
   hiddenModelIds?: readonly string[];
+  /** Staged image attachments for this session (in-memory only, T34). */
+  images: readonly PendingImage[];
+  /** Replace the staged image list (remove, picker, paste, drop, send-clear). */
+  onImagesChange: (next: PendingImage[]) => void;
 }) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const popupRef = useRef<HTMLDivElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
   const plusRef = useRef<HTMLButtonElement>(null);
   const [plusOpen, setPlusOpen] = useState(false);
-  const [attaching, setAttaching] = useState(false);
+  const [plusBusy, setPlusBusy] = useState<PlusMenuAction | null>(null);
+  const [dragActive, setDragActive] = useState(false);
+  const dragDepthRef = useRef(0);
+  const imageIdRef = useRef(0);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  // Latest staged images for async picker/reader callbacks (avoids stale
+  // closures when the user stages while a read is in flight).
+  const imagesRef = useRef(images);
+  imagesRef.current = images;
   const [agentOpen, setAgentOpen] = useState(false);
   const agentRef = useRef<HTMLDivElement>(null);
   const agentTriggerRef = useRef<HTMLButtonElement>(null);
@@ -259,7 +299,7 @@ function ComposerImpl({
     [models, hiddenModelIds],
   );
   const projectName = workspaceBasename(workspacePath);
-  const hasText = value.trim().length > 0;
+  const hasText = value.trim().length > 0 || images.length > 0;
   const queueFull = queuedCount >= MAX_QUEUE_ITEMS;
 
   // Close the compact agent menu on outside interaction; closing the pref
@@ -478,7 +518,7 @@ function ComposerImpl({
     });
   }
 
-  // --- "+" menu (T6.2): Commands / Context / Attach file -------------------
+  // --- "+" menu (T6.2 / T34): Commands / Context / Attach file / image -----
   function applyInsert(start: number, end: number, inserted: string, base: string = value) {
     const next = base.slice(0, start) + inserted + base.slice(end);
     const caretPos = start + inserted.length;
@@ -522,11 +562,15 @@ function ComposerImpl({
       applyInsert(start, end, `${spaceBefore(base, start)}@`, base);
       return;
     }
+    if (action === 'attach-image') {
+      void attachImage();
+      return;
+    }
     void attachFile();
   }
 
   async function attachFile() {
-    if (attaching) return;
+    if (plusBusy !== null) return;
     setPlusOpen(false);
     if (!isTauri()) {
       // Plain browser preview: no native picker; open the @ context menu instead.
@@ -534,7 +578,7 @@ function ComposerImpl({
       applyInsert(start, end, `${spaceBefore(base, start)}@`, base);
       return;
     }
-    setAttaching(true);
+    setPlusBusy('attach');
     try {
       const picked = await pickWorkspaceFile();
       if (picked === null || picked.trim().length === 0) return; // cancelled: no-op
@@ -544,9 +588,142 @@ function ComposerImpl({
     } catch (reason) {
       onAttachError(`Could not attach the file: ${describeError(reason)}`);
     } finally {
-      setAttaching(false);
+      setPlusBusy(null);
     }
   }
+
+  // --- T34: image staging (picker / paste / drop) ---------------------------
+  function nextImageId(): string {
+    imageIdRef.current += 1;
+    return `img-${Date.now().toString(36)}-${imageIdRef.current}`;
+  }
+
+  function applyImageResult(result: StageResult): void {
+    onImagesChange(result.images);
+    for (const error of result.errors) {
+      onAttachError(error);
+    }
+  }
+
+  /** Read browser `File`s (drop, paste, browser-preview picker) and stage them. */
+  async function addImageFiles(files: readonly File[]): Promise<void> {
+    if (files.length === 0 || locked) return;
+    try {
+      const result = await stageImageFiles(imagesRef.current, files, nextImageId);
+      applyImageResult(result);
+    } catch (reason) {
+      onAttachError(`Could not attach the image: ${describeError(reason)}`);
+    }
+  }
+
+  /** Native multi-select picker → `read_image_attachment` per path → stage. */
+  async function attachImage(): Promise<void> {
+    if (plusBusy !== null) return;
+    setPlusOpen(false);
+    if (!isTauri()) {
+      // Plain browser preview: use the hidden file input instead of the
+      // native dialog (works in Chrome/Firefox/Safari without Tauri).
+      fileInputRef.current?.click();
+      return;
+    }
+    setPlusBusy('attach-image');
+    try {
+      const paths = await pickImageFiles();
+      if (paths.length === 0) return; // cancelled: no-op
+      const read: ReadImageAttachment[] = [];
+      const readErrors: string[] = [];
+      for (const path of paths) {
+        try {
+          read.push(await readImageAttachment(path));
+        } catch (reason) {
+          readErrors.push(describeError(reason));
+        }
+      }
+      if (read.length > 0) {
+        const result = stageReadAttachments(imagesRef.current, read, nextImageId);
+        onImagesChange(result.images);
+        for (const error of uniqueErrors([...readErrors, ...result.errors])) {
+          onAttachError(error);
+        }
+      } else {
+        for (const error of uniqueErrors(readErrors)) {
+          onAttachError(error);
+        }
+      }
+    } catch (reason) {
+      onAttachError(`Could not attach the image: ${describeError(reason)}`);
+    } finally {
+      setPlusBusy(null);
+    }
+  }
+
+  function removeImage(id: string): void {
+    if (locked) return;
+    const next = removePendingImage(imagesRef.current, id);
+    if (next !== imagesRef.current) onImagesChange(next);
+  }
+
+  function handleBrowserFilePick(event: ChangeEvent<HTMLInputElement>): void {
+    const files = Array.from(event.currentTarget.files ?? []);
+    event.currentTarget.value = '';
+    void addImageFiles(files);
+  }
+
+  // Paste: only hijack the clipboard when it actually carries image files.
+  // Plain-text paste keeps its native behavior; a clipboard with both text and
+  // an image attaches the image (and suppresses the text paste).
+  function handleComposerPaste(event: ReactClipboardEvent<HTMLFormElement>): void {
+    if (locked) return;
+    const files = clipboardImageFiles(event.clipboardData);
+    if (files.length === 0) return;
+    event.preventDefault();
+    void addImageFiles(files);
+  }
+
+  // Drag/drop: only file drags are intercepted; text/URL drags keep native
+  // behavior. A depth counter keeps the drop highlight stable while the
+  // pointer crosses child elements.
+  function handleDragEnter(event: ReactDragEvent<HTMLFormElement>): void {
+    if (locked || !transferHasFiles(event.dataTransfer)) return;
+    event.preventDefault();
+    dragDepthRef.current += 1;
+    setDragActive(true);
+  }
+
+  function handleDragOver(event: ReactDragEvent<HTMLFormElement>): void {
+    if (locked || !transferHasFiles(event.dataTransfer)) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
+  }
+
+  function handleDragLeave(event: ReactDragEvent<HTMLFormElement>): void {
+    if (!transferHasFiles(event.dataTransfer)) return;
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) setDragActive(false);
+  }
+
+  function handleDrop(event: ReactDragEvent<HTMLFormElement>): void {
+    if (locked || !transferHasFiles(event.dataTransfer)) return;
+    event.preventDefault();
+    dragDepthRef.current = 0;
+    setDragActive(false);
+    void addImageFiles(droppedFiles(event.dataTransfer));
+  }
+
+  // A drop outside the composer must never leave the highlight stuck on.
+  useEffect(() => {
+    if (!dragActive) return;
+    const reset = () => {
+      dragDepthRef.current = 0;
+      setDragActive(false);
+    };
+    window.addEventListener('drop', reset);
+    window.addEventListener('dragend', reset);
+    return () => {
+      window.removeEventListener('drop', reset);
+      window.removeEventListener('dragend', reset);
+    };
+  }, [dragActive]);
 
   function closePlus(restoreFocus = true) {
     setPlusOpen(false);
@@ -708,11 +885,25 @@ function ComposerImpl({
       metaOrCtrl: event.metaKey || event.ctrlKey,
       busy,
       locked,
-      hasText: value.trim().length > 0,
+      hasText,
     });
     if (action === 'newline' || action === 'ignore') return;
     if (action === 'queue') {
       event.preventDefault();
+      // T23's queue is text-only. With images staged we never silently drop
+      // them into a text queue: while a turn is running, Enter/Alt+Enter/Queue
+      // are blocked with a short toast; Alt+Enter while idle sends directly
+      // (the queue drains immediately anyway, so this is the same outcome
+      // without losing the images).
+      if (images.length > 0) {
+        const mode = resolveImageQueueAction({ busy, locked, canSend });
+        if (mode === 'block') {
+          onAttachError(IMAGE_ERRORS.busy);
+        } else if (mode === 'send') {
+          onSend();
+        }
+        return;
+      }
       onQueue();
       return;
     }
@@ -799,7 +990,7 @@ function ComposerImpl({
       {plusOpen && plusRef.current && (
         <PlusMenu
           anchor={plusRef.current}
-          attaching={attaching}
+          attaching={plusBusy}
           onSelect={selectPlusAction}
           onClose={(restoreFocus) => closePlus(restoreFocus)}
         />
@@ -844,12 +1035,85 @@ function ComposerImpl({
           )}
         </div>
       )}
-      <form className="composer-card" onSubmit={handleSubmit} noValidate>
+      <form
+        className={`composer-card${dragActive ? ' is-drop-target' : ''}`}
+        onSubmit={handleSubmit}
+        onPaste={handleComposerPaste}
+        onDragEnter={handleDragEnter}
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={handleDrop}
+        noValidate
+        data-testid="composer-card"
+      >
+        <input
+          ref={fileInputRef}
+          className="sr-only"
+          type="file"
+          accept={IMAGE_ACCEPT}
+          multiple
+          tabIndex={-1}
+          aria-hidden="true"
+          onChange={handleBrowserFilePick}
+        />
+        {dragActive && (
+          <div className="composer-drop-hint" aria-hidden="true">
+            Drop images to attach
+          </div>
+        )}
+        {images.length > 0 && (
+          <div
+            className="composer-attachments"
+            role="group"
+            aria-label={`Attached images (${images.length} of ${MAX_IMAGE_COUNT})`}
+            data-testid="composer-attachments"
+          >
+            {images.map((image) => (
+              <div className="composer-attachment" key={image.id} data-testid="composer-attachment">
+                <img
+                  className="composer-attachment-thumb"
+                  src={image.previewUrl}
+                  alt={image.name}
+                  draggable={false}
+                />
+                <span className="composer-attachment-meta">
+                  <span className="composer-attachment-name" title={image.name}>
+                    {image.name}
+                  </span>
+                  <span className="composer-attachment-size">{formatImageSize(image.size)}</span>
+                </span>
+                <button
+                  type="button"
+                  className="composer-attachment-remove"
+                  aria-label={`Remove ${image.name}`}
+                  title="Remove image"
+                  disabled={locked}
+                  onClick={() => removeImage(image.id)}
+                >
+                  <X size={12} strokeWidth={2} aria-hidden="true" />
+                </button>
+              </div>
+            ))}
+            <span
+              className="composer-attachments-count"
+              aria-hidden="true"
+              data-testid="composer-attachments-count"
+            >
+              {images.length}/{MAX_IMAGE_COUNT}
+            </span>
+          </div>
+        )}
         <textarea
           ref={textareaRef}
           className="composer-input"
           rows={1}
-          placeholder={busy ? COMPOSER_QUEUE_PLACEHOLDER : COMPOSER_PLACEHOLDER}
+          placeholder={
+            busy
+              ? images.length > 0
+                ? IMAGE_ERRORS.busy.replace(/\.$/, '…')
+                : COMPOSER_QUEUE_PLACEHOLDER
+              : COMPOSER_PLACEHOLDER
+          }
           aria-label="Prompt"
           aria-autocomplete="list"
           aria-expanded={popupOpen}
@@ -886,8 +1150,8 @@ function ComposerImpl({
               aria-haspopup="menu"
               aria-expanded={plusOpen}
               aria-controls={plusOpen ? PLUS_MENU_ID : undefined}
-              title="Add commands, context or a workspace file"
-              disabled={locked || attaching}
+              title="Add commands, context, a file or images"
+              disabled={locked || plusBusy !== null}
               onClick={() => {
                 if (plusOpen) {
                   closePlus();
@@ -897,7 +1161,11 @@ function ComposerImpl({
                 }
               }}
             >
-              {attaching ? <Spinner size={13} /> : <Plus size={16} strokeWidth={1.8} aria-hidden="true" />}
+              {plusBusy !== null ? (
+                <Spinner size={13} />
+              ) : (
+                <Plus size={16} strokeWidth={1.8} aria-hidden="true" />
+              )}
             </button>
             <button
               type="button"
@@ -1026,6 +1294,8 @@ function ComposerImpl({
                   title={
                     queueFull
                       ? `Queue is full (${MAX_QUEUE_ITEMS})`
+                      : images.length > 0
+                        ? IMAGE_ERRORS.busy
                       : 'Queue follow-up · Enter'
                   }
                 >

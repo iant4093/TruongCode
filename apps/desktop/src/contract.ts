@@ -94,6 +94,13 @@ export type MessagePart =
       is_error: boolean;
       truncated: boolean;
     }
+  | {
+      /** User-supplied image attachment (raw base64 + MIME, filename hint). */
+      type: 'image';
+      media_type: string;
+      data: string;
+      name?: string;
+    }
   | { type: 'compaction'; summary: string; compacted_up_to_message_id: string }
   | {
       type: 'step_meta';
@@ -104,6 +111,30 @@ export type MessagePart =
       cache_write_tokens: number;
       cost_usd: number;
     };
+
+/**
+ * One image attachment sent with `send_prompt` (T34). `data` is raw base64
+ * without a `data:` URL prefix; `name` is a display filename hint, never a
+ * path. Kept separate from the DOM `File` so staging helpers stay pure.
+ */
+export interface ImageAttachmentInput {
+  media_type: string;
+  name?: string | null;
+  data: string;
+}
+
+/**
+ * Result of `read_image_attachment` for a dialog-selected image file: already
+ * validated by the host (type, signature, regular file, size cap) and ready to
+ * stage in the composer.
+ */
+export interface ReadImageAttachment {
+  media_type: string;
+  name: string;
+  data: string;
+  /** Raw decoded byte count. */
+  size: number;
+}
 
 // ---------------------------------------------------------------------------
 // DTOs returned by the desktop host (`src-tauri/src/dto.rs`)
@@ -624,9 +655,20 @@ export function bootstrap(): Promise<WorkspaceSnapshot> {
   return invoke<WorkspaceSnapshot>('bootstrap');
 }
 
-/** Start a turn. Refused with a clean error while another turn is running. */
-export function sendPrompt(prompt: string): Promise<SendPromptResult> {
-  return invoke<SendPromptResult>('send_prompt', { prompt });
+/**
+ * Start a turn. Refused with a clean error while another turn is running.
+ *
+ * `attachments` is optional and omitted from the invoke payload when absent or
+ * empty, so existing text-only callers send the exact same `{ prompt }` shape.
+ */
+export function sendPrompt(
+  prompt: string,
+  attachments?: readonly ImageAttachmentInput[],
+): Promise<SendPromptResult> {
+  return invoke<SendPromptResult>(
+    'send_prompt',
+    attachments && attachments.length > 0 ? { prompt, attachments } : { prompt },
+  );
 }
 
 /** Cancel the active turn. Resolves to false when no turn was running. */
@@ -1196,6 +1238,49 @@ export async function pickWorkspaceFile(): Promise<string | null> {
   } catch {
     return null;
   }
+}
+
+/**
+ * Native multi-select image picker for the composer's `+` → `Attach image…`
+ * action (T34). Uses `tauri-plugin-dialog` `open` with image filters and the
+ * existing `dialog:allow-open` capability. Resolves to the chosen absolute
+ * paths, or `[]` when the user cancels or outside Tauri (plain browser preview
+ * falls back to the composer's hidden `<input type="file">`).
+ */
+export async function pickImageFiles(): Promise<string[]> {
+  if (!isTauri()) {
+    return [];
+  }
+  try {
+    const { open } = await import('@tauri-apps/plugin-dialog');
+    const selected: unknown = await open({
+      directory: false,
+      multiple: true,
+      title: 'Attach images',
+      filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif'] }],
+    });
+    if (typeof selected === 'string') {
+      return selected.trim().length > 0 ? [selected] : [];
+    }
+    if (Array.isArray(selected)) {
+      return selected.filter(
+        (path): path is string => typeof path === 'string' && path.trim().length > 0,
+      );
+    }
+    return [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Read one dialog-selected image file into validated base64 for composer
+ * staging. The host rejects non-image paths, relative paths, unreadable or
+ * oversized files and content that does not match its extension; errors are
+ * clean strings safe to toast. Local Tauri command only (not exposed remotely).
+ */
+export function readImageAttachment(path: string): Promise<ReadImageAttachment> {
+  return invoke<ReadImageAttachment>('read_image_attachment', { path });
 }
 
 /**

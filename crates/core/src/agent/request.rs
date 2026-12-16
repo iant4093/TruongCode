@@ -295,4 +295,14 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn images_are_not_cacheable_but_text_before_them_is() {
+        let image = MessagePart::image("image/png", "iVBORw0KGgo=", Some("red.png".to_owned()));
+        let with_text = vec![MessagePart::text("describe"), image.clone()];
+        assert_eq!(last_cacheable_part_index(&with_text), Some(0));
+        // An image-only user message contributes no cache breakpoint and is
+        // skipped in favour of older messages with cacheable parts.
+        assert_eq!(last_cacheable_part_index(&[image]), None);
+    }
 }

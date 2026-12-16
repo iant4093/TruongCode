@@ -28,6 +28,7 @@ import {
   SESSION_ID,
   assistantMessage,
   compactionPart,
+  imagePart,
   reasoningPart,
   stepMetaPart,
   textPart,
@@ -211,6 +212,79 @@ describe('buildTurnsFromMessages', () => {
     expect(turn.id).toBe(`turn-${MESSAGE_ID}`);
     expect(turn.tools).toHaveLength(1);
     expect(turn.steps).toBe(1);
+  });
+
+  it('maps persisted user image parts into the turn request and keeps images out of copy text', () => {
+    const messages = [
+      {
+        ...userMessage('u1', 'What colour is this?'),
+        parts: [
+          textPart('What colour is this?'),
+          imagePart('image/png', 'iVBORw0KGgo=', 'red.png'),
+          imagePart('image/jpeg', '/9j/4AAQ'),
+        ],
+      },
+      assistantMessage(MESSAGE_ID, [
+        textPart('It is red.'),
+        // A stray assistant image part is ignored rather than rendered.
+        imagePart('image/png', 'iVBORw0KGgo=', 'ignored.png'),
+      ]),
+    ];
+    const [turn] = buildTurnsFromMessages(messages);
+    expect(turn.id).toBe('turn-u1');
+    expect(turn.request).toEqual({
+      id: 'u1',
+      text: 'What colour is this?',
+      createdAt: NOW,
+      images: [
+        { media_type: 'image/png', data: 'iVBORw0KGgo=', name: 'red.png' },
+        { media_type: 'image/jpeg', data: '/9j/4AAQ' },
+      ],
+    });
+    expect(turn.blocks.map((block) => block.kind)).toEqual(['text']);
+    // Copy message / Copy response only ever copies text, never base64.
+    expect(turnCopyText(turn)).toBe('It is red.');
+  });
+
+  it('starts a turn for an image-only user message with empty text and the image parts', () => {
+    const messages = [
+      {
+        ...userMessage('u1', ''),
+        parts: [imagePart('image/png', 'iVBORw0KGgo=', 'red.png')],
+      },
+      assistantMessage(MESSAGE_ID, [textPart('A red square.')]),
+    ];
+    const [turn] = buildTurnsFromMessages(messages);
+    expect(turn.id).toBe('turn-u1');
+    expect(turn.request).toEqual({
+      id: 'u1',
+      text: '',
+      createdAt: NOW,
+      images: [{ media_type: 'image/png', data: 'iVBORw0KGgo=', name: 'red.png' }],
+    });
+    expect(turn.blocks.map((block) => block.kind)).toEqual(['text']);
+    expect(turnCopyText(turn)).toBe('A red square.');
+  });
+
+  it('keeps the text-only request shape free of an images field', () => {
+    const [turn] = buildTurnsFromMessages([userMessage('u1', 'Plain text')]);
+    expect(turn.request).toEqual({ id: 'u1', text: 'Plain text', createdAt: NOW });
+    expect(turn.request !== null && 'images' in turn.request).toBe(false);
+  });
+
+  it('ignores malformed image parts (missing data or media type)', () => {
+    const messages = [
+      {
+        ...userMessage('u1', 'Still text'),
+        parts: [
+          textPart('Still text'),
+          { type: 'image', media_type: '', data: 'iVBORw0KGgo=' } as never,
+          { type: 'image', media_type: 'image/png', data: '' } as never,
+        ],
+      },
+    ];
+    const [turn] = buildTurnsFromMessages(messages);
+    expect(turn.request).toEqual({ id: 'u1', text: 'Still text', createdAt: NOW });
   });
 
   it('merges live-only diff text and measured duration across a resync', () => {

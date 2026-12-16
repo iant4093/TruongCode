@@ -45,7 +45,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
-use opencode_core::agent::AgentRunner;
+use opencode_core::agent::{AgentRunner, ImageAttachment};
 use opencode_core::message::{Message, MessagePart};
 use opencode_core::mode::AgentMode;
 use opencode_core::permission::engine::PermissionMode;
@@ -67,6 +67,7 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+use crate::attachments::{validate_attachments, AttachmentInput};
 use crate::bridge::{
     spawn_event_bridge, BridgeHandle, EventSink, PendingPermissions, PermissionCaptureSink,
 };
@@ -299,6 +300,22 @@ impl AppRuntime {
     /// this returns as soon as the prompt is accepted. A second prompt while
     /// `busy` is refused with a clear error.
     pub async fn send_prompt(&self, prompt: &str) -> Result<SendPromptResult, String> {
+        self.send_prompt_with_attachments(prompt, &[]).await
+    }
+
+    /// Start a turn for `prompt` with optional image attachments.
+    ///
+    /// `attachments` are re-validated here (never trusting the WebView):
+    /// allowed MIME types, strict base64, per-image and total size caps,
+    /// signature/MIME agreement and the display-name sanitizer all live in
+    /// [`crate::attachments`]. An empty prompt is accepted only when at least
+    /// one valid image is present; a text-only call with an empty prompt keeps
+    /// the existing `prompt cannot be empty` error.
+    pub async fn send_prompt_with_attachments(
+        &self,
+        prompt: &str,
+        attachments: &[AttachmentInput],
+    ) -> Result<SendPromptResult, String> {
         let mut state = self.inner.lock().await;
         if state.retired {
             return Err("the TruongCode runtime has been shut down".to_owned());
@@ -316,7 +333,8 @@ impl AppRuntime {
             Some(runtime) => Arc::clone(runtime),
             None => return Err(state.unavailable_error()),
         };
-        if prompt.trim().is_empty() {
+        let images: Vec<ImageAttachment> = validate_attachments(attachments)?;
+        if prompt.trim().is_empty() && images.is_empty() {
             return Err("prompt cannot be empty".to_owned());
         }
 
@@ -359,7 +377,7 @@ impl AppRuntime {
         let turn_prompt = prompt.to_owned();
         let handle = tokio::spawn(async move {
             // The runner emits `Error`/`TurnFinished` itself on every path.
-            if let Err(error) = turn_runner.run_turn(&turn_prompt).await {
+            if let Err(error) = turn_runner.run_turn_with_images(&turn_prompt, images).await {
                 tracing::warn!(%error, "desktop agent turn failed");
             }
             let mut state = inner.lock().await;

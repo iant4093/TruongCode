@@ -587,6 +587,7 @@ mod tests {
                 MessagePart::reasoning("thinking", Some("sig".to_owned())),
                 MessagePart::tool_call("call_1", "read", json!({"path": "a.txt"})),
                 MessagePart::tool_result("call_1", "read", "contents", false, false),
+                MessagePart::image("image/png", "iVBORw0KGgo=", Some("red.png".to_owned())),
                 MessagePart::compaction("summary", session_id),
                 MessagePart::step_meta("test-model", 10, 5, 0, 0, 0.25),
             ],
@@ -604,9 +605,20 @@ mod tests {
         assert_eq!(value["parts"][2]["call_id"], "call_1");
         assert_eq!(value["parts"][3]["type"], "tool_result");
         assert_eq!(value["parts"][3]["is_error"], false);
-        assert_eq!(value["parts"][4]["type"], "compaction");
-        assert_eq!(value["parts"][5]["type"], "step_meta");
-        assert_eq!(value["parts"][5]["cost_usd"], 0.25);
+        // Image parts are preserved verbatim in the transcript DTO (base64 +
+        // display name) so `load_session` can re-render thumbnails.
+        assert_eq!(
+            value["parts"][4],
+            json!({
+                "type": "image",
+                "media_type": "image/png",
+                "data": "iVBORw0KGgo=",
+                "name": "red.png"
+            })
+        );
+        assert_eq!(value["parts"][5]["type"], "compaction");
+        assert_eq!(value["parts"][6]["type"], "step_meta");
+        assert_eq!(value["parts"][6]["cost_usd"], 0.25);
 
         let round_trip: MessageDto =
             serde_json::from_value(value).expect("deserialize message dto");

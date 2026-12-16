@@ -294,7 +294,30 @@ async fn summarize(
     session_id: Uuid,
     cancel: &CancellationToken,
 ) -> SummarizerStop {
-    let mut messages = view.to_vec();
+    // Summarizers may be text-only (the cheap explore model). Never send raw
+    // image bytes to them: replace every Image part with a short text note so
+    // the summary records that an image was shared without requiring vision.
+    let mut messages: Vec<Message> = view
+        .iter()
+        .cloned()
+        .map(|mut message| {
+            for part in &mut message.parts {
+                let label = match part {
+                    MessagePart::Image { name, .. } => Some(match name.as_deref() {
+                        Some(name) if !name.trim().is_empty() => {
+                            format!("[image attachment: {}]", name.trim())
+                        }
+                        _ => "[image attachment]".to_owned(),
+                    }),
+                    _ => None,
+                };
+                if let Some(label) = label {
+                    *part = MessagePart::text(label);
+                }
+            }
+            message
+        })
+        .collect();
     messages.push(Message::text(
         session_id,
         Role::User,
