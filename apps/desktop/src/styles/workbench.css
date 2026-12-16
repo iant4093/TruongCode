@@ -2397,6 +2397,13 @@ html[data-reduce-motion='true'] .tool-result-image-loading {
   line-height: 1.35;
 }
 
+/* T91: queued custom-command overrides stay visible before the item drains. */
+.followup-queue-override {
+  color: var(--text-muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
 .followup-queue-row-actions {
   display: flex;
   align-items: center;
@@ -20586,6 +20593,59 @@ html[data-resolved-scheme='light'] .topbar-action-sep {
   line-height: 1.45;
 }
 
+/* T91 — custom command execution fields (Agent / Model / Run as subtask) */
+.commands-exec-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0 12px;
+  align-items: start;
+}
+
+.commands-select {
+  width: 100%;
+  min-width: 0;
+  text-overflow: ellipsis;
+}
+
+.commands-checkbox-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0 0 10px;
+  padding: 9px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--surface-stage);
+  cursor: pointer;
+}
+
+.commands-checkbox-row:hover {
+  border-color: var(--border-strong);
+}
+
+.commands-checkbox-row input[type='checkbox'] {
+  margin: 2px 0 0;
+  flex: none;
+  accent-color: var(--text-primary);
+}
+
+.commands-checkbox-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.commands-checkbox-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.commands-checkbox-row .commands-hint {
+  margin-top: 0;
+}
+
 .commands-extra-note,
 .commands-file-note {
   margin: 2px 0 6px;
@@ -20606,6 +20666,15 @@ html[data-resolved-scheme='light'] .topbar-action-sep {
 
 .commands-dialog-actions {
   align-items: center;
+  /* T91: the added Agent/Model/subtask fields made the dialog taller than a
+     920px-tall window; keep the Save/Cancel row reachable while scrolling. */
+  position: sticky;
+  bottom: -20px;
+  z-index: 2;
+  margin-top: 4px;
+  padding: 10px 0 2px;
+  background: var(--surface-card);
+  box-shadow: 0 -10px 14px -10px rgba(0, 0, 0, 0.45);
 }
 
 .commands-shortcut-hint {
@@ -20616,6 +20685,10 @@ html[data-resolved-scheme='light'] .topbar-action-sep {
 @media (max-width: 720px) {
   .commands-shortcut-hint {
     display: none;
+  }
+
+  .commands-exec-grid {
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .commands-row-actions {

@@ -641,6 +641,16 @@ export interface ComposerCommand {
   hint: string | null;
   /** Prompt template body for custom commands; null for built-ins. */
   template: string | null;
+  /**
+   * T91: optional `agent` frontmatter value carried for the send/queue/steer
+   * boundary (`build`/`plan`, a custom primary, or a subagent with `subtask`).
+   * Optional for tolerant consumption of older/partial menus.
+   */
+  agent?: string | null;
+  /** T91: optional catalog `model` frontmatter value. */
+  model?: string | null;
+  /** T91: `subtask` frontmatter boolean (run the expanded prompt as a child task). */
+  subtask?: boolean;
   /** True for built-in commands, false for workspace command templates. */
   builtin: boolean;
   /**
@@ -1015,10 +1025,16 @@ export function bootstrap(): Promise<WorkspaceSnapshot> {
 export function sendPrompt(
   prompt: string,
   attachments?: readonly ImageAttachmentInput[],
+  overrides?: CommandOverrides | null,
 ): Promise<SendPromptResult> {
+  const payload: Record<string, unknown> = { prompt };
+  if (attachments && attachments.length > 0) payload.attachments = attachments;
+  // T91: only a typed custom command with execution frontmatter adds the
+  // optional override; every ordinary send keeps the exact historical payload.
+  if (overrides !== undefined && overrides !== null) payload.overrides = overrides;
   return invoke<SendPromptResult>(
     'send_prompt',
-    attachments && attachments.length > 0 ? { prompt, attachments } : { prompt },
+    payload,
   );
 }
 
@@ -1031,8 +1047,14 @@ export function sendPrompt(
 export function sendPromptToSession(
   sessionId: string,
   prompt: string,
+  overrides?: CommandOverrides | null,
 ): Promise<SendPromptResult> {
-  return invoke<SendPromptResult>('send_prompt_to_session', { sessionId, prompt });
+  return invoke<SendPromptResult>(
+    'send_prompt_to_session',
+    overrides === undefined || overrides === null
+      ? { sessionId, prompt }
+      : { sessionId, prompt, overrides },
+  );
 }
 
 /**
@@ -1464,6 +1486,12 @@ export interface CustomCommandSetting {
   description: string | null;
   /** Optional `argument-hint` frontmatter value. */
   argument_hint: string | null;
+  /** T91: optional `agent` frontmatter value (null/absent = session agent). */
+  agent?: string | null;
+  /** T91: optional catalog `model` frontmatter value (null/absent = session model). */
+  model?: string | null;
+  /** T91: `subtask` frontmatter boolean (run as a child task). */
+  subtask?: boolean;
   /** Prompt template body (Markdown; may contain `$ARGUMENTS` / `$1..$N`). */
   template: string;
   /** `project` (`.opencode/commands`) or `global` (`commands`) layer. */
@@ -1474,8 +1502,29 @@ export interface CustomCommandSetting {
   overrides_global: boolean;
   /** True for a global command hidden by a same-named project command. */
   shadowed: boolean;
-  /** Names of unknown frontmatter keys preserved verbatim when editing. */
+  /**
+   * Names of unknown frontmatter keys preserved verbatim when editing.
+   * `agent`, `model` and `subtask` are managed execution fields (T91) and
+   * never appear here.
+   */
   extra_fields: string[];
+}
+
+/**
+ * T91: per-invocation overrides expanded from a typed custom command's
+ * frontmatter. Sent with `send_prompt` / `send_prompt_to_session` and stored on
+ * queued follow-ups, so they apply to that invocation only — the session's
+ * saved agent, model and mode stay untouched.
+ */
+export interface CommandOverrides {
+  /** `build`, `plan`, `explore`, `general` or a loaded custom agent name. */
+  agent: string | null;
+  /** Catalog model id for this turn / child task. */
+  model: string | null;
+  /** Run the expanded template as a real child task instead of a main turn. */
+  subtask: boolean;
+  /** Optional child-session title (the command description) for subtasks. */
+  title?: string | null;
 }
 
 /** T79: editor input for `save_custom_command`. */
@@ -1486,6 +1535,12 @@ export interface CustomCommandInput {
   description: string;
   /** Optional one-line argument hint (≤120 characters); blank/omitted = none. */
   argument_hint?: string | null;
+  /** T91: optional `agent`; blank/null = the session's current agent. */
+  agent?: string | null;
+  /** T91: optional catalog `model`; blank/null = the session's current model. */
+  model?: string | null;
+  /** T91: run the expanded template as a child task (`subtask: true`). */
+  subtask?: boolean;
   /** Required prompt template body (≤16 KiB). */
   body: string;
   /** `project` or `global`. */

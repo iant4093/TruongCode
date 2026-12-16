@@ -158,6 +158,19 @@ pub struct CommandRow {
     pub shadowed: bool,
     /// True when this project command overrides a same-named global command.
     pub overrides_global: bool,
+    /// T91: optional `agent` frontmatter value (desktop execution).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// T91: optional `model` frontmatter value (desktop execution).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// T91: `subtask` frontmatter boolean (omitted when false).
+    #[serde(skip_serializing_if = "is_false")]
+    pub subtask: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// JSON/human payload of `commands list`.
@@ -183,6 +196,9 @@ pub fn commands_list(paths: &ConfigPaths) -> Result<CommandsList, ConfigError> {
             template: None,
             shadowed: false,
             overrides_global: false,
+            agent: None,
+            model: None,
+            subtask: false,
         })
         .collect();
     for entry in &loaded.entries {
@@ -196,6 +212,9 @@ pub fn commands_list(paths: &ConfigPaths) -> Result<CommandsList, ConfigError> {
             template: Some(definition.body.clone()),
             shadowed: entry.shadowed,
             overrides_global: entry.overrides_global,
+            agent: definition.agent.clone(),
+            model: definition.model.clone(),
+            subtask: definition.subtask,
         });
     }
     Ok(CommandsList {

@@ -49,7 +49,8 @@ use opencode_core::agent::{AgentRunner, ImageAttachment};
 use opencode_core::background_shells::{
     BackgroundCompletionEvent, BackgroundShells, BACKGROUND_RESUME_DEBOUNCE,
 };
-use opencode_core::message::{Message, MessagePart};
+use opencode_core::event::TurnStopReason;
+use opencode_core::message::{Message, MessagePart, Role};
 use opencode_core::mode::AgentMode;
 use opencode_core::model::ModelSpec;
 use opencode_core::permission::engine::PermissionMode;
@@ -62,9 +63,10 @@ use opencode_core::{normalize_path, FileTracker, SnapshotManager};
 use opencode_integrations::config::{
     catalog_for, delete_custom_agent as delete_custom_agent_file,
     delete_custom_skill as delete_custom_skill_file, load_config, load_custom_agent_manager,
-    load_custom_commands, load_custom_skill_manager, load_model_catalog, load_opencode_mcp_import,
-    save_custom_agent as save_custom_agent_file, save_custom_command as save_custom_command_file,
-    save_custom_skill as save_custom_skill_file, ConfigError, ConfigPaths, ConfigScope,
+    load_custom_agents, load_custom_commands, load_custom_skill_manager, load_model_catalog,
+    load_opencode_mcp_import, save_custom_agent as save_custom_agent_file,
+    save_custom_command as save_custom_command_file, save_custom_skill as save_custom_skill_file,
+    validate_command_agent, validate_command_model, ConfigError, ConfigPaths, ConfigScope,
     CustomAgentDefinition, CustomAgentInput, CustomAgentToolPolicy, CustomCommandInput,
     CustomSkillInput,
 };
@@ -91,7 +93,7 @@ use crate::bridge::{
     spawn_event_bridge, BridgeHandle, EventSink, PendingPermissions, PermissionCaptureSink,
 };
 use crate::dto::{
-    project_name, reasoning_variants, ComposerCommand, ComposerMcpPrompt,
+    project_name, reasoning_variants, CommandOverridesDto, ComposerCommand, ComposerMcpPrompt,
     ComposerMcpPromptArgument, ComposerMenu, ComposerSkill, CustomAgentInputDto,
     CustomAgentSettingDto, CustomCommandInputDto, CustomSkillInputDto, HomeOverview,
     HomeSessionDto, McpAuthStatusDto, McpImportApplyResult, McpImportPreview, McpPromptMessageDto,
@@ -769,6 +771,67 @@ fn command_scope(scope: &str) -> Result<ConfigScope, String> {
     }
 }
 
+/// T91: resolve a custom command's `agent` / `model` against the live
+/// workspace configuration at save time. Format/caps are enforced by the
+/// integrations manager; this adds the catalog and loaded-custom-agent checks
+/// with user-facing messages. A subagent-only agent (`explore`, `general`, or
+/// a `mode: subagent` custom definition) is valid only with `subtask: true`;
+/// `plan` is a main-turn-only read-only mode.
+fn validate_command_references(
+    runtime: &Runtime,
+    agent: Option<&str>,
+    model: Option<&str>,
+    subtask: bool,
+) -> Result<(), String> {
+    if let Some(model) = model {
+        if runtime.loaded.catalog.model(model).is_none() {
+            return Err(format!(
+                "Model `{model}` is not in the model catalog. Choose a catalog model or Session model."
+            ));
+        }
+    }
+    let Some(agent) = agent else {
+        return Ok(());
+    };
+    match agent {
+        "build" => Ok(()),
+        "plan" => {
+            if subtask {
+                return Err(
+                    "Agent `plan` cannot run as a subtask. Use `explore` for a read-only child or a custom agent, or turn off Run as subtask."
+                        .to_owned(),
+                );
+            }
+            Ok(())
+        }
+        "explore" | "general" => {
+            if !subtask {
+                return Err(format!(
+                    "Agent `{agent}` is a subagent-only agent and can only run with Run as subtask turned on. Choose `build`, `plan`, or a custom primary agent."
+                ));
+            }
+            Ok(())
+        }
+        name => {
+            // Read the custom agents live so an agent saved in Settings →
+            // Agents a moment ago is recognized even before a runtime rebuild.
+            let loaded = load_custom_agents(&runtime.loaded.paths)
+                .map_err(|error| format!("Agent `{name}` could not be verified: {error}"))?;
+            let Some(definition) = loaded.agents.get(name) else {
+                return Err(format!(
+                    "Agent `{name}` is not loaded. Choose `build`, `plan`, a loaded custom agent, or `explore`/`general` with Run as subtask."
+                ));
+            };
+            if !subtask && !definition.mode.is_primary_selectable() {
+                return Err(format!(
+                    "Agent `{name}` is a subagent-only agent and can only run with Run as subtask turned on. Choose `build`, `plan`, or a custom primary agent."
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
 /// T65: the custom **primary** agents offered by the composer picker / `@`
 /// menu / Settings, sorted by name. Build is implicit and never listed; an
 /// empty list means the picker and `⌘.` cycle are hidden/no-ops.
@@ -819,6 +882,200 @@ fn persisted_agent(runtime: &Runtime, session: &SessionRecord) -> String {
     }
 }
 
+/// T91: normalized per-invocation overrides expanded from a typed custom
+/// command's frontmatter. They apply to one turn / child task only; the
+/// session's saved agent, model and mode are never mutated.
+#[derive(Debug, Clone, Default)]
+struct CommandOverrides {
+    /// Explicit `agent` (`build`, `plan`, `explore`, `general` or a custom name).
+    agent: Option<String>,
+    /// Explicit catalog `model` id.
+    model: Option<String>,
+    /// Run the expanded template as a child task rather than a main turn.
+    subtask: bool,
+    /// Optional child-session title (the command description).
+    title: Option<String>,
+}
+
+/// T91: trim and format-validate the wire overrides. Catalog and agent-name
+/// resolution happens against the fresh turn runtime (so a just-saved custom
+/// agent is recognized). Blank values mean "not set".
+fn normalize_command_overrides(
+    overrides: Option<CommandOverridesDto>,
+) -> Result<CommandOverrides, String> {
+    let Some(raw) = overrides else {
+        return Ok(CommandOverrides::default());
+    };
+    let clean = |value: Option<String>| -> Option<String> {
+        value
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    };
+    let agent = clean(raw.agent);
+    if let Some(agent) = &agent {
+        validate_command_agent(agent).map_err(|error| format!("Invalid command agent: {error}"))?;
+    }
+    let model = clean(raw.model);
+    if let Some(model) = &model {
+        validate_command_model(model).map_err(|error| format!("Invalid command model: {error}"))?;
+    }
+    let title = clean(raw.title)
+        .map(|title| {
+            let mut trimmed: String = title.chars().take(120).collect();
+            while trimmed.ends_with(char::is_whitespace) {
+                trimmed.pop();
+            }
+            trimmed
+        })
+        .filter(|title| !title.is_empty());
+    Ok(CommandOverrides {
+        agent,
+        model,
+        subtask: raw.subtask,
+        title,
+    })
+}
+
+/// T91: validate/resolve a command `agent` against the fresh turn runtime's
+/// loaded custom agents. Returns the runner agent id and an optional read-only
+/// Plan mode override.
+///
+/// * `None` — no override: the session's current primary agent.
+/// * `build` — the built-in Build agent for this invocation.
+/// * `plan` — read-only Plan mode with the built-in Build agent for this
+///   invocation (main turn only; the session's mode is untouched).
+/// * `explore` / `general` — subagent-only: valid only with `subtask: true`.
+/// * a custom agent — must be loaded (and primary-selectable unless
+///   `subtask: true`; subagent-only definitions are refused for main turns).
+fn resolve_command_agent(
+    runtime: &Runtime,
+    overrides: &CommandOverrides,
+) -> Result<(Option<String>, Option<AgentMode>), String> {
+    let Some(agent) = overrides.agent.as_deref() else {
+        return Ok((None, None));
+    };
+    match agent {
+        "build" => Ok((Some(DEFAULT_AGENT_ID.to_owned()), None)),
+        "plan" => {
+            if overrides.subtask {
+                return Err(
+                    "Agent `plan` cannot run as a subtask. Use `explore` for a read-only child or a custom agent, or turn off Run as subtask."
+                        .to_owned(),
+                );
+            }
+            Ok((Some(DEFAULT_AGENT_ID.to_owned()), Some(AgentMode::Plan)))
+        }
+        "explore" | "general" => {
+            if !overrides.subtask {
+                return Err(format!(
+                    "Agent `{agent}` is a subagent-only agent and can't run the main turn. Turn on “Run as subtask” in the command settings, or choose `build`, `plan` or a custom primary agent."
+                ));
+            }
+            Ok((Some(agent.to_owned()), None))
+        }
+        name => {
+            let Some(custom) = runtime
+                .custom_agents
+                .iter()
+                .find(|custom| custom.definition.name == name)
+            else {
+                return Err(format!(
+                    "Agent `{name}` is not loaded. Choose `build`, `plan`, a loaded custom agent, or `explore`/`general` with Run as subtask."
+                ));
+            };
+            if !overrides.subtask && !custom.is_primary_selectable() {
+                return Err(format!(
+                    "Agent `{name}` is a subagent-only agent and can't run the main turn. Turn on “Run as subtask” in the command settings, or choose `build`, `plan` or a custom primary agent."
+                ));
+            }
+            Ok((Some(name.to_owned()), None))
+        }
+    }
+}
+
+/// T91: a compact single-line child-session title from the expanded prompt
+/// when a subtask command has no description/title.
+fn command_child_title(prompt: &str) -> String {
+    let collapsed = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return "Subtask command".to_owned();
+    }
+    let mut title: String = collapsed.chars().take(60).collect();
+    if collapsed.chars().count() > 60 {
+        title.push('…');
+    }
+    title
+}
+
+/// T91: cap the subtask result persisted into the parent transcript as a tool
+/// result (characters), so a runaway child answer cannot bloat a message.
+const SUBTASK_RESULT_MAX_CHARS: usize = 100_000;
+
+fn truncate_subtask_result(output: String) -> (String, bool) {
+    if output.chars().count() <= SUBTASK_RESULT_MAX_CHARS {
+        return (output, false);
+    }
+    let truncated: String = output.chars().take(SUBTASK_RESULT_MAX_CHARS).collect();
+    (format!("{truncated}\n… [truncated]"), true)
+}
+
+/// T91: one finished subtask outcome to append to the parent transcript.
+struct SubtaskResultRecord<'a> {
+    parent_id: Uuid,
+    call_id: &'a str,
+    child_id: Uuid,
+    agent: &'a str,
+    model_id: &'a str,
+    prompt: &'a str,
+    output: String,
+    is_error: bool,
+}
+
+/// T91: append the subtask outcome to the parent transcript as a synthetic
+/// `subtask` tool call + tool result pair (never a main assistant model turn).
+/// The next main turn sees the result as an ordinary tool result in context.
+fn persist_subtask_result(repository: &SqliteRepository, record: SubtaskResultRecord<'_>) {
+    let SubtaskResultRecord {
+        parent_id,
+        call_id,
+        child_id,
+        agent,
+        model_id,
+        prompt,
+        output,
+        is_error,
+    } = record;
+    let (output, truncated) = truncate_subtask_result(output);
+    let now = opencode_core::now_millis();
+    let arguments = serde_json::json!({
+        "agent": agent,
+        "model": model_id,
+        "session_id": child_id.to_string(),
+        "prompt": prompt,
+    });
+    let call = Message::new(
+        parent_id,
+        Role::Assistant,
+        vec![MessagePart::tool_call(call_id, "subtask", arguments)],
+        now,
+    );
+    let result = Message::new(
+        parent_id,
+        Role::Tool,
+        vec![MessagePart::tool_result(
+            call_id, "subtask", output, is_error, truncated,
+        )],
+        now.saturating_add(1),
+    );
+    if let Err(error) = repository.append_message(&call) {
+        tracing::warn!(%error, "failed to append subtask tool call to the parent transcript");
+        return;
+    }
+    if let Err(error) = repository.append_message(&result) {
+        tracing::warn!(%error, "failed to append subtask result to the parent transcript");
+    }
+}
+
 /// T65: effective model/effort/variants of the selected agent. A custom
 /// primary's `model` override (or Automatic fallback resolved at runtime
 /// build) wins; Build uses the runtime's selected chat model. The reasoning
@@ -846,6 +1103,27 @@ fn build_runner(
     mode: AgentMode,
 ) -> AgentRunner {
     let runner = runtime.runner_for_agent(session, Some(agent));
+    if runner.mode() != mode {
+        runner.set_mode(mode);
+    }
+    runner
+}
+
+/// T91: build the runner for one command-overridden main turn.
+///
+/// `mode` is the per-turn mode (`agent: plan` → read-only Plan mode; otherwise
+/// the session mode), and `force_runtime_model` makes this turn runtime's
+/// selected model (the command's `model:` override) win over a custom primary
+/// agent's own model override while keeping that agent's prompt, tools,
+/// temperature, steps and permission map.
+fn build_turn_runner(
+    runtime: &Runtime,
+    session: &SessionRecord,
+    agent: &str,
+    mode: AgentMode,
+    force_runtime_model: bool,
+) -> AgentRunner {
+    let runner = runtime.runner_for_agent_with_model(session, Some(agent), force_runtime_model);
     if runner.mode() != mode {
         runner.set_mode(mode);
     }
@@ -1150,6 +1428,21 @@ impl AppRuntime {
         self.send_prompt_with_attachments(prompt, Vec::new()).await
     }
 
+    /// T91: start a turn for the displayed session (or the on-demand new one)
+    /// with optional per-invocation custom-command overrides. The overrides
+    /// apply to this invocation only; the session's saved agent/model/mode are
+    /// left untouched. `subtask: true` runs the expanded prompt as a real child
+    /// task and returns the parent session id.
+    pub async fn send_prompt_command(
+        &self,
+        prompt: &str,
+        attachments: Vec<AttachmentInput>,
+        overrides: Option<CommandOverridesDto>,
+    ) -> Result<SendPromptResult, String> {
+        self.start_turn(None, Some(prompt), attachments, overrides)
+            .await
+    }
+
     /// T70: start a turn for `prompt` in a specific existing session without
     /// changing what is displayed. Used by the frontend's per-session queue
     /// auto-drain so a hidden session's queued follow-up can start while the
@@ -1163,7 +1456,22 @@ impl AppRuntime {
         prompt: &str,
     ) -> Result<SendPromptResult, String> {
         let id = parse_session_id(session_id)?;
-        self.start_turn(Some(id), Some(prompt), Vec::new()).await
+        self.start_turn(Some(id), Some(prompt), Vec::new(), None)
+            .await
+    }
+
+    /// T91: explicit-session send with custom-command overrides (hidden
+    /// per-session queue auto-drain). Same semantics as
+    /// [`Self::send_prompt_command`], without switching the displayed session.
+    pub async fn send_prompt_to_session_command(
+        &self,
+        session_id: &str,
+        prompt: &str,
+        overrides: Option<CommandOverridesDto>,
+    ) -> Result<SendPromptResult, String> {
+        let id = parse_session_id(session_id)?;
+        self.start_turn(Some(id), Some(prompt), Vec::new(), overrides)
+            .await
     }
 
     /// Start a turn for `prompt` with optional image attachments.
@@ -1190,7 +1498,7 @@ impl AppRuntime {
         prompt: &str,
         attachments: Vec<AttachmentInput>,
     ) -> Result<SendPromptResult, String> {
-        self.start_turn(None, Some(prompt), attachments).await
+        self.start_turn(None, Some(prompt), attachments, None).await
     }
 
     /// T70: shared implementation for displayed-session sends (`target = None`),
@@ -1201,6 +1509,7 @@ impl AppRuntime {
         target: Option<Uuid>,
         prompt: Option<&str>,
         attachments: Vec<AttachmentInput>,
+        overrides: Option<CommandOverridesDto>,
     ) -> Result<SendPromptResult, String> {
         let images: Vec<ImageAttachment> = validate_attachments_owned(attachments)?;
         // T90: `prompt = None` is an automatic background-resume turn: no user
@@ -1212,13 +1521,21 @@ impl AppRuntime {
                 return Err("prompt cannot be empty".to_owned());
             }
         }
+        // T91: custom-command overrides (format only); resolved against the
+        // fresh turn runtime below so freshly saved custom agents are seen.
+        let command = normalize_command_overrides(overrides)?;
 
         struct TurnPlan {
             existing: Option<SessionRecord>,
             workspace_key: String,
+            /// Model the turn runtime is built on (a command `model:` override).
             model_id: String,
+            /// Model persisted on a newly created session (never a command override).
+            session_model_id: String,
+            /// Mode persisted on a new session / used for mode model resolution.
             mode: AgentMode,
             requested_agent: Option<String>,
+            command: CommandOverrides,
         }
 
         // Phase 1: validate, check the per-session busy state + cap, reserve.
@@ -1234,6 +1551,26 @@ impl AppRuntime {
                 Some(runtime) => Arc::clone(runtime),
                 None => return Err(state.unavailable_error()),
             };
+            // T91: validate an explicit command model against the catalog before
+            // anything is reserved; `build_preferred` would otherwise silently fall
+            // back to another model.
+            if let Some(model) = &command.model {
+                let Some(spec) = runtime.loaded.catalog.model(model) else {
+                    return Err(format!(
+                        "Model `{model}` is not in the model catalog. Choose a catalog model in the command settings or clear Model to use the session model."
+                    ));
+                };
+                if runtime
+                    .loaded
+                    .resolve_api_key_for_provider(&spec.provider)
+                    .is_err()
+                {
+                    return Err(format!(
+                        "Model `{model}` is unavailable: no API key is configured for provider `{}`.",
+                        spec.provider
+                    ));
+                }
+            }
             let existing = match target {
                 Some(id) => Some(
                     runtime
@@ -1284,12 +1621,19 @@ impl AppRuntime {
             }
             let plan = match existing {
                 Some(session) => {
+                    // T91: override only this turn's runtime model; the session's
+                    // saved model stays the default for future turns.
                     let plan = TurnPlan {
                         workspace_key: session.workspace_path.clone(),
-                        model_id: session.model_id.clone(),
+                        model_id: command
+                            .model
+                            .clone()
+                            .unwrap_or_else(|| session.model_id.clone()),
+                        session_model_id: session.model_id.clone(),
                         mode: session.mode,
                         requested_agent: None,
                         existing: Some(session.clone()),
+                        command: command.clone(),
                     };
                     state.pending_turns.insert(session.id);
                     plan
@@ -1304,10 +1648,15 @@ impl AppRuntime {
                     state.pending_new_session = true;
                     TurnPlan {
                         workspace_key: runtime.workspace_key.clone(),
-                        model_id: runtime.model.id.clone(),
+                        model_id: command
+                            .model
+                            .clone()
+                            .unwrap_or_else(|| runtime.model.id.clone()),
+                        session_model_id: runtime.model.id.clone(),
                         mode: state.mode,
                         requested_agent: Some(state.agent.clone()),
                         existing: None,
+                        command: command.clone(),
                     }
                 }
             };
@@ -1334,8 +1683,9 @@ impl AppRuntime {
         let pending_new = plan.existing.is_none();
 
         // Phase 2: build a dedicated turn runtime + bridge outside the lock.
-        // It starts on the session's recorded workspace/model; a custom primary
-        // agent's model override applies in `build_runner` just like before.
+        // It starts on the session's recorded model — or the command's `model:`
+        // override (T91) — and a custom primary agent's model override applies
+        // in `build_runner` unless the command overrode the model.
         let workspace = PathBuf::from(&plan.workspace_key);
         let built = match self
             .build_preferred(&workspace, Some(plan.model_id.clone()), plan.mode)
@@ -1350,21 +1700,54 @@ impl AppRuntime {
         let runtime = self.adopt_runtime(built);
         let (turn_runtime, turn_bridge) = runtime;
 
-        let (session, agent, created_new) = match plan.existing.clone() {
+        // T91: `build_preferred` falls back to the workspace model when the
+        // preferred id is unknown; a command `model:` override must never
+        // silently run on another model.
+        if let Some(model) = &plan.command.model {
+            if turn_runtime.model.id != *model {
+                release_reservation(&self.inner, reserved_id, pending_new).await;
+                retire_runtime(Some(turn_bridge), Some(turn_runtime)).await;
+                return Err(format!(
+                    "Model `{model}` is unavailable in this workspace; the command was not run."
+                ));
+            }
+        }
+        // T91: resolve/validate the command agent against this fresh runtime
+        // (includes custom agents saved since the display runtime was built).
+        let (agent_override, mode_override) =
+            match resolve_command_agent(&turn_runtime, &plan.command) {
+                Ok(resolved) => resolved,
+                Err(error) => {
+                    release_reservation(&self.inner, reserved_id, pending_new).await;
+                    retire_runtime(Some(turn_bridge), Some(turn_runtime)).await;
+                    return Err(error);
+                }
+            };
+        let force_runtime_model = plan.command.model.is_some();
+
+        let (session, session_agent, agent, created_new) = match plan.existing.clone() {
             Some(session) => {
-                let agent = persisted_agent(&turn_runtime, &session);
-                (session, agent, false)
+                let session_agent = persisted_agent(&turn_runtime, &session);
+                let agent = agent_override
+                    .clone()
+                    .unwrap_or_else(|| session_agent.clone());
+                (session, session_agent, agent, false)
             }
             None => {
                 // T65: on-demand session creation for a fresh draft; a pending
-                // primary-agent selection is normalized + persisted here.
-                let agent = normalize_agent(
+                // primary-agent selection is normalized + persisted here. T91:
+                // a command `agent:` override applies to this turn only and is
+                // never persisted as the session's agent.
+                let session_agent = normalize_agent(
                     &turn_runtime,
                     plan.requested_agent.as_deref().unwrap_or(DEFAULT_AGENT_ID),
                 );
+                let agent = agent_override
+                    .clone()
+                    .unwrap_or_else(|| session_agent.clone());
                 let new_session = NewSession::new(
                     turn_runtime.workspace_key.clone(),
-                    turn_runtime.model.id.clone(),
+                    plan.session_model_id.clone(),
                 )
                 .with_mode(plan.mode);
                 let session = match turn_runtime.repository.create_session(&new_session) {
@@ -1375,10 +1758,10 @@ impl AppRuntime {
                         return Err(format!("failed to create a session: {error}"));
                     }
                 };
-                if agent != DEFAULT_AGENT_ID {
+                if session_agent != DEFAULT_AGENT_ID {
                     if let Err(error) = turn_runtime
                         .repository
-                        .set_session_agent(session.id, Some(&agent))
+                        .set_session_agent(session.id, Some(&session_agent))
                     {
                         let _ = turn_runtime.repository.delete_session(session.id);
                         release_reservation(&self.inner, reserved_id, pending_new).await;
@@ -1386,11 +1769,226 @@ impl AppRuntime {
                         return Err(format!("failed to save the session agent: {error}"));
                     }
                 }
-                (session, agent, true)
+                (session, session_agent, agent, true)
             }
         };
 
-        let runner = Arc::new(build_runner(&turn_runtime, &session, &agent, plan.mode));
+        // T91: `subtask: true` runs the expanded template as a real child task
+        // instead of a main turn. The parent transcript gets a `subtask` tool
+        // call/result pair when the child finishes; the parent's saved agent,
+        // model and mode are never changed and no main assistant turn runs.
+        if plan.command.subtask {
+            let child_role = agent.clone();
+            let (child_model_id, child_mode) =
+                match turn_runtime.command_subtask_target(&child_role, force_runtime_model) {
+                    Ok(target) => target,
+                    Err(error) => {
+                        if created_new {
+                            let _ = turn_runtime.repository.delete_session(session.id);
+                        }
+                        release_reservation(&self.inner, reserved_id, pending_new).await;
+                        retire_runtime(Some(turn_bridge), Some(turn_runtime)).await;
+                        return Err(error);
+                    }
+                };
+            let title = plan
+                .command
+                .title
+                .clone()
+                .unwrap_or_else(|| command_child_title(prompt));
+            let child_new =
+                NewSession::new(turn_runtime.workspace_key.clone(), child_model_id.clone())
+                    .with_parent_id(session.id)
+                    .with_mode(child_mode)
+                    .with_title(title.clone());
+            let child_session = match turn_runtime.repository.create_session(&child_new) {
+                Ok(child) => child,
+                Err(error) => {
+                    if created_new {
+                        let _ = turn_runtime.repository.delete_session(session.id);
+                    }
+                    release_reservation(&self.inner, reserved_id, pending_new).await;
+                    retire_runtime(Some(turn_bridge), Some(turn_runtime)).await;
+                    return Err(format!("failed to create the subtask session: {error}"));
+                }
+            };
+            // A custom primary agent child keeps its selection if the child is
+            // opened later; explore/general/build are implicit.
+            if turn_runtime.custom_primary_agent(&child_role).is_some() {
+                if let Err(error) = turn_runtime
+                    .repository
+                    .set_session_agent(child_session.id, Some(&child_role))
+                {
+                    tracing::warn!(%error, "failed to persist the subtask child agent");
+                }
+            }
+            let child_runner = match turn_runtime.command_subtask_runner(
+                &child_session,
+                &child_role,
+                force_runtime_model,
+            ) {
+                Ok(runner) => Arc::new(runner),
+                Err(error) => {
+                    let _ = turn_runtime.repository.delete_session(child_session.id);
+                    if created_new {
+                        let _ = turn_runtime.repository.delete_session(session.id);
+                    }
+                    release_reservation(&self.inner, reserved_id, pending_new).await;
+                    retire_runtime(Some(turn_bridge), Some(turn_runtime)).await;
+                    return Err(error);
+                }
+            };
+
+            // Phase 3 (subtask): commit the child turn and spawn its task. The
+            // parent session is adopted/displayed as usual but is NOT running.
+            let mut state = self.inner.lock().await;
+            state.pending_turns.remove(&session.id);
+            if pending_new {
+                state.pending_new_session = false;
+            }
+            if state.retired || state.transitioning || state.display_switching {
+                state.sync_running_summary();
+                drop(state);
+                let _ = turn_runtime.repository.delete_session(child_session.id);
+                if created_new {
+                    let _ = turn_runtime.repository.delete_session(session.id);
+                }
+                retire_runtime(Some(turn_bridge), Some(turn_runtime)).await;
+                return Err("the workspace is being updated; try again in a moment".to_owned());
+            }
+            let display_runtime = match &state.runtime {
+                Some(runtime) => Arc::clone(runtime),
+                None => {
+                    state.sync_running_summary();
+                    drop(state);
+                    let _ = turn_runtime.repository.delete_session(child_session.id);
+                    if created_new {
+                        let _ = turn_runtime.repository.delete_session(session.id);
+                    }
+                    retire_runtime(Some(turn_bridge), Some(turn_runtime)).await;
+                    return Err(
+                        "the TruongCode runtime is not available; call `bootstrap` to retry"
+                            .to_owned(),
+                    );
+                }
+            };
+            display_runtime
+                .snapshot_history
+                .invalidate_redo(&display_runtime.snapshot_manager, session.id);
+            let displayed_target =
+                state.session.as_ref().map(|displayed| displayed.id) == Some(session.id);
+            if created_new {
+                if state.session.is_none() {
+                    // Fresh-draft subtask: adopt the created parent session as
+                    // displayed (the child runs in the background).
+                    state.session = Some(session.clone());
+                    state.runner = Some(Arc::new(build_runner(
+                        &display_runtime,
+                        &session,
+                        &session_agent,
+                        plan.mode,
+                    )));
+                    state.mode = plan.mode;
+                    state.agent = session_agent.clone();
+                }
+                turn_runtime.announce_session(&session);
+            } else if displayed_target {
+                state.agent = session_agent.clone();
+                state.mode = plan.mode;
+                if state.runner.is_none() {
+                    state.runner = Some(Arc::new(build_runner(
+                        &display_runtime,
+                        &session,
+                        &session_agent,
+                        plan.mode,
+                    )));
+                }
+            }
+            turn_runtime
+                .events
+                .publish(opencode_core::event::AgentEvent::SessionCreated {
+                    session_id: child_session.id,
+                    parent_id: Some(session.id),
+                    title: child_session.title.clone(),
+                    workspace_path: child_session.workspace_path.clone(),
+                    mode: child_session.mode,
+                    model_id: child_model_id.clone(),
+                    created_at: child_session.created_at,
+                });
+            state.running.insert(
+                child_session.id,
+                RunningTurn {
+                    session_id: child_session.id,
+                    runner: Arc::clone(&child_runner),
+                    runtime: Arc::clone(&turn_runtime),
+                    bridge: Some(turn_bridge),
+                },
+            );
+            state.sync_running_summary();
+            let inner = Arc::clone(&self.inner);
+            let task_runner = Arc::clone(&child_runner);
+            let repository = turn_runtime.repository.clone();
+            let parent_id = session.id;
+            let child_id = child_session.id;
+            let record_prompt = prompt.to_owned();
+            let record_agent = child_role.clone();
+            let record_model = child_model_id.clone();
+            let handle = tokio::spawn(async move {
+                let outcome = task_runner
+                    .run_turn_with_images(&record_prompt, images)
+                    .await;
+                let (output, is_error) = match outcome {
+                    Ok(outcome) => match outcome.reason {
+                        TurnStopReason::Completed => match outcome.final_text {
+                            Some(text) if !text.trim().is_empty() => (text, false),
+                            _ => (
+                                "The subtask finished without a final answer.".to_owned(),
+                                true,
+                            ),
+                        },
+                        TurnStopReason::Cancelled => {
+                            ("The subtask was cancelled.".to_owned(), true)
+                        }
+                        TurnStopReason::MaxSteps => (
+                            "The subtask did not finish within its step budget.".to_owned(),
+                            true,
+                        ),
+                        TurnStopReason::Error => {
+                            ("The subtask ended with an error.".to_owned(), true)
+                        }
+                    },
+                    Err(error) => (format!("The subtask failed: {error}"), true),
+                };
+                let call_id = format!("subtask-{child_id}");
+                persist_subtask_result(
+                    &repository,
+                    SubtaskResultRecord {
+                        parent_id,
+                        call_id: &call_id,
+                        child_id,
+                        agent: &record_agent,
+                        model_id: &record_model,
+                        prompt: &record_prompt,
+                        output,
+                        is_error,
+                    },
+                );
+                finish_running_turn(&inner, child_id, &task_runner).await;
+            });
+            state.turn_tasks.insert(child_session.id, handle);
+            return Ok(SendPromptResult {
+                session_id: session.id,
+            });
+        }
+
+        let turn_mode = mode_override.unwrap_or(plan.mode);
+        let runner = Arc::new(build_turn_runner(
+            &turn_runtime,
+            &session,
+            &agent,
+            turn_mode,
+            force_runtime_model,
+        ));
 
         // Phase 3: commit the turn atomically and spawn its task.
         let mut state = self.inner.lock().await;
@@ -1432,16 +2030,23 @@ impl AppRuntime {
             state.session.as_ref().map(|displayed| displayed.id) == Some(session.id);
         if created_new {
             if state.session.is_none() {
-                // Fresh-draft send: adopt the created session as displayed.
-                let runner = Arc::new(build_runner(&display_runtime, &session, &agent, plan.mode));
+                // Fresh-draft send: adopt the created session as displayed. Its
+                // saved agent/mode are the chat defaults, never a per-command
+                // override.
+                let display_runner = Arc::new(build_runner(
+                    &display_runtime,
+                    &session,
+                    &session_agent,
+                    plan.mode,
+                ));
                 state.session = Some(session.clone());
-                state.runner = Some(runner);
+                state.runner = Some(display_runner);
                 state.mode = plan.mode;
-                state.agent = agent.clone();
+                state.agent = session_agent.clone();
             }
             turn_runtime.announce_session(&session);
         } else if displayed_target {
-            state.agent = agent.clone();
+            state.agent = session_agent.clone();
             state.mode = plan.mode;
             // The displayed session now runs on its turn runtime; the display
             // runtime keeps an idle runner for modes/steer metadata only.
@@ -1449,7 +2054,7 @@ impl AppRuntime {
                 state.runner = Some(Arc::new(build_runner(
                     &display_runtime,
                     &session,
-                    &agent,
+                    &session_agent,
                     plan.mode,
                 )));
             }
@@ -5110,6 +5715,9 @@ impl AppRuntime {
                 description: command.description,
                 hint: command.hint,
                 template: command.template,
+                agent: command.agent,
+                model: command.model,
+                subtask: command.subtask,
             })
             .collect();
         let files = list_workspace_files(&runtime.workspace_root, MAX_WORKSPACE_FILES);
@@ -5200,10 +5808,24 @@ impl AppRuntime {
             }
         }
         let scope = command_scope(&input.scope)?;
+        let agent = input
+            .agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let model = input
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        validate_command_references(&runtime, agent, model, input.subtask)?;
         let command = CustomCommandInput {
             name: input.name,
             description: input.description,
             argument_hint: input.argument_hint,
+            agent: agent.map(str::to_owned),
+            model: model.map(str::to_owned),
+            subtask: input.subtask,
             body: input.body,
             scope,
         };
@@ -6511,7 +7133,10 @@ impl AppRuntime {
     /// shutdown, disabled toggle) leaves pending notices untouched for the
     /// next user turn or a later completion — it never retries in a loop.
     async fn run_scheduled_auto_resume(self: &Arc<Self>, session_id: Uuid) {
-        if let Err(reason) = self.start_turn(Some(session_id), None, Vec::new()).await {
+        if let Err(reason) = self
+            .start_turn(Some(session_id), None, Vec::new(), None)
+            .await
+        {
             tracing::debug!(
                 %session_id,
                 %reason,

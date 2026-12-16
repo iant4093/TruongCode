@@ -1022,6 +1022,20 @@ impl Runtime {
     ///
     /// `runner_for` is the Build shortcut (`runner_for_agent(session, None)`).
     pub fn runner_for_agent(&self, session: &SessionRecord, agent: Option<&str>) -> AgentRunner {
+        self.runner_for_agent_with_model(session, agent, false)
+    }
+
+    /// T91: like [`Self::runner_for_agent`], but when `force_runtime_model` is
+    /// true the runtime's selected provider/model wins over a custom primary's
+    /// own `model` override. Used for a custom command's per-invocation
+    /// `model:` override: the desktop builds this turn's runtime on the
+    /// command's catalog model and then forces that model for the agent.
+    pub fn runner_for_agent_with_model(
+        &self,
+        session: &SessionRecord,
+        agent: Option<&str>,
+        force_runtime_model: bool,
+    ) -> AgentRunner {
         let primary = agent.and_then(|name| self.custom_primary_agent(name));
         let permission_requester = match primary {
             Some(primary) => self.agent_permission_requester(&primary.definition),
@@ -1072,10 +1086,20 @@ impl Runtime {
         ) = match primary {
             Some(primary) => {
                 let tools = filter_primary_tools(&live_tools, &primary.definition.tools);
-                let system_prompt = self.primary_system_prompt(primary, mcp_section.as_deref());
+                // T91: a command `model:` override forces the runtime's model
+                // (and its provider), while the custom primary keeps its
+                // prompt, tools, temperature, steps and permission map. The
+                // base prompt is optimized for the effective model.
+                let (provider, model) = if force_runtime_model {
+                    (Arc::clone(&self.provider), self.model.clone())
+                } else {
+                    (Arc::clone(&primary.provider), primary.model.clone())
+                };
+                let system_prompt =
+                    self.primary_system_prompt(primary, mcp_section.as_deref(), &model.id);
                 (
-                    Arc::clone(&primary.provider),
-                    primary.model.clone(),
+                    provider,
+                    model,
                     primary.definition.temperature,
                     primary
                         .definition
@@ -1170,9 +1194,9 @@ impl Runtime {
         &self,
         primary: &ResolvedCustomAgent,
         mcp_section: Option<&str>,
+        model_id: &str,
     ) -> String {
-        let optimized =
-            optimize_system_prompt(&self.loaded.system_prompt.content, &primary.model.id);
+        let optimized = optimize_system_prompt(&self.loaded.system_prompt.content, model_id);
         let with_skills = compose_system_prompt_with_skills(&optimized, &self.loaded.skills, "");
         let with_background = compose_system_prompt(
             &with_skills,
@@ -1250,6 +1274,281 @@ impl Runtime {
                 config
             })
             .collect()
+    }
+
+    /// T91: build the isolated child runner for a `subtask: true` custom
+    /// command.
+    ///
+    /// The command's expanded template runs as a fresh child session (never as
+    /// a main turn). `agent` is `explore`, `general` or the name of any loaded
+    /// custom agent (`primary`, `subagent` or `all`); the caller maps `build`
+    /// / an omitted agent to `general`. The child gets:
+    ///
+    /// * **explore** — the resolved explore provider/model, optimized explore
+    ///   prompt and the read-only tools (no `subagent` tool), in Explore mode;
+    /// * **general** — the resolved general provider/model, optimized general
+    ///   prompt and the full live toolset minus `subagent`, in Build mode;
+    /// * **custom agent** — its own prompt body (plus the MCP instructions
+    ///   section when its tool policy keeps an MCP tool), its resolved model,
+    ///   its `tools` policy applied on the live toolset minus `subagent`, its
+    ///   temperature/steps, and its T85 per-agent permission requester. A
+    ///   custom agent whose resulting tools are all read-only runs in Explore
+    ///   mode; otherwise Build mode.
+    ///
+    /// `force_runtime_model` makes this runtime's selected provider/model (the
+    /// command's `model:` override, resolved by the desktop when it builds the
+    /// turn runtime) win over the role's own model override. Children never
+    /// receive `subagent`/general/custom-subagent wiring, so they cannot
+    /// recurse.
+    pub fn command_subtask_runner(
+        &self,
+        session: &SessionRecord,
+        agent: &str,
+        force_runtime_model: bool,
+    ) -> Result<AgentRunner, String> {
+        let live_tools = self.live_tools();
+        let mcp_section = self.mcp_instructions_section();
+        let with_mcp = |prompt: String| -> String {
+            match &mcp_section {
+                Some(section) => compose_system_prompt(&prompt, section),
+                None => prompt,
+            }
+        };
+        let store: Arc<dyn MessageStore> = Arc::new(self.repository.clone());
+        let runtime_model = || (Arc::clone(&self.provider), self.model.clone());
+        let runtime_effort = self
+            .reasoning_effort
+            .or(self.loaded.config.reasoning_effort)
+            .filter(|effort| self.model.reasoning_efforts().contains(effort));
+        let (
+            provider,
+            model,
+            system_prompt,
+            tools,
+            mode,
+            max_steps_per_turn,
+            temperature,
+            permission_requester,
+        ) = match agent {
+            "explore" => {
+                let (provider, model) = if force_runtime_model {
+                    runtime_model()
+                } else {
+                    (
+                        Arc::clone(&self.explore_provider),
+                        self.explore_model.clone(),
+                    )
+                };
+                let tools: Vec<Arc<dyn Tool>> = live_tools
+                    .iter()
+                    .filter(|tool| tool.is_read_only() && tool.name() != "subagent")
+                    .cloned()
+                    .collect();
+                (
+                    provider,
+                    model.clone(),
+                    with_mcp(optimize_system_prompt(
+                        DEFAULT_EXPLORE_SYSTEM_PROMPT,
+                        &model.id,
+                    )),
+                    tools,
+                    AgentMode::Explore,
+                    self.loaded.config.max_steps_per_turn,
+                    None,
+                    Arc::clone(&self.permission_requester),
+                )
+            }
+            "general" => {
+                let (provider, model) = if force_runtime_model {
+                    runtime_model()
+                } else {
+                    (
+                        Arc::clone(&self.general_provider),
+                        self.general_model.clone(),
+                    )
+                };
+                let tools: Vec<Arc<dyn Tool>> = live_tools
+                    .iter()
+                    .filter(|tool| tool.name() != "subagent")
+                    .cloned()
+                    .collect();
+                (
+                    provider,
+                    model.clone(),
+                    with_mcp(optimize_system_prompt(
+                        DEFAULT_GENERAL_SYSTEM_PROMPT,
+                        &model.id,
+                    )),
+                    tools,
+                    AgentMode::Build,
+                    self.loaded.config.max_steps_per_turn,
+                    None,
+                    Arc::clone(&self.permission_requester),
+                )
+            }
+            "build" => {
+                // The full main Build prompt and live toolset (minus the
+                // `subagent` tool) on the runtime's selected model.
+                let (provider, model) = runtime_model();
+                let tools: Vec<Arc<dyn Tool>> = live_tools
+                    .iter()
+                    .filter(|tool| tool.name() != "subagent")
+                    .cloned()
+                    .collect();
+                (
+                    provider,
+                    model,
+                    self.system_prompt.clone(),
+                    tools,
+                    AgentMode::Build,
+                    self.loaded.config.max_steps_per_turn,
+                    None,
+                    Arc::clone(&self.permission_requester),
+                )
+            }
+            other => {
+                let Some(custom) = self
+                    .custom_agents
+                    .iter()
+                    .find(|entry| entry.definition.name == other)
+                else {
+                    return Err(format!(
+                            "unknown agent `{other}`; expected `explore`, `general`, or a loaded custom agent"
+                        ));
+                };
+                let (provider, model) = if force_runtime_model {
+                    runtime_model()
+                } else {
+                    (Arc::clone(&custom.provider), custom.model.clone())
+                };
+                let mut tools = filter_primary_tools(&live_tools, &custom.definition.tools);
+                tools.retain(|tool| tool.name() != "subagent");
+                let read_only = tools.iter().all(|tool| tool.is_read_only());
+                // Same rule as `custom_subagent_configs`: append the MCP
+                // instructions section only when the policy leaves at
+                // least one live MCP tool.
+                let mut mcp_tool_names: BTreeSet<String> = self
+                    .mcp
+                    .tools()
+                    .iter()
+                    .map(|tool| tool.name().to_owned())
+                    .collect();
+                if !self.mcp.servers().is_empty() {
+                    mcp_tool_names.insert(LIST_MCP_RESOURCES_TOOL.to_owned());
+                    mcp_tool_names.insert(READ_MCP_RESOURCE_TOOL.to_owned());
+                    mcp_tool_names.insert(SUBSCRIBE_MCP_RESOURCE_TOOL.to_owned());
+                    mcp_tool_names.insert(UNSUBSCRIBE_MCP_RESOURCE_TOOL.to_owned());
+                }
+                let includes_mcp = tools
+                    .iter()
+                    .any(|tool| mcp_tool_names.contains(tool.name()));
+                let system_prompt = match (includes_mcp, mcp_section.as_deref()) {
+                    (true, Some(section)) => {
+                        compose_system_prompt(&custom.definition.body, section)
+                    }
+                    _ => custom.definition.body.clone(),
+                };
+                (
+                    provider,
+                    model,
+                    system_prompt,
+                    tools,
+                    if read_only {
+                        AgentMode::Explore
+                    } else {
+                        AgentMode::Build
+                    },
+                    custom
+                        .definition
+                        .max_steps_per_turn
+                        .unwrap_or(self.loaded.config.max_steps_per_turn),
+                    custom.definition.temperature,
+                    self.agent_permission_requester(&custom.definition),
+                )
+            }
+        };
+        // A reasoning variant selected for the chat model must not leak to a
+        // child whose effective model does not support it. For a forced model
+        // the runtime model's effort is reused.
+        let reasoning_effort = if force_runtime_model {
+            runtime_effort
+        } else {
+            self.reasoning_effort
+                .or(self.loaded.config.reasoning_effort)
+                .filter(|effort| model.reasoning_efforts().contains(effort))
+        };
+        let snapshots: Arc<dyn SnapshotManager> = Arc::new(self.snapshot_manager.clone());
+        let config = AgentRunnerConfig::new(session.id, provider, model, system_prompt, store)
+            .with_tools(tools)
+            .with_workspace(self.workspace_root.clone(), self.workspace_root.clone())
+            .with_mode(mode)
+            .with_temperature(temperature)
+            .with_reasoning_effort(reasoning_effort)
+            .with_max_steps_per_turn(max_steps_per_turn)
+            .with_events(self.events.clone())
+            .with_file_tracker(self.file_tracker.clone())
+            .with_snapshots(snapshots)
+            .with_lsp_client(Some(self.lsp.clone()))
+            .with_permission_requester(permission_requester)
+            .with_tool_output_dir(Some(self.tool_output_dir.clone()))
+            .with_compaction_threshold(self.loaded.config.compaction_threshold);
+        Ok(AgentRunner::new(config))
+    }
+
+    /// T91: effective model id and mode of a `subtask: true` command child for
+    /// `agent`, resolved before the child session is created; mirrors
+    /// [`Self::command_subtask_runner`]. `build` runs on the runtime model in
+    /// Build mode; `explore` on the explore model in Explore mode; `general`
+    /// on the general model in Build mode; a custom agent on its resolved
+    /// model with Explore mode when its resulting tools are all read-only.
+    pub fn command_subtask_target(
+        &self,
+        agent: &str,
+        force_runtime_model: bool,
+    ) -> Result<(String, AgentMode), String> {
+        match agent {
+            "build" => Ok((self.model.id.clone(), AgentMode::Build)),
+            "explore" => {
+                let model = if force_runtime_model {
+                    &self.model
+                } else {
+                    &self.explore_model
+                };
+                Ok((model.id.clone(), AgentMode::Explore))
+            }
+            "general" => {
+                let model = if force_runtime_model {
+                    &self.model
+                } else {
+                    &self.general_model
+                };
+                Ok((model.id.clone(), AgentMode::Build))
+            }
+            other => {
+                let Some(custom) = self
+                    .custom_agents
+                    .iter()
+                    .find(|entry| entry.definition.name == other)
+                else {
+                    return Err(format!(
+                        "unknown agent `{other}`; expected `build`, `explore`, `general`, or a loaded custom agent"
+                    ));
+                };
+                let model = if force_runtime_model {
+                    &self.model
+                } else {
+                    &custom.model
+                };
+                let mut tools = filter_primary_tools(&self.live_tools(), &custom.definition.tools);
+                tools.retain(|tool| tool.name() != "subagent");
+                let mode = if tools.iter().all(|tool| tool.is_read_only()) {
+                    AgentMode::Explore
+                } else {
+                    AgentMode::Build
+                };
+                Ok((model.id.clone(), mode))
+            }
+        }
     }
 
     /// T81: stop every background shell registered for this runtime's

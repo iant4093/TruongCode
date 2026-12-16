@@ -20,10 +20,11 @@ use crate::attachments::{
     read_image_attachment as read_image_attachment_file, AttachmentInput, ReadImageAttachment,
 };
 use crate::dto::{
-    ComposerMenu, CustomAgentInputDto, CustomCommandInputDto, CustomSkillInputDto, HomeOverview,
-    McpAuthStatusDto, McpImportApplyResult, McpImportPreview, McpPromptResultDto, ModelDto,
-    MoveTargets, ProjectDto, ReviewPatchExport, SendPromptResult, SessionDetail, SessionDto,
-    SessionReview, SettingsOverview, SteerPromptResult, UndoResult, WorkspaceSnapshot,
+    CommandOverridesDto, ComposerMenu, CustomAgentInputDto, CustomCommandInputDto,
+    CustomSkillInputDto, HomeOverview, McpAuthStatusDto, McpImportApplyResult, McpImportPreview,
+    McpPromptResultDto, ModelDto, MoveTargets, ProjectDto, ReviewPatchExport, SendPromptResult,
+    SessionDetail, SessionDto, SessionReview, SettingsOverview, SteerPromptResult, UndoResult,
+    WorkspaceSnapshot,
 };
 use crate::open_in::OpenInEditor;
 use crate::questions::{PendingQuestion, QuestionAnswerInput, QuestionResolved};
@@ -45,12 +46,25 @@ pub async fn bootstrap(state: State<'_, Arc<AppRuntime>>) -> Result<WorkspaceSna
 
 /// Start a turn for `prompt` with optional image attachments; events stream
 /// over `"agent-event"`. `attachments` may be omitted by older callers.
+///
+/// T91: `overrides` is the optional per-invocation override expanded from a
+/// typed custom command's frontmatter (`agent`, `model`, `subtask`, `title`).
+/// It is omitted for ordinary sends, so the historical `{ prompt }` /
+/// `{ prompt, attachments }` payloads are unchanged for every non-command path.
 #[tauri::command]
 pub async fn send_prompt(
     state: State<'_, Arc<AppRuntime>>,
     prompt: String,
     attachments: Option<Vec<AttachmentInput>>,
+    overrides: Option<CommandOverridesDto>,
 ) -> Result<SendPromptResult, String> {
+    if overrides.is_some() {
+        let attachments = attachments.unwrap_or_default();
+        return state
+            .inner()
+            .send_prompt_command(&prompt, attachments, overrides)
+            .await;
+    }
     match attachments {
         Some(attachments) if !attachments.is_empty() => {
             state
@@ -70,7 +84,14 @@ pub async fn send_prompt_to_session(
     state: State<'_, Arc<AppRuntime>>,
     session_id: String,
     prompt: String,
+    overrides: Option<CommandOverridesDto>,
 ) -> Result<SendPromptResult, String> {
+    if overrides.is_some() {
+        return state
+            .inner()
+            .send_prompt_to_session_command(&session_id, &prompt, overrides)
+            .await;
+    }
     state
         .inner()
         .send_prompt_to_session(&session_id, &prompt)

@@ -25247,6 +25247,9 @@ fn custom_command_input(name: &str, scope: &str) -> crate::dto::CustomCommandInp
         name: name.to_owned(),
         description: "Review a change with the team checklist".to_owned(),
         argument_hint: Some("<focus>".to_owned()),
+        agent: None,
+        model: None,
+        subtask: false,
         body: "Review the following carefully: $ARGUMENTS".to_owned(),
         scope: scope.to_owned(),
     }
@@ -25775,14 +25778,17 @@ async fn custom_command_ipc_save_delete_and_composer_menu_refresh_wire() {
     assert_eq!(
         row_keys,
         [
+            "agent",
             "argument_hint",
             "description",
             "extra_fields",
+            "model",
             "name",
             "overrides_global",
             "path",
             "scope",
             "shadowed",
+            "subtask",
             "template"
         ],
         "exact custom command row keys"
@@ -25790,6 +25796,9 @@ async fn custom_command_ipc_save_delete_and_composer_menu_refresh_wire() {
     assert_eq!(rows[0]["name"], "review2");
     assert_eq!(rows[0]["description"], "Review with the team checklist");
     assert_eq!(rows[0]["argument_hint"], "<focus>");
+    assert_eq!(rows[0]["agent"], Value::Null);
+    assert_eq!(rows[0]["model"], Value::Null);
+    assert_eq!(rows[0]["subtask"], false);
     assert_eq!(rows[0]["template"], "Review the diff carefully: $ARGUMENTS");
     assert_eq!(rows[0]["scope"], "project");
     assert_eq!(rows[0]["overrides_global"], false);
@@ -32373,4 +32382,849 @@ async fn move_session_ipc_commands_are_registered_with_the_documented_wire_shape
 
     runtime.shutdown().await;
     provider.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// T91 — custom command execution frontmatter (`agent`, `model`, `subtask`)
+// ---------------------------------------------------------------------------
+
+fn t91_turn_requests(provider: &MockProvider) -> Vec<String> {
+    provider
+        .requests()
+        .into_iter()
+        .filter(|body| !body.contains("You create short titles"))
+        .collect()
+}
+
+fn t91_request_model(body: &str) -> String {
+    let value: Value = serde_json::from_str(body).expect("request body is JSON");
+    value["model"].as_str().unwrap_or_default().to_owned()
+}
+
+fn t91_request_tools(body: &str) -> Vec<String> {
+    let value: Value = serde_json::from_str(body).expect("request body is JSON");
+    value["tools"]
+        .as_array()
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn t91_has_text(messages: &[crate::dto::MessageDto], needle: &str) -> bool {
+    messages.iter().any(|message| {
+        message
+            .parts
+            .iter()
+            .any(|part| matches!(part, MessagePart::Text { text } if text.contains(needle)))
+    })
+}
+
+fn t91_overrides(
+    agent: Option<&str>,
+    model: Option<&str>,
+    subtask: bool,
+) -> crate::dto::CommandOverridesDto {
+    crate::dto::CommandOverridesDto {
+        agent: agent.map(str::to_owned),
+        model: model.map(str::to_owned),
+        subtask,
+        title: if subtask {
+            Some("T91 child task".to_owned())
+        } else {
+            None
+        },
+    }
+}
+
+async fn t91_wait_for_parent_messages(
+    runtime: &AppRuntime,
+    expected: usize,
+    timeout: Duration,
+) -> WorkspaceSnapshot {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let snapshot = runtime.bootstrap().await.expect("bootstrap while waiting");
+        if snapshot.messages.len() >= expected
+            && !snapshot.busy
+            && snapshot.running_session_ids.is_empty()
+        {
+            return snapshot;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "parent transcript did not reach {expected} messages (got {})",
+            snapshot.messages.len()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t91_command_agent_and_model_overrides_apply_per_invocation() {
+    let main_provider = MockProvider::start(vec![
+        ScriptedTurn::new(text_turn("MAIN_DEFAULT_REPLY")),
+        ScriptedTurn::new(text_turn("COACH_CHEAP_REPLY")),
+        ScriptedTurn::new(text_turn("MAIN_AGAIN_REPLY")),
+    ])
+    .await;
+    let coach_provider =
+        MockProvider::start(vec![ScriptedTurn::new(text_turn("COACH_AGENT_REPLY"))]).await;
+    let title_provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&main_provider.base_url);
+    write_subagent_provider_models(
+        fixture
+            .paths
+            .model_catalog
+            .as_deref()
+            .expect("fixture model catalog"),
+        &main_provider.base_url,
+        &coach_provider.base_url,
+        &title_provider.base_url,
+    );
+    fixture.seed_auth();
+    fixture
+        .paths
+        .auth_store()
+        .save_api_key("agentprov", "coach-test-key")
+        .expect("seed coach provider auth");
+    write_custom_agent(
+        &fixture,
+        "coach",
+        "---\ndescription: Coach agent\nmode: primary\nmodel: agent-model\ntools: read, glob\ntemperature: 0.4\n---\nCOACH_T91_PROMPT_MARKER\n",
+    );
+    let (runtime, _sink) = start_runtime(&fixture).await;
+
+    // 1) Plain send: Build on the session model (no override).
+    runtime
+        .send_prompt("plain build prompt")
+        .await
+        .expect("plain send");
+    let snapshot = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert_eq!(snapshot.agent, "build");
+    assert_eq!(snapshot.model_id, TEST_MODEL);
+    let main_requests = t91_turn_requests(&main_provider);
+    assert_eq!(main_requests.len(), 1, "one plain main request");
+    assert_eq!(t91_request_model(&main_requests[0]), TEST_MODEL);
+    assert!(!request_system_text(&main_requests[0]).contains("COACH_T91_PROMPT_MARKER"));
+    let plain_tools = t91_request_tools(&main_requests[0]);
+    assert!(
+        plain_tools.iter().any(|tool| tool == "write"),
+        "build tools: {plain_tools:?}"
+    );
+    let session_id = snapshot.session.as_ref().expect("active session").id;
+
+    // 2) `agent: coach` with no `model`: the custom primary's own prompt,
+    //    tools and model override drive this invocation only.
+    runtime
+        .send_prompt_command(
+            "coach this",
+            Vec::new(),
+            Some(t91_overrides(Some("coach"), None, false)),
+        )
+        .await
+        .expect("coach command");
+    let after_coach = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert_eq!(
+        t91_turn_requests(&main_provider).len(),
+        1,
+        "no main-provider request"
+    );
+    let coach_requests = t91_turn_requests(&coach_provider);
+    assert_eq!(coach_requests.len(), 1, "coach provider hit once");
+    assert_eq!(t91_request_model(&coach_requests[0]), "agent-model");
+    let coach_system = request_system_text(&coach_requests[0]);
+    assert!(
+        coach_system.contains("COACH_T91_PROMPT_MARKER"),
+        "custom agent prompt used: {coach_system}"
+    );
+    let coach_tools = t91_request_tools(&coach_requests[0]);
+    assert!(
+        coach_tools.contains(&"read".to_owned()),
+        "tools: {coach_tools:?}"
+    );
+    assert!(
+        coach_tools.contains(&"glob".to_owned()),
+        "tools: {coach_tools:?}"
+    );
+    assert!(
+        !coach_tools.iter().any(|tool| tool == "write"),
+        "tools: {coach_tools:?}"
+    );
+    assert!(
+        !coach_tools.iter().any(|tool| tool == "bash"),
+        "tools: {coach_tools:?}"
+    );
+    assert!(t91_has_text(&after_coach.messages, "COACH_AGENT_REPLY"));
+    // Per-invocation only: the session's saved agent/model are untouched.
+    assert_eq!(after_coach.agent, "build", "saved agent unchanged");
+    assert_eq!(after_coach.model_id, TEST_MODEL, "saved model unchanged");
+    assert_eq!(
+        after_coach
+            .session
+            .as_ref()
+            .map(|session| session.model_id.as_str()),
+        Some(TEST_MODEL)
+    );
+
+    // 3) `agent: coach` + `model: cheap-model`: the command's model wins over
+    //    the agent's own `model: agent-model` while the coach prompt/tools stay.
+    runtime
+        .send_prompt_command(
+            "coach on cheap",
+            Vec::new(),
+            Some(t91_overrides(Some("coach"), Some(CHEAP_MODEL), false)),
+        )
+        .await
+        .expect("coach + model command");
+    let after_model = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    let main_requests = t91_turn_requests(&main_provider);
+    assert_eq!(
+        main_requests.len(),
+        2,
+        "command model hits the main provider"
+    );
+    assert_eq!(t91_request_model(&main_requests[1]), CHEAP_MODEL);
+    let model_system = request_system_text(&main_requests[1]);
+    assert!(
+        model_system.contains("COACH_T91_PROMPT_MARKER"),
+        "coach prompt kept with the command model: {model_system}"
+    );
+    let model_tools = t91_request_tools(&main_requests[1]);
+    assert!(
+        model_tools.contains(&"read".to_owned()),
+        "tools: {model_tools:?}"
+    );
+    assert!(
+        model_tools.contains(&"glob".to_owned()),
+        "tools: {model_tools:?}"
+    );
+    assert!(
+        !model_tools.iter().any(|tool| tool == "write"),
+        "tools: {model_tools:?}"
+    );
+    assert_eq!(
+        t91_turn_requests(&coach_provider).len(),
+        1,
+        "agent's own model override not used when the command overrides the model"
+    );
+    assert!(t91_has_text(&after_model.messages, "COACH_CHEAP_REPLY"));
+    assert_eq!(after_model.agent, "build");
+    assert_eq!(after_model.model_id, TEST_MODEL);
+
+    // 4) A following plain send is back on Build + the session model: the
+    //    overrides never leaked into future turns.
+    runtime
+        .send_prompt("plain again")
+        .await
+        .expect("plain again");
+    let after_plain = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    let main_requests = t91_turn_requests(&main_provider);
+    assert_eq!(main_requests.len(), 3);
+    assert_eq!(t91_request_model(&main_requests[2]), TEST_MODEL);
+    assert!(!request_system_text(&main_requests[2]).contains("COACH_T91_PROMPT_MARKER"));
+    let again_tools = t91_request_tools(&main_requests[2]);
+    assert!(
+        again_tools.iter().any(|tool| tool == "write"),
+        "build tools: {again_tools:?}"
+    );
+    assert!(t91_has_text(&after_plain.messages, "MAIN_AGAIN_REPLY"));
+    assert_eq!(after_plain.agent, "build");
+    assert_eq!(after_plain.model_id, TEST_MODEL);
+    assert_eq!(
+        after_plain.session.as_ref().map(|session| session.id),
+        Some(session_id)
+    );
+
+    runtime.shutdown().await;
+    main_provider.shutdown().await;
+    coach_provider.shutdown().await;
+    title_provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t91_command_plan_is_read_only_invalid_overrides_never_send_and_save_validates() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(write_tool_turn("plan-blocked.txt", "blocked\n")),
+        ScriptedTurn::new(text_turn("PLAN_ONLY_REPLY")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    write_custom_agent(
+        &fixture,
+        "coach",
+        "---\ndescription: Coach\nmode: subagent\ntools: read\n---\nCOACH_PROMPT\n",
+    );
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    let created = runtime.new_session().await.expect("new session");
+    assert_eq!(created.agent, "build");
+
+    // `agent: plan` runs this main turn in read-only Plan mode without
+    // switching the session's saved mode.
+    runtime
+        .send_prompt_command(
+            "plan the change",
+            Vec::new(),
+            Some(t91_overrides(Some("plan"), None, false)),
+        )
+        .await
+        .expect("plan command");
+    let snapshot = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert_eq!(snapshot.mode, AgentMode::Build, "session mode unchanged");
+    assert_eq!(
+        snapshot.session.as_ref().map(|session| session.mode),
+        Some(AgentMode::Build)
+    );
+    let results = t85_tool_results(&snapshot);
+    assert_eq!(results.len(), 1, "one tool result: {results:?}");
+    assert!(results[0].1, "write is denied in Plan mode: {results:?}");
+    assert!(
+        results[0].0.to_lowercase().contains("read-only")
+            || results[0].0.to_lowercase().contains("plan"),
+        "clean read-only error: {results:?}"
+    );
+    assert!(
+        !fixture.workspace.join("plan-blocked.txt").exists(),
+        "Plan-mode command never writes the workspace"
+    );
+    assert!(t91_has_text(&snapshot.messages, "PLAN_ONLY_REPLY"));
+
+    // Invalid overrides are rejected BEFORE anything is reserved or sent:
+    // no provider call, no new message, no busy state, no half-expanded prompt.
+    let messages_before = snapshot.messages.len();
+    let requests_before = t91_turn_requests(&provider).len();
+    let invalid = [
+        (t91_overrides(Some("ghost"), None, false), "not loaded"),
+        (t91_overrides(Some("explore"), None, false), "subagent-only"),
+        (
+            t91_overrides(Some("plan"), None, true),
+            "cannot run as a subtask",
+        ),
+        (
+            t91_overrides(None, Some("ghost-model"), false),
+            "not in the model catalog",
+        ),
+        (t91_overrides(Some("coach"), None, false), "subagent-only"),
+    ];
+    for (overrides, expected) in invalid {
+        let error = runtime
+            .send_prompt_command("must not send", Vec::new(), Some(overrides))
+            .await
+            .expect_err("invalid command override must be rejected");
+        assert!(
+            error.contains(expected),
+            "error should mention {expected}: {error}"
+        );
+    }
+    let after_invalid = runtime.bootstrap().await.expect("bootstrap after invalid");
+    assert_eq!(
+        after_invalid.messages.len(),
+        messages_before,
+        "no message was appended"
+    );
+    assert_eq!(
+        t91_turn_requests(&provider).len(),
+        requests_before,
+        "no provider request"
+    );
+    assert!(!after_invalid.busy, "no turn was left busy");
+    assert!(after_invalid.running_session_ids.is_empty());
+    assert_eq!(
+        runtime
+            .composer_menu()
+            .await
+            .expect("menu")
+            .commands
+            .iter()
+            .filter(|c| c.name == "t91cmd")
+            .count(),
+        0
+    );
+
+    // Save-time validation + round-trip through the live overview and / menu.
+    let command_path = fixture.workspace.join(".opencode/commands/t91cmd.md");
+    std::fs::create_dir_all(fixture.workspace.join(".opencode/commands")).expect("commands dir");
+    std::fs::write(
+        &command_path,
+        "---\ndescription: Old t91\nagent: old\nmodel: old-model\nsubtask: true\ncolor: blue\n---\nOld body\n",
+    )
+    .expect("seed hand-written command");
+    let mut input = custom_command_input("t91cmd", "project");
+    input.agent = Some("plan".to_owned());
+    input.model = Some(TEST_MODEL.to_owned());
+    input.subtask = false;
+    input.body = "Plan $ARGUMENTS".to_owned();
+    let overview = runtime
+        .save_custom_command(input.clone())
+        .await
+        .expect("save plan command");
+    let row = overview
+        .custom_commands
+        .iter()
+        .find(|row| row.name == "t91cmd")
+        .expect("t91cmd row");
+    assert_eq!(row.agent.as_deref(), Some("plan"));
+    assert_eq!(row.model.as_deref(), Some(TEST_MODEL));
+    assert!(!row.subtask);
+    assert_eq!(row.extra_fields, vec!["color".to_owned()]);
+    let written = std::fs::read_to_string(&command_path).expect("read saved command");
+    assert!(written.contains("agent: \"plan\"\n"), "written: {written}");
+    assert!(
+        written.contains("model: \"test-model\"\n"),
+        "written: {written}"
+    );
+    assert!(!written.contains("subtask:"), "written: {written}");
+    assert!(!written.contains("oldagent"), "written: {written}");
+    assert!(
+        written.contains("color: blue\n"),
+        "unknown key preserved: {written}"
+    );
+    let menu = runtime.composer_menu().await.expect("menu after save");
+    let menu_row = menu
+        .commands
+        .iter()
+        .find(|command| command.name == "t91cmd")
+        .expect("t91cmd in menu");
+    assert_eq!(menu_row.agent.as_deref(), Some("plan"));
+    assert_eq!(menu_row.model.as_deref(), Some(TEST_MODEL));
+    assert!(!menu_row.subtask);
+    assert_eq!(menu_row.template.as_deref(), Some("Plan $ARGUMENTS"));
+
+    // A subagent-only custom agent is accepted only with subtask: true.
+    let mut subtask_input = custom_command_input("coachsub", "project");
+    subtask_input.agent = Some("coach".to_owned());
+    subtask_input.subtask = true;
+    let overview = runtime
+        .save_custom_command(subtask_input)
+        .await
+        .expect("save subtask command");
+    let row = overview
+        .custom_commands
+        .iter()
+        .find(|row| row.name == "coachsub")
+        .expect("coachsub row");
+    assert_eq!(row.agent.as_deref(), Some("coach"));
+    assert!(row.subtask);
+
+    let bad_cases: Vec<(crate::dto::CustomCommandInputDto, &str)> = vec![
+        (
+            {
+                let mut bad = custom_command_input("badagent", "project");
+                bad.agent = Some("ghost".to_owned());
+                bad
+            },
+            "not loaded",
+        ),
+        (
+            {
+                let mut bad = custom_command_input("badmodel", "project");
+                bad.model = Some("ghost-model".to_owned());
+                bad
+            },
+            "not in the model catalog",
+        ),
+        (
+            {
+                let mut bad = custom_command_input("badsub", "project");
+                bad.agent = Some("explore".to_owned());
+                bad
+            },
+            "subagent-only",
+        ),
+        (
+            {
+                let mut bad = custom_command_input("badplansub", "project");
+                bad.agent = Some("plan".to_owned());
+                bad.subtask = true;
+                bad
+            },
+            "cannot run as a subtask",
+        ),
+        (
+            {
+                let mut bad = custom_command_input("badcoach", "project");
+                bad.agent = Some("coach".to_owned());
+                bad
+            },
+            "subagent-only",
+        ),
+    ];
+    for (bad, expected) in bad_cases {
+        let name = bad.name.clone();
+        let error = runtime
+            .save_custom_command(bad)
+            .await
+            .expect_err("invalid command save must fail");
+        assert!(error.contains(expected), "save `{name}` error: {error}");
+        assert!(
+            !fixture
+                .workspace
+                .join(format!(".opencode/commands/{name}.md"))
+                .exists(),
+            "invalid save `{name}` must not create a file"
+        );
+    }
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t91_command_subtask_runs_a_real_child_task_and_appends_a_subtask_entry() {
+    let main_provider = MockProvider::start(vec![
+        ScriptedTurn::new(text_turn("GENERAL_SUBTASK_REPLY")),
+        ScriptedTurn::new(text_turn("BUILD_SUBTASK_REPLY")),
+    ])
+    .await;
+    let coach_provider = MockProvider::start(vec![
+        ScriptedTurn::new(tool_use_turn(
+            "toolu_t91_child_read",
+            "read",
+            &json!({"path": "note.txt"}),
+        )),
+        ScriptedTurn::new(text_turn("COACH_SUBTASK_REPLY")),
+    ])
+    .await;
+    let title_provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&main_provider.base_url);
+    write_subagent_provider_models(
+        fixture
+            .paths
+            .model_catalog
+            .as_deref()
+            .expect("fixture model catalog"),
+        &main_provider.base_url,
+        &coach_provider.base_url,
+        &title_provider.base_url,
+    );
+    fixture.seed_auth();
+    fixture
+        .paths
+        .auth_store()
+        .save_api_key("agentprov", "coach-test-key")
+        .expect("seed coach provider auth");
+    fixture.write_workspace_file("note.txt", "NOTE_FOR_T91\n");
+    write_custom_agent(
+        &fixture,
+        "coach",
+        "---\ndescription: Coach subtask\nmode: subagent\nmodel: agent-model\ntools: read, glob\npermission:\n  read: deny\n---\nCOACH_SUBTASK_PROMPT_MARKER\n",
+    );
+    let (runtime, sink) = start_runtime(&fixture).await;
+    let repo = opencode_storage::repository::SqliteRepository::open(
+        opencode_tui::runtime::database_path(&fixture.paths),
+    )
+    .expect("open test repository");
+
+    // 1) Custom subagent command: runs in a fresh child session on the agent's
+    //    own prompt/model/tools and T85 permission map (read: deny), with no
+    //    parent model turn. Its result lands in the parent as a subtask entry.
+    let parent_id = runtime
+        .send_prompt_command(
+            "T91_SUBTASK_ARGS",
+            Vec::new(),
+            Some(t91_overrides(Some("coach"), None, true)),
+        )
+        .await
+        .expect("coach subtask")
+        .session_id;
+    let parent = t91_wait_for_parent_messages(&runtime, 2, EVENT_TIMEOUT).await;
+    assert_eq!(parent.agent, "build", "parent agent unchanged");
+    assert_eq!(parent.model_id, TEST_MODEL, "parent model unchanged");
+    assert_eq!(parent.mode, AgentMode::Build, "parent mode unchanged");
+    assert_eq!(
+        parent.session.as_ref().map(|session| session.id),
+        Some(parent_id),
+        "the new parent session is displayed"
+    );
+    let children: Vec<_> = parent
+        .sessions
+        .iter()
+        .filter(|session| session.parent_id == Some(parent_id))
+        .collect();
+    assert_eq!(
+        children.len(),
+        1,
+        "one child session: {:?}",
+        parent.sessions
+    );
+    let child = children[0];
+    assert_eq!(
+        child.title, "T91 child task",
+        "child title from the command"
+    );
+    assert_eq!(
+        child.model_id, "agent-model",
+        "child uses the agent's model"
+    );
+    assert_eq!(
+        child.mode,
+        AgentMode::Explore,
+        "read-only custom child runs in Explore mode"
+    );
+
+    // Parent transcript: exactly a subtask tool call + result, no main turn.
+    assert_eq!(
+        parent.messages.len(),
+        2,
+        "parent messages: {:?}",
+        parent.messages
+    );
+    assert_eq!(parent.messages[0].role, Role::Assistant);
+    assert_eq!(parent.messages[1].role, Role::Tool);
+    let call = parent.messages[0]
+        .parts
+        .iter()
+        .find_map(|part| match part {
+            MessagePart::ToolCall {
+                name, arguments, ..
+            } => Some((name.clone(), arguments.clone())),
+            _ => None,
+        })
+        .expect("subtask tool call part");
+    assert_eq!(call.0, "subtask");
+    assert_eq!(call.1["agent"], "coach");
+    assert_eq!(call.1["model"], "agent-model");
+    assert_eq!(call.1["session_id"], child.id.to_string());
+    let result = t85_tool_results(&parent);
+    assert_eq!(result.len(), 1);
+    assert!(!result[0].1, "subtask result is not an error: {result:?}");
+    assert!(
+        result[0].0.contains("COACH_SUBTASK_REPLY"),
+        "result: {result:?}"
+    );
+    assert!(
+        parent.messages.iter().all(|message| !message
+            .parts
+            .iter()
+            .any(|part| matches!(part, MessagePart::Text { .. }))),
+        "no main assistant text turn was appended to the parent"
+    );
+
+    // Child transcript: the expanded prompt, the denied read, the final reply.
+    let child_messages = repo.load_messages(child.id).expect("load child transcript");
+    let child_texts: Vec<String> = child_messages
+        .iter()
+        .filter(|message| message.role == Role::User)
+        .flat_map(|message| message.parts.iter())
+        .filter_map(|part| match part {
+            MessagePart::Text { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(child_texts, vec!["T91_SUBTASK_ARGS".to_owned()]);
+    let child_results: Vec<(String, bool)> = child_messages
+        .iter()
+        .flat_map(|message| message.parts.iter())
+        .filter_map(|part| match part {
+            MessagePart::ToolResult {
+                output, is_error, ..
+            } => Some((output.clone(), *is_error)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(child_results.len(), 1);
+    assert!(
+        child_results[0].1,
+        "agent read: deny blocks the child: {child_results:?}"
+    );
+    assert!(
+        child_results[0].0.to_lowercase().contains("denied")
+            || child_results[0].0.to_lowercase().contains("permission"),
+        "clean permission error: {child_results:?}"
+    );
+    assert!(
+        child_messages.iter().any(|message| message.role == Role::Assistant
+            && message.parts.iter().any(|part| matches!(part, MessagePart::Text { text } if text.contains("COACH_SUBTASK_REPLY")))),
+        "child final reply persisted"
+    );
+
+    // Child provider: coach provider on its own model, coach prompt, read/glob
+    // only, and the permission denied without a prompt.
+    let coach_requests = t91_turn_requests(&coach_provider);
+    assert_eq!(coach_requests.len(), 2, "read step + final reply step");
+    for body in &coach_requests {
+        assert_eq!(t91_request_model(body), "agent-model");
+        assert!(request_system_text(body).contains("COACH_SUBTASK_PROMPT_MARKER"));
+        let tools = t91_request_tools(body);
+        assert!(tools.contains(&"read".to_owned()), "tools: {tools:?}");
+        assert!(tools.contains(&"glob".to_owned()), "tools: {tools:?}");
+        assert!(
+            !tools.iter().any(|tool| tool == "write"),
+            "tools: {tools:?}"
+        );
+        assert!(
+            !tools.iter().any(|tool| tool == "subagent"),
+            "tools: {tools:?}"
+        );
+        assert!(
+            body.contains("T91_SUBTASK_ARGS"),
+            "expanded prompt sent to child"
+        );
+    }
+    assert_eq!(
+        t85_permission_prompt_count(&sink),
+        0,
+        "agent deny needs no prompt"
+    );
+    assert_eq!(
+        t91_turn_requests(&main_provider).len(),
+        0,
+        "no parent main-model request"
+    );
+
+    // 2) Explicit-session send with `agent: general` + a command `model:`
+    //    override: child runs the general prompt on the command's catalog model.
+    let accepted = runtime
+        .send_prompt_to_session_command(
+            &parent_id.to_string(),
+            "T91_GENERAL_ARGS",
+            Some(crate::dto::CommandOverridesDto {
+                agent: Some("general".to_owned()),
+                model: Some(CHEAP_MODEL.to_owned()),
+                subtask: true,
+                title: Some("Run general child".to_owned()),
+            }),
+        )
+        .await
+        .expect("general subtask");
+    assert_eq!(
+        accepted.session_id, parent_id,
+        "returns the parent session id"
+    );
+    let parent = t91_wait_for_parent_messages(&runtime, 4, EVENT_TIMEOUT).await;
+    let general_child = parent
+        .sessions
+        .iter()
+        .find(|session| {
+            session.parent_id == Some(parent_id) && session.title == "Run general child"
+        })
+        .expect("general child session");
+    assert_eq!(
+        general_child.model_id, CHEAP_MODEL,
+        "command model override applies"
+    );
+    assert_eq!(
+        general_child.mode,
+        AgentMode::Build,
+        "General child is write-capable"
+    );
+    let main_requests = t91_turn_requests(&main_provider);
+    assert_eq!(
+        main_requests.len(),
+        1,
+        "one general child request, no parent turn"
+    );
+    assert_eq!(t91_request_model(&main_requests[0]), CHEAP_MODEL);
+    let general_system = request_system_text(&main_requests[0]);
+    assert!(
+        general_system.contains("General subagent"),
+        "general child prompt used: {general_system}"
+    );
+    assert!(!general_system.contains("COACH_SUBTASK_PROMPT_MARKER"));
+    let general_tools = t91_request_tools(&main_requests[0]);
+    assert!(
+        general_tools.iter().any(|tool| tool == "write"),
+        "tools: {general_tools:?}"
+    );
+    assert!(
+        !general_tools.iter().any(|tool| tool == "subagent"),
+        "tools: {general_tools:?}"
+    );
+    assert!(main_requests[0].contains("T91_GENERAL_ARGS"));
+    let general_messages = repo
+        .load_messages(general_child.id)
+        .expect("load general child");
+    assert!(general_messages
+        .iter()
+        .any(|message| message.role == Role::User
+            && message.parts.iter().any(
+                |part| matches!(part, MessagePart::Text { text } if text == "T91_GENERAL_ARGS")
+            )));
+    assert!(general_messages.iter().any(|message| message.role == Role::Assistant
+        && message.parts.iter().any(|part| matches!(part, MessagePart::Text { text } if text.contains("GENERAL_SUBTASK_REPLY")))));
+    assert_eq!(
+        parent.messages.len(),
+        4,
+        "two subtask tool entries in the parent"
+    );
+    assert!(parent.messages.iter().all(|message| !message
+        .parts
+        .iter()
+        .any(|part| matches!(part, MessagePart::Text { .. }))));
+    assert_eq!(parent.agent, "build");
+    assert_eq!(parent.model_id, TEST_MODEL);
+
+    // 3) `subtask: true` with no agent: the session's current agent (Build)
+    //    runs the child on the full Build prompt/toolset minus `subagent`.
+    runtime
+        .send_prompt_command(
+            "T91_DEFAULT_CHILD_ARGS",
+            Vec::new(),
+            Some(crate::dto::CommandOverridesDto {
+                agent: None,
+                model: None,
+                subtask: true,
+                title: Some("Default child".to_owned()),
+            }),
+        )
+        .await
+        .expect("default subtask");
+    let parent = t91_wait_for_parent_messages(&runtime, 6, EVENT_TIMEOUT).await;
+    let default_child = parent
+        .sessions
+        .iter()
+        .find(|session| session.parent_id == Some(parent_id) && session.title == "Default child")
+        .expect("default child session");
+    assert_eq!(default_child.model_id, TEST_MODEL);
+    assert_eq!(default_child.mode, AgentMode::Build);
+    let main_requests = t91_turn_requests(&main_provider);
+    assert_eq!(main_requests.len(), 2);
+    assert_eq!(t91_request_model(&main_requests[1]), TEST_MODEL);
+    let build_system = request_system_text(&main_requests[1]);
+    assert!(
+        !build_system.contains("General subagent"),
+        "build child uses the main Build prompt"
+    );
+    let build_tools = t91_request_tools(&main_requests[1]);
+    assert!(
+        build_tools.iter().any(|tool| tool == "write"),
+        "tools: {build_tools:?}"
+    );
+    assert!(
+        !build_tools.iter().any(|tool| tool == "subagent"),
+        "children never recurse: {build_tools:?}"
+    );
+    assert!(main_requests[1].contains("T91_DEFAULT_CHILD_ARGS"));
+    let default_results = t85_tool_results(&parent);
+    assert_eq!(default_results.len(), 3);
+    assert!(
+        default_results[2].0.contains("BUILD_SUBTASK_REPLY"),
+        "results: {default_results:?}"
+    );
+
+    // 4) `plan` is rejected for subtasks; the parent transcript stays intact.
+    let error = runtime
+        .send_prompt_command(
+            "must not run",
+            Vec::new(),
+            Some(t91_overrides(Some("plan"), None, true)),
+        )
+        .await
+        .expect_err("plan subtask must be rejected");
+    assert!(error.contains("cannot run as a subtask"), "error: {error}");
+    assert_eq!(
+        runtime.bootstrap().await.expect("bootstrap").messages.len(),
+        6,
+        "rejected subtask appended nothing"
+    );
+    assert_eq!(t91_turn_requests(&main_provider).len(), 2);
+    assert_eq!(t91_turn_requests(&coach_provider).len(), 2);
+
+    runtime.shutdown().await;
+    main_provider.shutdown().await;
+    coach_provider.shutdown().await;
+    title_provider.shutdown().await;
 }

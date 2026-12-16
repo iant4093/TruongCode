@@ -1523,6 +1523,9 @@ pub fn custom_command_settings(entries: &[CommandFileEntry]) -> Vec<CustomComman
                 name: definition.name.clone(),
                 description: definition.description.clone(),
                 argument_hint: definition.argument_hint.clone(),
+                agent: definition.agent.clone(),
+                model: definition.model.clone(),
+                subtask: definition.subtask,
                 template: definition.body.clone(),
                 scope: match definition.scope {
                     opencode_integrations::config::ConfigScope::Global => "global",

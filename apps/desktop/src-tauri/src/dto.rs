@@ -468,8 +468,9 @@ pub struct SettingsOverview {
 /// Lists a project or global `.md` command even when a same-named command in
 /// the other scope shadows it: `overrides_global` marks the effective project
 /// row, `shadowed` marks the hidden global row. `extra_fields` names unknown
-/// frontmatter keys (for example `agent`, `model`, `subtask`) that the editor
-/// preserves verbatim; values are not exposed.
+/// T91: `agent`, `model` and `subtask` are managed execution fields with their
+/// own typed properties below; `extra_fields` names only *unknown* frontmatter
+/// keys that the editor preserves verbatim.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomCommandSettingDto {
     /// Command name without the leading slash (filename stem).
@@ -478,6 +479,14 @@ pub struct CustomCommandSettingDto {
     pub description: Option<String>,
     /// Optional `argument-hint` frontmatter value.
     pub argument_hint: Option<String>,
+    /// T91: optional `agent` frontmatter value (`build`/`plan`, a loaded
+    /// custom primary, or `explore`/`general`/a subagent with `subtask`).
+    pub agent: Option<String>,
+    /// T91: optional `model` frontmatter value (catalog model id).
+    pub model: Option<String>,
+    /// T91: `subtask` frontmatter boolean (default `false`): run the expanded
+    /// template as a child task instead of a main turn.
+    pub subtask: bool,
     /// Prompt template body (Markdown, may contain `$ARGUMENTS` / `$1..$N`).
     pub template: String,
     /// `project` (`.opencode/commands`) or `global` (`commands`) layer.
@@ -488,7 +497,8 @@ pub struct CustomCommandSettingDto {
     pub overrides_global: bool,
     /// True for a global command hidden by a same-named project command.
     pub shadowed: bool,
-    /// Names of unknown frontmatter keys preserved verbatim on edit.
+    /// Names of unknown frontmatter keys preserved verbatim on edit (`agent`,
+    /// `model` and `subtask` are managed and never listed here).
     pub extra_fields: Vec<String>,
 }
 
@@ -503,10 +513,43 @@ pub struct CustomCommandInputDto {
     /// Optional one-line argument hint (≤120 characters); blank means none.
     #[serde(default)]
     pub argument_hint: Option<String>,
+    /// T91: optional `agent` (primary/subagent name or built-in); blank/omitted
+    /// means the session's current agent.
+    #[serde(default)]
+    pub agent: Option<String>,
+    /// T91: optional `model` (catalog model id); blank/omitted means the
+    /// session's current model (or the selected agent's model override).
+    #[serde(default)]
+    pub model: Option<String>,
+    /// T91: run the expanded template as a child task (`subtask: true`).
+    #[serde(default)]
+    pub subtask: bool,
     /// Required prompt template body (≤16 KiB).
     pub body: String,
     /// `project` or `global`.
     pub scope: String,
+}
+
+/// T91: per-invocation overrides expanded from a typed custom command's
+/// frontmatter. Sent with `send_prompt` / `send_prompt_to_session` (and stored
+/// on queued follow-ups) so a command's `agent` / `model` / `subtask` apply to
+/// that invocation only — the session's saved agent, model and mode stay
+/// untouched. `title` is an optional child-session title for `subtask: true`
+/// (the command's description).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct CommandOverridesDto {
+    /// `build`, `plan`, `explore`, `general` or a loaded custom agent name.
+    #[serde(default)]
+    pub agent: Option<String>,
+    /// Catalog model id for this turn / child task.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Run the expanded template as a child task instead of a main turn.
+    #[serde(default)]
+    pub subtask: bool,
+    /// Optional child-session title used only when `subtask` is true.
+    #[serde(default)]
+    pub title: Option<String>,
 }
 
 /// One custom skill file row for Settings → Skills (T86).
@@ -972,6 +1015,16 @@ pub struct ComposerCommand {
     pub hint: Option<String>,
     /// Prompt template body for custom commands; `None` for built-ins.
     pub template: Option<String>,
+    /// T91: optional `agent` frontmatter value carried for the send/queue/steer
+    /// boundary (the host re-validates it at send time).
+    #[serde(default)]
+    pub agent: Option<String>,
+    /// T91: optional `model` frontmatter value carried for the send boundary.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// T91: `subtask` frontmatter boolean carried for the send boundary.
+    #[serde(default)]
+    pub subtask: bool,
     /// Whether the command is built in (as opposed to a workspace template).
     pub builtin: bool,
 }
@@ -1484,6 +1537,9 @@ mod tests {
                     description: "Switch to PLAN mode (read-only)".to_owned(),
                     hint: None,
                     template: None,
+                    agent: None,
+                    model: None,
+                    subtask: false,
                     builtin: true,
                 },
                 ComposerCommand {
@@ -1491,6 +1547,9 @@ mod tests {
                     description: "Review the pending diff".to_owned(),
                     hint: Some("<focus>".to_owned()),
                     template: Some("Review this diff carefully: $ARGUMENTS".to_owned()),
+                    agent: Some("reviewer2".to_owned()),
+                    model: Some("muse-ember-1.1".to_owned()),
+                    subtask: true,
                     builtin: false,
                 },
             ],
@@ -1514,6 +1573,9 @@ mod tests {
                         "description": "Switch to PLAN mode (read-only)",
                         "hint": null,
                         "template": null,
+                        "agent": null,
+                        "model": null,
+                        "subtask": false,
                         "builtin": true,
                     },
                     {
@@ -1521,6 +1583,9 @@ mod tests {
                         "description": "Review the pending diff",
                         "hint": "<focus>",
                         "template": "Review this diff carefully: $ARGUMENTS",
+                        "agent": "reviewer2",
+                        "model": "muse-ember-1.1",
+                        "subtask": true,
                         "builtin": false,
                     },
                 ],

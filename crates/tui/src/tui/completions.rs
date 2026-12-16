@@ -203,6 +203,13 @@ pub struct SlashCommand {
     pub hint: Option<String>,
     /// Prompt template body (custom commands only).
     pub template: Option<String>,
+    /// T91: optional `agent` frontmatter value (desktop execution; the TUI
+    /// palette only prefills the template).
+    pub agent: Option<String>,
+    /// T91: optional `model` frontmatter value (desktop execution).
+    pub model: Option<String>,
+    /// T91: `subtask` frontmatter boolean (desktop execution).
+    pub subtask: bool,
 }
 
 impl SlashCommand {
@@ -214,6 +221,9 @@ impl SlashCommand {
             kind: SlashCommandKind::Builtin(command),
             hint: None,
             template: None,
+            agent: None,
+            model: None,
+            subtask: false,
         }
     }
 
@@ -230,6 +240,9 @@ impl SlashCommand {
             kind: SlashCommandKind::Custom,
             hint: definition.argument_hint.clone(),
             template: Some(definition.body.clone()),
+            agent: definition.agent.clone(),
+            model: definition.model.clone(),
+            subtask: definition.subtask,
         }
     }
 
@@ -245,6 +258,9 @@ impl SlashCommand {
             kind: SlashCommandKind::Custom,
             hint: None,
             template: Some(template.into()),
+            agent: None,
+            model: None,
+            subtask: false,
         }
     }
 
@@ -897,6 +913,9 @@ mod tests {
             name: "review".to_owned(),
             description: Some("Review the pending diff".to_owned()),
             argument_hint: Some("<focus>".to_owned()),
+            agent: Some("reviewer2".to_owned()),
+            model: Some("muse-ember-1.1".to_owned()),
+            subtask: true,
             body: "Review this diff carefully: $ARGUMENTS".to_owned(),
             path: std::path::PathBuf::from("/tmp/review.md"),
             scope: opencode_integrations::config::ConfigScope::Project,
@@ -913,6 +932,11 @@ mod tests {
             custom.template.as_deref(),
             Some("Review this diff carefully: $ARGUMENTS")
         );
+        // T91: execution fields are carried through the palette entry (the
+        // desktop menu maps them; the TUI palette itself only prefills).
+        assert_eq!(custom.agent.as_deref(), Some("reviewer2"));
+        assert_eq!(custom.model.as_deref(), Some("muse-ember-1.1"));
+        assert!(custom.subtask);
         assert!(!custom.is_builtin());
     }
 
