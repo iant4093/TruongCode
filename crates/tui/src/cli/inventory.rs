@@ -174,6 +174,11 @@ fn is_false(value: &bool) -> bool {
 }
 
 /// JSON/human payload of `commands list`.
+///
+/// Built-ins are the eight config-level slash commands (the reserved
+/// `RESERVED_COMMAND_NAMES` set) from the shared [`builtin_commands`] list;
+/// the TUI-only `/agent` primary-agent picker (T98) is not part of this
+/// published inventory, so its shape is unchanged.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CommandsList {
     /// Built-ins in palette order, then custom files (project before shadowed global).

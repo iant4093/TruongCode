@@ -24,11 +24,12 @@ use opencode_core::mode::AgentMode;
 use opencode_core::model::ModelSpec;
 use opencode_core::permission::{PermissionDecision, PermissionRequest};
 use opencode_core::todo::TodoItem;
+use opencode_integrations::config::{expand_command_template, parse_command_draft};
 use opencode_storage::repository::SessionRecord;
 
 use crate::tui::completions::{
-    builtin_commands, filter_files, filter_slash_commands, BuiltinCommand, FileMatch, SlashCommand,
-    SlashCommandKind, MAX_COMPLETION_ITEMS,
+    filter_files, filter_slash_commands, tui_builtin_commands, BuiltinCommand, FileMatch,
+    SlashCommand, SlashCommandKind, MAX_COMPLETION_ITEMS,
 };
 
 /// How long the second Esc / Ctrl+C press may follow the first to quit.
@@ -43,11 +44,72 @@ pub const MOUSE_SCROLL_LINES: usize = 3;
 /// Maximum number of composer rows kept visible before scrolling internally.
 pub const MAX_COMPOSER_ROWS: usize = 5;
 
+/// One loaded agent row for the T98 `/agent` picker and typed-command
+/// validation. The default Build agent is always the first row
+/// (`id: "build"`, `primary: true`); loaded custom definitions follow in
+/// deterministic name order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentChoice {
+    /// Runtime agent id: `"build"` for the default, otherwise the custom
+    /// definition name (`.opencode/agents/<name>.md`).
+    pub id: String,
+    /// One-line description (custom definitions: their `description`).
+    pub description: String,
+    /// Effective model id for this agent (resolved custom model override or
+    /// the runtime's selected model).
+    pub model: String,
+    /// Compact tool-policy summary (`Full toolset` / `Only: read, glob` / …).
+    pub tools: String,
+    /// Whether this agent can be selected as the main chat agent
+    /// (`mode: primary` or `mode: all`; Build is always primary).
+    pub primary: bool,
+}
+
+/// A validated, expanded typed custom command ready for the host (T98).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandInvocation {
+    /// Command name without the leading slash.
+    pub name: String,
+    /// Raw composer draft (`/name args…`) kept so the host can restore the
+    /// composer for editing when execution cannot start.
+    pub draft: String,
+    /// Expanded prompt template (arguments substituted; append fallback).
+    pub prompt: String,
+    /// `agent` frontmatter override (`None` = the session's active agent).
+    pub agent: Option<String>,
+    /// `model` frontmatter override (`None` = the agent/session model).
+    pub model: Option<String>,
+    /// `subtask` frontmatter: run the expanded prompt as a real child task.
+    pub subtask: bool,
+    /// Child-session title for subtask commands (description or `/name`).
+    pub title: String,
+}
+
+/// Result of interpreting the composer draft as a typed custom command at
+/// Enter time (T98).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CustomCommandSubmit {
+    /// The draft is not a typed `/custom args` command; send it as an ordinary
+    /// prompt.
+    NotCommand,
+    /// The draft matched a custom command but failed validation (agent/model);
+    /// an error notice was pushed and the composer text is preserved.
+    Rejected,
+    /// Expanded and validated; the host must run this invocation.
+    Run(CommandInvocation),
+}
+
 /// One user-visible action the async host must perform against the runtime.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
     /// Run a turn with the given prompt on the current runner/session.
     SendPrompt(String),
+    /// T98: run a typed custom command's expanded prompt with its
+    /// per-invocation agent/model/plan/subtask overrides.
+    SendCommand(CommandInvocation),
+    /// T98: switch the session's primary agent (`None` = Build/default).
+    /// Persisted to the `session_agents` sidecar and applied to the next turn.
+    SetAgent(Option<String>),
     /// Call `runner.cancel()` for the active turn.
     CancelTurn,
     /// Leave the TUI (idle double-tap Esc / Ctrl+C).
@@ -519,6 +581,13 @@ pub enum Overlay {
         /// Selected index into `sessions`.
         selected: usize,
     },
+    /// T98: primary-agent picker listing Build plus loaded custom primary
+    /// agents (`mode: primary` / `mode: all`). `selected` indexes the filtered
+    /// primary rows (see [`AppState::primary_agent_indices`]).
+    Agent {
+        /// Selected index into the primary-agent rows.
+        selected: usize,
+    },
     /// Full keymap + slash command help.
     Help,
 }
@@ -539,7 +608,10 @@ impl Overlay {
     pub fn is_modal(&self) -> bool {
         matches!(
             self,
-            Overlay::Model { .. } | Overlay::Sessions { .. } | Overlay::Help
+            Overlay::Model { .. }
+                | Overlay::Sessions { .. }
+                | Overlay::Agent { .. }
+                | Overlay::Help
         )
     }
 }
@@ -563,6 +635,11 @@ pub struct AppState {
     pub catalog_models: Vec<ModelSpec>,
     /// Slash-command palette (built-ins + loaded custom commands).
     pub commands: Vec<SlashCommand>,
+    /// T98: loaded agents for `/agent` and per-command validation (Build
+    /// first, then custom definitions in name order).
+    pub agents: Vec<AgentChoice>,
+    /// T98: the session's persisted primary agent (`None` = Build/default).
+    pub active_agent: Option<String>,
     /// Workspace files indexed for `@file` completion.
     pub workspace_files: Vec<String>,
     /// Summed token usage and cost for the active session.
@@ -629,7 +706,9 @@ impl AppState {
             mode: AgentMode::Build,
             model_id: String::new(),
             catalog_models: Vec::new(),
-            commands: builtin_commands(),
+            commands: tui_builtin_commands(),
+            agents: Vec::new(),
+            active_agent: None,
             workspace_files: Vec::new(),
             tokens: TokenTotals::default(),
             busy: false,
@@ -680,6 +759,30 @@ impl AppState {
         self
     }
 
+    /// T98: set the loaded agent rows (Build first, then custom definitions).
+    pub fn with_agents(mut self, agents: Vec<AgentChoice>) -> Self {
+        self.agents = agents;
+        self
+    }
+
+    /// T98: replace the loaded agent rows after a runtime rebuild (for example
+    /// a `/model` switch refreshes Build's effective model).
+    pub fn set_agents(&mut self, agents: Vec<AgentChoice>) {
+        self.agents = agents;
+    }
+
+    /// T98: mirror the session's active primary agent (`None` = Build) for the
+    /// status rail and picker marker. The host owns persistence and runner
+    /// construction.
+    pub fn set_active_agent(&mut self, agent: Option<String>) {
+        self.active_agent = agent;
+    }
+
+    /// T98: display label of the active primary agent (`build` when default).
+    pub fn active_agent_label(&self) -> &str {
+        self.active_agent.as_deref().unwrap_or("build")
+    }
+
     /// Set the workspace files indexed for `@file` completion.
     pub fn with_workspace_files(mut self, files: Vec<String>) -> Self {
         self.workspace_files = files;
@@ -718,6 +821,10 @@ impl AppState {
         self.session_id = Some(session.id);
         self.session_title = session.title.clone();
         self.mode = session.mode;
+        // T98: sessions start on the default Build agent; the host re-applies
+        // the persisted `session_agents` sidecar after loading (or when a new
+        // session explicitly selects one).
+        self.active_agent = None;
         self.transcript.clear();
         self.tokens = TokenTotals::default();
         self.busy = false;
@@ -1361,6 +1468,427 @@ impl AppState {
         self.overlay = Overlay::Help;
     }
 
+    // -----------------------------------------------------------------------
+    // T98: primary-agent picker + typed `/agent` selection
+    // -----------------------------------------------------------------------
+
+    /// Indices into [`Self::agents`] of the rows selectable as the main agent:
+    /// the default Build row plus loaded custom definitions with
+    /// `mode: primary` or `mode: all`, in display order.
+    pub fn primary_agent_indices(&self) -> Vec<usize> {
+        self.agents
+            .iter()
+            .enumerate()
+            .filter_map(|(index, agent)| agent.primary.then_some(index))
+            .collect()
+    }
+
+    /// Open the `/agent` primary-agent picker. A running turn blocks the
+    /// picker with a clear warning (agent changes are only allowed between
+    /// turns; the current turn is never interrupted).
+    pub fn open_agents(&mut self) {
+        self.reset_interrupt();
+        if self.busy {
+            self.push_notice(
+                NoticeKind::Warning,
+                "Cannot switch agents while a turn is running — press Esc to cancel first",
+            );
+            return;
+        }
+        let indices = self.primary_agent_indices();
+        if indices.is_empty() {
+            self.push_notice(
+                NoticeKind::Warning,
+                "No primary agents are loaded — add .opencode/agents/<name>.md with mode: primary",
+            );
+            return;
+        }
+        let current = self.active_agent.as_deref().unwrap_or("build");
+        let selected = indices
+            .iter()
+            .position(|&index| {
+                self.agents
+                    .get(index)
+                    .is_some_and(|agent| agent.id == current)
+            })
+            .unwrap_or(0);
+        self.overlay = Overlay::Agent { selected };
+    }
+
+    /// T98: select a primary agent by name (`build` / `default` clear the
+    /// selection back to Build). Unknown and subagent-only names push a clean
+    /// error notice and leave the selection unchanged; a running turn blocks
+    /// the change. Returns the host effect on success.
+    pub fn switch_agent(&mut self, name: &str) -> Vec<Effect> {
+        self.select_agent_by_name(name).0
+    }
+
+    /// Shared `/agent <name>` + picker selection logic. The boolean is `true`
+    /// when the draft was accepted (selection changed or already current) and
+    /// the composer may be cleared.
+    fn select_agent_by_name(&mut self, name: &str) -> (Vec<Effect>, bool) {
+        if self.busy {
+            self.push_notice(
+                NoticeKind::Warning,
+                "Cannot switch agents while a turn is running — press Esc to cancel first",
+            );
+            return (Vec::new(), false);
+        }
+        let trimmed = name.trim();
+        let lowered = trimmed.to_ascii_lowercase();
+        if trimmed.is_empty() || lowered == "build" || lowered == "default" {
+            return self.apply_agent_selection(None);
+        }
+        if matches!(lowered.as_str(), "explore" | "general") {
+            self.push_subagent_only_agent_notice(trimmed);
+            return (Vec::new(), false);
+        }
+        let matched = self
+            .agents
+            .iter()
+            .find(|agent| agent.id == trimmed || agent.id.eq_ignore_ascii_case(trimmed))
+            .cloned();
+        match matched {
+            Some(agent) if agent.primary && agent.id != "build" => {
+                self.apply_agent_selection(Some(agent.id))
+            }
+            Some(_) => {
+                self.push_subagent_only_agent_notice(trimmed);
+                (Vec::new(), false)
+            }
+            None => {
+                let mut available = vec!["build".to_owned()];
+                available.extend(
+                    self.agents
+                        .iter()
+                        .filter(|agent| agent.primary && agent.id != "build")
+                        .map(|agent| agent.id.clone()),
+                );
+                self.push_notice(
+                    NoticeKind::Error,
+                    format!(
+                        "Unknown agent `{trimmed}` — available primary agents: {}",
+                        available.join(", ")
+                    ),
+                );
+                (Vec::new(), false)
+            }
+        }
+    }
+
+    fn apply_agent_selection(&mut self, target: Option<String>) -> (Vec<Effect>, bool) {
+        if self.active_agent == target {
+            let label = target.as_deref().unwrap_or("build");
+            self.push_notice(NoticeKind::Info, format!("Already using agent `{label}`"));
+            return (Vec::new(), true);
+        }
+        self.set_active_agent(target.clone());
+        (vec![Effect::SetAgent(target)], true)
+    }
+
+    fn push_subagent_only_agent_notice(&mut self, name: &str) {
+        self.push_notice(
+            NoticeKind::Error,
+            format!(
+                "Agent `{name}` is subagent-only and cannot be the main agent — choose build or a loaded custom primary agent (subagent agents only run through a `subtask: true` command)"
+            ),
+        );
+    }
+
+    /// T98: handle a typed `/agent` or `/agent <name>` draft at Enter time.
+    ///
+    /// The bare `/agent` paletted through the completion popup is handled by
+    /// [`BuiltinCommand::Agent`] before this method; this path covers
+    /// `/agent coach`, `/agent build` and `/agent default` (which close the
+    /// popup once whitespace is typed). Returns `None` when the composer does
+    /// not hold an `/agent` invocation so the caller sends it normally.
+    /// Invalid names and a busy turn push a notice and **preserve** the draft.
+    pub fn submit_agent_draft(&mut self) -> Option<Vec<Effect>> {
+        let draft = self.composer.text();
+        let trimmed = draft.trim();
+        let rest = trimmed.strip_prefix("/agent")?;
+        let args = if rest.is_empty() {
+            ""
+        } else if rest.chars().next().is_some_and(char::is_whitespace) {
+            rest.trim()
+        } else {
+            return None;
+        };
+        if self.busy {
+            self.push_notice(
+                NoticeKind::Warning,
+                "Cannot switch agents while a turn is running — press Esc to cancel first",
+            );
+            return Some(Vec::new());
+        }
+        self.overlay = Overlay::None;
+        if args.is_empty() {
+            self.composer.clear();
+            self.open_agents();
+            return Some(Vec::new());
+        }
+        let (effects, accepted) = self.select_agent_by_name(args);
+        if accepted {
+            self.composer.clear();
+            self.reset_interrupt();
+        }
+        Some(effects)
+    }
+
+    // -----------------------------------------------------------------------
+    // T98: typed custom-command expansion + per-invocation overrides
+    // -----------------------------------------------------------------------
+
+    /// Interpret the composer draft as a typed custom command (`/name args…`).
+    ///
+    /// * `NotCommand` — not a loaded custom command: send the draft as an
+    ///   ordinary prompt (built-ins, unknown names and plain prose keep their
+    ///   previous path; selecting a custom command from the popup still just
+    ///   prefills its template).
+    /// * `Rejected` — matched a custom command but its `agent`/`model`
+    ///   override is invalid (or the template expanded to an empty prompt):
+    ///   an error notice was pushed and the composer text is preserved.
+    /// * `Run` — expanded via the shared desktop-parity helper and ready for
+    ///   the host to execute with this turn's overrides.
+    pub fn submit_custom_command_draft(&mut self) -> CustomCommandSubmit {
+        let draft = self.composer.text();
+        let Some(parsed) = parse_command_draft(&draft) else {
+            return CustomCommandSubmit::NotCommand;
+        };
+        let Some(command) = self
+            .commands
+            .iter()
+            .find(|command| !command.is_builtin() && command.name == parsed.name)
+            .cloned()
+        else {
+            return CustomCommandSubmit::NotCommand;
+        };
+        let Some(template) = command.template.clone() else {
+            return CustomCommandSubmit::NotCommand;
+        };
+        let prompt = expand_command_template(&template, parsed.args_text);
+        if prompt.trim().is_empty() {
+            self.push_notice(
+                NoticeKind::Error,
+                format!(
+                    "Command `/{name}` expanded to an empty prompt — add a template body or arguments and try again",
+                    name = command.name
+                ),
+            );
+            return CustomCommandSubmit::Rejected;
+        }
+        let agent = command
+            .agent
+            .clone()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        let model = command
+            .model
+            .clone()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        if let Some(issue) = self.command_agent_issue(agent.as_deref(), command.subtask) {
+            self.push_notice(
+                NoticeKind::Error,
+                format!("Cannot run `/{name}`: {issue}", name = command.name),
+            );
+            return CustomCommandSubmit::Rejected;
+        }
+        if let Some(issue) = self.command_model_issue(model.as_deref()) {
+            self.push_notice(
+                NoticeKind::Error,
+                format!("Cannot run `/{name}`: {issue}", name = command.name),
+            );
+            return CustomCommandSubmit::Rejected;
+        }
+        let title = {
+            let description = command.description.trim();
+            if description.is_empty() || description == "Custom command template" {
+                format!("/{}", command.name)
+            } else {
+                description.to_owned()
+            }
+        };
+        CustomCommandSubmit::Run(CommandInvocation {
+            name: command.name.clone(),
+            draft,
+            prompt,
+            agent,
+            model,
+            subtask: command.subtask,
+            title,
+        })
+    }
+
+    /// T98: validate a custom command's `agent` override for the main turn
+    /// (`subtask == false`) or a child task (`subtask == true`). Mirrors the
+    /// desktop save/send-time rules: empty/`build`/`default` = the invocation's
+    /// default agent, `plan` = read-only Plan main turn (never a subtask),
+    /// `explore`/`general` and custom `mode: subagent` definitions only valid
+    /// with `subtask: true`, everything else must be a loaded custom agent.
+    fn command_agent_issue(&self, agent: Option<&str>, subtask: bool) -> Option<String> {
+        let agent = agent?;
+        match agent {
+            "build" | "default" => None,
+            "plan" => {
+                if subtask {
+                    Some(
+                        "`plan` cannot run as a subtask — use `explore` (read-only), `general`, `build`, or a custom agent, or turn off subtask".to_owned(),
+                    )
+                } else {
+                    None
+                }
+            }
+            "explore" | "general" => {
+                if subtask {
+                    None
+                } else {
+                    Some(format!(
+                        "`{agent}` is a subagent-only agent and can only run with `subtask: true` — choose build, plan, or a custom primary agent for a main turn"
+                    ))
+                }
+            }
+            name => match self
+                .agents
+                .iter()
+                .find(|choice| choice.id == name)
+            {
+                Some(choice) if choice.id == "build" => None,
+                Some(choice) if choice.primary || subtask => None,
+                Some(_) => Some(format!(
+                    "`{name}` is a subagent-only agent and can only run with `subtask: true` — choose build, plan, or a custom primary agent for a main turn"
+                )),
+                None => Some(format!(
+                    "agent `{name}` is not loaded — choose build, plan, a loaded custom agent, or explore/general with `subtask: true`"
+                )),
+            },
+        }
+    }
+
+    /// T98: whether the composer currently holds a typed `/name args…` draft
+    /// naming a loaded custom command (no expansion or validation is done).
+    /// Used to explain why Enter is ignored while a turn is running.
+    pub fn has_typed_custom_command(&self) -> bool {
+        let draft = self.composer.text();
+        let Some(parsed) = parse_command_draft(&draft) else {
+            return false;
+        };
+        self.commands
+            .iter()
+            .any(|command| !command.is_builtin() && command.name == parsed.name)
+    }
+
+    /// T98: validate a custom command's `model` override against the loaded
+    /// catalog (catalog ids only; an unknown id never runs on another model).
+    fn command_model_issue(&self, model: Option<&str>) -> Option<String> {
+        let model = model?;
+        if self.catalog_models.iter().any(|spec| spec.id == model) {
+            None
+        } else {
+            Some(format!(
+                "model `{model}` is not in the current catalog — choose a catalog model or leave the command's model empty"
+            ))
+        }
+    }
+
+    /// T98: mark the start of a real subtask child: show a running `subtask`
+    /// tool card in the parent transcript (the parent main turn does not run)
+    /// and keep the TUI busy until the child finishes.
+    pub fn begin_subtask(&mut self, call_id: &str, arguments: Value) {
+        self.overlay = Overlay::None;
+        self.busy = true;
+        self.cancelling = false;
+        self.last_error = None;
+        self.last_stop = None;
+        self.turn_finished_seen = false;
+        self.follow_latest = true;
+        self.scroll_back = 0;
+        self.selected_tool = None;
+        self.stream_assistant = None;
+        self.stream_reasoning = None;
+        let mut card = ToolCard::new(call_id, "subtask", arguments);
+        card.started_at = Some(Instant::now());
+        self.transcript.push(TranscriptEntry::Tool(Box::new(card)));
+    }
+
+    /// T98: complete the synthetic `subtask` card, return to idle and report
+    /// the child's stop reason. The persisted parent transcript holds the
+    /// subtask tool-call/result pair; the card mirrors it in the UI.
+    pub fn finish_subtask(
+        &mut self,
+        call_id: &str,
+        output: &str,
+        is_error: bool,
+        truncated: bool,
+        stop: TurnStopReason,
+    ) {
+        if self.tool_card_mut(call_id).is_none() {
+            self.transcript
+                .push(TranscriptEntry::Tool(Box::new(ToolCard::new(
+                    call_id,
+                    "subtask",
+                    Value::Null,
+                ))));
+        }
+        let now = Instant::now();
+        if let Some(card) = self.tool_card_mut(call_id) {
+            card.name = "subtask".to_owned();
+            card.status = if is_error {
+                ToolStatus::Error
+            } else {
+                ToolStatus::Completed
+            };
+            card.output = output.to_owned();
+            card.is_error = is_error;
+            card.truncated = truncated;
+            card.expanded = true;
+            card.progress.clear();
+            card.duration_ms = card.started_at.map(|started| {
+                u64::try_from(now.saturating_duration_since(started).as_millis())
+                    .unwrap_or(u64::MAX)
+            });
+        }
+        self.busy = false;
+        self.cancelling = false;
+        self.turn_finished_seen = true;
+        self.last_stop = Some(stop);
+        self.stream_assistant = None;
+        self.stream_reasoning = None;
+        match stop {
+            TurnStopReason::Completed => self.push_notice(
+                NoticeKind::Success,
+                "Subtask complete — result added to the conversation",
+            ),
+            TurnStopReason::Cancelled => self.push_notice(
+                NoticeKind::Warning,
+                "Subtask cancelled — partial result kept",
+            ),
+            TurnStopReason::MaxSteps => {
+                self.push_notice(NoticeKind::Warning, "Subtask stopped at the step limit")
+            }
+            TurnStopReason::Error => self.push_notice(
+                NoticeKind::Error,
+                "Subtask ended with an error — see the subtask card above",
+            ),
+        }
+    }
+
+    /// T98: present a permission prompt from the active subtask child (its
+    /// session id differs from the displayed parent). Mirrors the
+    /// `PermissionRequested` branch of [`Self::apply_event`] without the
+    /// session filter; `PermissionResolved` clears it through the normal
+    /// reducer because that event carries no session id.
+    pub fn present_permission(&mut self, request: PermissionRequest) {
+        if self.pending_permission.is_none() {
+            self.pending_permission = Some(PermissionModal {
+                request,
+                answered: None,
+            });
+        } else {
+            self.permission_backlog.push_back(request);
+        }
+    }
+
     /// Close any popup/overlay and reset the idle double-tap state.
     pub fn close_overlay(&mut self) {
         self.overlay = Overlay::None;
@@ -1376,6 +1904,7 @@ impl AppState {
     /// Move the selected row of the active popup/picker by `delta` rows,
     /// wrapping around the ends.
     pub fn move_overlay_selection(&mut self, delta: isize) {
+        let agent_rows = self.primary_agent_indices().len();
         match &mut self.overlay {
             Overlay::Slash {
                 selected, matches, ..
@@ -1398,6 +1927,9 @@ impl AppState {
             } => {
                 let len = sessions.len();
                 *selected = wrap_index(*selected, len, delta);
+            }
+            Overlay::Agent { selected } => {
+                *selected = wrap_index(*selected, agent_rows, delta);
             }
             Overlay::Help | Overlay::None => {}
         }
@@ -1448,6 +1980,16 @@ impl AppState {
                     .map(|session| Effect::LoadSession(session.id))
                     .into_iter()
                     .collect()
+            }
+            Overlay::Agent { selected } => {
+                self.overlay = Overlay::None;
+                let Some(index) = self.primary_agent_indices().get(selected).copied() else {
+                    return Vec::new();
+                };
+                let Some(agent) = self.agents.get(index).cloned() else {
+                    return Vec::new();
+                };
+                self.switch_agent(&agent.id)
             }
             Overlay::Help | Overlay::None => Vec::new(),
         }
@@ -1504,6 +2046,10 @@ impl AppState {
                         Vec::new()
                     }
                     BuiltinCommand::Sessions => vec![Effect::OpenSessions],
+                    BuiltinCommand::Agent => {
+                        self.open_agents();
+                        Vec::new()
+                    }
                 }
             }
             SlashCommandKind::Custom => {

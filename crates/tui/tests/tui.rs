@@ -37,14 +37,15 @@ use opencode_integrations::config::ConfigPaths;
 use opencode_storage::repository::SessionRecord;
 use opencode_tui::runtime::{Runtime, RuntimeOptions};
 use opencode_tui::tui::completions::{
-    builtin_commands, filter_files, fuzzy_match, list_workspace_files, SlashCommand,
+    filter_files, fuzzy_match, list_workspace_files, tui_builtin_commands, SlashCommand,
     MAX_WORKSPACE_FILES,
 };
 use opencode_tui::tui::input::KEY_BINDINGS;
 use opencode_tui::tui::markdown;
 use opencode_tui::tui::render;
 use opencode_tui::tui::state::{
-    AppState, Effect, NoticeKind, Overlay, PermissionModal, ToolStatus, TranscriptEntry,
+    AgentChoice, AppState, Effect, NoticeKind, Overlay, PermissionModal, ToolStatus,
+    TranscriptEntry,
 };
 use opencode_tui::tui::terminal::TerminalGuard;
 use opencode_tui::tui::theme::Theme;
@@ -92,7 +93,7 @@ fn dashboard_state() -> AppState {
         .with_mode(AgentMode::Build)
         .with_model("test-model")
         .with_catalog(vec![model_spec("test-model"), model_spec("other-model")])
-        .with_commands(builtin_commands())
+        .with_commands(tui_builtin_commands())
         .with_workspace_files(vec![
             "README.md".to_owned(),
             "crates/tui/src/main.rs".to_owned(),
@@ -102,6 +103,76 @@ fn dashboard_state() -> AppState {
     state.session_id = Some(session);
     state.session_title = "Fix the greeting".to_owned();
     state
+}
+
+fn agent_row(id: &str, description: &str, model: &str, tools: &str, primary: bool) -> AgentChoice {
+    AgentChoice {
+        id: id.to_owned(),
+        description: description.to_owned(),
+        model: model.to_owned(),
+        tools: tools.to_owned(),
+        primary,
+    }
+}
+
+/// T98 state: Build + a custom primary (`coach`) + a subagent-only definition
+/// (`reviewer`), plus custom commands exercising agent/model/subtask hints and
+/// validation failures.
+fn agent_dashboard_state() -> AppState {
+    let mut commands = tui_builtin_commands();
+    let mut review = SlashCommand::custom(
+        "review",
+        "Review the pending diff",
+        "Review this carefully: $ARGUMENTS",
+    );
+    review.agent = Some("coach".to_owned());
+    review.model = Some("other-model".to_owned());
+    commands.push(review);
+    commands.push(SlashCommand::custom(
+        "standup",
+        "Standup summary",
+        "Summarize today.",
+    ));
+    let mut child = SlashCommand::custom("child", "Run a child task", "Explore: $ARGUMENTS");
+    child.agent = Some("explore".to_owned());
+    child.subtask = true;
+    commands.push(child);
+    let mut bad_agent = SlashCommand::custom("bad-agent", "Bad agent", "Nope");
+    bad_agent.agent = Some("ghost".to_owned());
+    commands.push(bad_agent);
+    let mut bad_model = SlashCommand::custom("bad-model", "Bad model", "Nope");
+    bad_model.model = Some("ghost-model".to_owned());
+    commands.push(bad_model);
+    let mut plan_subtask = SlashCommand::custom("plan-subtask", "Plan child", "Nope");
+    plan_subtask.agent = Some("plan".to_owned());
+    plan_subtask.subtask = true;
+    commands.push(plan_subtask);
+    let mut sub_main = SlashCommand::custom("sub-main", "Sub main", "Nope");
+    sub_main.agent = Some("reviewer".to_owned());
+    commands.push(sub_main);
+    dashboard_state().with_commands(commands).with_agents(vec![
+        agent_row(
+            "build",
+            "Default coding agent",
+            "test-model",
+            "Full toolset",
+            true,
+        ),
+        agent_row(
+            "coach",
+            "Coach description",
+            "other-model",
+            "Only: read, glob",
+            true,
+        ),
+        agent_row(
+            "reviewer",
+            "Reviewer description",
+            "test-model",
+            "Only: read",
+            false,
+        ),
+    ])
 }
 
 /// State populated through the same key/event paths the live app uses: a sent
@@ -319,7 +390,7 @@ fn empty_state_renders_welcome_workspace_model_and_hints() {
     let mut state = AppState::new("/tmp/opencode-workbench")
         .with_mode(AgentMode::Plan)
         .with_model("test-model")
-        .with_commands(builtin_commands());
+        .with_commands(tui_builtin_commands());
     state.session_id = Some(Uuid::new_v4());
     let buffer = render_at(&state, 140, 32);
     let text = buffer_text(&buffer);
@@ -363,6 +434,9 @@ fn very_small_terminals_do_not_panic_in_any_overlay_state() {
     )]);
     let mut help = dashboard_state();
     help.open_help();
+    let mut agents = agent_dashboard_state();
+    agents.set_active_agent(Some("coach".to_owned()));
+    agents.open_agents();
     let mut modal = dashboard_state();
     modal.pending_permission = Some(PermissionModal {
         request: PermissionRequest {
@@ -381,7 +455,9 @@ fn very_small_terminals_do_not_panic_in_any_overlay_state() {
     busy.scroll_back = 40;
     busy.quit_armed = true;
 
-    let states = [typed, slash, files, models, sessions, help, modal, busy];
+    let states = [
+        typed, slash, files, models, sessions, agents, help, modal, busy,
+    ];
     for state in &states {
         for (width, height) in [
             (1u16, 1u16),
@@ -737,7 +813,7 @@ fn key_char(ch: char) -> KeyEvent {
 #[test]
 fn slash_palette_lists_builtins_filters_and_runs_each_command() {
     let mut state = dashboard_state().with_commands({
-        let mut commands = builtin_commands();
+        let mut commands = tui_builtin_commands();
         commands.push(SlashCommand::custom(
             "review",
             "Review the pending diff",
@@ -751,7 +827,7 @@ fn slash_palette_lists_builtins_filters_and_runs_each_command() {
         .map(|command| command.name.as_str())
         .collect();
     for expected in [
-        "plan", "build", "compact", "undo", "redo", "clear", "model", "sessions",
+        "plan", "build", "compact", "undo", "redo", "clear", "model", "sessions", "agent",
     ] {
         assert!(names.contains(&expected), "builtin {expected} missing");
     }
@@ -916,6 +992,7 @@ fn model_picker_session_switcher_and_help_overlays_render_and_select() {
             "Permission modal",
             "/plan",
             "/sessions",
+            "/agent",
             "Press Esc to close",
         ],
         "help overlay",
@@ -1848,4 +1925,342 @@ fn background_shell_tool_results_render_as_tool_cards_in_the_transcript() {
         ],
         "background shell tool results in the TUI transcript",
     );
+}
+
+// ---------------------------------------------------------------------------
+// T98: primary-agent picker + typed role selection
+// ---------------------------------------------------------------------------
+
+#[test]
+fn agent_picker_typed_selection_status_rail_and_errors() {
+    let now = Instant::now();
+    let mut state = agent_dashboard_state();
+
+    // Build is the implicit default: no agent span on the status rail.
+    assert_eq!(state.active_agent, None);
+    assert_eq!(state.active_agent_label(), "build");
+    let default_render = buffer_text(&render_at(&state, 120, 30));
+    assert!(!default_render.contains("agent: "), "Build stays implicit");
+    assert!(default_render.contains("BUILD"));
+
+    // `/agent` + Enter opens the picker through the builtin palette path.
+    type_text(&mut state, "/agent", now);
+    assert!(matches!(state.overlay, Overlay::Slash { .. }));
+    assert!(state.handle_key(press(KeyCode::Enter), now).is_empty());
+    assert!(matches!(state.overlay, Overlay::Agent { selected: 0 }));
+    let picker = buffer_text(&render_at(&state, 120, 32));
+    assert_contains(
+        &picker,
+        &[
+            "agent · current build",
+            "build",
+            "Default coding agent",
+            "model: test-model",
+            "tools: Full toolset",
+            "coach",
+            "Coach description",
+            "model: other-model",
+            "tools: Only: read, glob",
+            "● current",
+        ],
+        "agent picker",
+    );
+    assert!(
+        !picker.contains("reviewer"),
+        "subagent-only agents are not offered by /agent: {picker}"
+    );
+    assert!(state.composer.is_empty(), "the `/agent` draft was consumed");
+
+    // Down + Enter selects coach: Effect::SetAgent(Some("coach")).
+    state.handle_key(press(KeyCode::Down), now);
+    assert!(matches!(state.overlay, Overlay::Agent { selected: 1 }));
+    let effects = state.handle_key(press(KeyCode::Enter), now);
+    assert_eq!(effects, vec![Effect::SetAgent(Some("coach".to_owned()))]);
+    assert_eq!(state.active_agent.as_deref(), Some("coach"));
+    assert!(matches!(state.overlay, Overlay::None));
+    let active = buffer_text(&render_at(&state, 120, 30));
+    assert_contains(
+        &active,
+        &["BUILD", "agent: coach", "test-model"],
+        "status rail with active agent",
+    );
+
+    // `/agent build` clears back to Build (status span disappears).
+    type_text(&mut state, "/agent build", now);
+    let effects = state.handle_key(press(KeyCode::Enter), now);
+    assert_eq!(effects, vec![Effect::SetAgent(None)]);
+    assert_eq!(state.active_agent, None);
+    assert!(state.composer.is_empty());
+    let reset = buffer_text(&render_at(&state, 120, 30));
+    assert!(!reset.contains("agent: coach"));
+
+    // `/agent coach` direct select, then `/agent default` clears.
+    type_text(&mut state, "/agent coach", now);
+    assert_eq!(
+        state.handle_key(press(KeyCode::Enter), now),
+        vec![Effect::SetAgent(Some("coach".to_owned()))]
+    );
+    type_text(&mut state, "/agent default", now);
+    assert_eq!(
+        state.handle_key(press(KeyCode::Enter), now),
+        vec![Effect::SetAgent(None)]
+    );
+    assert_eq!(state.active_agent, None);
+
+    // Unknown agent: clean error notice, no change, draft preserved.
+    type_text(&mut state, "/agent nope", now);
+    assert!(state.handle_key(press(KeyCode::Enter), now).is_empty());
+    assert_eq!(state.active_agent, None);
+    assert_eq!(state.composer.text(), "/agent nope");
+    assert!(state.transcript.iter().any(|entry| matches!(
+        entry,
+        TranscriptEntry::Notice {
+            kind: NoticeKind::Error,
+            text
+        } if text.contains("Unknown agent `nope`")
+            && text.contains("available primary agents: build, coach")
+    )));
+    state.composer.clear();
+
+    // Subagent-only custom + built-in names: clean errors, no change.
+    for (draft, needle) in [
+        ("/agent reviewer", "subagent-only"),
+        ("/agent explore", "subagent-only"),
+        ("/agent general", "subagent-only"),
+    ] {
+        type_text(&mut state, draft, now);
+        assert!(
+            state.handle_key(press(KeyCode::Enter), now).is_empty(),
+            "{draft}"
+        );
+        assert_eq!(state.active_agent, None, "{draft}");
+        assert_eq!(state.composer.text(), draft, "{draft} keeps the draft");
+        assert!(
+            state.transcript.iter().any(|entry| matches!(
+                entry,
+                TranscriptEntry::Notice {
+                    kind: NoticeKind::Error,
+                    text
+                } if text.contains(needle)
+            )),
+            "{draft}: {:?}",
+            state.transcript
+        );
+        state.composer.clear();
+    }
+
+    // Busy policy: a running turn refuses `/agent <name>` with a clear warning,
+    // keeps the draft and never changes the selection; bare `/agent` does not
+    // open the picker either.
+    state.busy = true;
+    type_text(&mut state, "/agent coach", now);
+    assert!(state.handle_key(press(KeyCode::Enter), now).is_empty());
+    assert_eq!(state.active_agent, None);
+    assert_eq!(
+        state.composer.text(),
+        "/agent coach",
+        "draft kept while busy"
+    );
+    assert!(state.transcript.iter().any(|entry| matches!(
+        entry,
+        TranscriptEntry::Notice {
+            kind: NoticeKind::Warning,
+            text
+        } if text.contains("Cannot switch agents while a turn is running")
+    )));
+    state.composer.clear();
+    state.overlay = Overlay::None;
+    type_text(&mut state, "/agent", now);
+    assert!(state.handle_key(press(KeyCode::Enter), now).is_empty());
+    assert!(
+        matches!(state.overlay, Overlay::None),
+        "the picker is refused while busy: {:?}",
+        state.overlay
+    );
+    state.busy = false;
+
+    // Only Build loaded: the picker still opens and explains how to add one.
+    let mut only_build = dashboard_state().with_agents(vec![agent_row(
+        "build",
+        "Default coding agent",
+        "test-model",
+        "Full toolset",
+        true,
+    )]);
+    type_text(&mut only_build, "/agent", now);
+    assert!(only_build.handle_key(press(KeyCode::Enter), now).is_empty());
+    let render = buffer_text(&render_at(&only_build, 120, 32));
+    assert_contains(
+        &render,
+        &[
+            "agent · current build",
+            "Default coding agent",
+            "No custom primary agents loaded",
+        ],
+        "build-only picker",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// T98: typed custom command expansion + per-invocation overrides
+// ---------------------------------------------------------------------------
+
+#[test]
+fn typed_custom_commands_expand_agents_models_subtasks_and_preserve_t33_prefill() {
+    let now = Instant::now();
+
+    // Palette rows show agent/model/subtask hints for custom commands.
+    let mut state = agent_dashboard_state();
+    type_text(&mut state, "/", now);
+    let palette = buffer_text(&render_at(&state, 140, 36));
+    assert_contains(
+        &palette,
+        &[
+            "/review",
+            "Review the pending diff",
+            "agent: coach",
+            "model: other-model",
+        ],
+        "palette hints for a custom command",
+    );
+    state.composer.clear();
+    state.overlay = Overlay::None;
+    type_text(&mut state, "/child", now);
+    let palette = buffer_text(&render_at(&state, 140, 30));
+    assert_contains(
+        &palette,
+        &["/child", "Run a child task", "agent: explore", "subtask"],
+        "subtask palette row",
+    );
+    state.composer.clear();
+    state.overlay = Overlay::None;
+
+    // T33 preserved: selecting from the popup still only prefills the raw
+    // template; pressing Enter then sends that template literally (no double
+    // expansion, no command re-run).
+    type_text(&mut state, "/review", now);
+    let effects = state.handle_key(press(KeyCode::Enter), now);
+    assert!(
+        effects.is_empty(),
+        "popup selection does not run the command"
+    );
+    assert_eq!(state.composer.text(), "Review this carefully: $ARGUMENTS");
+    assert!(matches!(state.overlay, Overlay::None));
+    let effects = state.handle_key(press(KeyCode::Enter), now);
+    assert_eq!(
+        effects,
+        vec![Effect::SendPrompt(
+            "Review this carefully: $ARGUMENTS".to_owned()
+        )],
+        "a prefilled template is sent literally, never expanded twice"
+    );
+    assert!(state.busy);
+
+    // Typed `/review args` expands `$ARGUMENTS` and carries overrides.
+    let mut state = agent_dashboard_state();
+    type_text(&mut state, "/review focus on parser", now);
+    let effects = state.handle_key(press(KeyCode::Enter), now);
+    let [Effect::SendCommand(invocation)] = effects.as_slice() else {
+        panic!("expected Effect::SendCommand, got {effects:?}");
+    };
+    assert_eq!(invocation.name, "review");
+    assert_eq!(invocation.prompt, "Review this carefully: focus on parser");
+    assert_eq!(invocation.agent.as_deref(), Some("coach"));
+    assert_eq!(invocation.model.as_deref(), Some("other-model"));
+    assert!(!invocation.subtask);
+    assert_eq!(invocation.draft, "/review focus on parser");
+    assert!(state.busy, "the command starts a turn");
+    assert!(state.composer.is_empty());
+    assert!(matches!(state.overlay, Overlay::None));
+    assert_eq!(state.active_agent, None);
+    assert_eq!(
+        state
+            .transcript
+            .iter()
+            .filter(|entry| matches!(entry, TranscriptEntry::User { .. }))
+            .count(),
+        0,
+        "the host adds the expanded user entry only once the turn starts"
+    );
+
+    // Append fallback when the template has no placeholder.
+    let mut state = agent_dashboard_state();
+    type_text(&mut state, "/standup extra notes", now);
+    let effects = state.handle_key(press(KeyCode::Enter), now);
+    let [Effect::SendCommand(invocation)] = effects.as_slice() else {
+        panic!("expected Effect::SendCommand, got {effects:?}");
+    };
+    assert_eq!(invocation.prompt, "Summarize today.\n\nextra notes");
+    assert_eq!(invocation.agent, None);
+    assert_eq!(invocation.title, "Standup summary");
+
+    // Subtask command carries subtask + agent + child title.
+    let mut state = agent_dashboard_state();
+    type_text(&mut state, "/child notes", now);
+    let effects = state.handle_key(press(KeyCode::Enter), now);
+    let [Effect::SendCommand(invocation)] = effects.as_slice() else {
+        panic!("expected Effect::SendCommand, got {effects:?}");
+    };
+    assert!(invocation.subtask);
+    assert_eq!(invocation.agent.as_deref(), Some("explore"));
+    assert_eq!(invocation.prompt, "Explore: notes");
+    assert_eq!(invocation.title, "Run a child task");
+
+    // Invalid agent/model/subtask combinations: clean error notice, no turn
+    // started, composer text preserved for edit.
+    for (draft, needle) in [
+        ("/bad-agent go", "agent `ghost` is not loaded"),
+        (
+            "/bad-model go",
+            "model `ghost-model` is not in the current catalog",
+        ),
+        ("/sub-main go", "subagent-only"),
+        ("/plan-subtask go", "cannot run as a subtask"),
+    ] {
+        let mut state = agent_dashboard_state();
+        type_text(&mut state, draft, now);
+        let effects = state.handle_key(press(KeyCode::Enter), now);
+        assert!(effects.is_empty(), "{draft}: {effects:?}");
+        assert!(!state.busy, "{draft} must not start a turn");
+        assert_eq!(
+            state.composer.text(),
+            draft,
+            "{draft} keeps the composer draft for editing"
+        );
+        assert_eq!(
+            state
+                .transcript
+                .iter()
+                .filter(|entry| matches!(entry, TranscriptEntry::User { .. }))
+                .count(),
+            0,
+            "{draft} adds no user entry"
+        );
+        assert!(
+            state.transcript.iter().any(|entry| matches!(
+                entry,
+                TranscriptEntry::Notice {
+                    kind: NoticeKind::Error,
+                    text
+                } if text.contains("Cannot run") && text.contains(needle)
+            )),
+            "{draft}: {:?}",
+            state.transcript
+        );
+    }
+
+    // Busy: a typed custom command is refused with a clear warning and keeps
+    // the draft (no queueing in the TUI; Esc cancels the running turn first).
+    let mut state = agent_dashboard_state();
+    state.busy = true;
+    type_text(&mut state, "/review focus", now);
+    assert!(state.handle_key(press(KeyCode::Enter), now).is_empty());
+    assert_eq!(state.composer.text(), "/review focus");
+    assert!(state.transcript.iter().any(|entry| matches!(
+        entry,
+        TranscriptEntry::Notice {
+            kind: NoticeKind::Warning,
+            text
+        } if text.contains("Cannot run a command while a turn is running")
+    )));
 }

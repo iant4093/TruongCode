@@ -123,6 +123,20 @@ fn render_status(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme)
         Span::styled("  ", surface),
         Span::styled(format!(" {} ", state.mode.as_str().to_uppercase()), badge),
         Span::styled("  ", surface),
+    ];
+    // T98: show the active custom primary agent on the status rail; Build is
+    // the default and stays implicit.
+    if let Some(agent) = &state.active_agent {
+        left.push(Span::styled(
+            format!("agent: {agent}"),
+            Style::new()
+                .fg(theme.warning)
+                .bg(theme.surface)
+                .add_modifier(Modifier::BOLD),
+        ));
+        left.push(Span::styled("  ", surface));
+    }
+    left.extend([
         Span::styled(
             state.model_id.clone(),
             Style::new()
@@ -150,7 +164,7 @@ fn render_status(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme)
                 .bg(theme.surface)
                 .add_modifier(Modifier::ITALIC),
         ),
-    ];
+    ]);
     if !state.todos.is_empty() {
         let done = state
             .todos
@@ -857,6 +871,11 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
             add_key_hint(&mut spans, "Enter", "load", theme);
             add_key_hint(&mut spans, "Esc", "cancel", theme);
         }
+        Overlay::Agent { .. } => {
+            add_key_hint(&mut spans, "↑ ↓", "choose agent", theme);
+            add_key_hint(&mut spans, "Enter", "switch", theme);
+            add_key_hint(&mut spans, "Esc", "cancel", theme);
+        }
         Overlay::Help => {
             add_key_hint(&mut spans, "Esc", "close help", theme);
         }
@@ -1035,12 +1054,18 @@ fn render_slash_popup(
                 continue;
             };
             let is_selected = position == selected;
+            // T98: surface per-invocation execution fields in the palette row
+            // (`agent: … · model: … · subtask`).
+            let detail = match command.overrides_summary() {
+                Some(summary) => format!("{}  ·  {summary}", command.description),
+                None => command.description.clone(),
+            };
             lines.push(completion_row(
                 is_selected,
                 inner_width,
                 theme,
                 &format!("/{}", command.name),
-                &command.description,
+                &detail,
                 command.hint.as_deref(),
             ));
         }
@@ -1241,6 +1266,7 @@ fn render_modal_overlays(frame: &mut Frame, area: Rect, state: &AppState, theme:
         Overlay::Sessions { sessions, selected } => {
             render_session_picker(frame, area, state, sessions, *selected, theme)
         }
+        Overlay::Agent { selected } => render_agent_picker(frame, area, state, *selected, theme),
         Overlay::Help => render_help(frame, area, state, theme),
         _ => {}
     }
@@ -1452,6 +1478,127 @@ fn render_session_picker(
     frame.render_widget(Paragraph::new(Text::from(lines)), inner);
 }
 
+/// T98: `/agent` primary-agent picker. Rows are the default Build agent plus
+/// loaded custom primary agents (`mode: primary` / `mode: all`); each row
+/// shows the selection/current marker, effective model, description and
+/// tool-policy summary.
+fn render_agent_picker(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    selected: usize,
+    theme: &Theme,
+) {
+    if area.width < 30 || area.height < 7 {
+        return;
+    }
+    let rows = state.primary_agent_indices();
+    let count = rows.len().max(1);
+    let only_build = rows.len() <= 1;
+    let extra_hint = usize::from(only_build);
+    let width = area.width.saturating_sub(8).clamp(46, 96).min(area.width);
+    let max_height = area.height.saturating_sub(2).max(4);
+    let desired = u16::try_from(count * 2 + extra_hint + 2).unwrap_or(u16::MAX);
+    let height = desired.min(max_height).max(4);
+    let rect = centered_rect(area, width, height);
+    frame.render_widget(Clear, rect);
+    let block = modal_block(
+        format!("agent · current {}", state.active_agent_label()),
+        theme.accent,
+        theme,
+    );
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+    let inner_width = usize::from(inner.width);
+    let inner_height = usize::from(inner.height);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let visible_rows = (inner_height.saturating_sub(extra_hint) / 2).max(1);
+    let window = visible_window(selected, count, visible_rows);
+    let current_id = state.active_agent.as_deref().unwrap_or("build");
+    for (position, &agent_index) in rows.iter().enumerate().skip(window).take(visible_rows) {
+        let Some(agent) = state.agents.get(agent_index) else {
+            continue;
+        };
+        let is_selected = position == selected;
+        let is_current = agent.id == current_id;
+        let marker = if is_selected {
+            "▸ "
+        } else if is_current {
+            "● "
+        } else {
+            "  "
+        };
+        let mut first = vec![
+            Span::styled(
+                marker,
+                Style::new()
+                    .fg(if is_current {
+                        theme.success
+                    } else {
+                        theme.accent
+                    })
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{:<14}", agent.id),
+                Style::new().fg(theme.text).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("model: {}", agent.model),
+                Style::new().fg(theme.secondary),
+            ),
+        ];
+        if is_current {
+            first.push(Span::styled("  ● current", Style::new().fg(theme.success)));
+        }
+        let mut line = Line::from(first);
+        if is_selected {
+            let padding = inner_width.saturating_sub(line.width());
+            if padding > 0 {
+                line.spans.push(Span::styled(
+                    " ".repeat(padding),
+                    Style::new().bg(theme.selection_bg),
+                ));
+            }
+            line.style = Style::new().bg(theme.selection_bg);
+        }
+        lines.push(line);
+
+        let detail = format!("{}  ·  tools: {}", agent.description, agent.tools);
+        let mut second = Line::from(vec![
+            Span::styled("  ", Style::new()),
+            Span::styled(
+                truncate_display(&detail, inner_width.saturating_sub(2)),
+                Style::new().fg(theme.muted),
+            ),
+        ]);
+        if is_selected {
+            let padding = inner_width.saturating_sub(second.width());
+            if padding > 0 {
+                second.spans.push(Span::styled(
+                    " ".repeat(padding),
+                    Style::new().bg(theme.selection_bg),
+                ));
+            }
+            second.style = Style::new().bg(theme.selection_bg);
+        }
+        lines.push(second);
+    }
+    if only_build {
+        lines.push(Line::from(Span::styled(
+            truncate_display(
+                "No custom primary agents loaded — add .opencode/agents/<name>.md with mode: primary",
+                inner_width,
+            ),
+            Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
+        )));
+    }
+    frame.render_widget(Paragraph::new(Text::from(lines)), inner);
+}
+
 fn render_help(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     if area.width < 30 || area.height < 8 {
         return;
@@ -1476,12 +1623,16 @@ fn render_help(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
     )));
     for command in &state.commands {
+        let description = match command.overrides_summary() {
+            Some(summary) => format!("{} · {summary}", command.description),
+            None => command.description.clone(),
+        };
         content.push(Line::from(vec![
             Span::styled(
                 format!(" /{:<10}", command.name),
                 Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(command.description.clone(), Style::new().fg(theme.muted)),
+            Span::styled(description, Style::new().fg(theme.muted)),
         ]));
     }
     content.push(Line::default());

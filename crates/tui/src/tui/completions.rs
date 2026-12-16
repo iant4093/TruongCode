@@ -4,9 +4,9 @@
 //! unit-tested directly:
 //!
 //! * [`BuiltinCommand`] / [`SlashCommand`] describe the built-in palette
-//!   (`/plan`, `/build`, `/compact`, `/undo`, `/clear`, `/model`, `/sessions`)
-//!   plus any user/project `.opencode/commands/*.md` templates loaded by
-//!   `opencode-integrations`;
+//!   (`/plan`, `/build`, `/compact`, `/undo`, `/redo`, `/clear`, `/model`,
+//!   `/sessions`, `/agent`) plus any user/project
+//!   `.opencode/commands/*.md` templates loaded by `opencode-integrations`;
 //! * [`fuzzy_match`] and [`filter_files`] implement the `@file` subsequence
 //!   matcher and ranking;
 //! * [`list_workspace_files`] walks the workspace through the `ignore` crate so
@@ -114,9 +114,10 @@ fn quota_insert(buckets: &mut HashMap<String, Vec<String>>, path: String, quota:
 
 /// Upper bound on items shown in one completion popup.
 ///
-/// Raised from 8 to 9 in T58 so the full builtin palette (now including
-/// `/redo`) plus the first custom `/command` stays visible on an empty query.
-pub const MAX_COMPLETION_ITEMS: usize = 9;
+/// Raised from 8 to 9 in T58 (for `/redo`) and from 9 to 10 in T98 (for
+/// `/agent`) so the full builtin palette plus the first custom `/command`
+/// stays visible on an empty query.
+pub const MAX_COMPLETION_ITEMS: usize = 10;
 
 /// Built-in slash commands, in palette display order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,11 +138,13 @@ pub enum BuiltinCommand {
     Model,
     /// Open the session switcher.
     Sessions,
+    /// Open the primary-agent picker or select a primary agent (T98).
+    Agent,
 }
 
 impl BuiltinCommand {
     /// Every built-in command in palette order.
-    pub const ALL: [BuiltinCommand; 8] = [
+    pub const ALL: [BuiltinCommand; 9] = [
         BuiltinCommand::Plan,
         BuiltinCommand::Build,
         BuiltinCommand::Compact,
@@ -150,6 +153,7 @@ impl BuiltinCommand {
         BuiltinCommand::Clear,
         BuiltinCommand::Model,
         BuiltinCommand::Sessions,
+        BuiltinCommand::Agent,
     ];
 
     /// Command name without the leading slash.
@@ -163,6 +167,7 @@ impl BuiltinCommand {
             BuiltinCommand::Clear => "clear",
             BuiltinCommand::Model => "model",
             BuiltinCommand::Sessions => "sessions",
+            BuiltinCommand::Agent => "agent",
         }
     }
 
@@ -177,6 +182,7 @@ impl BuiltinCommand {
             BuiltinCommand::Clear => "Start a fresh session and clear the transcript",
             BuiltinCommand::Model => "Switch the active model",
             BuiltinCommand::Sessions => "Browse and load saved sessions",
+            BuiltinCommand::Agent => "Switch the active primary agent (T98)",
         }
     }
 }
@@ -204,11 +210,11 @@ pub struct SlashCommand {
     /// Prompt template body (custom commands only).
     pub template: Option<String>,
     /// T91: optional `agent` frontmatter value (desktop execution; the TUI
-    /// palette only prefills the template).
+    /// applies it per invocation at send time, T98).
     pub agent: Option<String>,
-    /// T91: optional `model` frontmatter value (desktop execution).
+    /// T91: optional `model` frontmatter value (T98: per-turn catalog override).
     pub model: Option<String>,
-    /// T91: `subtask` frontmatter boolean (desktop execution).
+    /// T91: `subtask` frontmatter boolean (T98: real TUI child task).
     pub subtask: bool,
 }
 
@@ -268,10 +274,53 @@ impl SlashCommand {
     pub fn is_builtin(&self) -> bool {
         matches!(self.kind, SlashCommandKind::Builtin(_))
     }
+
+    /// T98: compact per-invocation execution summary for the palette, help
+    /// overlay and tests (`agent: coach · model: x · subtask`), or `None` for
+    /// plain commands and built-ins.
+    pub fn overrides_summary(&self) -> Option<String> {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(agent) = self
+            .agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+        {
+            parts.push(format!("agent: {agent}"));
+        }
+        if let Some(model) = self
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            parts.push(format!("model: {model}"));
+        }
+        if self.subtask {
+            parts.push("subtask".to_owned());
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
 }
 
-/// The eight built-in slash commands.
+/// The eight config-level built-in slash commands, in palette order.
+///
+/// Shared by the desktop composer menu, CLI `commands list` and the TUI: the
+/// TUI-only `/agent` role picker (T98) is deliberately **not** included here so
+/// the desktop menu and the published CLI inventory stay unchanged. The TUI
+/// palette uses [`tui_builtin_commands`] / [`collect_tui_commands`] instead.
 pub fn builtin_commands() -> Vec<SlashCommand> {
+    BuiltinCommand::ALL
+        .iter()
+        .filter(|command| !matches!(command, BuiltinCommand::Agent))
+        .copied()
+        .map(SlashCommand::builtin)
+        .collect()
+}
+
+/// The TUI slash palette built-ins: the shared eight plus the TUI-only `/agent`
+/// primary-agent picker (T98), appended last in palette order.
+pub fn tui_builtin_commands() -> Vec<SlashCommand> {
     BuiltinCommand::ALL
         .iter()
         .copied()
@@ -279,11 +328,34 @@ pub fn builtin_commands() -> Vec<SlashCommand> {
         .collect()
 }
 
-/// Build the full palette: built-ins first, then custom commands sorted by
-/// name (the `BTreeMap` iteration order from the config loader).
+/// Build the shared palette used by the desktop composer menu: the eight
+/// config-level built-ins, then custom commands sorted by name (the `BTreeMap`
+/// iteration order from the config loader). Hand-written custom files are
+/// passed through exactly as loaded (existing loader/desktop semantics).
 pub fn collect_commands(commands: &BTreeMap<String, CommandDefinition>) -> Vec<SlashCommand> {
     let mut palette = builtin_commands();
     palette.extend(commands.values().map(SlashCommand::from_definition));
+    palette
+}
+
+/// Build the TUI slash palette (T98): the nine TUI built-ins first, then
+/// custom commands sorted by name. A hand-written custom command whose
+/// filename collides with a TUI built-in (for example a legacy `agent.md`
+/// shadowed by the new `/agent` picker) is skipped so the TUI popup has one
+/// unambiguous row per name; the config loader, desktop menu and CLI
+/// `commands list` still see that file unchanged.
+pub fn collect_tui_commands(commands: &BTreeMap<String, CommandDefinition>) -> Vec<SlashCommand> {
+    let mut palette = tui_builtin_commands();
+    palette.extend(
+        commands
+            .values()
+            .filter(|definition| {
+                !BuiltinCommand::ALL
+                    .iter()
+                    .any(|builtin| builtin.name() == definition.name)
+            })
+            .map(SlashCommand::from_definition),
+    );
     palette
 }
 
@@ -887,14 +959,37 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            vec!["plan", "build", "compact", "undo", "redo", "clear", "model", "sessions"]
+            vec!["plan", "build", "compact", "undo", "redo", "clear", "model", "sessions"],
+            "the shared desktop/CLI built-in inventory is unchanged by T98"
         );
         assert!(palette.iter().all(SlashCommand::is_builtin));
+        assert!(
+            !palette.iter().any(|command| command.name == "agent"),
+            "the TUI-only /agent picker stays out of the shared menu"
+        );
+    }
+
+    #[test]
+    fn tui_palette_appends_the_agent_builtin_after_the_shared_eight() {
+        let palette = tui_builtin_commands();
+        let names: Vec<&str> = palette
+            .iter()
+            .map(|command| command.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["plan", "build", "compact", "undo", "redo", "clear", "model", "sessions", "agent"]
+        );
+        assert!(palette.iter().all(SlashCommand::is_builtin));
+        let agent = palette.last().expect("agent row");
+        assert_eq!(agent.kind, SlashCommandKind::Builtin(BuiltinCommand::Agent));
+        assert_eq!(agent.description, "Switch the active primary agent (T98)");
+        assert_eq!(agent.overrides_summary(), None);
     }
 
     #[test]
     fn slash_filter_finds_names_and_descriptions() {
-        let palette = builtin_commands();
+        let palette = tui_builtin_commands();
         let plan = filter_slash_commands(&palette, "pl");
         assert_eq!(plan.first().copied(), Some(0));
         assert!(filter_slash_commands(&palette, "zzz").is_empty());
@@ -904,7 +999,13 @@ mod tests {
         assert!(model.contains(&6));
         let redo = filter_slash_commands(&palette, "redo");
         assert!(redo.contains(&4));
-        assert_eq!(filter_slash_commands(&palette, "").len(), 8);
+        let agent = filter_slash_commands(&palette, "agent");
+        assert_eq!(agent, vec![8]);
+        assert_eq!(filter_slash_commands(&palette, "").len(), 9);
+        assert!(
+            filter_slash_commands(&builtin_commands(), "agent").is_empty(),
+            "the shared menu has no /agent row"
+        );
     }
 
     #[test]
@@ -922,8 +1023,8 @@ mod tests {
         };
         let mut map = BTreeMap::new();
         map.insert(definition.name.clone(), definition);
-        let palette = collect_commands(&map);
-        assert_eq!(palette.len(), 9);
+        let palette = collect_tui_commands(&map);
+        assert_eq!(palette.len(), 10);
         let custom = palette.last().expect("custom command");
         assert_eq!(custom.name, "review");
         assert_eq!(custom.description, "Review the pending diff");
@@ -932,12 +1033,59 @@ mod tests {
             custom.template.as_deref(),
             Some("Review this diff carefully: $ARGUMENTS")
         );
-        // T91: execution fields are carried through the palette entry (the
-        // desktop menu maps them; the TUI palette itself only prefills).
+        // T91/T98: execution fields are carried through the palette entry and
+        // summarized as execution hints.
         assert_eq!(custom.agent.as_deref(), Some("reviewer2"));
         assert_eq!(custom.model.as_deref(), Some("muse-ember-1.1"));
         assert!(custom.subtask);
         assert!(!custom.is_builtin());
+        assert_eq!(
+            custom.overrides_summary().as_deref(),
+            Some("agent: reviewer2 · model: muse-ember-1.1 · subtask")
+        );
+        assert_eq!(
+            SlashCommand::builtin(BuiltinCommand::Agent).overrides_summary(),
+            None
+        );
+        assert_eq!(
+            SlashCommand::custom("plain", "Plain", "Body").overrides_summary(),
+            None
+        );
+    }
+
+    #[test]
+    fn t98_builtin_names_win_over_colliding_custom_command_files() {
+        let mut map = BTreeMap::new();
+        for name in ["agent", "review"] {
+            map.insert(
+                name.to_owned(),
+                CommandDefinition {
+                    name: name.to_owned(),
+                    description: Some(format!("custom {name}")),
+                    argument_hint: None,
+                    agent: None,
+                    model: None,
+                    subtask: false,
+                    body: format!("{name} body"),
+                    path: std::path::PathBuf::from(format!("/tmp/{name}.md")),
+                    scope: opencode_integrations::config::ConfigScope::Project,
+                },
+            );
+        }
+        let palette = collect_tui_commands(&map);
+        let agent_rows: Vec<_> = palette.iter().filter(|c| c.name == "agent").collect();
+        assert_eq!(agent_rows.len(), 1, "one unambiguous /agent row");
+        assert!(agent_rows[0].is_builtin());
+        let review_rows: Vec<_> = palette.iter().filter(|c| c.name == "review").collect();
+        assert_eq!(review_rows.len(), 1);
+        assert!(!review_rows[0].is_builtin());
+        // The shared desktop/CLI command list still passes hand-written files
+        // through unchanged (a legacy `agent.md` stays a custom row there).
+        let shared = collect_commands(&map);
+        let shared_agent: Vec<_> = shared.iter().filter(|c| c.name == "agent").collect();
+        assert_eq!(shared_agent.len(), 1);
+        assert!(!shared_agent[0].is_builtin());
+        assert_eq!(shared.len(), 10, "eight shared built-ins + two custom rows");
     }
 
     #[test]
