@@ -46,6 +46,7 @@ import {
   closeAllBrowserTabs,
   compactNow,
   createWorktree,
+  deleteCustomAgent,
   deleteCustomCommand,
   deleteMcpServer,
   deleteSession,
@@ -88,6 +89,7 @@ import {
   revealInFileManager,
   rewindSessionToMessage,
   redoSnapshot,
+  saveCustomAgent,
   saveCustomCommand,
   sendPrompt,
   sendPromptToSession,
@@ -113,6 +115,8 @@ import {
   type ComposerCommand,
   type ComposerMenu,
   type ComposerSkill,
+  type CustomAgentInput,
+  type CustomAgentScope,
   type CustomCommandInput,
   type CustomCommandScope,
   type HomeOverview,
@@ -3116,6 +3120,87 @@ export function App() {
     } catch (reason) {
       const message = describeError(reason);
       pushToast('error', `Could not delete the command: ${message}`);
+      return message;
+    }
+  }
+
+  // Custom agent management (T82). Each handler writes one Markdown file on
+  // the host (project `.opencode/agents/` or global `agents/`), resolves with
+  // the refreshed overview, triggers a bootstrap resync so the composer agent
+  // picker and `@Agents` list pick up the rebuilt runtime when idle, and
+  // reloads the composer menu. Saving/deleting while a turn runs is allowed:
+  // the turn keeps running, the next turn uses the new definition, and the
+  // host defers the displayed-runtime refresh to the next idle snapshot.
+  // Returns the clean host error (or null on success) so the editor/delete
+  // dialogs can show it inline.
+  async function handleSaveCustomAgent(input: CustomAgentInput): Promise<string | null> {
+    const cur = ref.current;
+    if (cur.phase !== 'ready' || cur.resyncing || isUpdateInFlight(cur.update.phase)) {
+      const message = 'Settings are read-only right now; try again in a moment.';
+      pushToast('error', message);
+      return message;
+    }
+    const wasBusy = cur.board.busy;
+    settingsSeqRef.current += 1;
+    try {
+      const overview = await saveCustomAgent(input);
+      update((s) => ({
+        ...s,
+        settingsOverview: overview,
+        settingsLoading: false,
+        settingsError: null,
+      }));
+      composerMenuAtRef.current = 0;
+      void refreshComposerMenu(true);
+      void resync();
+      const scopeLabel = input.scope === 'project' ? 'project' : 'global';
+      pushToast(
+        'success',
+        wasBusy
+          ? `Agent ${input.name.trim()} saved to ${scopeLabel} agents. The next turn uses it; the picker and tool schema refresh when this turn finishes.`
+          : `Agent ${input.name.trim()} saved to ${scopeLabel} agents.`,
+      );
+      return null;
+    } catch (reason) {
+      const message = describeError(reason);
+      pushToast('error', `Could not save the agent: ${message}`);
+      return message;
+    }
+  }
+
+  async function handleDeleteCustomAgent(
+    name: string,
+    scope: CustomAgentScope,
+  ): Promise<string | null> {
+    const cur = ref.current;
+    if (cur.phase !== 'ready' || cur.resyncing || isUpdateInFlight(cur.update.phase)) {
+      const message = 'Settings are read-only right now; try again in a moment.';
+      pushToast('error', message);
+      return message;
+    }
+    const wasBusy = cur.board.busy;
+    settingsSeqRef.current += 1;
+    try {
+      const overview = await deleteCustomAgent(name, scope);
+      update((s) => ({
+        ...s,
+        settingsOverview: overview,
+        settingsLoading: false,
+        settingsError: null,
+      }));
+      composerMenuAtRef.current = 0;
+      void refreshComposerMenu(true);
+      void resync();
+      pushToast(
+        'success',
+        wasBusy
+          ? `Agent ${name} deleted from ${scope} agents. The next turn uses the new setup; the picker and tool schema refresh when this turn finishes.`
+          : `Agent ${name} deleted from ${scope} agents.`,
+      );
+      return null;
+    } catch (reason) {
+      const message = describeError(reason);
+      pushToast('error', `Could not delete the agent: ${message}`);
       return message;
     }
   }
@@ -10775,6 +10860,8 @@ export function App() {
         onSetGeneralModel={(model) => void handleSetGeneralModel(model)}
         onSaveCustomCommand={handleSaveCustomCommand}
         onDeleteCustomCommand={handleDeleteCustomCommand}
+        onSaveCustomAgent={handleSaveCustomAgent}
+        onDeleteCustomAgent={handleDeleteCustomAgent}
         setupInfo={state.settingsSetup}
         setupLoading={state.settingsSetupLoading}
         setupError={state.settingsSetupError}

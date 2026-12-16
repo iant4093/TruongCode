@@ -59,6 +59,7 @@ function overview(mcpRules: PermissionPatternRule[]): SettingsOverview {
     general_model: null,
     custom_agents: [],
     custom_agent_notices: [],
+    custom_agent_rows: [],
     custom_commands: [],
     custom_command_notices: [],
     permissions,

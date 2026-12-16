@@ -1310,6 +1310,14 @@ export interface SettingsOverview {
    * definitions and ignored OpenCode fields).
    */
   custom_agent_notices: string[];
+  /**
+   * T82: every valid custom agent file row for Settings → Agents (project and
+   * global scopes, shadowed rows, disabled rows and legacy `agent/` alias
+   * rows), read live from disk. Prompt bodies are user content shown only in
+   * the user's own Settings editor; the original read-only `custom_agents`
+   * list above keeps its shape and never carries prompt bodies.
+   */
+  custom_agent_rows: CustomAgentRow[];
   permissions: PermissionSetting[];
   mcp_servers: McpServerSetting[];
   /**
@@ -1395,6 +1403,81 @@ export interface CustomAgentSetting {
 /** T65: a selectable custom primary agent (same shape as the Settings row). */
 export type AgentOption = CustomAgentSetting;
 
+/** T82: layer a custom agent file lives in (`project` overrides `global`). */
+export type CustomAgentScope = 'project' | 'global';
+
+/** T82: managed `tools` policy kind (`inherit` = full toolset except subagent). */
+export type CustomAgentToolsMode = 'inherit' | 'allow' | 'except';
+
+/**
+ * T82: one custom agent file row for Settings → Agents. Unlike the effective
+ * `custom_agents` list, both scopes stay visible (a global definition shadowed
+ * by a project one is still listed), disabled rows (`hidden: true`/`disable:
+ * true`) stay editable, and legacy `agent/` alias rows are read-only.
+ */
+export interface CustomAgentRow {
+  /** Agent name (filename stem): `[a-z0-9][a-z0-9_-]{0,31}`. */
+  name: string;
+  /** One-line description (frontmatter `description` or first prompt line). */
+  description: string;
+  /** `project` (`.opencode/agents`) or `global` (`agents`) layer. */
+  scope: CustomAgentScope;
+  /** OpenCode mode: `primary`, `subagent` or `all`. */
+  mode: string;
+  /** Configured model override, or `null` for Automatic. */
+  model: string | null;
+  /** Compact tool policy summary, e.g. `Only: read, glob, grep`. */
+  tools: string;
+  /** Tool policy kind: `inherit`, `allow` or `except`. */
+  tools_mode: CustomAgentToolsMode;
+  /** Explicit tool names for `allow`/`except`; empty for `inherit`. */
+  tools_list: string[];
+  /** Optional sampling temperature (`0..=2`). */
+  temperature: number | null;
+  /** Optional step budget (`1..=100`). */
+  steps: number | null;
+  /** System prompt body (Markdown) shown in the editor. */
+  prompt: string;
+  /** Source Markdown file path, normalized to `/` separators (display only). */
+  path: string;
+  /** True for a project row that overrides a same-named global definition. */
+  overrides_global: boolean;
+  /** True for a row hidden from the effective set (shadowed/capped). */
+  shadowed: boolean;
+  /** True for a legacy `agent/` alias-folder row (read-only here). */
+  alias: boolean;
+  /** True when the file has `hidden: true` / `disable: true` (not loaded). */
+  hidden: boolean;
+  /** Names of other frontmatter keys preserved verbatim on edit. */
+  extra_fields: string[];
+}
+
+/** T82: editor input for `save_custom_agent`. */
+export interface CustomAgentInput {
+  /** Agent name (`[a-z0-9][a-z0-9_-]{0,31}`); locked on edit. */
+  name: string;
+  /** Required one-line description (≤240 characters). */
+  description: string;
+  /** `primary`, `subagent` or `all`. */
+  mode: string;
+  /** Optional catalog model id; blank/`null` = Automatic. */
+  model?: string | null;
+  /** `inherit`, `allow` or `except`. */
+  tools_mode: CustomAgentToolsMode;
+  /** Tool names for `allow`/`except`; empty for `inherit`. */
+  tools: string[];
+  /** Optional sampling temperature (`0..=2`). */
+  temperature?: number | null;
+  /** Optional step budget (`1..=100`). */
+  steps?: number | null;
+  /** Required system prompt body (≤32 KiB including frontmatter). */
+  prompt: string;
+  /** True writes `hidden: true` so the runtime skips the agent. */
+  hidden?: boolean;
+  /** `project` or `global`. */
+  scope: CustomAgentScope;
+}
+
 /**
  * Settings overview (T6.3): global config path, the eight permission actions'
  * effective global settings, and the global MCP server list. Project
@@ -1426,6 +1509,31 @@ export function deleteCustomCommand(
   scope: CustomCommandScope,
 ): Promise<SettingsOverview> {
   return invoke<SettingsOverview>('delete_custom_command', { name, scope });
+}
+
+/**
+ * T82: create or edit one custom agent Markdown file in the project
+ * `.opencode/agents/` or global `agents/` directory. Saving an existing name in
+ * the same scope edits that file (unknown frontmatter preserved); the same
+ * name may exist in both scopes (project overrides global). Resolves with the
+ * refreshed overview; the composer picker/subagent tool schema refresh when
+ * idle (deferred to the next idle snapshot while a displayed turn runs) and the
+ * next turn always uses the saved definition. Rejects with a clean string for
+ * validation, reserved built-in names, symlinked paths and malformed files.
+ */
+export function saveCustomAgent(input: CustomAgentInput): Promise<SettingsOverview> {
+  return invoke<SettingsOverview>('save_custom_agent', { input });
+}
+
+/**
+ * T82: delete one custom agent file from the project or global scope and
+ * resolve with the refreshed overview. A missing agent is a clean error.
+ */
+export function deleteCustomAgent(
+  name: string,
+  scope: CustomAgentScope,
+): Promise<SettingsOverview> {
+  return invoke<SettingsOverview>('delete_custom_agent', { name, scope });
 }
 
 /**

@@ -36,7 +36,7 @@ use uuid::Uuid;
 use crate::app::{AppRuntime, DesktopOptions};
 use crate::bridge::test_support::{wait_for_event, RecordingSink};
 use crate::bridge::{EventSink, TauriEventSink};
-use crate::dto::{PermissionPatternDto, ReviewSource, WorkspaceSnapshot};
+use crate::dto::{PermissionPatternDto, ReviewSource, SettingsOverview, WorkspaceSnapshot};
 use crate::questions::{
     PendingQuestion, QuestionAnswerInput, QuestionBroker, QuestionEventSink, QuestionResolution,
     QuestionResolved, TauriQuestionSink,
@@ -10624,7 +10624,7 @@ async fn fork_delete_and_workspace_relative_path_ipc_commands_are_registered_wit
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn settings_overview_reports_loaded_custom_agents_without_leaking_prompt_bodies() {
+async fn settings_overview_reports_loaded_custom_agents_and_editable_rows() {
     let provider = MockProvider::start(Vec::new()).await;
     let fixture = WorkspaceFixture::new(&provider.base_url);
     let project_agents = fixture.workspace.join(".opencode").join("agents");
@@ -10715,16 +10715,46 @@ async fn settings_overview_reports_loaded_custom_agents_without_leaking_prompt_b
         overview.custom_agent_notices
     );
 
-    // The read-only overview never exposes the system-prompt bodies.
-    let wire = serde_json::to_string(&overview).expect("serialize overview");
+    // T82: the original read-only `custom_agents` key keeps its shape and
+    // never exposes system-prompt bodies. The additive `custom_agent_rows`
+    // list is the Settings → Agents editor view and carries each prompt body
+    // (user content) so it can be edited.
+    let old_wire = serde_json::to_string(&overview.custom_agents).expect("serialize old list");
     for secret in [
         "Review only. Secret body marker.",
         "Write. Secret writer body.",
         "Primary. Secret primary body.",
         "Help. Secret global body.",
     ] {
-        assert!(!wire.contains(secret), "prompt body leaked: {secret}");
+        assert!(!old_wire.contains(secret), "prompt body leaked: {secret}");
     }
+    assert_eq!(overview.custom_agent_rows.len(), 4);
+    let reviewer_row = overview
+        .custom_agent_rows
+        .iter()
+        .find(|row| row.name == "reviewer")
+        .expect("reviewer row");
+    assert_eq!(reviewer_row.prompt, "Review only. Secret body marker.");
+    assert_eq!(reviewer_row.tools_mode, "allow");
+    assert_eq!(reviewer_row.tools_list, ["read", "glob", "grep"]);
+    assert_eq!(reviewer_row.temperature, Some(0.2));
+    assert_eq!(reviewer_row.steps, None);
+    assert_eq!(reviewer_row.mode, "all");
+    assert_eq!(reviewer_row.scope, "project");
+    assert!(!reviewer_row.alias);
+    assert!(!reviewer_row.hidden);
+    assert!(!reviewer_row.shadowed);
+    assert!(!reviewer_row.overrides_global);
+    assert_eq!(reviewer_row.extra_fields, Vec::<String>::new());
+    let global_row = overview
+        .custom_agent_rows
+        .iter()
+        .find(|row| row.name == "global-only")
+        .expect("global-only row");
+    assert_eq!(global_row.prompt, "Help. Secret global body.");
+    assert_eq!(global_row.tools_mode, "except");
+    assert_eq!(global_row.tools_list, ["write", "bash"]);
+    assert_eq!(global_row.scope, "global");
     runtime.shutdown().await;
     provider.shutdown().await;
 }
@@ -10751,13 +10781,14 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
     let overview = invoke_ipc(&webview, "get_settings_overview", json!({}))
         .expect("get_settings_overview IPC ok");
     let object = overview.as_object().expect("overview object");
-    assert_eq!(object.len(), 10, "exact overview keys: {object:?}");
+    assert_eq!(object.len(), 11, "exact overview keys: {object:?}");
     assert!(object.contains_key("config_path"));
     assert!(object.contains_key("title_model"));
     assert!(object.contains_key("subagent_model"));
     assert!(object.contains_key("general_model"));
     assert!(object.contains_key("custom_agents"));
     assert!(object.contains_key("custom_agent_notices"));
+    assert!(object.contains_key("custom_agent_rows"));
     assert!(object.contains_key("permissions"));
     assert!(object.contains_key("mcp_servers"));
     assert!(object.contains_key("custom_commands"));
@@ -10793,6 +10824,11 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
         overview["custom_agent_notices"],
         json!([]),
         "no skipped definitions yields no notices"
+    );
+    assert_eq!(
+        overview["custom_agent_rows"],
+        json!([]),
+        "no custom agent files yields no editor rows"
     );
     let config_path = overview["config_path"].as_str().expect("config path");
     assert!(config_path.ends_with("config.toml"), "{config_path}");
@@ -26409,6 +26445,1021 @@ async fn targeted_stop_and_steer_commands_round_trip_through_mock_tauri_ipc() {
     assert_eq!(legacy_cancel, false);
 
     wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// T82 — custom agents manager
+// ---------------------------------------------------------------------------
+
+fn custom_agent_input(name: &str, scope: &str) -> crate::dto::CustomAgentInputDto {
+    crate::dto::CustomAgentInputDto {
+        name: name.to_owned(),
+        description: "Reviews changes against the team checklist".to_owned(),
+        mode: "primary".to_owned(),
+        model: None,
+        tools_mode: "allow".to_owned(),
+        tools: vec![
+            "read".to_owned(),
+            "glob".to_owned(),
+            "grep".to_owned(),
+            "subagent".to_owned(),
+        ],
+        temperature: Some(0.3),
+        steps: Some(6),
+        prompt: "COACH_PROMPT_V1\nAlways end replies with COACH_MARKER.".to_owned(),
+        hidden: false,
+        scope: scope.to_owned(),
+    }
+}
+
+fn custom_agent_row_names(overview: &SettingsOverview) -> Vec<&str> {
+    overview
+        .custom_agent_rows
+        .iter()
+        .map(|row| row.name.as_str())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn custom_agents_crud_refreshes_picker_runtime_tools_and_falls_back_to_build() {
+    // Plain text turns for every chat/title request; only non-title requests
+    // are inspected below.
+    let provider = MockProvider::start(
+        (0..10)
+            .map(|_| ScriptedTurn::new(text_turn("SCRIPTED_REPLY")))
+            .collect(),
+    )
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, _sink) = start_runtime(&fixture).await;
+
+    // Baseline: no agent files, no picker options, no rows.
+    let boot = runtime.bootstrap().await.expect("bootstrap");
+    assert_eq!(boot.agent, "build");
+    assert!(boot.agents.is_empty());
+    let overview = runtime
+        .settings_overview()
+        .await
+        .expect("baseline overview");
+    assert!(overview.custom_agents.is_empty());
+    assert!(overview.custom_agent_rows.is_empty());
+    assert!(overview.custom_agent_notices.is_empty());
+
+    // Saving the first primary agent rebuilds the idle runtime: the picker
+    // sees it and the overview lists the editable row (prompt body included).
+    let overview = runtime
+        .save_custom_agent(custom_agent_input("coach", "project"))
+        .await
+        .expect("save coach");
+    assert_eq!(overview.custom_agents.len(), 1);
+    assert_eq!(overview.custom_agents[0].name, "coach");
+    assert_eq!(overview.custom_agents[0].mode, "primary");
+    assert!(overview.custom_agent_notices.is_empty());
+    assert_eq!(custom_agent_row_names(&overview), ["coach"]);
+    let row = &overview.custom_agent_rows[0];
+    assert_eq!(row.name, "coach");
+    assert_eq!(
+        row.description,
+        "Reviews changes against the team checklist"
+    );
+    assert_eq!(row.mode, "primary");
+    assert_eq!(row.scope, "project");
+    assert_eq!(row.model, None);
+    assert_eq!(row.tools, "Only: read, glob, grep, subagent");
+    assert_eq!(row.tools_mode, "allow");
+    assert_eq!(row.tools_list, ["read", "glob", "grep", "subagent"]);
+    assert_eq!(row.temperature, Some(0.3));
+    assert_eq!(row.steps, Some(6));
+    assert!(row.prompt.contains("COACH_PROMPT_V1"));
+    assert!(
+        row.path.ends_with("/.opencode/agents/coach.md"),
+        "{}",
+        row.path
+    );
+    assert!(!row.alias && !row.hidden && !row.shadowed && !row.overrides_global);
+    assert!(row.extra_fields.is_empty());
+    let saved_path = fixture.workspace.join(".opencode/agents/coach.md");
+    let saved_text = std::fs::read_to_string(&saved_path).expect("read saved coach");
+    assert!(saved_text.contains("mode: primary\n"), "{saved_text}");
+    assert!(
+        saved_text.contains("tools: read, glob, grep, subagent\n"),
+        "{saved_text}"
+    );
+    assert!(saved_text.ends_with("COACH_PROMPT_V1\nAlways end replies with COACH_MARKER.\n"));
+    assert_eq!(
+        std::fs::read_dir(fixture.workspace.join(".opencode/agents"))
+            .expect("agents dir")
+            .count(),
+        1,
+        "no temp leftovers"
+    );
+
+    let snap = runtime.snapshot().await.expect("snapshot after save");
+    assert_eq!(snap.agent, "build");
+    assert_eq!(snap.agents.len(), 1);
+    assert_eq!(snap.agents[0].name, "coach");
+    assert_eq!(snap.agents[0].mode, "primary");
+
+    let created = runtime.new_session().await.expect("new session");
+    let session_id = created.session.id;
+    let selected = runtime.set_agent("coach").await.expect("select coach");
+    assert_eq!(selected.agent, "coach");
+    runtime.send_prompt("first").await.expect("send first");
+    let idle = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert_eq!(idle.agent, "coach");
+    assert!(!idle.busy);
+    let requests = non_title_requests(&provider);
+    assert_eq!(requests.len(), 1, "one main turn");
+    let first = &requests[0];
+    let first_system = request_system_text(first);
+    assert!(
+        first_system.contains("COACH_PROMPT_V1"),
+        "custom agent prompt is the system prompt body: {}",
+        &first_system[..first_system.len().min(500)]
+    );
+    assert!(!first_system.contains("COACH_PROMPT_V2"));
+    let first_temperature = request_temperature(first).expect("temperature sent");
+    assert!(
+        (first_temperature - 0.3).abs() < 1e-6,
+        "{first_temperature}"
+    );
+    let first_tools = request_tool_names(first);
+    for expected in ["read", "glob", "grep", "subagent"] {
+        assert!(
+            first_tools.iter().any(|name| name == expected),
+            "coach keeps `{expected}`: {first_tools:?}"
+        );
+    }
+    for excluded in ["write", "edit", "bash"] {
+        assert!(
+            !first_tools.iter().any(|name| name == excluded),
+            "coach allowlist excludes `{excluded}`: {first_tools:?}"
+        );
+    }
+    let first_subagent = request_subagent_description(first);
+    assert!(
+        !first_subagent.contains("`coach`"),
+        "primary-only coach is not advertised as a subagent target: {first_subagent}"
+    );
+
+    // Editing the prompt/temperature/description replaces the same file, keeps
+    // the selected primary and its session, and the next turn uses the new
+    // definition without a restart.
+    let mut edited = custom_agent_input("coach", "project");
+    edited.description = "Edited coach description".to_owned();
+    edited.prompt = "COACH_PROMPT_V2\nAlways end replies with COACH_MARKER_V2.".to_owned();
+    edited.temperature = Some(0.7);
+    let overview = runtime.save_custom_agent(edited).await.expect("edit coach");
+    assert_eq!(custom_agent_row_names(&overview), ["coach"]);
+    assert_eq!(
+        overview.custom_agent_rows[0].description,
+        "Edited coach description"
+    );
+    assert!(overview.custom_agent_rows[0]
+        .prompt
+        .contains("COACH_PROMPT_V2"));
+    assert_eq!(overview.custom_agent_rows[0].temperature, Some(0.7));
+    assert_eq!(
+        std::fs::read_dir(fixture.workspace.join(".opencode/agents"))
+            .expect("agents dir")
+            .count(),
+        1,
+        "editing replaces the same file"
+    );
+    let snap = runtime.snapshot().await.expect("snapshot after edit");
+    assert_eq!(
+        snap.agent, "coach",
+        "the selected primary survives the runtime refresh"
+    );
+    assert_eq!(snap.agents[0].description, "Edited coach description");
+
+    runtime.send_prompt("second").await.expect("send second");
+    let idle = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert_eq!(idle.agent, "coach");
+    let requests = non_title_requests(&provider);
+    assert_eq!(requests.len(), 2);
+    let second = &requests[1];
+    let second_system = request_system_text(second);
+    assert!(
+        second_system.contains("COACH_PROMPT_V2"),
+        "edited prompt used on the next turn"
+    );
+    assert!(
+        !second_system.contains("COACH_PROMPT_V1"),
+        "old prompt is gone"
+    );
+    let second_temperature = request_temperature(second).expect("temperature sent");
+    assert!(
+        (second_temperature - 0.7).abs() < 1e-6,
+        "{second_temperature}"
+    );
+
+    // A new subagent and an `all` agent saved while idle show up in the picker
+    // (`all` only) and in the next turn's `subagent` tool description.
+    let mut reviewer = custom_agent_input("reviewer", "project");
+    reviewer.mode = "subagent".to_owned();
+    reviewer.prompt = "REVIEWER_CUSTOM_PROMPT".to_owned();
+    reviewer.tools = vec!["read".to_owned(), "glob".to_owned()];
+    reviewer.temperature = None;
+    reviewer.steps = None;
+    runtime
+        .save_custom_agent(reviewer)
+        .await
+        .expect("save reviewer");
+    let mut helper = custom_agent_input("helper", "global");
+    helper.mode = "all".to_owned();
+    helper.prompt = "HELPER_CUSTOM_PROMPT".to_owned();
+    helper.temperature = None;
+    helper.steps = None;
+    runtime
+        .save_custom_agent(helper)
+        .await
+        .expect("save helper");
+    assert!(fixture.paths.global_agents_dir.join("helper.md").is_file());
+    let snap = runtime
+        .snapshot()
+        .await
+        .expect("snapshot after reviewer/helper");
+    assert_eq!(
+        snap.agents
+            .iter()
+            .map(|agent| agent.name.as_str())
+            .collect::<Vec<_>>(),
+        ["coach", "helper"],
+        "subagent-only definitions stay out of the composer picker"
+    );
+    assert_eq!(snap.agent, "coach");
+    runtime.send_prompt("third").await.expect("send third");
+    let idle = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert_eq!(idle.agent, "coach");
+    let requests = non_title_requests(&provider);
+    assert_eq!(requests.len(), 3);
+    let third_subagent = request_subagent_description(&requests[2]);
+    assert!(third_subagent.contains("`reviewer`"), "{third_subagent}");
+    assert!(third_subagent.contains("`helper`"), "{third_subagent}");
+    assert!(!third_subagent.contains("`coach`"), "{third_subagent}");
+
+    // Deleting the selected primary refreshes the picker and falls back to
+    // Build; the session/transcript stays, and the persisted selection clears.
+    let overview = runtime
+        .delete_custom_agent("coach", "project")
+        .await
+        .expect("delete coach");
+    assert_eq!(custom_agent_row_names(&overview), ["helper", "reviewer"]);
+    assert!(!saved_path.exists());
+    let snap = runtime.snapshot().await.expect("snapshot after delete");
+    assert_eq!(
+        snap.agent, "build",
+        "deleting the selected primary falls back to Build"
+    );
+    assert_eq!(
+        snap.agents
+            .iter()
+            .map(|agent| agent.name.as_str())
+            .collect::<Vec<_>>(),
+        ["helper"]
+    );
+    assert_eq!(
+        snap.session.as_ref().map(|session| session.id),
+        Some(session_id),
+        "the active session survives the refresh"
+    );
+    let repo = opencode_storage::repository::SqliteRepository::open(
+        opencode_tui::runtime::database_path(&fixture.paths),
+    )
+    .expect("open fixture database");
+    assert_eq!(
+        repo.get_session_agent(session_id).expect("session agent"),
+        None,
+        "the stale per-session selection is cleared when its agent is deleted"
+    );
+
+    // Deleting `helper` removes it from the picker and the next Build turn's
+    // `subagent` tool enum; `reviewer` (subagent mode) remains advertised.
+    let overview = runtime
+        .delete_custom_agent("helper", "global")
+        .await
+        .expect("delete helper");
+    assert_eq!(custom_agent_row_names(&overview), ["reviewer"]);
+    let snap = runtime
+        .snapshot()
+        .await
+        .expect("snapshot after helper delete");
+    assert!(snap.agents.is_empty(), "no primary agents remain");
+    runtime
+        .send_prompt("fourth")
+        .await
+        .expect("send build turn");
+    let idle = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert_eq!(idle.agent, "build");
+    let requests = non_title_requests(&provider);
+    assert_eq!(requests.len(), 4);
+    let fourth = &requests[3];
+    let fourth_system = request_system_text(fourth);
+    assert!(
+        !fourth_system.contains("COACH_PROMPT_V2"),
+        "Build has no coach body"
+    );
+    let fourth_tools = request_tool_names(fourth);
+    for expected in ["read", "write", "bash"] {
+        assert!(
+            fourth_tools.iter().any(|name| name == expected),
+            "Build keeps `{expected}`: {fourth_tools:?}"
+        );
+    }
+    let fourth_subagent = request_subagent_description(fourth);
+    assert!(fourth_subagent.contains("`reviewer`"), "{fourth_subagent}");
+    assert!(
+        !fourth_subagent.contains("`helper`"),
+        "deleted `helper` is gone from the subagent schema: {fourth_subagent}"
+    );
+
+    // Deleting the last custom subagent removes it from the tool schema on the
+    // very next turn (the built-in Explore/General subagent tool stays).
+    let overview = runtime
+        .delete_custom_agent("reviewer", "project")
+        .await
+        .expect("delete reviewer");
+    assert!(overview.custom_agent_rows.is_empty());
+    runtime
+        .send_prompt("fifth")
+        .await
+        .expect("send last build turn");
+    let idle = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert_eq!(idle.agent, "build");
+    let requests = non_title_requests(&provider);
+    assert_eq!(requests.len(), 5);
+    let fifth_subagent = request_subagent_description(&requests[4]);
+    assert!(
+        !fifth_subagent.contains("`reviewer`"),
+        "deleted `reviewer` is gone from the subagent schema: {fifth_subagent}"
+    );
+    assert!(
+        fifth_subagent.contains("explore") || fifth_subagent.contains("Explore"),
+        "the built-in subagent tool remains: {fifth_subagent}"
+    );
+
+    // A second delete in the same scope is a clean not-found error.
+    let error = runtime
+        .delete_custom_agent("reviewer", "project")
+        .await
+        .expect_err("second delete");
+    assert_eq!(error, "agent `reviewer` was not found in the project scope");
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn custom_agents_save_while_turn_runs_defers_refresh_until_idle() {
+    let mut turns = vec![ScriptedTurn::delayed(
+        text_turn("SLOW_REPLY"),
+        Duration::from_millis(1200),
+    )];
+    turns.extend((0..8).map(|_| ScriptedTurn::new(text_turn("AFTER_REPLY"))));
+    let provider = MockProvider::start(turns).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, _sink) = start_runtime(&fixture).await;
+
+    runtime.new_session().await.expect("new session");
+    runtime
+        .send_prompt("slow build turn")
+        .await
+        .expect("send slow turn");
+    let mut busy = false;
+    let deadline = Instant::now() + Duration::from_millis(1000);
+    while Instant::now() < deadline {
+        if runtime.snapshot().await.expect("snapshot").busy {
+            busy = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(busy, "the delayed turn should report busy");
+
+    // Saving a new primary while the displayed turn runs is allowed: the file
+    // is written and the overview lists it live, the turn is not cancelled, and
+    // the picker/tool schema refresh is deferred (the runtime is still old).
+    let overview = runtime
+        .save_custom_agent(custom_agent_input("late", "project"))
+        .await
+        .expect("save while busy");
+    assert_eq!(custom_agent_row_names(&overview), ["late"]);
+    assert_eq!(
+        overview.custom_agents.len(),
+        1,
+        "overview is read live from disk"
+    );
+    assert!(fixture.workspace.join(".opencode/agents/late.md").is_file());
+    let during = runtime.snapshot().await.expect("snapshot while busy");
+    assert!(
+        during.busy,
+        "saving an agent never cancels or blocks the running turn"
+    );
+    assert!(
+        during.agents.is_empty(),
+        "the picker refresh is deferred while the displayed turn runs"
+    );
+
+    // Once the turn finishes normally, the next idle snapshot applies the
+    // deferred refresh: the picker sees the new primary and it can be selected.
+    let idle = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert!(!idle.busy);
+    assert_eq!(
+        idle.agents
+            .iter()
+            .map(|agent| agent.name.as_str())
+            .collect::<Vec<_>>(),
+        ["late"],
+        "the deferred refresh lands on the first idle snapshot"
+    );
+    let selected = runtime.set_agent("late").await.expect("select late agent");
+    assert_eq!(selected.agent, "late");
+    runtime
+        .send_prompt("next turn with late")
+        .await
+        .expect("send late turn");
+    let idle = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert_eq!(idle.agent, "late");
+    let requests = non_title_requests(&provider);
+    assert_eq!(requests.len(), 2, "the slow turn and the late-agent turn");
+    let late_system = request_system_text(&requests[1]);
+    assert!(
+        late_system.contains("COACH_PROMPT_V1"),
+        "the next turn builds a fresh runtime from the saved agent file"
+    );
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn custom_agent_ipc_save_edit_delete_round_trip_and_overview_wire_shape() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .expect("build mock Tauri application");
+    let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
+    let runtime = Arc::new(AppRuntime::start(fixture.options(), sink).await);
+    app.manage(Arc::clone(&runtime));
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("create mock webview");
+
+    // Baseline: additive `custom_agent_rows` key, empty in a clean workspace.
+    let overview =
+        invoke_ipc(&webview, "get_settings_overview", json!({})).expect("baseline overview IPC");
+    assert_eq!(overview["custom_agent_rows"], json!([]));
+    assert_eq!(overview["custom_agents"], json!([]));
+    assert_eq!(overview["custom_agent_notices"], json!([]));
+
+    // `save_custom_agent` takes `{ input: { ...snake_case fields } }` and
+    // resolves with the refreshed overview + exact editor row keys.
+    let saved = invoke_ipc(
+        &webview,
+        "save_custom_agent",
+        json!({
+            "input": {
+                "name": "reviewer2",
+                "description": "Reviews a change with the team checklist",
+                "mode": "primary",
+                "model": "test-model",
+                "tools_mode": "allow",
+                "tools": ["read", "glob", "grep"],
+                "temperature": 0.25,
+                "steps": 9,
+                "prompt": "IPC_REVIEWER2_PROMPT\nReview carefully.",
+                "hidden": false,
+                "scope": "project"
+            }
+        }),
+    )
+    .expect("save_custom_agent IPC ok");
+    let rows = saved["custom_agent_rows"]
+        .as_array()
+        .expect("custom_agent_rows");
+    assert_eq!(rows.len(), 1, "project row only");
+    let row = rows[0].as_object().expect("agent row object");
+    let mut row_keys: Vec<&str> = row.keys().map(String::as_str).collect();
+    row_keys.sort_unstable();
+    assert_eq!(
+        row_keys,
+        [
+            "alias",
+            "description",
+            "extra_fields",
+            "hidden",
+            "mode",
+            "model",
+            "name",
+            "overrides_global",
+            "path",
+            "prompt",
+            "scope",
+            "shadowed",
+            "steps",
+            "temperature",
+            "tools",
+            "tools_list",
+            "tools_mode"
+        ],
+        "exact custom agent row keys"
+    );
+    assert_eq!(rows[0]["name"], "reviewer2");
+    assert_eq!(
+        rows[0]["description"],
+        "Reviews a change with the team checklist"
+    );
+    assert_eq!(rows[0]["mode"], "primary");
+    assert_eq!(rows[0]["scope"], "project");
+    assert_eq!(rows[0]["model"], "test-model");
+    assert_eq!(rows[0]["tools"], "Only: read, glob, grep");
+    assert_eq!(rows[0]["tools_mode"], "allow");
+    assert_eq!(rows[0]["tools_list"], json!(["read", "glob", "grep"]));
+    assert_eq!(rows[0]["temperature"], json!(0.25));
+    assert_eq!(rows[0]["steps"], json!(9));
+    assert_eq!(rows[0]["prompt"], "IPC_REVIEWER2_PROMPT\nReview carefully.");
+    assert_eq!(rows[0]["alias"], false);
+    assert_eq!(rows[0]["hidden"], false);
+    assert_eq!(rows[0]["shadowed"], false);
+    assert_eq!(rows[0]["overrides_global"], false);
+    assert_eq!(rows[0]["extra_fields"], json!([]));
+    let path = rows[0]["path"].as_str().expect("row path");
+    assert!(
+        path.ends_with("/.opencode/agents/reviewer2.md"),
+        "normalized path: {path}"
+    );
+    assert!(
+        std::path::Path::new(path).is_file(),
+        "saved file exists at {path}"
+    );
+    // The original read-only effective list stays additive/small.
+    assert_eq!(saved["custom_agents"].as_array().expect("agents").len(), 1);
+    let mut old_row_keys: Vec<&str> = saved["custom_agents"][0]
+        .as_object()
+        .expect("old row")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    old_row_keys.sort_unstable();
+    assert_eq!(
+        old_row_keys,
+        ["description", "mode", "model", "name", "scope", "tools"],
+        "old custom_agents row shape is preserved"
+    );
+    assert_eq!(saved["custom_agents"][0]["name"], "reviewer2");
+    assert_eq!(saved["custom_agents"][0]["tools"], "Only: read, glob, grep");
+
+    // The picker snapshot refreshes immediately over IPC.
+    let boot = invoke_ipc(&webview, "bootstrap", json!({})).expect("bootstrap after save");
+    assert_eq!(
+        boot["agents"]
+            .as_array()
+            .expect("agents")
+            .iter()
+            .map(|a| a["name"].as_str().expect("name").to_owned())
+            .collect::<Vec<_>>(),
+        ["reviewer2"]
+    );
+    assert_eq!(boot["agents"][0]["mode"], "primary");
+
+    // Saving the same name globally keeps both rows; the project row wins.
+    let saved_global = invoke_ipc(
+        &webview,
+        "save_custom_agent",
+        json!({
+            "input": {
+                "name": "reviewer2",
+                "description": "Global variant",
+                "mode": "primary",
+                "tools_mode": "inherit",
+                "tools": [],
+                "prompt": "GLOBAL_REVIEWER2_PROMPT",
+                "scope": "global"
+            }
+        }),
+    )
+    .expect("save global agent IPC ok");
+    let rows = saved_global["custom_agent_rows"].as_array().expect("rows");
+    assert_eq!(rows.len(), 2, "both scopes stay listed");
+    assert_eq!(rows[0]["scope"], "project");
+    assert_eq!(rows[0]["overrides_global"], true);
+    assert_eq!(rows[0]["shadowed"], false);
+    assert_eq!(rows[0]["tools_mode"], "allow");
+    assert_eq!(rows[1]["scope"], "global");
+    assert_eq!(rows[1]["overrides_global"], false);
+    assert_eq!(rows[1]["shadowed"], true);
+    assert_eq!(rows[1]["model"], Value::Null);
+    assert_eq!(rows[1]["temperature"], Value::Null);
+    assert_eq!(rows[1]["steps"], Value::Null);
+    assert_eq!(rows[1]["tools_mode"], "inherit");
+    assert_eq!(rows[1]["tools_list"], json!([]));
+    assert_eq!(rows[1]["prompt"], "GLOBAL_REVIEWER2_PROMPT");
+    assert_eq!(
+        saved_global["custom_agents"]
+            .as_array()
+            .expect("effective")
+            .len(),
+        1
+    );
+
+    // A malformed file written outside the app is listed as a notice only and
+    // is never overwritten through IPC.
+    let broken_path = fixture.workspace.join(".opencode/agents/broken.md");
+    let malformed = "---\ndescription: \"unterminated\n---\nBroken body\n";
+    std::fs::write(&broken_path, malformed).expect("write malformed agent");
+    let overview =
+        invoke_ipc(&webview, "get_settings_overview", json!({})).expect("overview with malformed");
+    assert_eq!(
+        overview["custom_agent_rows"]
+            .as_array()
+            .expect("rows")
+            .len(),
+        2
+    );
+    let notices = overview["custom_agent_notices"]
+        .as_array()
+        .expect("notices");
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].as_str().expect("notice").contains("broken"));
+    let error = invoke_ipc(
+        &webview,
+        "save_custom_agent",
+        json!({
+            "input": {
+                "name": "broken",
+                "description": "Overwrite a broken file",
+                "mode": "all",
+                "tools_mode": "inherit",
+                "prompt": "should not be written",
+                "scope": "project"
+            }
+        }),
+    )
+    .expect_err("malformed target must not be overwritten");
+    let error_text = error
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| error.to_string());
+    assert!(error_text.contains("malformed"), "{error_text}");
+    assert_eq!(
+        std::fs::read_to_string(&broken_path).expect("broken text"),
+        malformed
+    );
+    std::fs::remove_file(&broken_path).expect("remove malformed file");
+
+    // Alias-folder rows are listed read-only (`alias: true`); saving them
+    // creates no canonical file and delete only targets `agents/`.
+    let alias_dir = fixture.workspace.join(".opencode/agent");
+    std::fs::create_dir_all(&alias_dir).expect("create alias dir");
+    std::fs::write(
+        alias_dir.join("legacy.md"),
+        "---\ndescription: Legacy alias agent\n---\nLEGACY_ALIAS_PROMPT\n",
+    )
+    .expect("write alias agent");
+    let overview =
+        invoke_ipc(&webview, "get_settings_overview", json!({})).expect("alias overview");
+    let rows = overview["custom_agent_rows"].as_array().expect("rows");
+    let legacy = rows
+        .iter()
+        .find(|row| row["name"] == "legacy")
+        .expect("legacy alias row");
+    assert_eq!(legacy["alias"], true);
+    assert_eq!(legacy["scope"], "project");
+    assert_eq!(legacy["mode"], "all");
+    assert!(legacy["path"]
+        .as_str()
+        .expect("path")
+        .contains("/.opencode/agent/legacy.md"));
+    assert_eq!(
+        overview["custom_agents"]
+            .as_array()
+            .expect("effective")
+            .iter()
+            .filter(|row| row["name"] == "legacy")
+            .count(),
+        1
+    );
+    let error = invoke_ipc(
+        &webview,
+        "save_custom_agent",
+        json!({
+            "input": {
+                "name": "legacy",
+                "description": "Shadow the alias",
+                "mode": "all",
+                "tools_mode": "inherit",
+                "prompt": "nope",
+                "scope": "project"
+            }
+        }),
+    )
+    .expect_err("alias collision");
+    let error_text = error
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| error.to_string());
+    assert!(
+        error_text.contains("alias-folder definition"),
+        "{error_text}"
+    );
+    assert!(!fixture
+        .workspace
+        .join(".opencode/agents/legacy.md")
+        .exists());
+    let error = invoke_ipc(
+        &webview,
+        "delete_custom_agent",
+        json!({"name": "legacy", "scope": "project"}),
+    )
+    .expect_err("alias-only delete is not found");
+    let error_text = error
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| error.to_string());
+    assert!(
+        error_text.contains("was not found in the project scope"),
+        "{error_text}"
+    );
+    assert!(alias_dir.join("legacy.md").is_file());
+
+    // Validation, reserved built-ins and path-like names are clean IPC errors.
+    for (name, expected) in [
+        ("build", "built-in agent name"),
+        ("plan", "built-in agent name"),
+        ("explore", "built-in agent name"),
+        ("general", "built-in agent name"),
+        ("../escape", "not a valid agent name"),
+    ] {
+        let error = invoke_ipc(
+            &webview,
+            "save_custom_agent",
+            json!({
+                "input": {
+                    "name": name,
+                    "description": "Reserved or invalid",
+                    "mode": "all",
+                    "tools_mode": "inherit",
+                    "prompt": "nope",
+                    "scope": "project"
+                }
+            }),
+        )
+        .expect_err("reserved/invalid name must be rejected over IPC");
+        let error_text = error
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| error.to_string());
+        assert!(
+            error_text.contains(expected),
+            "`{name}` error: {error_text}"
+        );
+    }
+    let error = invoke_ipc(
+        &webview,
+        "save_custom_agent",
+        json!({
+            "input": {
+                "name": "standup",
+                "description": "Bad fields",
+                "mode": "all",
+                "tools_mode": "inherit",
+                "temperature": 2.5,
+                "steps": 0,
+                "prompt": "nope",
+                "scope": "project"
+            }
+        }),
+    )
+    .expect_err("temperature out of range over IPC");
+    let error_text = error
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| error.to_string());
+    assert!(error_text.contains("between 0 and 2"), "{error_text}");
+    let error = invoke_ipc(
+        &webview,
+        "save_custom_agent",
+        json!({
+            "input": {
+                "name": "standup",
+                "description": "Bad fields",
+                "mode": "all",
+                "tools_mode": "inherit",
+                "steps": 0,
+                "prompt": "nope",
+                "scope": "project"
+            }
+        }),
+    )
+    .expect_err("steps out of range over IPC");
+    let error_text = error
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| error.to_string());
+    assert!(error_text.contains("between 1 and 100"), "{error_text}");
+    let error = invoke_ipc(
+        &webview,
+        "save_custom_agent",
+        json!({
+            "input": {
+                "name": "standup",
+                "description": "Bad fields",
+                "mode": "all",
+                "tools_mode": "inherit",
+                "prompt": "   ",
+                "scope": "project"
+            }
+        }),
+    )
+    .expect_err("empty prompt over IPC");
+    let error_text = error
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| error.to_string());
+    assert!(error_text.contains("system prompt"), "{error_text}");
+    let error = invoke_ipc(
+        &webview,
+        "save_custom_agent",
+        json!({
+            "input": {
+                "name": "standup",
+                "description": "Bad scope",
+                "mode": "all",
+                "tools_mode": "inherit",
+                "prompt": "nope",
+                "scope": "elsewhere"
+            }
+        }),
+    )
+    .expect_err("unknown scope over IPC");
+    let error_text = error
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| error.to_string());
+    assert!(error_text.contains("unknown agent scope"), "{error_text}");
+    assert!(!fixture
+        .workspace
+        .join(".opencode/agents/standup.md")
+        .exists());
+    assert!(!fixture.workspace.join(".opencode/agents/build.md").exists());
+    assert!(!fixture.workspace.join("escape.md").exists());
+
+    // Hidden toggle: the row is listed and editable but not effective until
+    // re-enabled; saving `hidden: false` removes the key and loads it.
+    let hidden = invoke_ipc(
+        &webview,
+        "save_custom_agent",
+        json!({
+            "input": {
+                "name": "sleepy",
+                "description": "Disabled helper",
+                "mode": "all",
+                "tools_mode": "except",
+                "tools": ["write", "bash"],
+                "prompt": "SLEEPY_PROMPT",
+                "hidden": true,
+                "scope": "project"
+            }
+        }),
+    )
+    .expect("save hidden agent IPC ok");
+    let hidden_row = hidden["custom_agent_rows"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .find(|row| row["name"] == "sleepy")
+        .expect("sleepy row");
+    assert_eq!(hidden_row["hidden"], true);
+    assert_eq!(hidden_row["shadowed"], false);
+    assert_eq!(hidden_row["tools_mode"], "except");
+    assert_eq!(hidden_row["tools_list"], json!(["write", "bash"]));
+    assert_eq!(
+        hidden["custom_agents"]
+            .as_array()
+            .expect("effective")
+            .iter()
+            .filter(|row| row["name"] == "sleepy")
+            .count(),
+        0,
+        "hidden agents are not loaded"
+    );
+    assert!(
+        hidden["custom_agent_notices"]
+            .as_array()
+            .expect("notices")
+            .iter()
+            .any(|notice| notice.as_str().expect("notice").contains("hidden: true")),
+        "{:?}",
+        hidden["custom_agent_notices"]
+    );
+    let enabled = invoke_ipc(
+        &webview,
+        "save_custom_agent",
+        json!({
+            "input": {
+                "name": "sleepy",
+                "description": "Disabled helper",
+                "mode": "all",
+                "tools_mode": "except",
+                "tools": ["write", "bash"],
+                "prompt": "SLEEPY_PROMPT",
+                "hidden": false,
+                "scope": "project"
+            }
+        }),
+    )
+    .expect("re-enable agent IPC ok");
+    assert!(
+        enabled["custom_agents"]
+            .as_array()
+            .expect("effective")
+            .iter()
+            .any(|row| row["name"] == "sleepy"),
+        "unhidden agent is effective immediately"
+    );
+    let sleepy_row = enabled["custom_agent_rows"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .find(|row| row["name"] == "sleepy")
+        .expect("sleepy row");
+    assert_eq!(sleepy_row["hidden"], false);
+    assert!(
+        !enabled["custom_agent_notices"]
+            .as_array()
+            .expect("notices")
+            .iter()
+            .any(|notice| notice.as_str().expect("notice").contains("hidden: true")),
+        "{:?}",
+        enabled["custom_agent_notices"]
+    );
+
+    // Delete global first: the project row stays effective, the global row is
+    // gone and the project row no longer overrides anything.
+    let after_global = invoke_ipc(
+        &webview,
+        "delete_custom_agent",
+        json!({"name": "reviewer2", "scope": "global"}),
+    )
+    .expect("delete global agent IPC ok");
+    let rows = after_global["custom_agent_rows"].as_array().expect("rows");
+    assert_eq!(
+        rows.iter().filter(|row| row["name"] == "reviewer2").count(),
+        1
+    );
+    let project_row = rows
+        .iter()
+        .find(|row| row["name"] == "reviewer2")
+        .expect("project row after global delete");
+    assert_eq!(project_row["scope"], "project");
+    assert_eq!(project_row["overrides_global"], false);
+    assert!(!fixture
+        .paths
+        .global_agents_dir
+        .join("reviewer2.md")
+        .exists());
+    assert!(fixture
+        .workspace
+        .join(".opencode/agents/reviewer2.md")
+        .is_file());
+
+    // Delete project: both reviewer2 rows are gone; a second delete is a clean
+    // not-found error and the other agent files are untouched.
+    let after_project = invoke_ipc(
+        &webview,
+        "delete_custom_agent",
+        json!({"name": "reviewer2", "scope": "project"}),
+    )
+    .expect("delete project agent IPC ok");
+    assert!(after_project["custom_agent_rows"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .all(|row| row["name"] != "reviewer2"));
+    assert!(fixture
+        .workspace
+        .join(".opencode/agents/sleepy.md")
+        .is_file());
+    let error = invoke_ipc(
+        &webview,
+        "delete_custom_agent",
+        json!({"name": "reviewer2", "scope": "project"}),
+    )
+    .expect_err("second delete over IPC");
+    let error_text = error
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| error.to_string());
+    assert_eq!(
+        error_text,
+        "agent `reviewer2` was not found in the project scope"
+    );
+
     runtime.shutdown().await;
     provider.shutdown().await;
 }

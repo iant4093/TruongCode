@@ -317,7 +317,9 @@ pub struct McpServerSettingDto {
 }
 
 /// Settings overview returned by `get_settings_overview` / `set_permission` (T6.3).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// (T82 adds the `custom_agent_rows` list whose optional `temperature` is an
+/// `f32`, so the overview is `PartialEq` rather than `Eq`.)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SettingsOverview {
     /// Path of the global config file (`<config_dir>/opencode-rs/config.toml`).
     pub config_path: String,
@@ -345,14 +347,19 @@ pub struct SettingsOverview {
     pub general_model: Option<String>,
     /// Loaded custom agent definitions (T52/T65: primary, subagent and all
     /// modes), sorted by name, read from the global `agents/` dir and the
-    /// workspace `.opencode/agents/` dir (project overrides global). Read-only:
-    /// the desktop only lists them; definitions are authored as Markdown files.
-    /// No file contents beyond the one-line description and the compact tool
-    /// summary are exposed.
+    /// workspace `.opencode/agents/` dir (project overrides global). This key
+    /// keeps its original read-only shape: only the one-line description and
+    /// the compact tool summary are exposed; the editor uses the additive
+    /// `custom_agent_rows` list (T82) for prompt bodies and details.
     pub custom_agents: Vec<CustomAgentSettingDto>,
     /// Non-fatal custom-agent loader notices (skipped invalid/hidden/disabled
     /// definitions and ignored OpenCode fields); secret-free.
     pub custom_agent_notices: Vec<String>,
+    /// T82: every valid custom-agent file row for Settings → Agents (project
+    /// and global scopes, shadowed rows, disabled rows and `agent/` alias
+    /// rows), read live from disk. Prompt bodies are user content shown only in
+    /// their own Settings editor.
+    pub custom_agent_rows: Vec<CustomAgentRowDto>,
     /// The nine canonical permission actions in fixed order.
     pub permissions: Vec<PermissionSettingDto>,
     /// Global MCP servers sorted by name (read-only; env/headers never included).
@@ -440,6 +447,87 @@ pub struct CustomAgentSettingDto {
     pub model: Option<String>,
     /// Compact tool policy summary (for example `Only: read, glob, grep`).
     pub tools: String,
+}
+
+/// One custom agent file row for Settings → Agents (T82).
+///
+/// Lists every valid project/global file: a global row shadowed by a
+/// same-named project definition stays visible with `shadowed = true`; a
+/// disabled row (`hidden: true` / `disable: true`) stays visible and editable
+/// with `hidden = true`; an `agent/` alias-folder row is read-only (`alias =
+/// true`) because writes always target the canonical `agents/` folder.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CustomAgentRowDto {
+    /// Agent name (filename stem): `[a-z0-9][a-z0-9_-]{0,31}`.
+    pub name: String,
+    /// One-line description (frontmatter `description` or first body line).
+    pub description: String,
+    /// `project` (`.opencode/agents`) or `global` (`agents`) layer.
+    pub scope: String,
+    /// OpenCode mode: `primary`, `subagent` or `all`.
+    pub mode: String,
+    /// Configured `model` override, or `None` for **Automatic**.
+    pub model: Option<String>,
+    /// Compact tool policy summary (for example `Only: read, glob, grep`).
+    pub tools: String,
+    /// Tool policy kind: `inherit`, `allow` or `except`.
+    pub tools_mode: String,
+    /// Explicit tool names for `allow`/`except`; empty for `inherit`.
+    pub tools_list: Vec<String>,
+    /// Optional sampling temperature (`0..=2`).
+    pub temperature: Option<f32>,
+    /// Optional step budget (`1..=100`).
+    pub steps: Option<usize>,
+    /// System prompt body (Markdown) for the editor.
+    pub prompt: String,
+    /// Source Markdown file path, normalized to `/` separators (display only).
+    pub path: String,
+    /// True for a project row that overrides a same-named global definition.
+    pub overrides_global: bool,
+    /// True for a row hidden from the effective set (shadowed by a project row,
+    /// the canonical `agents/` row, or the 64-agent cap).
+    pub shadowed: bool,
+    /// True for a row loaded from the legacy `agent/` alias folder; read-only
+    /// here (move the file to `agents/` to edit it).
+    pub alias: bool,
+    /// True when the file has `hidden: true` or `disable: true`; the runtime
+    /// skips it until the flag is removed.
+    pub hidden: bool,
+    /// Names of other frontmatter keys preserved verbatim on edit.
+    pub extra_fields: Vec<String>,
+}
+
+/// Editor input for `save_custom_agent` (T82): the validated fields of one
+/// project or global custom agent Markdown file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CustomAgentInputDto {
+    /// Agent name (`[a-z0-9][a-z0-9_-]{0,31}`); locked on edit.
+    pub name: String,
+    /// Required one-line description (≤240 characters).
+    pub description: String,
+    /// `primary`, `subagent` or `all`.
+    pub mode: String,
+    /// Optional catalog model id; blank/`null` means Automatic.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// `inherit` (full toolset), `allow` (only these tools) or `except`.
+    pub tools_mode: String,
+    /// Tool names for `allow`/`except`; empty for `inherit`.
+    #[serde(default)]
+    pub tools: Vec<String>,
+    /// Optional sampling temperature (`0..=2`).
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    /// Optional step budget (`1..=100`).
+    #[serde(default)]
+    pub steps: Option<usize>,
+    /// Required system prompt body (≤32 KiB including frontmatter).
+    pub prompt: String,
+    /// True writes `hidden: true` so the runtime skips the agent.
+    #[serde(default)]
+    pub hidden: bool,
+    /// `project` or `global`.
+    pub scope: String,
 }
 
 /// One server row in the OpenCode MCP import review (T29).

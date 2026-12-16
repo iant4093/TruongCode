@@ -1,0 +1,777 @@
+// @vitest-environment jsdom
+// T82 DOM tests: Settings → Agents list (project/global rows, shadowing,
+// hidden/disabled rows, alias-folder read-only rows, reserved-name rows,
+// notices, counts, empty/loading/error/retry/locked states) and the New/Edit/
+// Delete dialogs (inline validation, host errors, mode/model/tools/temperature/
+// steps/hidden controls, Cmd+Enter, focus trap, Escape, destructive confirm).
+import { act, createElement } from 'react';
+import type { ComponentProps } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AgentsPanel } from '../components/AgentsPanel';
+import type {
+  CustomAgentInput,
+  CustomAgentRow,
+  ModelDto,
+  SettingsOverview,
+} from '../contract';
+import { setFieldValue } from '../lib/fieldEdit';
+import { modelDisplayLabel } from '../lib/view';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const MODELS: ModelDto[] = [
+  {
+    id: 'claude-sonnet-4-5',
+    provider: 'anthropic',
+    context_window: 200_000,
+    max_output: 16_384,
+    supports_thinking: true,
+    supports_caching: true,
+    reasoning_variants: [{ id: 'default', label: 'Default' }],
+    input_cost_per_mtok: 3,
+    output_cost_per_mtok: 15,
+  },
+  {
+    id: 'gpt-5-mini',
+    provider: 'openai',
+    context_window: 128_000,
+    max_output: 8_192,
+    supports_thinking: false,
+    supports_caching: false,
+    reasoning_variants: [{ id: 'default', label: 'Default' }],
+    input_cost_per_mtok: 0.2,
+    output_cost_per_mtok: 0.8,
+  },
+];
+
+function agent(overrides: Partial<CustomAgentRow> = {}): CustomAgentRow {
+  return {
+    name: 'coach',
+    description: 'Coaches replies with a custom prompt',
+    scope: 'project',
+    mode: 'primary',
+    model: null,
+    tools: 'Only: read, glob, subagent',
+    tools_mode: 'allow',
+    tools_list: ['read', 'glob', 'subagent'],
+    temperature: 0.3,
+    steps: 9,
+    prompt: 'COACH_PROMPT\nAlways end replies with COACH_MARKER.',
+    path: '/work/.opencode/agents/coach.md',
+    overrides_global: false,
+    shadowed: false,
+    alias: false,
+    hidden: false,
+    extra_fields: [],
+    ...overrides,
+  };
+}
+
+function overview(rows: CustomAgentRow[], notices: string[] = []): SettingsOverview {
+  return {
+    config_path: '/home/tester/.config/opencode-rs/config.toml',
+    title_model: null,
+    subagent_model: null,
+    general_model: null,
+    custom_agents: [],
+    custom_agent_notices: notices,
+    custom_agent_rows: rows,
+    custom_commands: [],
+    custom_command_notices: [],
+    permissions: [],
+    mcp_servers: [],
+  };
+}
+
+function button(scope: ParentNode, label: string): HTMLButtonElement | null {
+  return (
+    (Array.from(scope.querySelectorAll('button')).find((candidate) =>
+      candidate.textContent?.includes(label),
+    ) as HTMLButtonElement | undefined) ?? null
+  );
+}
+
+function input(scope: ParentNode, id: string): HTMLInputElement {
+  const element = scope.querySelector<HTMLInputElement>(`#${id}`);
+  expect(element, `#${id} should exist`).not.toBeNull();
+  return element as HTMLInputElement;
+}
+
+function textarea(scope: ParentNode, id: string): HTMLTextAreaElement {
+  const element = scope.querySelector<HTMLTextAreaElement>(`#${id}`);
+  expect(element, `#${id} should exist`).not.toBeNull();
+  return element as HTMLTextAreaElement;
+}
+
+function select(scope: ParentNode, id: string): HTMLSelectElement {
+  const element = scope.querySelector<HTMLSelectElement>(`#${id}`);
+  expect(element, `#${id} should exist`).not.toBeNull();
+  return element as HTMLSelectElement;
+}
+
+function choose(scope: ParentNode, id: string, value: string) {
+  const element = select(scope, id);
+  element.value = value;
+  element.dispatchEvent(new Event('change', { bubbles: true }));
+}
+
+function chooseRadio(scope: ParentNode, name: string, value: string) {
+  const radio = scope.querySelector<HTMLInputElement>(`input[name="${name}"][value="${value}"]`);
+  expect(radio, `${name}=${value}`).not.toBeNull();
+  radio?.click();
+}
+
+function type(scope: ParentNode, id: string, value: string) {
+  setFieldValue(input(scope, id), value, value.length);
+}
+
+function typePrompt(scope: ParentNode, value: string) {
+  setFieldValue(textarea(scope, 'agent-prompt'), value, value.length);
+}
+
+function renderPanel(overrides: Partial<ComponentProps<typeof AgentsPanel>> = {}) {
+  const onSave = vi.fn(async (_input: CustomAgentInput) => null as string | null);
+  const onDelete = vi.fn(async (_name: string, _scope: string) => null as string | null);
+  const onRetry = vi.fn();
+  const props: ComponentProps<typeof AgentsPanel> = {
+    phase: 'ready',
+    locked: false,
+    overview: overview([agent()]),
+    loading: false,
+    error: null,
+    models: MODELS,
+    onRetry,
+    onSave,
+    onDelete,
+    ...overrides,
+  };
+  act(() => {
+    root.render(createElement(AgentsPanel, props));
+  });
+  return { onSave, onDelete, onRetry, props };
+}
+
+let container: HTMLDivElement;
+let root: Root;
+
+describe('AgentsPanel — custom agents list (T82)', () => {
+  beforeEach(() => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  it('lists rows with mode/scope badges, model, tools, sampling, prompt preview, preserved fields and notices', () => {
+    renderPanel({
+      overview: overview(
+        [
+          agent({
+            overrides_global: true,
+            model: 'claude-sonnet-4-5',
+            extra_fields: ['permission', 'color'],
+          }),
+          agent({
+            scope: 'global',
+            shadowed: true,
+            description: 'Global coach',
+            path: '/home/tester/.config/opencode-rs/agents/coach.md',
+          }),
+          agent({
+            name: 'reviewer',
+            mode: 'subagent',
+            description: 'Reviews diffs',
+            model: null,
+            tools: 'Only: read, glob, grep',
+            tools_mode: 'allow',
+            tools_list: ['read', 'glob', 'grep'],
+            temperature: null,
+            steps: null,
+            prompt: 'REVIEWER_PROMPT',
+            path: '/work/.opencode/agents/reviewer.md',
+          }),
+          agent({
+            name: 'helper',
+            mode: 'all',
+            description: 'Helper agent',
+            tools: 'All except: write, bash',
+            tools_mode: 'except',
+            tools_list: ['write', 'bash'],
+            hidden: true,
+            prompt: 'HELPER_PROMPT',
+            path: '/work/.opencode/agents/helper.md',
+          }),
+          agent({
+            name: 'legacy',
+            alias: true,
+            description: 'Alias coach',
+            prompt: 'LEGACY_ALIAS_PROMPT',
+            path: '/work/.opencode/agent/legacy.md',
+          }),
+          agent({
+            name: 'plan',
+            description: 'Pre-existing plan file',
+            prompt: 'PLAN_PROMPT',
+            path: '/work/.opencode/agents/plan.md',
+          }),
+        ],
+        [
+          'skipped custom agent `broken`: `/work/.opencode/agents/broken.md`: frontmatter `description`: unterminated double-quoted value',
+          'skipped custom agent `helper`: `/work/.opencode/agents/helper.md`: `hidden: true` disables this definition',
+        ],
+      ),
+    });
+
+    const rows = Array.from(container.querySelectorAll<HTMLLIElement>('li.agents-row'));
+    expect(rows).toHaveLength(6);
+    expect(
+      rows.map((row) => `${row.dataset.agentScope}:${row.dataset.agentName}:${row.dataset.agentMode}`),
+    ).toEqual([
+      'project:coach:primary',
+      'global:coach:primary',
+      'project:reviewer:subagent',
+      'project:helper:all',
+      'project:legacy:primary',
+      'project:plan:primary',
+    ]);
+
+    // Toolbar counts: 6 files · 4 active (coach, reviewer, legacy, plan; helper
+    // is hidden and the global coach is shadowed) · 5 project · 1 global.
+    const toolbar = container.querySelector('.commands-toolbar')?.textContent ?? '';
+    expect(toolbar).toContain('6 files');
+    expect(toolbar).toContain('4 active');
+    expect(toolbar).toContain('5 project');
+    expect(toolbar).toContain('1 global');
+
+    const coach = rows[0] as HTMLLIElement;
+    expect(coach.textContent).toContain('coach');
+    expect(coach.textContent).toContain('Primary');
+    expect(coach.textContent).toContain('Project');
+    expect(coach.textContent).toContain('Overrides global');
+    expect(coach.textContent).toContain('Preserves: permission, color');
+    expect(coach.textContent).toContain('Coaches replies with a custom prompt');
+    expect(coach.textContent).toContain('COACH_PROMPT Always end replies with COACH_MARKER.');
+    expect(coach.textContent).toContain(`Model: ${modelDisplayLabel(MODELS, 'claude-sonnet-4-5')}`);
+    expect(coach.textContent).toContain('Tools: Only: read, glob, subagent');
+    expect(coach.textContent).toContain('temperature 0.3 · steps 9');
+    expect(coach.textContent).toContain('composer picker + @Agents');
+    expect(coach.textContent).toContain('/work/.opencode/agents/coach.md');
+
+    const globalCoach = rows[1] as HTMLLIElement;
+    expect(globalCoach.textContent).toContain('Global');
+    expect(globalCoach.textContent).toContain('Shadowed');
+    expect(globalCoach.textContent).not.toContain('Overrides global');
+    expect(globalCoach.textContent).toContain('Model: Automatic');
+
+    const reviewer = rows[2] as HTMLLIElement;
+    expect(reviewer.textContent).toContain('Subagent');
+    expect(reviewer.textContent).toContain('subagent tool');
+    expect(reviewer.textContent).toContain('REVIEWER_PROMPT');
+    // Sampling summary is omitted when both fields are unset.
+    expect(reviewer.textContent).not.toContain('temperature 0.3');
+
+    const helper = rows[3] as HTMLLIElement;
+    expect(helper.textContent).toContain('All');
+    expect(helper.textContent).toContain('Hidden — not loaded');
+    expect(helper.textContent).toContain('Tools: All except: write, bash');
+
+    const legacy = rows[4] as HTMLLIElement;
+    expect(legacy.textContent).toContain('Alias folder — read-only');
+    expect(legacy.textContent).not.toContain('Shadowed');
+
+    const plan = rows[5] as HTMLLIElement;
+    expect(plan.textContent).toContain('Built-in name');
+
+    // Edit/Delete availability: alias rows are read-only; reserved-name files
+    // can be deleted; hidden rows stay editable.
+    const rowFor = (name: string, scope = 'project') =>
+      container.querySelector<HTMLLIElement>(
+        `li.agents-row[data-agent-name="${name}"][data-agent-scope="${scope}"]`,
+      ) as HTMLLIElement;
+    expect(rowFor('coach').querySelector<HTMLButtonElement>('button.agents-edit')?.disabled).toBe(false);
+    expect(rowFor('coach').querySelector<HTMLButtonElement>('button.agents-delete')?.disabled).toBe(false);
+    expect(rowFor('helper').querySelector<HTMLButtonElement>('button.agents-edit')?.disabled).toBe(false);
+    expect(rowFor('legacy').querySelector<HTMLButtonElement>('button.agents-edit')?.disabled).toBe(true);
+    expect(rowFor('legacy').querySelector<HTMLButtonElement>('button.agents-delete')?.disabled).toBe(true);
+    expect(rowFor('legacy').querySelector<HTMLButtonElement>('button.agents-edit')?.title).toContain(
+      'alias folder',
+    );
+    expect(rowFor('plan').querySelector<HTMLButtonElement>('button.agents-edit')?.disabled).toBe(true);
+    expect(rowFor('plan').querySelector<HTMLButtonElement>('button.agents-edit')?.title).toContain(
+      'built-in agent name',
+    );
+    expect(rowFor('plan').querySelector<HTMLButtonElement>('button.agents-delete')?.disabled).toBe(false);
+
+    const notices = container.querySelector('.commands-notices');
+    expect(notices?.getAttribute('aria-label')).toBe('Agent loader notices');
+    expect(notices?.textContent).toContain('Some agent files were skipped or disabled');
+    expect(notices?.textContent).toContain('broken');
+    expect(notices?.textContent).toContain('hidden: true');
+    expect(notices?.querySelectorAll('li')).toHaveLength(2);
+
+    // Honest refresh-policy footnote.
+    expect(container.querySelector('.agents-footnote')?.textContent).toContain(
+      'next turn always builds a fresh runtime',
+    );
+    expect(container.querySelector('.agents-footnote')?.textContent).toContain('falls back to Build');
+    expect(container.querySelector('.agents-footnote')?.textContent).toContain('permission');
+  });
+
+  it('shows the empty state hint + New agent…, loading, error/retry, refresh error, phase and locked states', () => {
+    const { onRetry } = renderPanel({ overview: overview([]) });
+    expect(container.textContent).toContain('No custom agents yet');
+    expect(container.textContent).toContain('.opencode/agents/<name>.md');
+    const emptyAdd = button(container, 'New agent…');
+    expect(emptyAdd).not.toBeNull();
+    act(() => emptyAdd?.click());
+    expect(container.querySelector('[role="dialog"]')).not.toBeNull();
+    expect(container.querySelector('#agent-dialog-title')?.textContent).toBe('New agent');
+    act(() => button(container, 'Cancel')?.click());
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+
+    // Loading state.
+    act(() => {
+      root.render(
+        createElement(AgentsPanel, {
+          phase: 'ready',
+          locked: false,
+          overview: null,
+          loading: true,
+          error: null,
+          models: MODELS,
+          onRetry,
+          onSave: vi.fn(async () => null),
+          onDelete: vi.fn(async () => null),
+        }),
+      );
+    });
+    expect(container.querySelector('[role="status"]')?.textContent).toContain('Loading custom agents');
+    expect(container.textContent).not.toContain('No custom agents yet');
+
+    // Error state with retry.
+    act(() => {
+      root.render(
+        createElement(AgentsPanel, {
+          phase: 'ready',
+          locked: false,
+          overview: null,
+          loading: false,
+          error: 'boom',
+          models: MODELS,
+          onRetry,
+          onSave: vi.fn(async () => null),
+          onDelete: vi.fn(async () => null),
+        }),
+      );
+    });
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+      'Could not load custom agents: boom',
+    );
+    act(() => button(container, 'Retry')?.click());
+    expect(onRetry).toHaveBeenCalledTimes(1);
+
+    // A refresh error keeps the last good list and shows a retry row.
+    act(() => {
+      root.render(
+        createElement(AgentsPanel, {
+          phase: 'ready',
+          locked: false,
+          overview: overview([agent()]),
+          loading: false,
+          error: 'stale refresh failed',
+          models: MODELS,
+          onRetry,
+          onSave: vi.fn(async () => null),
+          onDelete: vi.fn(async () => null),
+        }),
+      );
+    });
+    expect(container.textContent).toContain('Could not refresh custom agents: stale refresh failed');
+    expect(container.querySelectorAll('li.agents-row')).toHaveLength(1);
+
+    // Locked (update installing): controls disabled, row still visible.
+    act(() => {
+      root.render(
+        createElement(AgentsPanel, {
+          phase: 'ready',
+          locked: true,
+          overview: overview([agent()]),
+          loading: false,
+          error: null,
+          models: MODELS,
+          onRetry,
+          onSave: vi.fn(async () => null),
+          onDelete: vi.fn(async () => null),
+        }),
+      );
+    });
+    expect((button(container, 'New agent') as HTMLButtonElement).disabled).toBe(true);
+    expect(
+      (container.querySelector('button.agents-edit') as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(
+      (container.querySelector('button.agents-delete') as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(container.textContent).toContain('Update installing — locked.');
+
+    // Not-ready phase: no fake controls.
+    act(() => {
+      root.render(
+        createElement(AgentsPanel, {
+          phase: 'setup',
+          locked: false,
+          overview: null,
+          loading: false,
+          error: null,
+          models: MODELS,
+          onRetry,
+          onSave: vi.fn(async () => null),
+          onDelete: vi.fn(async () => null),
+        }),
+      );
+    });
+    expect(container.textContent).toContain('Finish setup to manage custom agents.');
+    expect(container.querySelector('button.agents-add')).toBeNull();
+  });
+
+  it('creates an agent: validates inline, exposes every field and saves with Cmd+Enter', async () => {
+    const { onSave } = renderPanel({ overview: overview([]) });
+    act(() => button(container, 'New agent')?.click());
+    const dialog = container.querySelector('[role="dialog"]') as HTMLElement;
+    expect(dialog).not.toBeNull();
+    expect(dialog.getAttribute('aria-modal')).toBe('true');
+    expect(dialog.getAttribute('aria-labelledby')).toBe('agent-dialog-title');
+    expect(container.querySelector('#agent-dialog-title')?.textContent).toBe('New agent');
+    // Initial focus is the name field; Project + All + Inherit are defaults.
+    expect(document.activeElement).toBe(input(container, 'agent-name'));
+    expect(input(container, 'agent-name').disabled).toBe(false);
+    expect(chooseRadio(container, 'agent-scope', 'project'));
+    expect((container.querySelector('input[name="agent-scope"][value="project"]') as HTMLInputElement).checked).toBe(true);
+    expect((container.querySelector('input[name="agent-mode"][value="all"]') as HTMLInputElement).checked).toBe(true);
+    expect(select(container, 'agent-tools-mode').value).toBe('inherit');
+    expect(input(container, 'agent-tools').disabled).toBe(true);
+    expect(input(container, 'agent-tools').value).toBe('');
+    expect(select(container, 'agent-model').options[0]?.textContent).toContain('Automatic');
+    expect(Array.from(select(container, 'agent-model').options).map((option) => option.value)).toEqual([
+      '',
+      'claude-sonnet-4-5',
+      'gpt-5-mini',
+    ]);
+
+    // Empty submit: inline errors, no host call.
+    const form = container.querySelector('form.agents-form') as HTMLFormElement;
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    const alerts = Array.from(container.querySelectorAll('[role="alert"]')).map(
+      (element) => element.textContent ?? '',
+    );
+    expect(alerts.join(' | ')).toContain('Enter an agent name.');
+    expect(alerts.join(' | ')).toContain('Enter a short description');
+    expect(alerts.join(' | ')).toContain('Enter the system prompt');
+    expect(form.querySelector('#agent-name')?.getAttribute('aria-invalid')).toBe('true');
+    expect(form.querySelector('#agent-description')?.getAttribute('aria-invalid')).toBe('true');
+    expect(form.querySelector('#agent-prompt')?.getAttribute('aria-invalid')).toBe('true');
+    expect(onSave).not.toHaveBeenCalled();
+
+    // Reserved built-in name is an inline error; the other valid fields pass.
+    await act(async () => {
+      type(container, 'agent-name', 'plan');
+      type(container, 'agent-description', 'Shadow the plan');
+      typePrompt(container, 'Do things.');
+    });
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(container.querySelector('#agent-name-error')?.textContent).toContain('built-in agent name');
+    expect(container.querySelector('#agent-description-error')).toBeNull();
+    expect(container.querySelector('#agent-prompt-error')).toBeNull();
+    expect(onSave).not.toHaveBeenCalled();
+
+    // Invalid sampling/tool values are inline errors with focused fields.
+    await act(async () => {
+      type(container, 'agent-name', 'reviewer2');
+      choose(container, 'agent-tools-mode', 'allow');
+    });
+    expect(input(container, 'agent-tools').disabled).toBe(false);
+    await act(async () => {
+      type(container, 'agent-tools', 'read, bad/tool');
+      type(container, 'agent-temperature', '2.5');
+      type(container, 'agent-steps', '0');
+    });
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(container.querySelector('#agent-tools-error')?.textContent).toContain('not a valid tool name');
+    expect(container.querySelector('#agent-temperature-error')?.textContent).toContain('between 0 and 2');
+    expect(container.querySelector('#agent-steps-error')?.textContent).toContain('between 1 and 100');
+    expect(document.activeElement).toBe(input(container, 'agent-tools'));
+    expect(onSave).not.toHaveBeenCalled();
+
+    // Fill a complete valid agent: mode Primary, model, tools allowlist,
+    // temperature, steps, hidden toggle and prompt.
+    await act(async () => {
+      chooseRadio(container, 'agent-mode', 'primary');
+      type(container, 'agent-tools', 'read, glob, grep');
+      type(container, 'agent-temperature', '0.7');
+      type(container, 'agent-steps', '9');
+      choose(container, 'agent-model', 'claude-sonnet-4-5');
+      input(container, 'agent-hidden').click();
+      typePrompt(container, 'You are a careful reviewer.\n\nReport findings with file paths.');
+    });
+    expect((container.querySelector('input[name="agent-mode"][value="primary"]') as HTMLInputElement).checked).toBe(true);
+    expect(container.querySelector('#agent-mode-help')?.textContent).toContain('main chat agent');
+    expect(container.querySelector('#agent-hidden')?.getAttribute('aria-describedby')).toBe('agent-hidden-hint');
+    expect(container.textContent).toContain('9/32');
+    expect(container.textContent).toContain('15/240');
+    expect(container.textContent).toContain('61/32768 bytes');
+    expect(container.querySelector('#agent-prompt-hint')?.textContent).toContain('32 KiB');
+    // A different mode updates the help text.
+    await act(() => {
+      chooseRadio(container, 'agent-mode', 'subagent');
+    });
+    expect(container.querySelector('#agent-mode-help')?.textContent).toContain('subagent tool');
+    await act(() => {
+      chooseRadio(container, 'agent-mode', 'primary');
+    });
+
+    // Cmd+Enter triggers submit (Enter alone in the textarea is not intercepted).
+    await act(async () => {
+      form.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', metaKey: true, bubbles: true, cancelable: true }),
+      );
+    });
+    expect(onSave).toHaveBeenCalledTimes(1);
+    expect(onSave).toHaveBeenCalledWith({
+      name: 'reviewer2',
+      description: 'Shadow the plan',
+      mode: 'primary',
+      model: 'claude-sonnet-4-5',
+      tools_mode: 'allow',
+      tools: ['read', 'glob', 'grep'],
+      temperature: 0.7,
+      steps: 9,
+      prompt: 'You are a careful reviewer.\n\nReport findings with file paths.',
+      hidden: true,
+      scope: 'project',
+    });
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+
+    // Empty tool text normalizes to Inherit; Global scope is honored.
+    act(() => button(container, 'New agent')?.click());
+    await act(async () => {
+      type(container, 'agent-name', 'helper');
+      type(container, 'agent-description', 'Helps');
+      typePrompt(container, 'Help.');
+      choose(container, 'agent-tools-mode', 'allow');
+      chooseRadio(container, 'agent-scope', 'global');
+    });
+    await act(async () => {
+      container
+        .querySelector('form.agents-form')
+        ?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(onSave).toHaveBeenCalledTimes(2);
+    expect(onSave.mock.calls[1]?.[0]).toMatchObject({
+      name: 'helper',
+      scope: 'global',
+      mode: 'all',
+      tools_mode: 'inherit',
+      tools: [],
+      model: null,
+      temperature: null,
+      steps: null,
+      hidden: false,
+    });
+  });
+
+  it('edits with name/scope locked, prefilled fields, preserved-frontmatter note, inline host error, focus trap and Esc', async () => {
+    const onSave = vi.fn(async (_input: CustomAgentInput) => 'Refusing to overwrite: it is a symlink.' as string | null);
+    renderPanel({
+      onSave,
+      overview: overview([
+        agent({
+          overrides_global: true,
+          extra_fields: ['permission', 'color'],
+          model: 'claude-sonnet-4-5',
+          hidden: true,
+        }),
+      ]),
+    });
+    const row = container.querySelector('li.agents-row') as HTMLLIElement | null;
+    // The row is shown read-only for alias only; a hidden canonical row stays editable.
+    expect(row?.querySelector<HTMLButtonElement>('button.agents-edit')?.disabled).toBe(false);
+    act(() => (container.querySelector('button.agents-edit') as HTMLButtonElement).click());
+    const dialog = container.querySelector('[role="dialog"]') as HTMLElement;
+    expect(dialog).not.toBeNull();
+    expect(container.querySelector('#agent-dialog-title')?.textContent).toBe('Edit agent coach');
+    expect(input(container, 'agent-name').value).toBe('coach');
+    expect(input(container, 'agent-name').disabled).toBe(true);
+    expect(input(container, 'agent-description').value).toBe('Coaches replies with a custom prompt');
+    expect(select(container, 'agent-model').value).toBe('claude-sonnet-4-5');
+    expect((container.querySelector('input[name="agent-mode"][value="primary"]') as HTMLInputElement).checked).toBe(true);
+    expect(select(container, 'agent-tools-mode').value).toBe('allow');
+    expect(input(container, 'agent-tools').value).toBe('read, glob, subagent');
+    expect(input(container, 'agent-temperature').value).toBe('0.3');
+    expect(input(container, 'agent-steps').value).toBe('9');
+    expect(input(container, 'agent-hidden').checked).toBe(true);
+    expect(textarea(container, 'agent-prompt').value).toContain('COACH_PROMPT');
+    expect((container.querySelector('input[name="agent-scope"][value="project"]') as HTMLInputElement).disabled).toBe(true);
+    expect((container.querySelector('input[name="agent-scope"][value="global"]') as HTMLInputElement).disabled).toBe(true);
+    expect((container.querySelector('input[name="agent-scope"][value="project"]') as HTMLInputElement).checked).toBe(true);
+    // Initial focus is the description for an edit.
+    expect(document.activeElement).toBe(input(container, 'agent-description'));
+    // Preserved frontmatter + exact file path disclosed honestly.
+    const note = container.querySelector('#agent-extra-note')?.textContent ?? '';
+    expect(note).toContain('Preserved frontmatter');
+    expect(note).toContain('permission, color');
+    expect(note).toContain('permission is not editable here');
+    expect(container.querySelector('.commands-file-note')?.textContent).toContain(
+      '/work/.opencode/agents/coach.md',
+    );
+
+    // Edit and submit; host error stays inline and the form remains editable.
+    await act(async () => {
+      type(container, 'agent-description', 'Edited description');
+      type(container, 'agent-temperature', '0.7');
+      input(container, 'agent-hidden').click();
+      typePrompt(container, 'EDITED_PROMPT\nSecond line.');
+      container
+        .querySelector('form.agents-form')
+        ?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true }));
+    });
+    expect(onSave).toHaveBeenCalledTimes(1);
+    expect(onSave.mock.calls[0]?.[0]).toEqual({
+      name: 'coach',
+      description: 'Edited description',
+      mode: 'primary',
+      model: 'claude-sonnet-4-5',
+      tools_mode: 'allow',
+      tools: ['read', 'glob', 'subagent'],
+      temperature: 0.7,
+      steps: 9,
+      prompt: 'EDITED_PROMPT\nSecond line.',
+      hidden: false,
+      scope: 'project',
+    });
+    expect(container.querySelector('.commands-form-error')?.textContent).toContain(
+      'Refusing to overwrite: it is a symlink.',
+    );
+    expect(container.querySelector('[role="dialog"]')).not.toBeNull();
+
+    // Focus trap: Shift+Tab from the first focusable wraps to the last; Tab from
+    // the last wraps back to the first.
+    const closeButton = dialog.querySelector<HTMLButtonElement>('button.commands-dialog-close') as HTMLButtonElement;
+    closeButton.focus();
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true }),
+      );
+    });
+    const saveButton = dialog.querySelector<HTMLButtonElement>('button.agents-save') as HTMLButtonElement;
+    expect(document.activeElement).toBe(saveButton);
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    });
+    expect(document.activeElement).toBe(closeButton);
+
+    // Escape closes the dialog.
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it('offers Automatic, catalog models and a fallback option for an unknown saved model id', async () => {
+    renderPanel({ overview: overview([agent({ model: 'retired-model' })]) });
+    act(() => (container.querySelector('button.agents-edit') as HTMLButtonElement).click());
+    const modelSelect = select(container, 'agent-model');
+    const options = Array.from(modelSelect.options).map((option) => option.textContent ?? '');
+    expect(options[0]).toContain('Automatic');
+    expect(options.some((label) => label.includes(modelDisplayLabel(MODELS, 'claude-sonnet-4-5')))).toBe(true);
+    const unknown = options.find((label) => label.includes('retired-model'));
+    expect(unknown).toContain('not in catalog, falls back to Automatic');
+    expect(modelSelect.value).toBe('__custom__:retired-model');
+    expect(container.querySelector('#agent-model-hint')?.textContent).toContain('not in the current catalog');
+    // Selecting Automatic clears the unknown id and its hint.
+    await act(async () => {
+      choose(container, 'agent-model', '');
+    });
+    expect(select(container, 'agent-model').value).toBe('');
+    expect(container.querySelector('#agent-model-hint')?.textContent).not.toContain('not in the current catalog');
+  });
+
+  it('deletes with confirmation: alertdialog, initial focus on Cancel, inline error and success', async () => {
+    let fail = true;
+    const onDelete = vi.fn(async (_name: string, _scope: string) => {
+      if (fail) return 'agent `coach` was not found in the project scope';
+      return null;
+    });
+    renderPanel({ onDelete, overview: overview([agent({ overrides_global: true })]) });
+    act(() => (container.querySelector('button.agents-delete') as HTMLButtonElement).click());
+    const dialog = container.querySelector('[role="alertdialog"]') as HTMLElement;
+    expect(dialog).not.toBeNull();
+    expect(dialog.getAttribute('aria-modal')).toBe('true');
+    expect(container.querySelector('#agent-delete-title')?.textContent).toContain('Delete agent “coach”?');
+    expect(container.querySelector('#agent-delete-desc')?.textContent).toContain(
+      '/work/.opencode/agents/coach.md',
+    );
+    expect(container.querySelector('#agent-delete-footnote')?.textContent).toContain(
+      'The global coach definition (if any) becomes effective again.',
+    );
+    expect(container.querySelector('#agent-delete-footnote')?.textContent).toContain(
+      'falls back to Build',
+    );
+    expect(document.activeElement).toBe(button(container, 'Cancel'));
+    // No rows are hidden while the confirm is open; no delete yet.
+    expect(onDelete).not.toHaveBeenCalled();
+
+    // Cancel closes without deleting.
+    act(() => button(container, 'Cancel')?.click());
+    expect(container.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(onDelete).not.toHaveBeenCalled();
+
+    // Confirm: the host error keeps the dialog open with the inline message.
+    act(() => (container.querySelector('button.agents-delete') as HTMLButtonElement).click());
+    await act(async () => {
+      button(container, 'Delete agent')?.click();
+    });
+    expect(onDelete).toHaveBeenCalledWith('coach', 'project');
+    expect(container.querySelector('.delete-inline-error')?.textContent).toContain(
+      'was not found in the project scope',
+    );
+    expect(container.querySelector('[role="alertdialog"]')).not.toBeNull();
+
+    // Retry succeeds: the parent closes the dialog.
+    fail = false;
+    await act(async () => {
+      button(container, 'Delete agent')?.click();
+    });
+    expect(onDelete).toHaveBeenCalledTimes(2);
+    expect(container.querySelector('[role="alertdialog"]')).toBeNull();
+  });
+
+  it('does not render alias or invalid-name rows as deletable/editable in the delete flow', () => {
+    renderPanel({
+      overview: overview([
+        agent({ name: 'legacy', alias: true, path: '/work/.opencode/agent/legacy.md' }),
+        agent({ name: 'BadName', path: '/work/.opencode/agents/BadName.md' }),
+      ]),
+    });
+    const aliasRow = container.querySelector<HTMLLIElement>('li[data-agent-name="legacy"]') as HTMLLIElement;
+    expect(aliasRow.querySelector<HTMLButtonElement>('button.agents-edit')?.disabled).toBe(true);
+    expect(aliasRow.querySelector<HTMLButtonElement>('button.agents-delete')?.disabled).toBe(true);
+    expect(aliasRow.querySelector<HTMLButtonElement>('button.agents-delete')?.title).toContain(
+      'Alias-folder files are read-only here',
+    );
+    const badRow = container.querySelector<HTMLLIElement>('li[data-agent-name="BadName"]') as HTMLLIElement;
+    expect(badRow.textContent).toContain('Invalid name');
+    expect(badRow.querySelector<HTMLButtonElement>('button.agents-edit')?.disabled).toBe(true);
+    expect(badRow.querySelector<HTMLButtonElement>('button.agents-delete')?.disabled).toBe(false);
+  });
+});

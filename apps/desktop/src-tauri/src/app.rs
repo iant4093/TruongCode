@@ -41,7 +41,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -54,9 +54,11 @@ use opencode_core::permission::{PermissionDecision, PermissionRequest};
 use opencode_core::provider::ReasoningEffort;
 use opencode_core::{FileTracker, SnapshotManager};
 use opencode_integrations::config::{
-    catalog_for, load_config, load_custom_commands, load_model_catalog, load_opencode_mcp_import,
-    save_custom_command as save_custom_command_file, ConfigError, ConfigPaths, ConfigScope,
-    CustomAgentDefinition, CustomCommandInput,
+    catalog_for, delete_custom_agent as delete_custom_agent_file, load_config,
+    load_custom_agent_manager, load_custom_commands, load_model_catalog, load_opencode_mcp_import,
+    save_custom_agent as save_custom_agent_file, save_custom_command as save_custom_command_file,
+    ConfigError, ConfigPaths, ConfigScope, CustomAgentDefinition, CustomAgentInput,
+    CustomAgentToolPolicy, CustomCommandInput,
 };
 use opencode_integrations::mcp::{
     McpAuthState, McpAuthStatus, McpManager, McpOAuthFlow, McpPromptRole, McpServerConfig,
@@ -81,11 +83,11 @@ use crate::bridge::{
 };
 use crate::dto::{
     project_name, reasoning_variants, ComposerCommand, ComposerMcpPrompt,
-    ComposerMcpPromptArgument, ComposerMenu, ComposerSkill, CustomAgentSettingDto,
-    CustomCommandInputDto, HomeOverview, HomeSessionDto, McpAuthStatusDto, McpImportApplyResult,
-    McpImportPreview, McpPromptMessageDto, McpPromptResultDto, MessageDto, ModelDto, ProjectDto,
-    ReasoningVariantDto, SendPromptResult, SessionDetail, SessionDto, SessionExport,
-    SettingsOverview, SteerPromptResult, UndoResult, WorkspaceSnapshot,
+    ComposerMcpPromptArgument, ComposerMenu, ComposerSkill, CustomAgentInputDto,
+    CustomAgentSettingDto, CustomCommandInputDto, HomeOverview, HomeSessionDto, McpAuthStatusDto,
+    McpImportApplyResult, McpImportPreview, McpPromptMessageDto, McpPromptResultDto, MessageDto,
+    ModelDto, ProjectDto, ReasoningVariantDto, SendPromptResult, SessionDetail, SessionDto,
+    SessionExport, SettingsOverview, SteerPromptResult, UndoResult, WorkspaceSnapshot,
 };
 use crate::export_file::write_session_export_file;
 use crate::mcp_auth::{McpAuthChangedEvent, McpAuthEventSink};
@@ -99,10 +101,10 @@ use crate::questions::{
 use crate::settings::{
     add_permission_rule, apply_general_model, apply_imported_mcp_server, apply_mcp_server,
     apply_permission, apply_subagent_model, apply_title_model, attach_custom_agents,
-    build_settings_overview, canonical_action, canonical_effect, custom_command_settings,
-    general_model_setting, mcp_server_settings, permission_setting, remove_mcp_server,
-    remove_permission_rule, set_mcp_server_enabled, subagent_model_setting, title_model_setting,
-    validate_general_model, validate_subagent_model, McpServerInput,
+    build_settings_overview, canonical_action, canonical_effect, custom_agent_rows,
+    custom_command_settings, general_model_setting, mcp_server_settings, permission_setting,
+    remove_mcp_server, remove_permission_rule, set_mcp_server_enabled, subagent_model_setting,
+    title_model_setting, validate_general_model, validate_subagent_model, McpServerInput,
 };
 use crate::setup::{
     apply_onboarding_config, build_setup_info, persist_default_model, persist_reasoning_effort,
@@ -521,6 +523,12 @@ pub struct AppRuntime {
     /// One-at-a-time guard for [`AppRuntime::try_lock_update`]. A separate
     /// atomic so install coordination never takes the state mutex.
     update_in_progress: Arc<AtomicBool>,
+    /// T82: set when a custom-agent save/delete could not refresh the displayed
+    /// runtime immediately (a displayed turn was running, or the rebuild
+    /// failed). The next idle [`AppRuntime::snapshot`] retries the rebuild so
+    /// the composer picker and `subagent` tool schema catch up; every new turn
+    /// already builds a fresh runtime from the saved files.
+    agents_dirty: AtomicBool,
     /// T70: one SQLite repository (one connection) shared by the display
     /// runtime and every concurrent turn runtime. Cloning the repository is
     /// cheap and serializes all DB writes inside the process.
@@ -531,18 +539,78 @@ pub struct AppRuntime {
     shared_snapshots: std::sync::Mutex<HashMap<PathBuf, GitSnapshotManager>>,
 }
 
-/// Build a settings overview from the global config table and attach the
-/// runtime's loaded custom subagent definitions + loader notices (T52), the
-/// live custom-command rows/notices (T79) and MCP capability counts (T57).
+/// Build a settings overview from the global config table and attach the live
+/// custom-agent rows/notices (T82; the old read-only `custom_agents` list stays
+/// the effective loaded set), the live custom-command rows/notices (T79) and
+/// MCP capability counts (T57).
 fn overview_with_custom_agents(runtime: &Runtime, raw: &toml::Table) -> SettingsOverview {
-    let mut overview = attach_custom_agents(
-        build_settings_overview(&runtime.loaded.paths.global_config, raw),
-        &runtime.loaded.custom_agents,
-        &runtime.loaded.custom_agent_notices,
-    );
+    let mut overview = build_settings_overview(&runtime.loaded.paths.global_config, raw);
+    attach_custom_agents_live(runtime, &mut overview);
     attach_custom_commands(runtime, &mut overview);
     attach_mcp_capabilities(&runtime.mcp, &mut overview);
     overview
+}
+
+/// T82: attach the live custom-agent rows (project + global, read from disk so
+/// a save/delete is visible immediately without a runtime rebuild) and the
+/// non-fatal notices. The effective `custom_agents` list is recomputed from the
+/// same tolerant loader. A listing failure never fails the whole overview: the
+/// runtime's last-loaded definitions stay listed with a readable notice.
+fn attach_custom_agents_live(runtime: &Runtime, overview: &mut SettingsOverview) {
+    match load_custom_agent_manager(&runtime.loaded.paths) {
+        Ok(loaded) => {
+            overview.custom_agents = crate::settings::custom_agent_settings(&loaded.agents);
+            overview.custom_agent_rows = custom_agent_rows(&loaded.entries);
+            overview.custom_agent_notices = loaded.notices;
+        }
+        Err(error) => {
+            let overview_with_runtime = attach_custom_agents(
+                overview.clone(),
+                &runtime.loaded.custom_agents,
+                &runtime.loaded.custom_agent_notices,
+            );
+            *overview = overview_with_runtime;
+            overview.custom_agent_rows = Vec::new();
+            overview
+                .custom_agent_notices
+                .push(format!("could not list custom agents: {error}"));
+        }
+    }
+}
+
+/// T82: map the wire scope string (`project` / `global`) to a config scope.
+fn agent_scope(scope: &str) -> Result<ConfigScope, String> {
+    match scope {
+        "project" => Ok(ConfigScope::Project),
+        "global" => Ok(ConfigScope::Global),
+        other => Err(format!(
+            "unknown agent scope `{other}`; expected `project` or `global`"
+        )),
+    }
+}
+
+/// T82: map the wire mode string (`primary` / `subagent` / `all`).
+fn agent_mode(mode: &str) -> Result<opencode_integrations::config::CustomAgentMode, String> {
+    match mode.trim() {
+        "primary" => Ok(opencode_integrations::config::CustomAgentMode::Primary),
+        "subagent" => Ok(opencode_integrations::config::CustomAgentMode::Subagent),
+        "all" => Ok(opencode_integrations::config::CustomAgentMode::All),
+        other => Err(format!(
+            "unknown agent mode `{other}`; expected `primary`, `subagent` or `all`"
+        )),
+    }
+}
+
+/// T82: map the wire tools policy (`inherit` / `allow` / `except` + names).
+fn agent_tools(tools_mode: &str, tools: Vec<String>) -> Result<CustomAgentToolPolicy, String> {
+    match tools_mode.trim() {
+        "inherit" => Ok(CustomAgentToolPolicy::Inherit),
+        "allow" => Ok(CustomAgentToolPolicy::Allow(tools)),
+        "except" => Ok(CustomAgentToolPolicy::Disable(tools)),
+        other => Err(format!(
+            "unknown agent tools mode `{other}`; expected `inherit`, `allow` or `except`"
+        )),
+    }
 }
 
 /// T79: attach the live custom-command rows (project + global, read from disk
@@ -787,6 +855,7 @@ impl AppRuntime {
             mcp_auth_sink,
             oauth_opener,
             update_in_progress: Arc::new(AtomicBool::new(false)),
+            agents_dirty: AtomicBool::new(false),
             shared_repository: std::sync::Mutex::new(initial_repository),
             shared_snapshots: std::sync::Mutex::new(initial_snapshots),
         }
@@ -4697,6 +4766,188 @@ impl AppRuntime {
         self.settings_overview().await
     }
 
+    /// T82: rebuild the displayed runtime after a custom-agent file change so
+    /// the composer primary-agent picker (`WorkspaceSnapshot.agents`) and the
+    /// `subagent` tool enum reflect the new definitions.
+    ///
+    /// Only runs when the displayed session is idle and no lifecycle transition
+    /// is in progress; running turns (displayed or background) are never
+    /// cancelled. Returns `Ok(true)` when the runtime was swapped and
+    /// `Ok(false)` when the refresh was deferred or the rebuild failed;
+    /// `agents_dirty` stays set until a swap succeeds, so the next idle
+    /// [`AppRuntime::snapshot`] retries. Every new turn already builds a fresh
+    /// runtime from disk, so prompt/model/tool edits apply to the next turn
+    /// even when the display refresh was deferred.
+    async fn try_refresh_agents_runtime(&self) -> Result<bool, String> {
+        {
+            let state = self.inner.lock().await;
+            if state.retired || state.busy || state.transitioning || state.display_switching {
+                return Ok(false);
+            }
+        }
+        let runtime = self.require_runtime().await?;
+        let mode = self.inner.lock().await.mode;
+        let workspace = runtime.workspace_root.clone();
+        let model_id = runtime.model.id.clone();
+        let built = match build_runtime(
+            &self.options,
+            &workspace,
+            Some(model_id),
+            mode,
+            self.shared_repository(),
+            self.shared_snapshot_for(&workspace),
+        )
+        .await
+        {
+            Ok(built) => built,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "could not rebuild the runtime after a custom agent change"
+                );
+                return Ok(false);
+            }
+        };
+        let (new_runtime, new_bridge) = self.adopt_runtime(built);
+        let (old_runtime, old_bridge) = {
+            let mut state = self.inner.lock().await;
+            if state.retired || state.busy || state.transitioning || state.display_switching {
+                drop(state);
+                retire_runtime(Some(new_bridge), Some(new_runtime)).await;
+                return Ok(false);
+            }
+            // T65: keep the selected primary agent when it is still loaded as
+            // a primary; a deleted or now subagent-only selection falls back to
+            // Build and the stale per-session selection is cleared.
+            let previous_agent = state.agent.clone();
+            let next_agent = if previous_agent == DEFAULT_AGENT_ID
+                || new_runtime.custom_primary_agent(&previous_agent).is_some()
+            {
+                previous_agent
+            } else {
+                DEFAULT_AGENT_ID.to_owned()
+            };
+            if next_agent != state.agent {
+                if let Some(session) = &state.session {
+                    if let Err(error) = new_runtime.repository.set_session_agent(session.id, None) {
+                        tracing::warn!(%error, "failed to clear the stale session agent");
+                    }
+                }
+                state.agent = next_agent.clone();
+            }
+            let old_runtime = state.runtime.replace(Arc::clone(&new_runtime));
+            let old_bridge = state.bridge.replace(new_bridge);
+            if let Some(session) = state.session.clone() {
+                let runner = build_runner(&new_runtime, &session, &next_agent, state.mode);
+                state.runner = Some(Arc::new(runner));
+            } else {
+                state.runner = None;
+            }
+            (old_runtime, old_bridge)
+        };
+        retire_runtime(old_bridge, old_runtime).await;
+        self.agents_dirty.store(false, Ordering::Release);
+        Ok(true)
+    }
+
+    /// T82: create or edit one custom agent Markdown file.
+    ///
+    /// `scope` is `project` (the active workspace's `.opencode/agents`) or
+    /// `global` (`<global config dir>/agents`); `agents/` is canonical for
+    /// writes. Saving a name that already exists in the same scope edits that
+    /// file (unknown frontmatter keys such as `permission` or `color` are
+    /// preserved; the write is atomic); the same name may exist in both scopes,
+    /// where the project definition overrides the global one. Names are
+    /// limited to `[a-z0-9][a-z0-9_-]{0,31}` and may not replace the built-in
+    /// `build`/`plan`/`explore`/`general` agents.
+    ///
+    /// Saving is allowed while a turn runs (it affects future prompts only):
+    /// the next turn builds a fresh runtime from disk. When the displayed
+    /// session is idle the displayed runtime is rebuilt immediately so the
+    /// composer agent picker and `subagent` tool schema update; while a
+    /// displayed turn runs, that refresh is deferred to the next idle snapshot.
+    /// Returns the refreshed [`SettingsOverview`].
+    pub async fn save_custom_agent(
+        &self,
+        input: CustomAgentInputDto,
+    ) -> Result<SettingsOverview, String> {
+        let runtime = self.require_runtime().await?;
+        {
+            let state = self.inner.lock().await;
+            if state.transitioning || state.display_switching {
+                return Err(
+                    "another workspace operation is in progress; try again in a moment".to_owned(),
+                );
+            }
+        }
+        let scope = agent_scope(&input.scope)?;
+        let mode = agent_mode(&input.mode)?;
+        let tools = agent_tools(&input.tools_mode, input.tools)?;
+        let agent = CustomAgentInput {
+            name: input.name,
+            description: input.description,
+            mode,
+            model: input.model,
+            tools,
+            temperature: input.temperature,
+            steps: input.steps,
+            prompt: input.prompt,
+            hidden: input.hidden,
+            scope,
+        };
+        let paths = runtime.loaded.paths.clone();
+        let saved_name = agent.name.clone();
+        tokio::task::spawn_blocking(move || save_custom_agent_file(&paths, &agent))
+            .await
+            .map_err(|error| format!("could not save agent `{saved_name}`: {error}"))?
+            .map_err(|error| error.to_string())?;
+        // The file is saved: request a display-runtime refresh (immediate when
+        // idle, deferred to the next idle snapshot while a displayed turn runs).
+        self.agents_dirty.store(true, Ordering::Release);
+        if let Err(error) = self.try_refresh_agents_runtime().await {
+            tracing::warn!(%error, "could not refresh the runtime after saving a custom agent");
+        }
+        self.settings_overview().await
+    }
+
+    /// T82: delete one project or global custom agent file.
+    ///
+    /// `scope` is `project` or `global`; the other scope, the `agent/` alias
+    /// folder and every other agent file are untouched. A missing agent is a
+    /// clean `agent \`name\` was not found in the <scope> scope` error.
+    /// Symlinked directories/targets, non-regular files and path-like names are
+    /// refused. Allowed while a turn runs with the same refresh policy as
+    /// [`Self::save_custom_agent`]; deleting the selected primary falls back to
+    /// Build on the refreshed runtime. Returns the refreshed
+    /// [`SettingsOverview`].
+    pub async fn delete_custom_agent(
+        &self,
+        name: &str,
+        scope: &str,
+    ) -> Result<SettingsOverview, String> {
+        let runtime = self.require_runtime().await?;
+        {
+            let state = self.inner.lock().await;
+            if state.transitioning || state.display_switching {
+                return Err(
+                    "another workspace operation is in progress; try again in a moment".to_owned(),
+                );
+            }
+        }
+        let scope = agent_scope(scope)?;
+        let paths = runtime.loaded.paths.clone();
+        let agent_name = name.to_owned();
+        tokio::task::spawn_blocking(move || delete_custom_agent_file(&paths, &agent_name, scope))
+            .await
+            .map_err(|error| format!("could not delete agent `{name}`: {error}"))?
+            .map_err(|error| error.to_string())?;
+        self.agents_dirty.store(true, Ordering::Release);
+        if let Err(error) = self.try_refresh_agents_runtime().await {
+            tracing::warn!(%error, "could not refresh the runtime after deleting a custom agent");
+        }
+        self.settings_overview().await
+    }
+
     /// Invoke one connected MCP prompt (`prompts/get`) and return the rendered prompt text
     /// ready to send as the next user prompt (T57).
     ///
@@ -5124,6 +5375,14 @@ impl AppRuntime {
 
     /// Build the JSON snapshot of the current state (runtime must exist).
     pub(crate) async fn snapshot(&self) -> Result<WorkspaceSnapshot, String> {
+        // T82: apply a deferred custom-agent runtime refresh before building
+        // the snapshot (a save/delete while a displayed turn ran defers it
+        // here, so the picker and `subagent` schema catch up once idle).
+        if self.agents_dirty.load(Ordering::Acquire) {
+            if let Err(error) = self.try_refresh_agents_runtime().await {
+                tracing::warn!(%error, "could not apply the deferred custom-agent refresh");
+            }
+        }
         let (runtime, session, mode, busy, running_session_id, running_session_ids, agent) = {
             let state = self.inner.lock().await;
             let runtime = match &state.runtime {
