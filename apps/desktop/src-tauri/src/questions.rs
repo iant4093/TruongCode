@@ -724,6 +724,44 @@ impl QuestionBroker {
 
     /// Drain every pending question with a `cancelled` outcome (Stop, turn
     /// transitions, app shutdown). Returns the resolutions oldest first.
+    /// T70: cancel only the pending questions asked by `sessions` (a running
+    /// turn's root session + its subagent children), leaving questions from
+    /// other concurrent turns pending. Used by `cancel_turn`/displayed-turn
+    /// transitions so stopping one session never clears another's dock.
+    pub fn cancel_for_sessions(&self, sessions: &[Uuid]) -> Vec<QuestionResolved> {
+        if sessions.is_empty() {
+            return Vec::new();
+        }
+        let entries = {
+            let mut inner = self.lock();
+            let mut cancelled = Vec::new();
+            let mut kept = Vec::new();
+            for entry in std::mem::take(&mut inner.pending) {
+                if sessions.contains(&entry.pending.session_id) {
+                    cancelled.push(entry);
+                } else {
+                    kept.push(entry);
+                }
+            }
+            inner.pending = kept;
+            cancelled
+        };
+        let mut resolutions = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let id = entry.pending.id;
+            if let Some(sender) = entry.responder {
+                let _ = sender.send(QuestionOutcome::Cancelled);
+            }
+            let resolved = QuestionResolved {
+                id,
+                status: QuestionResolution::Cancelled,
+            };
+            self.sink.resolved(&resolved);
+            resolutions.push(resolved);
+        }
+        resolutions
+    }
+
     pub fn cancel_all(&self) -> Vec<QuestionResolved> {
         let entries = {
             let mut inner = self.lock();

@@ -31,6 +31,7 @@ import type {
   TodoItem,
   WorkspaceSnapshot,
 } from '../contract';
+import { rootSessionIdFor } from './accessMode';
 import {
   addUsage,
   buildTurnsFromMessages,
@@ -72,11 +73,17 @@ export interface WorkbenchState {
   busy: boolean;
   cancelling: boolean;
   /**
-   * T56: session whose turn is currently running, or null when idle. May be a
-   * different session than `activeSessionId` while the user views another
-   * thread and the turn keeps running in the background.
+   * T56/T70: legacy single running id — the displayed session's id when `busy`,
+   * otherwise the first running session (stable order), else null. New code
+   * uses `runningSessionIds`.
    */
   runningSessionId: string | null;
+  /**
+   * T70: every session currently running a turn (may span workspaces/models);
+   * drives per-session tab/sidebar/Home/Inbox running indicators and the
+   * per-session background-finish/hidden-cache routing.
+   */
+  runningSessionIds: string[];
   activeSessionId: string | null;
   activeSession: SessionDto | null;
   sessions: SessionDto[];
@@ -100,6 +107,48 @@ export interface WorkbenchState {
   counter: number;
 }
 
+/**
+ * T70: all running session ids for a board state. Falls back to the legacy
+ * single `runningSessionId` (or `busy` + active session for optimistic sends)
+ * for partial/older fixtures that predate `runningSessionIds`.
+ */
+export function runningSessionIdsOf(
+  state: Pick<WorkbenchState, 'runningSessionIds' | 'runningSessionId' | 'busy' | 'activeSessionId'>,
+): string[] {
+  const list = state.runningSessionIds;
+  if (Array.isArray(list)) return list;
+  const legacy = state.runningSessionId ?? (state.busy ? state.activeSessionId : null);
+  return legacy === null ? [] : [legacy];
+}
+
+/** T70: legacy single running id — displayed session when busy, else first. */
+export function legacyRunningId(
+  ids: readonly string[],
+  activeSessionId: string | null,
+  displayedBusy: boolean,
+): string | null {
+  if (displayedBusy && activeSessionId !== null && ids.includes(activeSessionId)) {
+    return activeSessionId;
+  }
+  return ids[0] ?? null;
+}
+
+/**
+ * T70: mark `sessionId` as running without changing what is displayed (used by
+ * hidden queue auto-drain after `send_prompt_to_session` is accepted, so the
+ * later hidden `turn_finished` is recognised for toast/unread/resync).
+ */
+export function markSessionRunning(state: WorkbenchState, sessionId: string): WorkbenchState {
+  const ids = runningSessionIdsOf(state);
+  if (ids.includes(sessionId)) return state;
+  const nextIds = [...ids, sessionId];
+  return {
+    ...state,
+    runningSessionIds: nextIds,
+    runningSessionId: legacyRunningId(nextIds, state.activeSessionId, state.busy),
+  };
+}
+
 export function initialState(): WorkbenchState {
   return {
     workspacePath: '',
@@ -112,6 +161,7 @@ export function initialState(): WorkbenchState {
     busy: false,
     cancelling: false,
     runningSessionId: null,
+    runningSessionIds: [],
     activeSessionId: null,
     activeSession: null,
     sessions: [],
@@ -512,11 +562,21 @@ export function beginOptimisticTurn(
         }
       : { id: null, text: prompt, createdAt: now };
   const turn = createTurn(id, request, now);
+  // T70: optimistically include the displayed session in the running set (it
+  // may already contain other sessions' turns). A fresh draft has no id yet;
+  // `adoptSentSession` adds the created session when the IPC reply lands.
+  const current = runningSessionIdsOf(state);
+  const runningSessionIds =
+    state.activeSessionId !== null && !current.includes(state.activeSessionId)
+      ? [...current, state.activeSessionId]
+      : current;
   return {
     ...state,
     counter,
     busy: true,
     cancelling: false,
+    runningSessionIds,
+    runningSessionId: state.activeSessionId ?? legacyRunningId(runningSessionIds, null, false),
     streamingTurnId: id,
     turns: [...state.turns, turn],
   };
@@ -525,11 +585,18 @@ export function beginOptimisticTurn(
 /** Undo an optimistic turn when `send_prompt` rejects before starting. */
 export function rollbackOptimisticTurn(state: WorkbenchState, turnId: string): WorkbenchState {
   const turns = state.turns.filter((turn) => turn.id !== turnId);
+  // T70: drop the optimistic displayed-session marker again (other sessions'
+  // running turns stay in the set).
+  const runningSessionIds = runningSessionIdsOf(state).filter(
+    (id) => id !== state.activeSessionId,
+  );
   return {
     ...state,
     turns,
     busy: false,
     cancelling: false,
+    runningSessionIds,
+    runningSessionId: legacyRunningId(runningSessionIds, state.activeSessionId, false),
     streamingTurnId: state.streamingTurnId === turnId ? null : state.streamingTurnId,
   };
 }
@@ -575,14 +642,28 @@ export function adoptSentSession(
   sessionId: string,
   now: number = Date.now(),
 ): WorkbenchState {
-  // T56: the accepted prompt now owns the one running turn. Only mark the
-  // running identity while the optimistic turn is still live (a super-fast
-  // turn_finished may already have settled it before the IPC reply landed).
-  const runningSessionId = state.busy ? sessionId : state.runningSessionId;
+  // T70: only mark the session running while the optimistic turn is still
+  // live (a super-fast turn_finished may already have settled it before the
+  // IPC reply landed). Other sessions' running ids are preserved.
+  const current = runningSessionIdsOf(state);
+  const runningSessionIds = state.busy
+    ? current.includes(sessionId)
+      ? current
+      : [...current, sessionId]
+    : current;
   if (state.activeSessionId !== null) {
-    return state.runningSessionId === runningSessionId
+    if (state.activeSessionId !== sessionId) {
+      return {
+        ...state,
+        runningSessionIds,
+        runningSessionId: legacyRunningId(runningSessionIds, state.activeSessionId, state.busy),
+      };
+    }
+    const nextLegacy = legacyRunningId(runningSessionIds, state.activeSessionId, state.busy);
+    return state.runningSessionId === nextLegacy &&
+      state.runningSessionIds === runningSessionIds
       ? state
-      : { ...state, runningSessionId };
+      : { ...state, runningSessionIds, runningSessionId: nextLegacy };
   }
   const existing = state.sessions.find((session) => session.id === sessionId) ?? null;
   const created_at = existing?.created_at ?? now;
@@ -597,7 +678,10 @@ export function adoptSentSession(
   };
   return {
     ...state,
-    runningSessionId,
+    runningSessionIds,
+    runningSessionId: state.busy
+      ? sessionId
+      : legacyRunningId(runningSessionIds, sessionId, false),
     activeSessionId: sessionId,
     activeSession,
     sessions: upsertSession(state.sessions, activeSession),
@@ -630,21 +714,42 @@ export function stateFromSnapshot(
   const fresh = options.fresh === true || previous === undefined;
   const previousTools = previous && !fresh ? collectToolExtras(previous.turns) : undefined;
   let turns = buildTurnsFromMessages(snapshot.messages, previousTools);
-  // T56: only the running session's own transcript streams. A workspace
-  // snapshot can report `busy` while another session is displayed; the viewed
-  // transcript must stay settled and idle in that case.
-  const runningSessionId = snapshot.running_session_id ?? null;
-  const viewingRunning =
-    runningSessionId !== null
+  // T70: `busy` is the displayed session's own busy state; `running_session_ids`
+  // lists every running session. Only the displayed session's transcript
+  // streams. (When a legacy/partial payload omits the list, fall back to T56's
+  // single-id disambiguation.)
+  const listFromWire = snapshot.running_session_ids;
+  const runningSessionIds = Array.isArray(listFromWire)
+    ? [...listFromWire]
+    : snapshot.running_session_id !== null && snapshot.running_session_id !== undefined
+      ? [snapshot.running_session_id]
+      : [];
+  const runningSessionId = snapshot.running_session_id ?? runningSessionIds[0] ?? null;
+  const viewingRunning = Array.isArray(listFromWire)
+    ? snapshot.busy
+    : runningSessionId !== null
       ? runningSessionId === (snapshot.session?.id ?? null)
       : snapshot.busy;
 
   if (previous && !fresh) {
     turns = turns.map((turn, index) => {
       const old = previous.turns[index];
-      if (!old || old.status === 'streaming') {
-        return turn;
+      if (!old) return turn;
+      // T70: a background resync can run while the DISPLAYED session's own
+      // turn is still streaming (another session finished hidden). When the
+      // persisted transcript only has the user message so far (no assistant
+      // blocks/tools yet), keep the live turn view so in-flight text/tools are
+      // not wiped until the turn ends. If persisted content exists, the
+      // rebuilt turn wins (existing mid-turn resync behavior).
+      if (
+        old.status === 'streaming' &&
+        viewingRunning &&
+        turn.blocks.length === 0 &&
+        turn.tools.length === 0
+      ) {
+        return old;
       }
+      if (old.status === 'streaming') return turn;
       return {
         ...turn,
         status: old.status,
@@ -687,6 +792,7 @@ export function stateFromSnapshot(
     busy: snapshot.busy,
     cancelling: false,
     runningSessionId,
+    runningSessionIds,
     activeSessionId: snapshot.session?.id ?? null,
     activeSession,
     sessions,
@@ -695,7 +801,9 @@ export function stateFromSnapshot(
     turns,
     todos: fresh ? [] : base.todos,
     diagnostics: fresh ? {} : base.diagnostics,
-    permissions: [],
+    // T70: a resync must not drop permission prompts still pending for other
+    // concurrent sessions; prompts are resolved by id through permission events.
+    permissions: fresh ? [] : (previous?.permissions ?? []),
     alerts: fresh ? [] : base.alerts,
     ledgerNotices: fresh ? [] : base.ledgerNotices,
     selectedToolCallId:
@@ -725,8 +833,28 @@ export function stateFromSessionDetail(
 ): WorkbenchState {
   const session = detail.session;
   const busy = detail.busy === true;
-  const runningSessionId = detail.running_session_id ?? null;
-  const viewingRunning = busy && runningSessionId === session.id;
+  const listFromWire = detail.running_session_ids;
+  const runningSessionIds = Array.isArray(listFromWire)
+    ? [...listFromWire]
+    : detail.running_session_id !== null && detail.running_session_id !== undefined
+      ? [detail.running_session_id]
+      : [];
+  const runningSessionId = detail.running_session_id ?? runningSessionIds[0] ?? null;
+  const viewingRunning = Array.isArray(listFromWire)
+    ? busy
+    : busy && runningSessionId === session.id;
+  // T70: pending permission prompts for OTHER sessions are kept across a
+  // display switch only while that session is still running. A prompt left
+  // behind by a session that is no longer running (or was never running) is an
+  // abandoned overlay and is dropped as before.
+  const livePermissionRoots = new Set(runningSessionIds);
+  if (busy) livePermissionRoots.add(session.id);
+  const knownForPermissions = [...state.sessions, session];
+  const permissions = state.permissions.filter(
+    (request) =>
+      livePermissionRoots.has(request.session_id) ||
+      livePermissionRoots.has(rootSessionIdFor(knownForPermissions, request.session_id)),
+  );
   let turns = buildTurnsFromMessages(detail.messages);
   let streamingTurnId: string | null = null;
   if (viewingRunning && turns.length > 0) {
@@ -749,10 +877,11 @@ export function stateFromSessionDetail(
     busy,
     cancelling: false,
     runningSessionId,
+    runningSessionIds,
     turns,
     todos: [],
     diagnostics: {},
-    permissions: [],
+    permissions,
     alerts: [],
     ledgerNotices: [],
     selectedToolCallId: null,
@@ -903,16 +1032,23 @@ function applyTurnFinished(
   const streaming = new Set(
     state.turns.filter((turn) => turn.status === 'streaming').map((turn) => turn.id),
   );
+  // T70: settle only this session's turn. Other concurrent sessions keep
+  // running and their pending permission prompts stay queued.
+  const finishedTree = new Set(sessionSubtreeIds(state.sessions, event.session_id));
+  const runningSessionIds = runningSessionIdsOf(state).filter(
+    (id) => id !== event.session_id,
+  );
   let next: WorkbenchState = {
     ...state,
     busy: false,
     cancelling: false,
-    runningSessionId: null,
+    runningSessionIds,
+    runningSessionId: legacyRunningId(runningSessionIds, state.activeSessionId, false),
     streamingTurnId: null,
     // A finished turn can no longer wait on a permission prompt; the engine
     // publishes `permission_resolved` before `turn_finished`, so anything left
-    // is stale.
-    permissions: [],
+    // for THIS session's tree is stale. Prompts of other sessions stay.
+    permissions: state.permissions.filter((request) => !finishedTree.has(request.session_id)),
   };
   if (turnId !== null && streaming.size > 0) {
     next = {
@@ -959,12 +1095,22 @@ function applyBackgroundTurnFinished(
   state: WorkbenchState,
   event: Extract<AgentEvent, { type: 'turn_finished' }>,
 ): WorkbenchState {
+  // T70: remove only the finished session from the running set. The displayed
+  // session may have its own concurrent turn (busy/cancelling/streaming stay
+  // untouched) and other sessions' permission prompts stay queued.
+  const runningSessionIds = runningSessionIdsOf(state).filter(
+    (id) => id !== event.session_id,
+  );
+  const activeStillRunning =
+    state.activeSessionId !== null && runningSessionIds.includes(state.activeSessionId);
+  const finishedTree = new Set(sessionSubtreeIds(state.sessions, event.session_id));
   return {
     ...state,
-    busy: false,
-    cancelling: false,
-    runningSessionId: null,
-    permissions: [],
+    busy: activeStillRunning,
+    cancelling: activeStillRunning ? state.cancelling : false,
+    runningSessionIds,
+    runningSessionId: legacyRunningId(runningSessionIds, state.activeSessionId, activeStillRunning),
+    permissions: state.permissions.filter((request) => !finishedTree.has(request.session_id)),
     announcement:
       event.reason === 'completed'
         ? 'Turn finished in another session.'
@@ -1015,10 +1161,17 @@ function applySteerInjected(
       ),
     ];
   }
+  const current = runningSessionIdsOf(state);
+  const runningSessionIds =
+    state.activeSessionId !== null && !current.includes(state.activeSessionId)
+      ? [...current, state.activeSessionId]
+      : current;
   return {
     ...state,
     turns,
     busy: true,
+    runningSessionIds,
+    runningSessionId: state.activeSessionId ?? legacyRunningId(runningSessionIds, null, false),
     streamingTurnId: targetId,
     announcement: 'Steered the running turn.',
   };
@@ -1057,9 +1210,8 @@ export function applyAgentEvent(
   if (
     event.type === 'turn_finished' &&
     state.activeSessionId !== null &&
-    state.runningSessionId !== null &&
-    state.runningSessionId === sessionId &&
-    state.runningSessionId !== state.activeSessionId
+    runningSessionIdsOf(state).includes(sessionId) &&
+    sessionId !== state.activeSessionId
   ) {
     return applyBackgroundTurnFinished(state, event);
   }

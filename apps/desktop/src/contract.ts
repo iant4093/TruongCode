@@ -189,6 +189,8 @@ export interface HomeOverview {
   projects: ProjectDto[];
   /** Recent top-level sessions across listed projects, newest first (max 200). */
   sessions: HomeSession[];
+  /** T70: every session currently running a turn across all projects. */
+  running_session_ids?: string[];
 }
 
 /**
@@ -386,14 +388,16 @@ export interface WorkspaceSnapshot {
   reasoning_effort: ReasoningEffort | null;
   /** Selectable variants for the active model, `Default` first. */
   reasoning_variants: ReasoningVariant[];
-  /** True while a turn is running. */
+  /** T70: true when the **displayed** session owns a running turn. */
   busy: boolean;
   /**
-   * T56: session whose turn is currently running, or null when idle. May
-   * differ from `session` while another session is displayed and the turn
-   * keeps running in the background (one running turn per workspace).
+   * T56/T70: legacy single id — the displayed session's id when `busy`, else
+   * the first running session (stable order), else null. New code uses
+   * `running_session_ids`.
    */
   running_session_id: string | null;
+  /** T70: every session currently running a turn (may span workspaces/models). */
+  running_session_ids?: string[];
   /** Active session, or null before the first session exists. */
   session: SessionDto | null;
   /** Top-level and child sessions belonging to the active workspace, newest first. */
@@ -426,10 +430,12 @@ export interface SessionDetail {
   reasoning_effort: ReasoningEffort | null;
   /** Selectable reasoning variants for the effective model, Default first. */
   reasoning_variants: ReasoningVariant[];
-  /** T56: true while a turn is running in this workspace (possibly in another session). */
+  /** T70: true when this loaded session owns a running turn. */
   busy: boolean;
-  /** T56: session whose turn is currently running, or null when idle. */
+  /** T56/T70: legacy single id — displayed session if busy, else first running. */
   running_session_id: string | null;
+  /** T70: every session currently running a turn. */
+  running_session_ids?: string[];
 }
 
 /** Returned by `send_prompt`; the turn runs in the background and streams over `agent-event`. */
@@ -926,6 +932,19 @@ export function sendPrompt(
     'send_prompt',
     attachments && attachments.length > 0 ? { prompt, attachments } : { prompt },
   );
+}
+
+/**
+ * T70: start a turn in an explicit session **without switching the displayed
+ * session** (per-session queue auto-drain for a hidden session). Rejects with
+ * the cap error (`Too many turns are running (max 4)...`) or when that session
+ * already has a running/starting turn. Text only.
+ */
+export function sendPromptToSession(
+  sessionId: string,
+  prompt: string,
+): Promise<SendPromptResult> {
+  return invoke<SendPromptResult>('send_prompt_to_session', { sessionId, prompt });
 }
 
 /**

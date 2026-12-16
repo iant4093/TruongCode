@@ -17,10 +17,14 @@ import {
   applyAgentEvent,
   beginOptimisticTurn,
   beginSteerTurn,
+  markSessionRunning,
+  rollbackOptimisticTurn,
+  runningSessionIdsOf,
   stateFromSessionDetail,
   stateFromSnapshot,
   type WorkbenchState,
 } from '../lib/workbench';
+import { buildInboxModel, resolveInboxWaitingSignals } from '../lib/inbox';
 import {
   CHILD_SESSION_ID,
   NOW,
@@ -817,5 +821,292 @@ describe('sessionWorkspaceDiffersFrom (T64 cross-workspace routing)', () => {
   it('returns false for unknown ids so the normal open path reports the error', () => {
     expect(sessionWorkspaceDiffersFrom('missing', current())).toBe(false);
     expect(sessionWorkspaceDiffersFrom('missing', current({ overviewSessions: [] }))).toBe(false);
+  });
+});
+
+
+describe('concurrent turns (T70)', () => {
+  const RUN_A = 'run-a';
+  const RUN_B = 'run-b';
+  const IDLE_C = 'idle-c';
+
+  const detail = (
+    overrides: Partial<{
+      id: string;
+      busy: boolean;
+      running: string | null;
+      runningIds: string[] | undefined;
+      messages: MessageDto[];
+    }> = {},
+  ) => ({
+    session: session({ id: overrides.id ?? IDLE_C }),
+    messages: overrides.messages ?? [],
+    model_id: 'claude-sonnet-4-5',
+    mode: 'build' as const,
+    reasoning_effort: null,
+    reasoning_variants: [{ id: 'default' as const, label: 'Default' }],
+    busy: overrides.busy ?? false,
+    running_session_id: overrides.running === undefined ? RUN_A : overrides.running,
+    ...(overrides.runningIds === undefined
+      ? {}
+      : { running_session_ids: overrides.runningIds }),
+  });
+
+  it('hydrates every running id and derives per-displayed busy/streaming', () => {
+    const viewingIdle = stateFromSnapshot(
+      snapshot({
+        busy: false,
+        running_session_id: RUN_A,
+        running_session_ids: [RUN_A, RUN_B],
+        session: session({ id: IDLE_C }),
+        sessions: [session({ id: RUN_A }), session({ id: RUN_B }), session({ id: IDLE_C })],
+        messages: [userMessage('c1', 'Idle prompt', NOW, IDLE_C)],
+      }),
+      undefined,
+      { fresh: true },
+    );
+    expect(viewingIdle.runningSessionIds).toEqual([RUN_A, RUN_B]);
+    expect(viewingIdle.runningSessionId).toBe(RUN_A);
+    expect(viewingIdle.busy).toBe(false);
+    expect(viewingIdle.streamingTurnId).toBeNull();
+    expect(viewingIdle.turns[0].status).toBe('completed');
+
+    const viewingRunning = stateFromSnapshot(
+      snapshot({
+        busy: true,
+        running_session_id: RUN_A,
+        running_session_ids: [RUN_A, RUN_B],
+        session: session({ id: RUN_A }),
+        sessions: [session({ id: RUN_A }), session({ id: RUN_B })],
+        messages: [userMessage('a1', 'Slow A', NOW, RUN_A)],
+      }),
+      undefined,
+      { fresh: true },
+    );
+    expect(viewingRunning.busy).toBe(true);
+    expect(viewingRunning.runningSessionIds).toEqual([RUN_A, RUN_B]);
+    expect(viewingRunning.streamingTurnId).toBe('turn-a1');
+    expect(viewingRunning.turns[0].status).toBe('streaming');
+  });
+
+  it('ends only a background turn: the displayed turn stays busy and other permissions remain', () => {
+    let state = stateFromSnapshot(
+      snapshot({
+        busy: true,
+        running_session_id: RUN_B,
+        running_session_ids: [RUN_A, RUN_B],
+        session: session({ id: RUN_B }),
+        sessions: [session({ id: RUN_A }), session({ id: RUN_B })],
+        messages: [userMessage('b1', 'Slow B', NOW, RUN_B)],
+      }),
+      undefined,
+      { fresh: true },
+    );
+    state = {
+      ...state,
+      permissions: [
+        permission({ id: 'p-a', session_id: RUN_A }),
+        permission({ id: 'p-b', session_id: RUN_B }),
+      ],
+    };
+    const next = applyAgentEvent(
+      state,
+      { type: 'turn_finished', session_id: RUN_A, steps: 2, reason: 'completed' },
+      NOW + 10,
+    );
+    expect(next.runningSessionIds).toEqual([RUN_B]);
+    expect(next.runningSessionId).toBe(RUN_B);
+    expect(next.busy).toBe(true);
+    expect(next.streamingTurnId).toBe('turn-b1');
+    expect(next.permissions.map((entry) => entry.id)).toEqual(['p-b']);
+    expect(next.turns[0].status).toBe('streaming');
+  });
+
+  it('ends the displayed turn while another session keeps running (busy=false, other id retained)', () => {
+    let state = stateFromSnapshot(
+      snapshot({
+        busy: true,
+        running_session_id: RUN_A,
+        running_session_ids: [RUN_A, RUN_B],
+        session: session({ id: RUN_A }),
+        sessions: [session({ id: RUN_A }), session({ id: RUN_B })],
+        messages: [userMessage('a1', 'Slow A', NOW, RUN_A)],
+      }),
+      undefined,
+      { fresh: true },
+    );
+    state = {
+      ...state,
+      permissions: [
+        permission({ id: 'p-a', session_id: RUN_A }),
+        permission({ id: 'p-b', session_id: RUN_B }),
+      ],
+    };
+    const next = applyAgentEvent(
+      state,
+      { type: 'turn_finished', session_id: RUN_A, steps: 2, reason: 'completed' },
+      NOW + 10,
+    );
+    expect(next.busy).toBe(false);
+    expect(next.runningSessionIds).toEqual([RUN_B]);
+    expect(next.runningSessionId).toBe(RUN_B);
+    expect(next.turns[0].status).toBe('completed');
+    expect(next.streamingTurnId).toBeNull();
+    expect(next.permissions.map((entry) => entry.id)).toEqual(['p-b']);
+  });
+
+  it('optimistic send in an idle displayed session adds only that session; rollback removes only it', () => {
+    const base = stateFromSnapshot(
+      snapshot({
+        busy: false,
+        running_session_id: RUN_A,
+        running_session_ids: [RUN_A],
+        session: session({ id: IDLE_C }),
+        sessions: [session({ id: RUN_A }), session({ id: IDLE_C })],
+      }),
+      undefined,
+      { fresh: true },
+    );
+    expect(base.busy).toBe(false);
+    const optimistic = beginOptimisticTurn(base, 'Start C while A runs', NOW);
+    expect(optimistic.busy).toBe(true);
+    expect(optimistic.runningSessionIds).toEqual([RUN_A, IDLE_C]);
+    expect(optimistic.runningSessionId).toBe(IDLE_C);
+    const turnId = optimistic.turns[optimistic.turns.length - 1]?.id ?? '';
+    const rolled = rollbackOptimisticTurn(optimistic, turnId);
+    expect(rolled.busy).toBe(false);
+    expect(rolled.runningSessionIds).toEqual([RUN_A]);
+    expect(rolled.runningSessionId).toBe(RUN_A);
+  });
+
+  it('adoptSentSession adds the created session while keeping other running sessions', () => {
+    // A fresh draft (no active session) sent while A runs creates a new session.
+    const base = stateFromSnapshot(
+      snapshot({
+        busy: false,
+        running_session_id: RUN_A,
+        running_session_ids: [RUN_A],
+        session: null,
+        sessions: [session({ id: RUN_A })],
+        messages: [],
+      }),
+      undefined,
+      { fresh: true },
+    );
+    expect(base.activeSessionId).toBeNull();
+    const optimistic = beginOptimisticTurn(base, 'Create new thread', NOW);
+    const adopted = adoptSentSession(optimistic, 'new-session', NOW);
+    expect(adopted.activeSessionId).toBe('new-session');
+    expect(adopted.busy).toBe(true);
+    expect(adopted.runningSessionIds).toEqual([RUN_A, 'new-session']);
+    expect(adopted.runningSessionId).toBe('new-session');
+    expect(runningSessionIdsOf(adopted)).toEqual([RUN_A, 'new-session']);
+  });
+
+  it('markSessionRunning records a hidden auto-drained turn without touching the display', () => {
+    const base = stateFromSnapshot(
+      snapshot({
+        busy: false,
+        running_session_id: null,
+        running_session_ids: [],
+        session: session({ id: IDLE_C }),
+        sessions: [session({ id: IDLE_C })],
+      }),
+      undefined,
+      { fresh: true },
+    );
+    const marked = markSessionRunning(base, RUN_A);
+    expect(marked.activeSessionId).toBe(IDLE_C);
+    expect(marked.busy).toBe(false);
+    expect(marked.runningSessionIds).toEqual([RUN_A]);
+    expect(marked.runningSessionId).toBe(RUN_A);
+    // Idempotent.
+    expect(markSessionRunning(marked, RUN_A)).toBe(marked);
+  });
+
+  it('keeps other running sessions permissions across a display switch but drops stale ones', () => {
+    const runningState: WorkbenchState = {
+      ...stateFromSnapshot(
+        snapshot({
+          busy: true,
+          running_session_id: RUN_A,
+          running_session_ids: [RUN_A],
+          session: session({ id: RUN_A }),
+          sessions: [session({ id: RUN_A })],
+        }),
+        undefined,
+        { fresh: true },
+      ),
+      permissions: [permission({ id: 'p-a', session_id: RUN_A })],
+    };
+    const switched = stateFromSessionDetail(
+      runningState,
+      detail({ id: IDLE_C, busy: false, running: RUN_A, runningIds: [RUN_A], messages: [] }),
+    );
+    expect(switched.activeSessionId).toBe(IDLE_C);
+    expect(switched.busy).toBe(false);
+    expect(switched.runningSessionIds).toEqual([RUN_A]);
+    expect(switched.runningSessionId).toBe(RUN_A);
+    expect(switched.permissions.map((entry) => entry.id)).toEqual(['p-a']);
+
+    // When the old session is no longer running its leftover prompt is stale.
+    const stale = stateFromSessionDetail(
+      { ...runningState, runningSessionIds: [], busy: false },
+      detail({ id: IDLE_C, busy: false, running: null, runningIds: [], messages: [] }),
+    );
+    expect(stale.permissions).toEqual([]);
+  });
+
+  it('shows every running session as a Working row and all waiting roots in Needs attention', () => {
+    const sessions = [
+      session({ id: RUN_A, title: 'Run A' }),
+      session({ id: RUN_B, title: 'Run B' }),
+      session({ id: IDLE_C, title: 'Idle C' }),
+    ];
+    const base = {
+      sessions,
+      overview: { projects: [], sessions: [] },
+      workspacePath: '/work/demo',
+      pinnedIds: [],
+      archivedIds: [],
+      unreadIds: [],
+      mutedIds: [],
+      hiddenIds: [],
+      pendingDeletedIds: [],
+      activeSessionId: IDLE_C,
+      runningSessionId: RUN_A,
+      runningSessionIds: [RUN_A, RUN_B],
+      drafts: {},
+      newThreadDraft: null,
+    };
+    const working = buildInboxModel({
+      ...base,
+      waiting: resolveInboxWaitingSignals({
+        sessions,
+        runningSessionIds: [RUN_A, RUN_B],
+        sources: [],
+      }),
+    });
+    expect(working.working.map((row) => row.session.id)).toEqual([RUN_A, RUN_B]);
+    expect(working.needs).toEqual([]);
+
+    const waiting = resolveInboxWaitingSignals({
+      sessions,
+      runningSessionIds: [RUN_A, RUN_B],
+      sources: [
+        { sessionId: RUN_A, kind: 'approval' },
+        { sessionId: RUN_B, kind: 'question' },
+      ],
+    });
+    expect(waiting).toEqual([
+      { sessionId: RUN_A, kind: 'approval' },
+      { sessionId: RUN_B, kind: 'question' },
+    ]);
+    const needs = buildInboxModel({ ...base, waiting });
+    expect(needs.needs.map((row) => row.session.id)).toEqual([RUN_A, RUN_B]);
+    expect(needs.working).toEqual([]);
+    for (const row of needs.needs) {
+      expect(row.running).toBe(true);
+    }
   });
 });

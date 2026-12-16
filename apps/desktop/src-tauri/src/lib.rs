@@ -73,11 +73,11 @@ pub use commands::{
     preview_opencode_mcp_import, read_clipboard_text, read_image_attachment, read_workspace_file,
     read_workspace_media, redo_snapshot, remove_permission_rule, remove_worktree, rename_session,
     reply_permission, retry_mcp_auth, reveal_in_file_manager, review_changes, review_session,
-    rewind_session_to_message, search_sessions, search_workspace_files, send_prompt, set_agent,
-    set_general_model, set_mcp_server_enabled, set_model, set_permission, set_reasoning_effort,
-    set_subagent_model, set_title_model, set_worktree_startup, sign_out_mcp, skip_question,
-    start_mcp_oauth, steer_prompt, switch_mode, undo_snapshot, upsert_mcp_server,
-    workspace_relative_path, write_session_export,
+    rewind_session_to_message, search_sessions, search_workspace_files, send_prompt,
+    send_prompt_to_session, set_agent, set_general_model, set_mcp_server_enabled, set_model,
+    set_permission, set_reasoning_effort, set_subagent_model, set_title_model,
+    set_worktree_startup, sign_out_mcp, skip_question, start_mcp_oauth, steer_prompt, switch_mode,
+    undo_snapshot, upsert_mcp_server, workspace_relative_path, write_session_export,
 };
 pub use dto::{
     ComposerCommand, ComposerMcpPrompt, ComposerMcpPromptArgument, ComposerMenu, HomeOverview,
@@ -256,6 +256,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
         .invoke_handler(tauri::generate_handler![
             bootstrap,
             send_prompt,
+            send_prompt_to_session,
             read_image_attachment,
             cancel_turn,
             steer_prompt,

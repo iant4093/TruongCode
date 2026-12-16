@@ -139,6 +139,10 @@ pub struct HomeOverview {
     pub projects: Vec<ProjectDto>,
     /// Recent top-level sessions across every listed project, newest first.
     pub sessions: Vec<HomeSessionDto>,
+    /// T70: every session whose turn is currently running across all projects
+    /// (Inbox/Home can show multiple Working rows). Empty when idle.
+    #[serde(default)]
+    pub running_session_ids: Vec<String>,
 }
 
 /// Deterministic export payload for the active session (`export_session_json`).
@@ -550,6 +554,11 @@ pub struct WorkspaceSnapshot {
     /// workspace; no concurrent turns).
     #[serde(default)]
     pub running_session_id: Option<Uuid>,
+    /// T70: every session whose turn is currently running (may span workspaces
+    /// and models). `busy` reports the **displayed** session; this list drives
+    /// the per-session running indicators, Inbox Working rows and tabs.
+    #[serde(default)]
+    pub running_session_ids: Vec<String>,
     /// Active session, or `None` before the first session exists.
     pub session: Option<SessionDto>,
     /// Sessions belonging to the active workspace, newest first.
@@ -597,6 +606,10 @@ pub struct SessionDetail {
     /// another session" notice accurate after `load_session`.
     #[serde(default)]
     pub running_session_id: Option<Uuid>,
+    /// T70: every session whose turn is currently running (this detail's
+    /// `busy` reports whether the loaded session itself is running).
+    #[serde(default)]
+    pub running_session_ids: Vec<String>,
 }
 
 /// Result of `send_prompt`: the turn runs in the background and streams over
@@ -937,6 +950,7 @@ mod tests {
             reasoning_variants: variants.clone(),
             busy: false,
             running_session_id: None,
+            running_session_ids: Vec::new(),
             session: Some(session.clone()),
             sessions: vec![session],
             messages: Vec::new(),
@@ -1092,12 +1106,14 @@ mod tests {
                 updated_at: 1_700_000_001_000,
             }],
             sessions: vec![session],
+            running_session_ids: Vec::new(),
         };
         let value = serde_json::to_value(&overview).expect("serialize home overview");
         assert_eq!(
             value,
             json!({
                 "workspace_path": "/work/demo",
+                "running_session_ids": [],
                 "projects": [{
                     "path": "/work/demo",
                     "name": "demo",

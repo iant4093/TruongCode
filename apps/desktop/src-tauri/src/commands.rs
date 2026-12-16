@@ -60,6 +60,21 @@ pub async fn send_prompt(
     }
 }
 
+/// T70: start a turn in an explicit session without changing the displayed
+/// session (used by per-session hidden queue auto-drain). Refused at the
+/// concurrency cap or when that session is already running.
+#[tauri::command]
+pub async fn send_prompt_to_session(
+    state: State<'_, Arc<AppRuntime>>,
+    session_id: String,
+    prompt: String,
+) -> Result<SendPromptResult, String> {
+    state
+        .inner()
+        .send_prompt_to_session(&session_id, &prompt)
+        .await
+}
+
 /// Read one dialog-selected image file into validated base64 for composer
 /// staging (T34). Local Tauri command only; the remote server never exposes
 /// it. The path must be absolute, point at a regular PNG/JPEG/WebP/GIF file
