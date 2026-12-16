@@ -209,7 +209,6 @@ describe('shortcutHints', () => {
       findPrevious: '⇧⌘G',
       quickOpen: '⌘P',
       terminal: '⌘J',
-AD
       files: '⌘\\',
       review: '⌥⌘B',
     });
@@ -232,7 +231,6 @@ AD
       findPrevious: 'Ctrl+Shift+G',
       quickOpen: 'Ctrl+P',
       terminal: 'Ctrl+J',
-AD
       files: 'Ctrl+\\',
       review: 'Ctrl+Shift+R',
     });

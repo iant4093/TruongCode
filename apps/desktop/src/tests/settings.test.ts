@@ -686,7 +686,6 @@ describe('keyboard shortcuts reference', () => {
     ]);
     const all = groups.flatMap((group) => group.rows);
     const keys = all.flatMap((row) => row.keys);
-AD
     for (const expected of ['⇧⌘P', '⌘K', '⇧⌘D', '⌘.', '⇧⌘.', '⇧⌘A', '⌘=', '⌘-', '⌘0', 'Ctrl+G', '⇧⌘F', '⌘B', '⌘,', '⌘T', '⌘N', '⌥↑', '⌥↓', '⌃R', 'Enter', '⌘Enter', '/model', '⌘F', '⌘G', '⇧⌘G', '⌘P', '⌘\\', '⌥⌘B', '⌘W', '⇧⌘T', '⌘1…⌘9', 'Ctrl+Tab', 'Ctrl+Shift+Tab', '⇧⌘B', '⌘J', '⌘C', '⌘V']) {
       expect(keys, expected).toContain(expected);
     }
@@ -720,7 +719,6 @@ AD
     expect(all.find((row) => /Find in the current session transcript/i.test(row.description))?.keys).toEqual(['⌘F']);
     expect(all.find((row) => /Find next \/ previous match/i.test(row.description))?.keys).toEqual(['⌘G', '⇧⌘G']);
     expect(all.find((row) => /Quick Open a workspace file/i.test(row.description))?.keys).toEqual(['⌘P']);
-AD
     // T32: the Files tree toggle is a real, documented chord.
     expect(all.find((row) => /Toggle the workspace Files tree/i.test(row.description))?.keys).toEqual(['⌘\\']);
     expect(all.find((row) => /closes find, Quick Open, the file viewer, the Files tree/i.test(row.description))).toBeTruthy();
@@ -739,7 +737,6 @@ AD
   it('uses Ctrl/Alt chords and Windows-style labels when not on macOS', () => {
     const groups = shortcutGroups(false);
     const keys = groups.flatMap((group) => group.rows).flatMap((row) => row.keys);
-AD
     for (const expected of ['Ctrl+K', 'Ctrl+Shift+P', 'Ctrl+Shift+D', 'Ctrl+.', 'Ctrl+Shift+.', 'Ctrl+Shift+A', 'Ctrl+=', 'Ctrl+-', 'Ctrl+0', 'Ctrl+G', 'Ctrl+Shift+F', 'Ctrl+B', 'Ctrl+,', 'Ctrl+T', 'Ctrl+N', 'Alt+↑', 'Alt+↓', 'Ctrl+R', 'Ctrl+Enter', 'Ctrl+F', 'Ctrl+Shift+G', 'Ctrl+P', 'Ctrl+\\', 'Ctrl+Shift+R', 'Ctrl+W', 'Ctrl+Shift+T', 'Ctrl+1…9', 'Ctrl+Shift+B', 'Ctrl+J', 'Ctrl+Shift+C', 'Ctrl+Shift+V']) {
       expect(keys, expected).toContain(expected);
     }

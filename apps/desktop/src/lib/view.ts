@@ -56,7 +56,6 @@ export interface ShortcutHints {
   quickOpen: string;
   /** mod+j — show/hide the integrated terminal panel (T28). */
   terminal: string;
-AD
   /** mod+\ — show/hide the workspace Files tree (T32, OpenCode `fileTree.toggle`). */
   files: string;
   /** mod+alt+b (macOS) / mod+shift+r — toggle the session Review pane (T30). */
@@ -89,7 +88,6 @@ export function shortcutHints(isMac: boolean): ShortcutHints {
       findPrevious: '⇧⌘G',
       quickOpen: '⌘P',
       terminal: '⌘J',
-AD
       files: '⌘\\',
       review: '⌥⌘B',
     };
@@ -113,7 +111,6 @@ AD
     findPrevious: 'Ctrl+Shift+G',
     quickOpen: 'Ctrl+P',
     terminal: 'Ctrl+J',
-AD
     files: 'Ctrl+\\',
     review: 'Ctrl+Shift+R',
   };

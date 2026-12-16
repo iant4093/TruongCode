@@ -3966,7 +3966,6 @@ export function App() {
           reviewOpen: false,
         }));
         return;
-AD
       case 'toggle-files':
         update((s) => ({ ...s, view: 'workbench', filesOpen: !s.filesOpen }));
         return;
@@ -5938,7 +5937,6 @@ AD
         {workbenchActionsVisible && (
           <div className="session-header-actions-group" role="group" aria-label="Session actions">
             <button
-AD
               ref={filesButtonRef}
               type="button"
               className={`icon-button topbar-action${state.filesOpen ? ' is-active' : ''}`}
