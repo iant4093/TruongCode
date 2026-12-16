@@ -1,5 +1,5 @@
-//! Built-in `subagent` tool: read-only Explore and write-capable General child
-//! runs (T1.D2, T47).
+//! Built-in `subagent` tool: read-only Explore, write-capable General and
+//! custom (`.opencode/agents/*.md`, T52) child runs (T1.D2, T47).
 //!
 //! [`SubagentConfig`] wires a subagent provider/model into an
 //! [`AgentRunnerConfig`](super::AgentRunnerConfig) with
@@ -15,11 +15,13 @@
 //! Calling the tool inside the normal model tool-call loop:
 //!
 //! 1. validates `prompt` (required string) and `agent` (optional, `"explore"`
-//!    default or `"general"`) — malformed arguments and unsupported agents are
-//!    [`ToolError::InvalidArguments`];
-//! 2. refuses the write-capable `general` agent when the parent runs in
-//!    [`AgentMode::Plan`] (read-only parent; Explore stays available) and
-//!    refuses any call from an Explore child context;
+//!    default, `"general"`, or the name of a custom subagent wired through
+//!    [`AgentRunnerConfig::with_custom_subagent`](super::AgentRunnerConfig::with_custom_subagent))
+//!    — malformed arguments and unknown agents are [`ToolError::InvalidArguments`];
+//! 2. refuses write-capable agents (`general` and custom agents whose child
+//!    toolset is not entirely read-only) when the parent runs in
+//!    [`AgentMode::Plan`] (read-only custom agents and Explore stay available)
+//!    and refuses any call from an Explore child context;
 //! 3. asks the permission system for [`PermissionAction::Subagent`] on
 //!    `"<agent>: <prompt>"` — a denial never creates a child session or spawns
 //!    a runner;
@@ -38,7 +40,15 @@
 //!      edits go through the same tools, file tracker, snapshots and permission
 //!      requester as the parent, and the session title is the first-prompt
 //!      label;
-//!    * both derive a child [`CancellationToken`] from `ctx.cancel.child_token()`
+//!    * **Custom** — a child named after the loaded definition: the custom
+//!      system prompt (the Markdown body verbatim), the definition's
+//!      provider/model when wired, its tool policy applied on top of the
+//!      parent's live toolset (allowlist intersected with parent tools; never
+//!      `subagent`), the definition's temperature when set, and
+//!      [`AgentMode::Explore`] when every resulting child tool is read-only or
+//!      [`AgentMode::Build`] otherwise; the session title is the first-prompt
+//!      label;
+//!    * all derive a child [`CancellationToken`] from `ctx.cancel.child_token()`
 //!      (parent cancellation propagates) and share the event bus, permission
 //!      requester, snapshots, file tracker, store and workspace;
 //! 6. returns **only** the child's final assistant text as
@@ -49,8 +59,8 @@
 //! Child events carry the child session id; the parent's `ToolCallStarted` /
 //! `ToolCallCompleted` events stay on the parent session. No JSON sidecar or
 //! network is involved. Children never receive the `subagent` tool and always
-//! run with `subagent: None` / `general_subagent: None`, so General and Explore
-//! children can never recurse.
+//! run with `subagent: None` / `general_subagent: None` / no custom agents, so
+//! General, Explore and custom children can never recurse.
 
 use std::fmt;
 use std::path::PathBuf;
@@ -157,6 +167,113 @@ impl SubagentConfig {
     }
 }
 
+/// How a custom subagent's child toolset is derived from the parent's live
+/// tool registry (T52).
+///
+/// Every policy removes the `subagent` tool, and no policy can add a tool the
+/// parent does not have: the parent registry is the ceiling. Unknown names in
+/// an allowlist simply match nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CustomSubagentTools {
+    /// Every parent tool except `subagent` (the write-capable default).
+    All,
+    /// Strict allowlist intersected with the parent's tools, minus `subagent`.
+    Allow(Vec<String>),
+    /// Every parent tool except the listed names (and `subagent`).
+    Except(Vec<String>),
+}
+
+/// Provider/model/prompt/tool wiring for one custom subagent definition (T52).
+///
+/// Built by the TUI/desktop runtime from loaded `.opencode/agents/*.md`
+/// definitions and attached to [`AgentRunnerConfig`] with
+/// [`AgentRunnerConfig::with_custom_subagent`](super::AgentRunnerConfig::with_custom_subagent)
+/// (or [`with_custom_subagents`](super::AgentRunnerConfig::with_custom_subagents)).
+/// The runtime resolves each definition's optional model override and falls
+/// back to Automatic (the selected chat model) before building this config, so
+/// the core only ever sees a usable provider/model pair. A custom agent never
+/// affects the parent turn, compaction or titling.
+#[derive(Clone)]
+pub struct CustomSubagentConfig {
+    /// Agent name advertised in the `subagent` tool `agent` enum and accepted
+    /// as `agent: "<name>"`.
+    pub name: String,
+    /// Short description shown to the model (tool description) and in
+    /// Settings; must be non-empty.
+    pub description: String,
+    /// Provider used for the child session.
+    pub provider: Arc<dyn Provider>,
+    /// Model catalog entry used for the child session.
+    pub model: ModelSpec,
+    /// Child system prompt (the custom agent Markdown body, verbatim).
+    pub system_prompt: String,
+    /// Tool policy applied on top of the parent's live tool registry.
+    pub tools: CustomSubagentTools,
+    /// Optional step budget for the child; `None` inherits the parent runner's
+    /// [`AgentRunnerConfig::max_steps_per_turn`].
+    pub max_steps_per_turn: Option<usize>,
+    /// Optional sampling temperature for the child; `None` inherits the
+    /// parent runner's configured temperature.
+    pub temperature: Option<f32>,
+}
+
+impl CustomSubagentConfig {
+    /// Wire a custom subagent with the full parent toolset minus `subagent`
+    /// (the write-capable default).
+    pub fn new(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        provider: Arc<dyn Provider>,
+        model: ModelSpec,
+        system_prompt: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            provider,
+            model,
+            system_prompt: system_prompt.into(),
+            tools: CustomSubagentTools::All,
+            max_steps_per_turn: None,
+            temperature: None,
+        }
+    }
+
+    /// Apply a tool policy on top of the parent's live tool registry.
+    pub fn with_tools(mut self, tools: CustomSubagentTools) -> Self {
+        self.tools = tools;
+        self
+    }
+
+    /// Override the child step budget.
+    pub fn with_max_steps_per_turn(mut self, max_steps_per_turn: usize) -> Self {
+        self.max_steps_per_turn = Some(max_steps_per_turn);
+        self
+    }
+
+    /// Set the child sampling temperature.
+    pub fn with_temperature(mut self, temperature: f32) -> Self {
+        self.temperature = Some(temperature);
+        self
+    }
+}
+
+impl fmt::Debug for CustomSubagentConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CustomSubagentConfig")
+            .field("name", &self.name)
+            .field("description_len", &self.description.len())
+            .field("provider", &self.provider.name())
+            .field("model", &self.model.id)
+            .field("system_prompt_len", &self.system_prompt.len())
+            .field("tools", &self.tools)
+            .field("max_steps_per_turn", &self.max_steps_per_turn)
+            .field("temperature", &self.temperature)
+            .finish()
+    }
+}
+
 impl fmt::Debug for SubagentConfig {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -192,15 +309,35 @@ pub(crate) struct GeneralRuntime {
     pub(crate) tools: Vec<Arc<dyn Tool>>,
 }
 
-/// Everything the built-in `subagent` tool needs to spawn Explore/General child
-/// runs.
+/// Fully resolved custom child wiring owned by the built-in tool (T52).
+pub(crate) struct CustomRuntime {
+    pub(crate) name: String,
+    pub(crate) description: String,
+    pub(crate) provider: Arc<dyn Provider>,
+    pub(crate) model: ModelSpec,
+    pub(crate) system_prompt: String,
+    pub(crate) max_steps_per_turn: usize,
+    /// Custom temperature override merged with the parent runner's temperature.
+    pub(crate) temperature: Option<f32>,
+    /// Parent tools selected by the definition's policy (never `subagent`).
+    pub(crate) tools: Vec<Arc<dyn Tool>>,
+    /// True only when every resulting child tool reports `is_read_only()`.
+    /// Read-only custom agents may run from a Plan parent and use Explore mode.
+    pub(crate) read_only: bool,
+}
+
+/// Everything the built-in `subagent` tool needs to spawn Explore/General/custom
+/// child runs.
 ///
 /// Built by [`AgentRunner::new`](super::AgentRunner::new) from the final
 /// [`AgentRunnerConfig`], so tools registered via `with_tools` before or after
-/// `with_subagent` / `with_general_subagent` are all included.
+/// `with_subagent` / `with_general_subagent` / `with_custom_subagent` are all
+/// included.
 pub(crate) struct SubagentRuntime {
     pub(crate) explore: ExploreRuntime,
     pub(crate) general: Option<GeneralRuntime>,
+    /// Custom agents sorted by name (deterministic schema order).
+    pub(crate) custom: Vec<CustomRuntime>,
     pub(crate) compaction_threshold: f64,
     pub(crate) title_timeout: Duration,
     pub(crate) temperature: Option<f32>,
@@ -214,18 +351,20 @@ pub(crate) struct SubagentRuntime {
     pub(crate) lsp_client: Option<Arc<dyn LspClient>>,
 }
 
-/// Which built-in subagent role a call targets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AgentKind {
+/// Which subagent a call targets: a built-in role or a loaded custom agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AgentTarget {
     Explore,
     General,
+    Custom(String),
 }
 
-impl AgentKind {
-    fn name(self) -> &'static str {
+impl AgentTarget {
+    fn name(&self) -> &str {
         match self {
             Self::Explore => EXPLORE_AGENT,
             Self::General => GENERAL_AGENT,
+            Self::Custom(name) => name.as_str(),
         }
     }
 }
@@ -240,46 +379,85 @@ impl SubagentTool {
         Self { runtime }
     }
 
+    /// Human-readable list of selectable agents for error messages.
+    fn available_agents(&self) -> String {
+        let mut names = vec![format!("`{EXPLORE_AGENT}`"), format!("`{GENERAL_AGENT}`")];
+        for custom in &self.runtime.custom {
+            names.push(format!("`{}`", custom.name));
+        }
+        names.join(", ")
+    }
+
     /// Create and run one child session, returning only its final assistant
     /// text.
     async fn run_child(
         &self,
-        agent: AgentKind,
+        agent: &AgentTarget,
         prompt: &str,
         ctx: &ToolContext,
     ) -> Result<ToolOutput, ToolError> {
         let runtime = &self.runtime;
-        let (provider, model, system_prompt, tools, mode, max_steps_per_turn, title) = match agent {
-            AgentKind::Explore => (
-                &runtime.explore.provider,
-                &runtime.explore.model,
-                runtime.explore.system_prompt.as_str(),
-                runtime.explore.tools.as_slice(),
-                AgentMode::Explore,
-                runtime.explore.max_steps_per_turn,
-                // Explore children stay untitled (unchanged from T1.D2).
-                String::new(),
-            ),
-            AgentKind::General => {
-                let Some(general) = runtime.general.as_ref() else {
-                    return Err(ToolError::Other(format!(
-                        "the `{GENERAL_AGENT}` subagent is not configured for this runtime"
-                    )));
-                };
-                (
-                    &general.provider,
-                    &general.model,
-                    general.system_prompt.as_str(),
-                    general.tools.as_slice(),
-                    // General is write-capable: it runs in Build mode so every
-                    // built-in mutating tool (and MCP tool) is callable.
-                    AgentMode::Build,
-                    general.max_steps_per_turn,
-                    // General sessions get a task label from the first prompt.
-                    fallback_title(prompt),
-                )
-            }
-        };
+        let (provider, model, system_prompt, tools, mode, max_steps_per_turn, title, temperature) =
+            match agent {
+                AgentTarget::Explore => (
+                    &runtime.explore.provider,
+                    &runtime.explore.model,
+                    runtime.explore.system_prompt.as_str(),
+                    runtime.explore.tools.as_slice(),
+                    AgentMode::Explore,
+                    runtime.explore.max_steps_per_turn,
+                    // Explore children stay untitled (unchanged from T1.D2).
+                    String::new(),
+                    runtime.temperature,
+                ),
+                AgentTarget::General => {
+                    let Some(general) = runtime.general.as_ref() else {
+                        return Err(ToolError::Other(format!(
+                            "the `{GENERAL_AGENT}` subagent is not configured for this runtime"
+                        )));
+                    };
+                    (
+                        &general.provider,
+                        &general.model,
+                        general.system_prompt.as_str(),
+                        general.tools.as_slice(),
+                        // General is write-capable: it runs in Build mode so every
+                        // built-in mutating tool (and MCP tool) is callable.
+                        AgentMode::Build,
+                        general.max_steps_per_turn,
+                        // General sessions get a task label from the first prompt.
+                        fallback_title(prompt),
+                        runtime.temperature,
+                    )
+                }
+                AgentTarget::Custom(name) => {
+                    let Some(custom) = runtime.custom.iter().find(|entry| entry.name == *name)
+                    else {
+                        return Err(ToolError::InvalidArguments(format!(
+                            "unsupported agent `{name}`; available agents are {}",
+                            self.available_agents()
+                        )));
+                    };
+                    (
+                        &custom.provider,
+                        &custom.model,
+                        custom.system_prompt.as_str(),
+                        custom.tools.as_slice(),
+                        // A custom agent whose resulting tools are all read-only
+                        // runs in Explore mode (defense in depth for Plan parents);
+                        // anything else gets Build mode and is refused from Plan.
+                        if custom.read_only {
+                            AgentMode::Explore
+                        } else {
+                            AgentMode::Build
+                        },
+                        custom.max_steps_per_turn,
+                        // Custom sessions get a task label from the first prompt.
+                        fallback_title(prompt),
+                        custom.temperature.or(runtime.temperature),
+                    )
+                }
+            };
         let agent_name = agent.name();
         let workspace_path = crate::normalize_path(&ctx.workspace_root);
         let spec = SessionSpec::new(workspace_path.clone(), model.id.clone())
@@ -324,7 +502,7 @@ impl SubagentTool {
             lsp_client: runtime.lsp_client.clone(),
             permission_requester: Arc::clone(&runtime.permission_requester),
             store: Arc::clone(&runtime.store),
-            temperature: runtime.temperature,
+            temperature,
             reasoning_effort: runtime.reasoning_effort,
             tool_output_dir: runtime.tool_output_dir.clone(),
             compaction_threshold: runtime.compaction_threshold,
@@ -336,6 +514,7 @@ impl SubagentTool {
             // `subagent` tool in its registry.
             subagent: None,
             general_subagent: None,
+            custom_subagents: Vec::new(),
         };
         let child = AgentRunner::new(child_config);
 
@@ -415,14 +594,40 @@ impl Tool for SubagentTool {
     }
 
     fn definition(&self) -> ToolDefinition {
-        ToolDefinition::new(
-            SUBAGENT_TOOL_NAME,
+        let mut agent_names: Vec<String> = vec![EXPLORE_AGENT.to_owned(), GENERAL_AGENT.to_owned()];
+        for custom in &self.runtime.custom {
+            agent_names.push(custom.name.clone());
+        }
+        let mut description = String::from(
             "Run a subagent in a fresh child session and return only its final summary. \
              `explore` (default) is a fast read-only researcher: it can search, read and inspect the workspace \
              but cannot modify files, run shell commands or spawn further subagents. `general` is a write-capable \
              agent for delegated multi-step tasks: it has the full built-in toolset (including file edits and \
              shell), works in the same workspace and cannot spawn further subagents. Use `explore` to investigate \
              without polluting the main context, and `general` to hand off implementation work.",
+        );
+        let agent_description = if self.runtime.custom.is_empty() {
+            "Agent to run: `explore` (read-only research, the default) or `general` (write-capable multi-step tasks)."
+                .to_owned()
+        } else {
+            description.push_str(" Custom subagents:");
+            for (index, custom) in self.runtime.custom.iter().enumerate() {
+                if index > 0 {
+                    description.push(';');
+                }
+                description.push_str(&format!(" `{}` — {}", custom.name, custom.description));
+            }
+            description.push_str(
+                ". Custom subagents run in the same workspace with their own prompt and tool restrictions, \
+                 and cannot spawn further subagents.",
+            );
+            "Agent to run: `explore` (read-only research, the default), `general` (write-capable multi-step tasks), \
+             or one of the custom subagents listed in the tool description."
+                .to_owned()
+        };
+        ToolDefinition::new(
+            SUBAGENT_TOOL_NAME,
+            description,
             json!({
                 "type": "object",
                 "properties": {
@@ -432,8 +637,8 @@ impl Tool for SubagentTool {
                     },
                     "agent": {
                         "type": "string",
-                        "enum": [EXPLORE_AGENT, GENERAL_AGENT],
-                        "description": "Agent to run: `explore` (read-only research, the default) or `general` (write-capable multi-step tasks)."
+                        "enum": agent_names,
+                        "description": agent_description
                     }
                 },
                 "required": ["prompt"],
@@ -447,10 +652,11 @@ impl Tool for SubagentTool {
     }
 
     /// The tool itself is classified read-only so read-only Plan parents keep
-    /// the Explore subagent available; a `general` call from a Plan parent is
-    /// refused at execution time (before any permission prompt or child
-    /// session) because a write-capable child must not run under a read-only
-    /// parent. Build parents allow both agents.
+    /// the Explore subagent available; `general` and write-capable custom
+    /// calls from a Plan parent are refused at execution time (before any
+    /// permission prompt or child session) because a write-capable child must
+    /// not run under a read-only parent. Read-only custom agents (every
+    /// resulting child tool reports `is_read_only()`) stay available in Plan.
     fn is_read_only(&self) -> bool {
         true
     }
@@ -464,12 +670,22 @@ impl Tool for SubagentTool {
             ));
         }
         let agent = match args.agent.as_deref() {
-            None | Some(EXPLORE_AGENT) => AgentKind::Explore,
-            Some(GENERAL_AGENT) => AgentKind::General,
+            None | Some(EXPLORE_AGENT) => AgentTarget::Explore,
+            Some(GENERAL_AGENT) => AgentTarget::General,
             Some(other) => {
-                return Err(ToolError::InvalidArguments(format!(
-                    "unsupported agent `{other}`; available agents are `{EXPLORE_AGENT}` and `{GENERAL_AGENT}`"
-                )))
+                if self
+                    .runtime
+                    .custom
+                    .iter()
+                    .any(|custom| custom.name == other)
+                {
+                    AgentTarget::Custom(other.to_owned())
+                } else {
+                    return Err(ToolError::InvalidArguments(format!(
+                        "unsupported agent `{other}`; available agents are {}",
+                        self.available_agents()
+                    )));
+                }
             }
         };
         // Recursion guard: children never advertise `subagent`, and a direct
@@ -481,13 +697,25 @@ impl Tool for SubagentTool {
             )));
         }
         // A write-capable child must not run under a read-only Plan parent;
-        // Explore stays available. No permission prompt or session is created.
-        if agent == AgentKind::General && ctx.agent_mode == AgentMode::Plan {
+        // read-only subagents stay available. No permission prompt or session
+        // is created.
+        let write_capable = match &agent {
+            AgentTarget::Explore => false,
+            AgentTarget::General => true,
+            AgentTarget::Custom(name) => self
+                .runtime
+                .custom
+                .iter()
+                .find(|custom| custom.name == *name)
+                .is_some_and(|custom| !custom.read_only),
+        };
+        if write_capable && ctx.agent_mode == AgentMode::Plan {
+            let name = agent.name();
             return Err(ToolError::Other(format!(
-                "the `{GENERAL_AGENT}` subagent is write-capable and cannot be invoked from plan mode; only the read-only `{EXPLORE_AGENT}` subagent is available in plan mode. Switch to Build to run a general subagent."
+                "the `{name}` subagent is write-capable and cannot be invoked from plan mode; only read-only subagents are available in plan mode. Switch to Build to run the `{name}` subagent."
             )));
         }
-        if agent == AgentKind::General && self.runtime.general.is_none() {
+        if agent == AgentTarget::General && self.runtime.general.is_none() {
             return Err(ToolError::Other(format!(
                 "the `{GENERAL_AGENT}` subagent is not configured for this runtime"
             )));
@@ -501,6 +729,6 @@ impl Tool for SubagentTool {
         if ctx.cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
-        self.run_child(agent, &args.prompt, ctx).await
+        self.run_child(&agent, &args.prompt, ctx).await
     }
 }

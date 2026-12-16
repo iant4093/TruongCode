@@ -38,6 +38,11 @@ pub struct ConfigPaths {
     pub global_commands_dir: PathBuf,
     /// Global skills directory: `<global_config_dir>/skills`.
     pub global_skills_dir: PathBuf,
+    /// Global custom agents directory: `<global_config_dir>/agents`.
+    pub global_agents_dir: PathBuf,
+    /// Global custom agents alias directory: `<global_config_dir>/agent`
+    /// (OpenCode accepts both spellings; `agents/` wins on a name collision).
+    pub global_agent_alias_dir: PathBuf,
     /// Global system prompt override: `<global_config_dir>/system_prompt.md`.
     pub global_system_prompt: PathBuf,
     /// Data directory (`.../opencode-rs`), holding `auth.toml`.
@@ -54,6 +59,11 @@ pub struct ConfigPaths {
     pub project_commands_dir: PathBuf,
     /// Project skills directory: `<workspace_root>/.opencode/skills`.
     pub project_skills_dir: PathBuf,
+    /// Project custom agents directory: `<workspace_root>/.opencode/agents`.
+    pub project_agents_dir: PathBuf,
+    /// Project custom agents alias directory:
+    /// `<workspace_root>/.opencode/agent` (`agents/` wins on a collision).
+    pub project_agent_alias_dir: PathBuf,
     /// Project system prompt override: `<workspace_root>/.opencode/system_prompt.md`.
     pub project_system_prompt: PathBuf,
     /// Optional external model catalog with the `config/models.toml` shape.
@@ -93,11 +103,15 @@ impl ConfigPaths {
             global_instructions: global_config_dir.join("AGENTS.md"),
             global_commands_dir: global_config_dir.join("commands"),
             global_skills_dir: global_config_dir.join("skills"),
+            global_agents_dir: global_config_dir.join("agents"),
+            global_agent_alias_dir: global_config_dir.join("agent"),
             global_system_prompt: global_config_dir.join("system_prompt.md"),
             auth_file: data_dir.join("auth.toml"),
             project_config: workspace_root.join("opencode.toml"),
             project_commands_dir: project_opencode_dir.join("commands"),
             project_skills_dir: project_opencode_dir.join("skills"),
+            project_agents_dir: project_opencode_dir.join("agents"),
+            project_agent_alias_dir: project_opencode_dir.join("agent"),
             project_system_prompt: project_opencode_dir.join("system_prompt.md"),
             global_config_dir,
             data_dir,

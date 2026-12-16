@@ -283,10 +283,38 @@ pub struct SettingsOverview {
     /// falls back to the chat model when the configured model is unavailable.
     /// It never affects the main chat model, Explore, compaction or titling.
     pub general_model: Option<String>,
+    /// Loaded custom subagent definitions (T52), sorted by name, read from the
+    /// global `agents/` dir and the workspace `.opencode/agents/` dir (project
+    /// overrides global). Read-only: the desktop only lists them; definitions
+    /// are authored as Markdown files. No file contents beyond the one-line
+    /// description and the compact tool summary are exposed.
+    pub custom_agents: Vec<CustomAgentSettingDto>,
+    /// Non-fatal custom-agent loader notices (skipped invalid/primary/hidden/
+    /// disabled definitions and ignored OpenCode fields); secret-free.
+    pub custom_agent_notices: Vec<String>,
     /// The nine canonical permission actions in fixed order.
     pub permissions: Vec<PermissionSettingDto>,
     /// Global MCP servers sorted by name (read-only; env/headers never included).
     pub mcp_servers: Vec<McpServerSettingDto>,
+}
+
+/// One loaded custom subagent definition for the Settings → Models list (T52).
+///
+/// The read-only list shows the name, one-line description, layer scope,
+/// configured model override (or Automatic when `None`) and a compact tool
+/// policy summary. The full system prompt body is never sent to the webview.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomAgentSettingDto {
+    /// Agent name (filename stem): `[a-z0-9][a-z0-9_-]{0,31}`.
+    pub name: String,
+    /// One-line description (frontmatter `description` or first body line).
+    pub description: String,
+    /// `global` or `project`.
+    pub scope: String,
+    /// Configured `model` override, or `None` for **Automatic** (the chat model).
+    pub model: Option<String>,
+    /// Compact tool policy summary (for example `Only: read, glob, grep`).
+    pub tools: String,
 }
 
 /// One server row in the OpenCode MCP import review (T29).

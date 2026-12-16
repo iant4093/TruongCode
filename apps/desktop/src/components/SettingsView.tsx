@@ -453,6 +453,8 @@ export function SettingsView({
               onSetTitleModel={onSetTitleModel}
               onSetSubagentModel={onSetSubagentModel}
               onSetGeneralModel={onSetGeneralModel}
+              customAgents={overview?.custom_agents ?? []}
+              customAgentNotices={overview?.custom_agent_notices ?? []}
             />
           )}
 

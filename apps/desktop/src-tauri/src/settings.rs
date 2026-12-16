@@ -30,10 +30,11 @@ use opencode_core::permission::engine::{PermissionEngine, PermissionMode};
 use opencode_core::permission::{
     PermissionAction, PermissionEffect, PermissionRule, PermissionScope,
 };
-use opencode_integrations::config::sanitize_url_for_display;
+use opencode_integrations::config::{sanitize_url_for_display, CustomAgentDefinition};
 
 use crate::dto::{
-    McpServerSettingDto, PermissionPatternDto, PermissionSettingDto, SettingsOverview,
+    CustomAgentSettingDto, McpServerSettingDto, PermissionPatternDto, PermissionSettingDto,
+    SettingsOverview,
 };
 
 /// The nine canonical permission actions exposed by the desktop editor.
@@ -1108,9 +1109,46 @@ pub fn build_settings_overview(config_path: &Path, table: &toml::Table) -> Setti
         title_model: title_model_setting(table),
         subagent_model: subagent_model_setting(table),
         general_model: general_model_setting(table),
+        custom_agents: Vec::new(),
+        custom_agent_notices: Vec::new(),
         permissions: permission_settings(table),
         mcp_servers: mcp_server_settings(table),
     }
+}
+
+/// Project loaded custom subagent definitions (T52) into the read-only
+/// Settings → Models list, sorted by name (the loader map is a `BTreeMap`).
+/// Only the name, one-line description, layer scope, configured model override
+/// and a compact tool summary are exposed — never the system-prompt body.
+pub fn custom_agent_settings(
+    agents: &BTreeMap<String, CustomAgentDefinition>,
+) -> Vec<CustomAgentSettingDto> {
+    agents
+        .values()
+        .map(|agent| CustomAgentSettingDto {
+            name: agent.name.clone(),
+            description: agent.description.clone(),
+            scope: match agent.scope {
+                opencode_integrations::config::ConfigScope::Global => "global",
+                opencode_integrations::config::ConfigScope::Project => "project",
+            }
+            .to_owned(),
+            model: agent.model.clone(),
+            tools: agent.tools.summary(),
+        })
+        .collect()
+}
+
+/// Attach the runtime's loaded custom subagent definitions and loader notices
+/// to a [`SettingsOverview`] built from the global config table.
+pub fn attach_custom_agents(
+    mut overview: SettingsOverview,
+    agents: &BTreeMap<String, CustomAgentDefinition>,
+    notices: &[String],
+) -> SettingsOverview {
+    overview.custom_agents = custom_agent_settings(agents);
+    overview.custom_agent_notices = notices.to_vec();
+    overview
 }
 
 /// Global `title_model` setting: the trimmed non-empty model id, or `None` for

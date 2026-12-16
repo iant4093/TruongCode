@@ -8,7 +8,13 @@
 import { useMemo, useState, type ReactNode } from 'react';
 import { providerBlurb } from '../lib/onboarding';
 import { Check, ExternalLink, Folder, KeyRound, Play, Plus, RefreshCw, Search, X } from 'lucide-react';
-import type { HomeOverview, ModelDto, SetupInfo, SetupProvider } from '../contract';
+import type {
+  CustomAgentSetting,
+  HomeOverview,
+  ModelDto,
+  SetupInfo,
+  SetupProvider,
+} from '../contract';
 import type { ContextMenuPoint } from '../lib/contextMenu';
 import { pointFromElement } from '../lib/fieldEdit';
 import type { WorkbenchState } from '../lib/workbench';
@@ -560,6 +566,82 @@ function ModelOverrideCard({
   );
 }
 
+/**
+ * Read-only **Custom subagents** list (T52). Definitions are Markdown files
+ * in `.opencode/agents/<name>.md` (project, which overrides global) or the
+ * global `agents/` folder; the list is the effective loaded set and refreshes
+ * with the settings overview on save/rebuild/workspace switch. There is no
+ * editor here — the files are the source of truth and the prompt body never
+ * leaves the backend.
+ */
+function CustomSubagentsCard({
+  customAgents,
+  notices,
+}: {
+  customAgents: readonly CustomAgentSetting[];
+  notices: readonly string[];
+}) {
+  return (
+    <section
+      className="card settings-custom-agents"
+      aria-labelledby="settings-custom-agents-title"
+      data-testid="settings-custom-agents"
+    >
+      <div className="settings-custom-agents-head">
+        <div className="settings-custom-agents-copy">
+          <h4 id="settings-custom-agents-title" className="settings-card-title">
+            Custom subagents
+          </h4>
+          <p className="muted settings-card-description">
+            Markdown definitions from <code>.opencode/agents/&lt;name&gt;.md</code> and your global{' '}
+            <code>agents/</code> folder. The <code>subagent</code> tool can call each one by name.
+          </p>
+        </div>
+        <span className="settings-custom-agents-count muted" aria-live="polite">
+          {customAgents.length} loaded
+        </span>
+      </div>
+      {customAgents.length === 0 ? (
+        <p className="muted settings-custom-agents-empty">
+          Add <code>.opencode/agents/&lt;name&gt;.md</code>.
+        </p>
+      ) : (
+        <ul className="settings-custom-agents-list" aria-label="Loaded custom subagents">
+          {customAgents.map((agent) => (
+            <li
+              key={agent.name}
+              className="settings-custom-agent"
+              data-custom-agent={agent.name}
+            >
+              <div className="settings-custom-agent-head">
+                <code className="settings-custom-agent-name">{agent.name}</code>
+                <span className={`settings-custom-agent-scope is-${agent.scope}`}>
+                  {agent.scope === 'project' ? 'Project' : 'Global'}
+                </span>
+              </div>
+              <p className="settings-custom-agent-description">{agent.description}</p>
+              <div className="settings-custom-agent-meta muted">
+                <span>
+                  Model: {agent.model === null ? 'Automatic' : modelDisplayName(agent.model)}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>Tools: {agent.tools}</span>
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+      {notices.length > 0 && (
+        <ul className="settings-custom-agents-notices" aria-label="Custom subagent notices">
+          {notices.map((notice, index) => (
+            <li key={`${index}-${notice}`}>{notice}</li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
 export function ModelsPanel({
   models,
   preferences,
@@ -583,6 +665,8 @@ export function ModelsPanel({
   onSetTitleModel,
   onSetSubagentModel,
   onSetGeneralModel,
+  customAgents,
+  customAgentNotices,
 }: {
   models: readonly ModelDto[];
   preferences: UiPreferences;
@@ -617,6 +701,10 @@ export function ModelsPanel({
   onSetTitleModel: (model: string | null) => void;
   onSetSubagentModel: (model: string | null) => void;
   onSetGeneralModel: (model: string | null) => void;
+  /** T52: loaded custom subagent definitions (read-only list). */
+  customAgents: readonly CustomAgentSetting[];
+  /** T52: non-fatal loader notices (skipped/ignored definitions). */
+  customAgentNotices: readonly string[];
 }) {
   const [query, setQuery] = useState('');
   const hidden = preferences.hiddenModels;
@@ -711,6 +799,8 @@ export function ModelsPanel({
         idleHint="If the chosen model’s provider isn’t connected, General falls back to the chat model."
         onSelect={onSetGeneralModel}
       />
+
+      <CustomSubagentsCard customAgents={customAgents} notices={customAgentNotices} />
 
       <div className="settings-models-toolbar">
         <div className="settings-search-field">

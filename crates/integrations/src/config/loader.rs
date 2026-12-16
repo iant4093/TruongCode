@@ -5,6 +5,7 @@ use std::path::Path;
 
 use opencode_core::{AgentMode, ModelCatalog};
 
+use super::agents::{load_custom_agents, CustomAgentDefinition};
 use super::auth::AuthStore;
 use super::commands::{load_commands, CommandDefinition};
 use super::error::ConfigError;
@@ -34,6 +35,13 @@ pub struct LoadedConfig {
     /// Skills keyed by skill id (directory name); project entries override
     /// global entries with the same id.
     pub skills: BTreeMap<String, SkillDefinition>,
+    /// Custom subagent definitions keyed by agent name (`[a-z0-9][a-z0-9_-]{0,31}`);
+    /// project definitions override global definitions with the same name and
+    /// `agents/` wins over the `agent/` alias within a layer.
+    pub custom_agents: BTreeMap<String, CustomAgentDefinition>,
+    /// Non-fatal notices from custom-agent loading (skipped invalid/primary/
+    /// hidden/disabled definitions and ignored OpenCode fields).
+    pub custom_agent_notices: Vec<String>,
     /// Effective system prompt (project override > global override > bundled).
     pub system_prompt: SystemPrompt,
 }
@@ -103,6 +111,11 @@ impl LoadedConfig {
     pub fn skill(&self, id: &str) -> Option<&SkillDefinition> {
         self.skills.get(id)
     }
+
+    /// Look up one loaded custom subagent definition by name.
+    pub fn custom_agent(&self, name: &str) -> Option<&CustomAgentDefinition> {
+        self.custom_agents.get(name)
+    }
 }
 
 /// Loads the complete configuration bundle for one workspace.
@@ -144,6 +157,7 @@ impl ConfigLoader {
         let instructions = load_instructions_for(paths, working_dir.as_ref())?;
         let commands = load_commands(paths)?;
         let skills = load_skills(paths)?;
+        let custom_agents = load_custom_agents(paths)?;
         let system_prompt = load_system_prompt(paths)?;
         Ok(LoadedConfig {
             config,
@@ -152,6 +166,8 @@ impl ConfigLoader {
             instructions,
             commands,
             skills,
+            custom_agents: custom_agents.agents,
+            custom_agent_notices: custom_agents.notices,
             system_prompt,
         })
     }

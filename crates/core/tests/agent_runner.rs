@@ -860,6 +860,7 @@ fn harness(options: Options) -> Harness {
         title_model: None,
         subagent: None,
         general_subagent: None,
+        custom_subagents: Vec::new(),
     };
     let runner = AgentRunner::new(config);
 

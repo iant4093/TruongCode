@@ -978,8 +978,37 @@ export interface SettingsOverview {
    * unavailable.
    */
   general_model: string | null;
+  /**
+   * Loaded custom subagent definitions (T52), sorted by name, from the global
+   * `agents/` dir and the workspace `.opencode/agents/` dir (project overrides
+   * global). Read-only: the prompt body never leaves the backend.
+   */
+  custom_agents: CustomAgentSetting[];
+  /**
+   * Non-fatal custom-agent loader notices (skipped invalid/primary/hidden/
+   * disabled definitions and ignored OpenCode fields).
+   */
+  custom_agent_notices: string[];
   permissions: PermissionSetting[];
   mcp_servers: McpServerSetting[];
+}
+
+/**
+ * One loaded custom subagent definition (T52) for the read-only Custom
+ * subagents list under Settings → Models. `model` is the configured override
+ * (`null` = Automatic, the chat model); `tools` is a compact policy summary.
+ */
+export interface CustomAgentSetting {
+  /** Agent name (filename stem), used as `subagent { agent: "<name>" }`. */
+  name: string;
+  /** One-line description (frontmatter `description` or first prompt line). */
+  description: string;
+  /** Which layer the effective definition came from: `global` or `project`. */
+  scope: string;
+  /** Configured model override, or `null` for Automatic. */
+  model: string | null;
+  /** Compact tool policy summary, e.g. `Only: read, glob, grep`. */
+  tools: string;
 }
 
 /**
