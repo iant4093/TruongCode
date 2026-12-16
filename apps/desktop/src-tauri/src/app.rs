@@ -61,8 +61,9 @@ use opencode_integrations::config::{
     CustomAgentToolPolicy, CustomCommandInput,
 };
 use opencode_integrations::mcp::{
-    McpAuthState, McpAuthStatus, McpManager, McpOAuthFlow, McpPromptRole, McpServerConfig,
-    McpServerOutcome, McpTransport, OAuthBrowserOpener, OAuthTokenStore,
+    revoke_stored_tokens, McpAuthState, McpAuthStatus, McpCatalogChangeKind, McpManager,
+    McpOAuthFlow, McpPromptRole, McpServerConfig, McpServerOutcome, McpTransport,
+    OAuthBrowserOpener, OAuthTokenStore, RevocationOutcome, REVOCATION_TIMEOUT,
 };
 use opencode_storage::history::HistoryError;
 use opencode_storage::repository::{NewSession, SessionRecord, SqliteRepository};
@@ -91,6 +92,7 @@ use crate::dto::{
 };
 use crate::export_file::write_session_export_file;
 use crate::mcp_auth::{McpAuthChangedEvent, McpAuthEventSink};
+use crate::mcp_auth::{McpCatalogChangedEvent, McpCatalogEventKind};
 use crate::mcp_import::{
     build_mcp_import_preview, imported_server_to_input, select_import_servers,
 };
@@ -846,7 +848,7 @@ impl AppRuntime {
             })
             .into_iter()
             .collect();
-        Self {
+        let app = Self {
             options,
             sink,
             inner: Arc::new(Mutex::new(inner)),
@@ -858,7 +860,14 @@ impl AppRuntime {
             agents_dirty: AtomicBool::new(false),
             shared_repository: std::sync::Mutex::new(initial_repository),
             shared_snapshots: std::sync::Mutex::new(initial_snapshots),
+        };
+        // T87: the startup runtime is the first displayed runtime; watch its MCP manager for
+        // live catalog changes too (later display runtimes go through adopt_display_runtime).
+        let startup_runtime = app.inner.lock().await.runtime.clone();
+        if let Some(runtime) = startup_runtime {
+            app.watch_mcp_catalog(&runtime);
         }
+        app
     }
 
     /// T70: clone the process-wide shared SQLite repository for a new runtime
@@ -1866,7 +1875,7 @@ impl AppRuntime {
                 return Err(error);
             }
         };
-        let (new_runtime, new_bridge) = self.adopt_runtime(built);
+        let (new_runtime, new_bridge) = self.adopt_display_runtime(built);
 
         // Phase 3: re-check, swap the display runtime/bridge, apply the target.
         let mut state = self.inner.lock().await;
@@ -1945,7 +1954,7 @@ impl AppRuntime {
                 session.model_id
             )
         })?;
-        let (new_runtime, new_bridge) = self.adopt_runtime(runtime);
+        let (new_runtime, new_bridge) = self.adopt_display_runtime(runtime);
         let mut state = self.inner.lock().await;
         if state.retired {
             drop(state);
@@ -2935,7 +2944,7 @@ impl AppRuntime {
                     return Err(format!("failed to apply the permission change: {error}"));
                 }
             };
-            let (new_runtime, new_bridge) = self.adopt_runtime(new_runtime);
+            let (new_runtime, new_bridge) = self.adopt_display_runtime(new_runtime);
             let (old_runtime, old_bridge) = {
                 let mut state = self.inner.lock().await;
                 if state.retired {
@@ -3107,7 +3116,7 @@ impl AppRuntime {
                         ));
                     }
                 };
-            let (new_runtime, new_bridge) = self.adopt_runtime(new_runtime);
+            let (new_runtime, new_bridge) = self.adopt_display_runtime(new_runtime);
             let (old_runtime, old_bridge) = {
                 let mut state = self.inner.lock().await;
                 if state.retired {
@@ -3322,7 +3331,7 @@ impl AppRuntime {
                     return Err(format!("failed to apply the {change_label}: {error}"));
                 }
             };
-            let (new_runtime, new_bridge) = self.adopt_runtime(new_runtime);
+            let (new_runtime, new_bridge) = self.adopt_display_runtime(new_runtime);
             let (old_runtime, old_bridge) = {
                 let mut state = self.inner.lock().await;
                 if state.retired {
@@ -3411,6 +3420,12 @@ impl AppRuntime {
     /// T67: clear every desktop-side sign-in artifact for `server`: bump the
     /// generation (so an in-flight browser flow cannot write tokens afterwards),
     /// drop pending/error/authorized overrides and delete the stored tokens.
+    ///
+    /// T87: before the local entry is deleted, attempt a best-effort RFC 7009
+    /// revocation at the stored `revocation_endpoint` (when the authorization
+    /// server advertised one). Sign-out never depends on revocation: a missing
+    /// endpoint, network failure, timeout or non-2xx answer is debug-logged and
+    /// the local `0600` entry is always removed.
     async fn forget_mcp_auth(&self, server: &str) {
         {
             let mut state = self.inner.lock().await;
@@ -3424,7 +3439,8 @@ impl AppRuntime {
             state.mcp_auth_overrides.remove(server);
         }
         if let Some(store) = OAuthTokenStore::default_store() {
-            if let Err(error) = store.remove_server(server) {
+            let (_, removed) = revoke_then_remove_tokens(&store, server).await;
+            if let Err(error) = removed {
                 tracing::warn!(
                     target: "truongcode::mcp_auth",
                     server = %server,
@@ -3751,6 +3767,9 @@ impl AppRuntime {
     /// Increments the sign-in generation (a pending browser flow can no longer
     /// write tokens), deletes the server's entry from the `0600` token file
     /// (access token, refresh token, DCR client registration and discovery),
+    /// first attempting a best-effort RFC 7009 revocation at the stored
+    /// revocation endpoint (T87; local deletion always happens even when
+    /// revocation is unavailable or fails),
     /// clears pending/error overrides, rebuilds the runtime so its tools
     /// disappear and the row flips to `needs_auth` (or `none` when the server
     /// does not require auth), and returns the refreshed overview. Busy turns
@@ -3789,7 +3808,8 @@ impl AppRuntime {
         let store = OAuthTokenStore::default_store().ok_or_else(|| {
             "Could not locate the TruongCode data directory for the OAuth token store.".to_owned()
         })?;
-        store.remove_server(&name).map_err(|error| {
+        let (_, removed) = revoke_then_remove_tokens(&store, &name).await;
+        removed.map_err(|error| {
             format!(
                 "Could not remove the OAuth tokens for MCP server `{name}`: {}",
                 error.message()
@@ -3839,7 +3859,7 @@ impl AppRuntime {
                     ));
                 }
             };
-            let (new_runtime, new_bridge) = self.adopt_runtime(new_runtime);
+            let (new_runtime, new_bridge) = self.adopt_display_runtime(new_runtime);
             let (old_runtime, old_bridge) = {
                 let mut state = self.inner.lock().await;
                 if state.retired {
@@ -4075,7 +4095,7 @@ impl AppRuntime {
                     requested.map_or("default", ReasoningEffort::as_str)
                 ));
             }
-            let (new_runtime, new_bridge) = self.adopt_runtime(new_runtime);
+            let (new_runtime, new_bridge) = self.adopt_display_runtime(new_runtime);
             let (old_runtime, old_bridge) = {
                 let mut state = self.inner.lock().await;
                 if state.retired {
@@ -4282,7 +4302,7 @@ impl AppRuntime {
                     tracing::warn!(%error, %model_id, "failed to resolve config paths for the selected model");
                 }
             }
-            let (new_runtime, new_bridge) = self.adopt_runtime(new_runtime);
+            let (new_runtime, new_bridge) = self.adopt_display_runtime(new_runtime);
             let (old_runtime, old_bridge) = {
                 let mut state = self.inner.lock().await;
                 if state.retired {
@@ -4846,7 +4866,7 @@ impl AppRuntime {
                 return Ok(false);
             }
         };
-        let (new_runtime, new_bridge) = self.adopt_runtime(built);
+        let (new_runtime, new_bridge) = self.adopt_display_runtime(built);
         let (old_runtime, old_bridge) = {
             let mut state = self.inner.lock().await;
             if state.retired || state.busy || state.transitioning || state.display_switching {
@@ -5542,7 +5562,7 @@ impl AppRuntime {
     /// caller must hold the transition flag (`begin_transition`) so display
     /// lifecycle commands cannot race the swap; background turns keep running.
     async fn install_runtime(&self, runtime: Runtime) -> Result<(), String> {
-        let (new_runtime, new_bridge) = self.adopt_runtime(runtime);
+        let (new_runtime, new_bridge) = self.adopt_display_runtime(runtime);
         let (old_runtime, old_bridge) = {
             let mut state = self.inner.lock().await;
             if state.retired {
@@ -5770,6 +5790,46 @@ impl AppRuntime {
         let receiver = runtime.events.subscribe();
         let bridge = spawn_event_bridge(receiver, Arc::clone(&self.sink));
         (Arc::new(runtime), bridge)
+    }
+
+    /// T87: adopt a runtime that becomes the **displayed** runtime and start
+    /// forwarding its live MCP catalog changes (`mcp-catalog-changed`) to the
+    /// main webview. Only the displayed runtime is watched: per-turn runtimes
+    /// have their own MCP connections, and the composer menu + Settings
+    /// overview read the displayed runtime's manager.
+    fn adopt_display_runtime(&self, runtime: Runtime) -> (Arc<Runtime>, BridgeHandle) {
+        let (runtime, bridge) = self.adopt_runtime(runtime);
+        self.watch_mcp_catalog(&runtime);
+        (runtime, bridge)
+    }
+
+    /// T87: forward the displayed runtime's applied catalog changes (tool /
+    /// prompt / resource cache refreshes, `resources/updated`, subscription
+    /// changes) as `mcp-catalog-changed` events. The frontend refreshes the
+    /// composer menu and (when Settings is open) the MCP overview; no toast is
+    /// shown. The task ends when the runtime's manager is dropped or shutdown.
+    fn watch_mcp_catalog(&self, runtime: &Arc<Runtime>) {
+        let Some(sink) = self.mcp_auth_sink.clone() else {
+            return;
+        };
+        let mut changes = runtime.mcp.subscribe_changes();
+        tokio::spawn(async move {
+            loop {
+                match changes.recv().await {
+                    Ok(change) => {
+                        let event = McpCatalogChangedEvent {
+                            server: change.server,
+                            change: catalog_event_kind(change.kind),
+                            generation: change.generation,
+                            uri: change.uri,
+                        };
+                        sink.catalog_changed(&event);
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
     }
 
     /// Clone the active runtime or return the stored clean error.
@@ -6226,6 +6286,57 @@ fn models(runtime: &Runtime) -> Vec<ModelDto> {
         .iter()
         .map(ModelDto::from)
         .collect()
+}
+
+/// T87: map the manager's live catalog change kind onto the wire event enum.
+fn catalog_event_kind(kind: McpCatalogChangeKind) -> McpCatalogEventKind {
+    match kind {
+        McpCatalogChangeKind::Tools => McpCatalogEventKind::Tools,
+        McpCatalogChangeKind::Prompts => McpCatalogEventKind::Prompts,
+        McpCatalogChangeKind::Resources => McpCatalogEventKind::Resources,
+        McpCatalogChangeKind::ResourceUpdated => McpCatalogEventKind::ResourceUpdated,
+        McpCatalogChangeKind::Subscriptions => McpCatalogEventKind::Subscriptions,
+    }
+}
+
+/// T87: best-effort RFC 7009 revocation followed by unconditional local deletion.
+///
+/// Reads the stored entry (tokens + discovered revocation endpoint + client), sends one bounded
+/// revocation request when an endpoint is stored, then always removes the local entry. The
+/// returned outcome is secret-free; a failed/absent revocation never blocks or fails sign-out.
+async fn revoke_then_remove_tokens(
+    store: &OAuthTokenStore,
+    server: &str,
+) -> (
+    RevocationOutcome,
+    Result<bool, opencode_integrations::mcp::OAuthError>,
+) {
+    let stored = match store.read_server(server) {
+        Ok(stored) => stored,
+        Err(error) => {
+            tracing::warn!(
+                target: "truongcode::mcp_auth",
+                server = %server,
+                error = %error.message(),
+                "could not read the stored OAuth entry before revocation; deleting local tokens"
+            );
+            None
+        }
+    };
+    let outcome = match &stored {
+        Some(auth) => revoke_stored_tokens(server, auth, REVOCATION_TIMEOUT).await,
+        None => RevocationOutcome::local_only(),
+    };
+    if outcome.attempted && !outcome.revoked {
+        tracing::debug!(
+            target: "truongcode::mcp_auth",
+            server = %server,
+            detail = outcome.message.as_deref().unwrap_or("revocation was not accepted"),
+            "MCP OAuth token revocation did not succeed; deleting local tokens anyway"
+        );
+    }
+    let removed = store.remove_server(server);
+    (outcome, removed)
 }
 
 /// Non-fatal MCP startup outcomes surfaced to the UI as warnings.

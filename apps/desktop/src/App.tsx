@@ -68,6 +68,7 @@ import {
   listenAgentEvents,
   listenBrowserShowPanel,
   listenMcpAuthChanged,
+  listenMcpCatalogChanged,
   listenQuestionEvents,
   listenUpdateProgress,
   loadSession,
@@ -123,6 +124,7 @@ import {
   type HomeSession,
   type McpAuthChangedEvent,
   type McpAuthState,
+  type McpCatalogChangedEvent,
   type McpServerInput,
   type MessageDto,
   type OpenInEditor,
@@ -1377,6 +1379,7 @@ export function App() {
     handleQuestionAsked,
     handleQuestionResolved,
     handleMcpAuthEvent,
+    handleMcpCatalogEvent,
     handleWindowFocus,
     handleUpdateProgress,
     handleKeydown,
@@ -3292,6 +3295,19 @@ export function App() {
       pushToast('error', event.auth_message ?? `MCP sign-in failed for ${event.server}.`);
       void refreshSettingsOverview();
     } else if (event.auth === 'pending') {
+      void refreshSettingsOverview();
+    }
+  }
+
+  // --- T87: live MCP catalog changes ----------------------------------------
+  // A connected server's notifications/tools|prompts|resources/list_changed or
+  // resources/updated was applied by the host. Refresh the composer menu so new
+  // /server:prompt commands appear, and the Settings overview (MCP counts) when
+  // Settings is open. Quiet: no toast, no runtime restart, and running turns
+  // are untouched (the next turn reads the refreshed catalogs).
+  function handleMcpCatalogEvent(_event: McpCatalogChangedEvent): void {
+    void refreshComposerMenu(true);
+    if (ref.current.view === 'settings') {
       void refreshSettingsOverview();
     }
   }
@@ -10375,6 +10391,7 @@ export function App() {
     handleQuestionAsked,
     handleQuestionResolved,
     handleMcpAuthEvent,
+    handleMcpCatalogEvent,
     handleWindowFocus,
     handleUpdateProgress,
     handleKeydown,
@@ -10391,6 +10408,7 @@ export function App() {
     let unlistenBrowserPanel: (() => void) | null = null;
     let unlistenQuestions: (() => void) | null = null;
     let unlistenMcpAuth: (() => void) | null = null;
+    let unlistenMcpCatalog: (() => void) | null = null;
 
     reducedMotionRef.current = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
@@ -10495,6 +10513,19 @@ export function App() {
       })
       .catch(() => undefined);
 
+    // T87: live MCP catalog changes (list_changed refetches, resources/updated,
+    // subscription changes). Registered before `loadInitial` like the auth
+    // listener so a fast notification cannot be missed.
+    void listenMcpCatalogChanged((payload) => actionsRef.current.handleMcpCatalogEvent(payload))
+      .then((stop) => {
+        if (disposed) {
+          stop();
+        } else {
+          unlistenMcpCatalog = stop;
+        }
+      })
+      .catch(() => undefined);
+
     void (async () => {
       try {
         // Subscribe before the first command so no runtime event can be missed.
@@ -10528,6 +10559,7 @@ export function App() {
       unlistenBrowserPanel?.();
       unlistenQuestions?.();
       unlistenMcpAuth?.();
+      unlistenMcpCatalog?.();
       // Deliver the last buffered deltas before the shell unmounts, then stop.
       deltaCoalescerRef.current?.dispose();
       deltaCoalescerRef.current = null;

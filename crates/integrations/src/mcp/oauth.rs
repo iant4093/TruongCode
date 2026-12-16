@@ -78,6 +78,8 @@ pub const DEFAULT_OAUTH_TIMEOUT: Duration = Duration::from_secs(300);
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 /// Timeout for token/registration HTTP requests.
 const TOKEN_TIMEOUT: Duration = Duration::from_secs(15);
+/// Default timeout for the best-effort RFC 7009 revocation POST on sign-out (T87).
+pub const REVOCATION_TIMEOUT: Duration = Duration::from_secs(3);
 /// Hard cap on any OAuth HTTP response body (metadata, registration, tokens).
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 /// Refresh a token this close to expiry (or when it is already expired).
@@ -2182,6 +2184,168 @@ async fn post_token_request(
         )
     })?;
     Ok(parsed)
+}
+
+/// Outcome of a best-effort RFC 7009 token revocation (T87).
+///
+/// Never contains a token, authorization code or client secret.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RevocationOutcome {
+    /// True when the stored server advertised a `revocation_endpoint` and a request was sent.
+    pub attempted: bool,
+    /// True when the authorization server accepted the revocation (a 2xx answer).
+    pub revoked: bool,
+    /// Clean, secret-free detail for logs (never a token or response body).
+    pub message: Option<String>,
+}
+
+impl RevocationOutcome {
+    /// No revocation endpoint was advertised (or there was nothing to revoke): sign-out is
+    /// local-only and no request was attempted.
+    pub fn local_only() -> Self {
+        Self {
+            attempted: false,
+            revoked: false,
+            message: None,
+        }
+    }
+}
+
+/// Best-effort RFC 7009 token revocation for one stored server entry (T87).
+///
+/// Uses the authorization server's stored `revocation_endpoint` (discovered and persisted during
+/// sign-in) and the stored OAuth client authentication method (`none`, `client_secret_post` or
+/// `client_secret_basic`, the same method the token endpoint uses). The request is a
+/// `application/x-www-form-urlencoded` POST with `token=<refresh_token>` and
+/// `token_type_hint=refresh_token`, or the access token with
+/// `token_type_hint=access_token` when no refresh token was issued. One attempt under `timeout`,
+/// no redirects, no retries. The token, client secret and response body are never logged, echoed
+/// or returned: the outcome carries only booleans and a clean message. A missing endpoint,
+/// unsafe endpoint URL, network error, timeout or non-2xx answer is reported in the outcome;
+/// the caller still deletes local tokens (sign-out must succeed regardless).
+pub async fn revoke_stored_tokens(
+    server: &str,
+    auth: &StoredServerAuth,
+    timeout: Duration,
+) -> RevocationOutcome {
+    let Some(endpoint) = auth
+        .discovery
+        .as_ref()
+        .and_then(|discovery| discovery.revocation_endpoint.as_deref())
+    else {
+        return RevocationOutcome::local_only();
+    };
+    let endpoint_url = match validate_endpoint_url(endpoint, "revocation_endpoint") {
+        Ok(url) => url,
+        Err(_) => {
+            return RevocationOutcome {
+                attempted: false,
+                revoked: false,
+                message: Some(format!(
+                    "the revocation endpoint for MCP server `{server}` is not a safe URL; skipped"
+                )),
+            };
+        }
+    };
+    let (token, hint) = match auth
+        .tokens
+        .refresh_token
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    {
+        Some(refresh) => (refresh, "refresh_token"),
+        None => (auth.tokens.access_token.as_str(), "access_token"),
+    };
+    if token.is_empty() {
+        return RevocationOutcome {
+            attempted: false,
+            revoked: false,
+            message: Some(format!(
+                "no stored token to revoke for MCP server `{server}`"
+            )),
+        };
+    }
+    let mut pairs: Vec<(&'static str, String)> = vec![
+        ("token", token.to_owned()),
+        ("token_type_hint", hint.to_owned()),
+    ];
+    let mut headers = HeaderMap::new();
+    headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/x-www-form-urlencoded"),
+    );
+    if let Some(client) = auth.client.as_ref() {
+        match apply_client_auth(pairs, client, &mut headers) {
+            Ok(with_auth) => pairs = with_auth,
+            Err(error) => {
+                return RevocationOutcome {
+                    attempted: false,
+                    revoked: false,
+                    message: Some(format!(
+                        "could not authenticate the token revocation request for MCP server `{server}`: {}",
+                        error.message()
+                    )),
+                };
+            }
+        }
+    }
+    let encoded = encode_pairs(&pairs);
+    let http = match reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(concat!("opencode-rs/", env!("CARGO_PKG_VERSION")))
+        .build()
+    {
+        Ok(client) => client,
+        Err(_) => {
+            return RevocationOutcome {
+                attempted: false,
+                revoked: false,
+                message: Some(format!(
+                    "could not prepare the token revocation request for MCP server `{server}`"
+                )),
+            };
+        }
+    };
+    let request = http.post(endpoint_url).headers(headers).body(encoded);
+    match tokio::time::timeout(timeout, request.send()).await {
+        Err(_) => RevocationOutcome {
+            attempted: true,
+            revoked: false,
+            message: Some(format!(
+                "the token revocation request for MCP server `{server}` timed out"
+            )),
+        },
+        Ok(Err(error)) => RevocationOutcome {
+            attempted: true,
+            revoked: false,
+            message: Some(format!(
+                "the token revocation request for MCP server `{server}` failed: {}",
+                error.without_url()
+            )),
+        },
+        Ok(Ok(response)) => {
+            let status = response.status();
+            // Drain the body so the connection can be reused; never log or return it.
+            let _ = response.bytes().await;
+            if status.is_success() {
+                RevocationOutcome {
+                    attempted: true,
+                    revoked: true,
+                    message: None,
+                }
+            } else {
+                RevocationOutcome {
+                    attempted: true,
+                    revoked: false,
+                    message: Some(format!(
+                        "the authorization server answered HTTP {} to the token revocation request for MCP server `{server}`",
+                        status.as_u16()
+                    )),
+                }
+            }
+        }
+    }
 }
 
 /// Exchange an authorization code + PKCE verifier for tokens.

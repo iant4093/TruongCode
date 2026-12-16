@@ -8,7 +8,9 @@
 
 mod support;
 
+use std::collections::BTreeSet;
 use std::io::{BufRead as _, Write as _};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -47,6 +49,11 @@ fn run_mock_stdio_server(mode: &str) {
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
+    // T87: in `live` mode the catalog starts with one tool/prompt/resource; the first
+    // `tools/call` makes the server push the three `list_changed` notifications and serve the
+    // grown lists afterwards.
+    let live = mode == "live";
+    let mut changed = false;
     for line in stdin.lock().lines() {
         let Ok(line) = line else {
             break;
@@ -63,9 +70,25 @@ fn run_mock_stdio_server(mode: &str) {
             continue;
         };
         let params = message.get("params").cloned().unwrap_or(Value::Null);
-        let response = mock_response(mode, method, &id, &params);
+        let response = if live {
+            live_mock_response(method, &id, changed)
+        } else {
+            mock_response(mode, method, &id, &params)
+        };
         let _ = writeln!(out, "{response}");
         let _ = out.flush();
+        if live && method == "tools/call" && !changed {
+            changed = true;
+            for notification in [
+                "notifications/tools/list_changed",
+                "notifications/prompts/list_changed",
+                "notifications/resources/list_changed",
+            ] {
+                let message = json!({ "jsonrpc": "2.0", "method": notification });
+                let _ = writeln!(out, "{message}");
+            }
+            let _ = out.flush();
+        }
     }
 }
 
@@ -143,6 +166,77 @@ fn mock_response(mode: &str, method: &str, id: &Value, params: &Value) -> Value 
         ),
         "resources/templates/list" if extras => rpc_result(id, json!({ "resourceTemplates": [] })),
         "resources/read" if extras => rpc_result(
+            id,
+            json!({ "contents": [{ "uri": "file:///demo.txt", "mimeType": "text/plain", "text": "demo resource body" }] }),
+        ),
+        other => rpc_error(id, -32601, &format!("unknown method: {other}")),
+    }
+}
+
+/// T87 `live` mock: after the first `tools/call` the catalogs grow (`pong` tool, `summary`
+/// prompt, `file:///live.txt` resource) and the server pushes `notifications/*/list_changed`.
+fn live_mock_response(method: &str, id: &Value, changed: bool) -> Value {
+    match method {
+        "initialize" => rpc_result(
+            id,
+            json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": { "tools": {}, "prompts": {}, "resources": {} },
+                "serverInfo": { "name": "tui-live-mock", "version": "0.1.0" },
+                "instructions": MCP_INSTRUCTION,
+            }),
+        ),
+        "tools/list" => {
+            let mut tools = vec![json!({
+                "name": "ping",
+                "description": "Ping the demo MCP server.",
+                "inputSchema": { "type": "object", "properties": {} }
+            })];
+            if changed {
+                tools.push(json!({
+                    "name": "pong",
+                    "description": "Tool added after notifications/tools/list_changed.",
+                    "inputSchema": { "type": "object", "properties": {} }
+                }));
+            }
+            rpc_result(id, json!({ "tools": tools }))
+        }
+        "tools/call" => rpc_result(
+            id,
+            json!({ "content": [{ "type": "text", "text": "pong" }], "isError": false }),
+        ),
+        "prompts/list" => {
+            let mut prompts = vec![json!({
+                "name": "review",
+                "description": "Review a topic with the demo server",
+                "arguments": [{ "name": "topic", "required": true }]
+            })];
+            if changed {
+                prompts.push(json!({
+                    "name": "summary",
+                    "description": "Prompt added after notifications/prompts/list_changed.",
+                    "arguments": []
+                }));
+            }
+            rpc_result(id, json!({ "prompts": prompts }))
+        }
+        "resources/list" => {
+            let mut resources = vec![json!({
+                "uri": "file:///demo.txt",
+                "name": "demo",
+                "mimeType": "text/plain"
+            })];
+            if changed {
+                resources.push(json!({
+                    "uri": "file:///live.txt",
+                    "name": "live",
+                    "mimeType": "text/plain"
+                }));
+            }
+            rpc_result(id, json!({ "resources": resources }))
+        }
+        "resources/templates/list" => rpc_result(id, json!({ "resourceTemplates": [] })),
+        "resources/read" => rpc_result(
             id,
             json!({ "contents": [{ "uri": "file:///demo.txt", "mimeType": "text/plain", "text": "demo resource body" }] }),
         ),
@@ -533,6 +627,13 @@ async fn plan_runner_keeps_read_only_mcp_resource_tools_and_instructions() {
         !sent_tools.iter().any(|name| name == "demo_ping"),
         "Plan must not expose non-read-only MCP tools: {sent_tools:?}"
     );
+    // T87: subscription tools mutate server-side state, so Plan/Explore must not see them.
+    assert!(
+        !sent_tools
+            .iter()
+            .any(|name| name == "subscribe_mcp_resource" || name == "unsubscribe_mcp_resource"),
+        "Plan must not expose mutating MCP subscription tools: {sent_tools:?}"
+    );
     let system = system_text(&body);
     assert!(system.contains("## MCP server: demo"));
     assert!(system.contains(MCP_INSTRUCTION));
@@ -685,5 +786,125 @@ async fn no_instructions_means_no_mcp_section_and_tools_only_server_still_connec
     let system = system_text(&requests[0].json());
     assert!(!system.contains("## MCP server:"));
     assert!(system.trim_end().ends_with(AGENTS_MARKER));
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_list_changed_during_a_turn_refreshes_the_next_turn_tools_prompts_and_resources() {
+    // Turn 1 calls `demo_ping`; the mock answers and then pushes tools/prompts/resources
+    // list_changed. Turn 2 must see the refreshed catalog without rebuilding the runtime.
+    let mut lines = vec![
+        tool_use_turn("toolu_live_ping", "demo_ping", &json!({})),
+        text_turn("first turn done"),
+        text_turn("second turn done"),
+    ];
+    lines.extend(filler_turns());
+    let harness = harness("live", AgentMode::Build, lines).await;
+    let runtime = &harness.runtime;
+    assert_eq!(runtime.mcp_outcomes.len(), 1);
+    assert!(
+        runtime.mcp_outcomes[0].is_connected(),
+        "live MCP server should connect: {:?}",
+        runtime.mcp_outcomes
+    );
+    assert_eq!(runtime.mcp.catalog_generation(), 0);
+    let initial_tools: BTreeSet<String> = runtime
+        .live_tools()
+        .iter()
+        .map(|tool| tool.name().to_owned())
+        .collect();
+    assert!(initial_tools.contains("demo_ping"));
+    assert!(!initial_tools.contains("demo_pong"));
+    assert_eq!(runtime.mcp.prompts().len(), 1);
+    assert_eq!(runtime.mcp.cached_resources(Some("demo")).len(), 1);
+
+    let session = runtime.create_session().expect("create session");
+    let outcome = runtime
+        .runner_for(&session)
+        .run_turn("Use the ping tool.")
+        .await
+        .expect("first turn");
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+
+    // Wait for the three list_changed refreshes to be applied (tools, prompts, resources).
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while runtime.mcp.catalog_generation() < 3 {
+        assert!(
+            Instant::now() < deadline,
+            "catalog refresh did not complete; generation {}",
+            runtime.mcp.catalog_generation()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let live_tools: BTreeSet<String> = runtime
+        .live_tools()
+        .iter()
+        .map(|tool| tool.name().to_owned())
+        .collect();
+    assert!(
+        live_tools.contains("demo_ping") && live_tools.contains("demo_pong"),
+        "the live tool set must include the refreshed tool: {live_tools:?}"
+    );
+    assert!(live_tools.contains("list_mcp_resources"));
+    assert!(live_tools.contains("read_mcp_resource"));
+    assert!(live_tools.contains("subscribe_mcp_resource"));
+    assert!(live_tools.contains("unsubscribe_mcp_resource"));
+    // The startup snapshot field is deliberately not mutated; runner_for reads the live set.
+    let startup_tools: BTreeSet<String> = runtime
+        .tools
+        .iter()
+        .map(|tool| tool.name().to_owned())
+        .collect();
+    assert!(!startup_tools.contains("demo_pong"));
+    let prompt_names: Vec<String> = runtime
+        .mcp
+        .prompts()
+        .into_iter()
+        .map(|prompt| prompt.name)
+        .collect();
+    assert_eq!(
+        prompt_names,
+        vec!["review".to_owned(), "summary".to_owned()]
+    );
+    assert_eq!(runtime.mcp.cached_resources(Some("demo")).len(), 2);
+
+    // Next turn's provider request carries the refreshed tools; the running turn kept the old
+    // list (its post-tool request still lacks `demo_pong`).
+    let outcome = runtime
+        .runner_for(&session)
+        .run_turn("Now use the new tool.")
+        .await
+        .expect("second turn");
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+    let turn_requests: Vec<_> = harness
+        .mock
+        .recorded_requests()
+        .into_iter()
+        .filter(|request| {
+            request
+                .json()
+                .get("tools")
+                .and_then(Value::as_array)
+                .is_some_and(|tools| !tools.is_empty())
+        })
+        .collect();
+    assert!(
+        turn_requests.len() >= 3,
+        "expected two requests in turn 1 (tool call + result) and one in turn 2: {}",
+        turn_requests.len()
+    );
+    let first_tools = request_tool_names(&turn_requests[0].json());
+    assert!(first_tools.iter().any(|name| name == "demo_ping"));
+    assert!(!first_tools.iter().any(|name| name == "demo_pong"));
+    let in_turn_tools = request_tool_names(&turn_requests[1].json());
+    assert!(
+        !in_turn_tools.iter().any(|name| name == "demo_pong"),
+        "the running turn keeps the tool list it started with: {in_turn_tools:?}"
+    );
+    let next_turn_tools = request_tool_names(&turn_requests[turn_requests.len() - 1].json());
+    assert!(
+        next_turn_tools.iter().any(|name| name == "demo_pong"),
+        "next turn lacks the refreshed tool: {next_turn_tools:?}"
+    );
     harness.shutdown().await;
 }

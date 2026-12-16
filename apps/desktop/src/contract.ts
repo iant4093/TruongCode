@@ -26,6 +26,14 @@ export const UPDATE_PROGRESS_EVENT_NAME = 'desktop-update-progress';
  */
 export const MCP_AUTH_CHANGED_EVENT_NAME = 'mcp-auth-changed';
 
+/**
+ * T87: Tauri event emitted (main webview only) when a connected MCP server's
+ * catalog changes: a `notifications/…/list_changed` refresh was applied, a
+ * `resources/updated` notification arrived, or a resource subscription changed.
+ * Secret-free: server name, change kind, generation and optionally the URI.
+ */
+export const MCP_CATALOG_CHANGED_EVENT_NAME = 'mcp-catalog-changed';
+
 // ---------------------------------------------------------------------------
 // Core serde values (snake_case, matching `opencode-core`)
 // ---------------------------------------------------------------------------
@@ -1240,6 +1248,26 @@ export interface McpAuthChangedEvent extends McpAuthStatus {
   server: string;
 }
 
+/** T87: what changed on an MCP server's live catalog. */
+export type McpCatalogChangeKind =
+  | 'tools'
+  | 'prompts'
+  | 'resources'
+  | 'resource_updated'
+  | 'subscriptions';
+
+/** T87: payload of the `mcp-catalog-changed` event (secret-free). */
+export interface McpCatalogChangedEvent {
+  /** Configured MCP server name. */
+  server: string;
+  /** What changed on that server. */
+  change: McpCatalogChangeKind;
+  /** Monotonic manager generation after the change was applied. */
+  generation: number;
+  /** Resource URI for `resource_updated` / subscription changes. */
+  uri?: string;
+}
+
 /** One key/value row in the MCP add/edit form. */
 export interface McpKeyValueInput {
   key: string;
@@ -1681,6 +1709,19 @@ export function listenMcpAuthChanged(
   handler: (event: McpAuthChangedEvent) => void,
 ): Promise<UnlistenFn> {
   return listen<McpAuthChangedEvent>(MCP_AUTH_CHANGED_EVENT_NAME, (event) => handler(event.payload));
+}
+
+/**
+ * T87: subscribe to `mcp-catalog-changed` events (main webview only). Returns
+ * the unlisten function. The payload is secret-free (`{server, change,
+ * generation, uri?}`); the UI refreshes the composer menu and MCP overview.
+ */
+export function listenMcpCatalogChanged(
+  handler: (event: McpCatalogChangedEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<McpCatalogChangedEvent>(MCP_CATALOG_CHANGED_EVENT_NAME, (event) =>
+    handler(event.payload),
+  );
 }
 
 // ---------------------------------------------------------------------------
