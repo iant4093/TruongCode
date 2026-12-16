@@ -6203,8 +6203,7 @@ export function App() {
     <div
       className={`workspace-body${state.inspectorOpen ? ' with-inspector' : ''}${
         state.filesOpen ? ' with-files' : ''
-        state.reviewOpen ? ' with-review' : ''
-      }`}
+      }${state.reviewOpen ? ' with-review' : ''}`}
     >
       <div className="content-viewport workbench-viewport">
         <div className={`workbench-shell${emptyThread ? ' is-empty' : ''}`}>
