@@ -44,7 +44,12 @@ import {
   type TurnView,
 } from './ledger';
 import { permissionActionLabel, permissionDecisionLabel } from './permission';
-import { sessionTitle, sortSessionsNewestFirst, upsertSession } from './sessions';
+import {
+  sessionSubtreeIds,
+  sessionTitle,
+  sortSessionsNewestFirst,
+  upsertSession,
+} from './sessions';
 
 /** Everything the workbench renders for the active workspace. */
 export interface WorkbenchState {
@@ -57,6 +62,12 @@ export interface WorkbenchState {
   reasoningVariants: ReasoningVariant[];
   busy: boolean;
   cancelling: boolean;
+  /**
+   * T56: session whose turn is currently running, or null when idle. May be a
+   * different session than `activeSessionId` while the user views another
+   * thread and the turn keeps running in the background.
+   */
+  runningSessionId: string | null;
   activeSessionId: string | null;
   activeSession: SessionDto | null;
   sessions: SessionDto[];
@@ -89,6 +100,7 @@ export function initialState(): WorkbenchState {
     reasoningVariants: [],
     busy: false,
     cancelling: false,
+    runningSessionId: null,
     activeSessionId: null,
     activeSession: null,
     sessions: [],
@@ -552,8 +564,14 @@ export function adoptSentSession(
   sessionId: string,
   now: number = Date.now(),
 ): WorkbenchState {
+  // T56: the accepted prompt now owns the one running turn. Only mark the
+  // running identity while the optimistic turn is still live (a super-fast
+  // turn_finished may already have settled it before the IPC reply landed).
+  const runningSessionId = state.busy ? sessionId : state.runningSessionId;
   if (state.activeSessionId !== null) {
-    return state;
+    return state.runningSessionId === runningSessionId
+      ? state
+      : { ...state, runningSessionId };
   }
   const existing = state.sessions.find((session) => session.id === sessionId) ?? null;
   const created_at = existing?.created_at ?? now;
@@ -568,6 +586,7 @@ export function adoptSentSession(
   };
   return {
     ...state,
+    runningSessionId,
     activeSessionId: sessionId,
     activeSession,
     sessions: upsertSession(state.sessions, activeSession),
@@ -600,6 +619,14 @@ export function stateFromSnapshot(
   const fresh = options.fresh === true || previous === undefined;
   const previousTools = previous && !fresh ? collectToolExtras(previous.turns) : undefined;
   let turns = buildTurnsFromMessages(snapshot.messages, previousTools);
+  // T56: only the running session's own transcript streams. A workspace
+  // snapshot can report `busy` while another session is displayed; the viewed
+  // transcript must stay settled and idle in that case.
+  const runningSessionId = snapshot.running_session_id ?? null;
+  const viewingRunning =
+    runningSessionId !== null
+      ? runningSessionId === (snapshot.session?.id ?? null)
+      : snapshot.busy;
 
   if (previous && !fresh) {
     turns = turns.map((turn, index) => {
@@ -617,7 +644,7 @@ export function stateFromSnapshot(
   }
 
   let streamingTurnId: string | null = null;
-  if (snapshot.busy && turns.length > 0) {
+  if (viewingRunning && turns.length > 0) {
     const lastIndex = turns.length - 1;
     const previousTurn = previous && !fresh ? previous.turns[lastIndex] : undefined;
     const wasStreaming = !previous || fresh || previousTurn?.status === 'streaming';
@@ -646,6 +673,7 @@ export function stateFromSnapshot(
     reasoningVariants: snapshot.reasoning_variants ?? [],
     busy: snapshot.busy,
     cancelling: false,
+    runningSessionId,
     activeSessionId: snapshot.session?.id ?? null,
     activeSession,
     sessions,
@@ -670,12 +698,31 @@ export function stateFromSnapshot(
 /**
  * Hydrate from `load_session` / `new_session`: replaces the transcript,
  * session, effective mode and model, and closes every overlay/selection.
+ *
+ * T56: `busy` and `running_session_id` come from the returned `SessionDetail`
+ * so returning to the running session mid-turn keeps the busy composer,
+ * Stop/Steer controls and a streaming target for the last persisted turn.
+ * When a *different* session is shown while a turn keeps running, its
+ * transcript is not marked streaming and the global busy/running identity is
+ * preserved for the tabs, sidebar and the "turn is running elsewhere" notice.
  */
 export function stateFromSessionDetail(
   state: WorkbenchState,
   detail: SessionDetail,
 ): WorkbenchState {
   const session = detail.session;
+  const busy = detail.busy === true;
+  const runningSessionId = detail.running_session_id ?? null;
+  const viewingRunning = busy && runningSessionId === session.id;
+  let turns = buildTurnsFromMessages(detail.messages);
+  let streamingTurnId: string | null = null;
+  if (viewingRunning && turns.length > 0) {
+    const lastIndex = turns.length - 1;
+    if (turns[lastIndex].status !== 'streaming') {
+      turns = [...turns.slice(0, lastIndex), { ...turns[lastIndex], status: 'streaming' }];
+    }
+    streamingTurnId = turns[lastIndex].id;
+  }
   return {
     ...state,
     activeSessionId: session.id,
@@ -685,16 +732,17 @@ export function stateFromSessionDetail(
     modelId: detail.model_id,
     reasoningEffort: detail.reasoning_effort ?? null,
     reasoningVariants: detail.reasoning_variants ?? [],
-    busy: false,
+    busy,
     cancelling: false,
-    turns: buildTurnsFromMessages(detail.messages),
+    runningSessionId,
+    turns,
     todos: [],
     diagnostics: {},
     permissions: [],
     alerts: [],
     ledgerNotices: [],
     selectedToolCallId: null,
-    streamingTurnId: null,
+    streamingTurnId,
     announcement: `Loaded ${sessionTitle(session)}.`,
   };
 }
@@ -789,7 +837,19 @@ function resolvePermission(
   const permissions = state.permissions.filter((queued) => queued.id !== event.request_id);
   let next: WorkbenchState = { ...state, permissions };
   const label = permissionDecisionLabel(event.decision);
-  if (request) {
+  // T56: a permission answered for the background running session must not
+  // write an inline notice into the transcript of a different viewed session.
+  // The request carries its session id; attach the notice when it belongs to
+  // the displayed session or one of its subagent children (or when none is
+  // displayed yet).
+  const viewedTree =
+    state.activeSessionId === null
+      ? []
+      : sessionSubtreeIds(state.sessions, state.activeSessionId);
+  const belongsToViewed =
+    request !== null &&
+    (state.activeSessionId === null || viewedTree.includes(request.session_id));
+  if (request && belongsToViewed) {
     const text = `${label} — ${permissionActionLabel(request.action)} · ${request.target}`;
     next = addNotice(next, activeTurnId(next), event.decision === 'deny' ? 'warning' : 'info', text);
   }
@@ -833,6 +893,7 @@ function applyTurnFinished(
     ...state,
     busy: false,
     cancelling: false,
+    runningSessionId: null,
     streamingTurnId: null,
     // A finished turn can no longer wait on a permission prompt; the engine
     // publishes `permission_resolved` before `turn_finished`, so anything left
@@ -869,6 +930,32 @@ function applyTurnFinished(
   // Screen readers still get a completion announcement; only the visible
   // transcript stays quiet for normal completed turns.
   return { ...next, announcement: notice?.text ?? 'Turn complete.' };
+}
+
+/**
+ * T56: a turn finished in a session that is **not** the displayed one.
+ *
+ * The viewed transcript, its selection and its notices are untouched (only
+ * the running identity and any stale permission prompts are cleared); the
+ * caller toasts the outcome and marks the finished session unread. The
+ * finished session's persisted messages remain in SQLite and are loaded in
+ * full when the user opens it.
+ */
+function applyBackgroundTurnFinished(
+  state: WorkbenchState,
+  event: Extract<AgentEvent, { type: 'turn_finished' }>,
+): WorkbenchState {
+  return {
+    ...state,
+    busy: false,
+    cancelling: false,
+    runningSessionId: null,
+    permissions: [],
+    announcement:
+      event.reason === 'completed'
+        ? 'Turn finished in another session.'
+        : 'Turn ended in another session.',
+  };
 }
 
 /**
@@ -950,6 +1037,18 @@ export function applyAgentEvent(
   }
 
   const sessionId = event.session_id;
+  // T56: a turn that finishes in the background (the running session is not
+  // the displayed one) settles the workspace's running state without touching
+  // the viewed transcript or jumping to another session.
+  if (
+    event.type === 'turn_finished' &&
+    state.activeSessionId !== null &&
+    state.runningSessionId !== null &&
+    state.runningSessionId === sessionId &&
+    state.runningSessionId !== state.activeSessionId
+  ) {
+    return applyBackgroundTurnFinished(state, event);
+  }
   if (!sessionMatches(state, sessionId)) {
     return state;
   }

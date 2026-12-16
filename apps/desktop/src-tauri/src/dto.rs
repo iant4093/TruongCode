@@ -467,6 +467,12 @@ pub struct WorkspaceSnapshot {
     pub reasoning_variants: Vec<ReasoningVariantDto>,
     /// `true` while a turn is running.
     pub busy: bool,
+    /// T56: session whose turn is currently running, or `None` when idle.
+    /// May differ from `session` when another session is being viewed while
+    /// the turn keeps running in the background (one running turn per
+    /// workspace; no concurrent turns).
+    #[serde(default)]
+    pub running_session_id: Option<Uuid>,
     /// Active session, or `None` before the first session exists.
     pub session: Option<SessionDto>,
     /// Sessions belonging to the active workspace, newest first.
@@ -498,6 +504,15 @@ pub struct SessionDetail {
     pub reasoning_effort: Option<ReasoningEffort>,
     /// Selectable reasoning variants for the effective model, `Default` first.
     pub reasoning_variants: Vec<ReasoningVariantDto>,
+    /// T56: `true` while a turn is running in this workspace (possibly in
+    /// another session than the one loaded here).
+    #[serde(default)]
+    pub busy: bool,
+    /// T56: session whose turn is currently running, if any. Lets the
+    /// frontend keep the running-tab indicator and the "turn is running in
+    /// another session" notice accurate after `load_session`.
+    #[serde(default)]
+    pub running_session_id: Option<Uuid>,
 }
 
 /// Result of `send_prompt`: the turn runs in the background and streams over
@@ -761,6 +776,7 @@ mod tests {
             reasoning_effort: Some(ReasoningEffort::High),
             reasoning_variants: variants.clone(),
             busy: false,
+            running_session_id: None,
             session: Some(session.clone()),
             sessions: vec![session],
             messages: Vec::new(),
@@ -775,6 +791,7 @@ mod tests {
             "reasoning_effort",
             "reasoning_variants",
             "busy",
+            "running_session_id",
             "session",
             "sessions",
             "messages",
@@ -784,6 +801,7 @@ mod tests {
             assert!(value.get(key).is_some(), "missing snapshot key `{key}`");
         }
         assert_eq!(value["reasoning_effort"], "high");
+        assert!(value["running_session_id"].is_null());
         assert_eq!(
             value["reasoning_variants"].as_array().map(Vec::len),
             Some(6)

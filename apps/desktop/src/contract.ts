@@ -367,6 +367,12 @@ export interface WorkspaceSnapshot {
   reasoning_variants: ReasoningVariant[];
   /** True while a turn is running. */
   busy: boolean;
+  /**
+   * T56: session whose turn is currently running, or null when idle. May
+   * differ from `session` while another session is displayed and the turn
+   * keeps running in the background (one running turn per workspace).
+   */
+  running_session_id: string | null;
   /** Active session, or null before the first session exists. */
   session: SessionDto | null;
   /** Top-level and child sessions belonging to the active workspace, newest first. */
@@ -391,6 +397,10 @@ export interface SessionDetail {
   reasoning_effort: ReasoningEffort | null;
   /** Selectable reasoning variants for the effective model, Default first. */
   reasoning_variants: ReasoningVariant[];
+  /** T56: true while a turn is running in this workspace (possibly in another session). */
+  busy: boolean;
+  /** T56: session whose turn is currently running, or null when idle. */
+  running_session_id: string | null;
 }
 
 /** Returned by `send_prompt`; the turn runs in the background and streams over `agent-event`. */

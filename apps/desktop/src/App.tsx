@@ -99,6 +99,7 @@ import {
   type HomeOverview,
   type HomeSession,
   type McpServerInput,
+  type MessageDto,
   type OpenInEditor,
   type PermissionDecision,
   type PermissionRequest,
@@ -422,6 +423,16 @@ import {
   streamingLabel,
   type WorkbenchState,
 } from './lib/workbench';
+import {
+  backgroundTurnNotice,
+  isBusySwitchRefusal,
+  isViewingOtherWhileRunning,
+  mergeLiveTurns,
+  overlayLiveSessionExtras,
+  runningElsewhereNotice,
+  runningSessionIdFor,
+  runningSessionLabel,
+} from './lib/backgroundSessions';
 import {
   DeltaCoalescer,
   applyDeltaBatch,
@@ -997,6 +1008,20 @@ export function App() {
   const deltaCoalescerRef = useRef<DeltaCoalescer | null>(null);
   /** Element focused before the model picker opened (restored on dismiss). */
   const modelPickerReturnFocusRef = useRef<HTMLElement | null>(null);
+  /**
+   * T56: live view of the running session captured when the user switches
+   * away from it. Live events for that session keep updating this cache while
+   * another session is displayed; returning merges it with the persisted
+   * transcript (no duplicate messages) so in-flight streaming and the final
+   * stop notice are not lost.
+   */
+  const hiddenRunningRef = useRef<{
+    sessionId: string;
+    workspacePath: string;
+    board: WorkbenchState;
+  } | null>(null);
+  /** T56: bounded retry when a background-finish resync races the turn task. */
+  const backgroundResyncTimerRef = useRef<number | null>(null);
 
   // Handlers registered once on mount read the latest closures through this
   // ref (same pattern as the template apps' store actions).
@@ -1176,6 +1201,28 @@ export function App() {
     }
   }
 
+  /**
+   * T56: resync after a turn finished in a background session. `turn_finished`
+   * is emitted just before the spawned turn task clears `busy`, so the first
+   * bootstrap can still report the finished session as running; retry once
+   * shortly after so the running indicator and the notice clear promptly.
+   */
+  async function resyncAfterBackgroundFinish(sessionId: string) {
+    await resync();
+    const cur = ref.current;
+    if (cur.phase !== 'ready' || runningSessionIdFor(cur.board) !== sessionId) return;
+    if (backgroundResyncTimerRef.current !== null) {
+      window.clearTimeout(backgroundResyncTimerRef.current);
+    }
+    backgroundResyncTimerRef.current = window.setTimeout(() => {
+      backgroundResyncTimerRef.current = null;
+      const now = ref.current;
+      if (now.phase === 'ready' && runningSessionIdFor(now.board) === sessionId) {
+        void resync();
+      }
+    }, 160);
+  }
+
   // --- Queued follow-ups orchestration (T23) -------------------------------
   function clearDrainTimer() {
     if (drainTimerRef.current !== null) {
@@ -1330,6 +1377,8 @@ export function App() {
       }
       clearDrainTimer();
       const before = ref.current;
+      // T56: starting a queued turn supersedes any older hidden-running cache.
+      hiddenRunningRef.current = null;
       const optimistic = beginOptimisticTurn(before.board, current.text, Date.now());
       const turnId = optimistic.turns[optimistic.turns.length - 1]?.id ?? null;
       update((s) => ({
@@ -2543,6 +2592,28 @@ export function App() {
   function applyPendingDeltas(events: readonly DeltaEvent[]) {
     const current = ref.current;
     if (current.phase !== 'ready' || events.length === 0) return;
+    // T56: streaming deltas of the hidden running session must never reach the
+    // viewed transcript; fold them into the cached live view instead so a
+    // mid-turn return still shows the in-flight text.
+    const hidden = hiddenRunningRef.current;
+    if (hidden !== null && hidden.sessionId !== current.board.activeSessionId) {
+      const hiddenEvents = events.filter((event) => event.session_id === hidden.sessionId);
+      if (hiddenEvents.length > 0) {
+        let hiddenBoard = hidden.board;
+        for (const event of hiddenEvents) {
+          hiddenBoard = applyAgentEvent(hiddenBoard, event);
+        }
+        hiddenRunningRef.current = { ...hidden, board: hiddenBoard };
+      }
+      const visibleEvents = events.filter((event) => event.session_id !== hidden.sessionId);
+      if (visibleEvents.length > 0) {
+        const nextBoard = applyDeltaBatch(current.board, visibleEvents);
+        if (nextBoard !== current.board) {
+          update((s) => ({ ...s, board: nextBoard }));
+        }
+      }
+      return;
+    }
     const nextBoard = applyDeltaBatch(current.board, events);
     if (nextBoard !== current.board) {
       update((s) => ({ ...s, board: nextBoard }));
@@ -2558,6 +2629,106 @@ export function App() {
 
   function flushPendingDeltas(): void {
     deltaCoalescerRef.current?.flushNow();
+  }
+
+  // --- T56: background session viewing -------------------------------------
+  /**
+   * Remember the running session's live view right before another session is
+   * displayed. Only the session that is actually running is captured; when
+   * the user is already viewing another session the existing cache is kept
+   * (live events for the running session continue to update it).
+   */
+  function captureHiddenRunningView() {
+    const cur = ref.current;
+    const running = runningSessionIdFor(cur.board);
+    if (
+      cur.board.busy &&
+      !cur.board.cancelling &&
+      running !== null &&
+      running === cur.board.activeSessionId
+    ) {
+      hiddenRunningRef.current = {
+        sessionId: running,
+        workspacePath: cur.board.workspacePath,
+        board: cur.board,
+      };
+    }
+  }
+
+  /**
+   * Merge the cached live view of a running session into a freshly hydrated
+   * board for that session. Applies only when the cache belongs to the opened
+   * session and either that session owns the running turn or the workspace is
+   * idle (a background finish); opening a third session while another turn
+   * runs leaves the cache for the actual running session untouched.
+   */
+  function mergeHiddenRunningView(
+    board: WorkbenchState,
+    messages: readonly MessageDto[],
+    sessionId: string | null,
+    busy: boolean,
+    runningSessionId: string | null,
+  ): WorkbenchState {
+    const hidden = hiddenRunningRef.current;
+    if (hidden === null || sessionId === null || hidden.sessionId !== sessionId) return board;
+    if (hidden.workspacePath !== board.workspacePath) {
+      // The cache belongs to another workspace's runtime; it can never be
+      // reconciled with this board.
+      hiddenRunningRef.current = null;
+      return board;
+    }
+    if (busy && runningSessionId !== sessionId) return board;
+    const merged = mergeLiveTurns(messages, board.turns, hidden.board);
+    hiddenRunningRef.current = null;
+    return {
+      ...overlayLiveSessionExtras(board, hidden.board),
+      turns: merged.turns,
+      streamingTurnId: merged.streamingTurnId,
+    };
+  }
+
+  /** Current title for a session id (workspace list, Home overview, cache). */
+  function sessionTitleForId(sessionId: string | null): string {
+    if (sessionId === null) return 'Untitled';
+    const cur = ref.current;
+    const hidden = hiddenRunningRef.current;
+    const found =
+      cur.board.sessions.find((session) => session.id === sessionId) ??
+      (cur.board.activeSession?.id === sessionId ? cur.board.activeSession : null) ??
+      (cur.overview?.sessions ?? []).find((session) => session.id === sessionId) ??
+      (hidden?.sessionId === sessionId ? hidden.board.activeSession : null) ??
+      (hidden?.board.sessions.find((session) => session.id === sessionId) ?? null);
+    return found ? sessionTitle(found) : 'Untitled';
+  }
+
+  /**
+   * Move optimistic steers that were accepted but never injected (the turn
+   * ended before the next step boundary) into the normal follow-up queue so no
+   * text is lost. Shared by the displayed-turn and hidden-turn `turn_finished`
+   * paths. The queue bucket belongs to the finished session, so a hidden
+   * turn's re-queued prompt never appears in the viewed session's strip.
+   */
+  function requeuePendingSteers(
+    board: WorkbenchState,
+    sessionId: string,
+  ): { board: WorkbenchState; changed: boolean; dropped: number } {
+    const pending = board.turns.filter((turn) => turn.steerPending === true);
+    if (pending.length === 0) return { board, changed: false, dropped: 0 };
+    let store = queuesRef.current;
+    let dropped = 0;
+    for (const turn of pending) {
+      const text = turn.request?.text ?? '';
+      if (text.trim().length === 0) continue;
+      const result = enqueuePrompt(store, sessionId, text, { now: Date.now() });
+      if (result.ok) store = result.store;
+      else dropped += 1;
+    }
+    if (store !== queuesRef.current) commitQueues(store);
+    return {
+      board: { ...board, turns: board.turns.filter((turn) => turn.steerPending !== true) },
+      changed: true,
+      dropped,
+    };
   }
 
   // --- T43: structured questions ------------------------------------------
@@ -2728,9 +2899,23 @@ export function App() {
       }
       // A permission prompt left over from an abandoned session must never
       // open a modal on the new session; deny it so the old turn can wind down.
+      // T56: prompts from the background running session stay answerable even
+      // while another session is displayed (the turn is still blocked on them).
+      // Subagent (Explore/General) children of the displayed or running
+      // session share its turn/permission engine, so their prompts count too.
+      const runningSession = runningSessionIdFor(cur.board);
+      const allowedPromptSessions = [
+        ...(cur.board.activeSessionId === null
+          ? []
+          : sessionSubtreeIds(cur.board.sessions, cur.board.activeSessionId)),
+        ...(runningSession === null
+          ? []
+          : sessionSubtreeIds(cur.board.sessions, runningSession)),
+      ];
       if (
         cur.board.activeSessionId !== null &&
-        request.session_id !== cur.board.activeSessionId
+        request.session_id !== cur.board.activeSessionId &&
+        !allowedPromptSessions.includes(request.session_id)
       ) {
         void replyPermission(request.id, 'deny').catch(() => undefined);
         return;
@@ -2790,6 +2975,32 @@ export function App() {
       }));
     }
 
+    // T56: keep the hidden running session's cached live view up to date.
+    // Transcript events of the background turn never touch the viewed
+    // transcript; session list/title updates are still applied globally below.
+    const hiddenCache = hiddenRunningRef.current;
+    if (
+      hiddenCache !== null &&
+      hiddenCache.sessionId !== cur.board.activeSessionId &&
+      event.type !== 'permission_requested' &&
+      event.type !== 'permission_resolved' &&
+      event.session_id === hiddenCache.sessionId
+    ) {
+      hiddenRunningRef.current = {
+        ...hiddenCache,
+        board: applyAgentEvent(hiddenCache.board, event),
+      };
+    }
+
+    // T56: did a turn just finish in the background (not in the viewed
+    // session)? Captured before the board update clears the running identity.
+    const runningAtEvent = runningSessionIdFor(cur.board);
+    const hiddenFinish =
+      event.type === 'turn_finished' &&
+      cur.board.activeSessionId !== null &&
+      runningAtEvent === event.session_id &&
+      event.session_id !== cur.board.activeSessionId;
+
     let nextBoard = applyAgentEvent(ref.current.board, event);
 
     // T55: a steer accepted while the turn ran but never injected (Stop /
@@ -2797,32 +3008,43 @@ export function App() {
     // follow-up queue so the user's text is never lost. `steer_injected` clears
     // `steerPending`, so only un-injected steers are re-queued here. This runs
     // before the auto-drain calculation below so a natural finish picks it up.
+    // Only the turn that owns the displayed board's pending steers may requeue
+    // them: a subagent child's turn_finished (or another session's) must not
+    // touch the displayed transcript's optimistic steers.
+    const finishedOwnsBoard =
+      event.type === 'turn_finished' &&
+      (cur.board.activeSessionId === null ||
+        event.session_id === cur.board.activeSessionId ||
+        event.session_id === runningAtEvent);
     if (event.type === 'turn_finished') {
-      const pendingSteers = nextBoard.turns.filter((turn) => turn.steerPending === true);
-      if (pendingSteers.length > 0) {
-        let store = queuesRef.current;
-        let dropped = 0;
-        for (const pending of pendingSteers) {
-          const text = pending.request?.text ?? '';
-          if (text.trim().length === 0) continue;
-          const result = enqueuePrompt(store, event.session_id, text, { now: Date.now() });
-          if (result.ok) {
-            store = result.store;
-          } else {
-            dropped += 1;
+      if (finishedOwnsBoard) {
+        const requeued = requeuePendingSteers(nextBoard, event.session_id);
+        if (requeued.changed) {
+          nextBoard = requeued.board;
+          pushToast(
+            requeued.dropped > 0 ? 'error' : 'info',
+            requeued.dropped > 0
+              ? 'The turn ended before the steer was applied and the queue is full — the prompt was not kept.'
+              : 'The turn ended before the steer was applied — queued as a follow-up.',
+          );
+        }
+      }
+      // T56: the hidden view of the running session has its own pending
+      // steers; re-queue them (into the finished session's bucket) too.
+      if (hiddenFinish) {
+        const cache = hiddenRunningRef.current;
+        if (cache !== null && cache.sessionId === event.session_id) {
+          const hiddenRequeued = requeuePendingSteers(cache.board, event.session_id);
+          if (hiddenRequeued.changed) {
+            hiddenRunningRef.current = { ...cache, board: hiddenRequeued.board };
+            pushToast(
+              hiddenRequeued.dropped > 0 ? 'error' : 'info',
+              hiddenRequeued.dropped > 0
+                ? 'The turn ended before the steer was applied and the queue is full — the prompt was not kept.'
+                : 'The turn ended before the steer was applied — queued as a follow-up.',
+            );
           }
         }
-        if (store !== queuesRef.current) commitQueues(store);
-        nextBoard = {
-          ...nextBoard,
-          turns: nextBoard.turns.filter((turn) => turn.steerPending !== true),
-        };
-        pushToast(
-          dropped > 0 ? 'error' : 'info',
-          dropped > 0
-            ? 'The turn ended before the steer was applied and the queue is full — the prompt was not kept.'
-            : 'The turn ended before the steer was applied — queued as a follow-up.',
-        );
       }
     }
 
@@ -2851,10 +3073,17 @@ export function App() {
     }
 
     if (event.type === 'turn_finished') {
+      if (event.session_id === cur.board.activeSessionId) {
+        // The turn ended while its own session was displayed: there is no
+        // hidden view to reconcile when the user returns to it.
+        hiddenRunningRef.current = null;
+      }
       // T43: a finished turn cannot have a pending question left. The host
       // resolves it before/with the turn end; clearing here is the final
-      // safety net so a dock can never outlive its turn.
-      if (ref.current.questions.pending.length > 0) {
+      // safety net so a dock can never outlive its turn. A subagent child's
+      // turn_finished does not own the parent's dock, so only clear for the
+      // displayed/running turn (or the new-thread first turn).
+      if (finishedOwnsBoard && ref.current.questions.pending.length > 0) {
         update((s) => ({
           ...s,
           questions: { pending: [], busyId: null, error: null },
@@ -2930,10 +3159,25 @@ export function App() {
         ) {
           markUnreadFor(event.session_id);
         }
+      } else if (hiddenFinish) {
+        // T56: the turn finished in the session that was running in the
+        // background. No auto-jump: toast the honest outcome and mark that
+        // session unread (an explicit cancel never marks unread) so its
+        // sidebar row / tab calls for attention. Opening it clears the mark.
+        const notice = backgroundTurnNotice(
+          event.reason,
+          sessionTitleForId(event.session_id),
+        );
+        if (notice.unread) markUnreadFor(event.session_id);
+        pushToast(notice.kind, notice.text);
       }
       // The bridge drops events on broadcast lag; bootstrap rebuilds the final
       // transcript, sessions and telemetry and clears optimistic streaming.
-      void resync();
+      if (hiddenFinish) {
+        void resyncAfterBackgroundFinish(event.session_id);
+      } else {
+        void resync();
+      }
     }
 
     // Fatal error events can arrive without a follow-up turn_finished; notify
@@ -3070,6 +3314,10 @@ export function App() {
       pendingDrainRef.current = null;
       clearDrainTimer();
     }
+    // T56: a new turn supersedes any older hidden-running cache — its live
+    // view belongs to the previous background turn and must not be merged into
+    // a later return to that session.
+    hiddenRunningRef.current = null;
     // Sending clears the current session's saved draft immediately (the host
     // now owns the prompt). History is only recorded after a successful send.
     persistDraftForSession(cur.board.activeSessionId, '');
@@ -3151,6 +3399,11 @@ export function App() {
     flushPendingDeltas();
     const cur = ref.current;
     if (cur.phase !== 'ready' || !cur.board.busy || cur.board.cancelling) return;
+    // T56: Stop/Esc/Ctrl+G only stop the turn the user is looking at. While
+    // another session is displayed the composer offers no Stop and Esc must
+    // not silently cancel the background turn (use Go to running session).
+    const running = runningSessionIdFor(cur.board);
+    if (running === null || running !== cur.board.activeSessionId) return;
     // T23: an explicit Stop (composer Stop, Esc, Ctrl+G) suspends auto-drain
     // for this session's queue. Queued prompts stay in the strip so the user
     // can Send next / Alt+Enter to resume, or remove/clear them.
@@ -3375,10 +3628,6 @@ export function App() {
       pushToast('info', 'Session deleted.');
       return;
     }
-    if ((cur.board.busy || cur.board.cancelling) && sessionId !== cur.board.activeSessionId) {
-      pushToast('info', 'Turn is running.');
-      return;
-    }
     if (sessionId === cur.board.activeSessionId) {
       ensureTabForSession(sessionId);
       // T31: selecting the already-active thread still counts as opening it and
@@ -3391,13 +3640,24 @@ export function App() {
       }));
       return;
     }
+    // T56: switching to a sibling session while a turn runs must not cancel
+    // it. Capture the running session's live view so returning mid-turn keeps
+    // the in-flight streaming; the host refuses cross-model targets cleanly.
+    captureHiddenRunningView();
     update((s) => ({ ...s, pendingSessionId: sessionId }));
     try {
       const detail = await loadSession(sessionId);
       const nextDraft = draftForSession(detail.session.id);
+      const nextBoard = mergeHiddenRunningView(
+        stateFromSessionDetail(ref.current.board, detail),
+        detail.messages,
+        detail.session.id,
+        detail.busy === true,
+        detail.running_session_id ?? null,
+      );
       update((s) => ({
         ...s,
-        board: stateFromSessionDetail(s.board, detail),
+        board: nextBoard,
         draft: nextDraft,
         historyCursor: null,
         historyDraft: '',
@@ -3412,12 +3672,20 @@ export function App() {
       clearSessionUnread(sessionId);
       clearSessionUnread(detail.session.id);
     } catch (reason) {
-      update((s) => ({
-        ...s,
-        board: commandFailed(s.board, `Could not open the session: ${describeError(reason)}`),
-        pendingSessionId: null,
-        view: 'workbench',
-      }));
+      const message = describeError(reason);
+      if (isBusySwitchRefusal(message)) {
+        // T56: another-model refusal while a turn runs — clean quiet toast and
+        // the running turn + displayed session stay exactly as they were.
+        update((s) => ({ ...s, pendingSessionId: null }));
+        pushToast('info', message);
+      } else {
+        update((s) => ({
+          ...s,
+          board: commandFailed(s.board, `Could not open the session: ${message}`),
+          pendingSessionId: null,
+          view: 'workbench',
+        }));
+      }
     }
   }
 
@@ -4198,14 +4466,10 @@ export function App() {
     }));
     const cur = ref.current;
     if (cur.board.activeSessionId === entry.sessionId) {
-      if (cur.view !== 'workbench') update((s) => ({ ...s, view: 'workbench' }));
-      return;
-    }
+    if (cur.view !== 'workbench') update((s) => ({ ...s, view: 'workbench' }));
+    return;
+  }
     if (!entry.wasActive) return;
-    if (cur.board.busy || cur.board.cancelling) {
-      pushToast('info', 'Turn is running.');
-      return;
-    }
     if (cur.pendingSessionId !== null || cur.resyncing || cur.workspaceBusy) return;
     await handleSelectSession(entry.sessionId, { focusComposer: false });
   }
@@ -4593,10 +4857,6 @@ export function App() {
       else pushToast('info', 'Session deleted.');
       return;
     }
-    if ((cur.board.busy || cur.board.cancelling) && sessionId !== cur.board.activeSessionId) {
-      pushToast('info', 'Turn is running.');
-      return;
-    }
     // T31: opening another workspace's thread must not leave a pending delete
     // pointing at the old workspace (delete_session is workspace-scoped), so
     // the undo window is committed before the runtime switches.
@@ -4606,6 +4866,11 @@ export function App() {
       if (cur.pendingSessionId !== null || cur.resyncing || cur.workspaceBusy) return;
     }
     flushPendingDeltas();
+    // T56: keep the running session's live view when switching away so a
+    // mid-turn return shows the in-flight text; same-workspace same-model
+    // targets load without cancelling, other workspaces/models are refused
+    // cleanly by the host.
+    captureHiddenRunningView();
     update((s) => ({
       ...s,
       pendingSessionId: sessionId,
@@ -4623,9 +4888,16 @@ export function App() {
       const nextDraft = sameSession
         ? ref.current.draft
         : draftForSession(snapshot.session?.id ?? null);
+      const nextBoard = mergeHiddenRunningView(
+        stateFromSnapshot(snapshot, undefined, { fresh: true }),
+        snapshot.messages,
+        snapshot.session?.id ?? null,
+        snapshot.busy,
+        snapshot.running_session_id ?? null,
+      );
       update((s) => ({
         ...s,
-        board: stateFromSnapshot(snapshot, undefined, { fresh: true }),
+        board: nextBoard,
         draft: nextDraft,
         historyCursor: sameSession ? s.historyCursor : null,
         historyDraft: sameSession ? s.historyDraft : '',
@@ -4649,10 +4921,18 @@ export function App() {
     } catch (reason) {
       const message = describeError(reason);
       update((s) => ({ ...s, pendingSessionId: null }));
-      // T44: clickable session links surface a clean message for deleted or
-      // unreachable targets instead of the raw backend error.
-      if (fromMention) pushToast('error', 'Session unavailable.');
-      else pushToast('error', `Could not open the session: ${message}`);
+      if (isBusySwitchRefusal(message)) {
+        // T56: cross-workspace / another-model refusal while a turn runs keeps
+        // the running turn and the displayed session intact; show the host's
+        // clean message (also for session-link chips — never "unavailable").
+        pushToast('info', message);
+      } else if (fromMention) {
+        // T44: clickable session links surface a clean message for deleted or
+        // unreachable targets instead of the raw backend error.
+        pushToast('error', 'Session unavailable.');
+      } else {
+        pushToast('error', `Could not open the session: ${message}`);
+      }
       void refreshHomeOverview(true);
       void refreshProjects(true);
     }
@@ -4844,8 +5124,9 @@ export function App() {
     }));
   }
 
-  /** Switch to a tab by id. A different session while a turn is running is
-   *  blocked (the single runtime would cancel the turn), with a short toast. */
+  /** Switch to a tab by id. T56: switching tabs while a turn runs is allowed —
+   *  the host displays the target session without cancelling the running turn
+   *  (same workspace + model); a cross-model target is refused cleanly. */
   async function activateTabRecord(tabId: string) {
     const cur = ref.current;
     if (cur.phase !== 'ready' || cur.setupReconfigure) return;
@@ -4868,10 +5149,6 @@ export function App() {
         sessionMenu: null,
         searchInitialQuery: '',
       }));
-      return;
-    }
-    if (cur.board.busy || cur.board.cancelling) {
-      pushToast('info', 'Turn is running.');
       return;
     }
     if (
@@ -4913,7 +5190,8 @@ export function App() {
   }
 
   /** Close a tab: non-active closes immediately; the active tab selects its
-   *  neighbour or lands on Home. Busy active tabs are protected. */
+   *  neighbour or lands on Home. T56: closing the active tab while a turn runs
+   *  only changes what is displayed; the turn keeps running in the background. */
   async function closeTabById(tabId: string) {
     const cur = ref.current;
     if (cur.phase !== 'ready' || cur.setupReconfigure) return;
@@ -4923,10 +5201,6 @@ export function App() {
     if (tabId !== prefs.activeTabId) {
       updatePreferences({ openTabs: result.tabs });
       rememberClosed([result.closed]);
-      return;
-    }
-    if (cur.board.busy || cur.board.cancelling) {
-      pushToast('info', 'Turn is running.');
       return;
     }
     if (result.activeTabId !== null && result.nextSessionId !== null) {
@@ -4972,10 +5246,6 @@ export function App() {
       update((s) => ({ ...s, view: 'workbench' }));
       return;
     }
-    if (cur.board.busy || cur.board.cancelling) {
-      pushToast('info', 'Turn is running.');
-      return;
-    }
     // Restore is already in the strip; switch to the session then keep the
     // restored tab selected even if another tab points at the same session.
     updatePreferences({ activeTabId: cur.preferences.activeTabId });
@@ -4994,10 +5264,6 @@ export function App() {
     const tab = cur.preferences.openTabs.find((entry) => entry.id === tabId);
     if (!tab) return;
     if (cur.preferences.activeTabId !== tabId) {
-      if (cur.board.busy || cur.board.cancelling) {
-        pushToast('info', 'Turn is running.');
-        return;
-      }
       await activateTabRecord(tabId);
       cur = ref.current;
       if (cur.board.activeSessionId !== tab.sessionId) return;
@@ -5032,10 +5298,6 @@ export function App() {
     const tab = cur.preferences.openTabs.find((entry) => entry.id === tabId);
     if (!tab) return;
     if (cur.preferences.activeTabId !== tabId) {
-      if (cur.board.busy || cur.board.cancelling) {
-        pushToast('info', 'Turn is running.');
-        return;
-      }
       await activateTabRecord(tabId);
       cur = ref.current;
       if (cur.board.activeSessionId !== tab.sessionId) return;
@@ -5056,10 +5318,6 @@ export function App() {
     const cur = ref.current;
     if (cur.phase !== 'ready' || cur.setupReconfigure) return;
     if (cur.preferences.openTabs.length === 0) return;
-    if (cur.board.busy || cur.board.cancelling) {
-      pushToast('info', 'Turn is running.');
-      return;
-    }
     const tabs = cur.preferences.openTabs;
     const activeTab = tabs.find((tab) => tab.id === cur.preferences.activeTabId) ?? null;
     const result = closeAllTabs(tabs);
@@ -7335,8 +7593,16 @@ export function App() {
     (board.activeSession.title.trim().length === 0 && board.turns.length === 0)
       ? 'New thread'
       : sessionTitle(board.activeSession);
-  // T22: resolved tab views for the sidebar Open tabs section and the Top tabs
-  // strip. Only the active tab can show busy — the runtime executes one turn.
+  // T56: one turn runs at a time, but it may run in a session that is not the
+  // displayed one. `runningSessionId` is the running turn's session; tabs and
+  // sidebar rows use it for the running indicator whether or not it is active.
+  const runningSessionId = runningSessionIdFor(board);
+  const viewingOtherRunning = isViewingOtherWhileRunning(board);
+  const runningTitle = runningSessionLabel(
+    runningSessionId === null ? null : sessionTitleForId(runningSessionId),
+  );
+  // T22/T56: resolved tab views for the sidebar Open tabs section and the Top
+  // tabs strip. The running session's tab shows the busy dot even when hidden.
   const tabViews: TabView[] = state.preferences.openTabs.map((tab) => {
     const active = tab.id === state.preferences.activeTabId;
     return {
@@ -7344,7 +7610,7 @@ export function App() {
       sessionId: tab.sessionId,
       title: tabTitleFor(tab.sessionId),
       active,
-      busy: active && (board.busy || board.cancelling),
+      busy: runningSessionId !== null && tab.sessionId === runningSessionId,
     };
   });
   const statusText = streamingLabel(board);
@@ -7458,6 +7724,7 @@ export function App() {
   const canSend =
     state.phase === 'ready' &&
     !board.busy &&
+    !viewingOtherRunning &&
     !state.resyncing &&
     permissionRequest === null &&
     hasSendablePrompt(state.draft, state.pendingImages.length);
@@ -7927,6 +8194,10 @@ export function App() {
         window.clearTimeout(timer);
       }
       toastTimersRef.current.clear();
+      if (backgroundResyncTimerRef.current !== null) {
+        window.clearTimeout(backgroundResyncTimerRef.current);
+        backgroundResyncTimerRef.current = null;
+      }
     };
   }, [update]);
 
@@ -8326,7 +8597,32 @@ export function App() {
             onClearError={clearQuestionError}
           />
         )}
-        {activeQueue.length > 0 && (
+        {viewingOtherRunning && runningSessionId !== null && (
+          <div
+            className="running-elsewhere-notice"
+            role="status"
+            aria-live="polite"
+            data-testid="running-elsewhere-notice"
+            data-running-session-id={runningSessionId}
+          >
+            <span className="running-elsewhere-icon" aria-hidden="true">
+              <Loader2 size={15} className="spin" />
+            </span>
+            <span className="running-elsewhere-text">
+              {runningElsewhereNotice(runningTitle)}
+            </span>
+            <button
+              type="button"
+              className="button running-elsewhere-go"
+              data-testid="go-to-running-session"
+              title={`Open the running session “${runningTitle}”`}
+              onClick={() => void handleSelectSession(runningSessionId, {})}
+            >
+              Go to running session
+            </button>
+          </div>
+        )}
+        {activeQueue.length > 0 && !viewingOtherRunning && (
           <QueuedFollowUps
             items={activeQueue}
             busy={board.busy}
@@ -8342,11 +8638,17 @@ export function App() {
         <Composer
           value={state.draft}
           onChange={handleDraftChange}
-          busy={board.busy}
-          cancelling={board.cancelling}
+          busy={board.busy && !viewingOtherRunning}
+          cancelling={board.cancelling && !viewingOtherRunning}
           statusText={statusText}
           canSend={canSend}
-          locked={state.resyncing}
+          locked={state.resyncing || viewingOtherRunning}
+          lockedPlaceholder={
+            viewingOtherRunning ? 'A turn is running in another session…' : undefined
+          }
+          lockedStatus={
+            viewingOtherRunning ? `Turn running in “${runningTitle}”` : undefined
+          }
           focusSignal={state.focusSignal}
           mode={board.mode}
           modePending={state.modePending}
@@ -8610,6 +8912,7 @@ export function App() {
       archivedIds={state.sessionUi.archived}
       unreadIds={state.sessionUi.unread}
       mutedIds={state.sessionUi.muted}
+      runningSessionId={runningSessionId}
       hiddenIds={state.sessionUi.hidden}
       pendingDeletedIds={pendingDeletedIds}
       onOpenSessionMenu={openSessionRowContextMenu}
@@ -8630,6 +8933,7 @@ export function App() {
       archivedIds={state.sessionUi.archived}
       unreadIds={state.sessionUi.unread}
       mutedIds={state.sessionUi.muted}
+      runningSessionId={runningSessionId}
       hiddenIds={state.sessionUi.hidden}
       pendingDeletedIds={pendingDeletedIds}
       onOpenSession={(sessionId) => void handleOpenSession(sessionId)}
@@ -8691,6 +8995,7 @@ export function App() {
             unreadIds={state.sessionUi.unread}
             mutedIds={state.sessionUi.muted}
             activeSessionId={board.activeSessionId}
+            runningSessionId={runningSessionId}
             workspacePath={board.workspacePath}
             pendingSessionId={state.pendingSessionId}
             resyncing={state.resyncing}

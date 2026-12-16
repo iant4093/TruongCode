@@ -56,6 +56,7 @@ export function SearchView({
   archivedIds = [],
   unreadIds = [],
   mutedIds = [],
+  runningSessionId = null,
   hiddenIds = [],
   pendingDeletedIds = [],
   onOpenSession,
@@ -80,6 +81,8 @@ export function SearchView({
   unreadIds?: readonly string[];
   /** T31: muted ids (BellOff marker). */
   mutedIds?: readonly string[];
+  /** T56: session whose turn is running (spinner marker, selectable while busy). */
+  runningSessionId?: string | null;
   /** T31: hidden session ids — hidden unless "Show hidden" is on. */
   hiddenIds?: readonly string[];
   /** T31: pending-delete ids — always omitted until the undo window settles. */
@@ -400,6 +403,7 @@ export function SearchView({
                           unreadIds.includes(session.id) && !mutedIds.includes(session.id)
                         }
                         muted={mutedIds.includes(session.id)}
+                        running={session.id === runningSessionId}
                         hidden={hiddenSet.has(session.id)}
                         onOpen={onOpenSession}
                         onUnarchive={onUnarchive}
@@ -498,6 +502,7 @@ export function SearchView({
                       pinned={pinnedIds.includes(hit.id)}
                       unread={unreadIds.includes(hit.id) && !mutedIds.includes(hit.id)}
                       muted={mutedIds.includes(hit.id)}
+                      running={hit.id === runningSessionId}
                       hidden={hiddenSet.has(hit.id)}
                       search={hit}
                       onOpen={onOpenSession}

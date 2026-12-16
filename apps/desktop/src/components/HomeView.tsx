@@ -39,6 +39,7 @@ export function HomeView({
   archivedIds = [],
   unreadIds = [],
   mutedIds = [],
+  runningSessionId = null,
   hiddenIds = [],
   pendingDeletedIds = [],
   onOpenSessionMenu,
@@ -70,6 +71,8 @@ export function HomeView({
   unreadIds?: readonly string[];
   /** T31: muted ids (BellOff marker). */
   mutedIds?: readonly string[];
+  /** T56: session whose turn is running (spinner marker, selectable while busy). */
+  runningSessionId?: string | null;
   /** T31: hidden ids — omitted from Home recents (Search → Show hidden restores). */
   hiddenIds?: readonly string[];
   /** T31: pending-delete ids — optimistically hidden until the undo window ends. */
@@ -279,6 +282,7 @@ export function HomeView({
                             unreadIds.includes(session.id) && !mutedIds.includes(session.id)
                           }
                           muted={mutedIds.includes(session.id)}
+                          running={session.id === runningSessionId}
                           onOpen={onOpenSession}
                           onOpenMenu={onOpenSessionMenu}
                         />

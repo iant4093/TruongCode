@@ -957,6 +957,8 @@ describe('session detail hydration', () => {
       mode: 'build' as const,
       reasoning_effort: 'high' as const,
       reasoning_variants: [{ id: 'default' as const, label: 'Default' }],
+      busy: false,
+      running_session_id: null,
     };
     const loaded = stateFromSessionDetail(state, detail);
     expect(loaded.activeSessionId).toBe(SESSION_ID_2);
@@ -987,6 +989,8 @@ describe('session detail hydration', () => {
       mode: 'plan',
       reasoning_effort: null,
       reasoning_variants: [{ id: 'default', label: 'Default' }],
+      busy: false,
+      running_session_id: null,
     });
     expect(state.turns).toEqual([]);
     expect(state.mode).toBe('plan');

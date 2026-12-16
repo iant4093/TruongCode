@@ -149,6 +149,7 @@ export function snapshot(overrides: Partial<WorkspaceSnapshot> = {}): WorkspaceS
     reasoning_effort: null,
     reasoning_variants: reasoningVariants(),
     busy: false,
+    running_session_id: null,
     session: session(),
     sessions: [session()],
     messages: [],
