@@ -1,6 +1,8 @@
-// Template slide-over inspector drawer. Shows the selected tool call (status,
-// duration, target summary, arguments, output and unified diff) followed by
-// the working plan, LSP diagnostics and workspace warnings.
+// Inspector body (T72: the **Inspector** tab of the unified Workspace dock).
+// Shows the selected tool call (status, duration, target summary, arguments,
+// output and unified diff) followed by the working plan, LSP diagnostics and
+// workspace warnings. The dock owns the tab strip, close control and width;
+// this panel no longer renders its own heading/close button.
 import { memo, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
@@ -12,7 +14,6 @@ import {
   Info,
   Lightbulb,
   Wrench,
-  X,
 } from 'lucide-react';
 import type {
   DiagnosticSeverity,
@@ -89,10 +90,9 @@ export interface InspectorProps {
   todos: readonly TodoItem[];
   warnings: readonly string[];
   diagnostics: Record<string, LspDiagnostic[]>;
-  onClose: () => void;
 }
 
-function InspectorImpl({ open, tool, todos, warnings, diagnostics, onClose }: InspectorProps) {
+function InspectorImpl({ open, tool, todos, warnings, diagnostics }: InspectorProps) {
   const [tab, setTab] = useState<InspectorTab>('output');
   const trackedCallId = useRef<string | null>(null);
   const trackedHadDiff = useRef(false);
@@ -131,21 +131,15 @@ function InspectorImpl({ open, tool, todos, warnings, diagnostics, onClose }: In
   }, [tool, hasDiff]);
 
   return (
-    <div className="inspector-slot" inert={!open} aria-hidden={!open}>
-      <aside className="inspector-drawer" aria-label="Inspector">
-        <div className="inspector-heading">
-          <span>Inspector</span>
-          <button
-            type="button"
-            className="icon-button"
-            onClick={onClose}
-            aria-label="Close inspector"
-            title="Close inspector"
-          >
-            <X size={15} aria-hidden="true" />
-          </button>
-        </div>
-
+    <section
+      className="dock-panel inspector-panel"
+      id="dock-panel-inspector"
+      role="tabpanel"
+      aria-labelledby="dock-tab-inspector"
+      hidden={!open}
+      inert={!open}
+      data-dock-panel="inspector"
+    >
         <div className="inspector-body">
           {tool ? (
             <section className="inspector-tool" aria-label="Selected tool">
@@ -354,8 +348,7 @@ function InspectorImpl({ open, tool, todos, warnings, diagnostics, onClose }: In
             </section>
           )}
         </div>
-      </aside>
-    </div>
+    </section>
   );
 }
 

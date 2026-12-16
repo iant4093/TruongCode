@@ -32,6 +32,7 @@ import {
   RotateCcw,
   SquareX,
   Undo2,
+  Wrench,
   X,
 } from 'lucide-react';
 import {
@@ -191,6 +192,7 @@ import {
 } from './components/WindowControls';
 import { WorkspaceModal } from './components/WorkspaceModal';
 import { WorktreeMenu } from './components/WorktreeMenu';
+import { WorkspaceDock } from './components/WorkspaceDock';
 import { Badge } from './components/ui';
 import type { NoticeKind } from './lib/ledger';
 import {
@@ -235,6 +237,22 @@ import {
   mcpPromptUsage,
 } from './lib/composer';
 import { sameProjectPath, shellBreadcrumb } from './lib/projects';
+import {
+  closeWorkspaceDock,
+  closeWorkspaceDockTab,
+  closeWorkspaceDockTabs,
+  dockTabOpen,
+  dockToggleLabel,
+  dockTriggerLabel,
+  initialWorkspaceDockState,
+  openWorkspaceDockTab,
+  setWorkspaceDockExpanded,
+  toggleWorkspaceDock,
+  toggleWorkspaceDockTab,
+  writeWorkspaceDockTab,
+  type WorkspaceDockState,
+  type WorkspaceDockTab,
+} from './lib/workspaceDock';
 import { homeSessionToDto } from './lib/home';
 import {
   collectSidebarProjects,
@@ -675,13 +693,17 @@ interface AppState {
   settingsTab: SettingsTabId;
   /** True while `compact_now` is summarizing the active session. */
   compacting: boolean;
-  inspectorOpen: boolean;
-  /** T30: read-only session-wide Review drawer + its refresh trigger. */
-  reviewOpen: boolean;
+  /**
+   * T72: the single right-hand Workspace dock (Files / Review / Browser /
+   * Inspector tabs). Replaces the old independent files/browser/review/
+   * inspector open flags; `tab` is remembered while closed so the dock toggle
+   * can reopen it. `expanded` is the T61 Review full-width state.
+   */
+  workspaceDock: WorkspaceDockState;
+  /** T72: changed-file count for the Review dock tab badge (null = unknown/empty). */
+  reviewChangedFiles: number | null;
+  /** T30: read-only session-wide Review + its refresh trigger. */
   reviewRefreshKey: number;
-  /** T38: in-app Browser drawer visibility. The native child webview and its
-   *  page stay alive while hidden (panel closed, overlay up, or another view). */
-  browserOpen: boolean;
   narrow: boolean;
   workspaceOpen: boolean;
   workspaceBusy: boolean;
@@ -737,8 +759,6 @@ interface AppState {
   findRects: FindOverlayRect[];
   /** T28 integrated terminal panel visibility (shells persist while hidden). */
   terminalOpen: boolean;
-  /** T32 workspace Files tree drawer visibility. */
-  filesOpen: boolean;
   /** T32 installed open-in editors (`system` fallback until the host answers). */
   openInEditors: OpenInEditor[];
   /** T17 Quick Open file picker (⌘P). */
@@ -965,10 +985,9 @@ function initialAppState(): AppState {
     modelPickerOpen: false,
     settingsTab: 'preferences',
     compacting: false,
-    inspectorOpen: false,
-    reviewOpen: false,
+    workspaceDock: initialWorkspaceDockState(),
+    reviewChangedFiles: null,
     reviewRefreshKey: 0,
-    browserOpen: false,
     narrow,
     workspaceOpen: false,
     workspaceBusy: false,
@@ -1003,7 +1022,6 @@ function initialAppState(): AppState {
     findTotal: 0,
     findRects: [],
     terminalOpen: false,
-    filesOpen: false,
     openInEditors: [...FALLBACK_OPEN_IN_EDITORS],
     quickOpenOpen: false,
     fileViewerOpen: false,
@@ -1278,6 +1296,9 @@ export function App() {
   const reviewWasBusyRef = useRef(false);
   const fileViewerRequestRef = useRef(0);
   const filesButtonRef = useRef<HTMLButtonElement | null>(null);
+  /** T72: Inspector's dock trigger + the single dock toggle (focus restore). */
+  const inspectorTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const dockToggleRef = useRef<HTMLButtonElement | null>(null);
   const reducedMotionRef = useRef(false);
   const lastTurnCountRef = useRef(0);
   const lastSessionKeyRef = useRef<string | null>(null);
@@ -2493,7 +2514,7 @@ export function App() {
         startupError: '',
         phase: 'ready',
         view: 'workbench',
-        inspectorOpen: false,
+        workspaceDock: closeWorkspaceDockTab(s.workspaceDock, 'inspector'),
         followLatest: true,
         showJump: false,
         composerMenu: null,
@@ -3861,7 +3882,7 @@ export function App() {
       phase: 'ready',
       setupReconfigure: false,
       view: 'workbench',
-      inspectorOpen: false,
+      workspaceDock: closeWorkspaceDockTab(s.workspaceDock, 'inspector'),
       newThreadBaselineModelId: snapshot.session === null ? snapshot.model_id : null,
       emptySessionIds: [],
       followLatest: true,
@@ -4378,7 +4399,9 @@ export function App() {
         ...s,
         view: 'workbench',
         setupReconfigure: false,
-        inspectorOpen: false,
+        workspaceDock: closeWorkspaceDockTab(s.workspaceDock, 'inspector'),
+        followLatest: true,
+        showJump: false,
         focusSignal: s.focusSignal + 1,
       }));
       return;
@@ -4416,7 +4439,6 @@ export function App() {
       update((s) => ({
         ...s,
         view: 'workbench',
-        inspectorOpen: s.inspectorOpen,
       }));
       return;
     }
@@ -4452,7 +4474,7 @@ export function App() {
         historyDraft: '',
         pendingSessionId: null,
         view: 'workbench',
-        inspectorOpen: false,
+        workspaceDock: closeWorkspaceDockTab(s.workspaceDock, 'inspector'),
         followLatest: true,
         showJump: false,
         focusSignal: focusComposer ? s.focusSignal + 1 : s.focusSignal,
@@ -4818,7 +4840,7 @@ export function App() {
         historyDraft: '',
         pendingSessionId: null,
         view: 'workbench',
-        inspectorOpen: false,
+        workspaceDock: closeWorkspaceDockTab(s.workspaceDock, 'inspector'),
         followLatest: true,
         showJump: false,
         focusSignal: s.focusSignal + 1,
@@ -4884,7 +4906,7 @@ export function App() {
         forkingMessageId: null,
         pendingSessionId: null,
         view: 'workbench',
-        inspectorOpen: false,
+        workspaceDock: closeWorkspaceDockTab(s.workspaceDock, 'inspector'),
         followLatest: true,
         showJump: false,
         focusSignal: s.focusSignal + 1,
@@ -4975,7 +4997,9 @@ export function App() {
           followLatest: true,
           showJump: false,
           focusSignal: s.focusSignal + 1,
-          reviewRefreshKey: s.reviewOpen ? s.reviewRefreshKey + 1 : s.reviewRefreshKey,
+          reviewRefreshKey: dockTabOpen(s.workspaceDock, 'review')
+            ? s.reviewRefreshKey + 1
+            : s.reviewRefreshKey,
         };
       });
       pushToast('success', REWOUND_TOAST);
@@ -5190,7 +5214,7 @@ export function App() {
           deleting: false,
           deleteError: null,
           ...(navigatedHome && s.view === 'home' ? { view: 'workbench' as const } : null),
-          inspectorOpen: false,
+          workspaceDock: closeWorkspaceDockTab(s.workspaceDock, 'inspector'),
           followLatest: true,
           showJump: false,
           pendingSessionId: null,
@@ -5732,7 +5756,7 @@ export function App() {
         historyDraft: sameSession ? s.historyDraft : '',
         pendingSessionId: null,
         view: 'workbench',
-        inspectorOpen: false,
+        workspaceDock: closeWorkspaceDockTab(s.workspaceDock, 'inspector'),
         followLatest: true,
         showJump: false,
         searchInitialQuery: '',
@@ -6077,7 +6101,7 @@ export function App() {
       view: 'home',
       projectMenuAnchor: null,
       sessionMenu: null,
-      inspectorOpen: false,
+      workspaceDock: closeWorkspaceDockTab(s.workspaceDock, 'inspector'),
       searchInitialQuery: '',
     }));
     void refreshHomeOverview(true);
@@ -6195,7 +6219,7 @@ export function App() {
       view: 'home',
       projectMenuAnchor: null,
       sessionMenu: null,
-      inspectorOpen: false,
+      workspaceDock: closeWorkspaceDockTab(s.workspaceDock, 'inspector'),
       searchInitialQuery: '',
     }));
     void refreshHomeOverview(true);
@@ -6808,16 +6832,18 @@ export function App() {
         update((s) => ({
           ...s,
           view: 'workbench',
-          inspectorOpen: !s.inspectorOpen,
-          reviewOpen: false,
-          browserOpen: false,
+          workspaceDock: toggleWorkspaceDockTab(s.workspaceDock, 'inspector'),
         }));
         return;
       case 'browser':
         openBrowser(paletteAnchor);
         return;
       case 'toggle-files':
-        update((s) => ({ ...s, view: 'workbench', filesOpen: !s.filesOpen }));
+        update((s) => ({
+          ...s,
+          view: 'workbench',
+          workspaceDock: toggleWorkspaceDockTab(s.workspaceDock, 'files'),
+        }));
         return;
       case 'review': {
         openReview(paletteAnchor);
@@ -7031,7 +7057,7 @@ export function App() {
         startupError: '',
         phase: 'ready',
         view: 'workbench',
-        inspectorOpen: false,
+        workspaceDock: closeWorkspaceDockTab(s.workspaceDock, 'inspector'),
         followLatest: true,
         showJump: false,
         composerMenu: null,
@@ -7159,7 +7185,9 @@ export function App() {
       update((s) => ({
         ...s,
         undoing: false,
-        reviewRefreshKey: s.reviewOpen ? s.reviewRefreshKey + 1 : s.reviewRefreshKey,
+        reviewRefreshKey: dockTabOpen(s.workspaceDock, 'review')
+          ? s.reviewRefreshKey + 1
+          : s.reviewRefreshKey,
       }));
     }
   }
@@ -7201,7 +7229,9 @@ export function App() {
       update((s) => ({
         ...s,
         redoing: false,
-        reviewRefreshKey: s.reviewOpen ? s.reviewRefreshKey + 1 : s.reviewRefreshKey,
+        reviewRefreshKey: dockTabOpen(s.workspaceDock, 'review')
+          ? s.reviewRefreshKey + 1
+          : s.reviewRefreshKey,
       }));
     }
   }
@@ -7248,7 +7278,7 @@ export function App() {
         historyDraft: '',
         pendingSessionId: null,
         view: 'workbench',
-        inspectorOpen: false,
+        workspaceDock: closeWorkspaceDockTab(s.workspaceDock, 'inspector'),
         followLatest: true,
         showJump: false,
         focusSignal: s.focusSignal + 1,
@@ -7336,18 +7366,18 @@ export function App() {
     return result;
   }
 
-  // --- Selection / inspector ----------------------------------------------
+  // --- T72 unified Workspace dock: selection / Inspector --------------------
   // Stable identity: `TurnCard` is memoized and receives this callback, so a
   // new closure per App render would defeat the memo check on every card.
-  // Clicking a tool row or `View diff` selects that call and opens the
-  // inspector. The selection is kept when the drawer closes, so reopening the
-  // inspector always shows the newest diff the user was looking at.
+  // Clicking a tool row or `View diff` selects that call and shows the
+  // Inspector tab (switching the dock if another tab was active). The
+  // selection is kept when the dock closes, so reopening the Inspector always
+  // shows the newest diff the user was looking at.
   const handleSelectTool = useCallback((callId: string) => {
     update((s) => ({
       ...s,
       board: selectTool(s.board, callId),
-      inspectorOpen: true,
-      reviewOpen: false,
+      workspaceDock: openWorkspaceDockTab(s.workspaceDock, 'inspector'),
     }));
   }, [update]);
 
@@ -7366,27 +7396,30 @@ export function App() {
   }, []);
 
   const closeInspector = useCallback(() => {
-    update((s) => (s.inspectorOpen ? { ...s, inspectorOpen: false } : s));
+    update((s) => {
+      const next = closeWorkspaceDockTab(s.workspaceDock, 'inspector');
+      return next === s.workspaceDock ? s : { ...s, workspaceDock: next };
+    });
   }, [update]);
 
   const toggleInspector = useCallback(() => {
     update((s) => ({
       ...s,
-      inspectorOpen: !s.inspectorOpen,
-      reviewOpen: false,
-      browserOpen: false,
+      view: 'workbench',
+      workspaceDock: toggleWorkspaceDockTab(s.workspaceDock, 'inspector'),
     }));
   }, [update]);
 
-  // --- T30 Review pane ------------------------------------------------------
-  // A focused, read-only drawer. Opening it closes the Inspector; the return
-  // focus is remembered so Esc/X close restores the trigger/composer/palette
+  // --- T30 Review tab -------------------------------------------------------
+  // A focused, read-only workbench tool. Opening it (from any tab or from the
+  // palette/shortcut, which also brings the workbench forward) keeps the
+  // remembered return focus so Esc/X restores the trigger/composer/palette
   // anchor. `openReview` accepts an explicit anchor (palette command) because
   // the palette input unmounts before focus can be read back.
   function openReview(returnFocus?: HTMLElement | null) {
     const cur = ref.current;
     if (cur.phase !== 'ready' || cur.setupReconfigure) return;
-    if (cur.reviewOpen) return;
+    if (dockTabOpen(cur.workspaceDock, 'review')) return;
     const active = document.activeElement;
     reviewReturnFocusRef.current =
       returnFocus ??
@@ -7395,26 +7428,25 @@ export function App() {
         : reviewTriggerRef.current);
     update((s) => ({
       ...s,
-      // The palette command and ⌥⌘B work from Home / Search / Settings: bring
-      // the workbench forward with the focused drawer.
       view: 'workbench',
-      reviewOpen: true,
-      browserOpen: false,
-      inspectorOpen: false,
+      workspaceDock: openWorkspaceDockTab(s.workspaceDock, 'review'),
       sessionMenu: null,
       projectMenuAnchor: null,
     }));
   }
 
   function closeReview(restoreFocus = true) {
-    if (!ref.current.reviewOpen) return;
+    if (!dockTabOpen(ref.current.workspaceDock, 'review')) return;
     const remembered = reviewReturnFocusRef.current;
     const anchor =
       remembered !== null && remembered.isConnected ? remembered : reviewTriggerRef.current;
     reviewReturnFocusRef.current = null;
-    update((s) => (s.reviewOpen ? { ...s, reviewOpen: false } : s));
+    update((s) => {
+      const next = closeWorkspaceDockTab(s.workspaceDock, 'review');
+      return next === s.workspaceDock ? s : { ...s, workspaceDock: next };
+    });
     if (restoreFocus && anchor) {
-      // One tick so the frame's `inert` attribute is removed before focusing.
+      // One tick so the tabpanel is hidden before focusing.
       window.setTimeout(() => {
         if (anchor.isConnected) anchor.focus({ preventScroll: true });
       }, 0);
@@ -7422,20 +7454,50 @@ export function App() {
   }
 
   function toggleReview() {
-    if (ref.current.reviewOpen) closeReview();
+    if (dockTabOpen(ref.current.workspaceDock, 'review')) closeReview();
     else openReview();
   }
 
-  // --- T38 in-app Browser panel --------------------------------------------
-  // The right-hand Browser drawer owns the native child webview. Opening it
-  // closes the Review/Inspector drawers (same slot); the page itself stays
-  // alive while the panel is closed or hidden and is only destroyed on exit.
-  // Focus returns to the remembered trigger (header button / palette anchor /
-  // composer) on close so the panel never traps keyboard focus.
+  /** T61: Esc leaves the full-width Review state before it closes the dock. */
+  function collapseReview() {
+    update((s) => {
+      const next = setWorkspaceDockExpanded(s.workspaceDock, false);
+      return next === s.workspaceDock ? s : { ...s, workspaceDock: next };
+    });
+  }
+
+  /** T72: Expand / Restore (Review). App owns the state so the dock root widens. */
+  const setReviewExpanded = useCallback((next: boolean) => {
+    update((s) => {
+      const dock = setWorkspaceDockExpanded(s.workspaceDock, next);
+      return dock === s.workspaceDock ? s : { ...s, workspaceDock: dock };
+    });
+  }, [update]);
+
+  /** T72: switch the dock to a tab (in-dock tab strip, ←/→/Home/End). */
+  const handleDockTabChange = useCallback((tab: WorkspaceDockTab) => {
+    update((s) => ({
+      ...s,
+      workspaceDock: openWorkspaceDockTab(s.workspaceDock, tab),
+    }));
+  }, [update]);
+
+  /** T72: Review's changed-file count drives the quiet badge on the Review tab. */
+  const handleReviewCountChange = useCallback((count: number | null) => {
+    update((s) => (s.reviewChangedFiles === count ? s : { ...s, reviewChangedFiles: count }));
+  }, [update]);
+
+  // --- T38 in-app Browser tab ------------------------------------------------
+  // The Browser tab owns the native child webview. Switching to it (or opening
+  // it from the palette/shortcut) keeps the page alive; the native view is
+  // hidden whenever the dock shows another tab, closes or an overlay is up, and
+  // the tabs themselves are destroyed only when leaving the workbench / changing
+  // workspace (T45/T56/T64 cleanup). Focus returns to the remembered trigger on
+  // close so the panel never traps keyboard focus.
   function openBrowser(returnFocus?: HTMLElement | null) {
     const cur = ref.current;
     if (cur.phase !== 'ready' || cur.setupReconfigure) return;
-    if (cur.browserOpen) return;
+    if (dockTabOpen(cur.workspaceDock, 'browser') && cur.view === 'workbench') return;
     const active = document.activeElement;
     browserReturnFocusRef.current =
       returnFocus ??
@@ -7444,26 +7506,24 @@ export function App() {
         : browserTriggerRef.current);
     update((s) => ({
       ...s,
-      // The palette command / ⌃⌘B work from Home / Search / Settings: bring
-      // the workbench forward with the focused Browser drawer.
       view: 'workbench',
-      browserOpen: true,
-      reviewOpen: false,
-      inspectorOpen: false,
+      workspaceDock: openWorkspaceDockTab(s.workspaceDock, 'browser'),
       sessionMenu: null,
       projectMenuAnchor: null,
     }));
   }
 
   function closeBrowser(restoreFocus = true) {
-    if (!ref.current.browserOpen) return;
+    if (!dockTabOpen(ref.current.workspaceDock, 'browser')) return;
     const remembered = browserReturnFocusRef.current;
     const anchor =
       remembered !== null && remembered.isConnected ? remembered : browserTriggerRef.current;
     browserReturnFocusRef.current = null;
-    update((s) => (s.browserOpen ? { ...s, browserOpen: false } : s));
+    update((s) => {
+      const next = closeWorkspaceDockTab(s.workspaceDock, 'browser');
+      return next === s.workspaceDock ? s : { ...s, workspaceDock: next };
+    });
     if (restoreFocus && anchor) {
-      // One tick so the frame's `inert` attribute is removed before focusing.
       window.setTimeout(() => {
         if (anchor.isConnected) anchor.focus({ preventScroll: true });
       }, 0);
@@ -7471,8 +7531,61 @@ export function App() {
   }
 
   function toggleBrowser() {
-    if (ref.current.browserOpen) closeBrowser();
+    if (dockTabOpen(ref.current.workspaceDock, 'browser')) closeBrowser();
     else openBrowser();
+  }
+
+  /**
+   * T72: close the dock through the active tab's own close path so the
+   * remembered return focus / trigger focus behaves exactly like the tab's
+   * shortcut. Used by the dock's X and by the single dock toggle.
+   */
+  function closeDock(restoreFocus = true) {
+    const dock = ref.current.workspaceDock;
+    if (!dock.open) return;
+    switch (dock.tab) {
+      case 'review':
+        closeReview(restoreFocus);
+        return;
+      case 'browser':
+        closeBrowser(restoreFocus);
+        return;
+      case 'files':
+        closeFilesPanel(restoreFocus);
+        return;
+      case 'inspector':
+        closeInspector();
+        if (restoreFocus) {
+          window.requestAnimationFrame(() => {
+            const button = inspectorTriggerRef.current;
+            if (button && button.isConnected) button.focus();
+          });
+        }
+        return;
+      default:
+        update((s) => ({ ...s, workspaceDock: closeWorkspaceDock(s.workspaceDock) }));
+    }
+  }
+
+  /**
+   * T72: the single dock toggle (top-right panel icon). Closing works like the
+   * active tab's own close; reopening returns to the remembered tab (Files
+   * before any tab was ever shown) and brings the workbench forward.
+   */
+  function toggleDock() {
+    const cur = ref.current;
+    if (cur.phase !== 'ready' || cur.setupReconfigure) return;
+    if (cur.workspaceDock.open) {
+      closeDock(true);
+      return;
+    }
+    update((s) => ({
+      ...s,
+      view: 'workbench',
+      workspaceDock: toggleWorkspaceDock(s.workspaceDock),
+      sessionMenu: null,
+      projectMenuAnchor: null,
+    }));
   }
 
   // Drafts (T18): every edit persists under the active session's key (or the
@@ -7917,7 +8030,7 @@ export function App() {
       ...s,
       view: 'workbench',
       setupReconfigure: true,
-      inspectorOpen: false,
+      workspaceDock: closeWorkspaceDockTab(s.workspaceDock, 'inspector'),
       followLatest: true,
       showJump: false,
     }));
@@ -7994,10 +8107,13 @@ export function App() {
     pushToast('success', 'Workspace state refreshed.');
   }
 
-  /** T32: close the Files drawer and return focus to its header toggle. */
+  /** T32/T72: close the Files tab and return focus to its header toggle. */
   function closeFilesPanel(restoreFocus = true) {
-    if (!ref.current.filesOpen) return;
-    update((s) => (s.filesOpen ? { ...s, filesOpen: false } : s));
+    if (!dockTabOpen(ref.current.workspaceDock, 'files')) return;
+    update((s) => {
+      const next = closeWorkspaceDockTab(s.workspaceDock, 'files');
+      return next === s.workspaceDock ? s : { ...s, workspaceDock: next };
+    });
     if (restoreFocus) {
       window.requestAnimationFrame(() => {
         const button = filesButtonRef.current;
@@ -8006,19 +8122,26 @@ export function App() {
     }
   }
 
-  /** T32: toggle the workspace Files tree (header button, ⌘\, palette). */
+  /** T32/T72: toggle the Files tab (header button, ⌘\, palette). */
   function toggleFilesPanel() {
     const cur = ref.current;
     if (cur.phase !== 'ready' || cur.setupReconfigure) return;
     if (cur.view !== 'workbench') {
-      update((s) => ({ ...s, view: 'workbench', filesOpen: true }));
+      update((s) => ({
+        ...s,
+        view: 'workbench',
+        workspaceDock: openWorkspaceDockTab(s.workspaceDock, 'files'),
+      }));
       return;
     }
-    if (cur.filesOpen) {
+    if (dockTabOpen(cur.workspaceDock, 'files')) {
       closeFilesPanel(true);
       return;
     }
-    update((s) => ({ ...s, filesOpen: true }));
+    update((s) => ({
+      ...s,
+      workspaceDock: openWorkspaceDockTab(s.workspaceDock, 'files'),
+    }));
   }
 
   /** T32: Open in editor with a short error toast; never throws. */
@@ -8177,22 +8300,25 @@ export function App() {
       return;
     }
 
-    // T30: while the Review drawer is open it owns the keyboard. Esc closes it
-    // (and restores the previous focus), its effective shortcut toggles it, and
-    // every other shell shortcut is suspended so keys never act on the workbench
-    // behind the panel. The drawer's own handler owns arrows/Home/End/Enter.
-    if (cur.reviewOpen) {
-      if (action === 'toggleReview') {
-        event.preventDefault();
-        closeReview();
-        return;
-      }
-      if (event.key === 'Escape' && !mod && !event.altKey && !event.shiftKey) {
-        if (currentPermission(cur.board.permissions) !== null || cur.workspaceOpen) return;
-        event.preventDefault();
-        closeReview();
-        return;
-      }
+    // T72: Review is a non-modal tab of the unified dock, so it no longer
+    // suspends every shell shortcut. While focus is inside the Review tab its
+    // own handler owns ↑/↓/Home/End/Enter and Esc (restore full width first,
+    // then close the dock); dock tab shortcuts (toggleReview / toggleBrowser /
+    // toggleFiles) and the rest of the shell keep working from anywhere.
+    // T61: an expanded Review still consumes the first Esc from anywhere.
+    if (
+      event.key === 'Escape' &&
+      !mod &&
+      !event.altKey &&
+      !event.shiftKey &&
+      cur.workspaceDock.open &&
+      cur.workspaceDock.tab === 'review' &&
+      cur.workspaceDock.expanded &&
+      currentPermission(cur.board.permissions) === null &&
+      !cur.workspaceOpen
+    ) {
+      event.preventDefault();
+      collapseReview();
       return;
     }
 
@@ -8221,6 +8347,19 @@ export function App() {
     // reaches here is left to its own handler.
     if (event.key === 'Escape' && !mod && !event.altKey && !event.shiftKey) {
       if (currentPermission(cur.board.permissions) !== null || cur.workspaceOpen) return;
+      // T72: focus on a top-right dock control (trigger or the dock toggle)
+      // closes the dock on Esc, matching the old drawer affordance even when
+      // focus has not moved into the dock itself.
+      const escapeTarget = event.target instanceof Element ? event.target : null;
+      if (
+        cur.workspaceDock.open &&
+        escapeTarget !== null &&
+        escapeTarget.closest('.dock-trigger-group') !== null
+      ) {
+        event.preventDefault();
+        closeDock(true);
+        return;
+      }
       // T43: while the agent is waiting for an answer, Escape must never stop
       // the turn by accident. Skip is the explicit decline; Stop (button or
       // Ctrl+G) still cancels the turn and clears the question.
@@ -8671,22 +8810,31 @@ export function App() {
     handleComposerCommand(command);
   }, []);
 
-  // T30: leaving the workbench (Home / Search / Settings) closes the Review
-  // drawer so returning to a session never resurrects a stale panel.
+  // T72: leaving the workbench (Home / Search / Settings) closes the dock when
+  // Review is the showing tab, so returning to a session never resurrects a
+  // stale Review. Files/Browser keep their previous workbench-scoped state
+  // (Browser tabs are still destroyed when leaving the workbench, T45/T64).
   useEffect(() => {
-    if (state.reviewOpen && state.view !== 'workbench') {
+    if (dockTabOpen(state.workspaceDock, 'review') && state.view !== 'workbench') {
       reviewReturnFocusRef.current = null;
-      update((s) => (s.reviewOpen ? { ...s, reviewOpen: false } : s));
+      update((s) => {
+        const next = closeWorkspaceDockTab(s.workspaceDock, 'review');
+        return next === s.workspaceDock ? s : { ...s, workspaceDock: next };
+      });
     }
-  }, [state.reviewOpen, state.view, update]);
+  }, [state.workspaceDock, state.view, update]);
 
-  // T30: an open Review refreshes when a running turn finishes (the worktree
-  // changed while the drawer was open). Undo bumps the same key in handleUndo.
+  // T30: an open Review tab refreshes when a running turn finishes (the worktree
+  // changed while Review was showing). Undo bumps the same key in handleUndo.
   useEffect(() => {
     const wasBusy = reviewWasBusyRef.current;
     reviewWasBusyRef.current = state.board.busy;
     if (wasBusy && !state.board.busy) {
-      update((s) => (s.reviewOpen ? { ...s, reviewRefreshKey: s.reviewRefreshKey + 1 } : s));
+      update((s) =>
+        dockTabOpen(s.workspaceDock, 'review')
+          ? { ...s, reviewRefreshKey: s.reviewRefreshKey + 1 }
+          : s,
+      );
     }
   }, [state.board.busy, update]);
 
@@ -8848,6 +8996,14 @@ export function App() {
       }
     })();
   }, [state.phase, state.setupReconfigure]);
+
+  // T72: remember the last dock tab (persisted) so the single dock toggle
+  // reopens where the user left off after a reload / workspace switch. The
+  // open state itself is transient: a fresh load always starts with the dock
+  // closed so the transcript stays quiet until a tool is asked for.
+  useEffect(() => {
+    writeWorkspaceDockTab(state.workspaceDock.tab);
+  }, [state.workspaceDock.tab]);
 
   // T22: keep persisted tabs/active tab in step with the live backend session.
   // Explicit tab actions set activeTabId first; this effect adds/reuses tabs
@@ -9217,16 +9373,16 @@ export function App() {
     state.renameOpen ||
     state.deleteTarget !== null ||
     state.rewindTarget !== null;
-  // T38: the native child webview floats above ALL HTML, so App-state overlays
-  // that could cover the Browser drawer must hide it while they are up. DOM
-  // popovers not tracked here (context menu, composer popups, lightbox,
+  // T38/T72: the native child webview floats above ALL HTML, so App-state
+  // overlays that could cover the Browser tab must hide it while they are up.
+  // The dock's own tabs/header are not "obscuring": the native view measures
+  // only `.browser-content` inside the Browser tab, and any other active dock
+  // tab makes `browserActive` false (BrowserPanel also hides on `open=false`).
+  // DOM popovers not tracked here (context menu, composer popups, lightbox,
   // toasts) are probed by BrowserPanel's rAF loop instead.
   const browserObscured =
     modalOpen ||
     state.questions.pending.length > 0 ||
-    state.reviewOpen ||
-    state.inspectorOpen ||
-    state.filesOpen ||
     state.terminalOpen ||
     state.findOpen ||
     state.fileViewerOpen ||
@@ -9234,7 +9390,7 @@ export function App() {
     state.projectMenuAnchor !== null ||
     state.worktreeMenuAnchor !== null;
   const browserActive =
-    state.browserOpen &&
+    dockTabOpen(state.workspaceDock, 'browser') &&
     state.view === 'workbench' &&
     state.phase === 'ready' &&
     !state.setupReconfigure &&
@@ -9295,7 +9451,7 @@ export function App() {
     hints: shortcuts,
     hasSession: board.activeSessionId !== null,
     busy: board.busy,
-    inspectorOpen: state.inspectorOpen,
+    inspectorOpen: dockTabOpen(state.workspaceDock, 'inspector'),
     canPrevious:
       adjacentSessionId(visibleSessions, board.activeSessionId, 'previous', state.sessionUi.pinned) !==
       null,
@@ -9415,7 +9571,7 @@ export function App() {
     state.findOpen,
     state.findQuery,
     state.board.activeSessionId,
-    state.inspectorOpen,
+    state.workspaceDock,
     state.preferences.zoom,
     contentRevision,
   ]);
@@ -9509,6 +9665,12 @@ export function App() {
     telemetry.cacheReadTokens,
   )}, cost ${formatCost(telemetry.costUsd)}`;
   const hasSelectedTool = toolSelected !== null;
+  // T72: the unified dock's transient state, shared by the top-right controls
+  // and the dock itself (only one tab can ever be showing).
+  const filesDockActive = dockTabOpen(state.workspaceDock, 'files');
+  const reviewDockActive = dockTabOpen(state.workspaceDock, 'review');
+  const browserDockActive = dockTabOpen(state.workspaceDock, 'browser');
+  const inspectorDockActive = dockTabOpen(state.workspaceDock, 'inspector');
   const workbenchActionsVisible =
     state.phase === 'ready' && state.view === 'workbench' && !state.setupReconfigure;
 
@@ -9730,21 +9892,16 @@ export function App() {
       })
       .catch(() => undefined);
 
-    // T38: agent browser tools ask the workbench to reveal the Browser panel
+    // T38/T72: agent browser tools ask the workbench to reveal the Browser tab
     // when they open a page (the page is created hidden if the panel was
-    // closed, so it must never load unseen). Opening from here also closes the
-    // competing Review/Inspector drawers and only works in a ready shell.
+    // closed, so it must never load unseen). Opening from here brings the
+    // workbench forward and switches the unified dock to the Browser tab;
+    // it only works in a ready shell.
     void listenBrowserShowPanel(() => {
       const cur = ref.current;
-      if (!cur.browserOpen) {
-        openBrowser(browserTriggerRef.current);
-        return;
-      }
-      update((s) =>
-        s.view === 'workbench' && !s.reviewOpen && !s.inspectorOpen
-          ? s
-          : { ...s, view: 'workbench', reviewOpen: false, inspectorOpen: false },
-      );
+      if (cur.phase !== 'ready' || cur.setupReconfigure) return;
+      if (dockTabOpen(cur.workspaceDock, 'browser') && cur.view === 'workbench') return;
+      openBrowser(browserTriggerRef.current);
     })
       .then((stop) => {
         if (disposed) {
@@ -9972,112 +10129,148 @@ export function App() {
         )}
         {workbenchActionsVisible && (
           <div className="session-header-actions-group" role="group" aria-label="Session actions">
-            <button
-              ref={filesButtonRef}
-              type="button"
-              className={`icon-button topbar-action${state.filesOpen ? ' is-active' : ''}`}
-              aria-label={state.filesOpen ? 'Hide files' : 'Show files'}
-              aria-pressed={state.filesOpen}
-              aria-keyshortcuts={shortcutAriaMap?.toggleFiles}
-              title={
-                state.filesOpen
-                  ? shortcutTitle('Hide files', shortcuts.files)
-                  : shortcutTitle('Show files', shortcuts.files)
-              }
-              onClick={toggleFilesPanel}
-              data-files-toggle
-            >
-              <FolderTree size={15} aria-hidden="true" />
-            </button>
-            <button
-              ref={browserTriggerRef}
-              type="button"
-              className={`icon-button topbar-action browser-trigger${state.browserOpen ? ' is-active' : ''}`}
-              aria-label={state.browserOpen ? 'Hide browser' : 'Open browser'}
-              aria-pressed={state.browserOpen}
-              aria-keyshortcuts={shortcutAriaMap?.toggleBrowser}
-              title={
-                state.browserOpen
-                  ? shortcutTitle('Hide browser', shortcuts.browser)
-                  : shortcutTitle('Open browser', shortcuts.browser)
-              }
-              onClick={toggleBrowser}
-              data-browser-toggle
-            >
-              <Globe2 size={15} aria-hidden="true" />
-            </button>
-            <button
-              ref={reviewTriggerRef}
-              type="button"
-              className={`icon-button topbar-action review-trigger${state.reviewOpen ? ' is-active' : ''}`}
-              aria-label="Review changes"
-              aria-pressed={state.reviewOpen}
-              aria-keyshortcuts={shortcutAriaMap?.toggleReview}
-              title={
-                state.reviewOpen
-                  ? shortcutTitle('Close review', shortcuts.review)
-                  : shortcutTitle('Review changes', shortcuts.review)
-              }
-              onClick={toggleReview}
-            >
-              <FileDiff size={15} aria-hidden="true" />
-              <span className="topbar-action-label">Review</span>
-            </button>
-            <button
-              type="button"
-              className="icon-button topbar-action"
-              aria-label={state.undoing ? 'Undoing…' : 'Undo'}
-              title={
-                state.undoing
-                  ? 'Restoring the latest snapshot…'
-                  : 'Undo — restore the latest file snapshot for this session'
-              }
-              disabled={!board.activeSessionId || board.busy || state.undoing || state.resyncing}
-              onClick={() => void handleUndo()}
-            >
-              {state.undoing ? (
-                <Loader2 size={15} className="spin" aria-hidden="true" />
-              ) : (
-                <Undo2 size={15} aria-hidden="true" />
-              )}
-            </button>
-            <button
-              type="button"
-              className="icon-button topbar-action"
-              aria-label={state.redoing ? 'Redoing…' : 'Redo'}
-              title={
-                state.redoing
-                  ? 'Restoring the undone snapshot…'
-                  : 'Redo — restore the most recently undone file snapshot for this session'
-              }
-              disabled={!board.activeSessionId || board.busy || state.redoing || state.resyncing}
-              onClick={() => void handleRedo()}
-            >
-              {state.redoing ? (
-                <Loader2 size={15} className="spin" aria-hidden="true" />
-              ) : (
-                <Redo2 size={15} aria-hidden="true" />
-              )}
-            </button>
-            <button
-              type="button"
-              className={`icon-button topbar-action${state.inspectorOpen ? ' is-active' : ''}`}
-              aria-label={state.inspectorOpen ? 'Hide inspector' : 'Open inspector'}
-              aria-pressed={state.inspectorOpen}
-              title={
-                state.inspectorOpen
-                  ? 'Hide inspector'
-                  : hasSelectedTool
-                    ? 'Open the inspector — latest diff ready'
-                    : 'Open the inspector'
-              }
-              onClick={toggleInspector}
-            >
-              <PanelRight size={15} aria-hidden="true" />
-              {!state.inspectorOpen && hasSelectedTool && (
-                <span className="topbar-action-dot" aria-hidden="true" />
-              )}
-            </button>
+            {/* T72: one coherent dock group — a collapse/expand toggle for the
+                remembered tab, then the four tab triggers (Files · Review ·
+                Browser · Inspector). Active = that tab is showing; clicking it
+                again closes the dock. */}
+            <div className="dock-trigger-group" role="group" aria-label="Workspace dock">
+              <button
+                ref={dockToggleRef}
+                type="button"
+                className={`icon-button topbar-action dock-toggle${state.workspaceDock.open ? ' is-active' : ''}`}
+                aria-label={dockToggleLabel(state.workspaceDock.open, state.workspaceDock.tab)}
+                aria-pressed={state.workspaceDock.open}
+                aria-expanded={state.workspaceDock.open}
+                title={dockToggleLabel(state.workspaceDock.open, state.workspaceDock.tab)}
+                onClick={toggleDock}
+                data-dock-toggle
+              >
+                <PanelRight size={15} aria-hidden="true" />
+              </button>
+              <button
+                ref={filesButtonRef}
+                type="button"
+                className={`icon-button topbar-action dock-trigger${filesDockActive ? ' is-active' : ''}`}
+                aria-label={dockTriggerLabel('files', filesDockActive)}
+                aria-pressed={filesDockActive}
+                aria-expanded={filesDockActive}
+                aria-controls="dock-panel-files"
+                aria-keyshortcuts={shortcutAriaMap?.toggleFiles}
+                title={shortcutTitle(
+                  filesDockActive ? 'Close Files tab' : 'Open Files tab — workspace tree',
+                  shortcuts.files,
+                )}
+                onClick={toggleFilesPanel}
+                data-files-toggle
+                data-dock-trigger="files"
+              >
+                <FolderTree size={15} aria-hidden="true" />
+              </button>
+              <button
+                ref={reviewTriggerRef}
+                type="button"
+                className={`icon-button topbar-action dock-trigger review-trigger${reviewDockActive ? ' is-active' : ''}`}
+                aria-label={dockTriggerLabel('review', reviewDockActive)}
+                aria-pressed={reviewDockActive}
+                aria-expanded={reviewDockActive}
+                aria-controls="dock-panel-review"
+                aria-keyshortcuts={shortcutAriaMap?.toggleReview}
+                title={shortcutTitle(
+                  reviewDockActive
+                    ? 'Close Review tab'
+                    : 'Open Review tab — changed files and diffs',
+                  shortcuts.review,
+                )}
+                onClick={toggleReview}
+                data-dock-trigger="review"
+              >
+                <FileDiff size={15} aria-hidden="true" />
+              </button>
+              <button
+                ref={browserTriggerRef}
+                type="button"
+                className={`icon-button topbar-action dock-trigger browser-trigger${browserDockActive ? ' is-active' : ''}`}
+                aria-label={dockTriggerLabel('browser', browserDockActive)}
+                aria-pressed={browserDockActive}
+                aria-expanded={browserDockActive}
+                aria-controls="dock-panel-browser"
+                aria-keyshortcuts={shortcutAriaMap?.toggleBrowser}
+                title={shortcutTitle(
+                  browserDockActive
+                    ? 'Close Browser tab'
+                    : 'Open Browser tab — in-app web view',
+                  shortcuts.browser,
+                )}
+                onClick={toggleBrowser}
+                data-browser-toggle
+                data-dock-trigger="browser"
+              >
+                <Globe2 size={15} aria-hidden="true" />
+              </button>
+              <button
+                ref={inspectorTriggerRef}
+                type="button"
+                className={`icon-button topbar-action dock-trigger inspector-trigger${inspectorDockActive ? ' is-active' : ''}`}
+                aria-label={dockTriggerLabel('inspector', inspectorDockActive)}
+                aria-pressed={inspectorDockActive}
+                aria-expanded={inspectorDockActive}
+                aria-controls="dock-panel-inspector"
+                title={
+                  inspectorDockActive
+                    ? 'Close Inspector tab'
+                    : hasSelectedTool
+                      ? 'Open Inspector tab — latest diff ready'
+                      : 'Open Inspector tab — selected tool, plan and diagnostics'
+                }
+                onClick={toggleInspector}
+                data-inspector-toggle
+                data-dock-trigger="inspector"
+              >
+                <Wrench size={15} aria-hidden="true" />
+                {!inspectorDockActive && hasSelectedTool && (
+                  <span className="topbar-action-dot" aria-hidden="true" />
+                )}
+              </button>
+            </div>
+            <span className="topbar-action-sep" aria-hidden="true" />
+            <div className="history-action-group" role="group" aria-label="Snapshot history">
+              <button
+                type="button"
+                className="icon-button topbar-action"
+                aria-label={state.undoing ? 'Undoing…' : 'Undo'}
+                title={
+                  state.undoing
+                    ? 'Restoring the latest snapshot…'
+                    : 'Undo — restore the latest file snapshot for this session'
+                }
+                disabled={!board.activeSessionId || board.busy || state.undoing || state.resyncing}
+                onClick={() => void handleUndo()}
+              >
+                {state.undoing ? (
+                  <Loader2 size={15} className="spin" aria-hidden="true" />
+                ) : (
+                  <Undo2 size={15} aria-hidden="true" />
+                )}
+              </button>
+              <button
+                type="button"
+                className="icon-button topbar-action"
+                aria-label={state.redoing ? 'Redoing…' : 'Redo'}
+                title={
+                  state.redoing
+                    ? 'Restoring the undone snapshot…'
+                    : 'Redo — restore the most recently undone file snapshot for this session'
+                }
+                disabled={!board.activeSessionId || board.busy || state.redoing || state.resyncing}
+                onClick={() => void handleRedo()}
+              >
+                {state.redoing ? (
+                  <Loader2 size={15} className="spin" aria-hidden="true" />
+                ) : (
+                  <Redo2 size={15} aria-hidden="true" />
+                )}
+              </button>
+            </div>
             <TerminalToggleButton
               open={state.terminalOpen}
               shortcut={shortcuts.terminal}
@@ -10388,9 +10581,13 @@ export function App() {
 
   const workbenchView = (
     <div
-      className={`workspace-body${state.inspectorOpen ? ' with-inspector' : ''}${
-        state.filesOpen ? ' with-files' : ''
-      }${state.reviewOpen ? ' with-review' : ''}${state.browserOpen ? ' with-browser' : ''}`}
+      className={`workspace-body${state.workspaceDock.open ? ' with-dock' : ''}${
+        state.workspaceDock.open &&
+        state.workspaceDock.tab === 'review' &&
+        state.workspaceDock.expanded
+          ? ' with-dock-expanded'
+          : ''
+      }`}
     >
       <div className="content-viewport workbench-viewport">
         {sideTabStripVisible && (
@@ -10533,52 +10730,71 @@ export function App() {
         </div>
       </div>
 
-      <FilesPanel
-        open={state.filesOpen}
-        workspacePath={board.workspacePath}
-        activePath={state.fileViewerOpen ? state.fileViewerPath : null}
-        editors={state.openInEditors}
-        revealLabel={REVEAL_LABEL}
-        onClose={() => closeFilesPanel(true)}
-        onOpenFile={(path) => {
-          const anchor =
-            document.activeElement instanceof HTMLElement ? document.activeElement : null;
-          fileViewerReturnFocusRef.current = anchor;
-          void loadFileViewer(path);
+      {/* T72: one unified Workspace dock on the right. All four tab panels stay
+          mounted (hidden while inactive): the Browser keeps receiving backend
+          state and each panel's own open/reset semantics are unchanged. */}
+      <WorkspaceDock
+        open={state.workspaceDock.open}
+        tab={state.workspaceDock.tab}
+        expanded={state.workspaceDock.expanded}
+        reviewCount={state.reviewChangedFiles}
+        inspectorReady={hasSelectedTool}
+        tabTitles={{
+          files: shortcutTitle('Workspace files', shortcuts.files),
+          review: shortcutTitle('Review changed files and diffs', shortcuts.review),
+          browser: shortcutTitle('In-app browser', shortcuts.browser),
+          inspector: 'Selected tool, plan and diagnostics',
         }}
-        onOpenInEditor={(path, editorId) => {
-          void handleOpenInEditor(path, editorId);
-        }}
-        onReveal={(path) => {
-          void handleRevealInFiles(path);
-        }}
-      />
+        onTabChange={handleDockTabChange}
+        onClose={() => closeDock(true)}
+      >
+        <FilesPanel
+          open={filesDockActive}
+          workspacePath={board.workspacePath}
+          activePath={state.fileViewerOpen ? state.fileViewerPath : null}
+          editors={state.openInEditors}
+          revealLabel={REVEAL_LABEL}
+          onClose={() => closeFilesPanel(true)}
+          onOpenFile={(path) => {
+            const anchor =
+              document.activeElement instanceof HTMLElement ? document.activeElement : null;
+            fileViewerReturnFocusRef.current = anchor;
+            void loadFileViewer(path);
+          }}
+          onOpenInEditor={(path, editorId) => {
+            void handleOpenInEditor(path, editorId);
+          }}
+          onReveal={(path) => {
+            void handleRevealInFiles(path);
+          }}
+        />
 
-      <Inspector
-        open={state.inspectorOpen}
-        tool={toolSelected}
-        todos={board.todos}
-        warnings={board.warnings}
-        diagnostics={board.diagnostics}
-        onClose={closeInspector}
-      />
+        <ReviewPanel
+          open={reviewDockActive}
+          sessionId={board.activeSessionId}
+          refreshKey={state.reviewRefreshKey}
+          expanded={state.workspaceDock.expanded && reviewDockActive}
+          onExpandedChange={setReviewExpanded}
+          onCountChange={handleReviewCountChange}
+          onQuote={handleAddQuote}
+          onClose={() => closeReview()}
+        />
 
-      <ReviewPanel
-        open={state.reviewOpen}
-        sessionId={board.activeSessionId}
-        refreshKey={state.reviewRefreshKey}
-        shortcut={shortcuts.review}
-        onQuote={handleAddQuote}
-        onClose={() => closeReview()}
-      />
+        <BrowserPanel
+          open={browserDockActive}
+          active={browserActive}
+          onQuote={handleAddQuote}
+          onClose={() => closeBrowser(true)}
+        />
 
-      <BrowserPanel
-        open={state.browserOpen}
-        active={browserActive}
-        shortcut={shortcuts.browser}
-        onQuote={handleAddQuote}
-        onClose={() => closeBrowser(true)}
-      />
+        <Inspector
+          open={inspectorDockActive}
+          tool={toolSelected}
+          todos={board.todos}
+          warnings={board.warnings}
+          diagnostics={board.diagnostics}
+        />
+      </WorkspaceDock>
     </div>
   );
 
@@ -10799,8 +11015,10 @@ export function App() {
                 view: 'workbench',
                 paletteOpen: false,
                 modelPickerOpen: false,
-                reviewOpen: false,
-                inspectorOpen: false,
+                workspaceDock: closeWorkspaceDockTabs(s.workspaceDock, [
+                  'review',
+                  'inspector',
+                ]),
               }))
             }
           />

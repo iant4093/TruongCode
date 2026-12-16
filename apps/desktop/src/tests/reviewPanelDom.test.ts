@@ -1,9 +1,12 @@
 // @vitest-environment jsdom
-// T61 DOM tests for the Review drawer: the header Expand / Restore toggle
-// (aria-pressed, labels, slot class), Esc exits expanded before closing,
-// closing and session switches reset expanded, and T49 diff quote selection
-// keeps working in the expanded state. Layout containment itself (no off-screen
-// clipping, internal diff scroll) is covered by the Playwright QA pass.
+// T61 DOM tests for the Review drawer — updated for T72, where Review is the
+// **Review** tab of the unified Workspace dock: the toolbar Expand / Restore
+// toggle (aria-pressed, labels, `is-expanded`), Esc exits expanded before
+// closing, closing and session switches reset expanded, controlled
+// `expanded`/`onExpandedChange` hand the full-width state to the dock, and T49
+// diff quote selection keeps working in the expanded state. The dock itself
+// (tab strip, close, width) is covered by workspaceDockDom.test.ts and the
+// Playwright QA pass.
 //
 // T68 adds source switching tests: Session default, Uncommitted/Branch fetch
 // arguments, base selection, per-source empty/error copy, non-Git disabled
@@ -102,7 +105,6 @@ async function renderPanel(overrides: Partial<ReviewPanelProps> = {}): Promise<v
     open: true,
     sessionId: SESSION_ID,
     refreshKey: 0,
-    shortcut: '⌥⌘B',
     onClose,
     onQuote,
     ...overrides,
@@ -122,8 +124,8 @@ async function rerender(next: Partial<ReviewPanelProps>): Promise<void> {
 }
 
 function slot(): HTMLElement {
-  const node = container.querySelector<HTMLElement>('.review-slot');
-  if (node === null) throw new Error('Missing .review-slot');
+  const node = container.querySelector<HTMLElement>('.review-panel');
+  if (node === null) throw new Error('Missing .review-panel');
   return node;
 }
 
@@ -190,10 +192,12 @@ describe('ReviewPanel — contained drawer + Expand / Restore (T61)', () => {
     const addedText = Array.from(container.querySelectorAll('.review-diff .diff-text'));
     expect(addedText.some((node) => node.textContent === LONG_LINE)).toBe(true);
 
-    // Quote, Refresh, Expand and Close stay present in the header.
+    // Quote, Refresh and Expand stay present in the toolbar; Close now lives
+    // on the dock header (T72).
     expect(action('Quote selection')).toBeTruthy();
     expect(action('Refresh changes')).toBeTruthy();
-    expect(action('Close review')).toBeTruthy();
+    expect(slot().getAttribute('role')).toBe('tabpanel');
+    expect(slot().getAttribute('aria-labelledby')).toBe('dock-tab-review');
     const expand = expandButton();
     expect(expand.getAttribute('aria-label')).toBe('Expand review');
     expect(expand.getAttribute('aria-pressed')).toBe('false');
@@ -201,30 +205,29 @@ describe('ReviewPanel — contained drawer + Expand / Restore (T61)', () => {
     expect(slot().getAttribute('data-review-expanded')).toBe('false');
   });
 
-  it('Expand widens the slot to full workspace width, Restore collapses it, and Esc exits expand before closing', async () => {
+  it('Expand toggles the full-width state, Restore collapses it, and Esc exits expand before closing', async () => {
     await renderPanel();
     act(() => expandButton().click());
     expect(slot().classList.contains('is-expanded')).toBe(true);
     expect(slot().getAttribute('data-review-expanded')).toBe('true');
-    expect(slot().classList.contains('is-open')).toBe(true);
+    expect(slot().hidden).toBe(false);
     expect(expandButton().getAttribute('aria-label')).toBe('Restore review');
     expect(expandButton().getAttribute('aria-pressed')).toBe('true');
-    // The other header actions are still there in the expanded state.
+    // The other toolbar actions are still there in the expanded state.
     expect(action('Quote selection')).toBeTruthy();
     expect(action('Refresh changes')).toBeTruthy();
-    expect(action('Close review')).toBeTruthy();
 
-    // Restore via the toggle returns to the contained drawer.
+    // Restore via the toggle returns to the contained dock width.
     act(() => expandButton().click());
     expect(slot().classList.contains('is-expanded')).toBe(false);
     expect(expandButton().getAttribute('aria-label')).toBe('Expand review');
 
-    // Esc while inside the drawer exits expand first and does not close.
+    // Esc while inside the Review tab exits expand first and does not close.
     act(() => expandButton().click());
     expect(slot().classList.contains('is-expanded')).toBe(true);
     pressEscape(expandButton());
     expect(slot().classList.contains('is-expanded')).toBe(false);
-    expect(slot().classList.contains('is-open')).toBe(true);
+    expect(slot().hidden).toBe(false);
     expect(onClose).not.toHaveBeenCalled();
 
     // A second Esc closes the review.
@@ -283,10 +286,27 @@ describe('ReviewPanel — contained drawer + Expand / Restore (T61)', () => {
     expect(onClose).not.toHaveBeenCalled();
   });
 
-  it('Close still calls onClose from the header in the expanded state', async () => {
-    await renderPanel();
+  it('hands Expand / Restore to the dock through controlled expanded + onExpandedChange', async () => {
+    const onExpandedChange = vi.fn();
+    await renderPanel({ expanded: false, onExpandedChange });
     act(() => expandButton().click());
-    act(() => action('Close review').click());
+    expect(onExpandedChange).toHaveBeenLastCalledWith(true);
+    // Controlled: the visual state follows the prop until the dock updates it.
+    expect(expandButton().getAttribute('aria-pressed')).toBe('false');
+    expect(slot().classList.contains('is-expanded')).toBe(false);
+
+    await rerender({ expanded: true, onExpandedChange });
+    expect(expandButton().getAttribute('aria-pressed')).toBe('true');
+    expect(expandButton().getAttribute('aria-label')).toBe('Restore review');
+    expect(slot().classList.contains('is-expanded')).toBe(true);
+
+    // Esc inside the expanded tab restores first (reported to the dock), not close.
+    pressEscape(expandButton());
+    expect(onExpandedChange).toHaveBeenLastCalledWith(false);
+    expect(onClose).not.toHaveBeenCalled();
+
+    await rerender({ expanded: false, onExpandedChange });
+    pressEscape(expandButton());
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 });

@@ -1,9 +1,11 @@
-// T32 workspace Files tree: a compact left drawer inside the workbench backed
-// by the bounded, `.gitignore`-aware `list_workspace_tree` host listing.
-// Expand/collapse directories, open files in the T17 read-only viewer, refresh,
+// T32 workspace Files tree, hosted as the **Files** tab of the T72 unified
+// Workspace dock (it used to be an independent left drawer). The bounded,
+// `.gitignore`-aware `list_workspace_tree` host listing is unchanged:
+// expand/collapse directories, open files in the T17 read-only viewer, refresh,
 // active-file highlight, roving-focus keyboard navigation (↑/↓/←/→/Home/End/
-// Enter/Space), inline loading/error/empty/truncated states, right-click
-// Open / Open in editor / Reveal, and narrow-viewport overlay behavior (CSS).
+// Enter/Space), inline loading/error/empty/truncated states and the right-click
+// Open / Open in editor / Reveal menu. The dock owns the single header, close
+// control and width; this panel only adds a quiet workspace toolbar.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   KeyboardEvent as ReactKeyboardEvent,
@@ -14,14 +16,13 @@ import {
   FileText,
   Folder,
   FolderOpen,
-  FolderTree,
   Loader2,
   RefreshCw,
-  X,
 } from 'lucide-react';
 import type { OpenInEditor } from '../contract';
 import { listWorkspaceTree } from '../contract';
-import { describeError } from '../lib/format';
+import { describeError, pluralize } from '../lib/format';
+import { workspaceBasename } from '../lib/view';
 import {
   FILES_EMPTY_LABEL,
   buildFileTree,
@@ -102,8 +103,6 @@ export function FilesPanel({
   // task as a focus change (Tab/click → arrow) always reads the current row.
   const activeTreePathRef = useRef<string | null>(null);
   const rowRefs = useRef(new Map<string, HTMLDivElement>());
-  const shouldFocusRef = useRef(false);
-  const wasOpenRef = useRef(false);
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
 
@@ -151,33 +150,23 @@ export function FilesPanel({
     };
   }, [open, refreshTick, workspacePath]);
 
-  // Opening the panel moves focus into the tree (active file → first row).
-  useEffect(() => {
-    if (open && !wasOpenRef.current) shouldFocusRef.current = true;
-    if (!open) wasOpenRef.current = false;
-    else wasOpenRef.current = true;
-  }, [open]);
-
   // Keep ancestors of the file open in the viewer expanded so its row shows.
   useEffect(() => {
     if (!open || !activePath) return;
     setExpanded((previous) => expandAncestors(previous, activePath));
   }, [open, activePath]);
 
-  // Active row follows: current row → open viewer file → first row. Focus is
-  // only moved for an explicit open or keyboard navigation, never on a refresh
-  // while the user is typing elsewhere.
+  // Active row follows: current row → open viewer file → first row, so the
+  // roving tabindex always has a reachable row. T72: the dock tab strip keeps
+  // keyboard focus when a tab is switched with ←/→, so opening Files no longer
+  // steals focus into the tree; Tab enters the tree on the active row and the
+  // tree's own ↑/↓/←/→/Home/End/Enter/Space handling is unchanged.
   useEffect(() => {
     if (!open || loading || error !== null) return;
     const preferred = pickTreeFocus(rows, [activeTreePath, activePath]);
     if (preferred === null) return;
     if (preferred !== activeTreePathRef.current) {
       selectTreePath(preferred);
-      return;
-    }
-    if (shouldFocusRef.current) {
-      shouldFocusRef.current = false;
-      rowRefs.current.get(preferred)?.focus();
     }
   }, [open, loading, error, rows, activeTreePath, activePath, selectTreePath]);
 
@@ -272,57 +261,50 @@ export function FilesPanel({
   const refresh = () => setRefreshTick((tick) => tick + 1);
 
   return (
-    <aside
-      className="files-slot"
+    <section
+      className="dock-panel files-panel"
+      id="dock-panel-files"
+      role="tabpanel"
+      aria-labelledby="dock-tab-files"
+      hidden={!open}
       inert={!open}
-      aria-hidden={!open}
+      data-dock-panel="files"
       data-files-panel={open ? 'open' : 'closed'}
       data-files-workspace={workspacePath}
+      onKeyDown={(event) => {
+        // The tree handles its own Escape (and stops propagation); this covers
+        // focus on the Refresh toolbar button or the panel itself.
+        if (event.key !== 'Escape') return;
+        event.preventDefault();
+        event.stopPropagation();
+        closeRef.current();
+      }}
     >
-      <div
-        className="files-drawer"
-        role="region"
-        aria-label="Workspace files"
-        onKeyDown={(event) => {
-          // The tree handles its own Escape (and stops propagation); this
-          // covers focus on the Refresh/Close header buttons too.
-          if (event.key !== 'Escape') return;
-          event.preventDefault();
-          event.stopPropagation();
-          closeRef.current();
-        }}
-      >
-        <header className="files-head">
-          <div className="files-title-row">
-            <FolderTree size={15} strokeWidth={1.7} aria-hidden="true" />
-            <span className="files-title">Files</span>
-          </div>
-          <div className="files-head-actions">
-            <button
-              type="button"
-              className="icon-button files-action"
-              aria-label="Refresh files"
-              title="Refresh files"
-              onClick={refresh}
-            >
-              <RefreshCw
-                size={14}
-                strokeWidth={1.7}
-                aria-hidden="true"
-                className={loading ? 'spin' : undefined}
-              />
-            </button>
-            <button
-              type="button"
-              className="icon-button files-action"
-              aria-label="Close files"
-              title="Close files (Esc)"
-              onClick={() => closeRef.current()}
-            >
-              <X size={15} strokeWidth={1.7} aria-hidden="true" />
-            </button>
-          </div>
-        </header>
+      <div className="files-toolbar">
+        <span className="files-toolbar-path" title={workspacePath}>
+          <Folder size={13} strokeWidth={1.7} aria-hidden="true" />
+          <span className="files-toolbar-name">{workspaceBasename(workspacePath)}</span>
+          {tree.length > 0 && (
+            <span className="files-toolbar-count muted tabular" data-files-count>
+              {pluralize(files.length, 'file')}
+            </span>
+          )}
+        </span>
+        <button
+          type="button"
+          className="icon-button files-action"
+          aria-label="Refresh files"
+          title="Refresh files"
+          onClick={refresh}
+        >
+          <RefreshCw
+            size={14}
+            strokeWidth={1.7}
+            aria-hidden="true"
+            className={loading ? 'spin' : undefined}
+          />
+        </button>
+      </div>
         <div className="files-body">
           {error !== null ? (
             <div className="files-state is-error" role="alert">
@@ -418,7 +400,6 @@ export function FilesPanel({
             </>
           )}
         </div>
-      </div>
-    </aside>
+    </section>
   );
 }

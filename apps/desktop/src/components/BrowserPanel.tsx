@@ -1,8 +1,9 @@
-// T38 — in-app Browser panel.
+// T38 — in-app Browser panel (T72: the **Browser** tab of the unified
+// Workspace dock; it used to be an independent right-hand drawer).
 //
-// A right-side workbench drawer (same slot geometry as Review) whose content
-// area is a real Tauri child webview (WKWebView / WebView2 / WebKitGTK).
-// This component owns the HTML chrome (back / forward / reload-stop, editable
+// A workbench tool whose content area is a real Tauri child webview (WKWebView
+// / WebView2 / WebKitGTK). This component owns the HTML chrome (browser tabs,
+// back / forward / reload-stop, editable
 // URL bar, title + status, open-in-external, close) and *measures* the content
 // rectangle so the native view can be positioned above it.
 //
@@ -90,19 +91,17 @@ import type { QuoteDraft } from '../lib/messageQuotes';
 import { isTauri } from '../lib/tauri';
 
 export interface BrowserPanelProps {
-  /** Drawer visibility (workbench view only — the App mounts it there). */
+  /** Tab visibility (the Browser tab is open in the Workspace dock). */
   open: boolean;
   /** Whether the native page may be on screen: workbench, no App overlay. */
   active: boolean;
-  /** Platform shortcut label shown in the close tooltip. */
-  shortcut: string;
   /** T53: add a selected-page-text quote card to the composer (App's
    * `handleAddQuote`: normalize/cap/dedupe/limit + focus the composer). */
   onQuote?: (draft: QuoteDraft) => void;
   onClose: () => void;
 }
 
-export function BrowserPanel({ open, active, shortcut, onQuote, onClose }: BrowserPanelProps) {
+export function BrowserPanel({ open, active, onQuote, onClose }: BrowserPanelProps) {
   const [browser, setBrowser] = useState<BrowserState>(EMPTY_BROWSER_STATE);
   const [draft, setDraft] = useState('');
   const [editing, setEditing] = useState(false);
@@ -618,52 +617,17 @@ export function BrowserPanel({ open, active, shortcut, onQuote, onClose }: Brows
   const paused = browser.page_open && (!active || domBlocked);
 
   return (
-    <div
-      className={`browser-slot${open ? ' is-open' : ''}`}
+    <section
+      className="dock-panel browser-panel"
+      id="dock-panel-browser"
+      role="tabpanel"
+      aria-labelledby="dock-tab-browser"
+      hidden={!open}
       inert={!open}
-      aria-hidden={!open}
-      data-browser-slot
+      onKeyDown={onPanelKeyDown}
+      data-browser-panel
+      data-dock-panel="browser"
     >
-      <aside
-        className="browser-drawer"
-        role="dialog"
-        aria-modal="false"
-        aria-label="Browser"
-        tabIndex={-1}
-        onKeyDown={onPanelKeyDown}
-        data-browser-panel
-      >
-        <header className="browser-heading">
-          <div className="browser-heading-title">
-            <Globe2 size={15} aria-hidden="true" />
-            <span className="browser-title">Browser</span>
-          </div>
-          <div className="browser-heading-actions">
-            <button
-              type="button"
-              className="icon-button browser-action"
-              aria-label="Open in system browser"
-              title={
-                externalUrl === null
-                  ? 'Nothing to open in the system browser yet'
-                  : 'Open this page in the system browser'
-              }
-              disabled={externalUrl === null}
-              onClick={() => void openExternal()}
-            >
-              <ExternalLink size={14} aria-hidden="true" />
-            </button>
-            <button
-              type="button"
-              className="icon-button browser-action"
-              aria-label="Close browser"
-              title={shortcut ? `Close browser (${shortcut})` : 'Close browser'}
-              onClick={onClose}
-            >
-              <X size={15} aria-hidden="true" />
-            </button>
-          </div>
-        </header>
 
         <div className="browser-tabs" role="group" aria-label="Browser tabs" data-browser-tabs>
           {browser.tabs.map((tab) => {
@@ -825,13 +789,29 @@ export function BrowserPanel({ open, active, shortcut, onQuote, onClose }: Brows
           <span className="browser-meta-title" title={title} data-browser-title>
             {title}
           </span>
-          <span
-            className={`browser-meta-status${browser.loading ? ' is-loading' : ''}`}
-            data-browser-status
-            role="status"
-          >
-            {browser.loading && <Loader2 size={11} className="spin" aria-hidden="true" />}
-            {status}
+          <span className="browser-meta-tools">
+            <button
+              type="button"
+              className="icon-button browser-action browser-external-action"
+              aria-label="Open in system browser"
+              title={
+                externalUrl === null
+                  ? 'Nothing to open in the system browser yet'
+                  : 'Open this page in the system browser'
+              }
+              disabled={externalUrl === null}
+              onClick={() => void openExternal()}
+            >
+              <ExternalLink size={13} aria-hidden="true" />
+            </button>
+            <span
+              className={`browser-meta-status${browser.loading ? ' is-loading' : ''}`}
+              data-browser-status
+              role="status"
+            >
+              {browser.loading && <Loader2 size={11} className="spin" aria-hidden="true" />}
+              {status}
+            </span>
           </span>
         </div>
 
@@ -1032,7 +1012,6 @@ export function BrowserPanel({ open, active, shortcut, onQuote, onClose }: Brows
             </div>
           ) : null}
         </div>
-      </aside>
-    </div>
+    </section>
   );
 }

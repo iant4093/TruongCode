@@ -1,6 +1,7 @@
-// T30 — session-wide Review pane (T68 adds Session / Uncommitted / Branch sources).
+// T30 — session-wide Review pane (T68 adds Session / Uncommitted / Branch
+// sources; T72 hosts it as the **Review** tab of the unified Workspace dock).
 //
-// A read-only right-hand drawer inside the workbench: the active session's
+// A read-only right-hand workbench tool: the active session's
 // changed files (earliest snapshot baseline → current workspace, scoped to the
 // union of that session's recorded snapshot paths) grouped as Modified / Added
 // / Deleted, with the selected file's bounded unified diff below. Every
@@ -16,8 +17,16 @@
 //
 // T49: a passage selected inside the diff pane can be quoted into the composer
 // — via the shared floating Quote button (`QuoteSelectionPopover`) or the
-// header `Quote selection` action (enabled while a diff selection exists) —
+// toolbar `Quote selection` action (enabled while a diff selection exists) —
 // as `Review · <path>`. Review keyboard navigation/scroll/copy stay unchanged.
+//
+// T72: the dock owns the tab strip, close control and width. This component
+// contributes a compact toolbar (source selector + summary + Quote / Refresh /
+// Expand actions) and the file-list/diff body. Expand is controlled by App so
+// the whole dock can fill the workbench body; `expanded`/`onExpandedChange`
+// are optional (uncontrolled fallback) so the component remains testable in
+// isolation. The dock is the only close affordance; `onClose` is still called
+// by Escape and by the dock's close button through App.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
@@ -30,7 +39,6 @@ import {
   Minimize2,
   Quote as QuoteIcon,
   RefreshCw,
-  X,
 } from 'lucide-react';
 import {
   reviewChanges,
@@ -64,17 +72,20 @@ import { NoticeBanner } from './Notice';
 import { Spinner } from './ui';
 
 export interface ReviewPanelProps {
-  /** Whether the drawer is open (kept mounted for the slide transition). */
+  /** Whether the Review tab is showing (kept mounted; hidden while inactive). */
   open: boolean;
   /** Active workspace session; `null` on a fresh draft thread. */
   sessionId: string | null;
   /** Bumped by the shell after undo / a finished turn so an open review refreshes. */
   refreshKey: number;
-  /** Platform shortcut label shown in the close tooltip. */
-  shortcut: string;
   onClose: () => void;
   /** T49: add the selected diff passage to the composer's quote cards. */
   onQuote: (draft: QuoteDraft) => void;
+  /** T72: controlled Review expansion (the dock fills the workbench body). */
+  expanded?: boolean;
+  onExpandedChange?: (expanded: boolean) => void;
+  /** T72: changed-file count for the dock tab badge (`null` when unknown/empty). */
+  onCountChange?: (count: number | null) => void;
 }
 
 type ReviewPhase = 'idle' | 'loading' | 'ready' | 'error';
@@ -97,9 +108,11 @@ export function ReviewPanel({
   open,
   sessionId,
   refreshKey,
-  shortcut,
   onClose,
   onQuote,
+  expanded: controlledExpanded,
+  onExpandedChange,
+  onCountChange,
 }: ReviewPanelProps) {
   const [phase, setPhase] = useState<ReviewPhase>('idle');
   const [review, setReview] = useState<SessionReview | null>(null);
@@ -109,35 +122,44 @@ export function ReviewPanel({
   // reopen and session change (default: Session / automatic base).
   const [source, setSource] = useState<ReviewSource>('session');
   const [base, setBase] = useState<string | null>(null);
-  // T61: the drawer can temporarily take the full workspace width so long
-  // paths and wide diffs are readable; closing or switching sessions resets it.
-  const [expanded, setExpanded] = useState(false);
+  // T61: Review can temporarily take the full workbench width so long paths and
+  // wide diffs are readable. T72 controls this from App (the dock itself gets
+  // the `is-expanded` width); the local state keeps standalone renders working.
+  const [uncontrolledExpanded, setUncontrolledExpanded] = useState(false);
+  const expanded = controlledExpanded ?? uncontrolledExpanded;
+  const onExpandedChangeRef = useRef(onExpandedChange);
+  onExpandedChangeRef.current = onExpandedChange;
+  const changeExpanded = useCallback((next: boolean) => {
+    setUncontrolledExpanded(next);
+    onExpandedChangeRef.current?.(next);
+  }, []);
+  const onCountChangeRef = useRef(onCountChange);
+  onCountChangeRef.current = onCountChange;
   const [selectionQuote, setSelectionQuote] = useState<ReviewSelectionQuote | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
   const requestRef = useRef(0);
-  const panelRef = useRef<HTMLElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const diffRef = useRef<HTMLDivElement | null>(null);
 
   // A different session starts from its own first changed file and the default
-  // Session source.
+  // Session source, and leaves the full-width state (T61 reset).
   useEffect(() => {
     setSelectedPath(null);
-    setExpanded(false);
+    changeExpanded(false);
     setSource('session');
     setBase(null);
-  }, [sessionId]);
+  }, [sessionId, changeExpanded]);
 
-  // Reopening the drawer starts fresh; closing drops the old selection, source
-  // and base choice.
+  // Reopening the tab starts fresh; closing (dock closed, tab switched or
+  // session changed) drops the old selection, source, base and expansion.
   useEffect(() => {
     if (!open) {
       setSelectedPath(null);
-      setExpanded(false);
+      changeExpanded(false);
       setSource('session');
       setBase(null);
     }
-  }, [open]);
+  }, [open, changeExpanded]);
 
   // Switching source or base starts at the new source's first file.
   useEffect(() => {
@@ -184,6 +206,13 @@ export function ReviewPanel({
     };
   }, [open, sessionId, source, base, refreshKey, reloadKey]);
 
+  // T72: surface the changed-file count for the dock's Review tab badge. The
+  // last known count stays while a refetch is in flight; zero hides the badge.
+  const changedFileCount = review !== null ? review.files.length : null;
+  useEffect(() => {
+    onCountChangeRef.current?.(changedFileCount);
+  }, [changedFileCount]);
+
   // T49: track a live selection inside the diff body so the header Quote
   // action enables only when there is something honest to quote. The shared
   // floating button resolves the same selection independently; both paths go
@@ -222,16 +251,6 @@ export function ReviewPanel({
     clearTranscriptSelection();
     setSelectionQuote(null);
   }, [onQuote, selectionQuote]);
-
-  // Move keyboard focus into the drawer on open (focus returns to the trigger
-  // via the shell's close handler).
-  useEffect(() => {
-    if (!open) return;
-    const timer = window.setTimeout(() => {
-      panelRef.current?.focus({ preventScroll: true });
-    }, 0);
-    return () => window.clearTimeout(timer);
-  }, [open]);
 
   const files = review?.files ?? [];
   const groups = useMemo(() => groupReviewFiles(files), [files]);
@@ -280,7 +299,7 @@ export function ReviewPanel({
       event.stopPropagation();
       // T61: Esc leaves the full-width state first, then a second Esc closes.
       if (expanded) {
-        setExpanded(false);
+        changeExpanded(false);
         return;
       }
       onClose();
@@ -337,90 +356,23 @@ export function ReviewPanel({
   };
 
   return (
-    <div
-      className={`review-slot${open ? ' is-open' : ''}${expanded ? ' is-expanded' : ''}`}
+    <section
+      className={`dock-panel review-panel${expanded ? ' is-expanded' : ''}`}
+      id="dock-panel-review"
+      role="tabpanel"
+      aria-labelledby="dock-tab-review"
+      hidden={!open}
       inert={!open}
-      aria-hidden={!open}
+      tabIndex={-1}
+      data-dock-panel="review"
       data-review-expanded={expanded ? 'true' : 'false'}
+      onKeyDown={onPanelKeyDown}
     >
-      <aside
-        ref={panelRef}
-        className="review-drawer"
-        role="dialog"
-        aria-modal="false"
-        aria-label="Review changes"
-        tabIndex={-1}
-        onKeyDown={onPanelKeyDown}
-      >
-        <header className="review-heading">
-          <div className="review-heading-title">
-            <FileDiff size={15} aria-hidden="true" />
-            <span className="review-title">Review</span>
-            {summaryVisible && review !== null && (
-              <span className="review-summary muted tabular" data-review-summary>
-                {reviewSummary(review.totals)}
-              </span>
-            )}
-          </div>
-          <div className="review-heading-actions">
-            <button
-              type="button"
-              className="icon-button review-action review-quote-action"
-              aria-label={QUOTE_COPY.quoteSelection}
-              title="Quote selection into chat"
-              data-testid="review-quote-action"
-              disabled={selectionQuote === null}
-              onMouseDown={(event) => {
-                // Keep the diff selection alive through the click; the draft is
-                // captured from state or the live selection in the handler.
-                event.preventDefault();
-              }}
-              onClick={quoteSelectedDiff}
-            >
-              <QuoteIcon size={14} strokeWidth={1.9} aria-hidden="true" />
-            </button>
-            <button
-              type="button"
-              className="icon-button review-action"
-              aria-label="Refresh changes"
-              title="Refresh changes"
-              onClick={refresh}
-              disabled={loading}
-            >
-              <RefreshCw
-                size={14}
-                className={loading ? 'spin' : undefined}
-                aria-hidden="true"
-              />
-            </button>
-            <button
-              type="button"
-              className="icon-button review-action review-expand-action"
-              aria-label={expanded ? 'Restore review' : 'Expand review'}
-              aria-pressed={expanded}
-              title={expanded ? 'Restore review to a drawer' : 'Expand review to the full workspace'}
-              data-testid="review-expand-action"
-              onClick={() => setExpanded((value) => !value)}
-            >
-              {expanded ? (
-                <Minimize2 size={14} aria-hidden="true" />
-              ) : (
-                <Maximize2 size={14} aria-hidden="true" />
-              )}
-            </button>
-            <button
-              type="button"
-              className="icon-button review-action"
-              aria-label="Close review"
-              title={shortcut ? `Close review (${shortcut})` : 'Close review'}
-              onClick={onClose}
-            >
-              <X size={15} aria-hidden="true" />
-            </button>
-          </div>
-        </header>
-
-        <div className="review-sources" data-review-sources data-review-source-current={source}>
+        <div
+          className="review-toolbar review-sources"
+          data-review-sources
+          data-review-source-current={source}
+        >
           <div className="review-source-tabs" role="group" aria-label="Review source">
             {REVIEW_SOURCES.map((option) => {
               const disabled = sourceDisabled(option);
@@ -480,6 +432,64 @@ export function ReviewPanel({
               {availability.note}
             </span>
           )}
+          <div className="review-toolbar-end">
+            {summaryVisible && review !== null && (
+              <span className="review-summary muted tabular" data-review-summary>
+                {reviewSummary(review.totals)}
+              </span>
+            )}
+            <div className="review-toolbar-actions" role="group" aria-label="Review actions">
+              <button
+                type="button"
+                className="icon-button review-action review-quote-action"
+                aria-label={QUOTE_COPY.quoteSelection}
+                title="Quote selection into chat"
+                data-testid="review-quote-action"
+                disabled={selectionQuote === null}
+                onMouseDown={(event) => {
+                  // Keep the diff selection alive through the click; the draft is
+                  // captured from state or the live selection in the handler.
+                  event.preventDefault();
+                }}
+                onClick={quoteSelectedDiff}
+              >
+                <QuoteIcon size={14} strokeWidth={1.9} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className="icon-button review-action"
+                aria-label="Refresh changes"
+                title="Refresh changes"
+                onClick={refresh}
+                disabled={loading}
+              >
+                <RefreshCw
+                  size={14}
+                  className={loading ? 'spin' : undefined}
+                  aria-hidden="true"
+                />
+              </button>
+              <button
+                type="button"
+                className="icon-button review-action review-expand-action"
+                aria-label={expanded ? 'Restore review' : 'Expand review'}
+                aria-pressed={expanded}
+                title={
+                  expanded
+                    ? 'Restore the dock'
+                    : 'Expand Review to the full workspace width'
+                }
+                data-testid="review-expand-action"
+                onClick={() => changeExpanded(!expanded)}
+              >
+                {expanded ? (
+                  <Minimize2 size={14} aria-hidden="true" />
+                ) : (
+                  <Maximize2 size={14} aria-hidden="true" />
+                )}
+              </button>
+            </div>
+          </div>
         </div>
 
         {loading ? (
@@ -515,6 +525,7 @@ export function ReviewPanel({
               ref={listRef}
               className="review-groups"
               role="listbox"
+              tabIndex={0}
               aria-label="Changed files"
               aria-activedescendant={activeIndex >= 0 ? `review-file-${activeIndex}` : undefined}
             >
@@ -619,7 +630,6 @@ export function ReviewPanel({
             </div>
           </div>
         )}
-      </aside>
-    </div>
+    </section>
   );
 }
