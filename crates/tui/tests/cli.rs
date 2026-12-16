@@ -3768,7 +3768,13 @@ async fn run_json_headless_never_registers_the_question_tool() {
     assert_exit(&output, 0, "run --json with a scripted question call");
 
     // The headless request never advertises the interactive question tool.
-    let requests = server.recorded_requests();
+    // A detached title-generation call may race the assertion (T19) and is not
+    // part of the turn; only the scripted turn requests are inspected here.
+    let all_requests = server.recorded_requests();
+    let requests: Vec<&support::RecordedRequest> = all_requests
+        .iter()
+        .filter(|request| !request.body.contains("You create short titles"))
+        .collect();
     assert_eq!(
         requests.len(),
         2,
@@ -3828,6 +3834,223 @@ async fn run_json_headless_never_registers_the_question_tool() {
         "second request missing the unknown-tool result: {second}"
     );
     assert!(!second.contains("User has answered your questions"));
+    assert_eq!(server.remaining_turns(), 0);
+    server.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// T111: headless `run --json` never exposes the interactive `request_secret` tool
+// ---------------------------------------------------------------------------
+
+/// Two-turn cassette: the model calls the interactive-only `request_secret`
+/// tool, then (after the ordinary unknown-tool error result) answers in text.
+fn write_request_secret_headless_cassette(path: &std::path::Path) {
+    let event = |name: &str, data: Value| format!("event: {name}\ndata: {data}\n\n");
+    let tool_frames = vec![
+        event(
+            "message_start",
+            serde_json::json!({
+                "type": "message_start",
+                "message": {
+                    "id": "msg_cli_secret",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": TEST_MODEL,
+                    "content": [],
+                    "stop_reason": null,
+                    "stop_sequence": null,
+                    "usage": {"input_tokens": 20, "output_tokens": 1}
+                }
+            }),
+        ),
+        event(
+            "content_block_start",
+            serde_json::json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {
+                    "type": "tool_use",
+                    "id": "toolu_cli_secret",
+                    "name": "request_secret",
+                    "input": {}
+                }
+            }),
+        ),
+        event(
+            "content_block_delta",
+            serde_json::json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {
+                    "type": "input_json_delta",
+                    "partial_json": "{\"name\":\"T111_HEADLESS_TOKEN\",\"reason\":\"needed for the headless check\",\"scope\":\"project\"}"
+                }
+            }),
+        ),
+        event(
+            "content_block_stop",
+            serde_json::json!({"type": "content_block_stop", "index": 0}),
+        ),
+        event(
+            "message_delta",
+            serde_json::json!({
+                "type": "message_delta",
+                "delta": {"stop_reason": "tool_use", "stop_sequence": null},
+                "usage": {"output_tokens": 9}
+            }),
+        ),
+        event("message_stop", serde_json::json!({"type": "message_stop"})),
+    ];
+    let text_frames = vec![
+        event(
+            "message_start",
+            serde_json::json!({
+                "type": "message_start",
+                "message": {
+                    "id": "msg_cli_secret_final",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": TEST_MODEL,
+                    "content": [],
+                    "stop_reason": null,
+                    "stop_sequence": null,
+                    "usage": {"input_tokens": 30, "output_tokens": 1}
+                }
+            }),
+        ),
+        event(
+            "content_block_start",
+            serde_json::json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "text", "text": ""}
+            }),
+        ),
+        event(
+            "content_block_delta",
+            serde_json::json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": "Headless continued without a secret prompt."}
+            }),
+        ),
+        event(
+            "content_block_stop",
+            serde_json::json!({"type": "content_block_stop", "index": 0}),
+        ),
+        event(
+            "message_delta",
+            serde_json::json!({
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn", "stop_sequence": null},
+                "usage": {"output_tokens": 5}
+            }),
+        ),
+        event("message_stop", serde_json::json!({"type": "message_stop"})),
+    ];
+    let tool_turn = serde_json::json!({"status": 200, "headers": {}, "sse_frames": tool_frames});
+    let text_turn = serde_json::json!({"status": 200, "headers": {}, "sse_frames": text_frames});
+    std::fs::write(path, format!("{tool_turn}\n{text_turn}\n"))
+        .expect("write headless request_secret cassette");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_json_headless_never_registers_the_request_secret_tool() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let cassette = env
+        .root
+        .path()
+        .join("request_secret_headless_cassette.jsonl");
+    write_request_secret_headless_cassette(&cassette);
+    let server = MockCassetteServer::start(&cassette).await;
+    env.write_models(server.base_url());
+
+    let output = env
+        .run_cli(
+            &["run", "ask me for a secret", "--yes", "--json"],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&output, 0, "run --json with a scripted request_secret call");
+
+    // The headless request never advertises the interactive tool (neither
+    // request_secret nor question); no prompt can block the run. A detached
+    // title-generation call may race the assertion (T19) and is not part of
+    // the scripted turn; only the turn requests are inspected here.
+    let all_requests = server.recorded_requests();
+    let requests: Vec<&support::RecordedRequest> = all_requests
+        .iter()
+        .filter(|request| !request.body.contains("You create short titles"))
+        .collect();
+    assert_eq!(
+        requests.len(),
+        2,
+        "scripted request_secret call + final text step (no hang, no UI wait)"
+    );
+    for request in &requests {
+        let body = request.json();
+        let names: Vec<&str> = body["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert!(
+            !names.contains(&"request_secret"),
+            "headless run must not advertise request_secret: {names:?}"
+        );
+        assert!(
+            !names.contains(&"question"),
+            "headless run must not advertise question: {names:?}"
+        );
+    }
+
+    // The scripted call is the ordinary unknown-tool error; the turn completes.
+    let events = parse_events(&stdout_of(&output));
+    let completed: Vec<(String, bool, String)> = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::ToolCallCompleted {
+                call_id,
+                name,
+                output,
+                is_error,
+                ..
+            } if name == "request_secret" => Some((call_id.clone(), *is_error, output.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        completed.len(),
+        1,
+        "one request_secret tool call completed: {events:?}"
+    );
+    assert_eq!(completed[0].0, "toolu_cli_secret");
+    assert!(
+        completed[0].1,
+        "headless request_secret call is an error result"
+    );
+    assert!(
+        completed[0].2.contains("Unknown tool: request_secret"),
+        "{}",
+        completed[0].2
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Completed,
+            ..
+        }
+    )));
+    let second = &requests[1].body;
+    assert!(
+        second.contains("Unknown tool: request_secret"),
+        "second request missing the unknown-tool result: {second}"
+    );
+    assert!(!second.contains("The user saved the secret"));
+    assert!(!second.contains("User declined to provide the secret"));
     assert_eq!(server.remaining_turns(), 0);
     server.shutdown().await;
 }

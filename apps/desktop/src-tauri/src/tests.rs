@@ -10454,13 +10454,14 @@ async fn composer_menu_lists_loaded_skills_with_scope_and_project_override() {
     );
 
     // The skill loader is the last built-in tool before the desktop-only
-    // `question` tool (T43), which `build_runtime` appends on desktop runtimes.
+    // tools `question` (T43) and `request_secret` (T111), which `build_runtime`
+    // appends on desktop runtimes.
     let tools = runtime.active_tool_names().await;
     assert_eq!(
         tools
             .iter()
             .rev()
-            .find(|name| name.as_str() != "question")
+            .find(|name| !matches!(name.as_str(), "question" | "request_secret"))
             .map(String::as_str),
         Some("skill"),
         "tools: {tools:?}"
@@ -10477,6 +10478,14 @@ async fn composer_menu_lists_loaded_skills_with_scope_and_project_override() {
             .count(),
         1,
         "exactly one desktop question tool: {tools:?}"
+    );
+    assert_eq!(
+        tools
+            .iter()
+            .filter(|name| name.as_str() == "request_secret")
+            .count(),
+        1,
+        "exactly one desktop request_secret tool: {tools:?}"
     );
 
     runtime.shutdown().await;

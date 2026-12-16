@@ -28,6 +28,7 @@ use crate::dto::{
 };
 use crate::open_in::OpenInEditor;
 use crate::questions::{PendingQuestion, QuestionAnswerInput, QuestionResolved};
+use crate::secret_requests::{PendingSecretRequest, SecretRequestResolved};
 use crate::session_search::SessionSearchHit;
 use crate::settings::McpServerInput;
 use crate::setup::CustomProviderInput;
@@ -220,6 +221,45 @@ pub async fn skip_question(
     question_id: String,
 ) -> Result<QuestionResolved, String> {
     state.inner().skip_question(&question_id).await
+}
+
+/// T111: secret requests currently awaiting a user-entered value, oldest
+/// first. The frontend calls this on mount so a pending masked prompt survives
+/// a reload even though the `secret-requested` event was missed.
+#[tauri::command]
+pub fn pending_secret_requests(state: State<'_, Arc<AppRuntime>>) -> Vec<PendingSecretRequest> {
+    state.inner().pending_secret_requests()
+}
+
+/// T111: save the value the user typed into the masked secret modal.
+///
+/// `value` is write-only: it is validated and written directly into the T107
+/// store (for the requesting turn's workspace) and never returned, logged or
+/// echoed in an error. `scope` is the user's choice in the modal
+/// (`project` / `global`); omit/`null` keeps the scope the model requested.
+/// Invalid values leave the request pending for an inline retry.
+#[tauri::command]
+pub async fn answer_secret_request(
+    state: State<'_, Arc<AppRuntime>>,
+    secret_request_id: String,
+    value: String,
+    scope: Option<String>,
+) -> Result<SecretRequestResolved, String> {
+    state
+        .inner()
+        .answer_secret_request(&secret_request_id, &value, scope.as_deref())
+        .await
+}
+
+/// T111: skip a pending secret request (Esc / Skip). The waiting tool resumes
+/// with a normal "User declined to provide the secret." result; the turn
+/// continues.
+#[tauri::command]
+pub async fn skip_secret_request(
+    state: State<'_, Arc<AppRuntime>>,
+    secret_request_id: String,
+) -> Result<SecretRequestResolved, String> {
+    state.inner().skip_secret_request(&secret_request_id).await
 }
 
 /// Switch the live agent mode (`build` / `plan`); persists and applies to the

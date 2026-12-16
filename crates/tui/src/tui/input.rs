@@ -45,6 +45,8 @@ use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
 
+use opencode_integrations::env_secrets::{validate_env_secret_value, MAX_ENV_SECRET_VALUE_BYTES};
+
 use crate::questions::{
     validate_answers, QuestionAnswerInput, QuestionPrompt, MAX_CUSTOM_ANSWER_CHARS,
 };
@@ -99,6 +101,22 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
         "Question: Esc / Ctrl+C",
         "Skip the form (Esc in Other…: back to options) / cancel the turn",
     ),
+    (
+        "Secret: type / Backspace",
+        "Type the secret into the masked prompt (one • per character) / delete the last character",
+    ),
+    (
+        "Secret: Tab / ← →",
+        "Switch the save scope between Project and Global",
+    ),
+    (
+        "Secret: Enter",
+        "Save the secret to the local store (the model only sees that it was set)",
+    ),
+    (
+        "Secret: Esc / Ctrl+C",
+        "Skip the request (the agent continues without it) / cancel the turn",
+    ),
 ];
 
 impl AppState {
@@ -119,6 +137,12 @@ impl AppState {
         // (it is drawn above the permission modal if both are pending).
         if self.pending_question.is_some() {
             return self.handle_question_key(key);
+        }
+
+        // 1b. T111: the masked secret prompt owns every key while it is open
+        // (typed characters must never leak into the composer or the form).
+        if self.pending_secret.is_some() {
+            return self.handle_secret_key(key);
         }
 
         // 2. The permission modal owns every key while it is open.
@@ -456,6 +480,87 @@ impl AppState {
                 }]
             }
         }
+    }
+
+    /// T111: key handling for the masked write-only secret prompt. Printable
+    /// characters append to the write-only value (rendered only as `•`),
+    /// Tab/←/→ switch the save scope, Enter validates and emits the save
+    /// effect, Esc skips (non-error), Ctrl+C cancels the turn. The value never
+    /// leaves this modal except in the save effect handed to the host.
+    fn handle_secret_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        self.reset_interrupt();
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')) {
+            // Existing cancel-turn path: close the prompt immediately; the
+            // host's `Effect::CancelTurn` cancels the runner and resolves the
+            // broker's pending wait so the tool future (and turn) winds down.
+            self.cancelling = true;
+            self.clear_secret_requests();
+            return vec![Effect::CancelTurn];
+        }
+        let Some(modal) = self.pending_secret.as_mut() else {
+            return Vec::new();
+        };
+        // A submitted save/skip ignores every key except Ctrl+C above until
+        // the broker's resolved event closes the prompt.
+        if modal.submitting {
+            return Vec::new();
+        }
+        let request_id = modal.request_id;
+        if key.code == KeyCode::Esc {
+            modal.submitting = true;
+            modal.error = None;
+            return vec![Effect::SkipSecretRequest {
+                secret_request_id: request_id,
+            }];
+        }
+        // Editing or changing the scope clears the previous inline error.
+        modal.error = None;
+        match key.code {
+            KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right => {
+                if !alt {
+                    modal.toggle_scope();
+                }
+            }
+            KeyCode::Enter => {
+                if alt {
+                    return Vec::new();
+                }
+                match validate_env_secret_value(&modal.name, &modal.value) {
+                    Ok(()) => {
+                        modal.submitting = true;
+                        let value = modal.value.clone();
+                        let scope = modal.scope;
+                        return vec![Effect::AnswerSecretRequest {
+                            secret_request_id: request_id,
+                            value,
+                            scope,
+                        }];
+                    }
+                    Err(error) => {
+                        // T107's message never contains the value.
+                        modal.error = Some(error.to_string());
+                    }
+                }
+            }
+            KeyCode::Backspace => {
+                modal.backspace();
+            }
+            KeyCode::Char(ch) => {
+                if ctrl || alt {
+                    return Vec::new();
+                }
+                if !modal.insert_char(ch) && !ch.is_control() {
+                    modal.error = Some(format!(
+                        "Values are limited to {} KiB.",
+                        MAX_ENV_SECRET_VALUE_BYTES / 1024
+                    ));
+                }
+            }
+            _ => {}
+        }
+        Vec::new()
     }
 
     fn handle_overlay_key(&mut self, key: KeyEvent) -> Vec<Effect> {

@@ -17,6 +17,11 @@ export const QUESTION_ASKED_EVENT_NAME = 'question-asked';
 /** T43: Tauri event emitted when a pending question is answered/skipped/cancelled. */
 export const QUESTION_RESOLVED_EVENT_NAME = 'question-resolved';
 
+/** T111: Tauri event emitted (main webview only) when the agent requests a secret. */
+export const SECRET_REQUESTED_EVENT_NAME = 'secret-requested';
+/** T111: Tauri event emitted when a pending secret request is saved/skipped/cancelled. */
+export const SECRET_RESOLVED_EVENT_NAME = 'secret-resolved';
+
 /** Tauri event name carrying native updater download progress (T3.3). */
 export const UPDATE_PROGRESS_EVENT_NAME = 'desktop-update-progress';
 
@@ -1014,6 +1019,39 @@ export interface QuestionResolvedEvent {
 }
 
 // ---------------------------------------------------------------------------
+// T111 — masked, write-only `request_secret` prompts. Metadata only: no value
+// ever appears in a pending request, a resolved event or any command result.
+// ---------------------------------------------------------------------------
+
+/** A pending masked secret request from `pending_secret_requests` / `secret-requested`. */
+export interface PendingSecretRequest {
+  id: string;
+  /** Session that asked (a child session id for a subagent request). */
+  session_id: string;
+  /** Tool call id waiting for the value. */
+  call_id: string;
+  /** Uppercase environment variable name (metadata, never a value). */
+  name: string;
+  /** Optional one-line reason shown in the modal (max 240 chars). */
+  reason?: string;
+  /** Scope the model requested; the user can switch it before saving. */
+  scope: EnvSecretScope;
+  /** Unix epoch milliseconds. */
+  created_at: number;
+}
+
+/** Why a pending secret request was cleared. */
+export type SecretRequestResolution = 'set' | 'skipped' | 'cancelled';
+
+/** Payload of the `secret-resolved` event / return value of the secret commands. */
+export interface SecretRequestResolvedEvent {
+  id: string;
+  status: SecretRequestResolution;
+  name: string;
+  scope: EnvSecretScope;
+}
+
+// ---------------------------------------------------------------------------
 // Commands. Tauri renames snake_case Rust arguments to camelCase JS keys by
 // default: `session_id` → `sessionId`, `request_id` → `requestId`,
 // `model_id` → `modelId`. Returned payloads use snake_case fields.
@@ -1153,6 +1191,44 @@ export function answerQuestion(
  */
 export function skipQuestion(questionId: string): Promise<QuestionResolvedEvent> {
   return invoke<QuestionResolvedEvent>('skip_question', { questionId });
+}
+
+/**
+ * T111: pending secret requests, oldest first. Called on mount/reload because
+ * a `secret-requested` event may have been missed while the webview was
+ * loading; the turn is still blocked in the tool until saved/skipped/cancelled.
+ */
+export function pendingSecretRequests(): Promise<PendingSecretRequest[]> {
+  return invoke<PendingSecretRequest[]>('pending_secret_requests');
+}
+
+/**
+ * T111: save the value the user typed in the masked secret modal. `value` is
+ * write-only: it goes only to `answer_secret_request`, is written by the host
+ * straight into the T107 `0600` store for the requesting turn's workspace, and
+ * is never returned or logged. `scope` is the user's choice in the modal.
+ * Rejects cleanly on an invalid value (request stays pending for an inline
+ * retry) or a stale id.
+ */
+export function answerSecretRequest(
+  secretRequestId: string,
+  value: string,
+  scope: EnvSecretScope,
+): Promise<SecretRequestResolvedEvent> {
+  return invoke<SecretRequestResolvedEvent>('answer_secret_request', {
+    secretRequestId,
+    value,
+    scope,
+  });
+}
+
+/**
+ * T111: skip a pending secret request (Esc / Skip). The waiting tool resumes
+ * with a normal "User declined to provide the secret." result; the turn
+ * continues (it is not an error).
+ */
+export function skipSecretRequest(secretRequestId: string): Promise<SecretRequestResolvedEvent> {
+  return invoke<SecretRequestResolvedEvent>('skip_secret_request', { secretRequestId });
 }
 
 /** Switch the active/live mode (UI exposes build and plan). Returns the effective mode. */
@@ -2648,6 +2724,34 @@ export async function listenQuestionEvents(
     };
   } catch (error) {
     unlistenAsked();
+    throw error;
+  }
+}
+
+/**
+ * T111: subscribe to both secret-request lifecycle events (`secret-requested`
+ * and `secret-resolved`). Resolves to one unlisten function for both listeners.
+ * The host emits them only to the `main` webview (same rule as questions).
+ */
+export async function listenSecretRequestEvents(
+  onRequested: (pending: PendingSecretRequest) => void,
+  onResolved: (resolved: SecretRequestResolvedEvent) => void,
+): Promise<UnlistenFn> {
+  const unlistenRequested = await listen<PendingSecretRequest>(
+    SECRET_REQUESTED_EVENT_NAME,
+    (event) => onRequested(event.payload),
+  );
+  try {
+    const unlistenResolved = await listen<SecretRequestResolvedEvent>(
+      SECRET_RESOLVED_EVENT_NAME,
+      (event) => onResolved(event.payload),
+    );
+    return () => {
+      unlistenRequested();
+      unlistenResolved();
+    };
+  } catch (error) {
+    unlistenRequested();
     throw error;
   }
 }

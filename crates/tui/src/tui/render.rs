@@ -37,8 +37,8 @@ use crate::tui::markdown::{
     WrapMode,
 };
 use crate::tui::state::{
-    format_tokens, AppState, NoticeKind, Overlay, PermissionModal, QuestionModal, ToolCard,
-    ToolStatus, TranscriptEntry, MAX_COMPOSER_ROWS,
+    format_tokens, AppState, NoticeKind, Overlay, PermissionModal, QuestionModal, SecretModal,
+    ToolCard, ToolStatus, TranscriptEntry, MAX_COMPOSER_ROWS,
 };
 use crate::tui::theme::Theme;
 
@@ -750,7 +750,8 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Them
     let focused = !state.busy
         && state.overlay.is_none()
         && state.pending_permission.is_none()
-        && state.pending_question.is_none();
+        && state.pending_question.is_none()
+        && state.pending_secret.is_none();
     let border_style = if focused {
         Style::new().fg(theme.border_focus).bg(theme.ink)
     } else {
@@ -848,6 +849,16 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme)
 /// keymap; a busy turn shows cancel/scroll hints instead of send).
 pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
     let mut spans: Vec<Span<'static>> = Vec::new();
+    // If both a question form and a secret prompt are somehow pending, the
+    // question form owns the keys first (see `handle_key`), so its hints win.
+    if state.pending_secret.is_some() && state.pending_question.is_none() {
+        add_key_hint(&mut spans, "Type", "secret (masked)", theme);
+        add_key_hint(&mut spans, "Tab / ← →", "scope", theme);
+        add_key_hint(&mut spans, "Enter", "save", theme);
+        add_key_hint(&mut spans, "Esc", "skip", theme);
+        add_key_hint(&mut spans, "Ctrl+C", "cancel", theme);
+        return Line::from(spans);
+    }
     if let Some(modal) = &state.pending_question {
         if modal.editing_custom {
             add_key_hint(&mut spans, "Type", "answer", theme);
@@ -1298,6 +1309,14 @@ fn render_modal_overlays(frame: &mut Frame, area: Rect, state: &AppState, theme:
     if let Some(modal) = &state.pending_permission {
         render_permission_modal(frame, area, modal, theme);
     }
+    // T111: masked write-only secret prompt. Drawn above the permission modal;
+    // if a question form is somehow pending too, the question form draws last
+    // (and owns the keys first, matching `handle_key`'s priority).
+    if let Some(modal) = &state.pending_secret {
+        // T111: show how many requests are waiting in the queue (oldest shown).
+        let pending_count = 1 + state.secret_backlog.len();
+        render_secret_modal(frame, area, modal, pending_count, theme);
+    }
     // T101: drawn last so the ask-user form owns the screen when both it and a
     // permission prompt are somehow pending (the question keys win too).
     if let Some(modal) = &state.pending_question {
@@ -1675,6 +1694,10 @@ fn render_help(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
     )));
     content.push(Line::from(Span::styled(
+        "Secret prompt: type the value (shown as • per character) · Tab/←→ project/global scope · Enter save · Esc skip · Ctrl+C cancel turn",
+        Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
+    )));
+    content.push(Line::from(Span::styled(
         "Press Esc to close",
         Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
     )));
@@ -1846,6 +1869,246 @@ fn permission_choice_line(
         ),
         Span::styled(detail.to_owned(), Style::new().fg(theme.muted)),
     ])
+}
+
+// ---------------------------------------------------------------------------
+// T111 masked write-only secret prompt
+// ---------------------------------------------------------------------------
+
+/// Render the active masked secret prompt as a centered Copper Tide modal.
+/// The typed value is **never** drawn: only one `•` per character (plus a
+/// cursor block) appears, and the modal is dropped on close so the next frame
+/// cannot contain the value. Long masks are truncated with an ellipsis; the
+/// reason and helper text wrap to the modal width.
+fn render_secret_modal(
+    frame: &mut Frame,
+    area: Rect,
+    modal: &SecretModal,
+    pending_count: usize,
+    theme: &Theme,
+) {
+    if area.width < 12 || area.height < 5 {
+        return;
+    }
+    let width = area.width.saturating_sub(4).clamp(24, 88).min(area.width);
+    let inner_width = usize::from(width.saturating_sub(2)).max(1);
+    let (content, focus) = secret_modal_layout(modal, inner_width, theme, pending_count);
+    let max_height = area.height.saturating_sub(2).max(4).min(area.height);
+    let desired = u16::try_from(content.len() + 2).unwrap_or(u16::MAX);
+    let height = desired.min(max_height).max(4.min(area.height));
+    let rect = centered_rect(area, width, height);
+    frame.render_widget(Clear, rect);
+
+    let visible_height = usize::from(height.saturating_sub(2)).max(1);
+    // Scroll-to-focus on short/narrow screens: keep the masked field and any
+    // inline error visible even when a long reason wraps past the modal.
+    let offset = if content.len() <= visible_height {
+        0
+    } else {
+        let (focus_start, focus_end) = focus;
+        let mut offset = focus_end.saturating_sub(visible_height);
+        if focus_start < offset {
+            offset = focus_start;
+        }
+        offset.min(content.len().saturating_sub(visible_height))
+    };
+    let more_above = offset > 0;
+    let more_below = offset + visible_height < content.len();
+    let mut title = "secret · Request secret".to_owned();
+    if pending_count > 1 {
+        title.push_str(&format!(" · {pending_count} pending"));
+    }
+    match (more_above, more_below) {
+        (true, true) => title.push_str(" · ▲▼"),
+        (true, false) => title.push_str(" · ▲"),
+        (false, true) => title.push_str(" · ▼"),
+        (false, false) => {}
+    }
+    let block = modal_block(title, theme.accent, theme);
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+    let visible: Vec<Line<'static>> = content
+        .into_iter()
+        .skip(offset)
+        .take(usize::from(inner.height))
+        .collect();
+    frame.render_widget(Paragraph::new(Text::from(visible)), inner);
+}
+
+/// Build the lines shown inside the masked secret modal. Exposed for
+/// state/render tests that inspect the prompt content without a frame. The
+/// typed value appears only as bullets (`SecretModal::masked`), never raw.
+pub fn secret_modal_lines(
+    modal: &SecretModal,
+    inner_width: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    secret_modal_layout(modal, inner_width, theme, 1).0
+}
+
+/// Layout result: the full wrapped content and the inclusive/exclusive line
+/// span of the masked value field + inline error that must stay visible.
+fn secret_modal_layout(
+    modal: &SecretModal,
+    inner_width: usize,
+    theme: &Theme,
+    pending_count: usize,
+) -> (Vec<Line<'static>>, (usize, usize)) {
+    let width = inner_width.max(1);
+    let label_style = Style::new().fg(theme.muted);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+
+    // Badge: this prompt is a write-only secret entry, never echoed to the model.
+    lines.push(Line::from(vec![
+        Span::styled(" ", Style::new()),
+        Span::styled(
+            " SECRET REQUEST ",
+            Style::new()
+                .bg(theme.accent)
+                .fg(theme.ink)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("  masked · write-only", Style::new().fg(theme.muted)),
+    ]));
+    if pending_count > 1 {
+        lines.push(Line::from(Span::styled(
+            format!("  {pending_count} pending secret requests — oldest shown first"),
+            Style::new().fg(theme.muted),
+        )));
+    }
+    lines.push(Line::default());
+
+    // Secret name (mono-style accent label) + reason + scope.
+    lines.extend(render_text_block(
+        &modal.name,
+        width,
+        Style::new()
+            .fg(theme.accent_soft)
+            .add_modifier(Modifier::BOLD),
+        &[Span::styled("  Name    ", label_style)],
+    ));
+    if let Some(reason) = &modal.reason {
+        lines.extend(render_text_block(
+            reason,
+            width,
+            Style::new().fg(theme.text),
+            &[Span::styled("  Reason  ", label_style)],
+        ));
+    }
+
+    let marker = |selected: bool| {
+        if selected {
+            Span::styled(
+                "◉ ",
+                Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::styled("○ ", Style::new().fg(theme.muted))
+        }
+    };
+    let option_style = |selected: bool| {
+        if selected {
+            Style::new().fg(theme.text).add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(theme.muted)
+        }
+    };
+    let project_selected =
+        modal.scope == opencode_integrations::env_secrets::EnvSecretScope::Project;
+    let global_selected = !project_selected;
+    let mut scope_spans = vec![Span::styled("  Scope   ", label_style)];
+    scope_spans.push(marker(project_selected));
+    scope_spans.push(Span::styled("Project", option_style(project_selected)));
+    scope_spans.push(Span::styled("   ", label_style));
+    scope_spans.push(marker(global_selected));
+    scope_spans.push(Span::styled("Global", option_style(global_selected)));
+    if modal.scope_changed() {
+        let requested = match modal.requested_scope {
+            opencode_integrations::env_secrets::EnvSecretScope::Project => "project",
+            opencode_integrations::env_secrets::EnvSecretScope::Global => "global",
+        };
+        scope_spans.push(Span::styled(
+            format!("  (requested: {requested})"),
+            Style::new().fg(theme.muted),
+        ));
+    }
+    lines.push(Line::from(scope_spans));
+    lines.push(Line::from(Span::styled(
+        "           Tab / ← → switches the save scope",
+        Style::new().fg(theme.muted),
+    )));
+    lines.push(Line::default());
+
+    // Masked value field: one bullet per typed character, never the raw bytes.
+    let value_line = lines.len();
+    let prefix_width = 11usize;
+    let available = width.saturating_sub(prefix_width + 1).max(1);
+    let placeholder = "Type the secret…";
+    let mask = if modal.value.is_empty() {
+        truncate_display(placeholder, available)
+    } else {
+        truncate_display(&modal.masked(), available)
+    };
+    let mask_style = if modal.value.is_empty() {
+        Style::new().fg(theme.muted)
+    } else {
+        Style::new().fg(theme.text).add_modifier(Modifier::BOLD)
+    };
+    let mut value_spans = vec![Span::styled("  Value   ", label_style)];
+    value_spans.push(Span::styled(mask, mask_style));
+    if !modal.submitting {
+        value_spans.push(Span::styled(
+            "▌",
+            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+        ));
+    }
+    if modal.masked_len() > available {
+        value_spans.push(Span::styled(
+            format!("  ({} chars)", modal.masked_len()),
+            Style::new().fg(theme.muted),
+        ));
+    }
+    lines.push(Line::from(value_spans));
+
+    lines.extend(render_text_block(
+        "Saved to the local secret store. The model only sees that it was set.",
+        width,
+        Style::new().fg(theme.muted),
+        &[Span::styled("  ", label_style)],
+    ));
+
+    // The masked value field (and any error directly under it) is the focus
+    // span that scroll-to-focus keeps visible on short terminals.
+    let focus_start = value_line;
+    let mut focus_end = lines.len();
+    if let Some(error) = &modal.error {
+        lines.push(Line::default());
+        lines.extend(render_text_block(
+            error,
+            width,
+            Style::new().fg(theme.error).add_modifier(Modifier::BOLD),
+            &[
+                Span::styled("  ", Style::new()),
+                Span::styled(
+                    "! ",
+                    Style::new().fg(theme.error).add_modifier(Modifier::BOLD),
+                ),
+            ],
+        ));
+        focus_end = lines.len();
+    }
+
+    if modal.submitting {
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled(
+            "  Saving the secret…",
+            Style::new().fg(theme.muted),
+        )));
+    }
+    (lines, (focus_start, focus_end))
 }
 
 // ---------------------------------------------------------------------------
