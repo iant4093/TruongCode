@@ -22,6 +22,7 @@ import {
   FileDown,
   FileUp,
   Folder,
+  FolderInput,
   GitFork,
   Hash,
   Mail,
@@ -51,6 +52,7 @@ const ACTION_ICONS: Record<SessionActionId, typeof Pencil> = {
   stop: Square,
   rename: Pencil,
   fork: GitFork,
+  move: FolderInput,
   pin: Pin,
   archive: Archive,
   unread: Mail,
@@ -324,16 +326,25 @@ export function SessionMenu({
                 }}
                 type="button"
                 role="menuitem"
-                className={`project-menu-item session-menu-item${item.danger ? ' is-danger' : ''}`}
-                title={item.description}
+                className={`project-menu-item session-menu-item${item.danger ? ' is-danger' : ''}${
+                  item.disabled === true ? ' is-disabled' : ''
+                }`}
+                title={item.hint ?? item.description}
                 data-session-action={item.id}
+                disabled={item.disabled === true}
+                aria-disabled={item.disabled === true ? 'true' : undefined}
                 tabIndex={-1}
                 onClick={() => onAction(item.id)}
               >
                 <span className="project-menu-item-icon" aria-hidden="true">
                   <Icon size={15} strokeWidth={1.7} />
                 </span>
-                <span className="project-menu-name">{item.label}</span>
+                <span className="session-menu-item-body">
+                  <span className="project-menu-name">{item.label}</span>
+                  {item.disabled === true && item.hint !== undefined && (
+                    <span className="session-menu-hint">{item.hint}</span>
+                  )}
+                </span>
               </button>
             );
           })}

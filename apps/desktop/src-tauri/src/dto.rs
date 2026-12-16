@@ -145,6 +145,78 @@ pub struct HomeOverview {
     pub running_session_ids: Vec<String>,
 }
 
+/// T89: what a move-dialog location is: a project's root workspace or one of
+/// its Git worktrees. Serialized `snake_case` (`root` / `worktree`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MoveTargetKind {
+    /// A known project root (the primary checkout for a Git repository).
+    Root,
+    /// A linked Git worktree of a known project's repository.
+    Worktree,
+}
+
+/// One valid target workspace for `move_session`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoveTargetLocation {
+    /// Canonical absolute workspace path with `/` separators; pass to `move_session`.
+    pub path: String,
+    /// Display name (the final path component).
+    pub name: String,
+    /// Whether this location is a project root or a Git worktree.
+    pub kind: MoveTargetKind,
+    /// Short checked-out branch for a worktree (`None` for non-Git roots /
+    /// detached worktrees).
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// True for the moved session's **current** workspace (marked `Current`
+    /// in the dialog and disabled; a move to it is a clean error).
+    #[serde(default)]
+    pub is_current: bool,
+    /// True for the workspace currently displayed in the app.
+    #[serde(default)]
+    pub is_active: bool,
+}
+
+/// One project group of move targets: the project's root workspace plus its
+/// Git worktrees.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoveTargetGroup {
+    /// Canonical project path (the repository's primary checkout for a repo
+    /// group, or the standalone project root).
+    pub project_path: String,
+    /// Display name of the project.
+    pub project_name: String,
+    /// True when this group contains the moved session's current workspace.
+    #[serde(default)]
+    pub is_current: bool,
+    /// True when this group contains the currently displayed workspace.
+    #[serde(default)]
+    pub is_active: bool,
+    /// Every valid target in this group (current location included, disabled).
+    pub locations: Vec<MoveTargetLocation>,
+}
+
+/// T89: valid move targets for one session, returned by `move_session_targets`.
+///
+/// `groups` is ordered with the session's current project first, then the
+/// active workspace's project, then most recently updated projects. The host
+/// validates `move_session` against exactly this catalog: an arbitrary path
+/// outside the listed locations is rejected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoveTargets {
+    /// Session the targets were listed for.
+    pub session_id: Uuid,
+    /// Normalized (`/`) canonical workspace the session currently belongs to.
+    pub workspace_path: String,
+    /// Project groups with their root and worktree locations.
+    pub groups: Vec<MoveTargetGroup>,
+    /// Non-fatal problems listing worktrees for some project (for example Git
+    /// unavailable). The project root is still listed; the dialog offers Retry.
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
 /// Deterministic export payload for the active session (`export_session_json`).
 ///
 /// `session` is the same [`SessionDto`] the UI already receives; `messages`

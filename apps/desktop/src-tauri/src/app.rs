@@ -52,7 +52,7 @@ use opencode_core::model::ModelSpec;
 use opencode_core::permission::engine::PermissionMode;
 use opencode_core::permission::{PermissionDecision, PermissionRequest};
 use opencode_core::provider::ReasoningEffort;
-use opencode_core::{FileTracker, SnapshotManager};
+use opencode_core::{normalize_path, FileTracker, SnapshotManager};
 use opencode_integrations::config::{
     catalog_for, delete_custom_agent as delete_custom_agent_file, load_config,
     load_custom_agent_manager, load_custom_commands, load_model_catalog, load_opencode_mcp_import,
@@ -86,8 +86,9 @@ use crate::dto::{
     ComposerMcpPromptArgument, ComposerMenu, ComposerSkill, CustomAgentInputDto,
     CustomAgentSettingDto, CustomCommandInputDto, HomeOverview, HomeSessionDto, McpAuthStatusDto,
     McpImportApplyResult, McpImportPreview, McpPromptMessageDto, McpPromptResultDto, MessageDto,
-    ModelDto, ProjectDto, ReasoningVariantDto, SendPromptResult, SessionDetail, SessionDto,
-    SessionExport, SettingsOverview, SteerPromptResult, UndoResult, WorkspaceSnapshot,
+    ModelDto, MoveTargetGroup, MoveTargetKind, MoveTargetLocation, MoveTargets, ProjectDto,
+    ReasoningVariantDto, SendPromptResult, SessionDetail, SessionDto, SessionExport,
+    SettingsOverview, SteerPromptResult, UndoResult, WorkspaceSnapshot,
 };
 use crate::export_file::write_session_export_file;
 use crate::mcp_auth::{McpAuthChangedEvent, McpAuthEventSink};
@@ -140,6 +141,15 @@ pub const AGENT_BUSY_ERROR: &str = "Finish the running turn before switching age
 /// T65: refusal for selecting a custom agent in a read-only Explore session.
 pub const AGENT_EXPLORE_ERROR: &str =
     "Custom agents cannot be selected in a read-only Explore session.";
+
+/// T89: clean refusal when the session being moved (or a descendant that would
+/// cascade with it) has a running/starting turn. Unrelated turns keep running.
+pub const MOVE_SESSION_BUSY_ERROR: &str = "Turn is running. Stop it first, then move the session.";
+/// T89: clean refusal when the chosen target is the session's current workspace.
+pub const MOVE_SESSION_SAME_WORKSPACE_ERROR: &str = "Session is already in this workspace.";
+/// T89: clean refusal when no target was supplied at all.
+pub const MOVE_SESSION_EMPTY_TARGET_ERROR: &str =
+    "Choose a workspace or worktree to move the session to.";
 
 /// Options used to build (and rebuild) the in-process runtime.
 ///
@@ -2011,6 +2021,250 @@ impl AppRuntime {
             let mut state = self.inner.lock().await;
             state.session = Some(updated);
         }
+        self.snapshot().await
+    }
+
+    /// T89: valid move targets for `session_id` — every known project root and
+    /// Git worktree, grouped by project.
+    ///
+    /// Known projects use the exact `list_projects` grouping (existing
+    /// workspace directories from session history plus the active workspace);
+    /// the active workspace is always represented while its directory exists.
+    /// For Git projects the repository's primary checkout and every linked
+    /// worktree are listed under the repository group; a linked worktree that
+    /// is itself a known project is not duplicated into a second group. A
+    /// project's own root is always listed (even when it is not the primary
+    /// checkout or the repository is not Git). Worktrees whose directory has
+    /// been removed/pruned are omitted. The moved session's current workspace
+    /// is included with `is_current: true` (the UI disables it); the app's
+    /// open workspace carries `is_active: true`.
+    ///
+    /// Worktree discovery runs Git on a blocking worker. A non-Git project is
+    /// a normal root-only group; any other worktree-listing failure keeps the
+    /// project root targetable and reports a non-fatal warning so the dialog
+    /// can offer Retry. Unknown/malformed ids and a shut-down runtime are
+    /// clean errors.
+    pub async fn move_session_targets(&self, session_id: &str) -> Result<MoveTargets, String> {
+        let id = parse_session_id(session_id)?;
+        let runtime = self.require_runtime().await?;
+        let session = runtime
+            .repository
+            .get_session(id)
+            .map_err(|error| format!("failed to load session `{id}`: {error}"))?
+            .ok_or_else(|| format!("session `{id}` was not found"))?;
+        let sessions = runtime
+            .repository
+            .list_sessions()
+            .map_err(|error| format!("failed to list sessions: {error}"))?;
+        let data_dir = self.paths_for(&runtime.workspace_root)?.data_dir;
+        let active_key = runtime.workspace_key.clone();
+        let workspace_path = session.workspace_path.clone();
+        let catalog = tokio::task::spawn_blocking(move || {
+            build_move_target_catalog(&sessions, &active_key, &workspace_path, &data_dir)
+        })
+        .await
+        .map_err(|error| format!("Move target listing failed: {error}"))?;
+        Ok(MoveTargets {
+            session_id: id,
+            workspace_path: session.workspace_path,
+            groups: catalog.groups,
+            warnings: catalog.warnings,
+        })
+    }
+
+    /// T89: move an existing session (and its subagent descendants) to another
+    /// known project workspace or Git worktree.
+    ///
+    /// **Target validation.** `workspace_path` must canonicalize to an existing
+    /// directory that is listed by [`Self::move_session_targets`] — a known
+    /// project root, a worktree of any known project, or the active workspace.
+    /// Arbitrary directories, files, missing/pruned paths and symlink escapes
+    /// are clean errors; paths are compared after canonicalization, so symlinked
+    /// forms of a known location resolve to it. Moving to the session's current
+    /// workspace is the clean `Session is already in this workspace.` error.
+    ///
+    /// **Busy policy.** Only the moved session and the descendants that cascade
+    /// with it must be idle: a running/starting turn in that subtree refuses
+    /// with `Turn is running. Stop it first, then move the session.` and is
+    /// never cancelled. Turns in unrelated sessions (the displayed session,
+    /// another workspace, another model) keep running untouched — moving an
+    /// idle session never cancels or joins any turn. If the moved subtree
+    /// contains the displayed session (always true when the active session is
+    /// moved), the display runtime is rebuilt for the target workspace *before*
+    /// the database move is committed, so a build failure leaves everything
+    /// unchanged; a non-displayed idle session moves with DB-only work and the
+    /// displayed runtime is not touched (even while its own turn is running).
+    ///
+    /// **History/snapshots.** Messages, title, mode, model, selected primary
+    /// agent, access mode and drafts stay attached to the session id (tabs keep
+    /// pointing at it). Old-workspace snapshots are detached atomically with
+    /// the move (rows deleted; old hidden Git history left untouched under the
+    /// old workspace hash), and in-memory undo/redo branches are cleared.
+    /// Rewind/undo/redo never restore old-workspace trees into the target;
+    /// new edits in the target create fresh snapshots that undo/redo/rewind
+    /// work against as usual. Rewinding a pre-move message only truncates the
+    /// transcript and leaves both workspaces' files untouched. Background shells
+    /// owned by the moved subtree are stopped (they belong to the old workspace).
+    ///
+    /// Works for a session in any project (not only the displayed workspace),
+    /// making it usable from the All-projects sidebar / Home / Search rows. The
+    /// returned [`WorkspaceSnapshot`] reflects the new display state: for a
+    /// displayed move `workspace_path`/`sessions` are the target workspace's and
+    /// the active session keeps its id and transcript; for a background move the
+    /// display is unchanged and the session leaves the active workspace's list.
+    pub async fn move_session(
+        &self,
+        session_id: &str,
+        workspace_path: &str,
+    ) -> Result<WorkspaceSnapshot, String> {
+        let target_id = parse_session_id(session_id)?;
+        let raw_target = workspace_path.trim();
+        if raw_target.is_empty() {
+            return Err(MOVE_SESSION_EMPTY_TARGET_ERROR.to_owned());
+        }
+        // Phase 1: validate the moved subtree is idle and claim the lifecycle
+        // lock WITHOUT cancelling any turn (unrelated turns keep running).
+        let (runtime, session, moved_subtree) = {
+            let mut state = self.inner.lock().await;
+            if state.retired {
+                return Err("the TruongCode runtime has been shut down".to_owned());
+            }
+            if state.transitioning || state.display_switching {
+                return Err(
+                    "another workspace operation is in progress; try again in a moment".to_owned(),
+                );
+            }
+            let runtime = match &state.runtime {
+                Some(runtime) => Arc::clone(runtime),
+                None => return Err(state.unavailable_error()),
+            };
+            let session = runtime
+                .repository
+                .get_session(target_id)
+                .map_err(|error| format!("failed to load session `{target_id}`: {error}"))?
+                .ok_or_else(|| format!("session `{target_id}` was not found"))?;
+            let moved_subtree = moved_session_subtree(&runtime, &session);
+            if moved_subtree.iter().any(|id| state.session_turn_busy(*id)) {
+                return Err(MOVE_SESSION_BUSY_ERROR.to_owned());
+            }
+            state.transitioning = true;
+            (runtime, session, moved_subtree)
+        };
+        let result: Result<(), String> = async {
+            // Phase 2: resolve + validate the target against the known safe
+            // catalog (projects + their worktrees) on a blocking worker.
+            let data_dir = self.paths_for(&runtime.workspace_root)?.data_dir;
+            let sessions = runtime
+                .repository
+                .list_sessions()
+                .map_err(|error| format!("failed to list sessions: {error}"))?;
+            let active_key = runtime.workspace_key.clone();
+            let session_workspace = session.workspace_path.clone();
+            let requested = raw_target.to_owned();
+            let validated = tokio::task::spawn_blocking(move || {
+                let catalog = build_move_target_catalog(
+                    &sessions,
+                    &active_key,
+                    &session_workspace,
+                    &data_dir,
+                );
+                validate_move_target(&requested, &catalog.allowed)
+            })
+            .await
+            .map_err(|error| format!("Move target check failed: {error}"))??;
+            let target_key = validated.key.clone();
+            if target_key == session.workspace_path {
+                return Err(MOVE_SESSION_SAME_WORKSPACE_ERROR.to_owned());
+            }
+
+            // Phase 3: if the displayed session moves with this subtree, build
+            // the target display runtime BEFORE committing the DB move.
+            let displayed = self.inner.lock().await.session.clone();
+            let displayed_affected = displayed
+                .as_ref()
+                .is_some_and(|current| moved_subtree.contains(&current.id));
+            let built_runtime = if displayed_affected {
+                let display_session = displayed
+                    .as_ref()
+                    .ok_or_else(|| "There is no active session to move.".to_owned())?;
+                Some(
+                    self.build_preferred(
+                        &validated.path,
+                        Some(display_session.model_id.clone()),
+                        display_session.mode,
+                    )
+                    .await
+                    .map_err(|error| {
+                        format!("Cannot move the session to `{target_key}`: {error}")
+                    })?,
+                )
+            } else {
+                None
+            };
+
+            // Phase 4: commit the move atomically (rows + descendants + detach
+            // old-workspace snapshot rows).
+            let moved = runtime
+                .repository
+                .move_session_to_workspace(target_id, target_key.clone())
+                .map_err(|error| format!("failed to move session `{target_id}`: {error}"))?;
+            if !moved.changed {
+                return Err(MOVE_SESSION_SAME_WORKSPACE_ERROR.to_owned());
+            }
+            // T81: background shells of the moved subtree belong to the old
+            // workspace; stop them so the new workspace starts clean. Other
+            // sessions' shells are untouched.
+            let _ = opencode_core::background_shells::global()
+                .shutdown_sessions(
+                    &moved.moved_session_ids,
+                    opencode_core::background_shells::SHUTDOWN_GRACE,
+                )
+                .await;
+            // T58/T89: drop in-memory undo/redo branches for the moved sessions
+            // (their persisted snapshot rows were detached in the transaction).
+            for id in &moved.moved_session_ids {
+                runtime
+                    .snapshot_history
+                    .clear_session(&runtime.snapshot_manager, *id);
+            }
+
+            // Phase 5: swap the display runtime when the displayed session
+            // moved; unaffected turns keep their own runtimes.
+            if let Some(built) = built_runtime {
+                let (new_runtime, new_bridge) = self.adopt_runtime(built);
+                let display_id = displayed
+                    .as_ref()
+                    .map(|current| current.id)
+                    .unwrap_or(target_id);
+                let updated = new_runtime
+                    .repository
+                    .get_session(display_id)
+                    .map_err(|error| format!("failed to load session `{display_id}`: {error}"))?
+                    .ok_or_else(|| format!("session `{display_id}` was not found"))?;
+                let agent = persisted_agent(&new_runtime, &updated);
+                let (old_runtime, old_bridge) = {
+                    let mut state = self.inner.lock().await;
+                    if state.retired {
+                        drop(state);
+                        retire_runtime(Some(new_bridge), Some(new_runtime)).await;
+                        return Err("the TruongCode runtime has been shut down".to_owned());
+                    }
+                    let old_runtime = state.runtime.replace(Arc::clone(&new_runtime));
+                    let old_bridge = state.bridge.replace(new_bridge);
+                    if let Err(error) = apply_display(&mut state, &new_runtime, updated, &agent) {
+                        drop(state);
+                        retire_runtime(old_bridge, old_runtime).await;
+                        return Err(error);
+                    }
+                    (old_runtime, old_bridge)
+                };
+                retire_runtime(old_bridge, old_runtime).await;
+            }
+            Ok(())
+        }
+        .await;
+        self.end_transition().await;
+        result?;
         self.snapshot().await
     }
 
@@ -6215,6 +6469,302 @@ fn projects_from_sessions(sessions: &[SessionRecord], current: &str) -> Vec<Proj
             .then_with(|| left.path.cmp(&right.path))
     });
     projects
+}
+
+// ---------------------------------------------------------------------------
+// T89: move a session to another known workspace / worktree
+// ---------------------------------------------------------------------------
+
+/// One location collected while building the T89 move-target catalog.
+#[derive(Debug, Clone)]
+struct CollectedMoveLocation {
+    path: String,
+    name: String,
+    kind: MoveTargetKind,
+    branch: Option<String>,
+}
+
+/// T89: a project group under construction. For a Git repository the group is
+/// keyed by the primary checkout (`repo_root`) and holds every known project
+/// root of that repository plus its worktrees; non-Git projects are standalone
+/// groups keyed by their own root.
+#[derive(Debug, Clone)]
+struct MoveGroupBuilder {
+    updated_at: i64,
+    roots: Vec<String>,
+    worktrees: Vec<CollectedMoveLocation>,
+}
+
+/// T89: validated target catalog for one session. `allowed` is the exact set
+/// of canonical workspace keys a move may target (every listed location).
+#[derive(Debug, Clone)]
+struct MoveTargetCatalog {
+    groups: Vec<MoveTargetGroup>,
+    allowed: BTreeSet<String>,
+    warnings: Vec<String>,
+}
+
+/// T89: a canonicalized, allowed target returned from [`validate_move_target`].
+#[derive(Debug, Clone)]
+struct ValidatedMoveTarget {
+    /// Normalized (`/`) canonical workspace key stored on the session row.
+    key: String,
+    /// Canonical directory path used to build the target display runtime.
+    path: PathBuf,
+}
+
+/// Fetch-or-create one move-target group builder, keeping the newest
+/// `updated_at` seen for any project in that group.
+fn move_group_entry<'a>(
+    builders: &'a mut BTreeMap<String, MoveGroupBuilder>,
+    key: &str,
+    updated_at: i64,
+) -> &'a mut MoveGroupBuilder {
+    let entry = builders
+        .entry(key.to_owned())
+        .or_insert_with(|| MoveGroupBuilder {
+            updated_at,
+            roots: Vec::new(),
+            worktrees: Vec::new(),
+        });
+    entry.updated_at = entry.updated_at.max(updated_at);
+    entry
+}
+
+/// T89: build the complete set of safe move targets for `session_workspace`.
+///
+/// Known projects are the same groups `list_projects` returns for the current
+/// session history (existing workspace directories plus the active workspace).
+/// For every known project the project root is always a target; Git projects
+/// additionally list every worktree of their repository (the primary checkout
+/// included, worktrees of *any* known project). A linked worktree that is
+/// itself a known project does not create a duplicate group: it is listed
+/// under its repository's group. Missing/pruned worktrees are skipped (their
+/// canonical directory does not exist) so they can never be targeted.
+///
+/// Worktree enumeration runs Git, so callers invoke this on a blocking worker
+/// (never with the runtime mutex held). Failures other than "not a Git
+/// repository" keep the project root targetable and produce a non-fatal
+/// warning for the dialog's Retry affordance.
+fn build_move_target_catalog(
+    sessions: &[SessionRecord],
+    active_key: &str,
+    session_workspace: &str,
+    data_dir: &Path,
+) -> MoveTargetCatalog {
+    let current_key = std::fs::canonicalize(session_workspace)
+        .map(|path| normalize_path(&path))
+        .unwrap_or_else(|_| session_workspace.to_owned());
+    let projects = projects_from_sessions(sessions, active_key);
+    let mut warnings: Vec<String> = Vec::new();
+    let mut builders: BTreeMap<String, MoveGroupBuilder> = BTreeMap::new();
+
+    for project in &projects {
+        let project_key = match std::fs::canonicalize(&project.path) {
+            Ok(canonical) if canonical.is_dir() => normalize_path(&canonical),
+            // Stale/missing directory: unusable as a target (the active
+            // workspace is still reported by `list_projects` when missing).
+            _ => continue,
+        };
+        match crate::worktrees::list_worktrees(Path::new(&project.path), data_dir) {
+            Ok(list) => {
+                let group_key = std::fs::canonicalize(&list.repo_root)
+                    .map(|path| normalize_path(&path))
+                    .unwrap_or_else(|_| project_key.clone());
+                let collected: Vec<CollectedMoveLocation> = list
+                    .worktrees
+                    .iter()
+                    .filter_map(|worktree| {
+                        let canonical = std::fs::canonicalize(&worktree.path).ok()?;
+                        if !canonical.is_dir() {
+                            return None;
+                        }
+                        let path = normalize_path(&canonical);
+                        Some(CollectedMoveLocation {
+                            name: project_name(&path),
+                            path,
+                            kind: if worktree.is_main {
+                                MoveTargetKind::Root
+                            } else {
+                                MoveTargetKind::Worktree
+                            },
+                            branch: worktree.branch.clone(),
+                        })
+                    })
+                    .collect();
+                // The known project itself is always a root target of its
+                // repository group, even when it is not the primary checkout
+                // (a linked worktree project or a workspace in a subdirectory).
+                let entry = move_group_entry(&mut builders, &group_key, project.updated_at);
+                if !entry.roots.iter().any(|root| root == &project_key) {
+                    entry.roots.push(project_key.clone());
+                }
+                for location in collected {
+                    if !entry
+                        .worktrees
+                        .iter()
+                        .any(|known| known.path == location.path)
+                    {
+                        entry.worktrees.push(location);
+                    }
+                }
+            }
+            Err(crate::worktrees::WorktreeError::NotGitRepository) => {
+                let entry = move_group_entry(&mut builders, &project_key, project.updated_at);
+                if !entry.roots.iter().any(|root| root == &project_key) {
+                    entry.roots.push(project_key.clone());
+                }
+            }
+            Err(error) => {
+                let entry = move_group_entry(&mut builders, &project_key, project.updated_at);
+                if !entry.roots.iter().any(|root| root == &project_key) {
+                    entry.roots.push(project_key.clone());
+                }
+                let warning = format!("Could not list worktrees for `{}`: {error}", project.path);
+                if !warnings.contains(&warning) {
+                    warnings.push(warning);
+                }
+            }
+        }
+    }
+
+    let mut built: Vec<(i64, MoveTargetGroup)> = Vec::new();
+    let mut allowed: BTreeSet<String> = BTreeSet::new();
+    for (group_key, builder) in builders {
+        let mut locations: Vec<MoveTargetLocation> = Vec::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        // Worktree rows in Git order first (the primary checkout is `Root`).
+        for worktree in &builder.worktrees {
+            if !seen.insert(worktree.path.clone()) {
+                continue;
+            }
+            locations.push(MoveTargetLocation {
+                path: worktree.path.clone(),
+                name: worktree.name.clone(),
+                kind: worktree.kind,
+                branch: worktree.branch.clone(),
+                is_current: worktree.path == current_key,
+                is_active: worktree.path == active_key,
+            });
+        }
+        // Known project roots not covered by the worktree list (subdirectory
+        // workspaces, non-Git projects).
+        for root in &builder.roots {
+            if !seen.insert(root.clone()) {
+                continue;
+            }
+            locations.push(MoveTargetLocation {
+                path: root.clone(),
+                name: project_name(root),
+                kind: MoveTargetKind::Root,
+                branch: None,
+                is_current: *root == current_key,
+                is_active: *root == active_key,
+            });
+        }
+        if locations.is_empty() {
+            continue;
+        }
+        // A project group lists its primary root first, then worktrees.
+        if let Some(index) = locations
+            .iter()
+            .position(|location| location.kind == MoveTargetKind::Root)
+        {
+            if index > 0 {
+                let root = locations.remove(index);
+                locations.insert(0, root);
+            }
+        }
+        for location in &locations {
+            allowed.insert(location.path.clone());
+        }
+        let is_current = locations.iter().any(|location| location.is_current);
+        let is_active = locations.iter().any(|location| location.is_active);
+        let group_name = project_name(&group_key);
+        built.push((
+            builder.updated_at,
+            MoveTargetGroup {
+                project_path: group_key,
+                project_name: group_name,
+                is_current,
+                is_active,
+                locations,
+            },
+        ));
+    }
+    built.sort_by(|(left_updated, left), (right_updated, right)| {
+        right
+            .is_current
+            .cmp(&left.is_current)
+            .then_with(|| right.is_active.cmp(&left.is_active))
+            .then_with(|| right_updated.cmp(left_updated))
+            .then_with(|| left.project_path.cmp(&right.project_path))
+    });
+    MoveTargetCatalog {
+        groups: built.into_iter().map(|(_, group)| group).collect(),
+        allowed,
+        warnings,
+    }
+}
+
+/// T89: canonicalize a requested move target and require it to be one of the
+/// catalog's known safe locations. The canonical path comparison rejects
+/// arbitrary directories, missing paths, regular files and symlink escapes
+/// (a symlink resolving outside the known set canonicalizes to that location).
+fn validate_move_target(
+    raw: &str,
+    allowed: &BTreeSet<String>,
+) -> Result<ValidatedMoveTarget, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err(MOVE_SESSION_EMPTY_TARGET_ERROR.to_owned());
+    }
+    let canonical = canonicalize_workspace(Path::new(raw)).map_err(|_| {
+        format!(
+            "Cannot move the session to `{raw}`: the folder does not exist or cannot be opened."
+        )
+    })?;
+    if !canonical.is_dir() {
+        return Err(format!(
+            "Cannot move the session to `{raw}`: the target is not a folder."
+        ));
+    }
+    let key = normalize_path(&canonical);
+    if !allowed.contains(&key) {
+        return Err(format!(
+            "Cannot move the session to `{raw}`: it is not a known project workspace or worktree."
+        ));
+    }
+    Ok(ValidatedMoveTarget {
+        key,
+        path: canonical,
+    })
+}
+
+/// T89: `root` plus every descendant that `move_session_to_workspace` will
+/// move with it (descendants still belonging to `root`'s workspace). Used for
+/// the idle check, the displayed-runtime rebuild decision and history cleanup.
+fn moved_session_subtree(runtime: &Runtime, root: &SessionRecord) -> Vec<Uuid> {
+    let mut moved = vec![root.id];
+    let Ok(sessions) = runtime.repository.list_sessions() else {
+        return moved;
+    };
+    let mut visited = vec![root.id];
+    let mut index = 0usize;
+    while index < visited.len() {
+        let parent = visited[index];
+        index += 1;
+        for session in &sessions {
+            if session.parent_id != Some(parent) || visited.contains(&session.id) {
+                continue;
+            }
+            visited.push(session.id);
+            if session.workspace_path == root.workspace_path && !moved.contains(&session.id) {
+                moved.push(session.id);
+            }
+        }
+    }
+    moved
 }
 
 /// Every catalog model in declaration order.

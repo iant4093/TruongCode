@@ -271,6 +271,48 @@ export interface ProjectDto {
   updated_at: number;
 }
 
+/** T89: a move target is either a project root or a Git worktree. */
+export type MoveTargetKind = 'root' | 'worktree';
+
+/**
+ * T89: one valid target workspace for `moveSession` (from
+ * `move_session_targets`). Paths are canonical and `/`-separated; `is_current`
+ * marks the moved session's own workspace (shown as `Current`, never
+ * selectable) and `is_active` marks the workspace currently open in the app.
+ */
+export interface MoveTargetLocation {
+  path: string;
+  /** Final path component (for example `workspace` or `fix-login`). */
+  name: string;
+  kind: MoveTargetKind;
+  /** Checked-out branch for a worktree; `null` for non-Git roots/detached. */
+  branch: string | null;
+  is_current: boolean;
+  is_active: boolean;
+}
+
+/** T89: one project group in the move dialog — root plus its worktrees. */
+export interface MoveTargetGroup {
+  /** Canonical project path (repository primary checkout or standalone root). */
+  project_path: string;
+  project_name: string;
+  /** True when this group contains the session's current workspace. */
+  is_current: boolean;
+  /** True when this group contains the app's open workspace. */
+  is_active: boolean;
+  locations: MoveTargetLocation[];
+}
+
+/** T89: response of `move_session_targets` — every valid target for a session. */
+export interface MoveTargets {
+  session_id: string;
+  /** The moved session's current workspace (normalized canonical path). */
+  workspace_path: string;
+  groups: MoveTargetGroup[];
+  /** Non-fatal worktree-listing problems; the dialog shows these with Retry. */
+  warnings?: string[];
+}
+
 /**
  * T37: one Git worktree of the active workspace's repository (`list_worktrees`
  * / `create_worktree`). Paths are canonical absolute paths with `/` separators.
@@ -1915,6 +1957,31 @@ export function importSessionFile(path: string): Promise<WorkspaceSnapshot> {
  */
 export function openSessionAnywhere(sessionId: string): Promise<WorkspaceSnapshot> {
   return invoke<WorkspaceSnapshot>('open_session_anywhere', { sessionId });
+}
+
+/**
+ * T89: valid targets for moving `sessionId` — every known project root and
+ * Git worktree (of any known project), grouped by project, with the moved
+ * session's current workspace flagged `is_current`.
+ */
+export function listMoveTargets(sessionId: string): Promise<MoveTargets> {
+  return invoke<MoveTargets>('move_session_targets', { sessionId });
+}
+
+/**
+ * T89: move an idle session (and its subagent children) to a known project
+ * workspace or worktree. The host validates the target against the move
+ * catalog, refuses a running session with `Turn is running. Stop it first,
+ * then move the session.` without cancelling any turn, detaches old-workspace
+ * snapshot rows and resolves with the refreshed `WorkspaceSnapshot`. An active
+ * displayed session keeps its id and transcript and its display runtime is
+ * rebuilt for the target; background moves leave the display untouched.
+ */
+export function moveSession(
+  sessionId: string,
+  workspacePath: string,
+): Promise<WorkspaceSnapshot> {
+  return invoke<WorkspaceSnapshot>('move_session', { sessionId, workspacePath });
 }
 
 export function listModels(): Promise<ModelDto[]> {
