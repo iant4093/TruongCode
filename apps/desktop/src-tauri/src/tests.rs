@@ -230,13 +230,13 @@ fn bash_tool_turn(command: &str) -> Vec<String> {
 }
 
 /// One scripted provider response.
-struct ScriptedTurn {
+pub(crate) struct ScriptedTurn {
     frames: Vec<String>,
     delay: Duration,
 }
 
 impl ScriptedTurn {
-    fn new(frames: Vec<String>) -> Self {
+    pub(crate) fn new(frames: Vec<String>) -> Self {
         Self {
             frames,
             delay: Duration::ZERO,
@@ -251,8 +251,8 @@ impl ScriptedTurn {
 /// Loopback Anthropic-compatible SSE provider consuming [`ScriptedTurn`]s in
 /// order. Requests whose body carries the detached-titling system prompt are
 /// answered immediately with a mock title and never consume a scripted turn.
-struct MockProvider {
-    base_url: String,
+pub(crate) struct MockProvider {
+    pub(crate) base_url: String,
     requests: Arc<Mutex<Vec<String>>>,
     /// Raw HTTP request heads (incl. Authorization) for header assertions (T16).
     request_heads: Arc<Mutex<Vec<String>>>,
@@ -260,7 +260,7 @@ struct MockProvider {
 }
 
 impl MockProvider {
-    async fn start(turns: Vec<ScriptedTurn>) -> Self {
+    pub(crate) async fn start(turns: Vec<ScriptedTurn>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind mock provider listener");
@@ -303,7 +303,7 @@ impl MockProvider {
         }
     }
 
-    async fn shutdown(self) {
+    pub(crate) async fn shutdown(self) {
         self.task.abort();
         let _ = self.task.await;
     }
@@ -426,7 +426,7 @@ async fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<(String,
 // Temporary workspace + auth/config fixture
 // ---------------------------------------------------------------------------
 
-struct WorkspaceFixture {
+pub(crate) struct WorkspaceFixture {
     _root: TempDir,
     workspace: PathBuf,
     paths: ConfigPaths,
@@ -434,7 +434,7 @@ struct WorkspaceFixture {
 }
 
 impl WorkspaceFixture {
-    fn new(base_url: &str) -> Self {
+    pub(crate) fn new(base_url: &str) -> Self {
         Self::build(base_url, true)
     }
 
@@ -475,7 +475,7 @@ impl WorkspaceFixture {
             .expect("seed temp auth.toml");
     }
 
-    fn options(&self) -> DesktopOptions {
+    pub(crate) fn options(&self) -> DesktopOptions {
         DesktopOptions::for_workspace(&self.workspace)
             .with_paths(self.paths.clone())
             .with_state_root(&self.state_root)
@@ -5162,7 +5162,7 @@ async fn shutdown_cancels_the_active_turn_and_makes_the_runtime_unavailable() {
 /// feed endpoints. The plugin requires `plugins.updater` to deserialize even in
 /// tests; an empty endpoint list exercises the fail-closed/unavailable path
 /// without any network access.
-fn mock_context_with_updater_plugin() -> tauri::Context<MockRuntime> {
+pub(crate) fn mock_context_with_updater_plugin() -> tauri::Context<MockRuntime> {
     let mut context = mock_context(noop_assets());
     context
         .config_mut()
@@ -5174,7 +5174,7 @@ fn mock_context_with_updater_plugin() -> tauri::Context<MockRuntime> {
 
 /// Send one JS-style `invoke` through the mock Tauri runtime and decode the
 /// JSON response. `args` mirrors the JS payload (camelCase keys).
-fn invoke_ipc(
+pub(crate) fn invoke_ipc(
     webview: &WebviewWindow<MockRuntime>,
     command: &str,
     args: Value,
@@ -5200,7 +5200,7 @@ fn invoke_ipc(
 
 /// Wait until a payload captured by the app-level `"agent-event"` listener
 /// matches `predicate`.
-async fn wait_for_captured_event(
+pub(crate) async fn wait_for_captured_event(
     events: &Mutex<Vec<Value>>,
     predicate: impl Fn(&Value) -> bool,
     timeout: Duration,

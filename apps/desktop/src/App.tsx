@@ -111,6 +111,7 @@ import { SearchView } from './components/SearchView';
 import { SESSION_MENU_ID, SessionMenu } from './components/SessionMenu';
 import { SettingsView } from './components/SettingsView';
 import { SetupView } from './components/SetupView';
+import { TerminalPanel } from './components/TerminalPanel';
 import { Sidebar } from './components/Sidebar';
 import { SidebarRail } from './components/SidebarRail';
 import { TopTabsBar } from './components/TopTabsBar';
@@ -230,6 +231,7 @@ import {
 } from './lib/sessionState';
 import { copyToClipboard } from './lib/clipboard';
 import { isTauri } from './lib/tauri';
+import { isTerminalFocusTarget, isTerminalToggleShortcut } from './lib/terminal';
 import { providerLabel, shortcutHints, workspaceBasename, type AppView } from './lib/view';
 import {
   canCheckForUpdates,
@@ -377,6 +379,8 @@ interface AppState {
   findIndex: number;
   findTotal: number;
   findRects: FindOverlayRect[];
+  /** T28 integrated terminal panel visibility (shells persist while hidden). */
+  terminalOpen: boolean;
   /** T17 Quick Open file picker (⌘P). */
   quickOpenOpen: boolean;
   /** T17 read-only workspace file viewer (opened from Quick Open). */
@@ -403,6 +407,17 @@ const NO_FILES: readonly string[] = [];
 
 /** Stable empty session list while the Home overview is loading. */
 const NO_SESSIONS: readonly HomeSession[] = [];
+
+/**
+ * App-level shortcuts suspended while focus is inside the terminal panel
+ * (T28). The terminal owns the keyboard; we only swallow these chords so the
+ * WebView/browser cannot act on them either (⌘R reload, ⌘P print, ⌘F find,
+ * ⌘W close …). Native text/OS chords (⌘C/V, ⌘Q, ⌘←) are never intercepted.
+ */
+const SUSPENDED_TERMINAL_KEYS = new Set([
+  'k', 'f', 'p', 'w', 'r', 't', 'n', 'o', 'b', ',', '.', '=', '+', '-', '_', '0', "'",
+  '1', '2', '3', '4', '5', '6', '7', '8', '9',
+]);
 
 /** Platform-aware shortcut labels (⌘ on macOS, Ctrl+… elsewhere). */
 const SHORTCUTS = shortcutHints(
@@ -493,6 +508,7 @@ function initialAppState(): AppState {
     findIndex: 0,
     findTotal: 0,
     findRects: [],
+    terminalOpen: false,
     quickOpenOpen: false,
     fileViewerOpen: false,
     fileViewerPath: '',
@@ -3517,6 +3533,9 @@ export function App() {
       case 'toggle-inspector':
         update((s) => ({ ...s, view: 'workbench', inspectorOpen: !s.inspectorOpen }));
         return;
+      case 'toggle-terminal':
+        toggleTerminalPanel();
+        return;
       case 'toggle-mode': {
         toggleBuildPlanMode();
         return;
@@ -4221,6 +4240,23 @@ export function App() {
     }
   }
 
+
+  // --- T28 integrated terminal ---------------------------------------------
+  // ⌘J / Ctrl+J, the composer terminal button and the palette's Toggle
+  // terminal command all go through here. The panel lives in the workbench
+  // (including the new-thread stage); from Home/Search/Settings the toggle
+  // brings the workbench forward and opens the terminal, matching the way
+  // OpenCode's bottom panel belongs to the active tab.
+  function toggleTerminalPanel() {
+    const cur = ref.current;
+    if (cur.phase !== 'ready' || cur.setupReconfigure) return;
+    if (cur.view !== 'workbench') {
+      update((s) => ({ ...s, view: 'workbench', terminalOpen: true }));
+      return;
+    }
+    update((s) => ({ ...s, terminalOpen: !s.terminalOpen }));
+  }
+
   // --- Global shortcuts (OpenCode keymap) ----------------------------------
   // OpenCode keymap: mod+k (and source-compat mod+') model picker · mod+shift+p
   // command palette · mod+shift+f Search sessions · mod+b Home toggle · mod+t /
@@ -4301,6 +4337,29 @@ export function App() {
 
     // Permission/workspace/rename/delete dialogs own their Escape/Tab handling.
     if (cur.renameOpen || cur.deleteTarget !== null) return;
+
+    // T28: while focus is inside the terminal panel the terminal owns the
+    // keyboard — Ctrl+C/D/R/L, Esc, arrows and plain letters go to the shell.
+    // Only the ⌘J / Ctrl+J panel toggle stays active; every other app shortcut
+    // is suspended so typing can never open the model picker, palette or find,
+    // nor stop a turn. The terminal's own menus handle their keys locally.
+    if (isTerminalFocusTarget(event.target)) {
+      if (isTerminalToggleShortcut(event)) {
+        event.preventDefault();
+        toggleTerminalPanel();
+        return;
+      }
+      // Swallow suspended app chords so the WebView cannot reload/print/find
+      // and the browser cannot switch tabs. Keys xterm already handled arrive
+      // with `defaultPrevented` and returned at the top of this handler.
+      if (mod && !event.altKey && SUSPENDED_TERMINAL_KEYS.has(key)) {
+        event.preventDefault();
+      }
+      if (event.ctrlKey && !event.metaKey && !event.altKey && event.key === 'Tab') {
+        event.preventDefault();
+      }
+      return;
+    }
 
     // T22 Ctrl+Tab / Ctrl+Shift+Tab cycle open tabs (macOS Control, Linux/
     // Windows Ctrl). ⌘Tab is left to the OS; plain Tab is untouched.
@@ -4404,6 +4463,15 @@ export function App() {
     if (!mod || event.altKey) return;
     // A shell shortcut closes the row action menu before acting on the shell.
     if (cur.sessionMenu !== null) closeSessionMenu(false);
+
+    // T28: ⌘J / Ctrl+J toggles the integrated terminal from the composer and
+    // any other non-terminal focus (the guard above owns it while the terminal
+    // itself has focus; composer popovers/dialogs returned earlier).
+    if (!event.shiftKey && key === 'j') {
+      event.preventDefault();
+      toggleTerminalPanel();
+      return;
+    }
 
     // T22: ⌘1…⌘9 select a tab by index; ⌘W closes the active tab. Both are
     // handled before other shell shortcuts and never fire behind modals (the
@@ -4618,6 +4686,12 @@ export function App() {
   const onOpenModelPickerStable = useCallback(() => {
     openModelPicker();
   }, []);
+  const onToggleTerminalStable = useCallback(() => {
+    toggleTerminalPanel();
+  }, []);
+  const onCloseTerminalPanelStable = useCallback(() => {
+    update((s) => (s.terminalOpen ? { ...s, terminalOpen: false } : s));
+  }, [update]);
   const onHistoryNavigateStable = useCallback((direction: HistoryDirection) => {
     handleHistoryNavigate(direction);
   }, []);
@@ -5445,6 +5519,9 @@ export function App() {
           reasoningPending={state.switchingEffort}
           onReasoningEffort={onReasoningEffortStable}
           onAttachError={onAttachErrorStable}
+          terminalOpen={state.terminalOpen}
+          onToggleTerminal={onToggleTerminalStable}
+          terminalShortcut={SHORTCUTS.terminal}
           workspacePath={board.workspacePath}
           projectMenuOpen={projectMenuOpen}
           projectDisabled={projectSwitchLocked}
@@ -5730,6 +5807,15 @@ export function App() {
             </div>
           )}
           {body}
+          {state.phase === 'ready' && !state.setupReconfigure && (
+            <TerminalPanel
+              open={state.terminalOpen}
+              visible={state.view === 'workbench'}
+              workspacePath={board.workspacePath}
+              shortcut={SHORTCUTS.terminal}
+              onClosePanel={onCloseTerminalPanelStable}
+            />
+          )}
           {state.fileViewerOpen && (
             <FileViewer
               path={state.fileViewerPath}

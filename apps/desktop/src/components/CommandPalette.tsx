@@ -30,6 +30,7 @@ import {
   Trash2,
   Undo2,
   PanelRight,
+  SquareTerminal,
   X,
 } from 'lucide-react';
 import type { HomeSession } from '../contract';
@@ -63,6 +64,7 @@ const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
   'delete-session': Trash2,
   undo: Undo2,
   'toggle-inspector': PanelRight,
+  'toggle-terminal': SquareTerminal,
   'toggle-mode': Compass,
   compact: Minimize2,
   'open-model': Cpu,

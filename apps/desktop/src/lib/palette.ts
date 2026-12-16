@@ -29,6 +29,7 @@ export type PaletteCommandId =
   | 'delete-session'
   | 'undo'
   | 'toggle-inspector'
+  | 'toggle-terminal'
   | 'toggle-mode'
   | 'compact'
   | 'open-model'
@@ -200,6 +201,13 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
       keywords: ['diff', 'tools', 'panel', 'drawer'],
       disabled: !hasSession,
       disabledReason: noSession,
+    },
+    {
+      id: 'toggle-terminal',
+      label: 'Toggle terminal',
+      description: 'Show or hide the integrated terminal',
+      keywords: ['terminal', 'shell', 'pty', 'console', 'bash', 'zsh', 'panel', 'bottom', '⌘j', 'ctrl+j'],
+      shortcut: hints.terminal,
     },
     {
       id: 'toggle-mode',

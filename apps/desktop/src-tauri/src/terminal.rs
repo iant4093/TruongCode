@@ -1,0 +1,1228 @@
+//! T28 — real interactive terminal sessions backed by a PTY.
+//!
+//! The desktop terminal is a genuine shell, not a fake command runner: each
+//! tab owns its own PTY pair (via `portable-pty`), spawns the user's login
+//! shell (`$SHELL`, falling back to `zsh`/`bash`/`sh`; `pwsh`/`powershell`/
+//! `cmd` on Windows) in the active workspace, and streams raw bytes to the
+//! frontend where xterm.js renders them. Input, window-size changes and
+//! process lifecycle all cross the PTY.
+//!
+//! # Wire contract
+//!
+//! Commands (all async, so the webview never blocks on a slow PTY write):
+//!
+//! * `terminal_open(cwd?, cols, rows) -> TerminalInfo`
+//! * `terminal_write(id, data)`
+//! * `terminal_resize(id, cols, rows)`
+//! * `terminal_list() -> TerminalInfo[]`
+//! * `terminal_close(id) -> bool`
+//! * `terminal_close_all() -> usize`
+//!
+//! Events (emitted from owned OS threads, never the UI thread):
+//!
+//! * `tc://terminal-output` `{ id, data_base64 }` — raw PTY bytes, base64 so
+//!   the webview receives the exact byte stream (xterm writes a `Uint8Array`).
+//! * `tc://terminal-exit` `{ id, code, signal }` — `code` is `null` when the
+//!   shell was terminated by a signal (`signal` carries the name then).
+//!
+//! # Lifecycle and safety
+//!
+//! * Output is read on a dedicated OS thread in ≤8 KiB chunks and forwarded
+//!   immediately; the backend never accumulates scrollback (xterm owns it).
+//! * Closing a session (or the app exiting) sends `SIGHUP` to the shell's
+//!   process group and the terminal's foreground group, then the reader thread
+//!   escalates to `SIGKILL` if the process has not exited after a short grace
+//!   period. On Windows the child is terminated and the ConPTY master dropped
+//!   so the blocked reader observes EOF. No orphan shells are left behind.
+//! * The working directory is the canonical active workspace; an optional
+//!   `cwd` is accepted only when it canonicalizes inside that workspace.
+//! * Provider `*_API_KEY` environment variables are scrubbed from the shell
+//!   environment (matching the `bash` tool and MCP children); `TERM`,
+//!   `COLORTERM` and the rest of the user's environment are inherited, and
+//!   the user can `export` a key in their own terminal if they need it.
+//! * At most [`DEFAULT_MAX_SESSIONS`] (8) live sessions; sizes are clamped to
+//!   the PTY's supported range. Every fallible step returns a clean error
+//!   string — panicking unwraps/expects appear only in tests.
+
+#[cfg(unix)]
+use std::collections::{HashMap, HashSet};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use portable_pty::{
+    native_pty_system, Child, ChildKiller, CommandBuilder, MasterPty, PtyPair, PtySize,
+};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, State};
+use uuid::Uuid;
+
+use crate::app::AppRuntime;
+
+/// Tauri event carrying raw PTY output bytes (base64-encoded).
+pub const TERMINAL_OUTPUT_EVENT: &str = "tc://terminal-output";
+/// Tauri event carrying the exit status of a terminal's shell process.
+pub const TERMINAL_EXIT_EVENT: &str = "tc://terminal-exit";
+
+/// Maximum number of concurrently open terminals per app instance.
+pub const DEFAULT_MAX_SESSIONS: usize = 8;
+/// Smallest accepted terminal width (columns).
+pub const MIN_COLS: u16 = 2;
+/// Largest accepted terminal width (columns).
+pub const MAX_COLS: u16 = 500;
+/// Smallest accepted terminal height (rows).
+pub const MIN_ROWS: u16 = 1;
+/// Largest accepted terminal height (rows).
+pub const MAX_ROWS: u16 = 300;
+/// Bytes requested per PTY read; also the largest single output event.
+pub const READ_CHUNK_BYTES: usize = 8192;
+/// Largest single `terminal_write` payload accepted over IPC.
+pub const MAX_WRITE_BYTES: usize = 1024 * 1024;
+/// How long the reader polls for a stop request before checking again (Unix).
+const READER_POLL_MS: libc::c_int = 50;
+/// Grace period for a shell to exit on its own after EOF (no stop requested).
+const NATURAL_EXIT_GRACE: Duration = Duration::from_millis(2000);
+/// Grace period for a shell to exit after `SIGHUP` before `SIGKILL` is sent.
+const HANGUP_GRACE: Duration = Duration::from_millis(500);
+/// How long to keep waiting for the child after a forced `SIGKILL`.
+const KILL_REAP_GRACE: Duration = Duration::from_millis(1500);
+
+/// One live terminal's public identity (serialized to the frontend).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalInfo {
+    /// Stable opaque terminal id (UUID v4).
+    pub id: String,
+    /// Human tab label (`Terminal 1`, `Terminal 2`, …).
+    pub title: String,
+    /// Canonical working directory the shell was started in.
+    pub cwd: String,
+    /// Shell display name (`zsh`, `bash`, `pwsh`, …).
+    pub shell: String,
+}
+
+/// Payload of the `tc://terminal-output` event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalOutputEvent {
+    pub id: String,
+    /// Base64 of the raw PTY bytes (standard alphabet, `=` padded).
+    pub data_base64: String,
+}
+
+/// Payload of the `tc://terminal-exit` event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalExitEvent {
+    pub id: String,
+    /// Exit code for a normal exit; `None` when terminated by a signal.
+    pub code: Option<u32>,
+    /// Signal name when the process was terminated by a signal.
+    pub signal: Option<String>,
+}
+
+/// Tunable limits for a [`TerminalManager`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalLimits {
+    pub max_sessions: usize,
+    pub min_cols: u16,
+    pub max_cols: u16,
+    pub min_rows: u16,
+    pub max_rows: u16,
+}
+
+impl Default for TerminalLimits {
+    fn default() -> Self {
+        Self {
+            max_sessions: DEFAULT_MAX_SESSIONS,
+            min_cols: MIN_COLS,
+            max_cols: MAX_COLS,
+            min_rows: MIN_ROWS,
+            max_rows: MAX_ROWS,
+        }
+    }
+}
+
+/// Explicit shell program + arguments.
+///
+/// The desktop commands leave this `None` and resolve `$SHELL`; tests and
+/// embedders can pin a deterministic shell (for example `/bin/sh` with no
+/// arguments).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellLaunch {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub name: String,
+}
+
+impl ShellLaunch {
+    pub fn new(program: impl Into<PathBuf>, args: &[&str], name: impl Into<String>) -> Self {
+        Self {
+            program: program.into(),
+            args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+            name: name.into(),
+        }
+    }
+}
+
+/// Options for [`TerminalManager::new_with_options`].
+#[derive(Debug, Clone, Default)]
+pub struct TerminalOptions {
+    pub limits: TerminalLimits,
+    /// Override the `$SHELL` resolution (tests / embedders).
+    pub shell: Option<ShellLaunch>,
+}
+
+/// Destination for terminal output/exit events.
+///
+/// Production wires [`TauriTerminalSink`]; tests use a recording sink so the
+/// whole PTY → reader → event path is exercised without a Tauri runtime.
+pub trait TerminalEventSink: Send + Sync {
+    fn output(&self, event: &TerminalOutputEvent);
+    fn exit(&self, event: &TerminalExitEvent);
+}
+
+/// Emits terminal events through the Tauri app handle (`tc://terminal-*`).
+pub struct TauriTerminalSink<R: tauri::Runtime = tauri::Wry> {
+    app: AppHandle<R>,
+}
+
+impl<R: tauri::Runtime> TauriTerminalSink<R> {
+    pub fn new(app: AppHandle<R>) -> Self {
+        Self { app }
+    }
+}
+
+impl<R: tauri::Runtime> TerminalEventSink for TauriTerminalSink<R> {
+    fn output(&self, event: &TerminalOutputEvent) {
+        let _ = self.app.emit(TERMINAL_OUTPUT_EVENT, event);
+    }
+
+    fn exit(&self, event: &TerminalExitEvent) {
+        let _ = self.app.emit(TERMINAL_EXIT_EVENT, event);
+    }
+}
+
+/// Shared state between the manager and its detached reader threads.
+struct Shared {
+    sink: Arc<dyn TerminalEventSink>,
+    state: Mutex<ManagerState>,
+    /// Number of reader threads still running (for `wait_until_idle`).
+    active_readers: Mutex<usize>,
+    idle: Condvar,
+}
+
+struct ManagerState {
+    sessions: Vec<Session>,
+    next_title: u64,
+}
+
+struct Session {
+    info: TerminalInfo,
+    /// Kept for `resize`; on Unix the reader thread holds a clone so the raw
+    /// descriptor cannot be recycled while a poll is in flight.
+    master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    killer: Box<dyn ChildKiller + Send + Sync>,
+    stop: Arc<AtomicBool>,
+    process_group: Option<ProcessGroup>,
+}
+
+impl Shared {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, ManagerState> {
+        match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn reader_started(&self) {
+        let mut count = match self.active_readers.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *count = count.saturating_add(1);
+    }
+
+    fn reader_finished(&self) {
+        let mut count = match self.active_readers.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *count = count.saturating_sub(1);
+        self.idle.notify_all();
+    }
+}
+
+#[cfg(unix)]
+type ProcessGroup = libc::pid_t;
+#[cfg(not(unix))]
+type ProcessGroup = u32;
+
+/// Manager for the app's PTY-backed terminal sessions.
+///
+/// Managed as `Arc<TerminalManager>` in Tauri state; safe to call from any
+/// thread. Reader threads are detached and own their shell's `Child` handle.
+pub struct TerminalManager {
+    shared: Arc<Shared>,
+    options: TerminalOptions,
+}
+
+impl Drop for TerminalManager {
+    fn drop(&mut self) {
+        // Defensive cleanup: if the manager is dropped without the host calling
+        // `close_all` (tests, embedders, unexpected teardown), never leave
+        // shells running without a terminal.
+        self.close_all();
+    }
+}
+
+impl TerminalManager {
+    /// Create a manager with the default shell resolution and limits.
+    pub fn new(sink: Arc<dyn TerminalEventSink>) -> Self {
+        Self::new_with_options(sink, TerminalOptions::default())
+    }
+
+    /// Create a manager with explicit options (limits, pinned shell).
+    pub fn new_with_options(sink: Arc<dyn TerminalEventSink>, options: TerminalOptions) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                sink,
+                state: Mutex::new(ManagerState {
+                    sessions: Vec::new(),
+                    next_title: 0,
+                }),
+                active_readers: Mutex::new(0),
+                idle: Condvar::new(),
+            }),
+            options,
+        }
+    }
+
+    /// Open a new PTY-backed shell in `cwd`.
+    ///
+    /// Returns the public [`TerminalInfo`] once the shell has been spawned and
+    /// its reader thread started. Output/exit events flow through the sink.
+    pub fn open(&self, cwd: &Path, cols: u16, rows: u16) -> Result<TerminalInfo, String> {
+        let cwd = canonicalize_terminal_cwd(cwd)?;
+        let (cols, rows) = clamp_size(cols, rows, &self.options.limits);
+        let launch = resolve_shell(self.options.shell.as_ref());
+        let size = PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+        let cwd_display = cwd.to_string_lossy().into_owned();
+
+        // Serialize session bookkeeping (limit + title + insertion) so two
+        // concurrent opens can never exceed the limit.
+        let mut state = self.shared.lock_state();
+        if state.sessions.len() >= self.options.limits.max_sessions {
+            return Err(format!(
+                "Terminal limit reached ({} sessions). Close a terminal and try again.",
+                self.options.limits.max_sessions
+            ));
+        }
+        state.next_title = state.next_title.saturating_add(1);
+        let title = format!("Terminal {}", state.next_title);
+        let id = Uuid::new_v4().to_string();
+
+        let cmd = build_shell_command(&launch, &cwd);
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(size)
+            .map_err(|error| format!("failed to open a PTY: {error}"))?;
+        let PtyPair { slave, master } = pair;
+        let mut child = match slave.spawn_command(cmd) {
+            Ok(child) => child,
+            Err(error) => return Err(format!("failed to start {}: {error}", launch.name)),
+        };
+        // Close our copy of the slave side so the reader observes EOF once the
+        // shell (and everything attached to the terminal) exits.
+        drop(slave);
+        let process_id = child.process_id();
+        let process_group = process_group_of(process_id);
+
+        let writer = match master.take_writer() {
+            Ok(writer) => writer,
+            Err(error) => {
+                abort_spawned_child(&mut child, process_group);
+                return Err(format!("failed to open the terminal input stream: {error}"));
+            }
+        };
+        let master = Arc::new(Mutex::new(master));
+        let reader = match make_reader(&master) {
+            Ok(reader) => reader,
+            Err(error) => {
+                abort_spawned_child(&mut child, process_group);
+                return Err(format!(
+                    "failed to open the terminal output stream: {error}"
+                ));
+            }
+        };
+        let killer = child.clone_killer();
+        let stop = Arc::new(AtomicBool::new(false));
+        let info = TerminalInfo {
+            id: id.clone(),
+            title,
+            cwd: cwd_display,
+            shell: launch.name,
+        };
+        state.sessions.push(Session {
+            info: info.clone(),
+            master: Arc::clone(&master),
+            writer: Arc::new(Mutex::new(writer)),
+            killer,
+            stop: Arc::clone(&stop),
+            process_group,
+        });
+        drop(state);
+
+        self.shared.reader_started();
+        let shared = Arc::clone(&self.shared);
+        let reader_id = id.clone();
+        let reader_stop = Arc::clone(&stop);
+        let spawn_result = thread::Builder::new()
+            .name(format!("tc-terminal-{id}"))
+            .spawn(move || {
+                run_reader(shared, reader_id, reader, child, reader_stop, process_group);
+            });
+        if let Err(error) = spawn_result {
+            // The closure was dropped without running; reap the shell and
+            // release the reservation so no orphan or ghost session remains.
+            stop.store(true, Ordering::SeqCst);
+            kill_group(process_group);
+            {
+                let mut state = self.shared.lock_state();
+                state.sessions.retain(|session| session.info.id != id);
+            }
+            self.shared.reader_finished();
+            return Err(format!("failed to start the terminal reader: {error}"));
+        }
+        Ok(info)
+    }
+
+    /// Send UTF-8 input (keystrokes, paste, control sequences) to a terminal.
+    pub fn write(&self, id: &str, data: &str) -> Result<(), String> {
+        if data.len() > MAX_WRITE_BYTES {
+            return Err(format!(
+                "terminal input is too large ({} bytes; limit {MAX_WRITE_BYTES})",
+                data.len()
+            ));
+        }
+        let writer = {
+            let state = self.shared.lock_state();
+            state
+                .sessions
+                .iter()
+                .find(|session| session.info.id == id)
+                .map(|session| Arc::clone(&session.writer))
+                .ok_or_else(|| format!("terminal `{id}` is not running"))?
+        };
+        let mut writer = match writer.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        writer
+            .write_all(data.as_bytes())
+            .and_then(|()| writer.flush())
+            .map_err(|error| format!("failed to write to terminal `{id}`: {error}"))
+    }
+
+    /// Resize a terminal's PTY (`SIGWINCH` is delivered by the kernel).
+    pub fn resize(&self, id: &str, cols: u16, rows: u16) -> Result<(), String> {
+        let master = {
+            let state = self.shared.lock_state();
+            state
+                .sessions
+                .iter()
+                .find(|session| session.info.id == id)
+                .map(|session| Arc::clone(&session.master))
+                .ok_or_else(|| format!("terminal `{id}` is not running"))?
+        };
+        let (cols, rows) = clamp_size(cols, rows, &self.options.limits);
+        let master = match master.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        master
+            .resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|error| format!("failed to resize terminal `{id}`: {error}"))
+    }
+
+    /// Live terminals in creation order.
+    pub fn list(&self) -> Vec<TerminalInfo> {
+        let state = self.shared.lock_state();
+        state
+            .sessions
+            .iter()
+            .map(|session| session.info.clone())
+            .collect()
+    }
+
+    /// Close one terminal: hang up the shell, stop its reader and remove it.
+    /// Returns `false` when the id is unknown (already exited or closed).
+    pub fn close(&self, id: &str) -> bool {
+        let session = {
+            let mut state = self.shared.lock_state();
+            match state
+                .sessions
+                .iter()
+                .position(|session| session.info.id == id)
+            {
+                Some(index) => state.sessions.remove(index),
+                None => return false,
+            }
+        };
+        terminate_session(session);
+        true
+    }
+
+    /// Close every live terminal (workspace switch / app exit).
+    pub fn close_all(&self) -> usize {
+        let ids: Vec<String> = {
+            let state = self.shared.lock_state();
+            state
+                .sessions
+                .iter()
+                .map(|session| session.info.id.clone())
+                .collect()
+        };
+        let mut closed = 0;
+        for id in ids {
+            if self.close(&id) {
+                closed += 1;
+            }
+        }
+        closed
+    }
+
+    /// Wait until every reader thread has finished (bounded by `timeout`).
+    /// Returns `true` when all shells have exited and been reaped.
+    pub fn wait_until_idle(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut count = match self.shared.active_readers.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        while *count > 0 {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let (next, timed_out) = match self.shared.idle.wait_timeout(count, remaining) {
+                Ok(result) => result,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            count = next;
+            if timed_out.timed_out() && *count > 0 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Resolve and validate the terminal working directory.
+///
+/// `requested` is optional. When absent the canonical workspace root is used.
+/// When present it may be absolute or workspace-relative, but must
+/// canonicalize to a directory inside `workspace` (symlink escapes rejected).
+pub fn resolve_terminal_cwd(workspace: &Path, requested: Option<&str>) -> Result<PathBuf, String> {
+    let root = canonicalize_terminal_cwd(workspace)?;
+    let Some(raw) = requested.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(root);
+    };
+    let candidate = PathBuf::from(raw);
+    let candidate = if candidate.is_absolute() {
+        candidate
+    } else {
+        root.join(candidate)
+    };
+    let canonical = std::fs::canonicalize(&candidate).map_err(|_| {
+        format!("terminal working directory `{raw}` was not found or cannot be opened")
+    })?;
+    if !canonical.starts_with(&root) {
+        return Err("terminal working directory must be inside the active workspace".to_owned());
+    }
+    if !canonical.is_dir() {
+        return Err(format!(
+            "terminal working directory `{raw}` is not a directory"
+        ));
+    }
+    Ok(canonical)
+}
+
+/// Canonicalize a directory for use as a terminal's cwd.
+pub fn canonicalize_terminal_cwd(cwd: &Path) -> Result<PathBuf, String> {
+    let canonical = std::fs::canonicalize(cwd).map_err(|error| {
+        format!(
+            "terminal working directory `{}` is not available: {error}",
+            cwd.display()
+        )
+    })?;
+    if !canonical.is_dir() {
+        return Err(format!(
+            "terminal working directory `{}` is not a directory",
+            canonical.display()
+        ));
+    }
+    Ok(canonical)
+}
+
+/// Clamp a requested terminal size into the configured PTY range.
+pub fn clamp_size(cols: u16, rows: u16, limits: &TerminalLimits) -> (u16, u16) {
+    (
+        cols.clamp(
+            limits.min_cols.max(1),
+            limits.max_cols.max(limits.min_cols.max(1)),
+        ),
+        rows.clamp(limits.min_rows, limits.max_rows.max(limits.min_rows)),
+    )
+}
+
+/// Base64-encode raw bytes with the standard alphabet and `=` padding.
+///
+/// Hand-rolled so the terminal backend needs no extra crate beyond the
+/// workspace-pinned dependencies. The frontend decodes into a `Uint8Array`
+/// and hands it straight to `xterm.write`.
+pub fn encode_base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let first = u32::from(chunk[0]);
+        let second = u32::from(chunk.get(1).copied().unwrap_or(0));
+        let third = u32::from(chunk.get(2).copied().unwrap_or(0));
+        let triple = (first << 16) | (second << 8) | third;
+        encoded.push(ALPHABET[((triple >> 18) & 0x3f) as usize] as char);
+        encoded.push(ALPHABET[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            encoded.push(ALPHABET[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            encoded.push('=');
+        }
+        if chunk.len() > 2 {
+            encoded.push(ALPHABET[(triple & 0x3f) as usize] as char);
+        } else {
+            encoded.push('=');
+        }
+    }
+    encoded
+}
+
+// ---------------------------------------------------------------------------
+// Shell resolution and environment hygiene
+// ---------------------------------------------------------------------------
+
+/// Resolve the shell program + arguments to spawn.
+fn resolve_shell(override_launch: Option<&ShellLaunch>) -> ShellLaunch {
+    if let Some(launch) = override_launch {
+        return launch.clone();
+    }
+    #[cfg(unix)]
+    {
+        resolve_unix_shell()
+    }
+    #[cfg(windows)]
+    {
+        resolve_windows_shell()
+    }
+}
+
+#[cfg(unix)]
+fn resolve_unix_shell() -> ShellLaunch {
+    use std::os::unix::fs::PermissionsExt;
+
+    fn is_executable(path: &Path) -> bool {
+        match std::fs::metadata(path) {
+            Ok(metadata) => metadata.is_file() && metadata.permissions().mode() & 0o111 != 0,
+            Err(_) => false,
+        }
+    }
+
+    let from_env = std::env::var_os("SHELL")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| is_executable(path));
+    let program = from_env
+        .or_else(|| {
+            ["/bin/zsh", "/bin/bash", "/bin/sh"]
+                .into_iter()
+                .map(PathBuf::from)
+                .find(|path| is_executable(path))
+        })
+        .unwrap_or_else(|| PathBuf::from("sh"));
+    let name = program
+        .file_name()
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "sh".to_owned());
+    // `-l` makes it a login shell; with a PTY as stdin/stdout it is also
+    // interactive, so it sources the user's real startup files.
+    ShellLaunch {
+        program,
+        args: vec!["-l".to_owned()],
+        name,
+    }
+}
+
+#[cfg(windows)]
+fn resolve_windows_shell() -> ShellLaunch {
+    fn on_path(program: &str) -> Option<PathBuf> {
+        let path = std::env::var_os("PATH")?;
+        for directory in std::env::split_paths(&path) {
+            for candidate in [
+                directory.join(program),
+                directory.join(format!("{program}.exe")),
+            ] {
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    }
+
+    if let Some(program) = on_path("pwsh") {
+        return ShellLaunch {
+            program,
+            args: vec!["-NoLogo".to_owned()],
+            name: "pwsh".to_owned(),
+        };
+    }
+    if let Some(program) = on_path("powershell") {
+        return ShellLaunch {
+            program,
+            args: vec!["-NoLogo".to_owned()],
+            name: "powershell".to_owned(),
+        };
+    }
+    let program = std::env::var_os("COMSPEC")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("cmd.exe"));
+    ShellLaunch {
+        program,
+        args: Vec::new(),
+        name: "cmd".to_owned(),
+    }
+}
+
+/// Build the shell invocation: cwd, terminal environment, scrubbed keys.
+fn build_shell_command(launch: &ShellLaunch, cwd: &Path) -> CommandBuilder {
+    let mut builder = CommandBuilder::new(&launch.program);
+    for arg in &launch.args {
+        builder.arg(arg);
+    }
+    builder.cwd(cwd);
+    builder.env("TERM", "xterm-256color");
+    builder.env("COLORTERM", "truecolor");
+    builder.env("TERM_PROGRAM", "TruongCode");
+    scrub_provider_env(&mut builder);
+    builder
+}
+
+/// Remove provider API-key variables from the shell's inherited environment.
+///
+/// Mirrors the `bash` tool and MCP child scrubbers: every `*_API_KEY` variable
+/// plus the known provider key names is removed so an interactive shell cannot
+/// read keys that were exported only for the agent process. Everything else
+/// (`PATH`, `HOME`, `LANG`/`LC_*`, …) is inherited. Users who need a key inside
+/// their terminal can `export` it there themselves.
+fn scrub_provider_env(builder: &mut CommandBuilder) {
+    for (name, _value) in std::env::vars_os() {
+        let text = name.to_string_lossy();
+        let is_provider_key = text.ends_with("_API_KEY")
+            || matches!(
+                text.as_ref(),
+                "ANTHROPIC_API_KEY" | "OPENAI_API_KEY" | "META_API_KEY"
+            );
+        if is_provider_key {
+            builder.env_remove(&name);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reader thread: PTY bytes -> event sink, then child wait + reap
+// ---------------------------------------------------------------------------
+
+/// How the reader thread obtains bytes.
+enum Reader {
+    /// Unix: poll the PTY master descriptor with a stop-aware timeout while
+    /// holding an `Arc` to the master so the descriptor stays valid.
+    #[cfg(unix)]
+    Fd {
+        fd: libc::c_int,
+        /// RAII-only: keeps the master descriptor alive while the reader polls it.
+        _keepalive: Arc<Mutex<Box<dyn MasterPty + Send>>>,
+    },
+    /// Blocking `Read` fallback (Windows ConPTY and Unix without a raw fd).
+    Blocking(Box<dyn Read + Send>),
+}
+
+enum ReaderChunk {
+    Data(usize),
+    Eof,
+    Stop,
+}
+
+fn make_reader(master: &Arc<Mutex<Box<dyn MasterPty + Send>>>) -> Result<Reader, String> {
+    let lock_master = || match master.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    #[cfg(unix)]
+    {
+        let raw_fd = lock_master().as_raw_fd();
+        if let Some(fd) = raw_fd {
+            // The reader thread keeps the master alive (via `keepalive`) for
+            // as long as it polls the raw descriptor, so the descriptor can
+            // never be recycled by another open while a poll is in flight.
+            return Ok(Reader::Fd {
+                fd,
+                _keepalive: Arc::clone(master),
+            });
+        }
+    }
+    let reader = lock_master()
+        .try_clone_reader()
+        .map_err(|error| error.to_string())?;
+    Ok(Reader::Blocking(reader))
+}
+
+impl Reader {
+    fn read(&mut self, buffer: &mut [u8], stop: &AtomicBool) -> ReaderChunk {
+        match self {
+            #[cfg(unix)]
+            Reader::Fd { fd, .. } => {
+                let mut descriptor = libc::pollfd {
+                    fd: *fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                loop {
+                    if stop.load(Ordering::Relaxed) {
+                        return ReaderChunk::Stop;
+                    }
+                    // SAFETY: `descriptor` is a valid pollfd for this call.
+                    let ready = unsafe { libc::poll(&mut descriptor, 1, READER_POLL_MS) };
+                    if ready < 0 {
+                        if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                        {
+                            continue;
+                        }
+                        return ReaderChunk::Eof;
+                    }
+                    if ready == 0 {
+                        continue;
+                    }
+                    let events = descriptor.revents;
+                    if events & libc::POLLNVAL != 0 {
+                        return ReaderChunk::Eof;
+                    }
+                    if events & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) == 0 {
+                        continue;
+                    }
+                    // SAFETY: `buffer` is valid for `buffer.len()` writes and
+                    // `fd` is the live PTY master kept alive by `keepalive`.
+                    let count =
+                        unsafe { libc::read(*fd, buffer.as_mut_ptr().cast(), buffer.len()) };
+                    if count > 0 {
+                        return ReaderChunk::Data(count as usize);
+                    }
+                    if count == 0 {
+                        return ReaderChunk::Eof;
+                    }
+                    let error = std::io::Error::last_os_error();
+                    if error.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    // EIO on a PTY master means the slave side has been closed.
+                    return ReaderChunk::Eof;
+                }
+            }
+            Reader::Blocking(reader) => loop {
+                if stop.load(Ordering::Relaxed) {
+                    return ReaderChunk::Stop;
+                }
+                match reader.read(buffer) {
+                    Ok(0) => return ReaderChunk::Eof,
+                    Ok(count) => return ReaderChunk::Data(count),
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => return ReaderChunk::Eof,
+                }
+            },
+        }
+    }
+}
+
+/// Owned reader loop: drains the PTY into output events, waits for the child,
+/// removes the session and emits the exit event.
+fn run_reader(
+    shared: Arc<Shared>,
+    id: String,
+    mut reader: Reader,
+    mut child: Box<dyn Child + Send + Sync>,
+    stop: Arc<AtomicBool>,
+    process_group: Option<ProcessGroup>,
+) {
+    let mut buffer = [0_u8; READ_CHUNK_BYTES];
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        match reader.read(&mut buffer, &stop) {
+            ReaderChunk::Data(count) => {
+                shared.sink.output(&TerminalOutputEvent {
+                    id: id.clone(),
+                    data_base64: encode_base64(&buffer[..count]),
+                });
+            }
+            ReaderChunk::Eof | ReaderChunk::Stop => break,
+        }
+    }
+    // Closing the master on a tee hangup is what delivers SIGHUP to the
+    // terminal's foreground process group; on Unix the session was already
+    // removed by `close`, so this is the last reference. On Windows dropping
+    // the master closes the ConPTY so a blocked read returns.
+    drop(reader);
+
+    let status = wait_for_child(&mut child, &stop, process_group);
+    {
+        let mut state = shared.lock_state();
+        state.sessions.retain(|session| session.info.id != id);
+    }
+    let exit = match &status {
+        Some(status) => match status.signal() {
+            Some(signal) => TerminalExitEvent {
+                id: id.clone(),
+                code: None,
+                signal: Some(signal.to_owned()),
+            },
+            None => TerminalExitEvent {
+                id: id.clone(),
+                code: Some(status.exit_code()),
+                signal: None,
+            },
+        },
+        None => TerminalExitEvent {
+            id: id.clone(),
+            code: None,
+            signal: None,
+        },
+    };
+    shared.sink.exit(&exit);
+    shared.reader_finished();
+}
+
+/// Wait for the shell to exit, escalating to a forced kill if it ignores the
+/// hangup or hangs after the PTY closes.
+fn wait_for_child(
+    child: &mut Box<dyn Child + Send + Sync>,
+    stop: &AtomicBool,
+    process_group: Option<ProcessGroup>,
+) -> Option<portable_pty::ExitStatus> {
+    let was_stopped = stop.load(Ordering::Relaxed);
+    let grace = if was_stopped {
+        HANGUP_GRACE
+    } else {
+        NATURAL_EXIT_GRACE
+    };
+    let deadline = Instant::now() + grace;
+    let mut status = None;
+    loop {
+        match child.try_wait() {
+            Ok(Some(exited)) => {
+                status = Some(exited);
+                break;
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => break,
+        }
+    }
+    if status.is_none() {
+        // Final escalation: kill the whole shell process group (and the shell
+        // itself on Windows), then reap with a bounded wait.
+        kill_group(process_group);
+        #[cfg(not(unix))]
+        let _ = child.kill();
+        let deadline = Instant::now() + KILL_REAP_GRACE;
+        while Instant::now() < deadline {
+            match child.try_wait() {
+                Ok(Some(exited)) => {
+                    status = Some(exited);
+                    break;
+                }
+                Ok(None) => thread::sleep(Duration::from_millis(10)),
+                Err(_) => break,
+            }
+        }
+    }
+    status
+}
+
+/// Terminate a session removed from the manager map: hang up the shell, the
+/// terminal's foreground group and every descendant job; the reader thread
+/// escalates the shell and a detached reaper escalates stubborn descendants if
+/// they ignore the hangup.
+fn terminate_session(mut session: Session) {
+    session.stop.store(true, Ordering::SeqCst);
+    let foreground = foreground_group(&session.master);
+    #[cfg(unix)]
+    {
+        // A background job (e.g. `sleep 60 &`) started by an interactive shell
+        // lives in its own job-control process group, so `killpg` on the shell
+        // alone would miss it. Snapshot the shell's process tree while the
+        // shell is still alive and hang up every descendant as well.
+        let descendants = match session.process_group {
+            Some(group) => descendant_pids(group),
+            None => Vec::new(),
+        };
+        for &pid in &descendants {
+            // SAFETY: `kill` only sends SIGHUP to a pid observed as a live
+            // descendant of this terminal's shell.
+            let _ = unsafe { libc::kill(pid, libc::SIGHUP) };
+        }
+        hangup_group(session.process_group, foreground);
+        if !descendants.is_empty() {
+            schedule_force_kill(descendants);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        hangup_group(session.process_group, foreground);
+    }
+    let _ = session.killer.kill();
+    // Dropping the session releases the manager's writer/master handles. On
+    // Unix the reader thread still holds the master clone until it exits; on
+    // Windows dropping the master closes the ConPTY so the reader gets EOF.
+}
+
+/// Every live descendant of `root` in the OS process table (Unix).
+///
+/// `ps` is available on macOS and Linux and needs no extra dependency. When
+/// the snapshot fails the caller still hangs up the process groups; this is a
+/// best-effort orphan guard, not the primary lifecycle path.
+#[cfg(unix)]
+fn descendant_pids(root: ProcessGroup) -> Vec<ProcessGroup> {
+    let output = match std::process::Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid="])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    {
+        Ok(output) if output.status.success() => output,
+        _ => return Vec::new(),
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut children: HashMap<ProcessGroup, Vec<ProcessGroup>> = HashMap::new();
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(pid), Some(ppid)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        let (Ok(pid), Ok(ppid)) = (pid.parse::<ProcessGroup>(), ppid.parse::<ProcessGroup>())
+        else {
+            continue;
+        };
+        children.entry(ppid).or_default().push(pid);
+    }
+    let mut descendants = Vec::new();
+    let mut seen = HashSet::new();
+    seen.insert(root);
+    let mut stack = vec![root];
+    while let Some(parent) = stack.pop() {
+        if let Some(kids) = children.get(&parent) {
+            for &child in kids {
+                if seen.insert(child) {
+                    descendants.push(child);
+                    stack.push(child);
+                }
+            }
+        }
+    }
+    descendants
+}
+
+/// After a short hangup grace period, force-kill any descendant job that is
+/// still alive (e.g. one that traps SIGHUP). Runs on a detached short-lived OS
+/// thread so `terminal_close` itself stays non-blocking.
+#[cfg(unix)]
+fn schedule_force_kill(descendants: Vec<ProcessGroup>) {
+    let _ = thread::Builder::new()
+        .name("tc-terminal-reaper".to_owned())
+        .spawn(move || {
+            thread::sleep(Duration::from_millis(350));
+            for pid in descendants {
+                // SAFETY: signal 0 probes liveness; SIGKILL only targets a pid
+                // that was a descendant of this terminal's shell moments ago.
+                if unsafe { libc::kill(pid, 0) } == 0 {
+                    let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
+                }
+            }
+        });
+}
+
+/// Best-effort cleanup when spawning a reader thread failed.
+fn abort_spawned_child(
+    child: &mut Box<dyn Child + Send + Sync>,
+    process_group: Option<ProcessGroup>,
+) {
+    kill_group(process_group);
+    let _ = child.kill();
+    let deadline = Instant::now() + KILL_REAP_GRACE;
+    while Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => thread::sleep(Duration::from_millis(10)),
+            Err(_) => break,
+        }
+    }
+}
+
+#[cfg(unix)]
+fn process_group_of(process_id: Option<u32>) -> Option<ProcessGroup> {
+    let pid = process_id?;
+    let group = libc::pid_t::try_from(pid).ok()?;
+    (group > 0).then_some(group)
+}
+
+#[cfg(not(unix))]
+fn process_group_of(process_id: Option<u32>) -> Option<ProcessGroup> {
+    process_id
+}
+
+#[cfg(unix)]
+fn foreground_group(master: &Arc<Mutex<Box<dyn MasterPty + Send>>>) -> Option<ProcessGroup> {
+    let master = match master.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let fd = master.as_raw_fd()?;
+    // SAFETY: `fd` is the live PTY master descriptor owned by the guard.
+    let group = unsafe { libc::tcgetpgrp(fd) };
+    (group > 0).then_some(group)
+}
+
+#[cfg(not(unix))]
+fn foreground_group(_master: &Arc<Mutex<Box<dyn MasterPty + Send>>>) -> Option<ProcessGroup> {
+    None
+}
+
+#[cfg(unix)]
+fn signal_group(process_group: ProcessGroup, signal: libc::c_int) -> bool {
+    // SAFETY: the shell is spawned with `setsid`, so its pid is its process
+    // group id; `killpg` only delivers a signal to that group.
+    unsafe { libc::killpg(process_group, signal) == 0 }
+}
+
+/// Deliver `SIGHUP` to the shell's process group and to the terminal's
+/// foreground process group (when it differs, e.g. an interactive job).
+#[cfg(unix)]
+fn hangup_group(process_group: Option<ProcessGroup>, foreground: Option<ProcessGroup>) {
+    if let Some(group) = process_group {
+        let _ = signal_group(group, libc::SIGHUP);
+    }
+    if let Some(foreground) = foreground {
+        if Some(foreground) != process_group {
+            let _ = signal_group(foreground, libc::SIGHUP);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn hangup_group(_process_group: Option<ProcessGroup>, _foreground: Option<ProcessGroup>) {}
+
+/// Force-kill the shell's process group (Unix) — used only after a hangup
+/// grace period and when reaping a failed spawn.
+#[cfg(unix)]
+fn kill_group(process_group: Option<ProcessGroup>) {
+    if let Some(group) = process_group {
+        let _ = signal_group(group, libc::SIGKILL);
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_group(_process_group: Option<ProcessGroup>) {}
+
+// ---------------------------------------------------------------------------
+// Tauri commands
+// ---------------------------------------------------------------------------
+
+/// Open a new terminal in the active workspace (`cwd` must stay inside it).
+#[tauri::command]
+pub async fn terminal_open(
+    runtime: State<'_, Arc<AppRuntime>>,
+    terminals: State<'_, Arc<TerminalManager>>,
+    cwd: Option<String>,
+    cols: u16,
+    rows: u16,
+) -> Result<TerminalInfo, String> {
+    let workspace = runtime.workspace_root().await?;
+    let target = resolve_terminal_cwd(&workspace, cwd.as_deref())?;
+    let manager = Arc::clone(terminals.inner());
+    manager.open(&target, cols, rows)
+}
+
+/// Send input to a terminal.
+#[tauri::command]
+pub async fn terminal_write(
+    terminals: State<'_, Arc<TerminalManager>>,
+    id: String,
+    data: String,
+) -> Result<(), String> {
+    let manager = Arc::clone(terminals.inner());
+    manager.write(&id, &data)
+}
+
+/// Resize a terminal's PTY.
+#[tauri::command]
+pub async fn terminal_resize(
+    terminals: State<'_, Arc<TerminalManager>>,
+    id: String,
+    cols: u16,
+    rows: u16,
+) -> Result<(), String> {
+    let manager = Arc::clone(terminals.inner());
+    manager.resize(&id, cols, rows)
+}
+
+/// List live terminals in creation order.
+#[tauri::command]
+pub async fn terminal_list(
+    terminals: State<'_, Arc<TerminalManager>>,
+) -> Result<Vec<TerminalInfo>, String> {
+    let manager = Arc::clone(terminals.inner());
+    Ok(manager.list())
+}
+
+/// Close one terminal (idempotent: `false` when it already exited).
+#[tauri::command]
+pub async fn terminal_close(
+    terminals: State<'_, Arc<TerminalManager>>,
+    id: String,
+) -> Result<bool, String> {
+    let manager = Arc::clone(terminals.inner());
+    Ok(manager.close(&id))
+}
+
+/// Close every live terminal (workspace switch / app exit).
+#[tauri::command]
+pub async fn terminal_close_all(
+    terminals: State<'_, Arc<TerminalManager>>,
+) -> Result<usize, String> {
+    let manager = Arc::clone(terminals.inner());
+    Ok(manager.close_all())
+}
