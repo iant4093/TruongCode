@@ -20,9 +20,10 @@ use crate::attachments::{
     read_image_attachment as read_image_attachment_file, AttachmentInput, ReadImageAttachment,
 };
 use crate::dto::{
-    ComposerMenu, CustomCommandInputDto, HomeOverview, McpAuthStatusDto, McpImportApplyResult,
-    McpImportPreview, McpPromptResultDto, ModelDto, ProjectDto, SendPromptResult, SessionDetail,
-    SessionDto, SessionReview, SettingsOverview, SteerPromptResult, UndoResult, WorkspaceSnapshot,
+    ComposerMenu, CustomAgentInputDto, CustomCommandInputDto, HomeOverview, McpAuthStatusDto,
+    McpImportApplyResult, McpImportPreview, McpPromptResultDto, ModelDto, ProjectDto,
+    SendPromptResult, SessionDetail, SessionDto, SessionReview, SettingsOverview,
+    SteerPromptResult, UndoResult, WorkspaceSnapshot,
 };
 use crate::open_in::OpenInEditor;
 use crate::questions::{PendingQuestion, QuestionAnswerInput, QuestionResolved};
@@ -578,6 +579,29 @@ pub async fn delete_custom_command(
     scope: String,
 ) -> Result<SettingsOverview, String> {
     state.inner().delete_custom_command(&name, &scope).await
+}
+
+/// T82: create or edit one custom agent Markdown file in the project
+/// `.opencode/agents/` or global `agents/` directory. Returns the refreshed
+/// Settings overview; the composer picker/subagent schema refresh when idle
+/// (deferred to the next idle snapshot while a displayed turn runs).
+#[tauri::command]
+pub async fn save_custom_agent(
+    state: State<'_, Arc<AppRuntime>>,
+    input: CustomAgentInputDto,
+) -> Result<SettingsOverview, String> {
+    state.inner().save_custom_agent(input).await
+}
+
+/// T82: delete one custom agent file from the project or global scope and
+/// return the refreshed Settings overview. A missing agent is a clean error.
+#[tauri::command]
+pub async fn delete_custom_agent(
+    state: State<'_, Arc<AppRuntime>>,
+    name: String,
+    scope: String,
+) -> Result<SettingsOverview, String> {
+    state.inner().delete_custom_agent(&name, &scope).await
 }
 
 /// Invoke one connected MCP prompt (`prompts/get`) and return the rendered prompt

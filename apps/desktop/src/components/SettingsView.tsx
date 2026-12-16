@@ -12,6 +12,7 @@ import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
   ArrowLeft,
   Bell,
+  Bot,
   Boxes,
   Command,
   Folder,
@@ -26,6 +27,8 @@ import {
   SlidersHorizontal,
 } from 'lucide-react';
 import type {
+  CustomAgentInput,
+  CustomAgentScope,
   CustomCommandInput,
   CustomCommandScope,
   HomeOverview,
@@ -47,6 +50,7 @@ import type { UiPreferences } from '../lib/preferences';
 import type { ContextMenuPoint } from '../lib/contextMenu';
 import type { ShellPhase } from './Sidebar';
 import { CommandsPanel } from './CommandsPanel';
+import { AgentsPanel } from './AgentsPanel';
 import { McpPanel, PermissionsPanel, ShortcutsPanel } from './SettingsPanels';
 import { WorktreesPanel } from './WorktreesPanel';
 import {
@@ -68,6 +72,7 @@ const SETTINGS_TAB_ICONS = {
   providers: Plug,
   models: Boxes,
   commands: Command,
+  agents: Bot,
   projects: Folder,
   worktrees: GitBranch,
   about: Info,
@@ -107,6 +112,8 @@ export function SettingsView({
   onSetGeneralModel,
   onSaveCustomCommand,
   onDeleteCustomCommand,
+  onSaveCustomAgent,
+  onDeleteCustomAgent,
   setupInfo,
   setupLoading,
   setupError,
@@ -209,6 +216,10 @@ export function SettingsView({
     name: string,
     scope: CustomCommandScope,
   ) => Promise<string | null>;
+  /** T82: save (create/edit) one custom agent; resolves with the host error or null. */
+  onSaveCustomAgent: (input: CustomAgentInput) => Promise<string | null>;
+  /** T82: delete one project/global custom agent; resolves with the host error or null. */
+  onDeleteCustomAgent: (name: string, scope: CustomAgentScope) => Promise<string | null>;
   setupInfo: SetupInfo | null;
   setupLoading: boolean;
   setupError: string | null;
@@ -476,6 +487,7 @@ export function SettingsView({
               onSetGeneralModel={onSetGeneralModel}
               customAgents={overview?.custom_agents ?? []}
               customAgentNotices={overview?.custom_agent_notices ?? []}
+              onManageAgents={() => selectTab('agents')}
             />
           )}
 
@@ -489,6 +501,20 @@ export function SettingsView({
               onRetry={onRefreshOverview}
               onSave={onSaveCustomCommand}
               onDelete={onDeleteCustomCommand}
+            />
+          )}
+
+          {activeTab === 'agents' && (
+            <AgentsPanel
+              phase={phase}
+              locked={inFlight}
+              overview={overview}
+              loading={overviewLoading}
+              error={overviewError}
+              models={board.models}
+              onRetry={onRefreshOverview}
+              onSave={onSaveCustomAgent}
+              onDelete={onDeleteCustomAgent}
             />
           )}
 

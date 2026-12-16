@@ -196,11 +196,15 @@ mod worktree;
 
 pub use crate::mcp::{McpServerConfig, McpTransport};
 pub use agents::{
-    load_custom_agents, CustomAgentDefinition, CustomAgentMode, CustomAgentToolPolicy,
+    agent_prompt_byte_len, delete_custom_agent, load_custom_agent_manager, load_custom_agents,
+    save_custom_agent, validate_agent_description, validate_agent_name, validate_agent_name_format,
+    validate_agent_prompt, AgentStoreError, CustomAgentDefinition, CustomAgentFileEntry,
+    CustomAgentInput, CustomAgentMode, CustomAgentToolPolicy, LoadedCustomAgentManager,
     LoadedCustomAgents, CUSTOM_AGENT_DESCRIPTION_MAX_CHARS, CUSTOM_AGENT_MAX_BYTES,
     CUSTOM_AGENT_MAX_COUNT, CUSTOM_AGENT_MAX_STEPS, CUSTOM_AGENT_MODEL_MAX_CHARS,
     CUSTOM_AGENT_NAME_MAX_CHARS, CUSTOM_AGENT_TEMPERATURE_MAX, CUSTOM_AGENT_TEMPERATURE_MIN,
-    RESERVED_AGENT_NAMES, RESERVED_PRIMARY_AGENT_NAMES,
+    CUSTOM_AGENT_TOOLS_MAX_COUNT, CUSTOM_AGENT_TOOL_NAME_MAX_CHARS, RESERVED_AGENT_NAMES,
+    RESERVED_MANAGER_AGENT_NAMES, RESERVED_PRIMARY_AGENT_NAMES,
 };
 pub use auth::{
     load_auth_file, resolve_api_key, resolve_api_key_with_env, save_api_key, AuthFile,

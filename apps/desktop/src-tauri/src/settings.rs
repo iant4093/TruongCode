@@ -31,12 +31,13 @@ use opencode_core::permission::{
     PermissionAction, PermissionEffect, PermissionRule, PermissionScope,
 };
 use opencode_integrations::config::{
-    sanitize_url_for_display, CommandFileEntry, CustomAgentDefinition,
+    sanitize_url_for_display, CommandFileEntry, CustomAgentDefinition, CustomAgentFileEntry,
+    CustomAgentToolPolicy,
 };
 
 use crate::dto::{
-    CustomAgentSettingDto, CustomCommandSettingDto, McpOAuthSettingDto, McpServerSettingDto,
-    PermissionPatternDto, PermissionSettingDto, SettingsOverview,
+    CustomAgentRowDto, CustomAgentSettingDto, CustomCommandSettingDto, McpOAuthSettingDto,
+    McpServerSettingDto, PermissionPatternDto, PermissionSettingDto, SettingsOverview,
 };
 
 /// The nine canonical permission actions exposed by the desktop editor.
@@ -1469,6 +1470,7 @@ pub fn build_settings_overview(config_path: &Path, table: &toml::Table) -> Setti
         general_model: general_model_setting(table),
         custom_agents: Vec::new(),
         custom_agent_notices: Vec::new(),
+        custom_agent_rows: Vec::new(),
         permissions: permission_settings(table),
         mcp_servers: mcp_server_settings(table),
         custom_commands: Vec::new(),
@@ -1526,6 +1528,47 @@ pub fn custom_agent_settings(
             mode: agent.mode.as_str().to_owned(),
             model: agent.model.clone(),
             tools: agent.tools.summary(),
+        })
+        .collect()
+}
+
+/// T82: every custom-agent file row (project + global, including shadowed,
+/// disabled and alias-folder rows) for Settings → Agents. The prompt body is
+/// user content shown only in the user's own Settings editor; the old
+/// `custom_agents` key keeps its read-only shape.
+pub fn custom_agent_rows(entries: &[CustomAgentFileEntry]) -> Vec<CustomAgentRowDto> {
+    entries
+        .iter()
+        .map(|entry| {
+            let definition = &entry.definition;
+            let (tools_mode, tools_list) = match &definition.tools {
+                CustomAgentToolPolicy::Inherit => ("inherit", Vec::new()),
+                CustomAgentToolPolicy::Allow(names) => ("allow", names.clone()),
+                CustomAgentToolPolicy::Disable(names) => ("except", names.clone()),
+            };
+            CustomAgentRowDto {
+                name: definition.name.clone(),
+                description: definition.description.clone(),
+                scope: match definition.scope {
+                    opencode_integrations::config::ConfigScope::Global => "global",
+                    opencode_integrations::config::ConfigScope::Project => "project",
+                }
+                .to_owned(),
+                mode: definition.mode.as_str().to_owned(),
+                model: definition.model.clone(),
+                tools: definition.tools.summary(),
+                tools_mode: tools_mode.to_owned(),
+                tools_list,
+                temperature: definition.temperature,
+                steps: definition.max_steps_per_turn,
+                prompt: definition.body.clone(),
+                path: opencode_core::normalize_path(&definition.path),
+                overrides_global: entry.overrides_global,
+                shadowed: entry.shadowed,
+                alias: entry.alias,
+                hidden: entry.hidden,
+                extra_fields: entry.extra_fields.clone(),
+            }
         })
         .collect()
 }

@@ -624,9 +624,12 @@ function agentModeLabel(mode: string): string {
 function CustomAgentsCard({
   customAgents,
   notices,
+  onManageAgents,
 }: {
   customAgents: readonly CustomAgentSetting[];
   notices: readonly string[];
+  /** T82: deep-link to the full Settings → Agents manager. */
+  onManageAgents?: () => void;
 }) {
   return (
     <section
@@ -649,6 +652,16 @@ function CustomAgentsCard({
         <span className="settings-custom-agents-count muted" aria-live="polite">
           {customAgents.length} loaded
         </span>
+        {onManageAgents !== undefined && (
+          <button
+            type="button"
+            className="button button-quiet settings-custom-agents-manage"
+            onClick={onManageAgents}
+            title="Open the Agents manager to create, edit or delete custom agents"
+          >
+            Manage agents…
+          </button>
+        )}
       </div>
       {customAgents.length === 0 ? (
         <p className="muted settings-custom-agents-empty">
@@ -720,6 +733,7 @@ export function ModelsPanel({
   onSetGeneralModel,
   customAgents,
   customAgentNotices,
+  onManageAgents,
 }: {
   models: readonly ModelDto[];
   preferences: UiPreferences;
@@ -758,6 +772,8 @@ export function ModelsPanel({
   customAgents: readonly CustomAgentSetting[];
   /** T52/T65: non-fatal loader notices (skipped/ignored definitions). */
   customAgentNotices: readonly string[];
+  /** T82: open the full Settings → Agents manager (optional; hidden when omitted). */
+  onManageAgents?: () => void;
 }) {
   const [query, setQuery] = useState('');
   const hidden = preferences.hiddenModels;
@@ -853,7 +869,11 @@ export function ModelsPanel({
         onSelect={onSetGeneralModel}
       />
 
-      <CustomAgentsCard customAgents={customAgents} notices={customAgentNotices} />
+      <CustomAgentsCard
+        customAgents={customAgents}
+        notices={customAgentNotices}
+        onManageAgents={onManageAgents}
+      />
 
       <div className="settings-models-toolbar">
         <div className="settings-search-field">

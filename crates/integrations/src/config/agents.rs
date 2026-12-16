@@ -29,10 +29,37 @@
 //! | `steps` / `maxSteps` | Optional child step budget (1–100) |
 //! | `hidden` / `disable` | `true` skips the definition with a notice |
 //! | `permission` | Ignored with a notice (TruongCode permissions use the global permission engine) |
+//!
+//! T82 adds a safe management layer on top of the read-only runtime loader:
+//!
+//! * [`load_custom_agent_manager`] lists **every** valid project/global file
+//!   (including alias-folder rows, global rows shadowed by a project
+//!   definition and files disabled with `hidden: true` / `disable: true`) plus
+//!   the effective runtime map and non-fatal notices. The runtime loader
+//!   [`load_custom_agents`] keeps its existing behavior unchanged.
+//! * [`save_custom_agent`] creates or edits one Markdown file. `Project` writes
+//!   `<workspace>/.opencode/agents/<name>.md`; `Global` writes
+//!   `<global config dir>/agents/<name>.md` — `agents/` is the canonical
+//!   folder for writes, while pre-existing `agent/` alias files stay readable
+//!   (and listed read-only). Names are validated
+//!   (`[a-z0-9][a-z0-9_-]{0,31}`) and the built-in names
+//!   `build`/`plan`/`explore`/`general` are rejected. Unknown frontmatter keys
+//!   and ignored OpenCode fields are preserved verbatim; `description`, `mode`,
+//!   `model`, `tools`, `temperature`, `steps` and `hidden` are rewritten by
+//!   the editor. Writes are atomic (same-directory temp file + fsync + rename),
+//!   only touch the one target file, refuse symlinked directories/targets and
+//!   never overwrite a malformed existing file.
+//! * [`delete_custom_agent`] removes one project/global `agents/` file and
+//!   refuses symlinks, non-regular files and path-like names. The other scope
+//!   is never touched.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use thiserror::Error;
 
 use super::error::ConfigError;
 use super::frontmatter;
@@ -62,6 +89,32 @@ pub const RESERVED_AGENT_NAMES: [&str; 2] = ["explore", "general"];
 /// Agent names reserved for the built-in primary chat agent (`Build`). A
 /// custom agent cannot shadow the default agent id.
 pub const RESERVED_PRIMARY_AGENT_NAMES: [&str; 1] = ["build"];
+/// Built-in agent names that the T82 manager refuses to create or replace.
+///
+/// The runtime loader reserves `explore`/`general` (built-in subagents) and
+/// `build` (default primary); the manager also refuses `plan` so a hand-written
+/// file can never collide with the built-in Plan mode's id. Existing
+/// hand-written files keep loading exactly as before; delete accepts these
+/// names (format-only validation) so a stray file can still be removed.
+pub const RESERVED_MANAGER_AGENT_NAMES: [&str; 4] = ["build", "plan", "explore", "general"];
+/// Frontmatter keys owned by the T82 editor. Every other key (including
+/// `permission`, `color`, `top_p`, …) is preserved verbatim when editing.
+const MANAGED_AGENT_FRONTMATTER_KEYS: [&str; 10] = [
+    "description",
+    "mode",
+    "model",
+    "tools",
+    "temperature",
+    "steps",
+    "maxSteps",
+    "max_steps",
+    "hidden",
+    "disable",
+];
+/// Largest number of tool names in one managed `tools` policy.
+pub const CUSTOM_AGENT_TOOLS_MAX_COUNT: usize = 64;
+/// Largest accepted tool name in a managed `tools` policy (characters).
+pub const CUSTOM_AGENT_TOOL_NAME_MAX_CHARS: usize = 64;
 
 /// How a custom agent may be invoked (OpenCode `mode` frontmatter, T65).
 ///
@@ -289,7 +342,7 @@ fn load_directory(
             continue;
         };
         let name = stem.to_owned();
-        if let Err(reason) = validate_agent_name(&name) {
+        if let Err(reason) = validate_loaded_agent_name(&name) {
             loaded.notices.push(format!(
                 "skipped `{}` ({file_name}): {reason}",
                 path.display()
@@ -318,7 +371,7 @@ fn load_directory(
     Ok(())
 }
 
-fn validate_agent_name(name: &str) -> Result<(), String> {
+fn validate_loaded_agent_name(name: &str) -> Result<(), String> {
     let mut characters = name.chars();
     let Some(first) = characters.next() else {
         return Err("empty agent name".to_owned());
@@ -362,6 +415,29 @@ fn load_one(
     scope: ConfigScope,
     notices: &mut Vec<String>,
 ) -> Result<CustomAgentDefinition, String> {
+    parse_agent_file(name, path, scope, false, notices).map(|parsed| parsed.definition)
+}
+
+/// One parsed agent file. `hidden` records a `hidden: true` / `disable: true`
+/// definition that the runtime loader skips; the manager lists it so it can be
+/// edited and re-enabled.
+struct ParsedAgent {
+    definition: CustomAgentDefinition,
+    hidden: bool,
+    extra_fields: Vec<String>,
+}
+
+/// Parse one agent Markdown file. With `allow_hidden = false` (the runtime
+/// loader) a `hidden: true` / `disable: true` file returns the same skip error
+/// as before; with `allow_hidden = true` (the manager) the parsed row is
+/// returned with `hidden = true` and a skip notice is recorded.
+fn parse_agent_file(
+    name: &str,
+    path: &Path,
+    scope: ConfigScope,
+    allow_hidden: bool,
+    notices: &mut Vec<String>,
+) -> Result<ParsedAgent, String> {
     let metadata = fs::symlink_metadata(path)
         .map_err(|error| format!("`{}`: could not inspect the file ({error})", path.display()))?;
     if metadata.file_type().is_symlink() {
@@ -389,18 +465,30 @@ fn load_one(
     let document = frontmatter::parse(&source)
         .map_err(|message| format!("`{}`: {message}", path.display()))?;
 
-    // `hidden` / `disable`: skip the definition entirely.
+    // `hidden` / `disable`: the runtime loader skips the definition entirely;
+    // the manager lists it as a disabled row so it can be edited/re-enabled.
+    let mut hidden_key: Option<&'static str> = None;
     for key in ["hidden", "disable"] {
         if let Some(raw) = document.get(key) {
             let value = parse_bool(raw).map_err(|message| format!("`{key}`: {message}"))?;
             if value {
-                return Err(format!(
-                    "`{}`: `{key}: true` disables this definition",
-                    path.display()
-                ));
+                hidden_key = Some(key);
+                if !allow_hidden {
+                    return Err(format!(
+                        "`{}`: `{key}: true` disables this definition",
+                        path.display()
+                    ));
+                }
             }
         }
     }
+    if let Some(key) = hidden_key {
+        notices.push(format!(
+            "skipped custom agent `{name}`: `{}`: `{key}: true` disables this definition",
+            path.display()
+        ));
+    }
+    let hidden = hidden_key.is_some();
 
     // `mode`: `primary` is selectable as the main chat agent, `subagent` is
     // tool-only and `all` (the default) is both (T65).
@@ -544,7 +632,26 @@ fn load_one(
         ));
     }
 
-    Ok(CustomAgentDefinition {
+    // Unknown frontmatter keys (and maps) are preserved verbatim on edit and
+    // surfaced read-only in the manager; ignored OpenCode fields (`permission`,
+    // `color`, …) are included because the editor does not manage them.
+    let mut extra_fields: Vec<String> = Vec::new();
+    for (key, _) in &document.frontmatter {
+        if !MANAGED_AGENT_FRONTMATTER_KEYS.contains(&key.as_str())
+            && !extra_fields.iter().any(|existing| existing == key)
+        {
+            extra_fields.push(key.clone());
+        }
+    }
+    for (key, _) in &document.maps {
+        if !MANAGED_AGENT_FRONTMATTER_KEYS.contains(&key.as_str())
+            && !extra_fields.iter().any(|existing| existing == key)
+        {
+            extra_fields.push(key.clone());
+        }
+    }
+
+    let definition = CustomAgentDefinition {
         name: name.to_owned(),
         description,
         body,
@@ -555,6 +662,11 @@ fn load_one(
         mode,
         path: path.to_path_buf(),
         scope,
+    };
+    Ok(ParsedAgent {
+        definition,
+        hidden,
+        extra_fields,
     })
 }
 
@@ -655,4 +767,981 @@ fn truncate_chars(value: &str, max_chars: usize) -> String {
     let mut truncated: String = value.chars().take(max_chars.saturating_sub(1)).collect();
     truncated.push('…');
     truncated
+}
+
+// ---------------------------------------------------------------------------
+// T82 — custom agents manager: tolerant listing, safe save and delete
+// ---------------------------------------------------------------------------
+
+/// One agent file row for the Settings → Agents manager (T82).
+///
+/// Unlike the effective runtime map, the manager lists **every** valid
+/// project/global file: alias-folder rows, global rows shadowed by a same-named
+/// project definition, and disabled (`hidden: true` / `disable: true`) files
+/// stay visible so they can still be edited or removed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CustomAgentFileEntry {
+    /// Parsed definition (name, description, prompt body, mode, model, tools,
+    /// temperature, steps, path, scope).
+    pub definition: CustomAgentDefinition,
+    /// True when another row wins the effective definition for this name
+    /// (a project row over a global row, `agents/` over `agent/`, or a row
+    /// beyond the loader's 64-agent cap). Always false for disabled rows.
+    pub shadowed: bool,
+    /// True for the effective project row that overrides a same-named global
+    /// definition.
+    pub overrides_global: bool,
+    /// True for a row loaded from the legacy `agent/` alias folder. Writes
+    /// always target the canonical `agents/` folder, so alias rows are
+    /// read-only in the manager.
+    pub alias: bool,
+    /// True when the file has `hidden: true` or `disable: true`; the runtime
+    /// loader skips it until the flag is removed.
+    pub hidden: bool,
+    /// Other frontmatter keys (for example `permission`, `color`, `top_p`)
+    /// preserved verbatim when the file is edited.
+    pub extra_fields: Vec<String>,
+}
+
+/// Result of [`load_custom_agent_manager`]: the effective runtime map, every
+/// file row (project first, then a same-named global row) and non-fatal
+/// notices.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LoadedCustomAgentManager {
+    /// Effective runtime agents (project overrides global; `agents/` wins over
+    /// `agent/` within a layer), keyed by name.
+    pub agents: BTreeMap<String, CustomAgentDefinition>,
+    /// Every valid project/global file row. For each name the project rows come
+    /// first (canonical `agents/`, then the `agent/` alias), then the global
+    /// rows.
+    pub entries: Vec<CustomAgentFileEntry>,
+    /// Non-fatal notices (skipped malformed/symlinked/reserved/invalid files,
+    /// disabled rows and the 64-agent cap); secret-free.
+    pub notices: Vec<String>,
+}
+
+struct AgentRowCandidate {
+    definition: CustomAgentDefinition,
+    alias: bool,
+    hidden: bool,
+    extra_fields: Vec<String>,
+}
+
+/// List custom agents for the Settings → Agents manager without failing on one
+/// bad file.
+///
+/// This is the manager view: malformed frontmatter, symlinked files or
+/// directories, invalid names/values and reserved built-in names are skipped
+/// with a human-readable notice (the runtime loader's notices are preserved),
+/// while `hidden`/`disable` files are listed as disabled rows. Only a
+/// directory that exists but cannot be listed is a typed [`ConfigError::Read`].
+/// The effective map matches [`load_custom_agents`] (same precedence, same
+/// 64-agent cap).
+pub fn load_custom_agent_manager(
+    paths: &ConfigPaths,
+) -> Result<LoadedCustomAgentManager, ConfigError> {
+    let mut candidates: Vec<AgentRowCandidate> = Vec::new();
+    let mut notices: Vec<String> = Vec::new();
+    let directories = [
+        (&paths.global_agent_alias_dir, ConfigScope::Global, true),
+        (&paths.global_agents_dir, ConfigScope::Global, false),
+        (&paths.project_agent_alias_dir, ConfigScope::Project, true),
+        (&paths.project_agents_dir, ConfigScope::Project, false),
+    ];
+    for (directory, scope, alias) in directories {
+        collect_agent_rows(directory, scope, alias, &mut candidates, &mut notices)?;
+    }
+
+    // Effective definitions in the exact runtime loader order (global alias,
+    // global canonical, project alias, project canonical) so project overrides
+    // global and `agents/` wins over `agent/` within a layer.
+    let mut agents: BTreeMap<String, CustomAgentDefinition> = BTreeMap::new();
+    for candidate in &candidates {
+        if candidate.hidden {
+            continue;
+        }
+        let name = &candidate.definition.name;
+        let replacing = agents.contains_key(name);
+        if !replacing && agents.len() >= CUSTOM_AGENT_MAX_COUNT {
+            let file_name = candidate
+                .definition
+                .path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("?");
+            notices.push(format!(
+                "skipped `{}` ({file_name}): custom agent limit of {CUSTOM_AGENT_MAX_COUNT} reached",
+                candidate.definition.path.display()
+            ));
+            continue;
+        }
+        agents.insert(name.clone(), candidate.definition.clone());
+    }
+
+    let global_present: BTreeSet<String> = candidates
+        .iter()
+        .filter(|candidate| candidate.definition.scope == ConfigScope::Global && !candidate.hidden)
+        .map(|candidate| candidate.definition.name.clone())
+        .collect();
+
+    let mut grouped: BTreeMap<String, Vec<&AgentRowCandidate>> = BTreeMap::new();
+    for candidate in &candidates {
+        grouped
+            .entry(candidate.definition.name.clone())
+            .or_default()
+            .push(candidate);
+    }
+    let mut entries = Vec::new();
+    for (name, mut rows) in grouped {
+        // Project rows first, canonical `agents/` before the `agent/` alias,
+        // then global rows (same order as the commands manager).
+        rows.sort_by_key(|candidate| {
+            let scope_rank = usize::from(candidate.definition.scope == ConfigScope::Global);
+            let dir_rank = usize::from(candidate.alias);
+            (scope_rank, dir_rank)
+        });
+        let effective_path = agents.get(&name).map(|definition| definition.path.clone());
+        for candidate in rows {
+            let is_effective =
+                effective_path.as_deref() == Some(candidate.definition.path.as_path());
+            let shadowed = !candidate.hidden && !is_effective;
+            let overrides_global = candidate.definition.scope == ConfigScope::Project
+                && is_effective
+                && global_present.contains(&name);
+            entries.push(CustomAgentFileEntry {
+                definition: candidate.definition.clone(),
+                shadowed,
+                overrides_global,
+                alias: candidate.alias,
+                hidden: candidate.hidden,
+                extra_fields: candidate.extra_fields.clone(),
+            });
+        }
+    }
+
+    Ok(LoadedCustomAgentManager {
+        agents,
+        entries,
+        notices,
+    })
+}
+
+fn collect_agent_rows(
+    directory: &Path,
+    scope: ConfigScope,
+    alias: bool,
+    candidates: &mut Vec<AgentRowCandidate>,
+    notices: &mut Vec<String>,
+) -> Result<(), ConfigError> {
+    match fs::symlink_metadata(directory) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            notices.push(format!(
+                "skipped custom agents directory `{}`: symlinks are not followed",
+                directory.display()
+            ));
+            return Ok(());
+        }
+        Ok(metadata) if !metadata.is_dir() => {
+            notices.push(format!(
+                "skipped custom agents path `{}`: it is not a directory",
+                directory.display()
+            ));
+            return Ok(());
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(source) => {
+            return Err(ConfigError::Read {
+                path: directory.to_path_buf(),
+                source,
+            })
+        }
+    }
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(source) => {
+            return Err(ConfigError::Read {
+                path: directory.to_path_buf(),
+                source,
+            })
+        }
+    };
+
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|source| ConfigError::Read {
+            path: directory.to_path_buf(),
+            source,
+        })?;
+        let path = entry.path();
+        let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+            notices.push(format!(
+                "skipped custom agent with a non-UTF-8 filename in `{}`",
+                directory.display()
+            ));
+            continue;
+        };
+        if file_name.starts_with('.') {
+            continue;
+        }
+        if path.extension().and_then(|extension| extension.to_str()) != Some("md") {
+            continue;
+        }
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                notices.push(format!(
+                    "skipped symlinked custom agent `{}` (symlinks are not followed)",
+                    path.display()
+                ));
+                continue;
+            }
+            Ok(metadata) if !metadata.file_type().is_file() => continue,
+            Ok(_) => {}
+            Err(error) => {
+                notices.push(format!(
+                    "skipped custom agent `{}`: could not inspect it ({error})",
+                    path.display()
+                ));
+                continue;
+            }
+        }
+        files.push((file_name.to_owned(), path));
+    }
+    files.sort_by(|left, right| left.0.cmp(&right.0));
+
+    for (file_name, path) in files {
+        let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            notices.push(format!(
+                "skipped custom agent `{}`: filename is not valid UTF-8",
+                path.display()
+            ));
+            continue;
+        };
+        let name = stem.to_owned();
+        if let Err(reason) = validate_loaded_agent_name(&name) {
+            notices.push(format!(
+                "skipped `{}` ({file_name}): {reason}",
+                path.display()
+            ));
+            continue;
+        }
+        match parse_agent_file(&name, &path, scope, true, notices) {
+            Ok(parsed) => candidates.push(AgentRowCandidate {
+                definition: parsed.definition,
+                alias,
+                hidden: parsed.hidden,
+                extra_fields: parsed.extra_fields,
+            }),
+            Err(reason) => notices.push(format!("skipped custom agent `{name}`: {reason}")),
+        }
+    }
+    Ok(())
+}
+
+/// Input for [`save_custom_agent`] (T82): validated editor fields.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CustomAgentInput {
+    /// Agent name (filename stem, `[a-z0-9][a-z0-9_-]{0,31}`). Locked on edit.
+    pub name: String,
+    /// Required one-line description (≤ [`CUSTOM_AGENT_DESCRIPTION_MAX_CHARS`]).
+    pub description: String,
+    /// `primary`, `subagent` or `all`.
+    pub mode: CustomAgentMode,
+    /// Optional catalog model id (`None`/blank = Automatic).
+    pub model: Option<String>,
+    /// Tool policy: inherit, allowlist, or exclude list (boolean map).
+    pub tools: CustomAgentToolPolicy,
+    /// Optional sampling temperature (`0..=2`).
+    pub temperature: Option<f32>,
+    /// Optional step budget (`1..=100`).
+    pub steps: Option<usize>,
+    /// Required system prompt body (Markdown, ≤ 32 KiB including frontmatter).
+    pub prompt: String,
+    /// True writes `hidden: true` (the agent is listed but not loaded).
+    pub hidden: bool,
+    /// Project (`.opencode/agents`) or global (`agents/`) layer.
+    pub scope: ConfigScope,
+}
+
+/// Typed errors from the custom-agent manager (clean user-facing messages).
+#[derive(Debug, Error)]
+pub enum AgentStoreError {
+    /// Validation or path-safety refusal; the message is ready to show.
+    #[error("{0}")]
+    Invalid(String),
+    /// The agent file does not exist in the requested scope.
+    #[error("agent `{name}` was not found in the {scope} scope")]
+    NotFound {
+        /// Agent name that was requested.
+        name: String,
+        /// `project` or `global`.
+        scope: &'static str,
+    },
+    /// Reading, writing or deleting the agent file failed.
+    #[error("could not {action} agent `{name}`: {source}")]
+    Io {
+        /// `read`, `write`, `delete` or `inspect`.
+        action: &'static str,
+        /// Agent name involved.
+        name: String,
+        /// Underlying I/O failure.
+        #[source]
+        source: std::io::Error,
+    },
+    /// Reading/inspecting an agent directory or path failed.
+    #[error("could not {action} `{path}`: {source}")]
+    Path {
+        /// `inspect` or `create`.
+        action: &'static str,
+        /// Directory or file path involved.
+        path: PathBuf,
+        /// Underlying I/O failure.
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+fn agent_scope_label(scope: ConfigScope) -> &'static str {
+    match scope {
+        ConfigScope::Global => "global",
+        ConfigScope::Project => "project",
+    }
+}
+
+fn agents_directory(paths: &ConfigPaths, scope: ConfigScope) -> &Path {
+    match scope {
+        ConfigScope::Global => &paths.global_agents_dir,
+        ConfigScope::Project => &paths.project_agents_dir,
+    }
+}
+
+fn agent_alias_directory(paths: &ConfigPaths, scope: ConfigScope) -> &Path {
+    match scope {
+        ConfigScope::Global => &paths.global_agent_alias_dir,
+        ConfigScope::Project => &paths.project_agent_alias_dir,
+    }
+}
+
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if matches!(lower.as_str(), "con" | "prn" | "aux" | "nul") {
+        return true;
+    }
+    let Some(rest) = lower
+        .strip_prefix("com")
+        .or_else(|| lower.strip_prefix("lpt"))
+    else {
+        return false;
+    };
+    rest.len() == 1
+        && rest
+            .chars()
+            .all(|character| ('1'..='9').contains(&character))
+}
+
+/// Validate the agent name format only (`[a-z0-9][a-z0-9_-]{0,31}`, no
+/// Windows device names).
+///
+/// Used by delete, which may remove a pre-existing hand-written file whose
+/// name is reserved or otherwise outside the editor rules, as long as the name
+/// is a safe single path component.
+pub fn validate_agent_name_format(name: &str) -> Result<(), String> {
+    let Some(first) = name.chars().next() else {
+        return Err("Enter an agent name.".to_owned());
+    };
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return Err(format!(
+            "`{name}` is not a valid agent name: use lowercase letters, numbers, `-` or `_`, starting with a letter or number."
+        ));
+    }
+    if !name.chars().all(|character| {
+        character.is_ascii_lowercase()
+            || character.is_ascii_digit()
+            || character == '-'
+            || character == '_'
+    }) {
+        return Err(format!(
+            "`{name}` is not a valid agent name: use lowercase letters, numbers, `-` or `_`, starting with a letter or number."
+        ));
+    }
+    if name.chars().count() > CUSTOM_AGENT_NAME_MAX_CHARS {
+        return Err(format!(
+            "Agent names can be at most {CUSTOM_AGENT_NAME_MAX_CHARS} characters."
+        ));
+    }
+    if is_windows_reserved_device_name(name) {
+        return Err(format!(
+            "`{name}` is a reserved filename on Windows; choose another name."
+        ));
+    }
+    Ok(())
+}
+
+/// Validate an agent name for saving: format plus the reserved built-in names
+/// (`build`, `plan`, `explore`, `general`).
+pub fn validate_agent_name(name: &str) -> Result<(), String> {
+    validate_agent_name_format(name)?;
+    if RESERVED_MANAGER_AGENT_NAMES.contains(&name) {
+        return Err(format!(
+            "`{name}` is a built-in agent name and cannot be replaced. Choose another name."
+        ));
+    }
+    Ok(())
+}
+
+/// Validate the description (required, one line, ≤240 characters).
+pub fn validate_agent_description(description: &str) -> Result<(), String> {
+    let description = description.trim();
+    if description.is_empty() {
+        return Err("Enter a short description for the agent.".to_owned());
+    }
+    let count = description.chars().count();
+    if count > CUSTOM_AGENT_DESCRIPTION_MAX_CHARS {
+        return Err(format!(
+            "Keep the description to {CUSTOM_AGENT_DESCRIPTION_MAX_CHARS} characters or fewer (currently {count})."
+        ));
+    }
+    if description.chars().any(|character| character.is_control()) {
+        return Err("The description must be a single line without control characters.".to_owned());
+    }
+    Ok(())
+}
+
+/// UTF-8 byte length of an agent prompt body (mirrors the host's 32 KiB cap).
+pub fn agent_prompt_byte_len(prompt: &str) -> usize {
+    prompt.trim().len()
+}
+
+/// Validate the system prompt body (required, non-empty, ≤32 KiB, no NUL or
+/// stray control characters).
+pub fn validate_agent_prompt(prompt: &str) -> Result<(), String> {
+    let prompt = prompt.trim();
+    if prompt.is_empty() {
+        return Err("Enter the system prompt for the agent.".to_owned());
+    }
+    if prompt.contains('\0') {
+        return Err("The prompt cannot contain NUL bytes.".to_owned());
+    }
+    if prompt
+        .chars()
+        .any(|character| character.is_control() && !matches!(character, '\n' | '\r' | '\t'))
+    {
+        return Err(
+            "The prompt cannot contain control characters (except line breaks and tabs)."
+                .to_owned(),
+        );
+    }
+    if prompt.len() > CUSTOM_AGENT_MAX_BYTES {
+        return Err(format!(
+            "The prompt is {} bytes; the maximum is 32 KiB ({CUSTOM_AGENT_MAX_BYTES} bytes).",
+            prompt.len()
+        ));
+    }
+    Ok(())
+}
+
+fn validate_tool_name(raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err("Tool names cannot be empty.".to_owned());
+    }
+    if name.chars().count() > CUSTOM_AGENT_TOOL_NAME_MAX_CHARS {
+        return Err(format!(
+            "Tool names can be at most {CUSTOM_AGENT_TOOL_NAME_MAX_CHARS} characters."
+        ));
+    }
+    if !name.chars().all(|character| {
+        character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.' | '*')
+    }) {
+        return Err(format!(
+            "`{name}` is not a valid tool name: use letters, numbers, `_`, `-`, `.` or `*`."
+        ));
+    }
+    Ok(name.to_owned())
+}
+
+fn normalize_tools(tools: &CustomAgentToolPolicy) -> Result<CustomAgentToolPolicy, String> {
+    let (names, allow) = match tools {
+        CustomAgentToolPolicy::Inherit => return Ok(CustomAgentToolPolicy::Inherit),
+        CustomAgentToolPolicy::Allow(names) => (names, true),
+        CustomAgentToolPolicy::Disable(names) => (names, false),
+    };
+    let mut normalized: Vec<String> = Vec::new();
+    for raw in names {
+        let name = validate_tool_name(raw)?;
+        if !normalized.iter().any(|existing| existing == &name) {
+            normalized.push(name);
+        }
+    }
+    if normalized.len() > CUSTOM_AGENT_TOOLS_MAX_COUNT {
+        return Err(format!(
+            "List at most {CUSTOM_AGENT_TOOLS_MAX_COUNT} tool names."
+        ));
+    }
+    if allow {
+        if normalized.is_empty() {
+            return Err(
+                "List at least one tool name for an allowlist, or use Inherit for the full toolset."
+                    .to_owned(),
+            );
+        }
+        Ok(CustomAgentToolPolicy::Allow(normalized))
+    } else if normalized.is_empty() {
+        Ok(CustomAgentToolPolicy::Inherit)
+    } else {
+        Ok(CustomAgentToolPolicy::Disable(normalized))
+    }
+}
+
+struct NormalizedAgent {
+    name: String,
+    description: String,
+    mode: CustomAgentMode,
+    model: Option<String>,
+    tools: CustomAgentToolPolicy,
+    temperature: Option<f32>,
+    steps: Option<usize>,
+    prompt: String,
+    hidden: bool,
+}
+
+fn normalize_agent_input(input: &CustomAgentInput) -> Result<NormalizedAgent, AgentStoreError> {
+    let name = input.name.trim().to_owned();
+    validate_agent_name(&name).map_err(AgentStoreError::Invalid)?;
+
+    let description = input.description.trim().to_owned();
+    validate_agent_description(&description).map_err(AgentStoreError::Invalid)?;
+
+    let model = input
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    if let Some(model) = &model {
+        if model.chars().count() > CUSTOM_AGENT_MODEL_MAX_CHARS
+            || model
+                .chars()
+                .any(|character| character.is_whitespace() || character.is_control())
+        {
+            return Err(AgentStoreError::Invalid(format!(
+                "Model ids must be {CUSTOM_AGENT_MODEL_MAX_CHARS} characters or fewer and cannot contain spaces or control characters."
+            )));
+        }
+    }
+
+    let tools = normalize_tools(&input.tools).map_err(AgentStoreError::Invalid)?;
+
+    let temperature = match input.temperature {
+        Some(value)
+            if value.is_finite()
+                && (CUSTOM_AGENT_TEMPERATURE_MIN..=CUSTOM_AGENT_TEMPERATURE_MAX).contains(&value) =>
+        {
+            Some(value)
+        }
+        Some(_) => {
+            return Err(AgentStoreError::Invalid(format!(
+                "Temperature must be a number between {CUSTOM_AGENT_TEMPERATURE_MIN} and {CUSTOM_AGENT_TEMPERATURE_MAX}."
+            )))
+        }
+        None => None,
+    };
+
+    let steps = match input.steps {
+        Some(value) if (1..=CUSTOM_AGENT_MAX_STEPS).contains(&value) => Some(value),
+        Some(_) => {
+            return Err(AgentStoreError::Invalid(format!(
+                "Steps must be a positive integer between 1 and {CUSTOM_AGENT_MAX_STEPS}."
+            )))
+        }
+        None => None,
+    };
+
+    let prompt = input.prompt.trim().to_owned();
+    validate_agent_prompt(&prompt).map_err(AgentStoreError::Invalid)?;
+
+    Ok(NormalizedAgent {
+        name,
+        description,
+        mode: input.mode,
+        model,
+        tools,
+        temperature,
+        steps,
+        prompt,
+        hidden: input.hidden,
+    })
+}
+
+/// Refuse a symlinked (or non-directory) project `.opencode`/agents or global
+/// agents directory so a write can never escape the intended layer.
+fn validate_scope_directory(
+    paths: &ConfigPaths,
+    scope: ConfigScope,
+) -> Result<(), AgentStoreError> {
+    if matches!(scope, ConfigScope::Project) {
+        check_real_directory(&paths.project_opencode_dir, "project", ".opencode")?;
+    }
+    check_real_directory(
+        agents_directory(paths, scope),
+        agent_scope_label(scope),
+        "agents",
+    )?;
+    Ok(())
+}
+
+fn check_real_directory(
+    path: &Path,
+    scope: &'static str,
+    what: &str,
+) -> Result<(), AgentStoreError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(AgentStoreError::Invalid(
+            format!(
+                "Refusing to use the {scope} {what} directory `{}`: it is a symlink. Agent files must stay inside the {scope} directory.",
+                path.display()
+            ),
+        )),
+        Ok(metadata) if !metadata.is_dir() => Err(AgentStoreError::Invalid(format!(
+            "Cannot use the {scope} {what} path `{}`: it exists but is not a directory.",
+            path.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(AgentStoreError::Path {
+            action: "inspect",
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+fn quote_frontmatter(value: &str) -> String {
+    let mut output = String::with_capacity(value.len() + 2);
+    output.push('"');
+    for character in value.chars() {
+        match character {
+            '\\' => output.push_str("\\\\"),
+            '"' => output.push_str("\\\""),
+            '\n' => output.push_str("\\n"),
+            '\r' => output.push_str("\\r"),
+            '\t' => output.push_str("\\t"),
+            other => output.push(other),
+        }
+    }
+    output.push('"');
+    output
+}
+
+fn render_managed_agent_fields(agent: &NormalizedAgent) -> String {
+    let mut output = String::new();
+    output.push_str(&format!(
+        "description: {}\n",
+        quote_frontmatter(&agent.description)
+    ));
+    output.push_str(&format!("mode: {}\n", agent.mode.as_str()));
+    if let Some(model) = &agent.model {
+        output.push_str(&format!("model: {}\n", quote_frontmatter(model)));
+    }
+    match &agent.tools {
+        CustomAgentToolPolicy::Inherit => {}
+        CustomAgentToolPolicy::Allow(names) => {
+            output.push_str(&format!("tools: {}\n", names.join(", ")));
+        }
+        CustomAgentToolPolicy::Disable(names) => {
+            if !names.is_empty() {
+                output.push_str("tools:\n");
+                for name in names {
+                    output.push_str(&format!("  {name}: false\n"));
+                }
+            }
+        }
+    }
+    if let Some(temperature) = agent.temperature {
+        output.push_str(&format!("temperature: {temperature}\n"));
+    }
+    if let Some(steps) = agent.steps {
+        output.push_str(&format!("steps: {steps}\n"));
+    }
+    if agent.hidden {
+        output.push_str("hidden: true\n");
+    }
+    output
+}
+
+fn render_new_agent(agent: &NormalizedAgent) -> String {
+    let mut output = String::from("---\n");
+    output.push_str(&render_managed_agent_fields(agent));
+    output.push_str("---\n\n");
+    output.push_str(&agent.prompt);
+    output.push('\n');
+    output
+}
+
+/// Rewrite an existing agent file: the managed keys (`description`, `mode`,
+/// `model`, `tools`, `temperature`, `steps`, `hidden`, `disable`) are replaced,
+/// the body is replaced, and every other frontmatter line (unknown keys,
+/// ignored OpenCode fields, comments, maps, ordering) is kept verbatim. Returns
+/// a validation error when the existing frontmatter is malformed so the
+/// manager never clobbers a file it cannot parse.
+fn render_existing_agent(
+    source: &str,
+    target: &Path,
+    agent: &NormalizedAgent,
+) -> Result<String, String> {
+    frontmatter::parse(source).map_err(|message| {
+        format!(
+            "`{}` already exists but its frontmatter is malformed ({message}). Fix or remove that file before saving `{name}`.",
+            target.display(),
+            name = agent.name
+        )
+    })?;
+
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let mut kept: Vec<String> = Vec::new();
+    let mut lines = source.split_inclusive('\n');
+    let first_line = lines.next();
+    let starts_with_frontmatter = first_line
+        .map(|line| line.trim_end_matches(['\r', '\n']).trim_end() == "---")
+        .unwrap_or(false);
+
+    if starts_with_frontmatter {
+        let mut skipping_managed = false;
+        for raw in lines {
+            let line = raw.trim_end_matches(['\r', '\n']);
+            if line.trim_end() == "---" {
+                break;
+            }
+            let trimmed = line.trim();
+            let indented = line.len() != line.trim_start().len();
+            if indented {
+                if !skipping_managed {
+                    kept.push(raw.to_owned());
+                }
+                continue;
+            }
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                kept.push(raw.to_owned());
+                continue;
+            }
+            skipping_managed = false;
+            let key = trimmed
+                .split_once(':')
+                .map(|(key, _)| key.trim())
+                .unwrap_or_default();
+            if MANAGED_AGENT_FRONTMATTER_KEYS.contains(&key) {
+                skipping_managed = true;
+                continue;
+            }
+            kept.push(raw.to_owned());
+        }
+    }
+
+    let mut output = String::from("---\n");
+    for raw in &kept {
+        output.push_str(raw);
+        if !raw.ends_with('\n') {
+            output.push('\n');
+        }
+    }
+    output.push_str(&render_managed_agent_fields(agent));
+    output.push_str("---\n\n");
+    output.push_str(&agent.prompt);
+    output.push('\n');
+    Ok(output)
+}
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn write_atomic(
+    directory: &Path,
+    target: &Path,
+    content: &str,
+    name: &str,
+) -> Result<(), AgentStoreError> {
+    let nonce = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp = directory.join(format!(".{name}.md.tmp-{}-{nonce}", std::process::id()));
+    let result = (|| -> std::io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        replace_file(&temp, target)
+    })();
+    if let Err(source) = result {
+        let _ = fs::remove_file(&temp);
+        return Err(AgentStoreError::Io {
+            action: "write",
+            name: name.to_owned(),
+            source,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn replace_file(temp: &Path, target: &Path) -> std::io::Result<()> {
+    fs::rename(temp, target)
+}
+
+#[cfg(windows)]
+fn replace_file(temp: &Path, target: &Path) -> std::io::Result<()> {
+    match fs::rename(temp, target) {
+        Ok(()) => Ok(()),
+        Err(error) if target.exists() => {
+            // Windows cannot rename over an existing file; remove it first.
+            // The temp file is complete and synced before the target is touched.
+            fs::remove_file(target)?;
+            fs::rename(temp, target).map_err(|_| error)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Create or edit one custom agent Markdown file (T82).
+///
+/// * `Project` writes `<workspace>/.opencode/agents/<name>.md`; `Global`
+///   writes `<global config dir>/agents/<name>.md` (`agents/` is canonical for
+///   writes; legacy `agent/` alias files are never written).
+/// * Saving a name that already exists in the same scope **edits** that file;
+///   the same name may exist in both scopes independently (project overrides
+///   global in the runtime, and both remain visible in Settings).
+/// * Unknown frontmatter keys (for example `permission`, `color`, `top_p`) are
+///   preserved verbatim; managed keys are rewritten and the body is replaced.
+/// * The file is written atomically through a same-directory temp file,
+///   `fsync` and a rename; other agent files are never touched.
+/// * Refuses built-in/reserved or invalid names, symlinked directories or
+///   targets, non-regular targets, an existing same-named alias-folder file
+///   (move it to `agents/` first) and malformed existing files.
+pub fn save_custom_agent(
+    paths: &ConfigPaths,
+    input: &CustomAgentInput,
+) -> Result<(), AgentStoreError> {
+    let agent = normalize_agent_input(input)?;
+    validate_scope_directory(paths, input.scope)?;
+
+    let directory = agents_directory(paths, input.scope).to_path_buf();
+    let target = directory.join(format!("{}.md", agent.name));
+
+    let existing = match fs::symlink_metadata(&target) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(AgentStoreError::Invalid(format!(
+                "Refusing to overwrite `{}`: it is a symlink. Remove the symlink or choose another name.",
+                target.display()
+            )));
+        }
+        Ok(metadata) if !metadata.file_type().is_file() => {
+            return Err(AgentStoreError::Invalid(format!(
+                "Refusing to overwrite `{}`: it is not a regular file.",
+                target.display()
+            )));
+        }
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(source) => {
+            return Err(AgentStoreError::Io {
+                action: "inspect",
+                name: agent.name,
+                source,
+            });
+        }
+    };
+
+    if !existing {
+        // Writes target the canonical `agents/` folder only. Never silently
+        // shadow a hand-written alias-folder definition with a new file.
+        let alias_target =
+            agent_alias_directory(paths, input.scope).join(format!("{}.md", agent.name));
+        if let Ok(metadata) = fs::symlink_metadata(&alias_target) {
+            if metadata.file_type().is_file() {
+                return Err(AgentStoreError::Invalid(format!(
+                    "Refusing to create `{}`: an alias-folder definition already exists at `{}`. Move that file into `agents/` to edit it here, or choose another name.",
+                    target.display(),
+                    alias_target.display()
+                )));
+            }
+        }
+    }
+
+    let rendered = if existing {
+        let source = fs::read_to_string(&target).map_err(|source| AgentStoreError::Io {
+            action: "read",
+            name: agent.name.clone(),
+            source,
+        })?;
+        render_existing_agent(&source, &target, &agent).map_err(AgentStoreError::Invalid)?
+    } else {
+        render_new_agent(&agent)
+    };
+
+    if rendered.len() > CUSTOM_AGENT_MAX_BYTES {
+        return Err(AgentStoreError::Invalid(format!(
+            "The agent file would be {} bytes; the maximum is 32 KiB ({CUSTOM_AGENT_MAX_BYTES} bytes), including frontmatter. Shorten the prompt or fields.",
+            rendered.len()
+        )));
+    }
+
+    if !existing {
+        fs::create_dir_all(&directory).map_err(|source| AgentStoreError::Path {
+            action: "create the agents directory",
+            path: directory.clone(),
+            source,
+        })?;
+    }
+
+    write_atomic(&directory, &target, &rendered, &agent.name)
+}
+
+/// Delete one project or global custom agent file (T82).
+///
+/// The name must be a safe single path component (format validation only, so a
+/// pre-existing hand-written file with a reserved name can still be removed).
+/// A missing file is a clean [`AgentStoreError::NotFound`]; symlinked
+/// directories/targets and non-regular files are refused; no other file is
+/// touched. Deleting never touches the other scope or the `agent/` alias
+/// folder.
+pub fn delete_custom_agent(
+    paths: &ConfigPaths,
+    name: &str,
+    scope: ConfigScope,
+) -> Result<(), AgentStoreError> {
+    validate_agent_name_format(name).map_err(AgentStoreError::Invalid)?;
+    validate_scope_directory(paths, scope)?;
+
+    let directory = agents_directory(paths, scope);
+    let target = directory.join(format!("{name}.md"));
+    match fs::symlink_metadata(&target) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(AgentStoreError::Invalid(
+            format!(
+                "Refusing to delete `{}`: it is a symlink. Remove the symlink itself outside TruongCode.",
+                target.display()
+            ),
+        )),
+        Ok(metadata) if !metadata.file_type().is_file() => Err(AgentStoreError::Invalid(
+            format!(
+                "Refusing to delete `{}`: it is not a regular file.",
+                target.display()
+            ),
+        )),
+        Ok(_) => fs::remove_file(&target).map_err(|source| AgentStoreError::Io {
+            action: "delete",
+            name: name.to_owned(),
+            source,
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(AgentStoreError::NotFound {
+                name: name.to_owned(),
+                scope: agent_scope_label(scope),
+            })
+        }
+        Err(source) => Err(AgentStoreError::Io {
+            action: "inspect",
+            name: name.to_owned(),
+            source,
+        }),
+    }
 }

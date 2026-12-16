@@ -19919,6 +19919,107 @@ html[data-resolved-scheme='light'] .topbar-action-sep {
   }
 }
 
+/* ==========================================================================
+   T82 — custom agents manager (Settings → Agents)
+   Reuses the T79 commands list/dialog classes; adds only agent-specific bits.
+   ========================================================================== */
+
+.settings-custom-agents-head {
+  flex-wrap: wrap;
+}
+
+.settings-custom-agents-manage {
+  flex: none;
+  min-height: 28px;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+.agents-row .agents-row-meta {
+  flex-wrap: wrap;
+  row-gap: 3px;
+}
+
+.agents-row.is-hidden-agent {
+  opacity: 0.82;
+}
+
+.agents-mode-badge {
+  margin-left: 0;
+}
+
+.agents-mode-group {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.agents-mode-option {
+  margin: 0;
+}
+
+.agents-dialog {
+  width: min(720px, calc(100vw - 32px));
+}
+
+.agents-select {
+  width: 100%;
+}
+
+.agents-tools-input {
+  margin-top: 6px;
+}
+
+.agents-field-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.agents-field-row .commands-field {
+  min-width: 0;
+}
+
+.agents-hidden-toggle {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  margin: 4px 0 10px;
+  padding: 9px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--surface-stage);
+  cursor: pointer;
+}
+
+.agents-hidden-toggle input[type='checkbox'] {
+  flex: none;
+  margin-top: 2px;
+}
+
+.agents-hidden-label {
+  display: block;
+  font-size: 12px;
+  font-weight: 600;
+  margin-bottom: 2px;
+}
+
+.agents-prompt {
+  min-height: 170px;
+  resize: vertical;
+}
+
+.agents-delete-dialog {
+  width: min(520px, calc(100vw - 32px));
+}
+
+@media (max-width: 720px) {
+  .agents-mode-group,
+  .agents-field-row {
+    grid-template-columns: 1fr;
+  }
+}
+
 /* ===== T77 review comments additions ===== */
 
 /* ==========================================================================

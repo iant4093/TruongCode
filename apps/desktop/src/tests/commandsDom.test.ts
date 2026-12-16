@@ -36,6 +36,7 @@ function overview(commands: CustomCommandSetting[], notices: string[] = []): Set
     general_model: null,
     custom_agents: [],
     custom_agent_notices: [],
+    custom_agent_rows: [],
     custom_commands: commands,
     custom_command_notices: notices,
     permissions: [],
