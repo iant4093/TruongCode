@@ -9197,11 +9197,20 @@ export function App() {
       }
       return false;
     };
+    // T71/T73: tabs for abandoned empty sessions hidden from the lists are
+    // just as stale as archived ones — drop them silently (the session stays
+    // reachable if it ever gains content again, and navigating re-opens it).
+    const emptyHidden = new Set(
+      hiddenEmptySessionIds(cur.emptySessionIds, emptyKeepStateFor(cur, draftsRef.current)),
+    );
     const prefs = cur.preferences;
     const { tabs: nextTabs, closed } = pruneTabs(
       prefs.openTabs,
       activeId,
-      (sessionId) => sessionId !== activeId && !running.has(sessionId) && isArchivedTree(sessionId),
+      (sessionId) =>
+        sessionId !== activeId &&
+        !running.has(sessionId) &&
+        (isArchivedTree(sessionId) || emptyHidden.has(sessionId)),
     );
     if (closed.length === 0) return;
     const activeStillOpen = nextTabs.some((tab) => tab.id === prefs.activeTabId);
@@ -9215,6 +9224,9 @@ export function App() {
     state.board.activeSessionId,
     archivedTabKey,
     tabRunningKey,
+    state.emptySessionIds,
+    state.sessionUi,
+    draftsRevision,
     state.overview?.sessions,
   ]);
 
