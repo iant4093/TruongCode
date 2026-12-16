@@ -420,6 +420,7 @@ describe('CommandPalette — T69 Files section', () => {
       canPrevious: true,
       canNext: true,
       canCycleVariant: true,
+      canUnseen: true,
     }).map((command) => command.id);
     expect(ids).not.toContain('files-search');
     expect(ids).not.toContain('search-files');

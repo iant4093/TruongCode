@@ -298,15 +298,16 @@ describe('T69 palette workspace-file results', () => {
       'src/tests/session.test.ts',
       'src/sessionStore.ts',
     ]);
-    expect(results.commands.length).toBe(12);
+    // T66 adds Previous/Next unread session next to the pre-T69 palette rows.
+    expect(results.commands.length).toBe(14);
     // Files sit after matching commands and before matching sessions.
-    expect(results.entries).toHaveLength(12 + 3 + 1);
-    expect(results.entries[12]).toEqual({ kind: 'file', file: files[0] });
-    expect(results.entries[13]?.kind).toBe('file');
-    expect(results.entries[14]?.kind).toBe('file');
-    expect(results.entries[15]?.kind).toBe('session');
-    expect(paletteEntryKey(results.entries[12] as PaletteEntry)).toBe('file:src/session.ts');
-    expect(paletteEntryKey(results.entries[15] as PaletteEntry)).toBe('session:aurora-1');
+    expect(results.entries).toHaveLength(14 + 3 + 1);
+    expect(results.entries[14]).toEqual({ kind: 'file', file: files[0] });
+    expect(results.entries[15]?.kind).toBe('file');
+    expect(results.entries[16]?.kind).toBe('file');
+    expect(results.entries[17]?.kind).toBe('session');
+    expect(paletteEntryKey(results.entries[14] as PaletteEntry)).toBe('file:src/session.ts');
+    expect(paletteEntryKey(results.entries[17] as PaletteEntry)).toBe('session:aurora-1');
   });
 
   it('makes file rows selectable and lets keyboard navigation cross commands, files and sessions', () => {
@@ -314,15 +315,15 @@ describe('T69 palette workspace-file results', () => {
     for (const entry of results.entries.filter((item) => item.kind === 'file')) {
       expect(isPaletteEntrySelectable(entry)).toBe(true);
     }
-    // Last matching command (index 11) → first file → second file → session → wraps.
-    expect(results.entries[11]?.kind).toBe('command');
-    expect(movePaletteIndex(results.entries, 11, 1)).toBe(12);
-    expect(movePaletteIndex(results.entries, 12, 1)).toBe(13);
+    // Last matching command (index 13) → first file → second file → session → wraps.
+    expect(results.entries[13]?.kind).toBe('command');
     expect(movePaletteIndex(results.entries, 13, 1)).toBe(14);
     expect(movePaletteIndex(results.entries, 14, 1)).toBe(15);
-    expect(movePaletteIndex(results.entries, 15, 1)).toBe(0);
-    expect(movePaletteIndex(results.entries, 15, -1)).toBe(14);
-    expect(movePaletteIndex(results.entries, 12, -1)).toBe(11);
+    expect(movePaletteIndex(results.entries, 15, 1)).toBe(16);
+    expect(movePaletteIndex(results.entries, 16, 1)).toBe(17);
+    expect(movePaletteIndex(results.entries, 17, 1)).toBe(0);
+    expect(movePaletteIndex(results.entries, 17, -1)).toBe(16);
+    expect(movePaletteIndex(results.entries, 14, -1)).toBe(13);
   });
 
   it('falls back to file rows as the first selectable entries when only Files match', () => {
