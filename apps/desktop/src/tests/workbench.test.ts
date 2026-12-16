@@ -1217,6 +1217,7 @@ describe('T71 ephemeral new-thread draft vs a background turn (T64)', () => {
       turns: [],
       busy: true,
       runningSessionId: SESSION_ID,
+      runningSessionIds: [SESSION_ID],
       streamingTurnId: null,
       todos: [],
       diagnostics: {},

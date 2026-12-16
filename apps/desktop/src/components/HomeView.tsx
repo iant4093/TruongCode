@@ -41,6 +41,7 @@ export function HomeView({
   unreadIds = [],
   mutedIds = [],
   runningSessionId = null,
+  runningSessionIds = [],
   hiddenIds = [],
   pendingDeletedIds = [],
   onOpenSessionMenu,
@@ -74,8 +75,10 @@ export function HomeView({
   unreadIds?: readonly string[];
   /** T31: muted ids (BellOff marker). */
   mutedIds?: readonly string[];
-  /** T56: session whose turn is running (spinner marker, selectable while busy). */
+  /** T56: legacy single running session id (spinner marker). */
   runningSessionId?: string | null;
+  /** T70: every running session id (multiple concurrent turns). */
+  runningSessionIds?: readonly string[];
   /** T31: hidden ids — omitted from Home recents (Search → Show hidden restores). */
   hiddenIds?: readonly string[];
   /** T31: pending-delete ids — optimistically hidden until the undo window ends. */
@@ -87,6 +90,13 @@ export function HomeView({
 }) {
   const [query, setQuery] = useState('');
   const [now] = useState(() => Date.now());
+  const runningIdSet = new Set(
+    runningSessionIds.length > 0
+      ? runningSessionIds
+      : runningSessionId !== null
+        ? [runningSessionId]
+        : [],
+  );
   const projects = overview?.projects ?? [];
   const allSessions = overview?.sessions ?? [];
   const sessions = useMemo(() => {
@@ -296,7 +306,7 @@ export function HomeView({
                             unreadIds.includes(session.id) && !mutedIds.includes(session.id)
                           }
                           muted={mutedIds.includes(session.id)}
-                          running={session.id === runningSessionId}
+                          running={runningIdSet.has(session.id)}
                           onOpen={onOpenSession}
                           onOpenMenu={onOpenSessionMenu}
                         />

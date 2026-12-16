@@ -193,6 +193,16 @@ pub struct RuntimeOptions {
     /// supports it), else `Default` (no explicit effort). TUI/CLI runs are
     /// unaffected unless configured.
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// T70: optional shared SQLite repository. Concurrent desktop turn
+    /// runtimes share one clone (one connection behind `Arc<Mutex<_>>`) so
+    /// overlapping turns in different sessions/workspaces serialize DB writes
+    /// instead of racing separate connections. `None` opens the DB as before.
+    pub repository: Option<SqliteRepository>,
+    /// T70: optional shared per-workspace snapshot manager. Its inner git lock
+    /// serializes concurrent turns' hidden-Git snapshots/`write-tree` calls in
+    /// the same workspace (sharing one manager also shares that lock). `None`
+    /// builds a manager for the workspace as before.
+    pub snapshot_manager: Option<GitSnapshotManager>,
 }
 
 impl RuntimeOptions {
@@ -207,6 +217,8 @@ impl RuntimeOptions {
             paths: None,
             state_root: None,
             reasoning_effort: None,
+            repository: None,
+            snapshot_manager: None,
         }
     }
 
@@ -245,6 +257,20 @@ impl RuntimeOptions {
     /// supports it; unsupported values fall back to `Default`.
     pub fn with_reasoning_effort(mut self, reasoning_effort: Option<ReasoningEffort>) -> Self {
         self.reasoning_effort = reasoning_effort;
+        self
+    }
+
+    /// T70: share an already-open repository (and its SQLite connection) with
+    /// this runtime instead of opening a second connection to the same DB.
+    pub fn with_repository(mut self, repository: SqliteRepository) -> Self {
+        self.repository = Some(repository);
+        self
+    }
+
+    /// T70: share an already-built per-workspace snapshot manager (and its git
+    /// serialization lock) with this runtime.
+    pub fn with_snapshot_manager(mut self, snapshot_manager: GitSnapshotManager) -> Self {
+        self.snapshot_manager = Some(snapshot_manager);
         self
     }
 }
@@ -627,16 +653,23 @@ impl Runtime {
 
         // --- persistence, snapshots, events -----------------------------------
         let db_path = database_path(&loaded.paths);
-        let repository = SqliteRepository::open(&db_path)?;
-        let snapshot_manager = match &options.state_root {
-            Some(state_root) => GitSnapshotManager::new(
-                workspace_root.clone(),
-                state_root.clone(),
-                db_path.clone(),
-            )?,
-            None => {
-                GitSnapshotManager::with_default_state_dir(workspace_root.clone(), db_path.clone())?
-            }
+        let repository = match options.repository.clone() {
+            Some(repository) => repository,
+            None => SqliteRepository::open(&db_path)?,
+        };
+        let snapshot_manager = match options.snapshot_manager.clone() {
+            Some(snapshot_manager) => snapshot_manager,
+            None => match &options.state_root {
+                Some(state_root) => GitSnapshotManager::new(
+                    workspace_root.clone(),
+                    state_root.clone(),
+                    db_path.clone(),
+                )?,
+                None => GitSnapshotManager::with_default_state_dir(
+                    workspace_root.clone(),
+                    db_path.clone(),
+                )?,
+            },
         };
         let events = EventBus::new(EventBus::DEFAULT_CAPACITY);
         let permission_tracker = PermissionTracker::new();

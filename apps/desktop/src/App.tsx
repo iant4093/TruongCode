@@ -87,6 +87,7 @@ import {
   rewindSessionToMessage,
   redoSnapshot,
   sendPrompt,
+  sendPromptToSession,
   setAgent,
   signOutMcp,
   setGeneralModel,
@@ -507,9 +508,11 @@ import {
   dismissLedgerNotice,
   dismissPermission,
   initialState,
+  markSessionRunning,
   nextReasoningVariant,
   pushAlert,
   rollbackOptimisticTurn,
+  runningSessionIdsOf,
   selectTool,
   selectedTool,
   setCancelling,
@@ -522,12 +525,9 @@ import {
 import {
   backgroundTurnNotice,
   isTransientSwitchError,
-  isViewingOtherWhileRunning,
   mergeLiveTurns,
   overlayLiveSessionExtras,
-  runningElsewhereNotice,
   runningSessionIdFor,
-  runningSessionLabel,
   sessionWorkspaceDiffersFrom,
 } from './lib/backgroundSessions';
 import {
@@ -823,6 +823,7 @@ function inboxWaitingSignalsFor(
   return resolveInboxWaitingSignals({
     sessions: board.sessions,
     runningSessionId: runningSessionIdFor(board),
+    runningSessionIds: runningSessionIdsOf(board),
     sources: [
       ...board.permissions.map((request) => ({
         sessionId: request.session_id,
@@ -862,6 +863,7 @@ function inboxInputForState(
     waiting: inboxWaitingSignalsFor(state),
     activeSessionId: state.board.activeSessionId,
     runningSessionId: runningSessionIdFor(state.board),
+    runningSessionIds: runningSessionIdsOf(state.board),
     drafts,
     newThreadDraft: state.board.activeSessionId === null ? drafts.new ?? null : null,
   };
@@ -1226,6 +1228,8 @@ export function App() {
   const drainTimerRef = useRef<number | null>(null);
   /** Re-entrancy guard for one queued send at a time. */
   const drainingRef = useRef(false);
+  /** T70: hidden sessions whose queue auto-drain RPC is in flight. */
+  const hiddenDrainInFlightRef = useRef<Set<string>>(new Set());
 
   /**
    * T23: once a new-thread prompt is adopted by a freshly created session,
@@ -1326,17 +1330,16 @@ export function App() {
   /** Element focused before the model picker opened (restored on dismiss). */
   const modelPickerReturnFocusRef = useRef<HTMLElement | null>(null);
   /**
-   * T56: live view of the running session captured when the user switches
-   * away from it. Live events for that session keep updating this cache while
-   * another session is displayed; returning merges it with the persisted
-   * transcript (no duplicate messages) so in-flight streaming and the final
-   * stop notice are not lost.
+   * T56/T70: live views of background **running** sessions captured when the
+   * user switches away from them, keyed by session id. Live events for each
+   * background session keep updating its own cache while another session is
+   * displayed; returning merges it with the persisted transcript (no duplicate
+   * messages) so in-flight streaming and the final stop notice are not lost.
+   * Multiple concurrent sessions can each keep a cache at once.
    */
-  const hiddenRunningRef = useRef<{
-    sessionId: string;
-    workspacePath: string;
-    board: WorkbenchState;
-  } | null>(null);
+  const hiddenRunningRef = useRef<
+    Map<string, { sessionId: string; workspacePath: string; board: WorkbenchState }>
+  >(new Map());
   /** T56: bounded retry when a background-finish resync races the turn task. */
   const backgroundResyncTimerRef = useRef<number | null>(null);
 
@@ -1544,14 +1547,14 @@ export function App() {
   async function resyncAfterBackgroundFinish(sessionId: string) {
     await resync();
     const cur = ref.current;
-    if (cur.phase !== 'ready' || runningSessionIdFor(cur.board) !== sessionId) return;
+    if (cur.phase !== 'ready' || !runningSessionIdsOf(cur.board).includes(sessionId)) return;
     if (backgroundResyncTimerRef.current !== null) {
       window.clearTimeout(backgroundResyncTimerRef.current);
     }
     backgroundResyncTimerRef.current = window.setTimeout(() => {
       backgroundResyncTimerRef.current = null;
       const now = ref.current;
-      if (now.phase === 'ready' && runningSessionIdFor(now.board) === sessionId) {
+      if (now.phase === 'ready' && runningSessionIdsOf(now.board).includes(sessionId)) {
         void resync();
       }
     }, 160);
@@ -1670,6 +1673,65 @@ export function App() {
   }
 
   /**
+   * T70: auto-drain a hidden session's queued follow-up after its turn ended.
+   * Uses `send_prompt_to_session` so the displayed session/transcript never
+   * changes; the follow-up starts concurrently with any other running turns
+   * (the host's 4-turn cap applies). If the finished turn's task has not yet
+   * left the registry, retry briefly on the per-session "already running"
+   * error; a cap refusal leaves the item queued with an honest toast.
+   */
+  async function drainHiddenQueue(sessionId: string): Promise<void> {
+    if (hiddenDrainInFlightRef.current.has(sessionId)) return;
+    const bucket = queueStorageKey(sessionId);
+    if (heldQueuesRef.current.has(bucket)) return;
+    if (queueForSession(queuesRef.current, sessionId).length === 0) return;
+    hiddenDrainInFlightRef.current.add(sessionId);
+    try {
+      for (let attempt = 0; attempt < 15; attempt += 1) {
+        if (heldQueuesRef.current.has(bucket)) return;
+        const item = queueForSession(queuesRef.current, sessionId)[0];
+        if (item === undefined) return;
+        try {
+          const result = await sendPromptToSession(sessionId, item.text);
+          commitQueues(removeQueuedPrompt(queuesRef.current, sessionId, item.id));
+          const nextHistory = recordPrompt(promptHistoryRef.current, item.text);
+          promptHistoryRef.current = nextHistory;
+          savePromptHistory(nextHistory);
+          lastResyncAtRef.current = Date.now();
+          update((s) => ({
+            ...s,
+            board: markSessionRunning(s.board, result.session_id),
+          }));
+          return;
+        } catch (reason) {
+          const message = describeError(reason);
+          if (
+            message.includes('a turn is already running in this session') ||
+            message.includes('a turn is already starting')
+          ) {
+            await new Promise((resolve) => window.setTimeout(resolve, 70));
+            continue;
+          }
+          if (message.includes('Too many turns are running')) {
+            pushToast(
+              'info',
+              `Queued follow-up for “${sessionTitleForId(sessionId)}” is waiting: ${message}`,
+            );
+            return;
+          }
+          pushToast(
+            'error',
+            `Couldn’t send the queued follow-up: ${message} It’s still queued.`,
+          );
+          return;
+        }
+      }
+    } finally {
+      hiddenDrainInFlightRef.current.delete(sessionId);
+    }
+  }
+
+  /**
    * Send one queued prompt to the active session. The item is removed
    * optimistically and restored at the head if `send_prompt` rejects (kept in
    * the queue + error toast so the user can retry or remove it). History is
@@ -1711,8 +1773,11 @@ export function App() {
       }
       clearDrainTimer();
       const before = ref.current;
-      // T56: starting a queued turn supersedes any older hidden-running cache.
-      hiddenRunningRef.current = null;
+      // T70: starting a queued turn supersedes the older hidden cache for THAT
+      // displayed session only; other background sessions keep their caches.
+      if (before.board.activeSessionId !== null) {
+        hiddenRunningRef.current.delete(before.board.activeSessionId);
+      }
       const optimistic = beginOptimisticTurn(before.board, current.text, Date.now());
       const turnId = optimistic.turns[optimistic.turns.length - 1]?.id ?? null;
       update((s) => ({
@@ -3142,29 +3207,25 @@ export function App() {
   function applyPendingDeltas(events: readonly DeltaEvent[]) {
     const current = ref.current;
     if (current.phase !== 'ready' || events.length === 0) return;
-    // T56: streaming deltas of the hidden running session must never reach the
-    // viewed transcript; fold them into the cached live view instead so a
-    // mid-turn return still shows the in-flight text.
-    const hidden = hiddenRunningRef.current;
-    if (hidden !== null && hidden.sessionId !== current.board.activeSessionId) {
-      const hiddenEvents = events.filter((event) => event.session_id === hidden.sessionId);
-      if (hiddenEvents.length > 0) {
-        let hiddenBoard = hidden.board;
-        for (const event of hiddenEvents) {
-          hiddenBoard = applyAgentEvent(hiddenBoard, event);
-        }
-        hiddenRunningRef.current = { ...hidden, board: hiddenBoard };
+    // T70: streaming deltas of any background running session must never touch
+    // the viewed transcript; fold each into its own cached live view (when one
+    // exists) so a mid-turn return still shows the in-flight text. Only the
+    // displayed session's deltas update the visible board.
+    const visibleEvents: DeltaEvent[] = [];
+    for (const event of events) {
+      if (event.session_id === current.board.activeSessionId) {
+        visibleEvents.push(event);
+        continue;
       }
-      const visibleEvents = events.filter((event) => event.session_id !== hidden.sessionId);
-      if (visibleEvents.length > 0) {
-        const nextBoard = applyDeltaBatch(current.board, visibleEvents);
-        if (nextBoard !== current.board) {
-          update((s) => ({ ...s, board: nextBoard }));
-        }
-      }
-      return;
+      const cache = hiddenRunningRef.current.get(event.session_id);
+      if (cache === undefined) continue;
+      hiddenRunningRef.current.set(event.session_id, {
+        ...cache,
+        board: applyAgentEvent(cache.board, event),
+      });
     }
-    const nextBoard = applyDeltaBatch(current.board, events);
+    if (visibleEvents.length === 0) return;
+    const nextBoard = applyDeltaBatch(current.board, visibleEvents);
     if (nextBoard !== current.board) {
       update((s) => ({ ...s, board: nextBoard }));
     }
@@ -3190,18 +3251,18 @@ export function App() {
    */
   function captureHiddenRunningView() {
     const cur = ref.current;
-    const running = runningSessionIdFor(cur.board);
+    const active = cur.board.activeSessionId;
     if (
       cur.board.busy &&
       !cur.board.cancelling &&
-      running !== null &&
-      running === cur.board.activeSessionId
+      active !== null &&
+      runningSessionIdsOf(cur.board).includes(active)
     ) {
-      hiddenRunningRef.current = {
-        sessionId: running,
+      hiddenRunningRef.current.set(active, {
+        sessionId: active,
         workspacePath: cur.board.workspacePath,
         board: cur.board,
-      };
+      });
     }
   }
 
@@ -3219,17 +3280,18 @@ export function App() {
     busy: boolean,
     runningSessionId: string | null,
   ): WorkbenchState {
-    const hidden = hiddenRunningRef.current;
-    if (hidden === null || sessionId === null || hidden.sessionId !== sessionId) return board;
+    if (sessionId === null) return board;
+    const hidden = hiddenRunningRef.current.get(sessionId);
+    if (hidden === undefined) return board;
     if (hidden.workspacePath !== board.workspacePath) {
       // The cache belongs to another workspace's runtime; it can never be
       // reconciled with this board.
-      hiddenRunningRef.current = null;
+      hiddenRunningRef.current.delete(sessionId);
       return board;
     }
     if (busy && runningSessionId !== sessionId) return board;
     const merged = mergeLiveTurns(messages, board.turns, hidden.board);
-    hiddenRunningRef.current = null;
+    hiddenRunningRef.current.delete(sessionId);
     return {
       ...overlayLiveSessionExtras(board, hidden.board),
       turns: merged.turns,
@@ -3245,7 +3307,13 @@ export function App() {
    */
   function sessionIsInAnotherWorkspace(sessionId: string): boolean {
     const cur = ref.current;
-    const hidden = hiddenRunningRef.current;
+    let hidden = hiddenRunningRef.current.get(sessionId) ?? null;
+    if (hidden === null) {
+      for (const entry of hiddenRunningRef.current.values()) {
+        hidden = entry;
+        break;
+      }
+    }
     return sessionWorkspaceDiffersFrom(sessionId, {
       workspacePath: cur.board.workspacePath,
       activeSessionId: cur.board.activeSessionId,
@@ -3263,13 +3331,22 @@ export function App() {
   function sessionTitleForId(sessionId: string | null): string {
     if (sessionId === null) return 'Untitled';
     const cur = ref.current;
-    const hidden = hiddenRunningRef.current;
-    const found =
+    const cache = hiddenRunningRef.current.get(sessionId);
+    let found =
       cur.board.sessions.find((session) => session.id === sessionId) ??
       (cur.board.activeSession?.id === sessionId ? cur.board.activeSession : null) ??
       (cur.overview?.sessions ?? []).find((session) => session.id === sessionId) ??
-      (hidden?.sessionId === sessionId ? hidden.board.activeSession : null) ??
-      (hidden?.board.sessions.find((session) => session.id === sessionId) ?? null);
+      (cache?.sessionId === sessionId ? cache.board.activeSession : null) ??
+      cache?.board.sessions.find((session) => session.id === sessionId) ??
+      null;
+    if (found === null) {
+      for (const hidden of hiddenRunningRef.current.values()) {
+        found =
+          hidden.board.sessions.find((session) => session.id === sessionId) ??
+          (hidden.board.activeSession?.id === sessionId ? hidden.board.activeSession : null);
+        if (found !== null) break;
+      }
+    }
     return found ? sessionTitle(found) : 'Untitled';
   }
 
@@ -3481,34 +3558,43 @@ export function App() {
       }
       // A permission prompt left over from an abandoned session must never
       // open a modal on the new session; deny it so the old turn can wind down.
-      // T56: prompts from the background running session stay answerable even
-      // while another session is displayed (the turn is still blocked on them).
-      // Subagent (Explore/General) children of the displayed or running
-      // session share its turn/permission engine, so their prompts count too.
-      const runningSession = runningSessionIdFor(cur.board);
-      const allowedPromptSessions = [
-        ...(cur.board.activeSessionId === null
-          ? []
-          : sessionSubtreeIds(cur.board.sessions, cur.board.activeSessionId)),
-        ...(runningSession === null
-          ? []
-          : sessionSubtreeIds(cur.board.sessions, runningSession)),
-      ];
-      // T64: while a turn runs, its subagent children live in the running
-      // workspace — they are not in the displayed workspace's session list
-      // when another workspace is shown. Any prompt from a session that is not
-      // part of the displayed workspace's list belongs to the (single) running
-      // turn's subtree, so it stays answerable; unknown prompts from the
-      // displayed workspace are still denied as abandoned.
-      const runningChildFromOtherWorkspace =
-        runningSession !== null &&
-        request.session_id !== cur.board.activeSessionId &&
+      // T70: prompts from ANY concurrent running session (displayed or
+      // background, any model/workspace) stay answerable, as do their subagent
+      // children. Build the allowed set from the displayed session's tree, every
+      // running session's tree in the displayed board, and the hidden live
+      // caches' boards (which include that workspace's child sessions).
+      const runningIds = runningSessionIdsOf(cur.board);
+      const allowedPromptSessions = new Set<string>();
+      if (cur.board.activeSessionId !== null) {
+        for (const id of sessionSubtreeIds(cur.board.sessions, cur.board.activeSessionId)) {
+          allowedPromptSessions.add(id);
+        }
+      }
+      for (const runningId of runningIds) {
+        for (const id of sessionSubtreeIds(cur.board.sessions, runningId)) {
+          allowedPromptSessions.add(id);
+        }
+        const cache = hiddenRunningRef.current.get(runningId);
+        if (cache !== undefined) {
+          for (const id of sessionSubtreeIds(cache.board.sessions, runningId)) {
+            allowedPromptSessions.add(id);
+          }
+        }
+      }
+      // Subagent children of a background running session in another
+      // workspace/model are not in the displayed workspace's session list.
+      // T64/T70 heuristic: while any turn is running, accept a prompt whose
+      // session is not part of the displayed workspace's board (it belongs to
+      // a hidden running subtree); unknown prompts from the displayed workspace
+      // are still denied as abandoned.
+      const fromHiddenRunningTree =
+        runningIds.length > 0 &&
         !cur.board.sessions.some((session) => session.id === request.session_id);
       if (
         cur.board.activeSessionId !== null &&
         request.session_id !== cur.board.activeSessionId &&
-        !allowedPromptSessions.includes(request.session_id) &&
-        !runningChildFromOtherWorkspace
+        !allowedPromptSessions.has(request.session_id) &&
+        !fromHiddenRunningTree
       ) {
         void replyPermission(request.id, 'deny').catch(() => undefined);
         return;
@@ -3517,10 +3603,16 @@ export function App() {
       // inherit their parent's access mode) and apply its effective access
       // mode. `acceptAll` allows every ask; `acceptEdits` allows only `edit`;
       // `ask` prompts. The legacy global auto-accept preference is only the
-      // fallback when the chat has no explicit choice. Only requests that
-      // would otherwise prompt reach here — explicit Deny rules are enforced
-      // by the Rust permission engine and never emit permission_requested.
-      const requestRoot = rootSessionIdFor(cur.board.sessions, request.session_id);
+      // fallback when the chat has no explicit choice. T70: known sessions
+      // include the hidden running caches' boards so a child of a hidden
+      // concurrent session maps to its root chat's access mode.
+      const knownSessions = [
+        ...cur.board.sessions,
+        ...Array.from(hiddenRunningRef.current.values()).flatMap(
+          (cache) => cache.board.sessions,
+        ),
+      ];
+      const requestRoot = rootSessionIdFor(knownSessions, request.session_id);
       let requestAccess = effectiveAccessMode(
         cur.accessModes,
         requestRoot,
@@ -3583,29 +3675,34 @@ export function App() {
       }));
     }
 
-    // T56: keep the hidden running session's cached live view up to date.
-    // Transcript events of the background turn never touch the viewed
-    // transcript; session list/title updates are still applied globally below.
-    const hiddenCache = hiddenRunningRef.current;
+    // T70: keep every hidden running session's cached live view up to date.
+    // Transcript events of background turns never touch the viewed transcript;
+    // session list/title updates are still applied globally below.
+    const eventSessionId =
+      'session_id' in event && typeof event.session_id === 'string'
+        ? event.session_id
+        : null;
     if (
-      hiddenCache !== null &&
-      hiddenCache.sessionId !== cur.board.activeSessionId &&
+      eventSessionId !== null &&
+      eventSessionId !== cur.board.activeSessionId &&
       event.type !== 'permission_requested' &&
-      event.type !== 'permission_resolved' &&
-      event.session_id === hiddenCache.sessionId
+      event.type !== 'permission_resolved'
     ) {
-      hiddenRunningRef.current = {
-        ...hiddenCache,
-        board: applyAgentEvent(hiddenCache.board, event),
-      };
+      const hiddenCache = hiddenRunningRef.current.get(eventSessionId);
+      if (hiddenCache !== undefined) {
+        hiddenRunningRef.current.set(eventSessionId, {
+          ...hiddenCache,
+          board: applyAgentEvent(hiddenCache.board, event),
+        });
+      }
     }
 
-    // T56: did a turn just finish in the background (not in the viewed
-    // session)? Captured before the board update clears the running identity.
-    const runningAtEvent = runningSessionIdFor(cur.board);
+    // T70: did a turn just finish in the background (not in the viewed
+    // session)? Captured before the board update removes it from the set.
+    const runningIdsAtEvent = runningSessionIdsOf(cur.board);
     const hiddenFinish =
       event.type === 'turn_finished' &&
-      runningAtEvent === event.session_id &&
+      runningIdsAtEvent.includes(event.session_id) &&
       event.session_id !== cur.board.activeSessionId;
 
     let nextBoard = applyAgentEvent(ref.current.board, event);
@@ -3621,8 +3718,7 @@ export function App() {
     const finishedOwnsBoard =
       event.type === 'turn_finished' &&
       (cur.board.activeSessionId === null ||
-        event.session_id === cur.board.activeSessionId ||
-        event.session_id === runningAtEvent);
+        event.session_id === cur.board.activeSessionId);
     if (event.type === 'turn_finished') {
       if (finishedOwnsBoard) {
         const requeued = requeuePendingSteers(nextBoard, event.session_id);
@@ -3636,14 +3732,17 @@ export function App() {
           );
         }
       }
-      // T56: the hidden view of the running session has its own pending
-      // steers; re-queue them (into the finished session's bucket) too.
+      // T70: the hidden view of this background running session has its own
+      // pending steers; re-queue them into the finished session's bucket.
       if (hiddenFinish) {
-        const cache = hiddenRunningRef.current;
-        if (cache !== null && cache.sessionId === event.session_id) {
+        const cache = hiddenRunningRef.current.get(event.session_id);
+        if (cache !== undefined) {
           const hiddenRequeued = requeuePendingSteers(cache.board, event.session_id);
           if (hiddenRequeued.changed) {
-            hiddenRunningRef.current = { ...cache, board: hiddenRequeued.board };
+            hiddenRunningRef.current.set(event.session_id, {
+              ...cache,
+              board: hiddenRequeued.board,
+            });
             pushToast(
               hiddenRequeued.dropped > 0 ? 'error' : 'info',
               hiddenRequeued.dropped > 0
@@ -3694,19 +3793,43 @@ export function App() {
     if (event.type === 'turn_finished') {
       if (event.session_id === cur.board.activeSessionId) {
         // The turn ended while its own session was displayed: there is no
-        // hidden view to reconcile when the user returns to it.
-        hiddenRunningRef.current = null;
+        // hidden view to reconcile when the user returns to it. Other
+        // background sessions keep their caches.
+        hiddenRunningRef.current.delete(event.session_id);
       }
-      // T43: a finished turn cannot have a pending question left. The host
-      // resolves it before/with the turn end; clearing here is the final
-      // safety net so a dock can never outlive its turn. A subagent child's
-      // turn_finished does not own the parent's dock, so only clear for the
-      // displayed/running turn (or the new-thread first turn).
-      if (finishedOwnsBoard && ref.current.questions.pending.length > 0) {
-        update((s) => ({
-          ...s,
-          questions: { pending: [], busyId: null, error: null },
-        }));
+      // T43/T70: a finished turn cannot have a pending question left. Clear
+      // only questions belonging to THIS turn's session tree (board + hidden
+      // caches); questions still pending in other concurrent sessions stay in
+      // the dock queue.
+      if (ref.current.questions.pending.length > 0) {
+        const finishedTree = new Set(
+          sessionSubtreeIds(cur.board.sessions, event.session_id),
+        );
+        const cache = hiddenRunningRef.current.get(event.session_id);
+        if (cache !== undefined) {
+          for (const id of sessionSubtreeIds(cache.board.sessions, event.session_id)) {
+            finishedTree.add(id);
+          }
+        }
+        if (
+          ref.current.questions.pending.some((question) =>
+            finishedTree.has(question.session_id),
+          )
+        ) {
+          update((s) => {
+            const pending = s.questions.pending.filter(
+              (question) => !finishedTree.has(question.session_id),
+            );
+            return {
+              ...s,
+              questions: {
+                pending,
+                busyId: null,
+                error: pending.length === 0 ? null : s.questions.error,
+              },
+            };
+          });
+        }
       }
       // T23: decide whether the next queued follow-up may auto-send after this
       // turn. The actual send waits for the follow-up resync to settle the
@@ -3750,6 +3873,12 @@ export function App() {
             awaitingAdoption,
           };
         }
+      }
+      // T70: a background session's queued follow-up auto-drains without
+      // switching the display (send_prompt_to_session), concurrently with any
+      // other running turns. Cancelled turns hold the queue for manual resume.
+      if (hiddenFinish && event.reason !== 'cancelled') {
+        void drainHiddenQueue(event.session_id);
       }
       // Notifications: only for the active session, and cancellation stays
       // silent. Completed turns use Agent; error / max-steps use Errors. T31:
@@ -3966,10 +4095,11 @@ export function App() {
       pendingDrainRef.current = null;
       clearDrainTimer();
     }
-    // T56: a new turn supersedes any older hidden-running cache — its live
-    // view belongs to the previous background turn and must not be merged into
-    // a later return to that session.
-    hiddenRunningRef.current = null;
+    // T70: a new turn supersedes the older hidden cache for THIS session only;
+    // other background sessions keep their live caches.
+    if (cur.board.activeSessionId !== null) {
+      hiddenRunningRef.current.delete(cur.board.activeSessionId);
+    }
     // Sending clears the current session's saved draft immediately (the host
     // now owns the prompt). History is only recorded after a successful send.
     persistDraftForSession(cur.board.activeSessionId, '');
@@ -9334,14 +9464,11 @@ export function App() {
     (board.activeSession.title.trim().length === 0 && board.turns.length === 0)
       ? 'New thread'
       : sessionTitle(board.activeSession);
-  // T56: one turn runs at a time, but it may run in a session that is not the
-  // displayed one. `runningSessionId` is the running turn's session; tabs and
-  // sidebar rows use it for the running indicator whether or not it is active.
+  // T70: multiple turns may run at once across sessions/workspaces/models.
+  // `runningSessionIds` drives every per-session indicator; `runningSessionId`
+  // stays as the legacy displayed/first id for older call sites.
   const runningSessionId = runningSessionIdFor(board);
-  const viewingOtherRunning = isViewingOtherWhileRunning(board);
-  const runningTitle = runningSessionLabel(
-    runningSessionId === null ? null : sessionTitleForId(runningSessionId),
-  );
+  const runningSessionIds = runningSessionIdsOf(board);
   // T73: resolved tab views for the compact Side tab strip and the Top tabs
   // strip. T56/T64/T70: any running session's tab shows the busy spinner even
   // when hidden; pinned sessions carry a pin mark; hidden finishes stay unread.
@@ -9481,7 +9608,6 @@ export function App() {
   const canSend =
     state.phase === 'ready' &&
     !board.busy &&
-    !viewingOtherRunning &&
     !state.resyncing &&
     permissionRequest === null &&
     hasSendablePrompt(state.draft, state.pendingImages.length);
@@ -10455,32 +10581,7 @@ export function App() {
             onClearError={clearQuestionError}
           />
         )}
-        {viewingOtherRunning && runningSessionId !== null && (
-          <div
-            className="running-elsewhere-notice"
-            role="status"
-            aria-live="polite"
-            data-testid="running-elsewhere-notice"
-            data-running-session-id={runningSessionId}
-          >
-            <span className="running-elsewhere-icon" aria-hidden="true">
-              <Loader2 size={15} className="spin" />
-            </span>
-            <span className="running-elsewhere-text">
-              {runningElsewhereNotice(runningTitle)}
-            </span>
-            <button
-              type="button"
-              className="button running-elsewhere-go"
-              data-testid="go-to-running-session"
-              title={`Open the running session “${runningTitle}”`}
-              onClick={() => void handleSelectSession(runningSessionId, {})}
-            >
-              Go to running session
-            </button>
-          </div>
-        )}
-        {activeQueue.length > 0 && !viewingOtherRunning && (
+        {activeQueue.length > 0 && (
           <QueuedFollowUps
             items={activeQueue}
             busy={board.busy}
@@ -10496,17 +10597,11 @@ export function App() {
         <Composer
           value={state.draft}
           onChange={handleDraftChange}
-          busy={board.busy && !viewingOtherRunning}
-          cancelling={board.cancelling && !viewingOtherRunning}
+          busy={board.busy}
+          cancelling={board.cancelling}
           statusText={statusText}
           canSend={canSend}
-          locked={state.resyncing || viewingOtherRunning}
-          lockedPlaceholder={
-            viewingOtherRunning ? 'A turn is running in another session…' : undefined
-          }
-          lockedStatus={
-            viewingOtherRunning ? `Turn running in “${runningTitle}”` : undefined
-          }
+          locked={state.resyncing}
           focusSignal={state.focusSignal}
           mode={board.mode}
           agents={board.agents}
@@ -10827,6 +10922,7 @@ export function App() {
       unreadIds={state.sessionUi.unread}
       mutedIds={state.sessionUi.muted}
       runningSessionId={runningSessionId}
+      runningSessionIds={runningSessionIds}
       hiddenIds={state.sessionUi.hidden}
       pendingDeletedIds={pendingDeletedIds}
       onOpenSessionMenu={openSessionRowContextMenu}
@@ -10848,6 +10944,7 @@ export function App() {
       unreadIds={state.sessionUi.unread}
       mutedIds={state.sessionUi.muted}
       runningSessionId={runningSessionId}
+      runningSessionIds={runningSessionIds}
       hiddenIds={state.sessionUi.hidden}
       pendingDeletedIds={pendingDeletedIds}
       onOpenSession={(sessionId) => void handleOpenSession(sessionId)}
@@ -10923,6 +11020,7 @@ export function App() {
             pendingDeletedIds={pendingDeletedIds}
             activeSessionId={board.activeSessionId}
             runningSessionId={runningSessionId}
+            runningSessionIds={runningSessionIds}
             workspacePath={board.workspacePath}
             pendingSessionId={state.pendingSessionId}
             resyncing={state.resyncing}

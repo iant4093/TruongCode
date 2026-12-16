@@ -168,6 +168,7 @@ function SidebarImpl({
   pendingDeletedIds = [],
   activeSessionId,
   runningSessionId = null,
+  runningSessionIds = [],
   workspacePath,
   pendingSessionId,
   resyncing,
@@ -235,6 +236,8 @@ function SidebarImpl({
    * selectable to return to the live turn.
    */
   runningSessionId?: string | null;
+  /** T70: every running session id (multiple concurrent turns). */
+  runningSessionIds?: readonly string[];
   workspacePath: string;
   pendingSessionId: string | null;
   resyncing: boolean;
@@ -374,6 +377,7 @@ function SidebarImpl({
             waiting: waitingSignals,
             activeSessionId,
             runningSessionId,
+            runningSessionIds: runningSessionIds.length > 0 ? runningSessionIds : undefined,
             drafts,
             // T71: the draft record is authoritative (text and/or non-default
             // choices); fall back to the legacy text-only rule when absent.
@@ -398,6 +402,7 @@ function SidebarImpl({
       waitingSignals,
       activeSessionId,
       runningSessionId,
+      runningSessionIds,
       drafts,
       resolvedNewThreadDraft,
     ],
@@ -574,6 +579,15 @@ function SidebarImpl({
     saveSidebarWidth(next);
   }
 
+  // T70: any running session's row shows the spinner (multiple turns allowed).
+  const runningIdSet = new Set(
+    runningSessionIds.length > 0
+      ? runningSessionIds
+      : runningSessionId !== null
+        ? [runningSessionId]
+        : [],
+  );
+
   function renderRow(row: SidebarSessionRow) {
     const active = view === 'workbench' && row.session.id === activeSessionId;
     const loading = row.session.id === pendingSessionId;
@@ -582,7 +596,7 @@ function SidebarImpl({
     const pinned = !row.isChild && pinnedIds.includes(row.session.id);
     const muted = mutedIds.includes(row.session.id);
     const unread = !row.isChild && unreadIds.includes(row.session.id) && !muted;
-    const running = row.session.id === runningSessionId;
+    const running = runningIdSet.has(row.session.id);
     const projectSuffix =
       isAllScope && row.projectName.length > 0 ? ` · ${row.projectName}` : '';
     return (

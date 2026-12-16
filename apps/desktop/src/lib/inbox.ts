@@ -13,8 +13,8 @@
 //  * Needs attention waiting on a permission/question (current board or the
 //                    running turn) or unread (T20); muted suppresses the unread
 //                    dot/mark, so muted threads only appear here while waiting;
-//  * Working         the single running turn (T56/T64) when it is not already
-//                    waiting/unread/drafted;
+//  * Working         every running turn (T70; one or more sessions across
+//                    projects) when not already waiting/unread/drafted;
 //  * Pinned          pinned, non-archived threads in pin order;
 //  * Recent          every remaining non-archived thread, newest first (Show
 //                    more reveals all; the group is never truncated here);
@@ -93,18 +93,33 @@ export interface InboxWaitingSource {
 export function resolveInboxWaitingSignals(input: {
   /** Displayed board sessions (children included). */
   sessions: readonly Pick<SessionDto, 'id' | 'parent_id'>[];
-  /** The T56/T64 running turn's session id, or null when idle. */
+  /** Legacy T56/T64 single running session id, or null when idle. */
   runningSessionId?: string | null;
+  /** T70: every running session id (multiple concurrent turns). */
+  runningSessionIds?: readonly string[];
   /** Raw waiting ids from the permission queue then the question queue. */
   sources: readonly InboxWaitingSource[];
 }): InboxWaitingSignal[] {
-  const running = input.runningSessionId ?? null;
+  const runningIds =
+    input.runningSessionIds !== undefined
+      ? input.runningSessionIds
+      : input.runningSessionId !== null && input.runningSessionId !== undefined
+        ? [input.runningSessionId]
+        : [];
   const known = new Set(input.sessions.map((session) => session.id));
   const kinds = new Map<string, InboxWaitingKind>();
   for (const source of input.sources) {
     let root = rootSessionIdFor(input.sessions, source.sessionId);
-    if (root === source.sessionId && !known.has(source.sessionId) && running !== null) {
-      root = running;
+    if (root === source.sessionId && !known.has(source.sessionId)) {
+      // A T70 concurrent running root may live in another workspace and not be
+      // in the displayed board. Attribute unknown waiting prompts to that
+      // running session when its id matches, or to the single running id
+      // (legacy); with several runs and an unknown child we keep the raw id.
+      if (runningIds.includes(source.sessionId)) {
+        root = source.sessionId;
+      } else if (runningIds.length === 1) {
+        root = runningIds[0] ?? source.sessionId;
+      }
     }
     if (source.kind === 'approval' || !kinds.has(root)) kinds.set(root, source.kind);
   }
@@ -196,6 +211,8 @@ export interface InboxInput {
   waiting?: readonly InboxWaitingSignal[];
   activeSessionId?: string | null;
   runningSessionId?: string | null;
+  /** T70: every running session id (multiple concurrent Working rows). */
+  runningSessionIds?: readonly string[];
   /** Local composer drafts keyed `session:<id>` / `new` (T18 store). */
   drafts?: Readonly<Record<string, string>>;
   /** The bare new-thread draft, included only when no session is open. */
@@ -275,6 +292,9 @@ export function buildInboxModel(input: InboxInput): InboxModel {
   const pinnedOrder = new Map(pinnedIds.map((id, index) => [id, index]));
   const activeSessionId = input.activeSessionId ?? null;
   const runningSessionId = input.runningSessionId ?? null;
+  const runningIds = new Set(
+    input.runningSessionIds ?? (runningSessionId !== null ? [runningSessionId] : []),
+  );
   const draftMap = input.drafts ?? {};
   const names = projectNameMap(input.projects, input.overview?.projects);
 
@@ -323,7 +343,7 @@ export function buildInboxModel(input: InboxInput): InboxModel {
       unread: unreadIds.has(id) && !muted,
       muted,
       waiting: waitingBySession.get(id) ?? null,
-      running: runningSessionId === id,
+      running: runningIds.has(id),
       draft,
       hasDraft: draft.trim().length > 0,
     });
