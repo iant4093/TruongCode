@@ -131,8 +131,13 @@
 .sidebar-footer {
   flex: none;
   margin-top: 4px;
-  padding-top: 6px;
+  padding: 6px 10px 10px;
   border-top: 1px solid var(--border-subtle);
+}
+
+.sidebar-settings-button {
+  width: 100%;
+  margin: 0;
 }
 
 /* Primary navigation: Home / Search sessions / New session with quiet

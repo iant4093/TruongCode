@@ -60,10 +60,17 @@ export interface ModelPickerInput {
   query: string;
 }
 
-/** Zero-cost models (both directions) get the Free badge. */
+/**
+ * Zero-cost OpenRouter routes get the Free badge. OpenCode's zero-cost catalog
+ * entries are NOT free here — they work only inside OpenCode and require an
+ * OpenCode API key/plan in TruongCode.
+ */
 export function isFreeModel(
-  model: Pick<ModelDto, 'input_cost_per_mtok' | 'output_cost_per_mtok'>,
+  model: Pick<ModelDto, 'input_cost_per_mtok' | 'output_cost_per_mtok'> & {
+    provider?: string;
+  },
 ): boolean {
+  if (model.provider === 'opencode') return false;
   const input = Number.isFinite(model.input_cost_per_mtok) ? model.input_cost_per_mtok : 0;
   const output = Number.isFinite(model.output_cost_per_mtok) ? model.output_cost_per_mtok : 0;
   return input <= 0 && output <= 0;

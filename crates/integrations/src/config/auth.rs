@@ -81,11 +81,6 @@ pub struct AuthFile {
     pub providers: BTreeMap<String, AuthProvider>,
 }
 
-/// Provider id for OpenCode's public inference gateway (T16).
-pub const OPENCODE_PROVIDER_ID: &str = "opencode";
-/// Key OpenCode's public gateway accepts for free models when signed out.
-pub const OPENCODE_PUBLIC_API_KEY: &str = "public";
-
 /// Handle to an auth file plus its resolution policy.
 ///
 /// Build one with [`AuthStore::new`], [`ConfigPaths::auth_store`](super::ConfigPaths::auth_store)
@@ -185,13 +180,9 @@ impl AuthStore {
                 return Ok(key);
             }
         }
-        // T16: OpenCode's public gateway accepts the literal key `public` for
-        // its free models when the user has not configured OPENCODE_API_KEY or
-        // a stored key (mirrors OpenCode itself). Real env/stored keys above
-        // always take precedence; no other provider gets a fallback key.
-        if provider.id == OPENCODE_PROVIDER_ID {
-            return Ok(OPENCODE_PUBLIC_API_KEY.to_owned());
-        }
+        // Every bundled hosted provider (including OpenCode) requires a real
+        // API key. OpenCode's free models are only free inside OpenCode; this
+        // app must never silently authenticate with the shared `public` key.
         Err(MissingApiKey {
             provider_id: provider.id.clone(),
             env_var: provider.api_key_env.clone(),

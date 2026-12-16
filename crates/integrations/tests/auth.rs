@@ -484,27 +484,23 @@ fn error_path(error: &ConfigError) -> Option<&Path> {
 }
 
 #[test]
-fn opencode_resolves_public_key_without_config_but_real_keys_take_precedence() {
+fn opencode_requires_a_real_key_and_env_or_stored_keys_take_precedence() {
     let fixture = Fixture::new();
     let catalog = load_model_catalog(None).expect("bundled catalog");
 
-    // No env, no stored key → the OpenCode public gateway key.
-    let key = fixture
-        .store
-        .resolve_provider_key_with_env(&catalog, "opencode", no_env)
-        .expect("opencode public fallback");
-    assert_eq!(key, "public");
-
-    // The fallback is scoped strictly to opencode: other providers still fail.
+    // No env, no stored key → clean MissingApiKey. OpenCode's free models are
+    // only free inside OpenCode; this build must never use the shared `public`
+    // bearer as a silent key.
     let error = fixture
         .store
-        .resolve_provider_key_with_env(&catalog, "anthropic", no_env)
-        .expect_err("anthropic still requires a key");
+        .resolve_provider_key_with_env(&catalog, "opencode", no_env)
+        .expect_err("opencode requires a real API key");
     assert!(
-        matches!(error, ConfigError::MissingApiKey(ref missing) if missing.provider_id == "anthropic")
+        matches!(error, ConfigError::MissingApiKey(ref missing) if missing.provider_id == "opencode" && missing.env_var == "OPENCODE_API_KEY"),
+        "unexpected error: {error:?}"
     );
 
-    // A real OPENCODE_API_KEY environment value wins over the public fallback.
+    // A real OPENCODE_API_KEY environment value is used.
     let key = fixture
         .store
         .resolve_provider_key_with_env(&catalog, "opencode", |name| {
@@ -513,7 +509,7 @@ fn opencode_resolves_public_key_without_config_but_real_keys_take_precedence() {
         .expect("env key");
     assert_eq!(key, "sk-env-opencode");
 
-    // A stored key wins over the public fallback too (env absent).
+    // A stored key is used when env is absent.
     fixture
         .store
         .save_api_key("opencode", "sk-stored-opencode")
@@ -523,7 +519,7 @@ fn opencode_resolves_public_key_without_config_but_real_keys_take_precedence() {
         .resolve_provider_key_with_env(&catalog, "opencode", no_env)
         .expect("stored key");
     assert_eq!(key, "sk-stored-opencode");
-    // An empty/blank env value is ignored → stored key still used.
+    // A blank/whitespace env value is ignored → stored key still used.
     let key = fixture
         .store
         .resolve_provider_key_with_env(&catalog, "opencode", |_| Some("   ".to_owned()))
@@ -532,11 +528,12 @@ fn opencode_resolves_public_key_without_config_but_real_keys_take_precedence() {
 }
 
 #[test]
-fn public_fallback_never_applies_to_other_bundled_providers() {
+fn no_bundled_provider_gets_a_fallback_key_without_config() {
     let fixture = Fixture::new();
     let catalog = load_model_catalog(None).expect("bundled catalog");
     for id in [
         "anthropic",
+        "opencode",
         "openai",
         "google",
         "openrouter",
@@ -547,6 +544,6 @@ fn public_fallback_never_applies_to_other_bundled_providers() {
         let result = fixture
             .store
             .resolve_provider_key_with_env(&catalog, id, no_env);
-        assert!(result.is_err(), "{id} must not get the public fallback key");
+        assert!(result.is_err(), "{id} must require a real configured key");
     }
 }

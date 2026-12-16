@@ -208,7 +208,7 @@ function ProviderRow({
           )}
           {provider.custom && <span className="badge provider-badge">Custom</span>}
           {provider.id === 'opencode' && (
-            <span className="badge onboarding-free-badge">Free models</span>
+            <span className="badge provider-badge">Requires key</span>
           )}
         </span>
         <span className="provider-row-desc">{providerBlurb(provider)}</span>

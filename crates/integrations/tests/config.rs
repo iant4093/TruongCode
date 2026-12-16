@@ -342,8 +342,9 @@ fn bundled_model_catalog_parses_and_matches_the_bundled_source() {
         catalog.provider("openrouter").expect("openrouter").base_url,
         "https://openrouter.ai/api/v1"
     );
-    // T16: OpenCode free-models provider sits right after Anthropic and uses
-    // the public inference gateway; API key is optional at setup/runtime.
+    // T16: OpenCode provider sits right after Anthropic and uses OpenCode's
+    // inference gateway; it requires a real OpenCode API key (no public bearer
+    // fallback) because its free models only work inside OpenCode.
     let opencode = catalog.provider("opencode").expect("opencode provider");
     assert_eq!(opencode.kind, ProviderKind::OpenAiCompat);
     assert_eq!(opencode.base_url, "https://opencode.ai/inference/openai/v1");

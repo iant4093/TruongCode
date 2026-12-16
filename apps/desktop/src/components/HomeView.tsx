@@ -1,17 +1,16 @@
 // OpenCode-style Home (T8): no page heading or top bar — two quiet columns in
 // the rounded main panel. Left: plain Projects rows (icon + name, quiet
-// current marker), a small open-folder icon beside the heading, then Settings
-// and Help links. Right: the sessions search field + New session at the top,
+// current marker), a small open-folder icon beside the heading. Right: the
+// sessions search field + New session at the top,
 // followed by Today / Older recents (title + muted project inline; the
 // relative time stays in the tooltip). Search submits to the Search view.
 import { useMemo, useState } from 'react';
 import type { FormEvent } from 'react';
-import { CircleHelp, ExternalLink, Folder, FolderOpen, Plus, Search, Settings as SettingsIcon } from 'lucide-react';
+import { Folder, FolderOpen, Plus, Search } from 'lucide-react';
 import type { HomeOverview, HomeSession, ProjectDto } from '../contract';
 import { groupSessionRecents } from '../lib/home';
 import { sameProjectPath } from '../lib/projects';
 import { excludeArchived, excludeHidden } from '../lib/sessionState';
-import { openExternalUrl } from '../lib/tauri';
 import type { ContextMenuPoint } from '../lib/contextMenu';
 import { pointFromElement } from '../lib/fieldEdit';
 import { SessionResultRow } from './SessionResultRow';
@@ -19,9 +18,6 @@ import { Spinner } from './ui';
 
 /** Row identity passed to the project context menu (Home project list rows). */
 export type HomeProject = Pick<ProjectDto, 'name' | 'path'>;
-
-/** Repo README — allowed by the existing shell:allow-open GitHub scope. */
-const HELP_URL = 'https://github.com/iant4093/TruongCode/blob/main/README.md';
 
 export function HomeView({
   overview,
@@ -37,7 +33,6 @@ export function HomeView({
   onOpenSession,
   onSearch,
   onRetry,
-  onOpenSettings,
   pinnedIds = [],
   archivedIds = [],
   unreadIds = [],
@@ -63,8 +58,6 @@ export function HomeView({
   /** Open the dedicated Search sessions view with this query. */
   onSearch: (query: string) => void;
   onRetry: () => void;
-  /** Open Settings (moved from the sidebar footer into Home's Projects column). */
-  onOpenSettings: () => void;
   /** Pinned session ids (T20): pinned threads sort first in Today/Older. */
   pinnedIds?: readonly string[];
   /** Archived session ids (T20): hidden from Home recents. */
@@ -204,22 +197,6 @@ export function HomeView({
                   })}
                 </ul>
               )}
-              <div className="home-links" role="group" aria-label="Application">
-                <button type="button" className="home-link-row" onClick={onOpenSettings}>
-                  <SettingsIcon size={15} strokeWidth={1.7} aria-hidden="true" />
-                  <span>Settings</span>
-                </button>
-                <button
-                  type="button"
-                  className="home-link-row"
-                  onClick={() => void openExternalUrl(HELP_URL)}
-                  title="Open the TruongCode README on GitHub"
-                >
-                  <CircleHelp size={15} strokeWidth={1.7} aria-hidden="true" />
-                  <span>Help</span>
-                  <ExternalLink size={11} aria-hidden="true" className="home-link-external" />
-                </button>
-              </div>
             </aside>
 
             <section className="home-recents" aria-labelledby="home-recents-title">

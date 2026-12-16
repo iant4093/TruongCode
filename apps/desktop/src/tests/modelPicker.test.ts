@@ -104,7 +104,7 @@ describe('model picker grouping', () => {
       provider: 'opencode',
       contextLabel: '128k',
       contextWindow: 128_000,
-      free: true,
+      free: false,
       current: true,
     });
     expect(result.rows.filter((row) => row.current)).toHaveLength(1);
@@ -121,6 +121,13 @@ describe('model picker grouping', () => {
     expect(isFreeModel({ input_cost_per_mtok: 0, output_cost_per_mtok: 0 })).toBe(true);
     expect(isFreeModel({ input_cost_per_mtok: 0, output_cost_per_mtok: 1 })).toBe(false);
     expect(isFreeModel({ input_cost_per_mtok: 1, output_cost_per_mtok: 0 })).toBe(false);
+    // OpenCode's zero-cost models need an OpenCode key/plan — never a Free badge.
+    expect(
+      isFreeModel({ provider: 'opencode', input_cost_per_mtok: 0, output_cost_per_mtok: 0 }),
+    ).toBe(false);
+    expect(
+      isFreeModel({ provider: 'openrouter', input_cost_per_mtok: 0, output_cost_per_mtok: 0 }),
+    ).toBe(true);
   });
 
   it('deduplicates repeated catalog ids (first wins), including favourite ids', () => {

@@ -7761,7 +7761,6 @@ export function App() {
       onOpenSession={(sessionId) => void handleOpenSession(sessionId)}
       onSearch={handleOpenSearch}
       onRetry={() => void refreshHomeOverview(true)}
-      onOpenSettings={onOpenSettingsStable}
       pinnedIds={state.sessionUi.pinned}
       archivedIds={state.sessionUi.archived}
       unreadIds={state.sessionUi.unread}

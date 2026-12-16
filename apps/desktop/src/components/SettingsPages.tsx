@@ -1123,7 +1123,7 @@ export function ProvidersPanel({
                           {provider.custom && <Badge>Custom</Badge>}
                           {!provider.key_required && (
                             <Badge>
-                              {provider.id === 'opencode' ? 'Free models' : 'Key optional'}
+                              Key optional
                             </Badge>
                           )}
                           <Badge tone="ok">Connected</Badge>

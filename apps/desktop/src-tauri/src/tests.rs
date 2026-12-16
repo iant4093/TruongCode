@@ -10844,50 +10844,72 @@ async fn complete_setup_ipc_accepts_the_camel_case_custom_provider_payload() {
 }
 
 // ===========================================================================
-// T16 — OpenCode free-models gateway: key-free complete_setup + public key
+// T16 — OpenCode models require a real OpenCode API key (no keyless fallback)
 // ===========================================================================
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn complete_setup_opencode_free_needs_no_key_and_runtime_sends_bearer_public() {
-    let provider = MockProvider::start(vec![ScriptedTurn::new(text_turn("Free reply."))]).await;
+async fn complete_setup_opencode_requires_api_key_and_sends_the_saved_key() {
+    let provider = MockProvider::start(vec![ScriptedTurn::new(text_turn("OpenCode reply."))]).await;
     let fixture = SetupFixture::with_opencode(&provider.base_url);
     let sink = Arc::new(RecordingSink::new());
     let event_sink: Arc<dyn EventSink> = sink.clone();
     let runtime = AppRuntime::start(fixture.options(), event_sink).await;
 
-    // Onboarding: keyless opencode provider is offered with key_required=false
-    // and zero-cost models flagged `free`.
+    // Onboarding: OpenCode requires a key and its zero-cost catalog models are
+    // NOT advertised as free (they are only free inside OpenCode itself).
     let info = runtime.setup_info().await.expect("setup info");
     let opencode = info
         .providers
         .iter()
         .find(|p| p.id == "opencode")
         .expect("opencode setup provider");
-    assert!(!opencode.key_required);
+    assert!(opencode.key_required);
+    assert_eq!(opencode.label, "OpenCode");
     assert_eq!(opencode.key_source, crate::setup::KeySource::Missing);
     assert_eq!(opencode.recommended_model, "big-pickle");
-    assert!(opencode.models.iter().all(|model| model.free));
+    assert!(opencode.models.iter().all(|model| !model.free));
     assert_eq!(opencode.models[0].label, "Big Pickle");
 
-    // No key, no env key: complete_setup succeeds for the free model, writes
-    // default_model, and does NOT write a fake key into auth.toml.
-    let snapshot = runtime
+    // No key, no env key: setup is refused before anything is written.
+    let error = runtime
         .complete_setup("opencode", "big-pickle", None, &fixture.workspace_arg())
         .await
-        .expect("keyless opencode setup succeeds");
-    assert_eq!(snapshot.model_id, "big-pickle");
-    assert_eq!(
-        snapshot.workspace_path,
-        opencode_core::normalize_path(&fixture.canonical_workspace())
+        .expect_err("keyless opencode setup must be refused");
+    assert!(
+        error.to_ascii_lowercase().contains("api key") || error.contains("OPENCODE_API_KEY"),
+        "unexpected error: {error}"
     );
-    assert!(snapshot.models.iter().any(|model| model.id == "big-pickle"));
     assert_eq!(
         fixture
             .auth()
             .stored_api_key("opencode")
             .expect("read auth"),
         None,
-        "public fallback must not be persisted as a saved key"
+        "nothing may be saved without a key"
+    );
+
+    // A real key succeeds and is stored; the turn authenticates with that key
+    // (never the shared public bearer).
+    let snapshot = runtime
+        .complete_setup(
+            "opencode",
+            "big-pickle",
+            Some("sk-opencode-test"),
+            &fixture.workspace_arg(),
+        )
+        .await
+        .expect("keyed opencode setup succeeds");
+    assert_eq!(snapshot.model_id, "big-pickle");
+    assert_eq!(
+        snapshot.workspace_path,
+        opencode_core::normalize_path(&fixture.canonical_workspace())
+    );
+    assert_eq!(
+        fixture
+            .auth()
+            .stored_api_key("opencode")
+            .expect("read auth"),
+        Some("sk-opencode-test".to_owned())
     );
     let config = std::fs::read_to_string(&fixture.paths.global_config).expect("config written");
     assert!(
@@ -10895,10 +10917,8 @@ async fn complete_setup_opencode_free_needs_no_key_and_runtime_sends_bearer_publ
         "config: {config}"
     );
 
-    // A real turn reaches the OpenAI-compatible provider with the public key as
-    // `Authorization: Bearer public` (runtime auth fallback, T16).
     runtime
-        .send_prompt("Say hello to the free model")
+        .send_prompt("Say hello with my OpenCode key")
         .await
         .expect("prompt accepted");
     let mut waited = 0u32;
@@ -10914,13 +10934,19 @@ async fn complete_setup_opencode_free_needs_no_key_and_runtime_sends_bearer_publ
     assert!(
         heads.iter().any(|head| head
             .to_ascii_lowercase()
+            .contains("authorization: bearer sk-opencode-test")),
+        "expected the saved OpenCode key, heads: {heads:?}"
+    );
+    assert!(
+        !heads.iter().any(|head| head
+            .to_ascii_lowercase()
             .contains("authorization: bearer public")),
-        "expected Authorization: Bearer public, heads: {heads:?}"
+        "the public bearer fallback must never be used: {heads:?}"
     );
     let bodies = provider.requests();
     assert!(
         bodies.iter().any(|body| body.contains("big-pickle")),
-        "request body must name the free catalog model: {bodies:?}"
+        "request body must name the selected OpenCode model: {bodies:?}"
     );
     runtime.shutdown().await;
     provider.shutdown().await;

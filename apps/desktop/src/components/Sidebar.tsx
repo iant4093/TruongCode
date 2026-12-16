@@ -3,9 +3,8 @@
 // Home button (disabled while setup/loading/reconfigure or update-locked,
 // matching the Home row). Top nav is Home (⌘B), Search sessions (no hint) and
 // New session (⌘T); below a quiet current-project switcher and a single-line
-// "Session" list with hover-revealed ⋯ actions. Settings moved to Home's
-// Projects column (plus ⌘, and the command palette); onboarding/loading keep
-// their own links. Row metadata lives in the row tooltip; macOS gets an
+// "Session" list with hover-revealed ⋯ actions. Settings stays pinned at the
+// bottom-left on every view (plus ⌘, and the command palette). Row metadata lives in the row tooltip; macOS gets an
 // overlay-titlebar drag spacer above the brand row (so the logo never collides
 // with the traffic lights); the brand row's empty area is also a drag region.
 import { memo, useMemo } from 'react';
@@ -23,6 +22,7 @@ import {
   Plus,
   RotateCcw,
   Search,
+  Settings as SettingsIcon,
   X,
 } from 'lucide-react';
 import type { SessionDto } from '../contract';
@@ -68,6 +68,7 @@ function SidebarImpl({
   onOpenHome,
   onOpenSearch,
   onNewSession,
+  onOpenSettings,
   onSelectSession,
   onOpenProjectMenu,
   sessionMenuId,
@@ -100,7 +101,7 @@ function SidebarImpl({
   locked: boolean;
   /** Kept for shell compatibility; version now lives in Settings' subtitle. */
   appVersion?: string | null;
-  /** Kept for shell compatibility; Settings now lives in Home (⌘, / palette). */
+  /** Open Settings from the always-visible bottom-left footer (⌘, / palette too). */
   onOpenSettings?: () => void;
   /** True while the shared recent-project menu is open. */
   projectMenuOpen: boolean;
@@ -448,6 +449,24 @@ function SidebarImpl({
           )}
         </div>
       </nav>
+      <div className="sidebar-footer">
+        <button
+          type="button"
+          className={`nav-item sidebar-nav-item sidebar-settings-button${
+            view === 'settings' ? ' is-active' : ''
+          }`}
+          aria-label="Settings"
+          aria-current={view === 'settings' ? 'page' : undefined}
+          title={`Settings (${hints.settings})`}
+          disabled={phase === 'loading' || locked || !onOpenSettings}
+          onClick={onOpenSettings}
+          data-settings-footer
+        >
+          <SettingsIcon size={15} strokeWidth={1.7} aria-hidden="true" />
+          <span>Settings</span>
+          <span className="nav-item-aside">{hints.settings}</span>
+        </button>
+      </div>
     </aside>
   );
 }

@@ -1052,11 +1052,12 @@ fn redact_secret(text: &str, secret: &str) -> String {
 
 /// Turn a provider error excerpt into a user-facing message (T16).
 ///
-/// OpenCode's public free gateway returns HTTP 429 with a JSON body of the
-/// form `{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free
-/// usage limit reached. …"}}`. That raw body is replaced with one actionable
-/// sentence; every other error excerpt is returned unchanged (including
-/// OpenRouter's 429 bodies), so existing error behaviour stays intact.
+/// OpenCode's inference gateway returns HTTP 429 with a JSON body of the form
+/// `{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage
+/// limit reached. …"}}`. That raw body is replaced with one actionable
+/// sentence explaining that OpenCode's free models only work inside OpenCode;
+/// every other error excerpt is returned unchanged (including OpenRouter's 429
+/// bodies), so existing error behaviour stays intact.
 fn is_free_usage_limit(status: u16, excerpt: &str) -> bool {
     status == 429
         && (excerpt.contains("FreeUsageLimitError") || excerpt.contains("Free usage limit reached"))
@@ -1064,7 +1065,7 @@ fn is_free_usage_limit(status: u16, excerpt: &str) -> bool {
 
 pub fn friendly_error_message(status: u16, excerpt: &str) -> String {
     if is_free_usage_limit(status, excerpt) {
-        return "OpenCode free usage limit reached. Free models are rate-limited by OpenCode — wait for the limit to reset, add an OpenCode API key, or use another provider such as OpenRouter free models.".to_owned();
+        return "OpenCode free usage limit reached. OpenCode's free models only work inside OpenCode — add an OpenCode API key or paid plan, or use OpenRouter free models with your own OpenRouter key.".to_owned();
     }
     excerpt.to_owned()
 }
@@ -1320,8 +1321,8 @@ mod free_limit_error_tests {
     fn free_usage_limit_429_becomes_an_actionable_message() {
         let message = friendly_error_message(429, FREE_LIMIT_BODY);
         assert!(message.starts_with("OpenCode free usage limit reached."));
-        assert!(message.contains("rate-limited by OpenCode"));
-        assert!(message.contains("add an OpenCode API key"));
+        assert!(message.contains("only work inside OpenCode"));
+        assert!(message.contains("add an OpenCode API key or paid plan"));
         assert!(message.contains("OpenRouter free models"));
         assert!(!message.contains("FreeUsageLimitError"));
         assert!(!message.contains("{"));

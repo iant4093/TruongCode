@@ -169,13 +169,15 @@ describe('providers page helpers (T9)', () => {
     expect(filterSetupProviders(providers, 'zzz')).toEqual([]);
   });
 
-  it('shows the OpenCode free gateway as key-optional and available without a key (T16)', () => {
-    const opencode = provider({ id: 'opencode', label: 'OpenCode (Free models)', key_required: false, key_source: 'missing' });
+  it('shows OpenCode as requiring a real key (no keyless free gateway, T16)', () => {
+    const opencode = provider({ id: 'opencode', label: 'OpenCode', key_required: true, key_source: 'missing' });
     const sections = splitProvidersByConnection([...providers, opencode]);
     expect(sections.available.map((p) => p.id)).toContain('opencode');
-    expect(providerKeySourceLabel(opencode)).toBe('No key needed — free models via OpenCode public gateway');
+    expect(providerKeySourceLabel(opencode)).toBe('No key connected');
     expect(providerKeySourceLabel({ ...opencode, key_source: 'environment' })).toBe('Key from OPENCODE_API_KEY (environment)');
     expect(providerKeySourceLabel({ ...opencode, key_source: 'stored' })).toBe('Key saved on this device');
+    // OpenCode models are never advertised as free/keyless.
+    expect(opencode.key_required).toBe(true);
   });
 
   it('describes key sources honestly, including optional custom endpoints', () => {

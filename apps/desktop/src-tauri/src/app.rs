@@ -2351,10 +2351,9 @@ impl AppRuntime {
                     .filter(|key| !key.is_empty())
                     .map(str::to_owned)
             });
-        // T16: the bundled `opencode` free-models gateway is key-optional (it
-        // falls back to the public key at runtime); custom providers are also
-        // optional; every other bundled hosted provider still requires a key.
-        let key_required = !custom_active && provider_id != "opencode";
+        // Every bundled hosted provider (including OpenCode) requires a real
+        // key; only custom OpenAI-compatible endpoints may be key-optional.
+        let key_required = !custom_active;
         let pasted_key = validate_api_key(
             &paths.auth_store(),
             provider_spec,

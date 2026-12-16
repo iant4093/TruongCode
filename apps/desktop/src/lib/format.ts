@@ -137,23 +137,24 @@ export function shortModelName(modelId: string): string {
 }
 
 /**
- * Curated friendly labels for free-tier model ids (T16) — OpenRouter free
- * models + the OpenCode public-gateway free models. Kept in sync with
- * `free_model_label` in `apps/desktop/src-tauri/src/setup.rs`; raw ids stay in
- * data/tooltips. Unknown ids fall through to the generic token logic below.
+ * Curated friendly labels for curated model ids (T16) — OpenRouter free
+ * models + OpenCode models (which require an OpenCode API key; no Free suffix).
+ * Kept in sync with `free_model_label` in `apps/desktop/src-tauri/src/setup.rs`;
+ * raw ids stay in data/tooltips. Unknown ids fall through to the generic token
+ * logic below.
  */
 export const FREE_MODEL_LABELS: Record<string, string> = {
-  // OpenCode public gateway (free models, no key needed)
+  // OpenCode models (require an OpenCode API key / plan — never marked Free)
   'big-pickle': 'Big Pickle',
-  'muse-ember-1.1-free': 'Muse Ember 1.1 Free',
-  'deepseek-v4.1-flash-free': 'DeepSeek V4.1 Flash Free',
-  'mimo-v2.6-flash-free': 'MiMo V2.6 Flash Free',
-  'nemotron-3.5-super-vl-free': 'Nemotron 3.5 Super VL Free',
-  'nemotron-3.5-lightning-free': 'Nemotron 3.5 Lightning Free',
-  'hy4-flash-free': 'Hy4 Flash Free',
-  'iceman-free': 'Iceman Free',
-  'subq-savant-1.4-free': 'SubQ Savant 1.4 Free',
-  'flint-v1.1-free': 'Flint 1.1 Free',
+  'muse-ember-1.1-free': 'Muse Ember 1.1',
+  'deepseek-v4.1-flash-free': 'DeepSeek V4.1 Flash',
+  'mimo-v2.6-flash-free': 'MiMo V2.6 Flash',
+  'nemotron-3.5-super-vl-free': 'Nemotron 3.5 Super VL',
+  'nemotron-3.5-lightning-free': 'Nemotron 3.5 Lightning',
+  'hy4-flash-free': 'Hy4 Flash',
+  'iceman-free': 'Iceman',
+  'subq-savant-1.4-free': 'SubQ Savant 1.4',
+  'flint-v1.1-free': 'Flint 1.1',
   // OpenRouter free tier
   'meta/muse-ember-1.1:free': 'Muse Ember 1.1 Free',
   'openrouter/free': 'OpenRouter Free',
