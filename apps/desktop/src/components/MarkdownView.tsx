@@ -5,14 +5,28 @@
 // T40: appearance changes (resolved scheme / theme preset) bump a tick so
 // fenced code blocks re-highlight with the matching light/dark Shiki theme
 // without a reload.
+// T44: `@session:<uuid>` prose tokens render as clickable session chips (safe
+// escaped text, delegated click → `onOpenSessionLink`); code spans/fences and
+// link text stay untouched. Omit `onOpenSessionLink` for plain Markdown.
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import type { FC, MouseEvent } from 'react';
 import { copyToClipboard } from '../lib/clipboard';
 import { ensureHighlighter, highlightCode, isHighlighterReady } from '../lib/highlight';
 import { renderMarkdown } from '../lib/markdown';
 import { APPEARANCE_CHANGE_EVENT } from '../lib/preferences';
+import {
+  sessionLinkLabel,
+  sessionLinkTitle,
+  type SessionLinkTarget,
+} from '../lib/sessionMentions';
 
-const MarkdownViewImpl: FC<{ text: string }> = ({ text }) => {
+const MarkdownViewImpl: FC<{
+  text: string;
+  /** T44: known session titles/workspaces for `@session:` chip labels. */
+  sessionLinks?: ReadonlyMap<string, SessionLinkTarget>;
+  /** T44: open a session chip target (stable callback); enables session chips. */
+  onOpenSessionLink?: (sessionId: string) => void;
+}> = ({ text, sessionLinks, onOpenSessionLink }) => {
   const [ready, setReady] = useState<boolean>(() => isHighlighterReady());
   const [appearanceTick, setAppearanceTick] = useState(0);
   const timers = useRef<Set<number>>(new Set());
@@ -48,12 +62,35 @@ const MarkdownViewImpl: FC<{ text: string }> = ({ text }) => {
   }, []);
 
   const html = useMemo(
-    () => renderMarkdown(text, ready ? { highlight: highlightCode } : {}),
-    [text, ready, appearanceTick],
+    () =>
+      renderMarkdown(text, {
+        ...(ready ? { highlight: highlightCode } : {}),
+        ...(onOpenSessionLink
+          ? {
+              sessionMention: {
+                label: (id: string) => sessionLinkLabel(id, sessionLinks?.get(id)?.title),
+                title: (id: string) => sessionLinkTitle(id, sessionLinks?.get(id)),
+              },
+            }
+          : {}),
+      }),
+    [text, ready, appearanceTick, sessionLinks, onOpenSessionLink],
   );
 
   async function handleClick(event: MouseEvent<HTMLDivElement>) {
     const target = event.target instanceof Element ? event.target : null;
+    // T44: session chips are real <button>s; Enter/Space and click both land
+    // here. The raw stored message text is never touched.
+    const sessionChip = target?.closest<HTMLElement>('[data-session-id]');
+    if (sessionChip && event.currentTarget.contains(sessionChip)) {
+      const sessionId = sessionChip.dataset.sessionId ?? '';
+      if (sessionId.length > 0 && onOpenSessionLink) {
+        event.preventDefault();
+        event.stopPropagation();
+        onOpenSessionLink(sessionId);
+        return;
+      }
+    }
     const button = target?.closest<HTMLButtonElement>('[data-code-copy]');
     if (!button || !event.currentTarget.contains(button)) return;
     const block = button.closest('.md-code');

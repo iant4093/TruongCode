@@ -41,6 +41,7 @@ import {
   Folder,
   GitBranch,
   ListPlus,
+  MessageSquare,
   Plus,
   Sparkles,
   Square,
@@ -55,6 +56,7 @@ import {
   type AgentMode,
   type ComposerCommand,
   type ComposerSkill,
+  type HomeSession,
   type ModelDto,
   type ReadImageAttachment,
   type ReasoningEffort,
@@ -80,6 +82,7 @@ import {
   COMPOSER_PLACEHOLDER,
   COMPOSER_QUEUE_PLACEHOLDER,
   MAX_COMPOSER_ITEMS,
+  MAX_SESSION_ITEMS,
   MAX_SKILL_ITEMS,
   MAX_SLASH_ITEMS,
   applyMention,
@@ -96,6 +99,12 @@ import {
 import { caretOnFirstLine, caretOnLastLine, type HistoryDirection } from '../lib/drafts';
 import { describeError } from '../lib/format';
 import { MAX_QUEUE_ITEMS, resolveComposerSubmitAction } from '../lib/followups';
+import { homeSessionTitle } from '../lib/home';
+import {
+  isMentionableSessionId,
+  sessionMentionMeta,
+  sessionMentionTarget,
+} from '../lib/sessionMentions';
 import { isTauri } from '../lib/tauri';
 import { modelDisplayLabel, workspaceBasename } from '../lib/view';
 import { Dropdown } from './Dropdown';
@@ -129,6 +138,7 @@ function ComposerImpl({
   commands,
   files,
   skills,
+  sessions,
   mode,
   modePending,
   onMode,
@@ -232,6 +242,12 @@ function ComposerImpl({
   files: readonly string[];
   /** Loaded agent skills offered for `@` mentions (T33); empty when none exist. */
   skills: readonly ComposerSkill[];
+  /**
+   * Recent top-level sessions across visible projects offered for `@` mentions
+   * (T44; from the cross-workspace Home overview, filtered by App). The active
+   * thread and archived/hidden/pending-delete threads are never passed.
+   */
+  sessions: readonly HomeSession[];
   onCommand: (command: ComposerCommand) => void;
   /** Called when a popup opens so the host can refresh workspace files and skills. */
   onMenuOpen?: () => void;
@@ -339,6 +355,15 @@ function ComposerImpl({
     () => skills.filter((skill) => isMentionableSkillId(skill.id)),
     [skills],
   );
+  // T44: only top-level sessions with a valid UUID can be one `@session:` token.
+  // Archived/hidden/pending-delete/active filtering is done by App.
+  const mentionSessions = useMemo(
+    () =>
+      sessions.filter(
+        (session) => session.parent_id === null && isMentionableSessionId(session.id),
+      ),
+    [sessions],
+  );
 
   const items = useMemo<PopupItem[]>(() => {
     if (trigger === null) return [];
@@ -348,24 +373,39 @@ function ComposerImpl({
         command,
       }));
     }
-    // `@` mentions: matching Skills first, then workspace Files (T33).
-    return buildMentionItems(files, mentionSkills, trigger.query, {
+    // `@` mentions: matching Skills first (T33), then Sessions (T44), then
+    // workspace Files.
+    return buildMentionItems(files, mentionSkills, mentionSessions, trigger.query, {
       skills: MAX_SKILL_ITEMS,
+      sessions: MAX_SESSION_ITEMS,
       files: MAX_COMPOSER_ITEMS,
     });
-  }, [trigger, commands, files, mentionSkills]);
+  }, [trigger, commands, files, mentionSkills, mentionSessions]);
 
-  // Sections are rendered whenever the workspace has mentionable skills, so
-  // the `@` popup reads "Skills" + "Files"; a skill-less workspace keeps the
-  // original flat file list (and its "Workspace files" label) unchanged.
-  const showMentionSections = trigger?.kind === 'mention' && mentionSkills.length > 0;
+  // Sections are rendered whenever the popup can offer skills or sessions, so
+  // the `@` popup reads "Skills" / "Sessions" / "Files"; a workspace with
+  // neither keeps the original flat file list (and "Workspace files" label).
+  const showMentionSections =
+    trigger?.kind === 'mention' && (mentionSkills.length > 0 || mentionSessions.length > 0);
   const mentionGroups = useMemo<MentionGroup[]>(() => {
     if (trigger?.kind !== 'mention' || !showMentionSections) return [];
     return groupMentionItems(items.filter((item): item is MentionItem => item.kind !== 'command'));
   }, [trigger, showMentionSections, items]);
 
   const triggerKind = trigger?.kind ?? null;
-  const itemSignature = `${triggerKind ?? ''}:${trigger?.query ?? ''}:${items.length}`;
+  // Include row identities (not just the count) so an async sessions refresh
+  // that swaps rows of the same length still resets the highlight to row 0.
+  const itemSignature = `${triggerKind ?? ''}:${trigger?.query ?? ''}:${items
+    .map((item) =>
+      item.kind === 'command'
+        ? `c:${item.command.name}`
+        : item.kind === 'skill'
+        ? `k:${item.skill.id}`
+        : item.kind === 'session'
+          ? `s:${item.session.id}`
+          : `f:${item.path}`,
+    )
+    .join('|')}`;
   if (activeSignature !== itemSignature) {
     setActiveSignature(itemSignature);
     setActiveIndex(0);
@@ -501,9 +541,15 @@ function ComposerImpl({
       });
       return;
     }
-    // Skill rows insert the OpenCode-style `@<skill-id>` mention token; file
-    // rows keep inserting `@<path>` exactly as before.
-    const token = item.kind === 'skill' ? item.skill.id : item.path;
+    // Skill rows insert the OpenCode-style `@<skill-id>` mention token; session
+    // rows insert `@session:<uuid>` (T44, plain prompt text); file rows keep
+    // inserting `@<path>` exactly as before.
+    const token =
+      item.kind === 'skill'
+        ? item.skill.id
+        : item.kind === 'session'
+          ? (sessionMentionTarget(item.session.id) ?? item.session.id)
+          : item.path;
     const inserted = applyMention(value, trigger, token);
     pendingCaret.current = inserted.caret;
     setDismissed(false);
@@ -968,6 +1014,29 @@ function ComposerImpl({
         </div>
       );
     }
+    if (item.kind === 'session') {
+      const title = homeSessionTitle(item.session);
+      const meta = sessionMentionMeta(item.session);
+      const token = sessionMentionTarget(item.session.id) ?? item.session.id;
+      return (
+        <div
+          key={`session:${item.session.id}:${index}`}
+          id={optionId}
+          role="option"
+          aria-selected={selected}
+          data-mention-kind="session"
+          data-session-id={item.session.id}
+          className={`composer-popup-row composer-popup-session${selected ? ' is-active' : ''}`}
+          onMouseMove={() => setActiveIndex(index)}
+          onClick={() => selectItem(index)}
+          title={`${title} — ${item.session.workspace_path} · inserts @${token}`}
+        >
+          <MessageSquare size={13} className="composer-popup-icon" aria-hidden="true" />
+          <span className="composer-popup-session-title">{title}</span>
+          <span className="composer-popup-session-meta">{meta}</span>
+        </div>
+      );
+    }
     return (
       <div
         key={`file:${item.path}:${index}`}
@@ -1006,14 +1075,14 @@ function ComposerImpl({
             trigger?.kind === 'slash'
               ? 'Slash commands'
               : showMentionSections
-                ? 'Mention files and skills'
+                ? 'Mention skills, sessions and files'
                 : 'Workspace files'
           }
           onMouseDown={(event) => event.preventDefault()}
         >
           {mentionEmpty ? (
             <div className="composer-popup-empty" role="presentation">
-              {mentionEmptyLabel(mentionSkills)}
+              {mentionEmptyLabel(mentionSkills, mentionSessions)}
             </div>
           ) : showMentionSections ? (
             mentionGroups.map((group) => (

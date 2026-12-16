@@ -1,10 +1,18 @@
 // Pure composer completion logic: `/` slash-command detection and filtering,
-// `@` workspace-file mention detection, fuzzy ranking and draft insertion.
+// `@` mention detection (skills, sessions, workspace files), fuzzy ranking and
+// draft insertion.
 //
 // No React, DOM or Tauri here so every rule is unit-testable and shared by
 // `Composer.tsx` (popup rendering) and `App.tsx` (command execution).
 
-import type { ComposerCommand, ComposerMenu, ComposerSkill } from '../contract';
+import type { ComposerCommand, ComposerMenu, ComposerSkill, HomeSession } from '../contract';
+import {
+  MAX_SESSION_ITEMS,
+  filterMentionSessions,
+  isMentionableSessionId,
+} from './sessionMentions';
+
+export { MAX_SESSION_ITEMS };
 
 /**
  * Maximum number of workspace-file rows (`@` mentions) rendered in the
@@ -27,13 +35,24 @@ export const MAX_SLASH_ITEMS = 16;
  */
 export const MAX_SKILL_ITEMS = 6;
 
-/** Non-selectable empty-state text for the `@` popup when nothing matches. */
-export const MENTION_EMPTY_LABEL = 'No matching files or skills';
+/**
+ * Non-selectable empty-state text for the `@` popup when nothing matches and
+ * the workspace has mentionable skills, sessions and files.
+ */
+export const MENTION_EMPTY_LABEL = 'No matching files, skills, or sessions';
+/** Empty-state text when skills and sessions exist but neither matches. */
+export const MENTION_EMPTY_LABEL_SKILLS = 'No matching files or skills';
+/** Empty-state text when sessions exist but no skill or session matches. */
+export const MENTION_EMPTY_LABEL_SESSIONS = 'No matching files or sessions';
 /** Empty-state text when the workspace has no mentionable skills at all. */
 export const MENTION_EMPTY_LABEL_FILES_ONLY = 'No matching files';
 
-/** Group headings rendered above the `@` popup rows when skills exist. */
-export const MENTION_GROUP_LABELS = { skill: 'Skills', file: 'Files' } as const;
+/** Group headings rendered above the `@` popup rows, in display order. */
+export const MENTION_GROUP_LABELS = {
+  skill: 'Skills',
+  session: 'Sessions',
+  file: 'Files',
+} as const;
 
 /** Placeholder for the workbench composer, matching opencode's prompt. */
 export const COMPOSER_PLACEHOLDER = 'Ask anything…';
@@ -323,9 +342,10 @@ export function filterSkills(
   return ranked.slice(0, limit).map((entry) => entry.skill);
 }
 
-/** One selectable `@` popup row: a loaded skill or a workspace file. */
+/** One selectable `@` popup row: a skill, a session or a workspace file. */
 export type MentionItem =
   | { kind: 'skill'; skill: ComposerSkill }
+  | { kind: 'session'; session: HomeSession }
   | { kind: 'file'; path: string };
 
 /**
@@ -334,7 +354,7 @@ export type MentionItem =
  * returned by [`buildMentionItems`]).
  */
 export interface MentionGroup {
-  kind: 'skill' | 'file';
+  kind: 'skill' | 'session' | 'file';
   label: string;
   start: number;
   items: MentionItem[];
@@ -342,33 +362,46 @@ export interface MentionGroup {
 
 /**
  * Build the flat, keyboard-navigable `@` popup list: matching **Skills** first
- * (mentionable ids only), then matching **Files** exactly as before. Empty
- * queries keep host order and cap each group; any other query ranks each
- * group independently.
+ * (mentionable ids only, T33), then matching **Sessions** (top-level only,
+ * newest first, T44), then matching **Files** exactly as before. Empty queries
+ * keep host order and cap each group; any other query ranks each group
+ * independently. The active thread and archived/hidden/pending-delete rows are
+ * filtered by the caller (`selectMentionSessions` in `App.tsx`).
  */
 export function buildMentionItems(
   files: readonly string[],
   skills: readonly ComposerSkill[],
+  sessions: readonly HomeSession[],
   query: string,
-  limits: { skills?: number; files?: number } = {},
+  limits: { skills?: number; sessions?: number; files?: number } = {},
 ): MentionItem[] {
   const skillLimit = limits.skills ?? MAX_SKILL_ITEMS;
+  const sessionLimit = limits.sessions ?? MAX_SESSION_ITEMS;
   const fileLimit = limits.files ?? MAX_COMPOSER_ITEMS;
   const mentionable = skills.filter((skill) => isMentionableSkillId(skill.id));
   const skillItems: MentionItem[] = filterSkills(mentionable, query, skillLimit).map((skill) => ({
     kind: 'skill' as const,
     skill,
   }));
+  const mentionableSessions = sessions.filter(
+    (session) => session.parent_id === null && isMentionableSessionId(session.id),
+  );
+  const sessionItems: MentionItem[] = filterMentionSessions(
+    mentionableSessions,
+    query,
+    sessionLimit,
+  ).map((session) => ({ kind: 'session' as const, session }));
   const fileItems: MentionItem[] = filterWorkspaceFiles(files, query, fileLimit).map((path) => ({
     kind: 'file' as const,
     path,
   }));
-  return [...skillItems, ...fileItems];
+  return [...skillItems, ...sessionItems, ...fileItems];
 }
 
 /**
- * Split a flat [`buildMentionItems`] list into contiguous `Skills` / `Files`
- * sections (empty groups are omitted) with the flat index where each starts.
+ * Split a flat [`buildMentionItems`] list into contiguous `Skills` /
+ * `Sessions` / `Files` sections (empty groups are omitted) with the flat index
+ * where each starts.
  */
 export function groupMentionItems(items: readonly MentionItem[]): MentionGroup[] {
   const groups: MentionGroup[] = [];
@@ -378,6 +411,13 @@ export function groupMentionItems(items: readonly MentionItem[]): MentionGroup[]
     groups.push({ kind: 'skill', label: MENTION_GROUP_LABELS.skill, start, items: skills });
     start += skills.length;
   }
+  const sessions = items.filter(
+    (item): item is Extract<MentionItem, { kind: 'session' }> => item.kind === 'session',
+  );
+  if (sessions.length > 0) {
+    groups.push({ kind: 'session', label: MENTION_GROUP_LABELS.session, start, items: sessions });
+    start += sessions.length;
+  }
   const files = items.filter((item): item is Extract<MentionItem, { kind: 'file' }> => item.kind === 'file');
   if (files.length > 0) {
     groups.push({ kind: 'file', label: MENTION_GROUP_LABELS.file, start, items: files });
@@ -386,20 +426,29 @@ export function groupMentionItems(items: readonly MentionItem[]): MentionGroup[]
 }
 
 /**
- * Empty-state text for an `@` query with no matches: mentions skills only
- * when the workspace actually has a mentionable skill, so a skill-less
- * workspace keeps the original "No matching files" wording.
+ * Empty-state text for an `@` query with no matches: names only the sections
+ * the workspace can actually offer (mentionable skills / sessions), so a
+ * skill-less, session-less workspace keeps the original "No matching files"
+ * wording.
  */
-export function mentionEmptyLabel(skills: readonly ComposerSkill[]): string {
-  return skills.some((skill) => isMentionableSkillId(skill.id))
-    ? MENTION_EMPTY_LABEL
-    : MENTION_EMPTY_LABEL_FILES_ONLY;
+export function mentionEmptyLabel(
+  skills: readonly ComposerSkill[],
+  sessions: readonly HomeSession[] = [],
+): string {
+  const hasSkills = skills.some((skill) => isMentionableSkillId(skill.id));
+  const hasSessions = sessions.some(
+    (session) => session.parent_id === null && isMentionableSessionId(session.id),
+  );
+  if (hasSkills && hasSessions) return MENTION_EMPTY_LABEL;
+  if (hasSkills) return MENTION_EMPTY_LABEL_SKILLS;
+  if (hasSessions) return MENTION_EMPTY_LABEL_SESSIONS;
+  return MENTION_EMPTY_LABEL_FILES_ONLY;
 }
 
 /**
  * Step the highlighted `@` popup row by `delta` (+1 ArrowDown / -1 ArrowUp),
- * wrapping at both ends. The flat list spans the Skills and Files groups in
- * order, so keyboard navigation crosses group boundaries naturally.
+ * wrapping at both ends. The flat list spans the Skills, Sessions and Files
+ * groups in order, so keyboard navigation crosses group boundaries naturally.
  */
 export function stepMentionIndex(active: number, delta: number, count: number): number {
   if (count <= 0) return 0;
@@ -415,7 +464,9 @@ export function stepMentionIndex(active: number, delta: number, count: number): 
  * Skill mentions reuse this with the skill id as the token: selecting
  * `release-notes` inserts `@release-notes ` — the OpenCode-style mention text
  * that the runtime system-prompt guidance tells the model to load with the
- * `skill` tool.
+ * `skill` tool. Session mentions pass `session:<uuid>`, inserting
+ * `@session:<uuid> ` (plain prompt text; the runtime never expands the other
+ * session's transcript).
  */
 export function applyMention(
   draft: string,

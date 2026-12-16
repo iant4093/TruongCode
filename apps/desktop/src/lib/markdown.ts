@@ -13,8 +13,10 @@
 //    an injected attribute.
 
 import { Marked } from 'marked';
+import type { Token, TokenizerAndRendererExtension, Tokens, TokensList } from 'marked';
 import DOMPurify, { type Config } from 'dompurify';
 import { isPlainLanguage, normalizeLanguage } from './highlight';
+import { SESSION_MENTION_PREFIX, matchSessionMentionAtStart } from './sessionMentions';
 
 /** Callback provided by the view: returns Shiki HTML or null for plaintext. */
 export type HighlightFn = (code: string, lang: string) => string | null;
@@ -22,6 +24,20 @@ export type HighlightFn = (code: string, lang: string) => string | null;
 export interface MarkdownOptions {
   /** Optional synchronous highlighter; absent/`null` result → plain code. */
   highlight?: HighlightFn;
+  /**
+   * T44: render `@session:<uuid>` tokens outside code as clickable session
+   * chips. Omit to keep the original plain-text behavior (tests, callers
+   * without session metadata). Labels are escaped text, never HTML.
+   */
+  sessionMention?: SessionMentionRenderOptions;
+}
+
+/** Label/tooltip providers for the Markdown session-link extension (T44). */
+export interface SessionMentionRenderOptions {
+  /** Chip text for a session id (title or short-id fallback). */
+  label: (id: string) => string;
+  /** Optional hover/accessible description; defaults to `Open session: <label>`. */
+  title?: (id: string) => string;
 }
 
 /** Escape a string for safe interpolation into generated HTML. */
@@ -99,6 +115,74 @@ const SANITIZE_CONFIG: Config = {
   ALLOW_DATA_ATTR: true,
   ALLOW_ARIA_ATTR: true,
 };
+
+/**
+ * T44 Marked inline extension: `@session:<uuid>` → a real `<button>` chip with
+ * the same `.session-link` styling as the user-bubble chips. Inline code, code
+ * fences and links are never converted (the lexer consumes code spans/fences
+ * before the extension sees their contents, and link children are neutralized
+ * back to plain text after lexing — `addSessionMentionExtension` docs below).
+ */
+function sessionMentionExtension(
+  options: SessionMentionRenderOptions,
+): TokenizerAndRendererExtension {
+  return {
+    name: 'sessionMention',
+    level: 'inline',
+    start(src: string) {
+      const at = src.indexOf(SESSION_MENTION_PREFIX);
+      return at < 0 ? undefined : at;
+    },
+    tokenizer(src: string, tokens: Token[] | TokensList) {
+      // `start` stops the preceding text token right before `@session:`, so
+      // the previous token's last raw character is the source character
+      // immediately before the `@` used by the boundary rules.
+      let previousChar = '';
+      if (tokens && tokens.length > 0) {
+        const previous = tokens[tokens.length - 1];
+        previousChar = (previous?.raw ?? '').slice(-1);
+      }
+      const match = matchSessionMentionAtStart(src, previousChar);
+      if (!match) return undefined;
+      return { type: 'sessionMention', raw: match.raw, id: match.id };
+    },
+    renderer(token) {
+      const id = String(token.id ?? '');
+      const raw = typeof token.raw === 'string' ? token.raw : '';
+      const label = options.label(id);
+      const title = options.title ? options.title(id) : `Open session: ${label}`;
+      const aria = `Open session: ${label}`;
+      // Every dynamic value is escaped; DOMPurify runs afterwards too.
+      return (
+        `<button type="button" class="session-link md-session-link"` +
+        ` data-session-id="${escapeHtml(id)}"` +
+        ` data-session-raw="${escapeHtml(raw)}"` +
+        ` title="${escapeHtml(title)}"` +
+        ` aria-label="${escapeHtml(aria)}">` +
+        `<span class="session-link-label">${escapeHtml(label)}</span></button>`
+      );
+    },
+  };
+}
+
+/**
+ * Replace `sessionMention` tokens nested inside a link's inline children with
+ * plain text: a chip inside an `<a>` would nest interactive elements and
+ * change the link's destination, so `[see @session:…](url)` keeps showing the
+ * raw token inside the link while the same token outside links becomes a chip.
+ */
+function neutralizeLinkMentions(tokens: Token[]): Token[] {
+  return tokens.map((token) => {
+    if (token.type === 'sessionMention') {
+      return { type: 'text', raw: token.raw, text: token.raw } as Token;
+    }
+    const nested = token as Token & { tokens?: Token[] };
+    if (Array.isArray(nested.tokens)) {
+      nested.tokens = neutralizeLinkMentions(nested.tokens);
+    }
+    return token;
+  });
+}
 
 let hooksInstalled = false;
 
@@ -192,9 +276,11 @@ export function renderMarkdown(source: string, options: MarkdownOptions = {}): s
     return '';
   }
   const highlight = options.highlight;
+  const sessionMention = options.sessionMention;
   const marked = new Marked({
     gfm: true,
     breaks: false,
+    ...(sessionMention ? { extensions: [sessionMentionExtension(sessionMention)] } : {}),
     renderer: {
       // Raw HTML is displayed literally; it is never trusted as markup.
       html({ text }) {
@@ -223,7 +309,20 @@ export function renderMarkdown(source: string, options: MarkdownOptions = {}): s
 
   let raw: string;
   try {
-    raw = marked.parse(source, { async: false });
+    if (sessionMention) {
+      const tokens = marked.lexer(source);
+      // Links keep their own destination; mentions inside link text stay raw.
+      marked.walkTokens(tokens, (token) => {
+        if (token.type !== 'link') return;
+        const link = token as Tokens.Link;
+        if (Array.isArray(link.tokens)) {
+          link.tokens = neutralizeLinkMentions(link.tokens);
+        }
+      });
+      raw = marked.parser(tokens);
+    } else {
+      raw = marked.parse(source, { async: false });
+    }
   } catch {
     return sanitizeHtml(`<p>${escapeHtml(source)}</p>`);
   }

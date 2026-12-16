@@ -15367,3 +15367,118 @@ html[data-resolved-scheme='light'] .browser-url-field:focus-within {
 html[data-resolved-scheme='light'] .browser-url-field.has-error {
   border-color: #c07a74;
 }
+
+/* ==========================================================================
+   T44 — @sessions mentions + clickable session chips.
+   Sessions sit between Skills and Files in the composer popup; `@session:`
+   tokens in user bubbles and assistant Markdown render as subtle inline chips
+   (same markup/classes in both paths; the icon is a CSS mask so the Markdown
+   HTML pipeline needs no new allowed tags).
+   ========================================================================== */
+
+.composer-popup-session .composer-popup-icon {
+  color: var(--text-secondary);
+}
+
+.composer-popup-session-title {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.composer-popup-session-meta {
+  flex: none;
+  margin-left: auto;
+  max-width: 55%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.composer-popup-session.is-active .composer-popup-session-meta {
+  color: var(--text-secondary);
+}
+
+.session-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: min(260px, 100%);
+  margin: 0 1px;
+  padding: 1px 7px 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 0.92em;
+  font-weight: 500;
+  line-height: 1.45;
+  vertical-align: baseline;
+  white-space: nowrap;
+  cursor: pointer;
+  /* Keep chip text selectable so native selection across a bubble still works. */
+  -webkit-user-select: text;
+  user-select: text;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.session-link::before {
+  content: '';
+  flex: none;
+  width: 11px;
+  height: 11px;
+  background: currentColor;
+  opacity: 0.72;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z'/%3E%3C/svg%3E") center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+
+.session-link:hover {
+  border-color: var(--border-strong);
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.session-link:focus-visible {
+  outline: 2px solid var(--border-strong);
+  outline-offset: 2px;
+}
+
+.session-link-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.md-body .session-link {
+  margin: 0 1px;
+}
+
+html[data-resolved-scheme='light'] .session-link {
+  background: rgba(0, 0, 0, 0.035);
+  border-color: rgba(0, 0, 0, 0.16);
+  color: #1f1e1b;
+}
+
+html[data-resolved-scheme='light'] .session-link:hover {
+  background: rgba(0, 0, 0, 0.065);
+  border-color: rgba(0, 0, 0, 0.32);
+}
+
+html[data-resolved-scheme='light'] .composer-popup-session .composer-popup-icon {
+  color: #6b675e;
+}
+
+html[data-resolved-scheme='light'] .composer-popup-session-meta {
+  color: var(--text-muted);
+}
