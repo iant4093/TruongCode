@@ -127,21 +127,6 @@ function baseProps(overrides: Partial<SidebarProps> = {}): SidebarProps {
     sessionMenuId: null,
     onOpenSessionMenu: vi.fn(),
     onRetryOverview: vi.fn(),
-    tabs: [
-      {
-        id: 'tab-1',
-        sessionId: 'needs-unread',
-        title: 'Unread thread',
-        active: true,
-        busy: false,
-        unread: false,
-      },
-    ],
-    canReopenTab: false,
-    onSelectTab: vi.fn(),
-    onCloseTab: vi.fn(),
-    onReopenTab: vi.fn(),
-    onDuplicateTab: vi.fn(),
     ...overrides,
   };
 }
@@ -455,7 +440,6 @@ describe('Sidebar — Inbox layout (T66)', () => {
       archivedIds: [],
       runningSessionId: null,
       activeSessionId: null,
-      tabs: [],
     });
     expect(container.querySelector('[data-testid="inbox-caught-up"]')?.textContent).toBe(
       'You’re all caught up.',
@@ -517,10 +501,12 @@ describe('Sidebar — Inbox layout (T66)', () => {
     expect(container.querySelector('.app-sidebar')?.getAttribute('data-layout')).toBe('side');
     expect(container.querySelectorAll('[data-testid="sidebar-project-group"]').length).toBeGreaterThan(0);
     expect(container.querySelector('[data-testid="sidebar-inbox"]')).toBeNull();
-    expect(container.querySelector('.sidebar-tabs')).not.toBeNull();
+    // T73: the sidebar never renders an Open-tabs section (tabs moved to the
+    // compact workbench strip / Top tabs bar).
+    expect(container.querySelector('.sidebar-tabs')).toBeNull();
     act(() => root.unmount());
     root = createRoot(container);
-    render({ layout: 'side', scope: 'all', tabs: [] });
+    render({ layout: 'side', scope: 'all' });
     expect(container.querySelector('.session-section-label')?.textContent).toBe('Session');
   });
 });

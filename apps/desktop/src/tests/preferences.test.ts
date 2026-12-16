@@ -3,6 +3,7 @@
 // toggle helpers used by Settings → Preferences / Appearance / Models.
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ModelDto } from '../contract';
+import { HARD_MAX_OPEN_TABS } from '../lib/tabs';
 import {
   DEFAULT_PREFERENCES,
   FOLLOW_UP_BEHAVIOR_NOTE,
@@ -664,12 +665,26 @@ describe('T22 layout and tabs preferences', () => {
       { id: 'tab:z', sessionId: 'z' },
     ]);
     expect(parsed.activeTabId).toBe('tab:z');
-    // Active must reference an open tab, otherwise null; over-long lists cap at 15.
+    // Active must reference an open tab, otherwise null. T73: persisted lists
+    // cap at the hard ceiling (20) so a legacy 15-tab list survives the upgrade;
+    // the auto-managed soft cap (8) trims LRU tabs on the next open.
     expect(parsePreferences({ openTabs: [{ id: 'tab:a', sessionId: 'a' }], activeTabId: 'tab:missing' }).activeTabId).toBeNull();
-    const many = Array.from({ length: 20 }, (_, i) => ({ id: `tab:s${i}`, sessionId: `s${i}` }));
+    const many = Array.from({ length: 30 }, (_, i) => ({ id: `tab:s${i}`, sessionId: `s${i}` }));
     const capped = parsePreferences({ openTabs: many, activeTabId: 'tab:s0' });
-    expect(capped.openTabs).toHaveLength(15);
+    expect(capped.openTabs).toHaveLength(HARD_MAX_OPEN_TABS);
     expect(capped.activeTabId).toBe('tab:s0');
+    // T73: persisted lastUsedAt recency survives (valid values kept, junk dropped).
+    const recency = parsePreferences({
+      openTabs: [
+        { id: 'tab:a', sessionId: 'a', lastUsedAt: 1234 },
+        { id: 'tab:b', sessionId: 'b', lastUsedAt: 'soon' },
+      ],
+      activeTabId: 'tab:a',
+    });
+    expect(recency.openTabs).toEqual([
+      { id: 'tab:a', sessionId: 'a', lastUsedAt: 1234 },
+      { id: 'tab:b', sessionId: 'b' },
+    ]);
   });
 
   it('round-trips layout, sidebar and duplicate tabs through localStorage', () => {
@@ -679,8 +694,8 @@ describe('T22 layout and tabs preferences', () => {
       interfaceLayout: 'top',
       sidebarVisible: false,
       openTabs: [
-        { id: 'tab:a1', sessionId: 'a1' },
-        { id: 'tab:a1~2', sessionId: 'a1' },
+        { id: 'tab:a1', sessionId: 'a1', lastUsedAt: 111 },
+        { id: 'tab:a1~2', sessionId: 'a1', lastUsedAt: 222 },
         { id: 'tab:b2', sessionId: 'b2' },
       ],
       activeTabId: 'tab:a1~2',

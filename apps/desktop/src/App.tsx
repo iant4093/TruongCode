@@ -172,6 +172,7 @@ import { RenameSessionModal } from './components/RenameSessionModal';
 import { RewindConfirmModal } from './components/RewindConfirmModal';
 import { ReviewPanel } from './components/ReviewPanel';
 import { SearchView } from './components/SearchView';
+import { SessionTabsStrip } from './components/SessionTabsStrip';
 import { SESSION_MENU_ID, SessionMenu } from './components/SessionMenu';
 import { SettingsView } from './components/SettingsView';
 import { SetupView } from './components/SetupView';
@@ -256,14 +257,18 @@ import { stepFindIndex } from './lib/find';
 import { scanTranscriptFind, type FindOverlayRect } from './lib/findDom';
 import {
   MAX_CLOSED_TABS,
+  activateTab,
   closeAllTabs,
   closeOtherTabs,
   closeTabRecord,
   cycleTab,
   duplicateTab as duplicateTabModel,
+  pruneTabs,
   reopenTab as reopenTabModel,
+  runningSessionIdsForTabs,
   syncTabsWithSession,
   tabAt,
+  type AutoTabOptions,
   type OpenTab,
   type TabView,
 } from './lib/tabs';
@@ -5691,20 +5696,32 @@ export function App() {
     return 'New thread';
   }
 
-  /** Ensure the active session has a tab (e.g. reselecting a session right
-   *  after its last tab was closed on Home). */
+  /**
+   * T73: protection context for every auto-managed tab operation — pinned
+   * sessions and every running session (single T56/T64 id and/or the T70
+   * `runningSessionIds` list) are never LRU-evicted.
+   */
+  function tabAutoOptions(cur: AppState = ref.current): AutoTabOptions {
+    return {
+      pinnedSessionIds: cur.sessionUi.pinned,
+      runningSessionIds: runningSessionIdsForTabs(cur.board),
+    };
+  }
+
+  /** T73: ensure the active session has a tab (reselecting an already-active
+   *  session, or after its last tab was closed while the thread stays shown). */
   function ensureTabForSession(sessionId: string) {
     const cur = ref.current;
     const prefs = cur.preferences;
-    const current = prefs.openTabs.find((tab) => tab.id === prefs.activeTabId);
-    if (current?.sessionId === sessionId) return;
-    const existing = prefs.openTabs.find((tab) => tab.sessionId === sessionId);
-    if (existing) {
-      updatePreferences({ activeTabId: existing.id });
-      return;
+    const next = syncTabsWithSession(
+      prefs.openTabs,
+      prefs.activeTabId,
+      sessionId,
+      tabAutoOptions(cur),
+    );
+    if (next.tabs !== prefs.openTabs || next.activeTabId !== prefs.activeTabId) {
+      updatePreferences({ openTabs: next.tabs, activeTabId: next.activeTabId });
     }
-    const next = syncTabsWithSession(prefs.openTabs, prefs.activeTabId, sessionId);
-    updatePreferences({ openTabs: next.tabs, activeTabId: next.activeTabId });
   }
 
   function rememberClosed(records: readonly OpenTab[]) {
@@ -5732,7 +5749,9 @@ export function App() {
       return;
     }
     if (tab.sessionId === cur.board.activeSessionId) {
-      updatePreferences({ activeTabId: tab.id });
+      // T73: activating a tab touches its LRU recency (visible order unchanged).
+      const touched = activateTab(prefs.openTabs, prefs.activeTabId, tab.id);
+      updatePreferences({ openTabs: touched.tabs, activeTabId: touched.activeTabId });
       clearSessionUnread(tab.sessionId);
       update((s) => ({
         ...s,
@@ -5753,8 +5772,10 @@ export function App() {
       return;
     }
     const priorActive = prefs.activeTabId;
-    const priorTabs = prefs.openTabs;
-    updatePreferences({ activeTabId: tab.id });
+    // T73: touching the target tab makes it most-recently-used before the
+    // session switch; the sync effect keeps it active once the board lands.
+    const touched = activateTab(prefs.openTabs, prefs.activeTabId, tab.id);
+    updatePreferences({ openTabs: touched.tabs, activeTabId: touched.activeTabId });
     // T62: an All-projects open can leave a tab for another project's session.
     // `load_session` is workspace-scoped, so cross-project tabs route through
     // `open_session_anywhere` exactly like a sidebar row; tabs in the active
@@ -5786,7 +5807,6 @@ export function App() {
       });
       pushToast('info', 'Session unavailable.');
     }
-    void priorTabs;
   }
 
   /** Close a tab: non-active closes immediately; the active tab selects its
@@ -5839,7 +5859,12 @@ export function App() {
       return;
     }
     update((s) => ({ ...s, closedTabs: s.closedTabs.slice(0, -1) }));
-    const reopened = reopenTabModel(cur.preferences.openTabs, cur.preferences.activeTabId, last);
+    const reopened = reopenTabModel(
+      cur.preferences.openTabs,
+      cur.preferences.activeTabId,
+      last,
+      tabAutoOptions(cur),
+    );
     updatePreferences({ openTabs: reopened.tabs, activeTabId: reopened.activeTabId });
     if (reopened.restored === null) return;
     if (last.sessionId === cur.board.activeSessionId) {
@@ -5868,7 +5893,12 @@ export function App() {
       cur = ref.current;
       if (cur.board.activeSessionId !== tab.sessionId) return;
     }
-    const result = duplicateTabModel(cur.preferences.openTabs, cur.preferences.activeTabId, tabId);
+    const result = duplicateTabModel(
+      cur.preferences.openTabs,
+      cur.preferences.activeTabId,
+      tabId,
+      tabAutoOptions(cur),
+    );
     if (result.duplicated === null) return;
     updatePreferences({ openTabs: result.tabs, activeTabId: result.activeTabId });
     update((s) => ({
@@ -5938,9 +5968,9 @@ export function App() {
     void refreshHomeOverview(true);
   }
 
-  /** T27: right-click tab menu (Top tabs + sidebar Open tabs) using the
-   *  existing T22 helpers. Every row is a real handler; the last row opens the
-   *  existing session actions menu for the tab's session. */
+  /** T27/T73: right-click tab menu (Top tabs + the compact Side tab strip)
+   *  using the T22/T73 helpers. Every row is a real handler; the last row opens
+   *  the existing session actions menu for the tab's session. */
   function openTabContextMenu(tabId: string, anchor: HTMLElement, point?: ContextMenuPoint) {
     const cur = ref.current;
     if (cur.phase !== 'ready' || cur.setupReconfigure || isUpdateInFlight(cur.update.phase)) {
@@ -8433,22 +8463,95 @@ export function App() {
     }
   }, [state.board.busy, update]);
 
-  // T22: keep persisted tabs/active tab in step with the live backend session.
-  // Explicit tab actions set activeTabId first; this effect adds/reuses tabs
-  // for every other route (sidebar, Home, Search, new session, fork, delete).
+  // T73: tabs are auto-managed. Every route that displays a session (sidebar,
+  // Home, Search, palette, new session, fork, import, cross-workspace open,
+  // first-send session adoption, delete fallback) lands in `board.activeSessionId`
+  // and this effect opens/reuses/touches that session's tab — no manual add.
+  // Adopting a session runs the LRU policy with the current pin/running
+  // protection (never closing pinned, running or active tabs). A null session
+  // (Home / new-thread draft) clears the active tab but keeps the open tabs;
+  // T71 lazy drafts never get a tab until the first send creates a session.
+  const tabPinnedKey = state.sessionUi.pinned.join('\u0000');
+  const tabRunningKey = [...runningSessionIdsForTabs(state.board)].sort().join('\u0000');
   useEffect(() => {
     if (state.phase !== 'ready' || state.setupReconfigure) return;
-    const prefs = ref.current.preferences;
-    const activeSessionId = state.board.activeSessionId;
+    const cur = ref.current;
+    // Home / Search / Settings never invent a tab on their own: closing the
+    // last tab lands on Home with the thread still loaded (`activeSessionId`
+    // unchanged), so only the workbench syncs. Re-entering the workbench via
+    // the same session's Home/Search row then opens a fresh tab because `view`
+    // is part of the effect's dependencies.
+    if (cur.view !== 'workbench') return;
+    const prefs = cur.preferences;
+    const activeSessionId = cur.board.activeSessionId;
     if (activeSessionId === null) {
       if (prefs.activeTabId !== null) updatePreferences({ activeTabId: null });
       return;
     }
-    const next = syncTabsWithSession(prefs.openTabs, prefs.activeTabId, activeSessionId);
+    const next = syncTabsWithSession(
+      prefs.openTabs,
+      prefs.activeTabId,
+      activeSessionId,
+      tabAutoOptions(cur),
+    );
     if (next.tabs !== prefs.openTabs || next.activeTabId !== prefs.activeTabId) {
       updatePreferences({ openTabs: next.tabs, activeTabId: next.activeTabId });
     }
-  }, [state.phase, state.setupReconfigure, state.board.activeSessionId]);
+  }, [
+    state.phase,
+    state.setupReconfigure,
+    state.view,
+    state.board.activeSessionId,
+    tabPinnedKey,
+    tabRunningKey,
+  ]);
+
+  // T73: archived sessions auto-close their tabs unless the session is the one
+  // currently displayed (its thread stays on screen until you navigate away)
+  // or a turn is still running in it. These are silent auto-closes: they do not
+  // go on the ⇧⌘T reopen stack; the session stays reachable via Search → Show
+  // archived / Inbox → Archived, and opening it again re-opens a tab.
+  const archivedTabKey = state.sessionUi.archived.join('\u0000');
+  useEffect(() => {
+    if (state.phase !== 'ready' || state.setupReconfigure) return;
+    const cur = ref.current;
+    const archivedIds = new Set(cur.sessionUi.archived);
+    if (archivedIds.size === 0) return;
+    const parents = new Map<string, string | null>();
+    for (const session of [...cur.board.sessions, ...(cur.overview?.sessions ?? [])]) {
+      const parent = session.parent_id ?? null;
+      if (!parents.has(session.id)) parents.set(session.id, parent);
+    }
+    const running = runningSessionIdsForTabs(cur.board);
+    const activeId = cur.board.activeSessionId;
+    const isArchivedTree = (sessionId: string): boolean => {
+      let id: string | null | undefined = sessionId;
+      for (let depth = 0; depth < 32 && typeof id === 'string' && id.length > 0; depth += 1) {
+        if (archivedIds.has(id)) return true;
+        id = parents.get(id) ?? null;
+      }
+      return false;
+    };
+    const prefs = cur.preferences;
+    const { tabs: nextTabs, closed } = pruneTabs(
+      prefs.openTabs,
+      activeId,
+      (sessionId) => sessionId !== activeId && !running.has(sessionId) && isArchivedTree(sessionId),
+    );
+    if (closed.length === 0) return;
+    const activeStillOpen = nextTabs.some((tab) => tab.id === prefs.activeTabId);
+    updatePreferences({
+      openTabs: nextTabs,
+      ...(activeStillOpen ? null : { activeTabId: null }),
+    });
+  }, [
+    state.phase,
+    state.setupReconfigure,
+    state.board.activeSessionId,
+    archivedTabKey,
+    tabRunningKey,
+    state.overview?.sessions,
+  ]);
 
   // --- Derived view state --------------------------------------------------
   const board = state.board;
@@ -8579,8 +8682,10 @@ export function App() {
   const runningTitle = runningSessionLabel(
     runningSessionId === null ? null : sessionTitleForId(runningSessionId),
   );
-  // T22/T56: resolved tab views for the sidebar Open tabs section and the Top
-  // tabs strip. The running session's tab shows the busy dot even when hidden.
+  // T73: resolved tab views for the compact Side tab strip and the Top tabs
+  // strip. T56/T64/T70: any running session's tab shows the busy spinner even
+  // when hidden; pinned sessions carry a pin mark; hidden finishes stay unread.
+  const runningTabIds = runningSessionIdsForTabs(state.board);
   const tabViews: TabView[] = state.preferences.openTabs.map((tab) => {
     const active = tab.id === state.preferences.activeTabId;
     const muted = state.sessionUi.muted.includes(tab.sessionId);
@@ -8589,7 +8694,8 @@ export function App() {
       sessionId: tab.sessionId,
       title: tabTitleFor(tab.sessionId),
       active,
-      busy: runningSessionId !== null && tab.sessionId === runningSessionId,
+      busy: runningTabIds.has(tab.sessionId),
+      pinned: state.sessionUi.pinned.includes(tab.sessionId),
       // T64: a hidden finish marks the session unread; its tab carries the same
       // dot as the sidebar/Home rows so a cross-workspace finished turn stays
       // noticeable even when its workspace is not the displayed one. Muted
@@ -9765,6 +9871,17 @@ export function App() {
     </div>
   );
 
+  // T73: compact auto-managed tab strip for Side tabs only — a slim row at the
+  // top of the workbench, never in the sidebar and never while Inbox is active
+  // (Top tabs keeps its TopTabsBar; Inbox hides tabs entirely). It shows from
+  // the first open tab so the workbench does not jump when a second tab opens.
+  const sideTabStripVisible =
+    !topLayoutActive &&
+    !inboxLayoutActive &&
+    state.phase === 'ready' &&
+    !state.setupReconfigure &&
+    tabViews.length > 0;
+
   const workbenchView = (
     <div
       className={`workspace-body${state.inspectorOpen ? ' with-inspector' : ''}${
@@ -9772,6 +9889,23 @@ export function App() {
       }${state.reviewOpen ? ' with-review' : ''}${state.browserOpen ? ' with-browser' : ''}`}
     >
       <div className="content-viewport workbench-viewport">
+        {sideTabStripVisible && (
+          <SessionTabsStrip
+            hints={shortcuts}
+            ariaShortcuts={shortcutAriaMap}
+            tabs={tabViews}
+            canReopen={state.closedTabs.length > 0}
+            disabled={updateBusy || state.setupReconfigure}
+            onNewTab={() => void handleNewSession()}
+            onSelectTab={(tabId) => void activateTabRecord(tabId)}
+            onCloseTab={(tabId) => void closeTabById(tabId)}
+            onDuplicateTab={duplicateActiveTab}
+            onReopenTab={() => void reopenClosedTab()}
+            onCloseOthers={closeOtherTabsAction}
+            onCloseAll={closeAllTabsAction}
+            onOpenTabMenu={openTabContextMenu}
+          />
+        )}
         <div className={`workbench-shell${emptyThread ? ' is-empty' : ''}`}>
           {board.alerts.length > 0 && (
             <div className="workbench-alerts" role="region" aria-label="Runtime alerts">
@@ -10085,13 +10219,6 @@ export function App() {
             sessionMenuId={state.sessionMenu?.sessionId ?? null}
             onOpenSessionMenu={onOpenSessionMenuStable}
             onRetryOverview={() => void refreshHomeOverview(true)}
-            tabs={tabViews}
-            canReopenTab={state.closedTabs.length > 0}
-            onSelectTab={(tabId) => void activateTabRecord(tabId)}
-            onCloseTab={(tabId) => void closeTabById(tabId)}
-            onReopenTab={() => void reopenClosedTab()}
-            onDuplicateTab={duplicateActiveTab}
-            onOpenTabMenu={openTabContextMenu}
             onProjectContextMenu={openProjectSwitcherContextMenu}
           />
         )}

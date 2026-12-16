@@ -1,15 +1,19 @@
 // T22 OpenCode-style Top tabs layout: a compact top bar (no sidebar) with the
 // TruongCode brand/Home on the left, the horizontal tab strip (titles, active
-// highlight, busy dot on the active tab, close X, middle-click close), a New
-// tab + button, a tab-actions menu (new / reopen / duplicate / close / close
-// others / close all) and Search/Settings shortcuts. Rendered only in the Top
-// tabs interface layout; Side tabs keeps the sidebar and its Open tabs section.
+// highlight, busy dot on the active/background running tab, unread dot, pin
+// mark, close X, middle-click close), a New tab + button, a tab-actions menu
+// (new / reopen / duplicate / close / close others / close all) and
+// Search/Settings shortcuts. Rendered only in the Top tabs interface layout;
+// Side tabs keeps the sidebar (no Open-tabs section, T73) and shows the slim
+// SessionTabsStrip inside the workbench instead. Both strips share the same
+// auto-managed tab model (LRU eviction, protected pinned/running/active tabs).
 import { useEffect, useRef, useState } from 'react';
 import {
   ChevronDown,
   Copy,
   Home,
   MoreHorizontal,
+  Pin,
   Plus,
   RotateCcw,
   Search,
@@ -23,7 +27,7 @@ import {
   type ShortcutHints,
 } from '../lib/view';
 import { BRAND_NAME, brandHomeLabel } from '../lib/brand';
-import type { TabView } from '../lib/tabs';
+import { MAX_OPEN_TABS, tabTitleAttribute, type TabView } from '../lib/tabs';
 import type { ContextMenuPoint } from '../lib/contextMenu';
 import { pointFromElement } from '../lib/fieldEdit';
 
@@ -150,13 +154,15 @@ export function TopTabsBar({
                 role="tab"
                 aria-selected={tab.active}
                 tabIndex={tab.active ? 0 : -1}
-                title={tab.unread ? `${tab.title} · Unread` : tab.title}
+                title={tabTitleAttribute(tab)}
                 data-tab-id={tab.id}
                 data-session-id={tab.sessionId}
+                data-busy={tab.busy ? 'true' : undefined}
                 data-unread={tab.unread ? 'true' : undefined}
+                data-pinned={tab.pinned ? 'true' : undefined}
                 className={`top-tab${tab.active ? ' is-active' : ''}${tab.busy ? ' is-busy' : ''}${
                   tab.unread ? ' is-unread' : ''
-                }`}
+                }${tab.pinned ? ' is-pinned' : ''}`}
                 onClick={() => onSelectTab(tab.id)}
                 onAuxClick={(event) => {
                   if (event.button === 1) {
@@ -195,6 +201,7 @@ export function TopTabsBar({
                     title="Unread"
                   />
                 )}
+                {tab.pinned && <Pin size={10} className="top-tab-pin" aria-hidden="true" />}
                 <span className="top-tab-title">{tab.title}</span>
                 <button
                   type="button"
@@ -289,6 +296,10 @@ export function TopTabsBar({
               >
                 Close all tabs
               </button>
+              <div className="tabs-menu-note">
+                Auto-managed: up to {MAX_OPEN_TABS} tabs, least-recently-used tabs close first.
+                Pinned, running and active tabs stay open.
+              </div>
             </div>
           )}
         </div>

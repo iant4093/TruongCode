@@ -1,0 +1,384 @@
+// @vitest-environment jsdom
+// T73 DOM tests: the compact auto-managed Side-layout tab strip
+// (SessionTabsStrip) — titles/active/busy/unread/pinned marks, select/close/
+// middle-click/keyboard/context-menu callbacks, New tab, Tab actions menu
+// (disabled states, policy note, Escape/outside close), overflow scroller —
+// plus the Top tabs bar sharing the same marks and policy note.
+import { act, createElement, type ComponentProps } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { SessionTabsStrip } from '../components/SessionTabsStrip';
+import { TopTabsBar } from '../components/TopTabsBar';
+import type { TabView } from '../lib/tabs';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+type StripProps = ComponentProps<typeof SessionTabsStrip>;
+type TopProps = ComponentProps<typeof TopTabsBar>;
+
+const TABS: TabView[] = [
+  { id: 'tab:a', sessionId: 'a', title: 'Review the CI workflow', active: false, busy: false },
+  {
+    id: 'tab:b',
+    sessionId: 'b',
+    title: 'Harden the AgentRunner shutdown',
+    active: true,
+    busy: false,
+  },
+  {
+    id: 'tab:c',
+    sessionId: 'c',
+    title: 'Map the permission engine',
+    active: false,
+    busy: true,
+    pinned: true,
+    unread: true,
+  },
+  {
+    id: 'tab:d',
+    sessionId: 'd',
+    title: 'Draft the release checklist',
+    active: false,
+    busy: false,
+    pinned: true,
+    unread: true,
+  },
+];
+
+let container: HTMLDivElement;
+let root: Root;
+
+beforeEach(() => {
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  container.remove();
+  vi.restoreAllMocks();
+});
+
+function stripProps(overrides: Partial<StripProps> = {}): StripProps {
+  return {
+    tabs: TABS,
+    canReopen: true,
+    disabled: false,
+    onNewTab: vi.fn(),
+    onSelectTab: vi.fn(),
+    onCloseTab: vi.fn(),
+    onDuplicateTab: vi.fn(),
+    onReopenTab: vi.fn(),
+    onCloseOthers: vi.fn(),
+    onCloseAll: vi.fn(),
+    onOpenTabMenu: vi.fn(),
+    ...overrides,
+  };
+}
+
+function renderStrip(overrides: Partial<StripProps> = {}) {
+  const props = stripProps(overrides);
+  act(() => {
+    root.render(createElement(SessionTabsStrip, props));
+  });
+  return props;
+}
+
+const tabEls = () =>
+  Array.from(container.querySelectorAll<HTMLElement>('.session-tab'));
+const tabById = (id: string) =>
+  container.querySelector<HTMLElement>(`.session-tab[data-tab-id="${id}"]`);
+const menuTrigger = () =>
+  container.querySelector<HTMLButtonElement>('.session-tabs-menu-trigger')!;
+const menuItem = (label: string) =>
+  Array.from(container.querySelectorAll<HTMLButtonElement>('.session-tabs-menu-item')).find(
+    (button) => button.textContent?.trim() === label,
+  );
+
+describe('SessionTabsStrip — compact Side-layout tab strip (T73)', () => {
+  it('renders nothing with zero open tabs (the new-thread stage stays clean)', () => {
+    renderStrip({ tabs: [] });
+    expect(container.querySelector('[data-testid="session-tabs-strip"]')).toBeNull();
+    expect(container.querySelector('[role="tablist"]')).toBeNull();
+  });
+
+  it('renders a slim tablist with titles, active highlight, running spinner, unread dot and pin mark', () => {
+    renderStrip();
+    const strip = container.querySelector<HTMLElement>('[data-testid="session-tabs-strip"]');
+    expect(strip).not.toBeNull();
+    expect(strip?.getAttribute('aria-label')).toBe('Open tabs');
+    expect(container.querySelector('.session-tabs-scroll')?.getAttribute('role')).toBe('tablist');
+    expect(tabEls()).toHaveLength(4);
+    expect(tabEls().map((tab) => tab.querySelector('.session-tab-title')?.textContent)).toEqual([
+      'Review the CI workflow',
+      'Harden the AgentRunner shutdown',
+      'Map the permission engine',
+      'Draft the release checklist',
+    ]);
+    // Active highlight/aria + roving tabindex.
+    const active = tabById('tab:b')!;
+    expect(active.classList.contains('is-active')).toBe(true);
+    expect(active.getAttribute('aria-selected')).toBe('true');
+    expect(active.getAttribute('tabindex')).toBe('0');
+    expect(tabById('tab:a')!.getAttribute('aria-selected')).toBe('false');
+    expect(tabById('tab:a')!.getAttribute('tabindex')).toBe('-1');
+    // Running tab: spinner (not the unread dot), pinned mark; title marks.
+    const busy = tabById('tab:c')!;
+    expect(busy.querySelector('.session-tab-busy')?.getAttribute('aria-label')).toBe('Turn running');
+    expect(busy.getAttribute('data-busy')).toBe('true');
+    expect(busy.getAttribute('data-pinned')).toBe('true');
+    expect(busy.getAttribute('title')).toBe(
+      'Map the permission engine · Turn running · Pinned · Unread',
+    );
+    expect(busy.querySelector('[data-testid="tab-unread-c"]')).toBeNull();
+    expect(busy.querySelector('.session-tab-pin')).not.toBeNull();
+    // Idle pinned + unread tab: unread dot data-testid and pin mark.
+    const unread = tabById('tab:d')!;
+    expect(unread.querySelector('[data-testid="tab-unread-d"]')).not.toBeNull();
+    expect(unread.getAttribute('data-unread')).toBe('true');
+    expect(unread.querySelector('.session-tab-pin')).not.toBeNull();
+    // Idle, unpinned, read tab: no dots/pins.
+    const plain = tabById('tab:a')!;
+    expect(plain.querySelector('.session-tab-busy')).toBeNull();
+    expect(plain.querySelector('.tab-unread-dot')).toBeNull();
+    expect(plain.querySelector('.session-tab-pin')).toBeNull();
+    expect(plain.getAttribute('title')).toBe('Review the CI workflow');
+    // Every tab has a real close × button.
+    expect(tabEls().map((tab) => tab.querySelector('.session-tab-close')?.getAttribute('aria-label'))).toEqual([
+      'Close Review the CI workflow',
+      'Close Harden the AgentRunner shutdown',
+      'Close Map the permission engine',
+      'Close Draft the release checklist',
+    ]);
+  });
+
+  it('selects, closes (× and middle-click), and opens the tab context menu (pointer + keyboard)', () => {
+    const props = renderStrip();
+    // Click selects.
+    act(() => {
+      tabById('tab:a')!.click();
+    });
+    expect(props.onSelectTab).toHaveBeenCalledWith('tab:a');
+    // × closes without also selecting the tab.
+    act(() => {
+      tabById('tab:a')!.querySelector<HTMLButtonElement>('.session-tab-close')!.click();
+    });
+    expect(props.onCloseTab).toHaveBeenCalledWith('tab:a');
+    expect(props.onSelectTab).toHaveBeenCalledTimes(1);
+    // Middle-click closes.
+    act(() => {
+      tabById('tab:b')!.dispatchEvent(new MouseEvent('auxclick', { bubbles: true, button: 1 }));
+    });
+    expect(props.onCloseTab).toHaveBeenCalledWith('tab:b');
+    // Enter / Space select (roving tab keyboard activation).
+    act(() => {
+      tabById('tab:b')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      tabById('tab:b')!.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+    });
+    expect(props.onSelectTab).toHaveBeenCalledTimes(3);
+    // Right-click opens the App-owned context menu at the pointer.
+    act(() => {
+      tabById('tab:c')!.dispatchEvent(
+        new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 42, clientY: 64 }),
+      );
+    });
+    expect(props.onOpenTabMenu).toHaveBeenCalledTimes(1);
+    const [tabId, anchor, point] = (props.onOpenTabMenu as ReturnType<typeof vi.fn>).mock.calls[0]!;
+    expect(tabId).toBe('tab:c');
+    expect((anchor as HTMLElement).getAttribute('data-tab-id')).toBe('tab:c');
+    expect(point).toEqual({ x: 42, y: 64 });
+    // Keyboard context-menu key and Shift+F10 open the same menu.
+    act(() => {
+      tabById('tab:a')!.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'ContextMenu', bubbles: true }),
+      );
+      tabById('tab:a')!.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'F10', shiftKey: true, bubbles: true }),
+      );
+    });
+    expect(props.onOpenTabMenu).toHaveBeenCalledTimes(3);
+  });
+
+  it('New tab and the Tab actions menu call real handlers, with disabled states and the policy note', () => {
+    let props = renderStrip();
+    const add = container.querySelector<HTMLButtonElement>('.session-tabs-add')!;
+    expect(add.getAttribute('aria-label')).toBe('New tab');
+    act(() => {
+      add.click();
+    });
+    expect(props.onNewTab).toHaveBeenCalledTimes(1);
+
+    // With 4 tabs + reopen available: everything is enabled.
+    act(() => {
+      menuTrigger().click();
+    });
+    expect(menuTrigger().getAttribute('aria-expanded')).toBe('true');
+    expect(container.querySelector('.session-tabs-menu')?.getAttribute('role')).toBe('menu');
+    expect(
+      Array.from(container.querySelectorAll('.session-tabs-menu-item')).map((item) =>
+        item.textContent?.trim(),
+      ),
+    ).toEqual([
+      'New tab',
+      'Reopen closed tab',
+      'Duplicate tab',
+      'Close tab',
+      'Close others',
+      'Close all tabs',
+    ]);
+    expect(menuItem('Reopen closed tab')?.disabled).toBe(false);
+    expect(menuItem('Close others')?.disabled).toBe(false);
+    const note = container.querySelector('.session-tabs-menu .tabs-menu-note');
+    expect(note?.textContent).toContain('up to 8 tabs');
+    expect(note?.textContent).toContain('least-recently-used tabs close first');
+    expect(note?.textContent).toContain('Pinned, running and active tabs stay open');
+
+    // Each item fires its handler and closes the menu.
+    act(() => {
+      menuItem('Reopen closed tab')!.click();
+    });
+    expect(props.onReopenTab).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('.session-tabs-menu')).toBeNull();
+    act(() => menuTrigger().click());
+    act(() => menuItem('Duplicate tab')!.click());
+    expect(props.onDuplicateTab).toHaveBeenCalledTimes(1);
+    act(() => menuTrigger().click());
+    act(() => menuItem('Close tab')!.click());
+    expect(props.onCloseTab).toHaveBeenCalledWith('tab:b');
+    act(() => menuTrigger().click());
+    act(() => menuItem('Close others')!.click());
+    expect(props.onCloseOthers).toHaveBeenCalledTimes(1);
+    act(() => menuTrigger().click());
+    act(() => menuItem('Close all tabs')!.click());
+    expect(props.onCloseAll).toHaveBeenCalledTimes(1);
+    act(() => menuTrigger().click());
+    act(() => menuItem('New tab')!.click());
+    expect(props.onNewTab).toHaveBeenCalledTimes(2);
+    expect(container.querySelector('.session-tabs-menu')).toBeNull();
+
+    // Single tab, nothing to reopen: Reopen + Close others are disabled.
+    act(() => root.unmount());
+    root = createRoot(container);
+    props = renderStrip({
+      tabs: [{ id: 'tab:only', sessionId: 'only', title: 'Only thread', active: true, busy: false }],
+      canReopen: false,
+    });
+    act(() => menuTrigger().click());
+    expect(menuItem('Reopen closed tab')?.disabled).toBe(true);
+    expect(menuItem('Duplicate tab')?.disabled).toBe(false);
+    expect(menuItem('Close tab')?.disabled).toBe(false);
+    expect(menuItem('Close others')?.disabled).toBe(true);
+    expect(menuItem('Close all tabs')?.disabled).toBe(false);
+    void props;
+  });
+
+  it('closes the Tab actions menu on Escape and on outside pointer-down', () => {
+    renderStrip();
+    act(() => menuTrigger().click());
+    expect(container.querySelector('.session-tabs-menu')).not.toBeNull();
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(container.querySelector('.session-tabs-menu')).toBeNull();
+    act(() => menuTrigger().click());
+    expect(container.querySelector('.session-tabs-menu')).not.toBeNull();
+    act(() => {
+      document.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+    });
+    expect(container.querySelector('.session-tabs-menu')).toBeNull();
+  });
+
+  it('keeps the strip a single horizontal scroller for many tabs (overflow at 940px)', () => {
+    const many: TabView[] = Array.from({ length: 12 }, (_, i) => ({
+      id: `tab:s${i}`,
+      sessionId: `s${i}`,
+      title: `Very long session title number ${i + 1} that must ellipsize`,
+      active: i === 11,
+      busy: false,
+    }));
+    renderStrip({ tabs: many });
+    expect(tabEls()).toHaveLength(12);
+    const scroller = container.querySelector<HTMLElement>('.session-tabs-scroll')!;
+    expect(scroller.contains(tabById('tab:s11'))).toBe(true);
+    // + New tab and the actions trigger stay outside the scroll area.
+    expect(scroller.contains(container.querySelector('.session-tabs-add'))).toBe(false);
+    expect(scroller.contains(container.querySelector('.session-tabs-actions'))).toBe(false);
+    // Disabled locks New tab and the actions trigger.
+    act(() => root.unmount());
+    root = createRoot(container);
+    renderStrip({
+      disabled: true,
+      tabs: [
+        { id: 'tab:only', sessionId: 'only', title: 'Only thread', active: true, busy: false },
+      ],
+    });
+    expect(container.querySelector<HTMLButtonElement>('.session-tabs-add')!.disabled).toBe(true);
+    expect(container.querySelector<HTMLButtonElement>('.session-tabs-menu-trigger')!.disabled).toBe(true);
+  });
+});
+
+function topProps(overrides: Partial<TopProps> = {}): TopProps {
+  return {
+    tabs: TABS,
+    view: 'workbench',
+    nativeTitlebar: false,
+    canReopen: true,
+    disabled: false,
+    onHome: vi.fn(),
+    onSearch: vi.fn(),
+    onSettings: vi.fn(),
+    onNewTab: vi.fn(),
+    onSelectTab: vi.fn(),
+    onCloseTab: vi.fn(),
+    onDuplicateTab: vi.fn(),
+    onReopenTab: vi.fn(),
+    onCloseOthers: vi.fn(),
+    onCloseAll: vi.fn(),
+    onOpenTabMenu: vi.fn(),
+    ...overrides,
+  };
+}
+
+describe('TopTabsBar — shared auto-managed marks + policy note (T73)', () => {
+  it('renders busy/unread/pinned marks with marked titles and the policy note in Tab actions', () => {
+    const props = topProps();
+    act(() => {
+      root.render(createElement(TopTabsBar, props));
+    });
+    const busy = container.querySelector<HTMLElement>('.top-tab[data-tab-id="tab:c"]')!;
+    expect(busy.getAttribute('data-busy')).toBe('true');
+    expect(busy.getAttribute('data-pinned')).toBe('true');
+    expect(busy.getAttribute('title')).toBe(
+      'Map the permission engine · Turn running · Pinned · Unread',
+    );
+    expect(busy.querySelector('.top-tab-busy')).not.toBeNull();
+    expect(busy.querySelector('.top-tab-pin')).not.toBeNull();
+    const unread = container.querySelector<HTMLElement>('.top-tab[data-tab-id="tab:d"]')!;
+    expect(unread.querySelector('[data-testid="tab-unread-d"]')).not.toBeNull();
+    expect(unread.querySelector('.top-tab-pin')).not.toBeNull();
+    expect(unread.getAttribute('data-unread')).toBe('true');
+    const active = container.querySelector<HTMLElement>('.top-tab[data-tab-id="tab:b"]')!;
+    expect(active.classList.contains('is-active')).toBe(true);
+
+    // Tab actions menu: real handlers + the shared auto-management note.
+    act(() => {
+      container.querySelector<HTMLButtonElement>('.top-tabs-menu-trigger')!.click();
+    });
+    const note = container.querySelector('.top-tabs-menu .tabs-menu-note');
+    expect(note?.textContent).toContain('up to 8 tabs');
+    expect(note?.textContent).toContain('Pinned, running and active tabs stay open');
+    const items = Array.from(container.querySelectorAll<HTMLButtonElement>('.top-tabs-menu-item'));
+    expect(items.map((item) => item.textContent?.trim())).toEqual([
+      'New tab',
+      'Reopen closed tab',
+      'Duplicate tab',
+      'Close tab',
+      'Close others',
+      'Close all tabs',
+    ]);
+    act(() => items[0]!.click());
+    expect(props.onNewTab).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('.top-tabs-menu')).toBeNull();
+  });
+});

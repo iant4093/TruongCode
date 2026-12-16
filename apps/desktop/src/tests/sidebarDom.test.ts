@@ -114,12 +114,6 @@ function baseProps(overrides: Partial<SidebarProps> = {}): SidebarProps {
     sessionMenuId: null,
     onOpenSessionMenu: vi.fn(),
     onRetryOverview: vi.fn(),
-    tabs: [],
-    canReopenTab: false,
-    onSelectTab: vi.fn(),
-    onCloseTab: vi.fn(),
-    onReopenTab: vi.fn(),
-    onDuplicateTab: vi.fn(),
     ...overrides,
   };
 }
@@ -433,12 +427,7 @@ describe('Sidebar — current-project scope (T62)', () => {
   });
 
   it('opens the project switcher, Home, Search, New session and Settings callbacks', () => {
-    const props = render({
-      scope: 'current',
-      tabs: [
-        { id: 'tab:a-1', sessionId: 'a-1', title: 'Aurora one', active: true, busy: false },
-      ],
-    });
+    const props = render({ scope: 'current' });
     const byLabel = (label: string) =>
       container.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`);
     act(() => {
@@ -453,5 +442,21 @@ describe('Sidebar — current-project scope (T62)', () => {
     });
     expect(props.onOpenSettings).toHaveBeenCalledTimes(1);
     expect(props.onNewSession).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('Sidebar — no Open-tabs section (T73)', () => {
+  it('never renders an Open tabs section in the sidebar (tabs live in the workbench strip / Top tabs)', () => {
+    render({ scope: 'all', activeSessionId: 'a-1' });
+    expect(container.querySelector('.sidebar-tabs')).toBeNull();
+    expect(container.querySelector('.sidebar-tabs-list')).toBeNull();
+    expect(container.querySelector('.sidebar-tab-row')).toBeNull();
+    expect(container.querySelector('[aria-label="Open tabs"]')).toBeNull();
+    // The session list is the first thing after the primary nav — no tab list
+    // pushing sessions down.
+    const sidebar = container.querySelector('.app-sidebar');
+    expect(sidebar?.textContent).not.toContain('Open tabs');
+    // Sessions still render normally.
+    expect(container.querySelectorAll('.session-row').length).toBeGreaterThan(0);
   });
 });
