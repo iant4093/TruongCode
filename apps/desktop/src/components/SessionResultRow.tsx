@@ -63,6 +63,7 @@ export function SessionResultRow({
   pinned = false,
   unread = false,
   muted = false,
+  running = false,
   hidden = false,
   search,
   onOpen,
@@ -79,6 +80,8 @@ export function SessionResultRow({
   unread?: boolean;
   /** T31: muted marker (BellOff). */
   muted?: boolean;
+  /** T56: this session's turn is running (maybe in the background). */
+  running?: boolean;
   /** T31: hidden badge + Unhide button (Search "Show hidden" rows). */
   hidden?: boolean;
   /** T24 full-text hit: match count + snippets rendered under the title line. */
@@ -101,7 +104,7 @@ export function SessionResultRow({
     <div
       className={`session-result-wrap${archived ? ' is-archived' : ''}${
         hidden ? ' is-hidden' : ''
-      }${unread ? ' is-unread' : ''}${muted ? ' is-muted' : ''}${
+      }${unread ? ' is-unread' : ''}${muted ? ' is-muted' : ''}${running ? ' is-running' : ''}${
         hasSnippets ? ' has-snippets' : ''
       }`}
       onContextMenu={
@@ -121,12 +124,13 @@ export function SessionResultRow({
         type="button"
         className={`session-result-row${archived ? ' is-archived' : ''}${
           hidden ? ' is-hidden' : ''
-        }${unread ? ' is-unread' : ''}${muted ? ' is-muted' : ''}${
+        }${unread ? ' is-unread' : ''}${muted ? ' is-muted' : ''}${running ? ' is-running' : ''}${
           hasSnippets ? ' has-search' : ''
         }`}
         data-unread={unread ? 'true' : undefined}
         data-muted={muted ? 'true' : undefined}
         data-hidden={hidden ? 'true' : undefined}
+        data-running={running ? 'true' : undefined}
         onClick={() => onOpen(session.id)}
         onKeyDown={(event) => {
           if (
@@ -143,12 +147,12 @@ export function SessionResultRow({
           archived ? ' · Archived' : ''
         }${hidden ? ' · Hidden' : ''}${unread ? ' · Unread' : ''}${
           muted ? ' · Muted' : ''
-        }${search ? ` · ${matchLabel}` : ''}`}
+        }${running ? ' · Running' : ''}${search ? ` · ${matchLabel}` : ''}`}
         aria-label={`${title} — ${meta}${archived ? ' — Archived' : ''}${
           hidden ? ' — Hidden' : ''
         }${unread ? ' — Unread' : ''}${muted ? ' — Muted' : ''}${
-          search ? ` — ${matchLabel}` : ''
-        }`}
+          running ? ' — Running' : ''
+        }${search ? ` — ${matchLabel}` : ''}`}
       >
         <span className="session-result-icon" aria-hidden="true">
           {loading ? (
@@ -163,6 +167,16 @@ export function SessionResultRow({
         </span>
         <span className="session-result-content">
           <span className="session-result-line">
+            {running && (
+              <span
+                className="session-result-running"
+                data-testid={`session-result-running-${session.id}`}
+                title="Turn running"
+              >
+                <Loader2 size={12} className="spin" aria-hidden="true" />
+                <span className="sr-only">Running</span>
+              </span>
+            )}
             {unread && (
               <span
                 className="session-result-unread-dot"

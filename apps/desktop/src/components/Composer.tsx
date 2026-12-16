@@ -150,6 +150,8 @@ function ComposerImpl({
   statusText,
   canSend,
   locked,
+  lockedPlaceholder,
+  lockedStatus,
   focusSignal,
   commands,
   files,
@@ -212,6 +214,14 @@ function ComposerImpl({
   statusText: string;
   canSend: boolean;
   locked: boolean;
+  /**
+   * T56: placeholder while the composer is locked (for example while another
+   * session's turn is running in the background). Falls back to the normal
+   * idle/busy placeholder.
+   */
+  lockedPlaceholder?: string;
+  /** T56: status text shown in the footer while locked. */
+  lockedStatus?: string;
   focusSignal: number;
   /** Active agent mode; `explore` (subagent) is read-only and shows no toggle. */
   mode: AgentMode;
@@ -374,19 +384,22 @@ function ComposerImpl({
   const quoteWaitingForPrompt = hasQuotes && value.trim().length === 0;
   // T55: the busy Enter behavior follows the Follow-up behavior preference.
   const steerBehavior = followUpBehavior !== 'queue';
-  const placeholder = busy
-    ? images.length > 0
-      ? (steerBehavior ? IMAGE_ERRORS.steer : IMAGE_ERRORS.busy).replace(/\.$/, '…')
-      : quoteWaitingForPrompt
-        ? steerBehavior
-          ? COMPOSER_QUOTE_STEER_PLACEHOLDER
-          : COMPOSER_QUOTE_QUEUE_PLACEHOLDER
-        : steerBehavior
-          ? COMPOSER_STEER_PLACEHOLDER
-          : COMPOSER_QUEUE_PLACEHOLDER
-    : quoteWaitingForPrompt
-      ? COMPOSER_QUOTE_PLACEHOLDER
-      : COMPOSER_PLACEHOLDER;
+  const placeholder =
+    locked && lockedPlaceholder !== undefined
+      ? lockedPlaceholder
+      : busy
+        ? images.length > 0
+          ? (steerBehavior ? IMAGE_ERRORS.steer : IMAGE_ERRORS.busy).replace(/\.$/, '…')
+          : quoteWaitingForPrompt
+            ? steerBehavior
+              ? COMPOSER_QUOTE_STEER_PLACEHOLDER
+              : COMPOSER_QUOTE_QUEUE_PLACEHOLDER
+            : steerBehavior
+              ? COMPOSER_STEER_PLACEHOLDER
+              : COMPOSER_QUEUE_PLACEHOLDER
+        : quoteWaitingForPrompt
+          ? COMPOSER_QUOTE_PLACEHOLDER
+          : COMPOSER_PLACEHOLDER;
   const queueFull = queuedCount >= MAX_QUEUE_ITEMS;
 
   // Close the compact agent menu on outside interaction; closing the pref
@@ -1655,7 +1668,7 @@ function ComposerImpl({
                   {statusText || 'Working…'}
                 </>
               ) : (
-                'Refreshing workspace state…'
+                lockedStatus ?? 'Refreshing workspace state…'
               )}
             </span>
           )}

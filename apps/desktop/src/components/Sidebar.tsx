@@ -61,6 +61,7 @@ function SidebarImpl({
   unreadIds,
   mutedIds,
   activeSessionId,
+  runningSessionId = null,
   workspacePath,
   pendingSessionId,
   resyncing,
@@ -98,6 +99,12 @@ function SidebarImpl({
   /** T31: muted session ids (subtle BellOff marker in the row). */
   mutedIds: readonly string[];
   activeSessionId: string | null;
+  /**
+   * T56: session whose turn is currently running (may be a different session
+   * than the active/displayed one). Its row shows a spinner and stays
+   * selectable to return to the live turn.
+   */
+  runningSessionId?: string | null;
   workspacePath: string;
   pendingSessionId: string | null;
   resyncing: boolean;
@@ -356,6 +363,7 @@ function SidebarImpl({
               const pinned = !row.isChild && pinnedIds.includes(row.session.id);
               const muted = mutedIds.includes(row.session.id);
               const unread = !row.isChild && unreadIds.includes(row.session.id) && !muted;
+              const running = row.session.id === runningSessionId;
               return (
                 <div
                   key={row.session.id}
@@ -378,13 +386,16 @@ function SidebarImpl({
                       row.isChild ? ' is-child' : ''
                     }${loading ? ' is-loading' : ''}${unread ? ' is-unread' : ''}${
                       muted ? ' is-muted' : ''
-                    }`}
+                    }${running ? ' is-running' : ''}`}
                     aria-current={active ? 'true' : undefined}
                     data-unread={unread ? 'true' : undefined}
                     data-muted={muted ? 'true' : undefined}
+                    data-running={running ? 'true' : undefined}
                     title={`${title}${pinned ? ' · Pinned' : ''}${unread ? ' · Unread' : ''}${
                       muted ? ' · Muted' : ''
-                    } — ${loading ? 'Opening…' : sessionMeta(row.session)}`}
+                    }${running ? ' · Running' : ''} — ${
+                      loading ? 'Opening…' : sessionMeta(row.session)
+                    }`}
                     disabled={!ready || pending || locked}
                     onClick={() => onSelectSession(row.session.id)}
                     onKeyDown={(event) => {
@@ -407,6 +418,16 @@ function SidebarImpl({
                         <MessageSquare size={14} />
                       )}
                     </span>
+                    {running && !loading && (
+                      <span
+                        className="session-row-running"
+                        data-testid={`session-running-${row.session.id}`}
+                        title="Turn running"
+                      >
+                        <Loader2 size={12} className="spin" aria-hidden="true" />
+                        <span className="sr-only">Running</span>
+                      </span>
+                    )}
                     {unread && (
                       <span
                         className="session-row-unread-dot"
