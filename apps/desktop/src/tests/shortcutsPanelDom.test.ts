@@ -112,7 +112,7 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     return patch.keymapOverrides;
   }
 
-  it('renders six groups, 25 editable rows and 14 fixed rows; fixed rows have no edit controls', () => {
+  it('renders six groups, 27 editable rows and 14 fixed rows; fixed rows have no edit controls', () => {
     renderPanel();
     expect(Array.from(container.querySelectorAll('.shortcut-group-title')).map((el) => el.textContent?.trim())).toEqual([
       'General',
@@ -124,7 +124,7 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     ]);
     const editable = container.querySelectorAll('.shortcut-edit-row');
     const fixed = container.querySelectorAll('.shortcut-fixed-row');
-    expect(editable).toHaveLength(25);
+    expect(editable).toHaveLength(27);
     expect(fixed).toHaveLength(14);
     // Default palette row shows the current keycaps (⌘K + ⇧⌘P) and the action buttons.
     const palette = row('commandPalette');
@@ -135,6 +135,14 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     expect(palette.querySelector('[data-shortcut-add="commandPalette"]')).not.toBeNull();
     expect(palette.querySelector('[data-shortcut-unbind="commandPalette"]')).not.toBeNull();
     expect(palette.querySelector('[data-shortcut-reset="commandPalette"]')).toBeNull();
+    // T66: the two unseen-navigation actions are editable rows in Sessions.
+    const previousUnseen = row('previousUnseen');
+    expect(previousUnseen.textContent).toContain('Previous unread session');
+    expect(previousUnseen.textContent).toContain('⌥⇧↑');
+    expect(previousUnseen.querySelector('[data-shortcut-edit="previousUnseen"]')).not.toBeNull();
+    const nextUnseen = row('nextUnseen');
+    expect(nextUnseen.textContent).toContain('Next unread session');
+    expect(nextUnseen.textContent).toContain('⌥⇧↓');
     // No Reset buttons and no Custom badges at defaults; count is "All defaults".
     expect(container.querySelectorAll('[data-shortcut-reset]')).toHaveLength(0);
     expect(container.querySelectorAll('.shortcut-edit-row .badge')).toHaveLength(0);

@@ -1,0 +1,521 @@
+// T66 Inbox layout — pure model for OpenCode's `TabLayout::Inbox` sidebar.
+//
+// The Inbox lists top-level threads from every visible project, sorted by what
+// needs the user, into the OpenCode order used by this build:
+//
+//   Drafts → Needs attention → Working → Pinned → Recent → Archived
+//
+// Each session appears in **one** group only (the first one it qualifies for),
+// so the sections are a strict priority partition of the visible sessions:
+//
+//  * Drafts          saved composer draft for a session (or the bare new-thread
+//                    draft while no session is open), capped at 8;
+//  * Needs attention waiting on a permission/question (current board or the
+//                    running turn) or unread (T20); muted suppresses the unread
+//                    dot/mark, so muted threads only appear here while waiting;
+//  * Working         the single running turn (T56/T64) when it is not already
+//                    waiting/unread/drafted;
+//  * Pinned          pinned, non-archived threads in pin order;
+//  * Recent          every remaining non-archived thread, newest first (Show
+//                    more reveals all; the group is never truncated here);
+//  * Archived        archived threads (waiting archived threads stay in Needs
+//                    attention first, like OpenCode); capped at 50.
+//
+// Children (subagent sessions) are excluded: the Inbox lists top-level
+// threads only, mirroring the overview. Hidden and pending-deleted threads are
+// excluded everywhere; the open hidden thread stays visible (T20/T31 rule)
+// until it is switched away.
+//
+// The overview is the host's bounded `get_home_overview` list (≤200 recent
+// top-level sessions across projects); the active workspace's full board list
+// is merged first so its rows (including archived ones) are authoritative.
+//
+// Unseen navigation ("previous/next unread session"): the `unseen` list is the
+// unread ∪ waiting sessions in their Inbox display order (draft-bearing and
+// archived-waiting sessions included, even though Drafts/Needs dedupe hides
+// them from the Needs section). `cycleUnseenId` wraps in both directions and
+// returns the first (next) / last (previous) target when the current session is
+// not itself unseen.
+//
+// No React/DOM/Tauri here so grouping, ordering, caps and cycling stay unit
+// testable.
+
+import type { HomeOverview, ProjectDto, SessionDto } from '../contract';
+import { rootSessionIdFor } from './accessMode';
+import { homeSessionToDto } from './home';
+import { normalizeProjectPath } from './projects';
+import { workspaceBasename } from './view';
+
+/** Recent shows this many rows before `Show more` (OpenCode `RECENT_LIMIT` is 10). */
+export const INBOX_RECENT_LIMIT = 8;
+/** Drafts lists at most this many saved drafts (the store itself caps at 20). */
+export const INBOX_DRAFT_LIMIT = 8;
+/** Archived lists at most this many threads (OpenCode `ARCHIVED_LIMIT`). */
+export const INBOX_ARCHIVED_LIMIT = 50;
+/** Longest draft preview snippet shown on a Draft card. */
+export const INBOX_DRAFT_SNIPPET_LENGTH = 72;
+
+/** Which section a row is rendered under. */
+export type InboxSectionId = 'drafts' | 'needs' | 'working' | 'pinned' | 'recent' | 'archived';
+
+/** What a session is waiting on, when anything is observable. */
+export type InboxWaitingKind = 'approval' | 'question';
+
+/** A root session id that is currently waiting on the user. */
+export interface InboxWaitingSignal {
+  /** Root (top-level) session id; callers attribute subagent children to it. */
+  sessionId: string;
+  kind: InboxWaitingKind;
+}
+
+/** One raw waiting session id as reported by the permission/question queues. */
+export interface InboxWaitingSource {
+  /** Session that asked (`PendingQuestion.session_id` / `PermissionRequest.session_id`). */
+  sessionId: string;
+  kind: InboxWaitingKind;
+}
+
+/**
+ * Attribute raw permission/question session ids to root Inbox threads.
+ *
+ *  * A subagent child (in the active board list) resolves to its root chat via
+ *    the existing `rootSessionIdFor` parent walk.
+ *  * An id that is not in the displayed board belongs to the single running
+ *    turn's subtree (T64: the running turn can live in another workspace while
+ *    another session/workspace is displayed) → the running session root.
+ *  * Approval wins over a question when both target the same root (OpenCode's
+ *    permission → form → busy precedence).
+ *
+ * Only the current window's displayed board and running turn are observable;
+ * other workspaces' pending requests are never invented.
+ */
+export function resolveInboxWaitingSignals(input: {
+  /** Displayed board sessions (children included). */
+  sessions: readonly Pick<SessionDto, 'id' | 'parent_id'>[];
+  /** The T56/T64 running turn's session id, or null when idle. */
+  runningSessionId?: string | null;
+  /** Raw waiting ids from the permission queue then the question queue. */
+  sources: readonly InboxWaitingSource[];
+}): InboxWaitingSignal[] {
+  const running = input.runningSessionId ?? null;
+  const known = new Set(input.sessions.map((session) => session.id));
+  const kinds = new Map<string, InboxWaitingKind>();
+  for (const source of input.sources) {
+    let root = rootSessionIdFor(input.sessions, source.sessionId);
+    if (root === source.sessionId && !known.has(source.sessionId) && running !== null) {
+      root = running;
+    }
+    if (source.kind === 'approval' || !kinds.has(root)) kinds.set(root, source.kind);
+  }
+  return [...kinds.entries()].map(([sessionId, kind]) => ({ sessionId, kind }));
+}
+
+/** One top-level thread as the Inbox sees it. */
+export interface InboxSessionRow {
+  session: SessionDto;
+  /** Normalized workspace path of the row's project. */
+  workspacePath: string;
+  /** Project display name (host name, else the path's basename). */
+  projectName: string;
+  updatedAt: number;
+  /** T20 pin, before archiving (pinned archived threads are not pinned here). */
+  pinned: boolean;
+  archived: boolean;
+  /** True when the unread dot shows: marked unread and not muted. */
+  unread: boolean;
+  muted: boolean;
+  /** Non-null when the thread waits on a permission (approval) or question. */
+  waiting: InboxWaitingKind | null;
+  running: boolean;
+  /** Saved composer draft text (`''` when none). */
+  draft: string;
+  hasDraft: boolean;
+}
+
+/** One Drafts row: a session draft, or the bare new-thread draft. */
+export interface InboxDraftRow {
+  /** Draft storage key: `new` or `session:<id>`. */
+  key: string;
+  /** Session whose saved draft this is (`null` for the new-thread draft). */
+  sessionId: string | null;
+  session: SessionDto | null;
+  /** First non-empty line, whitespace collapsed and capped. */
+  snippet: string;
+  draft: string;
+  projectName: string;
+  workspacePath: string;
+  updatedAt: number | null;
+  /** Flags copied from the session when the draft belongs to one. */
+  unread: boolean;
+  muted: boolean;
+  waiting: InboxWaitingKind | null;
+  running: boolean;
+  archived: boolean;
+}
+
+export interface InboxModel {
+  drafts: InboxDraftRow[];
+  /** Total eligible drafts before the `INBOX_DRAFT_LIMIT` cap. */
+  draftsTotal: number;
+  needs: InboxSessionRow[];
+  working: InboxSessionRow[];
+  pinned: InboxSessionRow[];
+  /** All remaining non-archived threads, newest first (UI slices `INBOX_RECENT_LIMIT`). */
+  recent: InboxSessionRow[];
+  archived: InboxSessionRow[];
+  /** Total archived threads before the `INBOX_ARCHIVED_LIMIT` cap. */
+  archivedTotal: number;
+  /** Unread ∪ waiting threads, in Inbox display order (deduped). */
+  unseen: InboxSessionRow[];
+  /** Number of visible top-level threads (all sections). */
+  sessionCount: number;
+  /** True when there is nothing to list: no sessions and no draft. */
+  empty: boolean;
+}
+
+/** Inputs for `buildInboxModel` (App state in, Inbox rows out). */
+export interface InboxInput {
+  /** Active workspace's raw board sessions (children included; overlays applied here). */
+  sessions: readonly SessionDto[];
+  /** Cross-workspace overview (`get_home_overview`), or null. */
+  overview: Pick<HomeOverview, 'projects' | 'sessions'> | null;
+  /** Fallback project list for display names. */
+  projects?: readonly ProjectDto[];
+  /** Active workspace path (rows from the board belong to it). */
+  workspacePath: string;
+  pinnedIds?: readonly string[];
+  archivedIds?: readonly string[];
+  unreadIds?: readonly string[];
+  mutedIds?: readonly string[];
+  hiddenIds?: readonly string[];
+  pendingDeletedIds?: readonly string[];
+  /** Root sessions waiting on a permission/question (T43/T60, current board/running turn). */
+  waiting?: readonly InboxWaitingSignal[];
+  activeSessionId?: string | null;
+  runningSessionId?: string | null;
+  /** Local composer drafts keyed `session:<id>` / `new` (T18 store). */
+  drafts?: Readonly<Record<string, string>>;
+  /** The bare new-thread draft, included only when no session is open. */
+  newThreadDraft?: string | null;
+}
+
+/** Newest first: `updated_at` desc, `created_at` desc, id. */
+function compareNewestFirst(left: InboxSessionRow, right: InboxSessionRow): number {
+  if (right.updatedAt !== left.updatedAt) return right.updatedAt - left.updatedAt;
+  if (right.session.created_at !== left.session.created_at) {
+    return right.session.created_at - left.session.created_at;
+  }
+  return left.session.id.localeCompare(right.session.id);
+}
+
+/**
+ * One-line preview snippet for a draft: the first non-empty line with runs of
+ * whitespace collapsed, capped at `INBOX_DRAFT_SNIPPET_LENGTH` with an ellipsis.
+ */
+export function inboxDraftSnippet(text: string, maxLength = INBOX_DRAFT_SNIPPET_LENGTH): string {
+  if (typeof text !== 'string') return '';
+  const limit = Math.max(1, Math.trunc(Number.isFinite(maxLength) ? maxLength : INBOX_DRAFT_SNIPPET_LENGTH));
+  const lines = text.replace(/\r\n?/g, '\n').split('\n');
+  let line = '';
+  for (const candidate of lines) {
+    const cleaned = candidate.replace(/\s+/g, ' ').trim();
+    if (cleaned.length > 0) {
+      line = cleaned;
+      break;
+    }
+  }
+  if (line.length === 0) return '';
+  if (line.length <= limit) return line;
+  return `${line.slice(0, limit - 1).trimEnd()}…`;
+}
+
+/** Project name lookup: host-provided name, else the normalized path's basename. */
+function projectNameMap(
+  projects: readonly ProjectDto[] | undefined,
+  overviewProjects: readonly ProjectDto[] | undefined,
+): Map<string, string> {
+  const names = new Map<string, string>();
+  const add = (project: ProjectDto) => {
+    const path = normalizeProjectPath(project.path);
+    if (path.length === 0) return;
+    const name = typeof project.name === 'string' ? project.name.trim() : '';
+    if (name.length > 0) names.set(path, name);
+  };
+  for (const project of projects ?? []) add(project);
+  for (const project of overviewProjects ?? []) {
+    const path = normalizeProjectPath(project.path);
+    if (!names.has(path)) add(project);
+  }
+  return names;
+}
+
+/**
+ * Build the Inbox partition for one snapshot of App state. Pure: no sorting of
+ * the input arrays, no mutation, deterministic tie-breaks.
+ */
+export function buildInboxModel(input: InboxInput): InboxModel {
+  const workspacePath = normalizeProjectPath(input.workspacePath);
+  const archivedIds = new Set(input.archivedIds ?? []);
+  const unreadIds = new Set(input.unreadIds ?? []);
+  const mutedIds = new Set(input.mutedIds ?? []);
+  const hiddenIds = new Set(input.hiddenIds ?? []);
+  const pendingDeletedIds = new Set(input.pendingDeletedIds ?? []);
+  const pinnedIds = input.pinnedIds ?? [];
+  const pinnedOrder = new Map(pinnedIds.map((id, index) => [id, index]));
+  const activeSessionId = input.activeSessionId ?? null;
+  const runningSessionId = input.runningSessionId ?? null;
+  const draftMap = input.drafts ?? {};
+  const names = projectNameMap(input.projects, input.overview?.projects);
+
+  // 1) Merge the active board (authoritative, first) with the bounded overview.
+  //    Children are excluded: the Inbox lists top-level threads only.
+  const merged = new Map<string, { session: SessionDto; workspacePath: string }>();
+  for (const session of input.sessions) {
+    if (session.parent_id !== null) continue;
+    merged.set(session.id, { session, workspacePath });
+  }
+  for (const home of input.overview?.sessions ?? []) {
+    if (home.parent_id !== null) continue;
+    if (merged.has(home.id)) continue;
+    merged.set(home.id, {
+      session: homeSessionToDto(home),
+      workspacePath: normalizeProjectPath(home.workspace_path),
+    });
+  }
+
+  // 2) Apply the local overlay, dropping hidden / pending-deleted threads. The
+  //    open hidden thread stays visible so it never vanishes under the user.
+  const waitingBySession = new Map<string, InboxWaitingKind>();
+  for (const signal of input.waiting ?? []) {
+    // Permission/approval wins over a question when both target one root.
+    if (signal.kind === 'approval' || !waitingBySession.has(signal.sessionId)) {
+      waitingBySession.set(signal.sessionId, signal.kind);
+    }
+  }
+
+  const rows = new Map<string, InboxSessionRow>();
+  for (const [id, entry] of merged) {
+    if (pendingDeletedIds.has(id)) continue;
+    if (hiddenIds.has(id) && id !== activeSessionId) continue;
+    const archived = archivedIds.has(id);
+    const muted = mutedIds.has(id);
+    const draft = typeof draftMap[`session:${id}`] === 'string' ? draftMap[`session:${id}`] : '';
+    rows.set(id, {
+      session: entry.session,
+      workspacePath: entry.workspacePath,
+      projectName:
+        names.get(entry.workspacePath) ??
+        (entry.workspacePath.length > 0 ? workspaceBasename(entry.workspacePath) : 'No workspace'),
+      updatedAt: Number.isFinite(entry.session.updated_at) ? entry.session.updated_at : 0,
+      pinned: !archived && pinnedOrder.has(id),
+      archived,
+      unread: unreadIds.has(id) && !muted,
+      muted,
+      waiting: waitingBySession.get(id) ?? null,
+      running: runningSessionId === id,
+      draft,
+      hasDraft: draft.trim().length > 0,
+    });
+  }
+
+  // 3) Drafts (highest priority): non-empty saved drafts whose session is
+  //    visible, plus the bare new-thread draft when no session is open.
+  const allDrafts: InboxDraftRow[] = [];
+  const newThreadDraft = typeof input.newThreadDraft === 'string' ? input.newThreadDraft : '';
+  if (newThreadDraft.trim().length > 0) {
+    const snippet = inboxDraftSnippet(newThreadDraft);
+    allDrafts.push({
+      key: 'new',
+      sessionId: null,
+      session: null,
+      snippet: snippet.length > 0 ? snippet : 'New thread draft',
+      draft: newThreadDraft,
+      projectName:
+        (workspacePath.length > 0 ? names.get(workspacePath) : undefined) ??
+        (workspacePath.length > 0 ? workspaceBasename(workspacePath) : 'No workspace'),
+      workspacePath,
+      updatedAt: null,
+      unread: false,
+      muted: false,
+      waiting: null,
+      running: false,
+      archived: false,
+    });
+  }
+  for (const [id, row] of rows) {
+    if (!row.hasDraft) continue;
+    const snippet = inboxDraftSnippet(row.draft);
+    allDrafts.push({
+      key: `session:${id}`,
+      sessionId: id,
+      session: row.session,
+      snippet: snippet.length > 0 ? snippet : 'Draft',
+      draft: row.draft,
+      projectName: row.projectName,
+      workspacePath: row.workspacePath,
+      updatedAt: row.updatedAt,
+      unread: row.unread,
+      muted: row.muted,
+      waiting: row.waiting,
+      running: row.running,
+      archived: row.archived,
+    });
+  }
+  allDrafts.sort((left, right) => {
+    // The bare new-thread draft leads; session drafts follow newest first.
+    if ((left.sessionId === null) !== (right.sessionId === null)) {
+      return left.sessionId === null ? -1 : 1;
+    }
+    if (left.sessionId === null || right.sessionId === null) return 0;
+    if ((right.updatedAt ?? 0) !== (left.updatedAt ?? 0)) {
+      return (right.updatedAt ?? 0) - (left.updatedAt ?? 0);
+    }
+    return left.key.localeCompare(right.key);
+  });
+  const draftRows = allDrafts.slice(0, INBOX_DRAFT_LIMIT);
+  const draftedIds = new Set(
+    allDrafts.map((draft) => draft.sessionId).filter((id): id is string => id !== null),
+  );
+
+  const remaining = [...rows.values()].filter((row) => !draftedIds.has(row.session.id));
+  const newest = (list: InboxSessionRow[], compare: (a: InboxSessionRow, b: InboxSessionRow) => number) =>
+    [...list].sort(compare);
+
+  // 4) Needs attention: waiting (approval/question) first, longest-waiting
+  //    first (updated_at is the only timestamp available for a request), then
+  //    unread newest first. Unread archived threads stay in Archived; waiting
+  //    archived ones surface here like OpenCode.
+  const needs = newest(
+    remaining.filter((row) => row.waiting !== null || (row.unread && !row.archived)),
+    (a, b) => {
+      const waiting = Number(b.waiting !== null) - Number(a.waiting !== null);
+      if (waiting !== 0) return waiting;
+      if (a.waiting !== null && b.waiting !== null) {
+        return (
+          a.updatedAt - b.updatedAt ||
+          a.session.created_at - b.session.created_at ||
+          a.session.id.localeCompare(b.session.id)
+        );
+      }
+      return compareNewestFirst(a, b);
+    },
+  );
+  const placed = new Set(needs.map((row) => row.session.id));
+
+  // 5) Working: the single running turn, when nothing above already showed it.
+  const working = newest(
+    remaining.filter(
+      (row) => !placed.has(row.session.id) && row.running && !row.archived,
+    ),
+    compareNewestFirst,
+  );
+  for (const row of working) placed.add(row.session.id);
+
+  // 6) Pinned: pin order (T20), non-archived and not already shown above.
+  const pinned = newest(
+    remaining.filter(
+      (row) => !placed.has(row.session.id) && row.pinned && !row.archived,
+    ),
+    (a, b) => {
+      const order =
+        (pinnedOrder.get(a.session.id) ?? Number.MAX_SAFE_INTEGER) -
+        (pinnedOrder.get(b.session.id) ?? Number.MAX_SAFE_INTEGER);
+      return order !== 0 ? order : compareNewestFirst(a, b);
+    },
+  );
+  for (const row of pinned) placed.add(row.session.id);
+
+  // 7) Recent: every remaining non-archived thread, newest first.
+  const recent = newest(
+    remaining.filter((row) => !placed.has(row.session.id) && !row.archived),
+    compareNewestFirst,
+  );
+  for (const row of recent) placed.add(row.session.id);
+
+  // 8) Archived: everything archived left over (waiting archived rows went to
+  //    Needs attention above), newest first, capped at 50.
+  const allArchived = newest(
+    remaining.filter((row) => !placed.has(row.session.id) && row.archived),
+    compareNewestFirst,
+  );
+  const archived = allArchived.slice(0, INBOX_ARCHIVED_LIMIT);
+
+  // 9) Unseen navigation order: drafts → needs → working → pinned → recent →
+  //    archived, every row that is unread or waiting (deduped, so at most one
+  //    entry per session). Draft-bearing unread/waiting sessions lead.
+  const unseen: InboxSessionRow[] = [];
+  const seenUnseen = new Set<string>();
+  const addUnseen = (row: InboxSessionRow | undefined) => {
+    if (row === undefined) return;
+    if (!row.unread && row.waiting === null) return;
+    if (seenUnseen.has(row.session.id)) return;
+    seenUnseen.add(row.session.id);
+    unseen.push(row);
+  };
+  for (const draft of draftRows) {
+    if (draft.sessionId !== null) addUnseen(rows.get(draft.sessionId));
+  }
+  for (const list of [needs, working, pinned, recent, archived]) {
+    for (const row of list) addUnseen(row);
+  }
+
+  return {
+    drafts: draftRows,
+    draftsTotal: allDrafts.length,
+    needs,
+    working,
+    pinned,
+    recent,
+    archived,
+    archivedTotal: allArchived.length,
+    unseen,
+    sessionCount: rows.size,
+    empty: rows.size === 0 && allDrafts.length === 0,
+  };
+}
+
+/** Total number of rows the Inbox currently shows (for the empty/loading copy). */
+export function inboxRowCount(model: InboxModel): number {
+  return (
+    model.drafts.length +
+    model.needs.length +
+    model.working.length +
+    model.pinned.length +
+    model.recent.length +
+    model.archived.length
+  );
+}
+
+/** True when no visible thread needs the user or is running (the caught-up hint). */
+export function inboxIsCaughtUp(model: InboxModel): boolean {
+  return model.drafts.length === 0 && model.needs.length === 0 && model.working.length === 0;
+}
+
+export type UnseenDirection = 'previous' | 'next';
+
+/**
+ * The next unseen session id from `currentId`, wrapping around the list.
+ *
+ *  * No unseen sessions → `null` (the caller shows `No unseen sessions.`).
+ *  * The current session is not unseen → the first unseen for `next`, the last
+ *    for `previous` (so the shortcut always reaches the list from anywhere).
+ *  * Otherwise step one place, wrapping at either end. With a single unseen
+ *    session that is the current one, that session is returned (opening it
+ *    again clears its unread mark through the existing T20 path).
+ */
+export function cycleUnseenId(
+  ids: readonly string[],
+  currentId: string | null,
+  direction: UnseenDirection,
+): string | null {
+  if (ids.length === 0) return null;
+  const index = currentId === null ? -1 : ids.indexOf(currentId);
+  if (index < 0) return direction === 'previous' ? ids[ids.length - 1] ?? null : ids[0] ?? null;
+  const step = direction === 'previous' ? -1 : 1;
+  return ids[(index + step + ids.length) % ids.length] ?? null;
+}
+
+/** Convenience wrapper for callers that only need the unseen ids. */
+export function unseenIdsOf(model: InboxModel): string[] {
+  return model.unseen.map((row) => row.session.id);
+}

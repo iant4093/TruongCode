@@ -319,6 +319,13 @@ import {
   type HistoryDirection,
 } from './lib/drafts';
 import {
+  buildInboxModel,
+  cycleUnseenId,
+  resolveInboxWaitingSignals,
+  unseenIdsOf,
+  type InboxInput,
+} from './lib/inbox';
+import {
   MAX_QUEUE_ITEMS,
   NEW_THREAD_QUEUE_KEY,
   classifySteerFailure,
@@ -729,6 +736,57 @@ const NO_SKILLS: readonly ComposerSkill[] = [];
 const NO_SESSIONS: readonly HomeSession[] = [];
 
 /**
+ * T66: root sessions currently waiting on a permission (approval) or question.
+ * Both queues belong to this window's displayed board / running turn; a
+ * subagent child is attributed to its root thread, and a child of another
+ * workspace's running turn (not in the displayed board, T64) to the running
+ * root. Other workspaces' requests are not observable and are not invented.
+ */
+function inboxWaitingSignalsFor(
+  state: Pick<AppState, 'board' | 'questions'>,
+): ReturnType<typeof resolveInboxWaitingSignals> {
+  const board = state.board;
+  return resolveInboxWaitingSignals({
+    sessions: board.sessions,
+    runningSessionId: runningSessionIdFor(board),
+    sources: [
+      ...board.permissions.map((request) => ({
+        sessionId: request.session_id,
+        kind: 'approval' as const,
+      })),
+      ...state.questions.pending.map((question) => ({
+        sessionId: question.session_id,
+        kind: 'question' as const,
+      })),
+    ],
+  });
+}
+
+/**
+ * T66: one snapshot of the Inbox inputs, shared by the sidebar model, the
+ * palette's unseen availability and the unseen key handler so all three agree.
+ */
+function inboxInputForState(state: AppState, drafts: DraftMap): InboxInput {
+  return {
+    sessions: state.board.sessions,
+    overview: state.overview,
+    projects: state.projects,
+    workspacePath: state.board.workspacePath,
+    pinnedIds: state.sessionUi.pinned,
+    archivedIds: state.sessionUi.archived,
+    unreadIds: state.sessionUi.unread,
+    mutedIds: state.sessionUi.muted,
+    hiddenIds: state.sessionUi.hidden,
+    pendingDeletedIds: state.pendingDelete?.hiddenIds ?? NO_SESSION_IDS,
+    waiting: inboxWaitingSignalsFor(state),
+    activeSessionId: state.board.activeSessionId,
+    runningSessionId: runningSessionIdFor(state.board),
+    drafts,
+    newThreadDraft: state.board.activeSessionId === null ? drafts.new ?? null : null,
+  };
+}
+
+/**
  * App-level shortcuts suspended while focus is inside the terminal panel
  * (T28). The terminal owns the keyboard; we only swallow these chords so the
  * WebView/browser cannot act on them either (⌘R reload, ⌘P print, ⌘F find,
@@ -996,6 +1054,10 @@ export function App() {
   const draftsRef = useRef<DraftMap>({});
   const promptHistoryRef = useRef<string[]>([]);
   const draftsLoadedRef = useRef(false);
+  // T66: the draft map lives in a ref for async handlers; this revision bumps
+  // whenever it changes so the Inbox Drafts group re-renders (including when a
+  // draft is cleared by send/switch or migrated off the new-thread bucket).
+  const [draftsRevision, setDraftsRevision] = useState(0);
   if (!draftsLoadedRef.current) {
     draftsLoadedRef.current = true;
     draftsRef.current = loadDrafts();
@@ -1012,6 +1074,7 @@ export function App() {
     if (next === draftsRef.current) return;
     draftsRef.current = next;
     saveDrafts(next);
+    setDraftsRevision((revision) => revision + 1);
   }
 
   /** The saved composer draft for a session (or the new-thread bucket). */
@@ -1071,6 +1134,7 @@ export function App() {
     if (movedDraft !== draftsRef.current) {
       draftsRef.current = movedDraft;
       saveDrafts(movedDraft);
+      setDraftsRevision((revision) => revision + 1);
     }
     const migrated = migrateNewThreadQueue(queuesRef.current, sessionId);
     if (migrated.store !== queuesRef.current) commitQueues(migrated.store);
@@ -5872,7 +5936,8 @@ export function App() {
   }
 
   /** ⇧⌘B: toggle the sidebar in Side tabs (icon rail ↔ full sidebar). In Top
-   *  tabs there is no sidebar, so the shortcut explains itself with a toast. */
+   *  tabs there is no sidebar, and Inbox always keeps its sidebar open, so the
+   *  shortcut explains itself with a toast instead of hiding the list. */
   function toggleSidebar() {
     const cur = ref.current;
     if (cur.phase !== 'ready' || cur.setupReconfigure) return;
@@ -5880,7 +5945,48 @@ export function App() {
       pushToast('info', 'No sidebar in Top tabs.');
       return;
     }
+    if (cur.preferences.interfaceLayout === 'inbox') {
+      pushToast('info', 'Inbox always keeps the sidebar open.');
+      return;
+    }
     updatePreferences({ sidebarVisible: !cur.preferences.sidebarVisible });
+  }
+
+  /**
+   * T66: OpenCode `session.previous.unseen` / `session.next.unseen`. Cycles the
+   * unread ∪ waiting threads across every visible project in Inbox display
+   * order (wrapping), opening them through the cross-project T64 opener, which
+   * marks the target read (T20). Works from Home, Search, Settings, Inbox and
+   * the workbench; when nothing is unseen it explains itself with a toast.
+   */
+  function navigateUnseen(direction: 'previous' | 'next') {
+    const cur = ref.current;
+    if (
+      cur.phase !== 'ready' ||
+      cur.pendingSessionId !== null ||
+      cur.resyncing ||
+      cur.workspaceBusy ||
+      cur.workspaceOpen ||
+      cur.setupReconfigure ||
+      isUpdateInFlight(cur.update.phase) ||
+      currentPermission(cur.board.permissions) !== null
+    ) {
+      return;
+    }
+    const ids = unseenIdsOf(buildInboxModel(inboxInputForState(cur, draftsRef.current)));
+    if (ids.length === 0) {
+      pushToast('info', 'No unseen sessions.');
+      return;
+    }
+    const target = cycleUnseenId(ids, cur.board.activeSessionId, direction);
+    if (target === null) {
+      pushToast('info', 'No unseen sessions.');
+      return;
+    }
+    // `handleOpenSession` opens the active workspace's board rows and other
+    // projects/archived threads alike, keeps a running turn alive (T56/T64),
+    // restores the saved draft and clears the unread mark (T20).
+    void handleOpenSession(target);
   }
 
   function canUseWorkbenchOverlay(): boolean {
@@ -6163,6 +6269,10 @@ export function App() {
         void handleSelectSession(target, { focusComposer: false });
         return;
       }
+      case 'previous-unseen':
+      case 'next-unseen':
+        navigateUnseen(id === 'previous-unseen' ? 'previous' : 'next');
+        return;
       case 'open-project':
         openProjectSwitcherFromShortcut();
         return;
@@ -7639,6 +7749,19 @@ export function App() {
       return;
     }
 
+    // T66: Alt+Shift+Up / Alt+Shift+Down (defaults, editable) step through
+    // unseen sessions — unread (T20) or waiting on a permission/question —
+    // across every visible project, wrapping. Unlike Alt+Up/Down above this is
+    // allowed while the composer owns focus: the whole point is to reach what
+    // needs you from the workbench without clicking away first. Arrow defaults
+    // stay native when the action is unbound (excluded from default swallow).
+    if (action === 'previousUnseen' || action === 'nextUnseen') {
+      if (busyGuard || cur.workspaceBusy || cur.sessionMenu !== null) return;
+      event.preventDefault();
+      navigateUnseen(action === 'previousUnseen' ? 'previous' : 'next');
+      return;
+    }
+
     // T30: Review pane toggle (defaults ⌥⌘B / ⇧⌘R on macOS, ⇧⌘R elsewhere).
     // Read-only, so it stays available while a turn is running; checked before
     // the generic action dispatch so the ⌥⌘B chord is not dropped.
@@ -7888,6 +8011,17 @@ export function App() {
     if (target.inBoard) void handleSelectSession(sessionId);
     else void handleOpenSession(sessionId);
   }, []);
+  const onOpenNewThreadDraftStable = useCallback(() => {
+    // T66: the bare new-thread draft row only shows while no session is open,
+    // so "opening" it brings the workbench forward and focuses the composer —
+    // the saved `new` draft is already the displayed draft there.
+    update((s) => ({
+      ...s,
+      view: 'workbench',
+      setupReconfigure: false,
+      focusSignal: s.focusSignal + 1,
+    }));
+  }, [update]);
   const onOpenSettingsStable = useCallback(() => {
     handleOpenSettings();
   }, []);
@@ -8047,6 +8181,26 @@ export function App() {
     [state.projects, state.overview?.projects, board.workspacePath],
   );
   const sessionScope = effectiveSidebarScope(state.sessionScopeMode, sidebarProjects.length);
+  // T66: Inbox inputs shared with the sidebar, palette and unseen shortcuts.
+  // Waiting signals are memoized by their source arrays so the memoized
+  // Sidebar does not re-render on unrelated streaming updates.
+  const inboxWaitingSignals = useMemo(
+    () => inboxWaitingSignalsFor(state),
+    [
+      state.board.permissions,
+      state.board.sessions,
+      state.questions.pending,
+      state.board.busy,
+      state.board.runningSessionId,
+      state.board.activeSessionId,
+    ],
+  );
+  // T66: unseen targets mirror the sidebar's Inbox partition (drafts → needs →
+  // working → pinned → recent → archived) for the palette's enabled state.
+  const unseenIds = useMemo(
+    () => unseenIdsOf(buildInboxModel(inboxInputForState(state, draftsRef.current))),
+    [state, draftsRevision],
+  );
   // Palette "Recent sessions": archived + hidden + pending-delete threads are
   // hidden; pinned sort first.
   const paletteSessions = excludeSessionOverlay(
@@ -8231,6 +8385,7 @@ export function App() {
     canNext:
       adjacentSessionId(visibleSessions, board.activeSessionId, 'next', state.sessionUi.pinned) !==
       null,
+    canUnseen: unseenIds.length > 0,
     canCycleVariant: board.reasoningVariants.length > 1,
   });
   const projectSwitchLocked =
@@ -8757,19 +8912,26 @@ export function App() {
   }, [state.phase, state.view, state.board.turns.length]);
 
   // --- Render --------------------------------------------------------------
-  // T22 interface layout: Top tabs hides the sidebar and shows the top bar;
-  // Side tabs keeps the sidebar (full, or the compact rail when ⇧⌘B hides it).
-  // Setup/reconfigure always use the side shell so onboarding keeps its layout.
+  // T22/T66 interface layout: Top tabs hides the sidebar and shows the top bar;
+  // Side tabs keeps the sidebar (full, or the compact rail when ⇧⌘B hides it);
+  // Inbox keeps the sidebar open with the status-sorted Inbox in place of the
+  // project rail and hides the top tab strip (tab state is kept for switching
+  // back). Setup/reconfigure always use the side shell so onboarding keeps its
+  // layout.
   const topLayoutActive =
     state.preferences.interfaceLayout === 'top' &&
     state.phase === 'ready' &&
     !state.setupReconfigure;
+  const inboxLayoutActive =
+    state.preferences.interfaceLayout === 'inbox' &&
+    state.phase === 'ready' &&
+    !state.setupReconfigure;
   const sideLayout = !topLayoutActive;
-  const showSidebar = sideLayout && state.preferences.sidebarVisible;
-  const showRail = sideLayout && !state.preferences.sidebarVisible;
+  const showSidebar = sideLayout && (inboxLayoutActive || state.preferences.sidebarVisible);
+  const showRail = sideLayout && !showSidebar;
   const frameClass = [
     'app-window-frame studio-shell',
-    topLayoutActive ? 'layout-top' : 'layout-side',
+    inboxLayoutActive ? 'layout-inbox' : topLayoutActive ? 'layout-top' : 'layout-side',
     showRail ? 'sidebar-collapsed' : '',
     nativeMacTitlebar ? 'native-titlebar' : '',
     windowsCaption ? 'windows-caption' : '',
@@ -9554,13 +9716,17 @@ export function App() {
             hints={shortcuts}
             ariaShortcuts={shortcutAriaMap}
             view={state.view}
+            layout={inboxLayoutActive ? 'inbox' : 'side'}
             phase={state.phase}
             sessions={visibleSessions}
             overview={state.overview}
             overviewLoading={state.overviewLoading}
             overviewError={state.overviewError}
-            scope={sessionScope}
+            scope={inboxLayoutActive ? 'current' : sessionScope}
             projects={state.projects}
+            drafts={draftsRef.current}
+            waitingSignals={inboxWaitingSignals}
+            allSessions={board.sessions}
             pinnedIds={state.sessionUi.pinned}
             archivedIds={state.sessionUi.archived}
             unreadIds={state.sessionUi.unread}
@@ -9579,6 +9745,7 @@ export function App() {
             onOpenHome={handleOpenHome}
             onOpenSearch={() => handleOpenSearch('')}
             onNewSession={onNewSessionStable}
+            onOpenNewThreadDraft={onOpenNewThreadDraftStable}
             onSelectSession={onSelectSessionStable}
             onOpenProjectMenu={onOpenProjectMenuStable}
             onOpenSettings={onOpenSettingsStable}
@@ -9680,9 +9847,9 @@ export function App() {
           currentPath={board.workspacePath}
           projects={state.projects}
           locked={projectSwitchLocked}
-          scope={sessionScope}
+          scope={inboxLayoutActive ? 'current' : sessionScope}
           onSelect={handleSelectScopeProject}
-          onSelectAll={handleSelectAllProjects}
+          onSelectAll={inboxLayoutActive ? undefined : handleSelectAllProjects}
           onOpenFolder={handleOpenFolderFromMenu}
           onOpenWorktrees={handleOpenWorktreesFromMenu}
           onClose={closeProjectMenu}

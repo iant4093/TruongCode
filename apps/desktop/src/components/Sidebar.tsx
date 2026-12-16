@@ -63,6 +63,9 @@ import type { ContextMenuPoint } from '../lib/contextMenu';
 import { pointFromElement } from '../lib/fieldEdit';
 import { PROJECT_MENU_ID } from './ProjectMenu';
 import { SESSION_MENU_ID } from './SessionMenu';
+import { InboxList } from './Inbox';
+import { buildInboxModel, type InboxWaitingSignal } from '../lib/inbox';
+import type { InterfaceLayout } from '../lib/preferences';
 
 export type ShellPhase = 'loading' | 'setup' | 'ready';
 
@@ -80,6 +83,16 @@ function SidebarImpl({
   overview = null,
   overviewLoading = false,
   overviewError = null,
+  /** T66: `side` (default), `top` (no sidebar) or `inbox` (status-sorted rail). */
+  layout = 'side',
+  /** T66: local composer drafts (`session:<id>` / `new`) for the Drafts group. */
+  drafts = {},
+  /** T66: root sessions waiting on a permission/question (Needs attention). */
+  waitingSignals = [],
+  /** T66: raw active-board sessions (children + archived included) for the Inbox. */
+  allSessions,
+  /** T66: the bare new-thread draft row was clicked. */
+  onOpenNewThreadDraft,
   scope = 'current',
   projects = [],
   pinnedIds,
@@ -122,10 +135,20 @@ function SidebarImpl({
   phase: ShellPhase;
   /** Active-workspace board sessions (visible list; children included). */
   sessions: readonly SessionDto[];
-  /** Cross-workspace overview used by the All-projects scope (T62). */
+  /** Cross-workspace overview used by the All-projects scope (T62) and the Inbox (T66). */
   overview?: HomeOverview | null;
   overviewLoading?: boolean;
   overviewError?: string | null;
+  /** T66: interface layout; `inbox` replaces the project rail with the Inbox groups. */
+  layout?: InterfaceLayout;
+  /** T66: local composer drafts for the Drafts group (default empty). */
+  drafts?: Readonly<Record<string, string>>;
+  /** T66: root sessions waiting on a permission/question (Needs attention). */
+  waitingSignals?: readonly InboxWaitingSignal[];
+  /** T66: raw active-board sessions; when omitted, `sessions` is used. */
+  allSessions?: readonly SessionDto[];
+  /** T66: click on the bare new-thread draft row. */
+  onOpenNewThreadDraft?: () => void;
   /** T62: `all` groups every visible project; `current` lists the active one. */
   scope?: SidebarScope;
   /** Fallback project list from `list_projects` (when overview is absent). */
@@ -230,7 +253,50 @@ function SidebarImpl({
     }
     return [];
   }, [currentGroup, workspacePath, sessions, pinnedIds]);
-  const isAllScope = scope === 'all';
+  const inboxMode = layout === 'inbox';
+  // T66: the Inbox merges the raw active board (including archived rows the
+  // rail hides) with the cross-project overview and partitions by status.
+  const inboxModel = useMemo(
+    () =>
+      inboxMode
+        ? buildInboxModel({
+            sessions: allSessions ?? sessions,
+            overview,
+            projects,
+            workspacePath,
+            pinnedIds,
+            archivedIds,
+            unreadIds,
+            mutedIds,
+            hiddenIds,
+            pendingDeletedIds,
+            waiting: waitingSignals,
+            activeSessionId,
+            runningSessionId,
+            drafts,
+            newThreadDraft: activeSessionId === null ? drafts.new ?? null : null,
+          })
+        : null,
+    [
+      inboxMode,
+      allSessions,
+      sessions,
+      overview,
+      projects,
+      workspacePath,
+      pinnedIds,
+      archivedIds,
+      unreadIds,
+      mutedIds,
+      hiddenIds,
+      pendingDeletedIds,
+      waitingSignals,
+      activeSessionId,
+      runningSessionId,
+      drafts,
+    ],
+  );
+  const isAllScope = !inboxMode && scope === 'all';
   const pending = pendingSessionId !== null || resyncing;
   const ready = phase === 'ready';
   const projectName = workspaceBasename(workspacePath);
@@ -241,8 +307,10 @@ function SidebarImpl({
     'New session',
     [hints.newSession, hints.newSessionAlt].filter((hint) => hint.length > 0).join(' or '),
   );
+  // T66: the Inbox lists every project too, so New session says which active
+  // workspace it will create in (T62 All-projects behaviour).
   const newSessionTitle =
-    isAllScope && projectName !== 'No workspace'
+    (isAllScope || inboxMode) && projectName !== 'No workspace'
       ? `${newSessionBaseTitle} — creates in ${projectName}`
       : newSessionBaseTitle;
   const showOverviewLoading = isAllScope && overviewLoading && overview === null;
@@ -379,6 +447,8 @@ function SidebarImpl({
       className="app-sidebar"
       aria-label="Navigation, projects and sessions"
       data-project-scope={scope}
+      data-layout={layout}
+      data-inbox-layout={inboxMode ? 'true' : undefined}
     >
       {isTauri() && nativeMacTitlebar && (
         <div className="sidebar-titlebar" data-tauri-drag-region />
@@ -446,7 +516,7 @@ function SidebarImpl({
           </button>
         </div>
 
-        {ready && tabs.length > 0 && (
+        {ready && !inboxMode && tabs.length > 0 && (
           <section className="sidebar-tabs" aria-label="Open tabs">
             <div className="sidebar-tabs-head">
               <span className="sidebar-section-label">Open tabs</span>
@@ -590,14 +660,35 @@ function SidebarImpl({
           </button>
         )}
 
-        <div
-          className="session-section-label"
-          aria-hidden={
-            (isAllScope ? model.groups.length === 0 : rows.length === 0) ? 'true' : undefined
-          }
-        >
-          Session
-        </div>
+        {!inboxMode && (
+          <div
+            className="session-section-label"
+            aria-hidden={
+              (isAllScope ? model.groups.length === 0 : rows.length === 0) ? 'true' : undefined
+            }
+          >
+            Session
+          </div>
+        )}
+        {inboxMode && inboxModel !== null ? (
+          <InboxList
+            model={inboxModel}
+            view={view}
+            ready={ready}
+            locked={locked}
+            pending={pending}
+            activeSessionId={activeSessionId}
+            pendingSessionId={pendingSessionId}
+            sessionMenuId={sessionMenuId}
+            overviewLoading={overviewLoading}
+            overviewError={overviewError}
+            overviewTruncated={overviewMayBeTruncated(overview)}
+            onSelectSession={onSelectSession}
+            onOpenNewThreadDraft={onOpenNewThreadDraft ?? onNewSession}
+            onOpenSessionMenu={onOpenSessionMenu}
+            onRetryOverview={onRetryOverview}
+          />
+        ) : (
         <div
           className="session-list"
           aria-label={isAllScope ? 'Sessions across all projects' : 'Current project sessions'}
@@ -721,6 +812,7 @@ function SidebarImpl({
             rows.map((row) => renderRow(row))
           )}
         </div>
+        )}
       </nav>
       <div className="sidebar-footer">
         <button

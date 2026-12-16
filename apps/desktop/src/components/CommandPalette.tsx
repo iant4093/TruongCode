@@ -60,6 +60,8 @@ const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
   'toggle-files': FolderTree,
   'previous-session': ArrowUp,
   'next-session': ArrowDown,
+  'previous-unseen': ArrowUp,
+  'next-unseen': ArrowDown,
   'open-project': FolderOpen,
   settings: SettingsIcon,
   'rename-session': Pencil,

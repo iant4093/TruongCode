@@ -56,6 +56,10 @@ export interface ShortcutHints {
   previousSession: string;
   /** alt+down — next top-level session in this workspace. */
   nextSession: string;
+  /** alt+shift+up — previous unseen (unread/waiting) session across projects. */
+  previousUnseen: string;
+  /** alt+shift+down — next unseen (unread/waiting) session across projects. */
+  nextUnseen: string;
   /** Ctrl+R (Ctrl on every platform) — rename the current session. */
   rename: string;
   /** mod+f — in-session find (transcript). */
@@ -108,6 +112,8 @@ export function shortcutHints(isMac: boolean, overrides: KeymapOverrides = {}): 
     cycleVariant: label('cycleVariant'),
     previousSession: label('previousSession'),
     nextSession: label('nextSession'),
+    previousUnseen: label('previousUnseen'),
+    nextUnseen: label('nextUnseen'),
     rename: label('renameSession'),
     find: label('findInSession'),
     findNext: fixedShortcutLabel('findNext', isMac),
