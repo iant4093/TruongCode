@@ -310,10 +310,27 @@ impl PermissionRequester for DenialRecordingRequester {
 pub struct ResolvedCustomAgent {
     /// Parsed definition (name, description, prompt body, tools, temperature, …).
     pub definition: CustomAgentDefinition,
-    /// Resolved child provider (reused chat/explore adapter or dedicated).
+    /// Resolved provider: the child's adapter, and for a custom **primary**
+    /// agent the main-chat provider when its `model` override differs from the
+    /// selected chat model.
     pub provider: Arc<dyn Provider>,
-    /// Resolved child model catalog entry.
+    /// Resolved model catalog entry: the child's model and the effective model
+    /// of a custom primary main-chat turn (override or Automatic fallback).
     pub model: ModelSpec,
+}
+
+impl ResolvedCustomAgent {
+    /// Whether this definition is selectable as the main chat agent (T65):
+    /// `mode: primary` or `mode: all`.
+    pub fn is_primary_selectable(&self) -> bool {
+        self.definition.mode.is_primary_selectable()
+    }
+
+    /// Whether this definition is advertised by / invokable through the
+    /// built-in `subagent` tool: `mode: subagent` or `mode: all`.
+    pub fn is_subagent_selectable(&self) -> bool {
+        self.definition.mode.is_subagent_selectable()
+    }
 }
 
 /// Shared runtime wiring for one workspace: config, providers, tools, permissions,
@@ -781,6 +798,62 @@ impl Runtime {
     /// switch modes live. Each runner gets its own cancellation token (use
     /// [`AgentRunner::cancel`] or [`spawn_ctrl_c_canceller`]).
     pub fn runner_for(&self, session: &SessionRecord) -> AgentRunner {
+        self.runner_for_agent(session, None)
+    }
+
+    /// T65: custom primary agents selectable as the main chat agent, in
+    /// deterministic name order (`mode: primary` and `mode: all`; `subagent`
+    /// definitions are excluded).
+    pub fn primary_agents(&self) -> Vec<&ResolvedCustomAgent> {
+        self.custom_agents
+            .iter()
+            .filter(|custom| custom.is_primary_selectable())
+            .collect()
+    }
+
+    /// T65: resolve a custom **primary** agent by id. `None` for unknown names
+    /// and for subagent-only definitions (`mode: subagent`).
+    pub fn custom_primary_agent(&self, name: &str) -> Option<&ResolvedCustomAgent> {
+        self.custom_agents
+            .iter()
+            .find(|custom| custom.definition.name == name && custom.is_primary_selectable())
+    }
+
+    /// T65: effective chat model for a selected agent id: the custom primary's
+    /// resolved model override (or its Automatic fallback) when selectable,
+    /// otherwise the runtime's selected chat model (Build).
+    pub fn effective_model_for_agent(&self, agent: &str) -> ModelSpec {
+        self.custom_primary_agent(agent)
+            .map(|custom| custom.model.clone())
+            .unwrap_or_else(|| self.model.clone())
+    }
+
+    /// T65: build the main-chat runner for `session` and an optional custom
+    /// **primary** agent id (`None`, `"build"` or an unknown id = Build).
+    ///
+    /// A custom primary keeps the whole runtime wiring (Explore/General/custom
+    /// subagents, compaction, titling, permissions, snapshots, access modes,
+    /// LSP, MCP) and changes only the main turn:
+    ///
+    /// * **prompt** — the model-optimized base prompt (`loaded.system_prompt` +
+    ///   model addenda), the skills listing, the MCP instructions section, the
+    ///   custom prompt body **before** the layered `AGENTS.md` instructions
+    ///   (project instructions always stay last), matching the documented
+    ///   composition order;
+    /// * **provider/model/temperature/steps** — the definition's resolved
+    ///   model override (Automatic fallback already resolved at [`Runtime::build`])
+    ///   and optional temperature / step budget;
+    /// * **tools** — the definition's `tools` policy applied on top of the
+    ///   runtime's live main toolset (built-ins, skills, MCP, browser,
+    ///   question); it can only remove tools, never add one. `subagent` is
+    ///   available unless the policy restricts it, and is auto-registered with
+    ///   the same Explore/General/custom wiring as Build;
+    /// * `session.mode` is kept (main sessions are Build), and permissions stay
+    ///   with the global permission engine (no per-agent permissions).
+    ///
+    /// `runner_for` is the Build shortcut (`runner_for_agent(session, None)`).
+    pub fn runner_for_agent(&self, session: &SessionRecord, agent: Option<&str>) -> AgentRunner {
+        let primary = agent.and_then(|name| self.custom_primary_agent(name));
         let store: Arc<dyn MessageStore> = Arc::new(self.repository.clone());
         // T57: the same MCP instructions section is available to every runner
         // that can reach MCP tools: the main turn, General, Explore (read-only
@@ -808,48 +881,86 @@ impl Runtime {
         let snapshots: Arc<dyn SnapshotManager> = Arc::new(self.snapshot_manager.clone());
         let file_tracker: Arc<dyn FileTracker> = self.file_tracker.clone();
         let lsp_client: Arc<dyn LspClient> = self.lsp.clone();
-        let mut config = AgentRunnerConfig::new(
-            session.id,
-            Arc::clone(&self.provider),
-            self.model.clone(),
-            self.system_prompt.clone(),
-            store,
-        )
-        .with_tools(self.tools.clone())
-        .with_workspace(self.workspace_root.clone(), self.workspace_root.clone())
-        .with_mode(session.mode)
-        .with_reasoning_effort(self.reasoning_effort)
-        .with_max_steps_per_turn(self.loaded.config.max_steps_per_turn)
-        .with_events(self.events.clone())
-        .with_file_tracker(file_tracker)
-        .with_snapshots(snapshots)
-        .with_lsp_client(Some(lsp_client))
-        .with_permission_requester(Arc::clone(&self.permission_requester))
-        .with_tool_output_dir(Some(self.tool_output_dir.clone()))
-        .with_compaction_threshold(self.loaded.config.compaction_threshold)
-        .with_subagent(
-            SubagentConfig::new(
-                Arc::clone(&self.explore_provider),
-                self.explore_model.clone(),
+        // T65: resolve the main-turn overrides for a custom primary agent. Build
+        // keeps the runtime's selected provider/model/prompt/tools untouched.
+        let (
+            provider,
+            model,
+            temperature,
+            max_steps_per_turn,
+            tools,
+            subagent_tool_enabled,
+            system_prompt,
+        ) = match primary {
+            Some(primary) => {
+                let tools = filter_primary_tools(&self.tools, &primary.definition.tools);
+                let system_prompt = self.primary_system_prompt(primary, mcp_section.as_deref());
+                (
+                    Arc::clone(&primary.provider),
+                    primary.model.clone(),
+                    primary.definition.temperature,
+                    primary
+                        .definition
+                        .max_steps_per_turn
+                        .unwrap_or(self.loaded.config.max_steps_per_turn),
+                    tools,
+                    primary_allows_subagent(&primary.definition.tools),
+                    system_prompt,
+                )
+            }
+            None => (
+                Arc::clone(&self.provider),
+                self.model.clone(),
+                None,
+                self.loaded.config.max_steps_per_turn,
+                self.tools.clone(),
+                true,
+                self.system_prompt.clone(),
+            ),
+        };
+        // A reasoning variant selected for the chat model must not leak to a
+        // custom primary whose model override does not support it.
+        let reasoning_effort = self
+            .reasoning_effort
+            .or(self.loaded.config.reasoning_effort)
+            .filter(|effort| model.reasoning_efforts().contains(effort));
+        let mut config = AgentRunnerConfig::new(session.id, provider, model, system_prompt, store)
+            .with_tools(tools)
+            .with_workspace(self.workspace_root.clone(), self.workspace_root.clone())
+            .with_mode(session.mode)
+            .with_temperature(temperature)
+            .with_reasoning_effort(reasoning_effort)
+            .with_max_steps_per_turn(max_steps_per_turn)
+            .with_events(self.events.clone())
+            .with_file_tracker(file_tracker)
+            .with_snapshots(snapshots)
+            .with_lsp_client(Some(lsp_client))
+            .with_permission_requester(Arc::clone(&self.permission_requester))
+            .with_tool_output_dir(Some(self.tool_output_dir.clone()))
+            .with_compaction_threshold(self.loaded.config.compaction_threshold)
+            .with_subagent(
+                SubagentConfig::new(
+                    Arc::clone(&self.explore_provider),
+                    self.explore_model.clone(),
+                )
+                .with_system_prompt(with_mcp(optimize_system_prompt(
+                    DEFAULT_EXPLORE_SYSTEM_PROMPT,
+                    &self.explore_model.id,
+                ))),
             )
-            .with_system_prompt(with_mcp(optimize_system_prompt(
-                DEFAULT_EXPLORE_SYSTEM_PROMPT,
-                &self.explore_model.id,
-            ))),
-        )
-        // T47: the write-capable General child gets its own provider/model and
-        // the concise general prompt optimized for that model id, exactly like
-        // Explore above. General never affects main, compaction or titling.
-        .with_general_subagent(
-            SubagentConfig::new(
-                Arc::clone(&self.general_provider),
-                self.general_model.clone(),
-            )
-            .with_system_prompt(with_mcp(optimize_system_prompt(
-                DEFAULT_GENERAL_SYSTEM_PROMPT,
-                &self.general_model.id,
-            ))),
-        );
+            // T47: the write-capable General child gets its own provider/model and
+            // the concise general prompt optimized for that model id, exactly like
+            // Explore above. General never affects main, compaction or titling.
+            .with_general_subagent(
+                SubagentConfig::new(
+                    Arc::clone(&self.general_provider),
+                    self.general_model.clone(),
+                )
+                .with_system_prompt(with_mcp(optimize_system_prompt(
+                    DEFAULT_GENERAL_SYSTEM_PROMPT,
+                    &self.general_model.id,
+                ))),
+            );
         // T52: custom subagents use their loaded prompt body verbatim, the
         // resolved provider/model (definition `model` override or Automatic)
         // and the definition's tool/temperature/step policy. The body is not
@@ -858,6 +969,10 @@ impl Runtime {
             let custom = self.custom_subagent_configs(mcp_section.as_deref(), &mcp_tool_names);
             config = config.with_custom_subagents(custom);
         }
+        // T65: a custom primary whose `tools` policy excludes `subagent` must
+        // not get the auto-registered tool, while Explore/General/custom child
+        // wiring and compaction/titling stay exactly as wired above.
+        config = config.with_subagent_tool_enabled(subagent_tool_enabled);
         // A dedicated title model overrides only the detached titler; the main
         // chat turn, compaction and Explore subagents keep their own wiring.
         if let Some((provider, model)) = &self.title_generation {
@@ -866,10 +981,34 @@ impl Runtime {
         AgentRunner::new(config)
     }
 
+    /// T65: compose the system prompt for a custom **primary** main-chat turn.
+    ///
+    /// Order (documented in the README): model-optimized base prompt + model
+    /// addenda → skills listing → MCP instructions section → custom agent
+    /// prompt body → layered `AGENTS.md` instructions. Project instructions
+    /// always stay last and nothing from the default composition (skills, MCP,
+    /// model addenda) is lost.
+    fn primary_system_prompt(
+        &self,
+        primary: &ResolvedCustomAgent,
+        mcp_section: Option<&str>,
+    ) -> String {
+        let optimized =
+            optimize_system_prompt(&self.loaded.system_prompt.content, &primary.model.id);
+        let with_skills = compose_system_prompt_with_skills(&optimized, &self.loaded.skills, "");
+        let with_mcp = match mcp_section {
+            Some(section) => compose_system_prompt(&with_skills, section),
+            None => with_skills,
+        };
+        let with_agent = compose_system_prompt(&with_mcp, &primary.definition.body);
+        compose_system_prompt(&with_agent, &self.loaded.instructions.text)
+    }
+
     /// Build the core custom-subagent wiring from the resolved definitions
     /// (T52): definition body as system prompt, resolved provider/model, tool
     /// policy mapped to [`CustomSubagentTools`], and optional temperature and
-    /// step budget.
+    /// step budget. `mode: primary`-only definitions are excluded (T65): they
+    /// are main-chat agents, not `subagent` tool targets.
     fn custom_subagent_configs(
         &self,
         mcp_section: Option<&str>,
@@ -877,6 +1016,10 @@ impl Runtime {
     ) -> Vec<CustomSubagentConfig> {
         self.custom_agents
             .iter()
+            // T65: `mode: primary`-only definitions are main-chat agents and are
+            // not advertised by / invokable through the `subagent` tool.
+            // `subagent` and `all` remain subagent targets.
+            .filter(|custom| custom.is_subagent_selectable())
             .map(|custom| {
                 let tools = match &custom.definition.tools {
                     CustomAgentToolPolicy::Inherit => CustomSubagentTools::All,
@@ -1258,6 +1401,39 @@ fn resolve_title_model(
         build_provider(resolved.provider, &key)
     };
     Ok((provider, resolved.model.clone()))
+}
+
+/// T65: apply a custom primary agent's `tools` policy on top of the runtime's
+/// live main toolset. The policy can only remove tools; the `subagent` tool is
+/// handled separately because [`AgentRunner::new`] auto-registers it.
+fn filter_primary_tools(
+    tools: &[Arc<dyn Tool>],
+    policy: &CustomAgentToolPolicy,
+) -> Vec<Arc<dyn Tool>> {
+    match policy {
+        CustomAgentToolPolicy::Inherit => tools.to_vec(),
+        CustomAgentToolPolicy::Allow(names) => tools
+            .iter()
+            .filter(|tool| names.iter().any(|name| name == tool.name()))
+            .cloned()
+            .collect(),
+        CustomAgentToolPolicy::Disable(names) => tools
+            .iter()
+            .filter(|tool| !names.iter().any(|name| name == tool.name()))
+            .cloned()
+            .collect(),
+    }
+}
+
+/// T65: whether a custom primary agent's tool policy leaves the built-in
+/// `subagent` tool available. The default (`Inherit` / missing `tools`) keeps
+/// it; an allowlist must name `subagent`; a deny map must not disable it.
+fn primary_allows_subagent(policy: &CustomAgentToolPolicy) -> bool {
+    match policy {
+        CustomAgentToolPolicy::Inherit => true,
+        CustomAgentToolPolicy::Allow(names) => names.iter().any(|name| name == "subagent"),
+        CustomAgentToolPolicy::Disable(names) => !names.iter().any(|name| name == "subagent"),
+    }
 }
 
 /// Build the provider adapter selected by `provider.kind`.

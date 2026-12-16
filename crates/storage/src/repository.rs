@@ -164,6 +164,10 @@ impl SqliteRepository {
         configure_connection(&connection)?;
         apply_migrations(&mut connection)?;
         ensure_runtime_indexes(&connection);
+        // T65: additive sidecar table (`CREATE TABLE IF NOT EXISTS`) so the
+        // frozen migration files stay untouched; `from_connection` runs on
+        // every open (including in-memory test databases).
+        crate::session_agents::ensure_table(&connection)?;
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
         })
@@ -390,6 +394,33 @@ impl SqliteRepository {
         model_id: impl Into<String>,
     ) -> Result<SessionRecord, StorageError> {
         self.update_session_fields(id, None, None, Some(model_id.into()))
+    }
+
+    /// T65: the custom primary agent selected for `session_id`, or `None` for
+    /// the default **Build** agent.
+    ///
+    /// Stored in the additive `session_agents` sidecar table (see
+    /// [`crate::session_agents`]); the session row — including `model_id` — is
+    /// never modified by an agent selection.
+    pub fn get_session_agent(&self, id: Uuid) -> Result<Option<String>, StorageError> {
+        let connection = self.lock()?;
+        crate::session_agents::get_agent(&connection, id)
+    }
+
+    /// T65: persist the selected primary agent for `session_id`.
+    ///
+    /// `Some("coach")` stores the custom agent id; `None` clears the row
+    /// (Back to the default Build agent). Returns the stored value. The
+    /// session must exist ([`StorageError::SessionNotFound`]). Agent switches
+    /// do not bump `sessions.updated_at` and never write the agent's model
+    /// override into `sessions.model_id`.
+    pub fn set_session_agent(
+        &self,
+        id: Uuid,
+        agent_id: Option<&str>,
+    ) -> Result<Option<String>, StorageError> {
+        let mut connection = self.lock()?;
+        crate::session_agents::set_agent(&mut connection, id, agent_id)
     }
 
     /// Delete a session and (via `ON DELETE CASCADE`) its messages, message parts,

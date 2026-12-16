@@ -1,11 +1,12 @@
 // Pure composer completion logic: `/` slash-command detection and filtering,
-// `@` mention detection (skills, sessions, workspace files), fuzzy ranking and
-// draft insertion.
+// `@` mention detection (skills, custom primary agents, sessions, workspace
+// files), fuzzy ranking and draft insertion.
 //
 // No React, DOM or Tauri here so every rule is unit-testable and shared by
 // `Composer.tsx` (popup rendering) and `App.tsx` (command execution).
 
 import type {
+  AgentOption,
   ComposerCommand,
   ComposerMcpPrompt,
   ComposerMenu,
@@ -43,6 +44,13 @@ export const MAX_SLASH_ITEMS = 20;
 export const MAX_SKILL_ITEMS = 6;
 
 /**
+ * Maximum number of custom primary-agent rows in the `@` popup **Agents**
+ * group (T65). Only custom primaries are offered — Build is the default and is
+ * selected from the composer agent picker, not by mentioning.
+ */
+export const MAX_AGENT_ITEMS = 6;
+
+/**
  * Non-selectable empty-state text for the `@` popup when nothing matches and
  * the workspace has mentionable skills, sessions and files.
  */
@@ -57,6 +65,7 @@ export const MENTION_EMPTY_LABEL_FILES_ONLY = 'No matching files';
 /** Group headings rendered above the `@` popup rows, in display order. */
 export const MENTION_GROUP_LABELS = {
   skill: 'Skills',
+  agent: 'Agents',
   session: 'Sessions',
   file: 'Files',
 } as const;
@@ -351,9 +360,10 @@ export function filterSkills(
   return ranked.slice(0, limit).map((entry) => entry.skill);
 }
 
-/** One selectable `@` popup row: a skill, a session or a workspace file. */
+/** One selectable `@` popup row: a skill, a custom primary agent, a session or a workspace file. */
 export type MentionItem =
   | { kind: 'skill'; skill: ComposerSkill }
+  | { kind: 'agent'; agent: AgentOption }
   | { kind: 'session'; session: HomeSession }
   | { kind: 'file'; path: string };
 
@@ -363,34 +373,87 @@ export type MentionItem =
  * returned by [`buildMentionItems`]).
  */
 export interface MentionGroup {
-  kind: 'skill' | 'session' | 'file';
+  kind: 'skill' | 'agent' | 'session' | 'file';
   label: string;
   start: number;
   items: MentionItem[];
 }
 
 /**
+ * Filter and rank custom primary agents for an `@` query: name matches (exact →
+ * prefix → substring → subsequence) outrank a description substring fallback
+ * ("coach" or "review"), case-insensitive. Empty queries keep host order and
+ * cap at `limit` (default [`MAX_AGENT_ITEMS`]); ties keep host order.
+ */
+export function filterAgents(
+  agents: readonly AgentOption[],
+  query: string,
+  limit: number = MAX_AGENT_ITEMS,
+): AgentOption[] {
+  if (limit <= 0) return [];
+  const needle = query.trim().toLowerCase();
+  if (needle.length === 0) return agents.slice(0, limit);
+  const ranked: Array<{ agent: AgentOption; score: number; index: number }> = [];
+  agents.forEach((agent, index) => {
+    const name = agent.name.toLowerCase();
+    const description = (agent.description ?? '').toLowerCase();
+    let score: number | null = null;
+    if (name === needle) score = 1200;
+    else if (name.startsWith(needle)) score = 1000 - Math.min(name.length - needle.length, 40);
+    else if (name.includes(needle)) {
+      score = 800 - Math.min(name.indexOf(needle), 40) * 4 - Math.min(name.length - needle.length, 40);
+    } else {
+      const indices = subsequenceMatch(needle, name);
+      if (indices) {
+        let gaps = 0;
+        for (let at = 1; at < indices.length; at += 1) {
+          gaps += indices[at] - indices[at - 1] - 1;
+        }
+        score = 550 - gaps * 4 - Math.min(indices[0] ?? 0, 20) * 2;
+      } else {
+        const descriptionAt = description.indexOf(needle);
+        if (descriptionAt >= 0) {
+          score = 400 - Math.min(descriptionAt * 2, 80) - Math.min(description.length - needle.length, 40);
+        }
+      }
+    }
+    if (score !== null) ranked.push({ agent, score, index });
+  });
+  ranked.sort((left, right) => right.score - left.score || left.index - right.index);
+  return ranked.slice(0, limit).map((entry) => entry.agent);
+}
+
+/**
  * Build the flat, keyboard-navigable `@` popup list: matching **Skills** first
- * (mentionable ids only, T33), then matching **Sessions** (top-level only,
- * newest first, T44), then matching **Files** exactly as before. Empty queries
- * keep host order and cap each group; any other query ranks each group
- * independently. The active thread and archived/hidden/pending-delete rows are
- * filtered by the caller (`selectMentionSessions` in `App.tsx`).
+ * (mentionable ids only, T33), then custom primary **Agents** (T65), then
+ * matching **Sessions** (top-level only, newest first, T44), then matching
+ * **Files** exactly as before. Empty queries keep host order and cap each
+ * group; any other query ranks each group independently. Only custom primary
+ * agents are offered (Build is implicit), and selecting an agent sets the
+ * chat's agent instead of inserting a token. The active thread and
+ * archived/hidden/pending-delete rows are filtered by the caller
+ * (`selectMentionSessions` in `App.tsx`).
  */
 export function buildMentionItems(
   files: readonly string[],
   skills: readonly ComposerSkill[],
   sessions: readonly HomeSession[],
   query: string,
-  limits: { skills?: number; sessions?: number; files?: number } = {},
+  limits: { skills?: number; sessions?: number; files?: number; agents?: number } = {},
+  agents: readonly AgentOption[] = [],
 ): MentionItem[] {
   const skillLimit = limits.skills ?? MAX_SKILL_ITEMS;
+  const agentLimit = limits.agents ?? MAX_AGENT_ITEMS;
   const sessionLimit = limits.sessions ?? MAX_SESSION_ITEMS;
   const fileLimit = limits.files ?? MAX_COMPOSER_ITEMS;
   const mentionable = skills.filter((skill) => isMentionableSkillId(skill.id));
   const skillItems: MentionItem[] = filterSkills(mentionable, query, skillLimit).map((skill) => ({
     kind: 'skill' as const,
     skill,
+  }));
+  const agentItems: MentionItem[] = filterAgents(agents, query, agentLimit).map((agent) => ({
+    kind: 'agent' as const,
+    agent,
   }));
   const mentionableSessions = sessions.filter(
     (session) => session.parent_id === null && isMentionableSessionId(session.id),
@@ -404,11 +467,11 @@ export function buildMentionItems(
     kind: 'file' as const,
     path,
   }));
-  return [...skillItems, ...sessionItems, ...fileItems];
+  return [...skillItems, ...agentItems, ...sessionItems, ...fileItems];
 }
 
 /**
- * Split a flat [`buildMentionItems`] list into contiguous `Skills` /
+ * Split a flat [`buildMentionItems`] list into contiguous `Skills` / `Agents` /
  * `Sessions` / `Files` sections (empty groups are omitted) with the flat index
  * where each starts.
  */
@@ -419,6 +482,11 @@ export function groupMentionItems(items: readonly MentionItem[]): MentionGroup[]
   if (skills.length > 0) {
     groups.push({ kind: 'skill', label: MENTION_GROUP_LABELS.skill, start, items: skills });
     start += skills.length;
+  }
+  const agents = items.filter((item): item is Extract<MentionItem, { kind: 'agent' }> => item.kind === 'agent');
+  if (agents.length > 0) {
+    groups.push({ kind: 'agent', label: MENTION_GROUP_LABELS.agent, start, items: agents });
+    start += agents.length;
   }
   const sessions = items.filter(
     (item): item is Extract<MentionItem, { kind: 'session' }> => item.kind === 'session',
@@ -436,22 +504,27 @@ export function groupMentionItems(items: readonly MentionItem[]): MentionGroup[]
 
 /**
  * Empty-state text for an `@` query with no matches: names only the sections
- * the workspace can actually offer (mentionable skills / sessions), so a
- * skill-less, session-less workspace keeps the original "No matching files"
- * wording.
+ * the workspace can actually offer (mentionable skills / custom primary agents
+ * / sessions), so a skill-less, agent-less, session-less workspace keeps the
+ * original "No matching files" wording.
  */
 export function mentionEmptyLabel(
   skills: readonly ComposerSkill[],
   sessions: readonly HomeSession[] = [],
+  agents: readonly AgentOption[] = [],
 ): string {
   const hasSkills = skills.some((skill) => isMentionableSkillId(skill.id));
+  const hasAgents = agents.length > 0;
   const hasSessions = sessions.some(
     (session) => session.parent_id === null && isMentionableSessionId(session.id),
   );
-  if (hasSkills && hasSessions) return MENTION_EMPTY_LABEL;
-  if (hasSkills) return MENTION_EMPTY_LABEL_SKILLS;
-  if (hasSessions) return MENTION_EMPTY_LABEL_SESSIONS;
-  return MENTION_EMPTY_LABEL_FILES_ONLY;
+  if (!hasSkills && !hasAgents && !hasSessions) return MENTION_EMPTY_LABEL_FILES_ONLY;
+  const parts = ['files'];
+  if (hasSkills) parts.push('skills');
+  if (hasAgents) parts.push('agents');
+  if (hasSessions) parts.push('sessions');
+  if (parts.length === 2) return `No matching ${parts[0]} or ${parts[1]}`;
+  return `No matching ${parts.slice(0, -1).join(', ')}, or ${parts[parts.length - 1]}`;
 }
 
 /**
@@ -489,6 +562,36 @@ export function applyMention(
     value: `${draft.slice(0, start)}${insertion}${draft.slice(end)}`,
     caret: start + insertion.length,
   };
+}
+
+/**
+ * Remove the active `@query` mention token without inserting anything (T65:
+ * selecting an `@agent` row sets the chat's agent instead of leaving a stray
+ * `@coach` token in the prompt). Collapses the doubled space at the junction
+ * and returns the caret where the token started.
+ */
+export function removeMention(
+  draft: string,
+  mention: Pick<MentionSpan, 'start' | 'end'>,
+): { value: string; caret: number } {
+  const start = Math.max(0, Math.min(draft.length, mention.start));
+  const end = Math.max(start, Math.min(draft.length, mention.end));
+  let value = `${draft.slice(0, start)}${draft.slice(end)}`;
+  let caret = start;
+  // If removing the token leaves two spaces (or a leading space) at the
+  // junction, drop one so the prompt stays clean.
+  if (
+    value[start] === ' ' &&
+    (start === 0 || value[start - 1] === ' ' || value[start - 1] === '\n')
+  ) {
+    value = `${value.slice(0, start)}${value.slice(start + 1)}`;
+  } else if (start === value.length && start > 0 && value[start - 1] === ' ') {
+    // Token sat at the end of a word (`explain @co`): drop the separating
+    // space too so the draft ends cleanly.
+    value = value.slice(0, start - 1);
+    caret = start - 1;
+  }
+  return { value, caret };
 }
 
 /**

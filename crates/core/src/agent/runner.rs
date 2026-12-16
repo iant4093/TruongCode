@@ -341,6 +341,16 @@ pub struct AgentRunnerConfig {
     /// from Plan. `custom_subagents` never affects the parent turn, compaction
     /// or titling.
     pub custom_subagents: Vec<CustomSubagentConfig>,
+    /// Whether [`AgentRunner::new`] may register the built-in `subagent` tool
+    /// from the subagent wiring above (default `true`).
+    ///
+    /// T65 custom primary agents can restrict their main-chat toolset with a
+    /// `tools` allowlist/except policy. When that policy excludes `subagent`
+    /// the runtime clears this flag so the tool is not auto-registered, while
+    /// the Explore/General/custom-child wiring and compaction/titling keep
+    /// working unchanged. `false` never removes a `subagent` tool the caller
+    /// explicitly placed in [`Self::tools`].
+    pub subagent_tool_enabled: bool,
 }
 
 impl AgentRunnerConfig {
@@ -390,6 +400,7 @@ impl AgentRunnerConfig {
             subagent: None,
             general_subagent: None,
             custom_subagents: Vec::new(),
+            subagent_tool_enabled: true,
         }
     }
 
@@ -555,6 +566,17 @@ impl AgentRunnerConfig {
         self.custom_subagents = custom_subagents;
         self
     }
+
+    /// Control whether [`AgentRunner::new`] auto-registers the built-in
+    /// `subagent` tool from the subagent wiring (default `true`).
+    ///
+    /// T65 custom primary agents whose `tools` policy excludes `subagent` clear
+    /// this flag; Explore/General/custom children and compaction/titling stay
+    /// wired. An explicitly registered tool named `subagent` is never removed.
+    pub fn with_subagent_tool_enabled(mut self, enabled: bool) -> Self {
+        self.subagent_tool_enabled = enabled;
+        self
+    }
 }
 
 impl fmt::Debug for AgentRunnerConfig {
@@ -604,6 +626,7 @@ impl fmt::Debug for AgentRunnerConfig {
                     .map(|custom| custom.name.as_str())
                     .collect::<Vec<_>>(),
             )
+            .field("subagent_tool_enabled", &self.subagent_tool_enabled)
             .finish_non_exhaustive()
     }
 }
@@ -639,6 +662,7 @@ impl Clone for AgentRunnerConfig {
             subagent: self.subagent.clone(),
             general_subagent: self.general_subagent.clone(),
             custom_subagents: self.custom_subagents.clone(),
+            subagent_tool_enabled: self.subagent_tool_enabled,
         }
     }
 }
@@ -747,7 +771,7 @@ impl AgentRunner {
             .clone()
             .or_else(|| config.general_subagent.clone());
         let has_custom = !config.custom_subagents.is_empty();
-        if explore_config.is_some() || has_custom {
+        if (explore_config.is_some() || has_custom) && config.subagent_tool_enabled {
             let already_registered = config
                 .tools
                 .iter()

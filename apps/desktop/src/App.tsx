@@ -82,6 +82,7 @@ import {
   rewindSessionToMessage,
   redoSnapshot,
   sendPrompt,
+  setAgent,
   setGeneralModel,
   setModel,
   setMcpServerEnabled,
@@ -283,6 +284,7 @@ import {
   setChatAccessMode,
   type AccessMode,
 } from './lib/accessMode';
+import { agentDisplayName, nextAgentId } from './lib/agents';
 import {
   ensureNotificationPermission,
   sendDesktopNotification,
@@ -633,6 +635,8 @@ interface AppState {
   switchingModel: boolean;
   /** True while `set_reasoning_effort` is rebuilding the runtime (T6.1). */
   switchingEffort: boolean;
+  /** T65: true while `set_agent` is switching the active chat's primary agent. */
+  switchingAgent: boolean;
   /** Session row action menu (Rename / Fork / Delete) + its anchor (T6.2).
    *  T27: `point` places the same menu at a right-click pointer; `session` /
    *  `workspacePath` carry a Home/Search row's cross-workspace identity. */
@@ -842,6 +846,7 @@ function initialAppState(): AppState {
     pendingSessionId: null,
     switchingModel: false,
     switchingEffort: false,
+    switchingAgent: false,
     sessionMenu: null,
     deleteTarget: null,
     deleting: false,
@@ -3764,6 +3769,71 @@ export function App() {
         switchingModel: false,
       }));
     }
+  }
+
+  // T65: select the primary agent for the active chat (`'build'` or a loaded
+  // custom primary). Idle-only: while a turn runs the host refuses with
+  // `Finish the running turn before switching agents.` and nothing changes.
+  // The returned snapshot reports the effective model (`model_id`) — a custom
+  // agent's `model` override — and the per-chat agent persisted backend-side.
+  async function handleSetAgent(agentId: string) {
+    flushPendingDeltas();
+    const cur = ref.current;
+    if (
+      cur.phase !== 'ready' ||
+      cur.switchingAgent ||
+      cur.resyncing ||
+      cur.pendingSessionId !== null ||
+      isUpdateInFlight(cur.update.phase)
+    ) {
+      return;
+    }
+    if (cur.board.agent === agentId) return;
+    if (cur.board.busy || cur.board.cancelling) {
+      pushToast('error', 'Finish the running turn before switching agents.');
+      return;
+    }
+    if (cur.board.mode === 'explore') {
+      pushToast('info', 'Explore sessions run read-only; custom agents are unavailable.');
+      return;
+    }
+    update((s) => ({ ...s, switchingAgent: true }));
+    try {
+      const snapshot = await setAgent(agentId);
+      update((s) => ({
+        ...s,
+        board: stateFromSnapshot(snapshot, s.board),
+        switchingAgent: false,
+      }));
+      lastResyncAtRef.current = Date.now();
+      pushToast('success', `Agent: ${agentDisplayName(snapshot.agent ?? 'build')}.`);
+    } catch (reason) {
+      update((s) => ({ ...s, switchingAgent: false }));
+      pushToast('error', describeError(reason));
+    }
+  }
+
+  /**
+   * T65: `⌘.` / `⇧⌘.` cycle Build ↔ custom primary agents (wrap). A clean
+   * no-op with no toast when no custom primary agents are loaded, matching
+   * OpenCode's `agent.cycle`; while busy it shows the safe refusal toast.
+   */
+  function cycleAgent(reverse = false) {
+    const cur = ref.current;
+    if (cur.phase !== 'ready') return;
+    if (cur.board.agents.length === 0) return;
+    if (cur.board.busy || cur.board.cancelling) {
+      pushToast('error', 'Finish the running turn before switching agents.');
+      return;
+    }
+    if (cur.board.mode === 'explore') {
+      pushToast('info', 'Explore sessions run read-only; custom agents are unavailable.');
+      return;
+    }
+    if (cur.switchingAgent || cur.resyncing) return;
+    const next = nextAgentId(cur.board.agent, cur.board.agents, reverse);
+    if (next === null || next === cur.board.agent) return;
+    void handleSetAgent(next);
   }
 
   // T6.1: select a reasoning variant for the active model. The host validates
@@ -7862,6 +7932,26 @@ export function App() {
         handleOpenSettings();
         return;
       }
+      case 'cycleAgent':
+      case 'reverseCycleAgent': {
+        // T65: OpenCode `agent.cycle` / `agent.cycle.reverse` (Mod+. / Mod+Shift+.).
+        // Own overlay/busy policy: no-op with no toast when no custom primary
+        // agents exist; a clean refusal toast while busy; never runs behind a
+        // modal or during a workspace/session transition.
+        if (
+          cur.workspaceOpen ||
+          cur.setupReconfigure ||
+          cur.pendingSessionId !== null ||
+          cur.resyncing ||
+          isUpdateInFlight(cur.update.phase) ||
+          currentPermission(cur.board.permissions) !== null
+        ) {
+          return;
+        }
+        event.preventDefault();
+        cycleAgent(action === 'reverseCycleAgent');
+        return;
+      }
       default:
         return;
     }
@@ -7925,6 +8015,9 @@ export function App() {
   }, []);
   const onAccessModeStable = useCallback((next: AccessMode) => {
     handleAccessModeChange(next);
+  }, []);
+  const onAgentStable = useCallback((agentId: string) => {
+    void handleSetAgent(agentId);
   }, []);
   const onOpenModelPickerStable = useCallback(() => {
     openModelPicker();
@@ -9217,6 +9310,12 @@ export function App() {
           }
           focusSignal={state.focusSignal}
           mode={board.mode}
+          agents={board.agents}
+          agent={board.agent}
+          onAgent={onAgentStable}
+          agentPending={state.switchingAgent}
+          modePending={state.legacyModePending}
+          cycleAgentHint={shortcuts.cycleAgent}
           accessMode={activeAccessMode}
           onAccessMode={onAccessModeStable}
           modelId={board.modelId}

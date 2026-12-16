@@ -515,6 +515,8 @@ impl SubagentTool {
             subagent: None,
             general_subagent: None,
             custom_subagents: Vec::new(),
+            // No subagent wiring exists on a child; also never auto-register.
+            subagent_tool_enabled: false,
         };
         let child = AgentRunner::new(child_config);
 

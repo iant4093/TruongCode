@@ -568,15 +568,29 @@ function ModelOverrideCard({
   );
 }
 
+/** Human badge label for an OpenCode agent mode. */
+function agentModeLabel(mode: string): string {
+  switch (mode) {
+    case 'primary':
+      return 'Primary';
+    case 'subagent':
+      return 'Subagent';
+    default:
+      return 'All';
+  }
+}
+
 /**
- * Read-only **Custom subagents** list (T52). Definitions are Markdown files
+ * Read-only **Custom agents** list (T52/T65). Definitions are Markdown files
  * in `.opencode/agents/<name>.md` (project, which overrides global) or the
  * global `agents/` folder; the list is the effective loaded set and refreshes
- * with the settings overview on save/rebuild/workspace switch. There is no
- * editor here — the files are the source of truth and the prompt body never
- * leaves the backend.
+ * with the settings overview on save/rebuild/workspace switch. `primary`/`all`
+ * agents are selectable as the main chat agent from the composer picker and
+ * `@` popup; `subagent`/`all` agents can be called through the `subagent`
+ * tool. There is no editor here — the files are the source of truth and the
+ * prompt body never leaves the backend.
  */
-function CustomSubagentsCard({
+function CustomAgentsCard({
   customAgents,
   notices,
 }: {
@@ -592,11 +606,13 @@ function CustomSubagentsCard({
       <div className="settings-custom-agents-head">
         <div className="settings-custom-agents-copy">
           <h4 id="settings-custom-agents-title" className="settings-card-title">
-            Custom subagents
+            Custom agents
           </h4>
           <p className="muted settings-card-description">
             Markdown definitions from <code>.opencode/agents/&lt;name&gt;.md</code> and your global{' '}
-            <code>agents/</code> folder. The <code>subagent</code> tool can call each one by name.
+            <code>agents/</code> folder. <code>primary</code>/<code>all</code> agents appear in the
+            composer agent picker; <code>subagent</code>/<code>all</code> agents can be called by the{' '}
+            <code>subagent</code> tool.
           </p>
         </div>
         <span className="settings-custom-agents-count muted" aria-live="polite">
@@ -608,15 +624,19 @@ function CustomSubagentsCard({
           Add <code>.opencode/agents/&lt;name&gt;.md</code>.
         </p>
       ) : (
-        <ul className="settings-custom-agents-list" aria-label="Loaded custom subagents">
+        <ul className="settings-custom-agents-list" aria-label="Loaded custom agents">
           {customAgents.map((agent) => (
             <li
               key={agent.name}
               className="settings-custom-agent"
               data-custom-agent={agent.name}
+              data-custom-agent-mode={agent.mode}
             >
               <div className="settings-custom-agent-head">
                 <code className="settings-custom-agent-name">{agent.name}</code>
+                <span className={`settings-custom-agent-mode is-${agent.mode}`}>
+                  {agentModeLabel(agent.mode)}
+                </span>
                 <span className={`settings-custom-agent-scope is-${agent.scope}`}>
                   {agent.scope === 'project' ? 'Project' : 'Global'}
                 </span>
@@ -634,7 +654,7 @@ function CustomSubagentsCard({
         </ul>
       )}
       {notices.length > 0 && (
-        <ul className="settings-custom-agents-notices" aria-label="Custom subagent notices">
+        <ul className="settings-custom-agents-notices" aria-label="Custom agent notices">
           {notices.map((notice, index) => (
             <li key={`${index}-${notice}`}>{notice}</li>
           ))}
@@ -703,9 +723,9 @@ export function ModelsPanel({
   onSetTitleModel: (model: string | null) => void;
   onSetSubagentModel: (model: string | null) => void;
   onSetGeneralModel: (model: string | null) => void;
-  /** T52: loaded custom subagent definitions (read-only list). */
+  /** T52/T65: loaded custom agent definitions (read-only list, all modes). */
   customAgents: readonly CustomAgentSetting[];
-  /** T52: non-fatal loader notices (skipped/ignored definitions). */
+  /** T52/T65: non-fatal loader notices (skipped/ignored definitions). */
   customAgentNotices: readonly string[];
 }) {
   const [query, setQuery] = useState('');
@@ -802,7 +822,7 @@ export function ModelsPanel({
         onSelect={onSetGeneralModel}
       />
 
-      <CustomSubagentsCard customAgents={customAgents} notices={customAgentNotices} />
+      <CustomAgentsCard customAgents={customAgents} notices={customAgentNotices} />
 
       <div className="settings-models-toolbar">
         <div className="settings-search-field">

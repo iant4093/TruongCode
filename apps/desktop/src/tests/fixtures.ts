@@ -146,6 +146,8 @@ export function snapshot(overrides: Partial<WorkspaceSnapshot> = {}): WorkspaceS
     workspace_path: '/work/demo',
     model_id: 'claude-sonnet-4-5',
     mode: 'build',
+    agent: 'build',
+    agents: [],
     reasoning_effort: null,
     reasoning_variants: reasoningVariants(),
     busy: false,

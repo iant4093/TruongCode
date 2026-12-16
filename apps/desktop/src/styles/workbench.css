@@ -15129,6 +15129,7 @@ html[data-resolved-scheme='dark'][data-theme-preset]:not([data-theme-preset='def
 html[data-resolved-scheme='dark'][data-theme-preset]:not([data-theme-preset='default']) .model-picker-panel,
 html[data-resolved-scheme='dark'][data-theme-preset]:not([data-theme-preset='default']) .terminal-context-menu,
 html[data-resolved-scheme='dark'][data-theme-preset]:not([data-theme-preset='default']) .composer-access-menu,
+html[data-resolved-scheme='dark'][data-theme-preset]:not([data-theme-preset='default']) .composer-agent-menu,
 html[data-resolved-scheme='dark'][data-theme-preset]:not([data-theme-preset='default']) .composer-popup {
   background: var(--preset-elevated);
   border-color: var(--preset-border-strong);
@@ -17519,3 +17520,167 @@ html[data-resolved-scheme='dark'][data-theme-preset]:not([data-theme-preset='def
 html[data-resolved-scheme='light'] .tab-unread-dot {
   box-shadow: 0 0 0 2px rgba(45, 93, 149, 0.12);
 }
+
+/* T65: composer custom-primary agent picker. Rendered only when custom primary
+   agents are loaded (Build is implicit, custom names come from `agents`); the
+   toolbar order is + · agent · read-only note · model · variant · access. */
+.composer-agent {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+}
+
+.composer-agent-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 29px;
+  max-width: 160px;
+  padding: 4px 7px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 450;
+  line-height: 1.4;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.composer-agent-trigger:hover:not(:disabled),
+.composer-agent-trigger[aria-expanded='true'] {
+  background: rgba(255, 255, 255, 0.055);
+  color: var(--text-primary);
+}
+
+.composer-agent.is-custom .composer-agent-trigger {
+  color: var(--text-primary);
+}
+
+.composer-agent-trigger:focus-visible {
+  outline: 2px solid #aaa;
+  outline-offset: 1px;
+}
+
+.composer-agent-trigger:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.composer-agent-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer-agent-menu {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 8px);
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  width: 304px;
+  max-width: min(304px, calc(100vw - 24px));
+  padding: 4px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: #242424;
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.55);
+}
+
+.composer-agent-option {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  width: 100%;
+  padding: 7px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.composer-agent-option:hover,
+.composer-agent-option:focus-visible {
+  background: rgba(255, 255, 255, 0.07);
+  outline: none;
+}
+
+.composer-agent-option.is-active {
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.composer-agent-option-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.composer-agent-option-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer-agent-option-badge {
+  margin-left: auto;
+  flex: none;
+  padding: 1px 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  color: var(--text-muted);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.composer-agent-option-desc {
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.composer-popup-agent .composer-popup-name {
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.settings-custom-agent-mode {
+  flex: none;
+  margin-left: auto;
+  padding: 1px 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  color: var(--text-muted);
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.settings-custom-agent-mode.is-primary {
+  color: var(--info-text);
+}
+
+.settings-custom-agent-mode + .settings-custom-agent-scope {
+  margin-left: 0;
+}
+
+html[data-resolved-scheme='light'] .composer-agent-trigger:hover:not(:disabled),
+html[data-resolved-scheme='light'] .composer-agent-trigger[aria-expanded='true'] { background: rgba(0, 0, 0, 0.065); color: #1f1e1b; }
+html[data-resolved-scheme='light'] .composer-agent-menu { background: #ffffff; border-color: #c9c4b9; box-shadow: 0 12px 30px rgba(40, 35, 25, 0.16); }
+html[data-resolved-scheme='light'] .composer-agent-option:hover,
+html[data-resolved-scheme='light'] .composer-agent-option:focus-visible { background: rgba(0, 0, 0, 0.055); }
+html[data-resolved-scheme='light'] .composer-agent-option.is-active { background: rgba(0, 0, 0, 0.04); }

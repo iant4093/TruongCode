@@ -75,6 +75,8 @@ export type KeymapActionId =
   | 'toggleAutoAccept'
   | 'pickModel'
   | 'cycleVariant'
+  | 'cycleAgent'
+  | 'reverseCycleAgent'
   | 'toggleTerminal'
   | 'focusComposer';
 
@@ -287,6 +289,24 @@ export const KEYMAP_ACTIONS: readonly KeymapAction[] = [
     label: 'Cycle reasoning variant',
     description: 'Cycle the active model’s reasoning variant (wraps to Default)',
     defaults: { mac: ['Mod+Shift+D'], other: ['Mod+Shift+D'] },
+  },
+  {
+    id: 'cycleAgent',
+    group: 'models',
+    label: 'Cycle agent',
+    description:
+      'Switch to the next primary agent (Build ↔ custom primary agents; no-op when none are loaded)',
+    // OpenCode `agent.cycle` (`base::Bind::Agent`): mod+. on every platform.
+    defaults: { mac: ['Mod+.'], other: ['Mod+.'] },
+  },
+  {
+    id: 'reverseCycleAgent',
+    group: 'models',
+    label: 'Reverse cycle agent',
+    description:
+      'Switch to the previous primary agent (Build ↔ custom primary agents; no-op when none are loaded)',
+    // OpenCode `agent.cycle.reverse` (`base::Bind::AgentBack`): mod+shift+.
+    defaults: { mac: ['Mod+Shift+.'], other: ['Mod+Shift+.'] },
   },
   {
     id: 'toggleTerminal',
@@ -1617,8 +1637,8 @@ const FIXED_SHORTCUT_ROWS: readonly FixedShortcutDef[] = [
   {
     id: 'composerMention',
     group: 'composer',
-    label: 'Mention a file',
-    description: 'Mention a workspace file as context',
+    label: 'Mention context',
+    description: 'Mention a skill, a custom primary agent, a session or a workspace file',
     keys: { mac: ['@'], other: ['@'] },
   },
   {

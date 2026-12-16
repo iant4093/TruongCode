@@ -1125,10 +1125,11 @@ pub fn build_settings_overview(config_path: &Path, table: &toml::Table) -> Setti
     }
 }
 
-/// Project loaded custom subagent definitions (T52) into the read-only
+/// Project loaded custom agent definitions (T52/T65) into the read-only
 /// Settings → Models list, sorted by name (the loader map is a `BTreeMap`).
-/// Only the name, one-line description, layer scope, configured model override
-/// and a compact tool summary are exposed — never the system-prompt body.
+/// Only the name, one-line description, layer scope, mode, configured model
+/// override and a compact tool summary are exposed — never the system-prompt
+/// body.
 pub fn custom_agent_settings(
     agents: &BTreeMap<String, CustomAgentDefinition>,
 ) -> Vec<CustomAgentSettingDto> {
@@ -1142,14 +1143,15 @@ pub fn custom_agent_settings(
                 opencode_integrations::config::ConfigScope::Project => "project",
             }
             .to_owned(),
+            mode: agent.mode.as_str().to_owned(),
             model: agent.model.clone(),
             tools: agent.tools.summary(),
         })
         .collect()
 }
 
-/// Attach the runtime's loaded custom subagent definitions and loader notices
-/// to a [`SettingsOverview`] built from the global config table.
+/// Attach the runtime's loaded custom agent definitions and loader notices to
+/// a [`SettingsOverview`] built from the global config table.
 pub fn attach_custom_agents(
     mut overview: SettingsOverview,
     agents: &BTreeMap<String, CustomAgentDefinition>,

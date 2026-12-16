@@ -22,8 +22,8 @@
 //! | Key | Meaning |
 //! | :--- | :--- |
 //! | `description` | One-line description shown to the model and in Settings; falls back to the first body line |
-//! | `mode` | `subagent` / `all` (both invokable as subagents; default `all`); `primary` is skipped with a notice |
-//! | `model` | Optional catalog model id; resolved by the runtime, Automatic (chat model) when absent/unavailable |
+//! | `mode` | `primary` (selectable as the main chat agent), `subagent` (subagent tool only), `all` (both; default `all`) |
+//! | `model` | Optional catalog model id; resolved by the runtime, Automatic (chat model) when absent/unavailable. A primary has its own model override; subagent children keep their resolved model |
 //! | `tools` | Either a comma/space-separated strict allowlist (`read, glob, grep`) or an indented OpenCode-style boolean map (`write: false`); default = full parent toolset minus `subagent` |
 //! | `temperature` | Optional finite value `0..=2`, applied to the child's provider requests |
 //! | `steps` / `maxSteps` | Optional child step budget (1–100) |
@@ -59,27 +59,49 @@ pub const CUSTOM_AGENT_TEMPERATURE_MAX: f32 = 2.0;
 pub const CUSTOM_AGENT_MAX_STEPS: usize = 100;
 /// Agent names reserved for the built-in subagents.
 pub const RESERVED_AGENT_NAMES: [&str; 2] = ["explore", "general"];
+/// Agent names reserved for the built-in primary chat agent (`Build`). A
+/// custom agent cannot shadow the default agent id.
+pub const RESERVED_PRIMARY_AGENT_NAMES: [&str; 1] = ["build"];
 
-/// How a custom agent may be invoked.
+/// How a custom agent may be invoked (OpenCode `mode` frontmatter, T65).
 ///
-/// Both accepted OpenCode modes are invokable through the built-in `subagent`
-/// tool; `primary` definitions are skipped with a notice (the desktop has no
-/// primary-agent picker yet).
+/// * `primary` — selectable as the **main chat agent**; not offered through
+///   the `subagent` tool.
+/// * `subagent` — invokable only through the built-in `subagent` tool; not
+///   listed in the composer agent picker.
+/// * `all` (the default when `mode` is omitted) — both a main chat agent and
+///   a `subagent` tool target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CustomAgentMode {
-    /// OpenCode `mode: subagent` (or `all`): selectable through `subagent`.
+    /// OpenCode `mode: primary`: main chat agent only.
+    Primary,
+    /// OpenCode `mode: subagent`: `subagent` tool only.
     Subagent,
-    /// OpenCode `mode: all` / missing `mode`: selectable through `subagent`.
+    /// OpenCode `mode: all` / missing `mode`: both main chat agent and `subagent`.
     All,
 }
 
 impl CustomAgentMode {
-    /// Wire/config spelling (`subagent` or `all`).
+    /// Wire/config spelling (`primary`, `subagent` or `all`).
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Primary => "primary",
             Self::Subagent => "subagent",
             Self::All => "all",
         }
+    }
+
+    /// Whether this definition is selectable as the main chat agent (the
+    /// composer agent picker and `set_agent` accept `primary` and `all`).
+    pub fn is_primary_selectable(self) -> bool {
+        matches!(self, Self::Primary | Self::All)
+    }
+
+    /// Whether this definition is invokable through the `subagent` tool
+    /// (`subagent` and `all`; `primary`-only definitions are excluded from the
+    /// tool schema).
+    pub fn is_subagent_selectable(self) -> bool {
+        matches!(self, Self::Subagent | Self::All)
     }
 }
 
@@ -134,7 +156,7 @@ pub struct CustomAgentDefinition {
     pub temperature: Option<f32>,
     /// Optional child step budget (`steps` / `maxSteps`, 1–100).
     pub max_steps_per_turn: Option<usize>,
-    /// Declared OpenCode mode (`subagent` or `all`; `primary` is skipped).
+    /// Declared OpenCode mode (`primary`, `subagent` or `all`).
     pub mode: CustomAgentMode,
     /// Source Markdown file.
     pub path: PathBuf,
@@ -159,9 +181,9 @@ pub struct LoadedCustomAgents {
 /// Within a layer the `agent/` alias directory is read before `agents/`, so
 /// `agents/` wins on a name collision; project definitions override global
 /// ones. Missing directories are fine. A per-file problem (malformed
-/// frontmatter, invalid name/value, oversize or symlinked file, disabled or
-/// primary-mode agent) skips just that file and records a notice. A directory
-/// that exists but cannot be listed is a typed [`ConfigError::Read`].
+/// frontmatter, invalid name/value, oversize or symlinked file, disabled
+/// agent) skips just that file and records a notice. A directory that exists
+/// but cannot be listed is a typed [`ConfigError::Read`].
 pub fn load_custom_agents(paths: &ConfigPaths) -> Result<LoadedCustomAgents, ConfigError> {
     let mut loaded = LoadedCustomAgents::default();
     let directories = [
@@ -326,6 +348,11 @@ fn validate_agent_name(name: &str) -> Result<(), String> {
             "the name `{name}` is reserved for the built-in subagent"
         ));
     }
+    if RESERVED_PRIMARY_AGENT_NAMES.contains(&name) {
+        return Err(format!(
+            "the name `{name}` is reserved for the built-in Build agent"
+        ));
+    }
     Ok(())
 }
 
@@ -375,8 +402,8 @@ fn load_one(
         }
     }
 
-    // `mode`: both `subagent` and `all` are invokable as subagents; `primary`
-    // is a larger picker feature that does not exist yet, so skip with notice.
+    // `mode`: `primary` is selectable as the main chat agent, `subagent` is
+    // tool-only and `all` (the default) is both (T65).
     let mode = match document
         .get("mode")
         .map(str::trim)
@@ -384,15 +411,10 @@ fn load_one(
     {
         None | Some("all") => CustomAgentMode::All,
         Some("subagent") => CustomAgentMode::Subagent,
-        Some("primary") => {
-            return Err(format!(
-                "`{}`: mode `primary` custom agents are not supported yet; only `subagent` and `all` definitions are invokable through the subagent tool",
-                path.display()
-            ))
-        }
+        Some("primary") => CustomAgentMode::Primary,
         Some(other) => {
             return Err(format!(
-                "`{}`: invalid mode `{other}`; expected `subagent`, `all` or `primary`",
+                "`{}`: invalid mode `{other}`; expected `primary`, `subagent` or `all`",
                 path.display()
             ))
         }

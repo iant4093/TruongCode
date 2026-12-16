@@ -402,6 +402,7 @@ fn harness(options: Options) -> Harness {
         subagent: None,
         general_subagent: None,
         custom_subagents: Vec::new(),
+        subagent_tool_enabled: true,
     };
     Harness {
         provider,

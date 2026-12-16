@@ -21,8 +21,8 @@ use uuid::Uuid;
 
 use opencode_core::agent::{
     AgentError, AgentRunner, AgentRunnerConfig, AllowAllPermissionRequester, ImageAttachment,
-    InMemoryMessageStore, MessageStore, NoopFileTracker, NoopSnapshotManager, TurnOutcome,
-    DEFAULT_COMPACTION_THRESHOLD, DEFAULT_MAX_STEPS_PER_TURN, DEFAULT_TITLE_TIMEOUT,
+    InMemoryMessageStore, MessageStore, NoopFileTracker, NoopSnapshotManager, SubagentConfig,
+    TurnOutcome, DEFAULT_COMPACTION_THRESHOLD, DEFAULT_MAX_STEPS_PER_TURN, DEFAULT_TITLE_TIMEOUT,
     MAX_TOOL_OUTPUT_BYTES, MAX_TOOL_OUTPUT_LINES,
 };
 use opencode_core::event::{AgentEvent, EventBus, TurnStopReason};
@@ -861,6 +861,7 @@ fn harness(options: Options) -> Harness {
         subagent: None,
         general_subagent: None,
         custom_subagents: Vec::new(),
+        subagent_tool_enabled: true,
     };
     let runner = AgentRunner::new(config);
 
@@ -3206,4 +3207,49 @@ fn agent_runner_and_config_are_send_and_sync() {
     runner.cancel();
     assert!(runner.is_cancelled());
     assert!(runner.cancel_token().is_cancelled());
+}
+
+#[tokio::test]
+async fn subagent_tool_enabled_false_keeps_child_wiring_but_omits_the_tool() {
+    // T65: a custom primary agent whose `tools` policy excludes `subagent`
+    // clears `subagent_tool_enabled`; the auto-registered tool disappears while
+    // Explore/General wiring and the rest of the registry stay intact.
+    let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new(Vec::new()));
+    let store: Arc<dyn MessageStore> = Arc::new(InMemoryMessageStore::new());
+    let model = default_model();
+    let config = |enabled: bool| {
+        AgentRunnerConfig::new(
+            Uuid::new_v4(),
+            Arc::clone(&provider),
+            model.clone(),
+            "You are a test agent.",
+            Arc::clone(&store),
+        )
+        .with_subagent(SubagentConfig::new(Arc::clone(&provider), model.clone()))
+        .with_subagent_tool_enabled(enabled)
+    };
+
+    let enabled = AgentRunner::new(config(true));
+    assert!(
+        enabled
+            .config()
+            .tools
+            .iter()
+            .any(|tool| tool.name() == "subagent"),
+        "default keeps the auto-registered subagent tool"
+    );
+
+    let disabled = AgentRunner::new(config(false));
+    assert!(
+        !disabled
+            .config()
+            .tools
+            .iter()
+            .any(|tool| tool.name() == "subagent"),
+        "false omits the auto-registered subagent tool"
+    );
+    assert!(
+        disabled.config().subagent.is_some(),
+        "Explore/compaction wiring stays configured"
+    );
 }

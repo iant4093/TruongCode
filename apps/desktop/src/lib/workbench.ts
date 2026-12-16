@@ -19,6 +19,7 @@
 import type {
   AgentEvent,
   AgentMode,
+  AgentOption,
   ImageAttachmentInput,
   LspDiagnostic,
   ModelDto,
@@ -56,6 +57,14 @@ export interface WorkbenchState {
   workspacePath: string;
   modelId: string;
   mode: AgentMode;
+  /**
+   * T65: selected primary agent for the active chat (`'build'` or a custom
+   * primary agent name) and the loaded custom primary agents offered by the
+   * composer picker / `@` menu. `agents` is empty when no custom primaries
+   * exist (picker hidden, `⌘.` no-op).
+   */
+  agent: string;
+  agents: AgentOption[];
   /** Current reasoning-effort variant (T6.1); null = Default. */
   reasoningEffort: ReasoningEffort | null;
   /** Selectable variants for the active model, `Default` first. */
@@ -96,6 +105,8 @@ export function initialState(): WorkbenchState {
     workspacePath: '',
     modelId: '',
     mode: 'build',
+    agent: 'build',
+    agents: [],
     reasoningEffort: null,
     reasoningVariants: [],
     busy: false,
@@ -669,6 +680,8 @@ export function stateFromSnapshot(
     workspacePath: snapshot.workspace_path,
     modelId: snapshot.model_id,
     mode: snapshot.mode,
+    agent: snapshot.agent ?? 'build',
+    agents: snapshot.agents ?? [],
     reasoningEffort: snapshot.reasoning_effort ?? null,
     reasoningVariants: snapshot.reasoning_variants ?? [],
     busy: snapshot.busy,
@@ -730,6 +743,7 @@ export function stateFromSessionDetail(
     sessions: upsertSession(state.sessions, session),
     mode: detail.mode,
     modelId: detail.model_id,
+    agent: detail.agent ?? 'build',
     reasoningEffort: detail.reasoning_effort ?? null,
     reasoningVariants: detail.reasoning_variants ?? [],
     busy,

@@ -1,0 +1,472 @@
+// @vitest-environment jsdom
+// T65 DOM tests for the composer custom-primary agent picker and the `@`
+// popup Agents group:
+//  * picker hidden when no custom primary agents are loaded;
+//  * visible with Build + custom primary options (name/description/model badge),
+//    role=menu / menuitemradio, keyboard Arrow/Home/End/Enter/Esc, disabled
+//    while busy / locked / Explore / pending;
+//  * `@` popup Agents group selects the chat's agent (onAgent) without
+//    inserting a stray `@token`, clears the typed query and closes the popup.
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Composer } from '../components/Composer';
+import type { AgentOption, ComposerSkill, HomeSession } from '../contract';
+import { buildDesktopCommands } from '../lib/composer';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const COMMANDS = buildDesktopCommands(null);
+const noop = () => {};
+
+const AGENTS: AgentOption[] = [
+  {
+    name: 'coach',
+    description: 'Coaches replies with a custom prompt',
+    scope: 'project',
+    mode: 'primary',
+    model: null,
+    tools: 'Only: read, glob, subagent',
+  },
+  {
+    name: 'reviewer',
+    description: 'Reviews diffs and reports findings',
+    scope: 'global',
+    mode: 'all',
+    model: 'claude-sonnet-4-5',
+    tools: 'Only: read, glob, grep',
+  },
+];
+
+const SKILLS: ComposerSkill[] = [
+  {
+    id: 'release-notes',
+    name: 'Release notes',
+    description: 'Write release notes',
+    scope: 'project',
+    path: '.opencode/skills/release-notes/SKILL.md',
+  },
+];
+
+const SESSIONS: HomeSession[] = [
+  {
+    id: '550e8400-e29b-41d4-a716-446655440000',
+    parent_id: null,
+    title: 'Release checklist',
+    mode: 'build',
+    model_id: 'test-model',
+    workspace_path: '/work/demo',
+    created_at: 1_700_000_000_000,
+    updated_at: 1_700_000_000_500,
+  },
+];
+
+describe('Composer — custom primary agent picker + @agents (T65)', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  interface Options {
+    value?: string;
+    onChange?: (next: string) => void;
+    agents?: AgentOption[];
+    agent?: string;
+    onAgent?: (agentId: string) => void;
+    busy?: boolean;
+    locked?: boolean;
+    mode?: 'build' | 'plan' | 'explore';
+    agentPending?: boolean;
+    modePending?: boolean;
+    cycleAgentHint?: string;
+    files?: string[];
+    skills?: ComposerSkill[];
+    sessions?: HomeSession[];
+    ariaShortcuts?: Record<string, string>;
+  }
+
+  function render(options: Options = {}) {
+    const onAgent = vi.fn(options.onAgent ?? noop);
+    const onChange = vi.fn(options.onChange ?? noop);
+    const props = {
+      value: options.value ?? '',
+      onChange,
+      busy: options.busy ?? false,
+      cancelling: false,
+      statusText: '',
+      canSend: false,
+      locked: options.locked ?? false,
+      focusSignal: 0,
+      mode: options.mode ?? 'build',
+      agents: options.agents ?? [],
+      agent: options.agent ?? 'build',
+      onAgent,
+      agentPending: options.agentPending ?? false,
+      modePending: options.modePending ?? false,
+      cycleAgentHint: options.cycleAgentHint ?? '',
+      accessMode: 'ask' as const,
+      onAccessMode: noop,
+      modelId: 'test-model',
+      models: [],
+      modelBusy: false,
+      modelPickerOpen: false,
+      onOpenModelPicker: noop,
+      historyCount: 0,
+      historyCursor: null,
+      historySignal: 0,
+      onHistoryNavigate: noop,
+      reasoningEffort: null,
+      reasoningVariants: [],
+      reasoningPending: false,
+      onReasoningEffort: noop,
+      workspacePath: '/work/demo',
+      projectMenuOpen: false,
+      projectDisabled: false,
+      onOpenProjectMenu: noop,
+      worktreeLabel: 'Worktrees',
+      worktreeTitle: '',
+      worktreeActive: false,
+      worktreeMenuOpen: false,
+      worktreeDisabled: false,
+      onOpenWorktreeMenu: noop,
+      commands: COMMANDS,
+      files: options.files ?? [],
+      skills: options.skills ?? [],
+      sessions: options.sessions ?? [],
+      onCommand: noop,
+      onAttachError: noop,
+      ariaShortcuts: options.ariaShortcuts,
+      onSend: noop,
+      onQueue: noop,
+      onSteer: noop,
+      queuedCount: 0,
+      onCancel: noop,
+      images: [],
+      onImagesChange: noop,
+      quotes: [],
+      onRemoveQuote: noop,
+      onClearQuotes: noop,
+    };
+    act(() => {
+      root.render(createElement(Composer, props));
+    });
+    return { onAgent, onChange };
+  }
+
+  const trigger = () =>
+    container.querySelector<HTMLButtonElement>('[data-testid="composer-agent-trigger"]');
+  const menu = () => container.querySelector<HTMLElement>('[role="menu"][aria-label="Agent"]');
+  const options = () =>
+    Array.from(container.querySelectorAll<HTMLButtonElement>('[data-agent-option]'));
+
+  async function flush() {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+  }
+
+  it('hides the picker entirely when no custom primary agents are loaded', () => {
+    render({ agents: [] });
+    expect(trigger()).toBeNull();
+    expect(container.querySelector('.composer-agent')).toBeNull();
+    expect(menu()).toBeNull();
+    // No fake Build control or mode drift: the toolbar still has the model
+    // trigger and access control only.
+    expect(container.querySelector('[data-testid="composer-model-button"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="composer-access-trigger"]')).not.toBeNull();
+    expect(container.querySelector('.composer-toolbar')?.textContent ?? '').not.toContain('Agent');
+  });
+
+  it('shows Build + custom primary options with name, description and model badges', () => {
+    render({
+      agents: AGENTS,
+      agent: 'build',
+      cycleAgentHint: '⌘.',
+      ariaShortcuts: { cycleAgent: 'Meta+.' },
+    });
+    const control = trigger();
+    expect(control).not.toBeNull();
+    expect(control?.textContent).toContain('Build');
+    expect(control?.getAttribute('aria-label')).toBe('Agent: Build');
+    expect(control?.getAttribute('aria-haspopup')).toBe('menu');
+    expect(control?.getAttribute('aria-expanded')).toBe('false');
+    expect(control?.getAttribute('aria-keyshortcuts')).toBe('Meta+.');
+    expect(control?.getAttribute('data-agent')).toBe('build');
+    expect(control?.title).toContain('Switch agent (⌘.)');
+    expect(control?.disabled).toBe(false);
+    // Picker sits in the composer toolbar before the model trigger.
+    const main = control?.closest('.composer-toolbar-main');
+    expect(main).not.toBeNull();
+    const order = Array.from(main?.querySelectorAll('button') ?? []).map(
+      (button) => button.getAttribute('data-testid') ?? button.className,
+    );
+    expect(order.indexOf('composer-agent-trigger')).toBeLessThan(
+      order.indexOf('composer-model-button'),
+    );
+
+    act(() => control?.click());
+    expect(control?.getAttribute('aria-expanded')).toBe('true');
+    expect(menu()).not.toBeNull();
+    const rows = options();
+    expect(rows.map((row) => row.getAttribute('data-agent-option'))).toEqual([
+      'build',
+      'coach',
+      'reviewer',
+    ]);
+    expect(rows.every((row) => row.getAttribute('role') === 'menuitemradio')).toBe(true);
+    expect(rows.map((row) => row.getAttribute('aria-checked'))).toEqual(['true', 'false', 'false']);
+    expect(rows[0]?.textContent).toContain('Build');
+    expect(rows[0]?.textContent).toContain('Default');
+    expect(rows[0]?.textContent).toContain('full toolset');
+    expect(rows[1]?.textContent).toContain('coach');
+    expect(rows[1]?.textContent).toContain('Automatic');
+    expect(rows[1]?.textContent).toContain('Coaches replies with a custom prompt');
+    expect(rows[2]?.textContent).toContain('reviewer');
+    expect(rows[2]?.textContent).toContain('Claude Sonnet 4.5');
+    expect(rows[2]?.textContent).toContain('Reviews diffs and reports findings');
+
+    // Selecting a custom agent calls onAgent and closes the menu (App handles
+    // the real persisted switch + effective model). Fresh mount so the new
+    // spy is the one bound to the picker.
+    act(() => root.unmount());
+    root = createRoot(container);
+    const { onAgent } = render({
+      agents: AGENTS,
+      agent: 'build',
+      cycleAgentHint: '⌘.',
+      ariaShortcuts: { cycleAgent: 'Meta+.' },
+    });
+    act(() => trigger()?.click());
+    act(() => options()[1]?.click());
+    expect(onAgent).toHaveBeenCalledTimes(1);
+    expect(onAgent).toHaveBeenCalledWith('coach');
+    expect(menu()).toBeNull();
+  });
+
+  it('marks the selected custom agent and supports Arrow/Home/End/Enter/Esc keyboard navigation', async () => {
+    const { onAgent } = render({ agents: AGENTS, agent: 'reviewer', cycleAgentHint: '⌘.' });
+    const control = trigger()!;
+    expect(control.textContent).toContain('reviewer');
+    expect(control.getAttribute('aria-label')).toBe('Agent: reviewer');
+    expect(control.title).toContain('reviewer agent');
+
+    // ArrowDown opens the menu and focuses the currently selected option.
+    act(() => {
+      control.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+    });
+    await flush();
+    expect(menu()).not.toBeNull();
+    expect(options()[2]?.getAttribute('aria-checked')).toBe('true');
+    expect(document.activeElement).toBe(options()[2]);
+
+    // ArrowDown wraps to Build; ArrowUp returns to reviewer; Home/End edges.
+    act(() => {
+      menu()!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+    });
+    expect(document.activeElement).toBe(options()[0]);
+    act(() => {
+      menu()!.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+    });
+    expect(document.activeElement).toBe(options()[2]);
+    act(() => {
+      menu()!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true }));
+    });
+    expect(document.activeElement).toBe(options()[1]);
+    act(() => {
+      menu()!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
+    });
+    expect(document.activeElement).toBe(options()[0]);
+
+    // Enter activates the focused menuitemradio (coach after one ArrowDown).
+    act(() => {
+      menu()!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+    });
+    expect(document.activeElement).toBe(options()[1]);
+    act(() => {
+      menu()!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    });
+    expect(onAgent).toHaveBeenCalledWith('coach');
+    expect(menu()).toBeNull();
+
+    // Esc closes without selecting and returns focus to the trigger.
+    await flush();
+    act(() => trigger()?.click());
+    await flush();
+    expect(menu()).not.toBeNull();
+    act(() => {
+      menu()!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    await flush();
+    expect(menu()).toBeNull();
+    expect(document.activeElement).toBe(trigger());
+    expect(onAgent).toHaveBeenCalledTimes(1);
+
+    // Trigger ArrowUp opens with the selected option focused; Escape on the
+    // trigger itself closes an open menu.
+    act(() => {
+      trigger()?.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true }));
+    });
+    await flush();
+    expect(menu()).not.toBeNull();
+    act(() => {
+      trigger()?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    await flush();
+    expect(menu()).toBeNull();
+  });
+
+  it('disables the picker while busy, locked, pending or in a read-only Explore session', () => {
+    const cases: Array<{ label: string; options: Options; title: string }> = [
+      {
+        label: 'busy',
+        options: { busy: true },
+        title: 'Finish the running turn before switching agents.',
+      },
+      {
+        label: 'locked',
+        options: { locked: true },
+        title: 'The workspace is busy',
+      },
+      {
+        label: 'explore',
+        options: { mode: 'explore' },
+        title: 'Explore sessions run read-only',
+      },
+      {
+        label: 'agentPending',
+        options: { agentPending: true },
+        title: 'Switching agent…',
+      },
+      {
+        label: 'modePending',
+        options: { modePending: true },
+        title: 'Switching mode…',
+      },
+    ];
+    for (const entry of cases) {
+      render({ agents: AGENTS, agent: 'build', ...entry.options });
+      const control = trigger();
+      expect(control, entry.label).not.toBeNull();
+      expect(control?.disabled, entry.label).toBe(true);
+      expect(control?.title, entry.label).toBe(entry.title);
+      // A disabled trigger never opens the menu, even via click.
+      act(() => control?.click());
+      expect(menu(), entry.label).toBeNull();
+      act(() => root.unmount());
+      root = createRoot(container);
+    }
+  });
+
+  it('renders the @ popup Agents group between Skills and Sessions, and selecting an agent sets it without a stray token', () => {
+    const { onAgent, onChange } = render({
+      value: '@',
+      agents: AGENTS,
+      files: ['README.md'],
+      skills: SKILLS,
+      sessions: SESSIONS,
+    });
+    const listbox = container.querySelector('[role="listbox"]');
+    expect(listbox).not.toBeNull();
+    expect(listbox?.getAttribute('aria-label')).toBe('Mention skills, agents, sessions and files');
+    const sections = Array.from(container.querySelectorAll('.composer-popup-section-label')).map(
+      (label) => label.textContent,
+    );
+    expect(sections).toEqual(['Skills', 'Agents', 'Sessions', 'Files']);
+
+    const agentRows = Array.from(
+      container.querySelectorAll<HTMLElement>('[data-mention-kind="agent"]'),
+    );
+    expect(agentRows.map((row) => row.getAttribute('data-agent-id'))).toEqual([
+      'coach',
+      'reviewer',
+    ]);
+    expect(agentRows[0]?.textContent).toContain('coach');
+    expect(agentRows[0]?.textContent).toContain('Primary');
+    expect(agentRows[0]?.textContent).toContain('Automatic');
+    expect(agentRows[0]?.textContent).toContain('Coaches replies with a custom prompt');
+    expect(agentRows[1]?.textContent).toContain('reviewer');
+    expect(agentRows[1]?.textContent).toContain('All');
+    expect(agentRows[1]?.textContent).toContain('Claude Sonnet 4.5');
+    // Agents are real options in the flat keyboard list (`role=option`).
+    expect(agentRows.every((row) => row.getAttribute('role') === 'option')).toBe(true);
+
+    act(() => agentRows[0]?.click());
+    expect(onAgent).toHaveBeenCalledTimes(1);
+    expect(onAgent).toHaveBeenCalledWith('coach');
+    expect(onChange).toHaveBeenCalledWith('');
+    expect(onChange.mock.calls[0]?.[0] ?? '').not.toContain('@');
+    // The popup closed after the selection.
+    expect(container.querySelector('[role="listbox"]')).toBeNull();
+  });
+
+  it('removes the typed @query cleanly when an agent is chosen and keeps surrounding text', () => {
+    const { onAgent, onChange } = render({
+      value: 'explain @co',
+      agents: AGENTS,
+      files: ['README.md'],
+    });
+    const rows = Array.from(
+      container.querySelectorAll<HTMLElement>('[data-mention-kind="agent"]'),
+    );
+    expect(rows.map((row) => row.getAttribute('data-agent-id'))).toEqual(['coach']);
+    expect(container.querySelector('[role="listbox"]')?.getAttribute('aria-label')).toBe(
+      'Mention skills, agents, sessions and files',
+    );
+    act(() => rows[0]?.click());
+    expect(onAgent).toHaveBeenCalledWith('coach');
+    expect(onChange).toHaveBeenCalledWith('explain');
+    expect(String(onChange.mock.calls[0]?.[0] ?? '')).not.toContain('@co');
+    expect(String(onChange.mock.calls[0]?.[0] ?? '')).toContain('explain');
+    expect(container.querySelector('[role="listbox"]')).toBeNull();
+  });
+
+  it('selects an @agent with Enter from the keyboard and never inserts an @token', () => {
+    const { onAgent, onChange } = render({
+      value: '@co',
+      agents: AGENTS,
+      files: ['README.md'],
+    });
+    const textarea = container.querySelector('textarea')!;
+    expect(
+      container.querySelector('[role="listbox"] [data-mention-kind="agent"]')?.getAttribute(
+        'data-agent-id',
+      ),
+    ).toBe('coach');
+    act(() => {
+      textarea.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }),
+      );
+    });
+    expect(onAgent).toHaveBeenCalledWith('coach');
+    expect(onChange).toHaveBeenCalledWith('');
+    expect(container.querySelector('[role="listbox"]')).toBeNull();
+  });
+
+  it('keeps skill/session/file mentions working alongside an Agents group', () => {
+    const { onAgent, onChange } = render({
+      value: '@release',
+      agents: AGENTS,
+      files: ['src/release.ts'],
+      skills: SKILLS,
+      sessions: SESSIONS,
+    });
+    const labels = Array.from(container.querySelectorAll('.composer-popup-section-label')).map(
+      (label) => label.textContent,
+    );
+    expect(labels).toEqual(['Skills', 'Sessions', 'Files']);
+    // Selecting a skill still inserts its @token (untouched T33 behavior).
+    const skillRow = container.querySelector<HTMLElement>('[data-mention-kind="skill"]');
+    act(() => skillRow?.click());
+    expect(onAgent).not.toHaveBeenCalled();
+    expect(onChange).toHaveBeenCalledWith('@release-notes ');
+  });
+});

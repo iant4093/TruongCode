@@ -2,6 +2,7 @@
 // file mentions, fuzzy ranking, draft insertion and the desktop command list.
 import { describe, expect, it } from 'vitest';
 import type {
+  AgentOption,
   ComposerCommand,
   ComposerMcpPrompt,
   ComposerMenu,
@@ -12,6 +13,7 @@ import {
   COMPOSER_PLACEHOLDER,
   COMPOSER_QUEUE_PLACEHOLDER,
   INIT_PROMPT,
+  MAX_AGENT_ITEMS,
   MAX_COMPOSER_ITEMS,
   MAX_SESSION_ITEMS,
   MAX_SKILL_ITEMS,
@@ -29,6 +31,7 @@ import {
   buildMentionItems,
   commandPrefill,
   detectComposerTrigger,
+  filterAgents,
   filterCommands,
   filterSkills,
   filterWorkspaceFiles,
@@ -39,6 +42,7 @@ import {
   parseMcpPromptArguments,
   mentionEmptyLabel,
   mentionQuery,
+  removeMention,
   slashQuery,
   stepMentionIndex,
   subsequenceMatch,
@@ -726,7 +730,12 @@ describe('session mention helpers (T44)', () => {
       ['session', MENTION_GROUP_LABELS.session, 2, 2],
       ['file', MENTION_GROUP_LABELS.file, 4, 2],
     ]);
-    expect(MENTION_GROUP_LABELS).toEqual({ skill: 'Skills', session: 'Sessions', file: 'Files' });
+    expect(MENTION_GROUP_LABELS).toEqual({
+      skill: 'Skills',
+      agent: 'Agents',
+      session: 'Sessions',
+      file: 'Files',
+    });
 
     // No skills: Sessions first, then Files, both starting at their flat index.
     const sessionsAndFiles = groupMentionItems(
@@ -900,5 +909,143 @@ describe('MCP prompt slash commands (T57)', () => {
         (entry) => entry.mcp,
       ),
     ).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T65: @agents group, agent filtering and mention removal
+// ---------------------------------------------------------------------------
+
+const MENTION_AGENTS: AgentOption[] = [
+  {
+    name: 'coach',
+    description: 'Coaches replies with a custom prompt',
+    scope: 'project',
+    mode: 'primary',
+    model: null,
+    tools: 'Only: read, glob',
+  },
+  {
+    name: 'reviewer',
+    description: 'Reviews diffs and reports findings',
+    scope: 'global',
+    mode: 'all',
+    model: 'claude-sonnet-4-5',
+    tools: 'Only: read, glob, grep',
+  },
+  {
+    name: 'helper',
+    description: 'General helper agent',
+    scope: 'project',
+    mode: 'all',
+    model: null,
+    tools: 'Only: read',
+  },
+];
+
+describe('@agents mention helpers (T65)', () => {
+  it('puts Agents between Skills and Sessions and keeps flat keyboard indexes right', () => {
+    const items = buildMentionItems(
+      MENTION_FILES,
+      SKILLS,
+      MENTION_SESSIONS,
+      '',
+      { skills: 2, agents: 3, sessions: 2, files: 2 },
+      MENTION_AGENTS,
+    );
+    expect(items.map((item) => item.kind)).toEqual([
+      'skill',
+      'skill',
+      'agent',
+      'agent',
+      'agent',
+      'session',
+      'session',
+      'file',
+      'file',
+    ]);
+    const groups = groupMentionItems(items);
+    expect(groups.map((group) => [group.kind, group.label, group.start, group.items.length])).toEqual([
+      ['skill', 'Skills', 0, 2],
+      ['agent', 'Agents', 2, 3],
+      ['session', 'Sessions', 5, 2],
+      ['file', 'Files', 7, 2],
+    ]);
+    // A skill-less workspace still renders Agents before Sessions/Files.
+    const noSkills = groupMentionItems(
+      buildMentionItems(MENTION_FILES, [], MENTION_SESSIONS, '', {}, MENTION_AGENTS),
+    );
+    expect(noSkills.map((group) => [group.kind, group.start])).toEqual([
+      ['agent', 0],
+      ['session', 3],
+      ['file', 6],
+    ]);
+  });
+
+  it('filters agents by name and description, keeps host order on empty queries and caps', () => {
+    expect(filterAgents(MENTION_AGENTS, '')).toEqual(MENTION_AGENTS);
+    expect(filterAgents(MENTION_AGENTS, 'coach').map((agent) => agent.name)).toEqual(['coach']);
+    expect(filterAgents(MENTION_AGENTS, 'review').map((agent) => agent.name)).toEqual(['reviewer']);
+    // Description fallback finds an agent by what it does.
+    expect(filterAgents(MENTION_AGENTS, 'helper agent').map((agent) => agent.name)).toEqual([
+      'helper',
+    ]);
+    expect(filterAgents(MENTION_AGENTS, 'nothing-matches')).toEqual([]);
+    expect(filterAgents(MENTION_AGENTS, '', 2).map((agent) => agent.name)).toEqual([
+      'coach',
+      'reviewer',
+    ]);
+    expect(filterAgents(MENTION_AGENTS, '', 0)).toEqual([]);
+    // An @ query that only matches an agent returns the Agents group alone.
+    const items = buildMentionItems(
+      MENTION_FILES,
+      SKILLS,
+      MENTION_SESSIONS,
+      'coach',
+      {},
+      MENTION_AGENTS,
+    );
+    expect(items.map((item) => item.kind)).toEqual(['agent']);
+    expect(items[0]).toEqual({ kind: 'agent', agent: MENTION_AGENTS[0] });
+    expect(MAX_AGENT_ITEMS).toBe(6);
+  });
+
+  it('names Agents in the empty state when custom primary agents exist', () => {
+    expect(mentionEmptyLabel([], [], [])).toBe(MENTION_EMPTY_LABEL_FILES_ONLY);
+    expect(mentionEmptyLabel(SKILLS, [])).toBe(MENTION_EMPTY_LABEL_SKILLS);
+    expect(mentionEmptyLabel([], MENTION_SESSIONS)).toBe(MENTION_EMPTY_LABEL_SESSIONS);
+    expect(mentionEmptyLabel(SKILLS, MENTION_SESSIONS)).toBe(MENTION_EMPTY_LABEL);
+    expect(mentionEmptyLabel([], [], MENTION_AGENTS)).toBe('No matching files or agents');
+    expect(mentionEmptyLabel(SKILLS, [], MENTION_AGENTS)).toBe(
+      'No matching files, skills, or agents',
+    );
+    expect(mentionEmptyLabel([], MENTION_SESSIONS, MENTION_AGENTS)).toBe(
+      'No matching files, agents, or sessions',
+    );
+    expect(mentionEmptyLabel(SKILLS, MENTION_SESSIONS, MENTION_AGENTS)).toBe(
+      'No matching files, skills, agents, or sessions',
+    );
+  });
+
+  it('removes the typed @query without inserting a token when an agent is selected', () => {
+    // `@co` at the end → the draft becomes clean (no stray @co, no token).
+    expect(removeMention('explain @co', { start: 8, end: 11 })).toEqual({
+      value: 'explain',
+      caret: 7,
+    });
+    // Text after the caret is preserved; doubled junction space collapses.
+    expect(removeMention('hello @co world', { start: 6, end: 9 })).toEqual({
+      value: 'hello world',
+      caret: 6,
+    });
+    // Query at the very start leaves no leading space.
+    expect(removeMention('@co hello', { start: 0, end: 3 })).toEqual({
+      value: 'hello',
+      caret: 0,
+    });
+    // The trigger disappears, so no popup reopens on the cleaned draft.
+    expect(detectComposerTrigger('explain', 7)).toBeNull();
+    // Unlike applyMention (which inserts `@token `), no `@` token survives.
+    expect(removeMention('@co', { start: 0, end: 3 }).value).not.toContain('@');
   });
 });
