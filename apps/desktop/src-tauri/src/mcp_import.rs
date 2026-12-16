@@ -22,10 +22,10 @@ use std::collections::BTreeSet;
 use opencode_integrations::config::{
     summarize_imported_server, ImportOutcome, ImportedMcpServer, LoadedOpenCodeImport,
 };
-use opencode_integrations::mcp::McpTransport;
+use opencode_integrations::mcp::{McpOAuthSetting, McpTransport};
 
 use crate::dto::{McpImportPreview, McpImportServerPreview};
-use crate::settings::{McpKeyValueInput, McpServerInput};
+use crate::settings::{McpKeyValueInput, McpOAuthInput, McpServerInput};
 
 /// Build the secret-free review DTO from a parsed import plus the existing
 /// global server names (for the `replaces_existing` warning).
@@ -142,6 +142,27 @@ pub fn imported_server_to_input(server: &ImportedMcpServer) -> McpServerInput {
             value: value.clone(),
         })
         .collect();
+    // T67: OpenCode remote `oauth` settings are carried server-side through
+    // `config.oauth` into the global-config write (never into the preview DTO).
+    let oauth = match &server.config.oauth {
+        None => None,
+        Some(McpOAuthSetting::Enabled(false)) => Some(McpOAuthInput {
+            disabled: true,
+            ..McpOAuthInput::default()
+        }),
+        Some(McpOAuthSetting::Enabled(true)) => Some(McpOAuthInput {
+            auto: true,
+            ..McpOAuthInput::default()
+        }),
+        Some(McpOAuthSetting::Config(config)) => Some(McpOAuthInput {
+            client_id: config.client_id.clone(),
+            client_secret: config.client_secret.clone(),
+            scope: config.scope.clone(),
+            redirect_uri: config.redirect_uri.clone(),
+            auth_server_metadata_url: config.auth_server_metadata_url.clone(),
+            ..McpOAuthInput::default()
+        }),
+    };
     McpServerInput {
         name: server.name.clone(),
         original_name: None,
@@ -155,6 +176,7 @@ pub fn imported_server_to_input(server: &ImportedMcpServer) -> McpServerInput {
         remove_header_keys: Vec::new(),
         enabled: server.config.enabled,
         cwd: server.config.cwd.clone(),
+        oauth,
     }
 }
 
@@ -200,9 +222,14 @@ mod tests {
         assert_eq!(remote.summary, "https://mcp.example.test/mcp");
         assert!(remote.env_keys.is_empty());
         assert_eq!(remote.header_keys, vec!["Authorization"]);
-        // OAuth is an advisory notice only: the remote entry stays importable.
+        // T67: OAuth is mapped (not a notice); the remote entry stays importable
+        // and the client id/secret never reach the preview DTO.
         assert!(remote.importable);
-        assert!(remote.notices.iter().any(|n| n.contains("OAuth")));
+        assert!(
+            !remote.notices.iter().any(|n| n.contains("OAuth")),
+            "{:?}",
+            remote.notices
+        );
         let off = &preview.servers[2];
         assert!(!off.enabled);
         let bad = &preview.servers[0];
@@ -294,5 +321,40 @@ mod tests {
         assert_eq!(remote.headers.len(), 1);
         assert!(remote.cwd.is_none());
         assert!(remote.enabled);
+    }
+    #[test]
+    fn imported_oauth_settings_are_carried_into_the_write_input() {
+        let outcome = parse_opencode_mcp_import(
+            r#"{"mcp":{"servers":{
+              "remote":{"type":"remote","url":"https://mcp.example.test/mcp","oauth":{"client_id":"cid","client_secret":"sec","scope":"mcp:tools","redirect_uri":"http://127.0.0.1:43210/callback"}},
+              "off":{"type":"remote","url":"https://off.example.test/mcp","oauth":false},
+              "auto":{"type":"remote","url":"https://auto.example.test/mcp","oauth":true},
+              "plain":{"type":"remote","url":"https://plain.example.test/mcp"}
+            }}}"#,
+        )
+        .expect("parse");
+        let input_for = |name: &str| {
+            imported_server_to_input(
+                outcome
+                    .servers
+                    .iter()
+                    .find(|server| server.name == name)
+                    .unwrap_or_else(|| panic!("missing `{name}`")),
+            )
+        };
+        let remote = input_for("remote").oauth.expect("oauth carried");
+        assert_eq!(remote.client_id.as_deref(), Some("cid"));
+        assert_eq!(remote.client_secret.as_deref(), Some("sec"));
+        assert_eq!(remote.scope.as_deref(), Some("mcp:tools"));
+        assert_eq!(
+            remote.redirect_uri.as_deref(),
+            Some("http://127.0.0.1:43210/callback")
+        );
+        assert!(!remote.disabled && !remote.auto);
+        let off = input_for("off").oauth.expect("oauth=false carried");
+        assert!(off.disabled);
+        let auto = input_for("auto").oauth.expect("oauth=true carried");
+        assert!(auto.auto && !auto.disabled);
+        assert!(input_for("plain").oauth.is_none());
     }
 }

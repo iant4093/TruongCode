@@ -11,7 +11,7 @@ use opencode_integrations::config::{
     summarize_imported_server, LoadedOpenCodeImport, OpenCodeImportError,
     OPENCODE_MCP_IMPORT_MAX_BYTES,
 };
-use opencode_integrations::mcp::{McpServerConfig, McpTransport};
+use opencode_integrations::mcp::{McpOAuthConfig, McpOAuthSetting, McpServerConfig, McpTransport};
 
 fn config_of(
     outcome: &opencode_integrations::config::ImportOutcome,
@@ -106,10 +106,19 @@ fn current_local_and_remote_entries_map_to_truongcode_config() {
         linear_notices.iter().any(|n| n.contains("`codemode`")),
         "{linear_notices:?}"
     );
+    // T67: remote `oauth` now maps to the TruongCode OAuth settings instead of
+    // being dropped with a notice (the client id is not a secret).
+    match docs.oauth.as_ref() {
+        Some(McpOAuthSetting::Config(oauth)) => {
+            assert_eq!(oauth.client_id.as_deref(), Some("client-123"));
+            assert!(oauth.client_secret.is_none());
+        }
+        other => panic!("expected mapped oauth config, got {other:?}"),
+    }
     let docs_notices = &row_of(&outcome, "docs").notices;
     assert!(
-        docs_notices.iter().any(|n| n.contains("OAuth")),
-        "{docs_notices:?}"
+        !docs_notices.iter().any(|n| n.contains("OAuth")),
+        "oauth is supported now: {docs_notices:?}"
     );
     assert!(
         docs_notices.iter().any(|n| n.contains("`pool`")),
@@ -581,28 +590,55 @@ fn env_and_header_entries_map_but_invalid_ones_are_blocking_and_never_echo_value
 }
 
 #[test]
-fn oauth_false_is_not_noticed_but_other_oauth_is() {
+fn oauth_bool_and_object_settings_import_without_notices() {
     let outcome = parse_opencode_mcp_import(
         r#"{"mcp":{"servers":{
           "plain":{"type":"remote","url":"https://a.example.test/mcp","oauth":false},
-          "object":{"type":"remote","url":"https://b.example.test/mcp","oauth":{"client_id":"c"}},
+          "object":{"type":"remote","url":"https://b.example.test/mcp","oauth":{"client_id":"c","client_secret":"oauth-secret-value","scope":"mcp:tools","redirect_uri":"http://127.0.0.1:43210/callback","auth_server_metadata_url":"https://as.example.test/.well-known/oauth-authorization-server"}},
           "truthy":{"type":"remote","url":"https://c.example.test/mcp","oauth":true},
-          "with_headers":{"type":"remote","url":"https://d.example.test/mcp","oauth":{"scope":"x"},"headers":{"Authorization":"Bearer t"}}
+          "with_headers":{"type":"remote","url":"https://d.example.test/mcp","oauth":{"scope":"x"},"headers":{"Authorization":"Bearer t"}},
+          "local":{"type":"local","command":["a"],"oauth":{"client_id":"ignored"}}
         }}}"#,
     )
     .expect("parse");
-    assert!(row_of(&outcome, "plain").notices.is_empty());
-    for name in ["object", "truthy", "with_headers"] {
-        let row = row_of(&outcome, name);
-        assert!(row.importable, "oauth does not block import");
-        assert!(
-            row.notices
-                .iter()
-                .any(|n| n.contains("OAuth isn't supported")),
-            "{name}: {:?}",
-            row.notices
-        );
-    }
+    assert_eq!(
+        config_of(&outcome, "plain").oauth,
+        Some(McpOAuthSetting::Enabled(false))
+    );
+    assert_eq!(
+        config_of(&outcome, "truthy").oauth,
+        Some(McpOAuthSetting::Enabled(true))
+    );
+    let object = row_of(&outcome, "object");
+    assert!(
+        object.importable,
+        "oauth object imports: {:?}",
+        object.notices
+    );
+    assert!(
+        object.notices.is_empty(),
+        "no oauth notices: {:?}",
+        object.notices
+    );
+    assert_eq!(
+        config_of(&outcome, "object").oauth,
+        Some(McpOAuthSetting::Config(McpOAuthConfig {
+            client_id: Some("c".to_owned()),
+            client_secret: Some("oauth-secret-value".to_owned()),
+            scope: Some("mcp:tools".to_owned()),
+            redirect_uri: Some("http://127.0.0.1:43210/callback".to_owned()),
+            auth_server_metadata_url: Some(
+                "https://as.example.test/.well-known/oauth-authorization-server".to_owned()
+            ),
+        }))
+    );
+    let with_headers = row_of(&outcome, "with_headers");
+    assert!(with_headers.importable);
+    assert!(
+        with_headers.notices.is_empty(),
+        "{:?}",
+        with_headers.notices
+    );
     assert_eq!(
         config_of(&outcome, "with_headers")
             .headers
@@ -610,6 +646,79 @@ fn oauth_false_is_not_noticed_but_other_oauth_is() {
             .map(String::as_str),
         Some("Bearer t"),
         "headers still import alongside OAuth"
+    );
+    assert_eq!(
+        config_of(&outcome, "with_headers").oauth,
+        Some(McpOAuthSetting::Config(McpOAuthConfig {
+            scope: Some("x".to_owned()),
+            ..McpOAuthConfig::default()
+        }))
+    );
+    // OAuth only applies to remote servers: a local entry keeps its notice.
+    let local = row_of(&outcome, "local");
+    assert!(
+        local
+            .notices
+            .iter()
+            .any(|n| n.contains("Ignored unsupported field `oauth`")),
+        "{:?}",
+        local.notices
+    );
+    assert!(config_of(&outcome, "local").oauth.is_none());
+
+    // Preview-level secret scanning: DTOs never carry the source config, so the
+    // parsed `client_secret` stays server-side; assert no notice leaks it.
+    assert!(!outcome
+        .servers
+        .iter()
+        .flat_map(|server| server.notices.iter())
+        .any(|notice| notice.contains("oauth-secret-value")));
+}
+
+#[test]
+fn malformed_or_unknown_oauth_fields_are_reported_cleanly() {
+    let outcome = parse_opencode_mcp_import(
+        r#"{"mcp":{"servers":{
+          "bad_type":{"type":"remote","url":"https://a.example.test/mcp","oauth":"yes"},
+          "bad_shape":{"type":"remote","url":"https://b.example.test/mcp","oauth":{"client_id":42}},
+          "extras":{"type":"remote","url":"https://c.example.test/mcp","oauth":{"client_id":"c","callback_port":9999,"unknown_extra":true}}
+        }}}"#,
+    )
+    .expect("parse");
+    assert!(!row_of(&outcome, "bad_type").importable);
+    assert!(row_of(&outcome, "bad_type")
+        .notices
+        .iter()
+        .any(|n| n.contains("`oauth` must be `true`, `false` or an object")));
+    assert!(!row_of(&outcome, "bad_shape").importable);
+    assert!(row_of(&outcome, "bad_shape")
+        .notices
+        .iter()
+        .any(|n| n.contains("`oauth.client_id` must be a string")));
+    let extras = row_of(&outcome, "extras");
+    assert!(extras.importable);
+    assert!(
+        extras
+            .notices
+            .iter()
+            .any(|n| n.contains("`oauth.callback_port`")),
+        "{:?}",
+        extras.notices
+    );
+    assert!(
+        extras
+            .notices
+            .iter()
+            .any(|n| n.contains("`oauth.unknown_extra`")),
+        "{:?}",
+        extras.notices
+    );
+    assert_eq!(
+        config_of(&outcome, "extras").oauth,
+        Some(McpOAuthSetting::Config(McpOAuthConfig {
+            client_id: Some("c".to_owned()),
+            ..McpOAuthConfig::default()
+        }))
     );
 }
 

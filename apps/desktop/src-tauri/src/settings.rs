@@ -33,8 +33,8 @@ use opencode_core::permission::{
 use opencode_integrations::config::{sanitize_url_for_display, CustomAgentDefinition};
 
 use crate::dto::{
-    CustomAgentSettingDto, McpServerSettingDto, PermissionPatternDto, PermissionSettingDto,
-    SettingsOverview,
+    CustomAgentSettingDto, McpOAuthSettingDto, McpServerSettingDto, PermissionPatternDto,
+    PermissionSettingDto, SettingsOverview,
 };
 
 /// The nine canonical permission actions exposed by the desktop editor.
@@ -58,6 +58,16 @@ pub const MCP_COMMAND_MAX_CHARS: usize = 1024;
 pub const MCP_ARG_MAX_CHARS: usize = 2048;
 /// Largest accepted HTTP URL length.
 pub const MCP_URL_MAX_CHARS: usize = 2048;
+/// Largest accepted OAuth client id length (pre-registered client).
+pub const MCP_OAUTH_CLIENT_ID_MAX_CHARS: usize = 512;
+/// Largest accepted OAuth client secret length (write-only).
+pub const MCP_OAUTH_CLIENT_SECRET_MAX_CHARS: usize = 4096;
+/// Largest accepted OAuth scope string length.
+pub const MCP_OAUTH_SCOPE_MAX_CHARS: usize = 1024;
+/// Largest accepted OAuth redirect URI length.
+pub const MCP_OAUTH_REDIRECT_URI_MAX_CHARS: usize = 2048;
+/// Largest accepted OAuth authorization-server metadata URL length.
+pub const MCP_OAUTH_METADATA_URL_MAX_CHARS: usize = 2048;
 /// Largest accepted stdio working-directory length.
 pub const MCP_CWD_MAX_CHARS: usize = 2048;
 /// Largest accepted env/header key length.
@@ -338,10 +348,56 @@ pub fn mcp_server_settings(table: &toml::Table) -> Vec<McpServerSettingDto> {
             resource_count: 0,
             resource_template_count: 0,
             has_instructions: false,
+            // Auth state is attached by the app layer from the MCP manager /
+            // desktop sign-in overrides (T67); the pure config build reports
+            // `none`. OAuth settings are secret-free (secret presence only).
+            auth: opencode_integrations::mcp::McpAuthState::None,
+            auth_message: None,
+            oauth: mcp_oauth_setting(entry),
         });
     }
     servers.sort_by(|left, right| left.name.cmp(&right.name));
     servers
+}
+
+/// Project one entry's `oauth` setting into the secret-free DTO (T67).
+///
+/// `client_secret` is write-only: only `has_client_secret` is exposed. A
+/// malformed value (rejected by the runtime loader) reports the auto default
+/// here instead of echoing arbitrary data.
+fn mcp_oauth_setting(entry: &toml::Table) -> McpOAuthSettingDto {
+    let blank = |table: &toml::Table, key: &str| -> Option<String> {
+        table
+            .get(key)
+            .and_then(toml::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    let unset = |enabled: bool, configured: bool| McpOAuthSettingDto {
+        enabled,
+        configured,
+        client_id: None,
+        has_client_secret: false,
+        scope: None,
+        redirect_uri: None,
+        auth_server_metadata_url: None,
+    };
+    match entry.get("oauth") {
+        None => unset(true, false),
+        Some(toml::Value::Boolean(false)) => unset(false, true),
+        Some(toml::Value::Boolean(true)) => unset(true, true),
+        Some(toml::Value::Table(table)) => McpOAuthSettingDto {
+            enabled: true,
+            configured: true,
+            client_id: blank(table, "client_id"),
+            has_client_secret: blank(table, "client_secret").is_some(),
+            scope: blank(table, "scope"),
+            redirect_uri: blank(table, "redirect_uri"),
+            auth_server_metadata_url: blank(table, "auth_server_metadata_url"),
+        },
+        Some(_) => unset(true, false),
+    }
 }
 
 /// Add or edit one **global** MCP server in a parsed global config table.
@@ -495,6 +551,47 @@ fn default_enabled() -> bool {
     true
 }
 
+/// OAuth fields accepted by the MCP add/edit form and the OpenCode import
+/// (T67, camelCase JS keys). Every field is optional and write-only secrets
+/// follow the existing env/header rule:
+///
+/// * omitted (`None`) — keep the stored value on edit;
+/// * `client_id` / `scope` / `redirect_uri` / `auth_server_metadata_url`:
+///   `Some("")` removes the key, `Some(value)` replaces it;
+/// * `client_secret`: `None` or a blank value keeps the stored secret,
+///   `Some(non-blank)` replaces it, `remove_client_secret` deletes it;
+/// * `disabled` — write `oauth = false` (no OAuth for this server);
+/// * `auto` — when no table fields remain, write `oauth = true` (OAuth on with
+///   dynamic client registration) instead of removing the key.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpOAuthInput {
+    /// True writes `oauth = false` (OAuth disabled for this server).
+    #[serde(default)]
+    pub disabled: bool,
+    /// True writes `oauth = true` when no table fields remain.
+    #[serde(default)]
+    pub auto: bool,
+    /// Pre-registered client id: `None` keeps, `Some("")` removes.
+    #[serde(default)]
+    pub client_id: Option<String>,
+    /// Write-only client secret: blank/`None` keeps the stored secret.
+    #[serde(default)]
+    pub client_secret: Option<String>,
+    /// Explicitly remove the stored client secret.
+    #[serde(default)]
+    pub remove_client_secret: bool,
+    /// Requested scope: `None` keeps, `Some("")` removes.
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// Loopback redirect URI: `None` keeps, `Some("")` removes.
+    #[serde(default)]
+    pub redirect_uri: Option<String>,
+    /// Explicit authorization-server metadata URL: `None` keeps, `Some("")` removes.
+    #[serde(default)]
+    pub auth_server_metadata_url: Option<String>,
+}
+
 /// Add/edit payload for `upsert_mcp_server` (camelCase JS keys; response DTOs
 /// stay snake_case).
 ///
@@ -529,6 +626,11 @@ pub struct McpServerInput {
     /// the add/edit form omits it, and an edit preserves the existing value).
     #[serde(default)]
     pub cwd: Option<String>,
+    /// OAuth settings for a remote server (T67). `None` preserves the existing
+    /// `oauth` key on edit (the form can omit OAuth entirely); a `Some` input
+    /// replaces the listed fields and keeps omitted/blank-secret values.
+    #[serde(default)]
+    pub oauth: Option<McpOAuthInput>,
 }
 
 /// A validated MCP server entry ready to be inserted into `[mcp.servers]`.
@@ -899,6 +1001,9 @@ pub fn apply_imported_mcp_server(
                     ),
                 );
             }
+            // T67: an import replaces the whole entry (no existing fallback);
+            // imported `oauth` settings (including `oauth = false`) are written.
+            apply_mcp_oauth(&mut entry, None, input.oauth.as_ref())?;
         }
         _ => return Err("Unsupported MCP transport; expected `stdio` or `http`.".to_owned()),
     }
@@ -1100,6 +1205,9 @@ fn prepare_mcp_server(
                     ),
                 );
             }
+            // T67: OAuth settings for remote servers. `None` preserves an
+            // existing `oauth` key; `Some` merges fields (blank secret keeps).
+            apply_mcp_oauth(&mut entry, existing_entry, input.oauth.as_ref())?;
         }
         _ => return Err("Unsupported MCP transport; expected `stdio` or `http`.".to_owned()),
     }
@@ -1109,6 +1217,245 @@ fn prepare_mcp_server(
         original_name,
         entry,
     })
+}
+
+/// Validate an OAuth loopback redirect URI: `http://127.0.0.1:<port>/<path>`
+/// or `http://localhost:<port>/<path>` with an explicit non-zero port, a
+/// non-root callback path, and no credentials/query/fragment. Mirrors the
+/// runtime loopback listener's rules so the form cannot save something the
+/// sign-in would reject.
+pub fn validate_mcp_oauth_redirect_uri(raw: &str) -> Result<(), String> {
+    if raw.chars().any(char::is_control) {
+        return Err(
+            "OAuth redirect URI cannot contain control characters or line breaks.".to_owned(),
+        );
+    }
+    let value = raw.trim();
+    if value.is_empty() {
+        return Ok(());
+    }
+    if value.chars().count() > MCP_OAUTH_REDIRECT_URI_MAX_CHARS {
+        return Err(format!(
+            "OAuth redirect URI must be {MCP_OAUTH_REDIRECT_URI_MAX_CHARS} characters or fewer."
+        ));
+    }
+    if value.chars().any(char::is_control) || value.chars().any(char::is_whitespace) {
+        return Err(
+            "OAuth redirect URI cannot contain whitespace or control characters.".to_owned(),
+        );
+    }
+    let invalid = || {
+        "OAuth redirect URI must be a loopback URL like `http://127.0.0.1:43210/callback` (http, 127.0.0.1 or localhost, explicit port, non-root path, no query or fragment).".to_owned()
+    };
+    let rest = value.strip_prefix("http://").ok_or_else(invalid)?;
+    let (authority, path) = rest.split_once('/').ok_or_else(invalid)?;
+    if authority.contains('@') || path.is_empty() || path.starts_with('/') {
+        return Err(invalid());
+    }
+    if path.contains('?') || path.contains('#') {
+        return Err(invalid());
+    }
+    let (host, port) = authority.rsplit_once(':').ok_or_else(invalid)?;
+    if !matches!(host, "127.0.0.1" | "localhost") {
+        return Err(invalid());
+    }
+    let port: u16 = port.parse().map_err(|_| invalid())?;
+    if port == 0 {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+/// Validate an explicit OAuth authorization-server metadata URL: `https`
+/// anywhere, `http` only on loopback; no credentials, fragment or whitespace.
+pub fn validate_mcp_oauth_metadata_url(raw: &str) -> Result<(), String> {
+    if raw.chars().any(char::is_control) {
+        return Err(
+            "Authorization server metadata URL cannot contain control characters or line breaks."
+                .to_owned(),
+        );
+    }
+    let value = raw.trim();
+    if value.is_empty() {
+        return Ok(());
+    }
+    if value.chars().count() > MCP_OAUTH_METADATA_URL_MAX_CHARS {
+        return Err(format!(
+            "Authorization server metadata URL must be {MCP_OAUTH_METADATA_URL_MAX_CHARS} characters or fewer."
+        ));
+    }
+    if value.chars().any(char::is_control)
+        || value.chars().any(char::is_whitespace)
+        || value.contains('#')
+    {
+        return Err(
+            "Authorization server metadata URL cannot contain whitespace, control characters or a fragment."
+                .to_owned(),
+        );
+    }
+    let (scheme, rest) = value
+        .split_once("://")
+        .filter(|(_, rest)| !rest.is_empty())
+        .ok_or_else(|| {
+            "Authorization server metadata URL must be an https URL (or http on 127.0.0.1/localhost for development)."
+                .to_owned()
+        })?;
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err(
+            "Authorization server metadata URL must include a host and no credentials.".to_owned(),
+        );
+    }
+    match scheme {
+        "https" => Ok(()),
+        "http" => {
+            let host = authority
+                .rsplit_once(':')
+                .map(|(host, _)| host)
+                .unwrap_or(authority);
+            if matches!(host, "127.0.0.1" | "localhost" | "[::1]") {
+                Ok(())
+            } else {
+                Err(
+                    "Authorization server metadata URL must use https (plain http is only allowed for 127.0.0.1/localhost)."
+                        .to_owned(),
+                )
+            }
+        }
+        _ => Err(
+            "Authorization server metadata URL must be an https URL (or http on 127.0.0.1/localhost for development)."
+                .to_owned(),
+        ),
+    }
+}
+
+fn set_oauth_text(
+    table: &mut toml::Table,
+    key: &str,
+    value: &str,
+    label: &str,
+    max_chars: usize,
+) -> Result<(), String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        table.remove(key);
+        return Ok(());
+    }
+    if trimmed.chars().count() > max_chars {
+        return Err(format!("{label} must be {max_chars} characters or fewer."));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(format!(
+            "{label} cannot contain control characters or line breaks."
+        ));
+    }
+    table.insert(key.to_owned(), toml::Value::String(trimmed.to_owned()));
+    Ok(())
+}
+
+/// Apply the OAuth part of an MCP add/edit/import (T67).
+///
+/// * `input = None` → preserve the existing `oauth` key (add/edit form without
+///   OAuth fields, or an import entry that does not mention OAuth);
+/// * `disabled` → `oauth = false`;
+/// * otherwise merge table fields: omitted values keep the stored setting,
+///   empty non-secret values remove the key, a blank client secret keeps the
+///   stored secret, a non-blank secret replaces it (write-only).
+fn apply_mcp_oauth(
+    entry: &mut toml::Table,
+    existing: Option<&toml::Table>,
+    input: Option<&McpOAuthInput>,
+) -> Result<(), String> {
+    let Some(input) = input else {
+        if let Some(existing_oauth) = existing.and_then(|existing| existing.get("oauth")) {
+            entry.insert("oauth".to_owned(), existing_oauth.clone());
+        }
+        return Ok(());
+    };
+    if input.disabled {
+        entry.insert("oauth".to_owned(), toml::Value::Boolean(false));
+        return Ok(());
+    }
+    let existing_oauth = existing.and_then(|existing| existing.get("oauth"));
+    let was_explicit_true = matches!(existing_oauth, Some(toml::Value::Boolean(true)));
+    let mut table = match existing_oauth {
+        Some(toml::Value::Table(table)) => table.clone(),
+        _ => toml::Table::new(),
+    };
+    if let Some(value) = input.client_id.as_deref() {
+        set_oauth_text(
+            &mut table,
+            "client_id",
+            value,
+            "Client ID",
+            MCP_OAUTH_CLIENT_ID_MAX_CHARS,
+        )?;
+    }
+    if let Some(value) = input.scope.as_deref() {
+        set_oauth_text(
+            &mut table,
+            "scope",
+            value,
+            "OAuth scope",
+            MCP_OAUTH_SCOPE_MAX_CHARS,
+        )?;
+    }
+    if let Some(value) = input.redirect_uri.as_deref() {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            table.remove("redirect_uri");
+        } else {
+            validate_mcp_oauth_redirect_uri(trimmed)?;
+            table.insert(
+                "redirect_uri".to_owned(),
+                toml::Value::String(trimmed.to_owned()),
+            );
+        }
+    }
+    if let Some(value) = input.auth_server_metadata_url.as_deref() {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            table.remove("auth_server_metadata_url");
+        } else {
+            validate_mcp_oauth_metadata_url(trimmed)?;
+            table.insert(
+                "auth_server_metadata_url".to_owned(),
+                toml::Value::String(trimmed.to_owned()),
+            );
+        }
+    }
+    if input.remove_client_secret {
+        table.remove("client_secret");
+    } else if let Some(value) = input.client_secret.as_deref() {
+        // Blank keeps the stored secret (same rule as env/header rows).
+        if !value.trim().is_empty() {
+            if value.chars().count() > MCP_OAUTH_CLIENT_SECRET_MAX_CHARS {
+                return Err(format!(
+                    "OAuth client secret must be {MCP_OAUTH_CLIENT_SECRET_MAX_CHARS} characters or fewer."
+                ));
+            }
+            if value.chars().any(char::is_control) {
+                return Err(
+                    "The OAuth client secret cannot contain control characters or line breaks."
+                        .to_owned(),
+                );
+            }
+            table.insert(
+                "client_secret".to_owned(),
+                toml::Value::String(value.to_owned()),
+            );
+        }
+    }
+    if table.is_empty() {
+        if input.auto || was_explicit_true {
+            entry.insert("oauth".to_owned(), toml::Value::Boolean(true));
+        } else {
+            entry.remove("oauth");
+        }
+    } else {
+        entry.insert("oauth".to_owned(), toml::Value::Table(table));
+    }
+    Ok(())
 }
 
 /// Build the settings overview from the global config path + parsed table.
@@ -1931,6 +2278,7 @@ command = "demo"
             remove_header_keys: Vec::new(),
             enabled: true,
             cwd: None,
+            oauth: None,
         }
     }
 
@@ -1948,6 +2296,7 @@ command = "demo"
             remove_header_keys: Vec::new(),
             enabled: true,
             cwd: None,
+            oauth: None,
         }
     }
 
@@ -2556,6 +2905,8 @@ headers = { Authorization = "Bearer other-secret" }
             remove_header_keys: Vec::new(),
             enabled: false,
             cwd: Some("/work/imported".to_owned()),
+
+            oauth: None,
         };
         assert!(
             apply_imported_mcp_server(&mut parsed, &imported).expect("replace existing"),
@@ -2661,6 +3012,8 @@ headers = { Authorization = "Bearer other-secret" }
             remove_header_keys: Vec::new(),
             enabled: true,
             cwd: Some("/ignored/for-http".to_owned()),
+
+            oauth: None,
         };
         assert!(!apply_imported_mcp_server(&mut parsed, &remote).expect("remote import"));
         let entry = mcp_entry(&parsed, "remote");
@@ -2702,6 +3055,8 @@ headers = { Authorization = "Bearer other-secret" }
             remove_header_keys: Vec::new(),
             enabled: true,
             cwd: None,
+
+            oauth: None,
         };
         let mut cases: Vec<(&str, McpServerInput)> = Vec::new();
         let mut bad_name = base.clone();
@@ -2775,6 +3130,8 @@ cwd = "/work/imported"
             remove_header_keys: Vec::new(),
             enabled: true,
             cwd: None,
+
+            oauth: None,
         };
         apply_mcp_server(&mut parsed, &form_edit).expect("edit preserves cwd");
         let entry = mcp_entry(&parsed, "imported");
@@ -2810,6 +3167,8 @@ cwd = "/work/imported"
             remove_header_keys: Vec::new(),
             enabled: true,
             cwd: None,
+
+            oauth: None,
         };
         apply_mcp_server(&mut parsed, &to_http).expect("switch to http");
         let entry = mcp_entry(&parsed, "imported");
@@ -3575,5 +3934,316 @@ edit = "allow"
         );
         assert!(remove_permission_rule(&mut malformed, "shell", "git *", "allow").is_err());
         assert_eq!(malformed, original);
+    }
+    // -----------------------------------------------------------------------
+    // T67: MCP OAuth settings (secret-free DTO, write-only secret, validation)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn mcp_oauth_settings_dto_is_secret_free_and_maps_bool_and_table_shapes() {
+        let parsed = table(
+            r#"
+[mcp.servers.remote]
+transport = "streamable_http"
+url = "https://mcp.example.test/mcp"
+
+[mcp.servers.remote.oauth]
+client_id = "cid-1"
+client_secret = "super-secret-value"
+scope = "mcp:tools"
+redirect_uri = "http://127.0.0.1:43210/callback"
+auth_server_metadata_url = "https://auth.example.test/.well-known/oauth-authorization-server"
+
+[mcp.servers.auto]
+transport = "streamable_http"
+url = "https://auto.example.test/mcp"
+oauth = true
+
+[mcp.servers.plain]
+transport = "streamable_http"
+url = "https://plain.example.test/mcp"
+oauth = false
+
+[mcp.servers.local]
+transport = "stdio"
+command = "echo"
+"#,
+        );
+        let servers = mcp_server_settings(&parsed);
+        let find = |name: &str| {
+            servers
+                .iter()
+                .find(|server| server.name == name)
+                .unwrap_or_else(|| panic!("missing `{name}`"))
+        };
+        let remote = find("remote");
+        assert_eq!(remote.auth, opencode_integrations::mcp::McpAuthState::None);
+        assert!(remote.auth_message.is_none());
+        assert!(remote.oauth.enabled && remote.oauth.configured);
+        assert_eq!(remote.oauth.client_id.as_deref(), Some("cid-1"));
+        assert!(remote.oauth.has_client_secret);
+        assert_eq!(remote.oauth.scope.as_deref(), Some("mcp:tools"));
+        assert_eq!(
+            remote.oauth.redirect_uri.as_deref(),
+            Some("http://127.0.0.1:43210/callback")
+        );
+        assert_eq!(
+            remote.oauth.auth_server_metadata_url.as_deref(),
+            Some("https://auth.example.test/.well-known/oauth-authorization-server")
+        );
+        let auto = find("auto");
+        assert!(auto.oauth.enabled && auto.oauth.configured);
+        assert!(auto.oauth.client_id.is_none() && !auto.oauth.has_client_secret);
+        let plain = find("plain");
+        assert!(!plain.oauth.enabled && plain.oauth.configured);
+        let local = find("local");
+        assert!(local.oauth.enabled && !local.oauth.configured);
+        let wire = serde_json::to_string(&servers).expect("serialize");
+        assert!(
+            !wire.contains("super-secret-value"),
+            "DTO leaked the OAuth client secret: {wire}"
+        );
+        assert!(wire.contains("\"has_client_secret\":true"));
+        assert!(wire.contains("\"auth\":\"none\""));
+    }
+
+    #[test]
+    fn mcp_oauth_form_edit_is_write_only_and_preserves_omitted_settings() {
+        let mut parsed = sample_config();
+        let mut input = http_input("oauth_srv", "https://mcp.example.test/mcp");
+        input.oauth = Some(McpOAuthInput {
+            auto: true,
+            client_id: Some("client-1".to_owned()),
+            client_secret: Some("secret-one".to_owned()),
+            scope: Some("mcp:tools".to_owned()),
+            ..McpOAuthInput::default()
+        });
+        apply_mcp_server(&mut parsed, &input).expect("apply oauth");
+        let entry = mcp_entry(&parsed, "oauth_srv");
+        let oauth = entry
+            .get("oauth")
+            .and_then(toml::Value::as_table)
+            .expect("oauth table");
+        assert_eq!(
+            oauth.get("client_id").and_then(toml::Value::as_str),
+            Some("client-1")
+        );
+        assert_eq!(
+            oauth.get("client_secret").and_then(toml::Value::as_str),
+            Some("secret-one")
+        );
+        assert_eq!(
+            oauth.get("scope").and_then(toml::Value::as_str),
+            Some("mcp:tools")
+        );
+
+        // Edit with a blank secret: the stored secret and omitted fields are kept.
+        let mut edit_input = edit(&input);
+        edit_input.oauth = Some(McpOAuthInput {
+            client_secret: Some("   ".to_owned()),
+            ..McpOAuthInput::default()
+        });
+        apply_mcp_server(&mut parsed, &edit_input).expect("blank secret keeps");
+        let oauth = mcp_entry(&parsed, "oauth_srv")
+            .get("oauth")
+            .and_then(toml::Value::as_table)
+            .expect("oauth table");
+        assert_eq!(
+            oauth.get("client_secret").and_then(toml::Value::as_str),
+            Some("secret-one"),
+            "blank write-only secret keeps the stored value"
+        );
+        assert_eq!(
+            oauth.get("client_id").and_then(toml::Value::as_str),
+            Some("client-1")
+        );
+        assert_eq!(
+            oauth.get("scope").and_then(toml::Value::as_str),
+            Some("mcp:tools")
+        );
+
+        // Edit with `oauth: None` (a form/import that omits OAuth) preserves the block.
+        edit_input.oauth = None;
+        apply_mcp_server(&mut parsed, &edit_input).expect("preserve oauth");
+        assert_eq!(
+            mcp_entry(&parsed, "oauth_srv")
+                .get("oauth")
+                .and_then(toml::Value::as_table)
+                .and_then(|oauth| oauth.get("client_secret"))
+                .and_then(toml::Value::as_str),
+            Some("secret-one"),
+            "omitted oauth preserves the stored block"
+        );
+
+        // A non-blank secret replaces it; an empty client id clears the key.
+        edit_input.oauth = Some(McpOAuthInput {
+            client_id: Some(String::new()),
+            client_secret: Some("secret-two".to_owned()),
+            ..McpOAuthInput::default()
+        });
+        apply_mcp_server(&mut parsed, &edit_input).expect("replace secret");
+        let oauth = mcp_entry(&parsed, "oauth_srv")
+            .get("oauth")
+            .and_then(toml::Value::as_table)
+            .expect("oauth table");
+        assert_eq!(
+            oauth.get("client_secret").and_then(toml::Value::as_str),
+            Some("secret-two")
+        );
+        assert!(
+            oauth.get("client_id").is_none(),
+            "empty client id clears it"
+        );
+        assert_eq!(
+            oauth.get("scope").and_then(toml::Value::as_str),
+            Some("mcp:tools")
+        );
+
+        // Explicit removal of the secret keeps the rest of the table.
+        edit_input.oauth = Some(McpOAuthInput {
+            remove_client_secret: true,
+            ..McpOAuthInput::default()
+        });
+        apply_mcp_server(&mut parsed, &edit_input).expect("remove secret");
+        let oauth = mcp_entry(&parsed, "oauth_srv")
+            .get("oauth")
+            .and_then(toml::Value::as_table)
+            .expect("oauth table");
+        assert!(oauth.get("client_secret").is_none());
+        assert_eq!(
+            oauth.get("scope").and_then(toml::Value::as_str),
+            Some("mcp:tools")
+        );
+
+        // Disabling writes `oauth = false`; `auto` writes `oauth = true`.
+        edit_input.oauth = Some(McpOAuthInput {
+            disabled: true,
+            ..McpOAuthInput::default()
+        });
+        apply_mcp_server(&mut parsed, &edit_input).expect("disable oauth");
+        assert_eq!(
+            mcp_entry(&parsed, "oauth_srv")
+                .get("oauth")
+                .and_then(toml::Value::as_bool),
+            Some(false)
+        );
+        edit_input.oauth = Some(McpOAuthInput {
+            auto: true,
+            ..McpOAuthInput::default()
+        });
+        apply_mcp_server(&mut parsed, &edit_input).expect("auto oauth");
+        assert_eq!(
+            mcp_entry(&parsed, "oauth_srv")
+                .get("oauth")
+                .and_then(toml::Value::as_bool),
+            Some(true)
+        );
+
+        // Switching the server to stdio drops the remote-only OAuth block.
+        let mut to_stdio = edit(&input);
+        to_stdio.transport = "stdio".to_owned();
+        to_stdio.command = "echo".to_owned();
+        apply_mcp_server(&mut parsed, &to_stdio).expect("switch to stdio");
+        assert!(
+            mcp_entry(&parsed, "oauth_srv").get("oauth").is_none(),
+            "stdio servers never keep OAuth settings"
+        );
+    }
+
+    #[test]
+    fn mcp_oauth_validation_rejects_unsafe_urls_and_import_maps_oauth() {
+        for good in [
+            "http://127.0.0.1:43210/callback",
+            "http://localhost:8080/oauth/cb",
+        ] {
+            validate_mcp_oauth_redirect_uri(good).expect(good);
+        }
+        for bad in [
+            "https://example.com/callback",
+            "http://127.0.0.1/callback",
+            "http://127.0.0.1:0/callback",
+            "http://127.0.0.1:43210/",
+            "http://127.0.0.1:43210/cb?x=1",
+            "http://127.0.0.1:43210/cb#frag",
+            "http://evil.example:43210/callback",
+            "http://user@127.0.0.1:43210/cb",
+            "http://127.0.0.1:43210/cb\r\n",
+        ] {
+            assert!(
+                validate_mcp_oauth_redirect_uri(bad).is_err(),
+                "redirect `{bad}` must be rejected"
+            );
+        }
+        for good in [
+            "https://auth.example.com/.well-known/oauth-authorization-server",
+            "http://127.0.0.1:8080/meta",
+            "http://localhost:8080/meta",
+        ] {
+            validate_mcp_oauth_metadata_url(good).expect(good);
+        }
+        for bad in [
+            "http://auth.example.com/meta",
+            "ftp://auth.example.com/meta",
+            "https://user:pw@auth.example.com/meta",
+            "https://auth.example.com/meta#frag",
+            "not a url",
+        ] {
+            assert!(
+                validate_mcp_oauth_metadata_url(bad).is_err(),
+                "metadata URL `{bad}` must be rejected"
+            );
+        }
+
+        // Import path: imported oauth settings are written as-is; `oauth = false`
+        // is honoured; an invalid redirect URI rejects the whole import with no
+        // mutation.
+        let mut parsed = sample_config();
+        let mut imported = http_input("imported", "https://imported.example.test/mcp");
+        imported.oauth = Some(McpOAuthInput {
+            client_id: Some("imp-client".to_owned()),
+            client_secret: Some("imp-secret".to_owned()),
+            scope: Some("mcp:tools".to_owned()),
+            redirect_uri: Some("http://127.0.0.1:43210/callback".to_owned()),
+            ..McpOAuthInput::default()
+        });
+        assert!(!apply_imported_mcp_server(&mut parsed, &imported).expect("import"));
+        let oauth = mcp_entry(&parsed, "imported")
+            .get("oauth")
+            .and_then(toml::Value::as_table)
+            .expect("imported oauth table");
+        assert_eq!(
+            oauth.get("client_id").and_then(toml::Value::as_str),
+            Some("imp-client")
+        );
+        assert_eq!(
+            oauth.get("client_secret").and_then(toml::Value::as_str),
+            Some("imp-secret")
+        );
+        assert_eq!(
+            oauth.get("redirect_uri").and_then(toml::Value::as_str),
+            Some("http://127.0.0.1:43210/callback")
+        );
+
+        let mut off = http_input("off", "https://off.example.test/mcp");
+        off.oauth = Some(McpOAuthInput {
+            disabled: true,
+            ..McpOAuthInput::default()
+        });
+        apply_imported_mcp_server(&mut parsed, &off).expect("import oauth=false");
+        assert_eq!(
+            mcp_entry(&parsed, "off")
+                .get("oauth")
+                .and_then(toml::Value::as_bool),
+            Some(false)
+        );
+
+        let before = parsed.clone();
+        let mut bad = http_input("bad", "https://bad.example.test/mcp");
+        bad.oauth = Some(McpOAuthInput {
+            redirect_uri: Some("http://evil.example/callback".to_owned()),
+            ..McpOAuthInput::default()
+        });
+        assert!(apply_imported_mcp_server(&mut parsed, &bad).is_err());
+        assert_eq!(parsed, before, "invalid imported OAuth writes nothing");
     }
 }

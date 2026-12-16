@@ -77,7 +77,7 @@ use opencode_core::provider::ReasoningEffort;
 use opencode_core::{AgentMode, ModelCatalog};
 use serde::Deserialize;
 
-use crate::mcp::{McpServerConfig, McpTransport};
+use crate::mcp::{oauth_setting_from_value, McpOAuthSetting, McpServerConfig, McpTransport};
 
 use super::error::ConfigError;
 use super::fs_util::read_optional_text;
@@ -289,6 +289,9 @@ struct RawMcpServer {
     url: Option<String>,
     headers: Option<BTreeMap<String, String>>,
     enabled: Option<bool>,
+    /// `oauth = true|false` or an `[oauth]` table (T67). `None` = auto-detect
+    /// OAuth for HTTP servers on a 401.
+    oauth: Option<toml::Value>,
 }
 
 struct ConfigLayer {
@@ -641,6 +644,16 @@ impl RawMcpServer {
                 ),
             });
         };
+        let oauth: Option<McpOAuthSetting> =
+            match self.oauth.as_ref() {
+                Some(value) => Some(oauth_setting_from_value(value).map_err(|message| {
+                    ConfigError::Invalid {
+                        path: source.to_path_buf(),
+                        message: format!("[mcp.servers.{name}] {message}"),
+                    }
+                })?),
+                None => None,
+            };
         Ok(McpServerConfig {
             name,
             transport,
@@ -651,6 +664,7 @@ impl RawMcpServer {
             url: self.url,
             headers: self.headers.unwrap_or_default(),
             enabled: self.enabled.unwrap_or(true),
+            oauth,
         })
     }
 }

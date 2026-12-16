@@ -10,6 +10,7 @@ use opencode_core::message::{Message, MessagePart, Role};
 use opencode_core::mode::AgentMode;
 use opencode_core::model::ModelSpec;
 use opencode_core::provider::ReasoningEffort;
+use opencode_integrations::mcp::McpAuthState;
 use opencode_storage::repository::SessionRecord;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -225,6 +226,39 @@ pub struct PermissionPatternDto {
     pub effect: String,
 }
 
+/// OAuth settings of one remote MCP server (T67) — **secret-free**.
+///
+/// The configured `client_secret` value is never sent; only
+/// [`McpOAuthSettingDto::has_client_secret`] says whether one is stored. Tokens
+/// live in the separate `0600` token file and never reach the webview either.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpOAuthSettingDto {
+    /// False only when the global config sets `oauth = false` for this server.
+    pub enabled: bool,
+    /// True when the config contains an `oauth` key (`true`, `false` or a table).
+    pub configured: bool,
+    /// Pre-registered client id (not a secret), when configured.
+    pub client_id: Option<String>,
+    /// Whether a client secret is stored — the value itself is never exposed.
+    pub has_client_secret: bool,
+    /// Requested OAuth scope, when configured.
+    pub scope: Option<String>,
+    /// Pre-registered loopback redirect URI, when configured.
+    pub redirect_uri: Option<String>,
+    /// Explicit authorization-server metadata URL, when configured.
+    pub auth_server_metadata_url: Option<String>,
+}
+
+/// Auth state of one MCP server (T67): `none` / `needs_auth` / `pending` /
+/// `authorized` / `error` plus a clean detail message. Never carries tokens.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpAuthStatusDto {
+    /// Current auth state.
+    pub auth: McpAuthState,
+    /// Clean user-facing detail, if any.
+    pub auth_message: Option<String>,
+}
+
 /// One **global** MCP server for the Settings → MCP servers list (T6.3, made
 /// manageable in T13).
 ///
@@ -268,6 +302,14 @@ pub struct McpServerSettingDto {
     /// True when the connected server supplied non-empty `initialize` instructions (T57).
     /// The instructions text itself is never sent to the webview.
     pub has_instructions: bool,
+    /// OAuth auth state for this server (T67): `none`, `needs_auth`, `pending`,
+    /// `authorized` or `error`. `pending`/`error` are desktop sign-in overrides;
+    /// the live state comes from the MCP manager (or the token store on connect).
+    pub auth: McpAuthState,
+    /// Clean auth detail (why sign-in is needed / what failed), if any.
+    pub auth_message: Option<String>,
+    /// OAuth settings of this remote server (never the client secret/tokens).
+    pub oauth: McpOAuthSettingDto,
 }
 
 /// Settings overview returned by `get_settings_overview` / `set_permission` (T6.3).

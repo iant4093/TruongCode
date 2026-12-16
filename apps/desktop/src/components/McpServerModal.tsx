@@ -415,6 +415,119 @@ export function McpServerModal({
             />
           )}
 
+          {!isStdio && (
+            <section
+              className="mcp-kv-section mcp-oauth-section"
+              id="mcp-oauth-section"
+              aria-labelledby="mcp-oauth-title"
+              aria-describedby="mcp-oauth-desc"
+              data-testid="mcp-oauth-fields"
+            >
+              <div className="mcp-kv-head">
+                <div>
+                  <div id="mcp-oauth-title" className="settings-card-title">
+                    OAuth
+                    {server?.oauth.has_client_secret && (
+                      <Badge tone="muted">secret saved</Badge>
+                    )}
+                  </div>
+                  <p id="mcp-oauth-desc" className="muted mcp-hint">
+                    Optional. Leave Client ID blank to register automatically. Tokens stay in a
+                    local 0600 file and are never shown.
+                  </p>
+                </div>
+                <div className="mcp-oauth-toggle">
+                  <span className="muted">Sign-in</span>
+                  <ToggleSwitch
+                    checked={form.oauthEnabled}
+                    onChange={(next) => patchForm({ oauthEnabled: next })}
+                    label="OAuth sign-in"
+                    disabled={saving}
+                  />
+                </div>
+              </div>
+              {form.oauthEnabled ? (
+                <div className="mcp-oauth-fields">
+                  <label className="settings-field mcp-field" htmlFor="mcp-oauth-client-id">
+                    <span>Client ID</span>
+                    <input
+                      id="mcp-oauth-client-id"
+                      className="text-input mono"
+                      type="text"
+                      value={form.oauthClientId}
+                      onChange={(event) => patchForm({ oauthClientId: event.target.value })}
+                      placeholder="Blank uses dynamic registration"
+                      spellCheck={false}
+                      autoComplete="off"
+                      autoCapitalize="off"
+                      disabled={saving}
+                      aria-invalid={errors?.oauthClientId ? 'true' : undefined}
+                      aria-describedby="mcp-oauth-client-id-error"
+                    />
+                    <FieldError
+                      id="mcp-oauth-client-id-error"
+                      message={errors?.oauthClientId ?? null}
+                    />
+                  </label>
+                  <label className="settings-field mcp-field" htmlFor="mcp-oauth-client-secret">
+                    <span>Client secret</span>
+                    <input
+                      id="mcp-oauth-client-secret"
+                      className="text-input mono"
+                      type="password"
+                      value={form.oauthClientSecret}
+                      onChange={(event) => patchForm({ oauthClientSecret: event.target.value })}
+                      placeholder={
+                        server?.oauth.has_client_secret
+                          ? 'Configured — leave blank to keep'
+                          : 'Only for confidential clients'
+                      }
+                      spellCheck={false}
+                      autoComplete="new-password"
+                      autoCapitalize="off"
+                      disabled={saving}
+                      aria-invalid={errors?.oauthClientSecret ? 'true' : undefined}
+                      aria-describedby="mcp-oauth-client-secret-hint mcp-oauth-client-secret-error"
+                    />
+                    <span id="mcp-oauth-client-secret-hint" className="muted mcp-hint">
+                      Write-only. Kept in the global config and never shown again.
+                    </span>
+                    <FieldError
+                      id="mcp-oauth-client-secret-error"
+                      message={errors?.oauthClientSecret ?? null}
+                    />
+                  </label>
+                  <label className="settings-field mcp-field" htmlFor="mcp-oauth-scope">
+                    <span>Scope</span>
+                    <input
+                      id="mcp-oauth-scope"
+                      className="text-input mono"
+                      type="text"
+                      value={form.oauthScope}
+                      onChange={(event) => patchForm({ oauthScope: event.target.value })}
+                      placeholder="e.g. mcp:tools"
+                      spellCheck={false}
+                      autoComplete="off"
+                      autoCapitalize="off"
+                      disabled={saving}
+                      aria-invalid={errors?.oauthScope ? 'true' : undefined}
+                      aria-describedby="mcp-oauth-scope-hint mcp-oauth-scope-error"
+                    />
+                    <span id="mcp-oauth-scope-hint" className="muted mcp-hint">
+                      Space-separated scopes requested at sign-in. Blank sends none.
+                    </span>
+                    <FieldError id="mcp-oauth-scope-error" message={errors?.oauthScope ?? null} />
+                  </label>
+                </div>
+              ) : (
+                <p className="muted mcp-oauth-off">
+                  OAuth is off for this server (<code>oauth = false</code>). A 401 stays a normal
+                  connection error; use headers for a static token.
+                </p>
+              )}
+            </section>
+          )}
+
           <div className="mcp-enabled-row">
             <div>
               <div className="settings-card-title">Enabled</div>

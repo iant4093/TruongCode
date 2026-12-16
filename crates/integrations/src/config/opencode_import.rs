@@ -32,16 +32,17 @@
 //! | `environment` | `env` |
 //! | `type: "remote"`, `url` | `transport = "streamable_http"`, `url` |
 //! | `headers` | `headers` |
+//! | remote `oauth: false` / `oauth: true` / `oauth: {…}` | `oauth = false` / `oauth = true` / `[oauth]` (T67: `client_id`, `client_secret`, `scope`, `redirect_uri`, `auth_server_metadata_url`) |
 //! | `disabled: true` / legacy `enabled: false` | `enabled = false` (default `true`) |
 //!
 //! Unsupported OpenCode fields (`timeout`, `codemode`, `protocol`, `pool`,
-//! `identity`, remote `oauth`, and any unknown extra field) do **not** block
-//! the import: they are ignored with a per-server notice so nothing is dropped
-//! silently. Entries that cannot be mapped validly (invalid config-key name,
-//! missing command/URL, malformed env/header/args, unsupported type) are kept
-//! in the outcome with `importable: false` and the blocking reasons in
-//! `notices`; the UI shows them disabled and the Tauri apply command refuses
-//! them.
+//! `identity`, remote `oauth.callback_port`, and any unknown extra field) do
+//! **not** block the import: they are ignored with a per-server notice so
+//! nothing is dropped silently. Entries that cannot be mapped validly (invalid
+//! config-key name, missing command/URL, malformed env/header/args, malformed
+//! `oauth`, unsupported type) are kept in the outcome with `importable: false`
+//! and the blocking reasons in `notices`; the UI shows them disabled and the
+//! Tauri apply command refuses them.
 //!
 //! # Secrets
 //!
@@ -58,7 +59,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::mcp::{McpServerConfig, McpTransport};
+use crate::mcp::{McpOAuthConfig, McpOAuthSetting, McpServerConfig, McpTransport};
 
 /// Largest OpenCode config file accepted for import (2 MiB).
 pub const OPENCODE_MCP_IMPORT_MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -426,13 +427,17 @@ fn parse_server_entry(name: &str, value: &Value) -> Result<ImportedMcpServer, St
         url: None,
         headers: BTreeMap::new(),
         enabled,
+        oauth: None,
     };
 
     collect_unsupported_notices(entry, kind, &mut notices);
 
     match kind {
         ImportKind::Local => map_local(entry, &mut config, &mut issues),
-        ImportKind::Remote => map_remote(entry, &mut config, &mut issues),
+        ImportKind::Remote => {
+            map_remote(entry, &mut config, &mut issues);
+            map_remote_oauth(entry, &mut config, &mut issues, &mut notices);
+        }
     }
 
     let importable = issues.is_empty();
@@ -481,7 +486,7 @@ fn collect_unsupported_notices(
             ),
             ImportKind::Remote => matches!(
                 key.as_str(),
-                "type" | "url" | "headers" | "disabled" | "enabled"
+                "type" | "url" | "headers" | "disabled" | "enabled" | "oauth"
             ),
         };
         if known {
@@ -495,19 +500,64 @@ fn collect_unsupported_notices(
             "pool" => notices.push("`pool` isn't supported.".to_owned()),
             "identity" => notices.push("`identity` isn't supported.".to_owned()),
             "oauth" => {
-                let explicitly_off = entry
-                    .get("oauth")
-                    .is_some_and(|value| value == &Value::Bool(false));
-                if kind == ImportKind::Remote && !explicitly_off {
-                    notices.push(
-                        "OAuth isn't supported; imported as a plain remote server.".to_owned(),
-                    );
-                } else if kind == ImportKind::Local {
-                    notices.push("Ignored unsupported field `oauth`.".to_owned());
-                }
+                // Remote `oauth` is mapped by `map_remote_oauth`; only local
+                // entries reach this arm (OAuth applies to HTTP servers).
+                notices.push("Ignored unsupported field `oauth`.".to_owned());
             }
             other => notices.push(format!("Ignored unsupported field `{other}`.")),
         }
+    }
+}
+
+/// Map OpenCode's remote `oauth` field (`false` | `true` | object) into the
+/// TruongCode `oauth` setting (T67). OpenCode's `callback_port` is not
+/// supported (use `redirect_uri` with a fixed loopback port instead) and is
+/// reported as a notice; unknown extra keys are noticed too.
+fn map_remote_oauth(
+    entry: &serde_json::Map<String, Value>,
+    config: &mut McpServerConfig,
+    issues: &mut Vec<String>,
+    notices: &mut Vec<String>,
+) {
+    let Some(value) = entry.get("oauth") else {
+        return;
+    };
+    match value {
+        Value::Bool(enabled) => {
+            config.oauth = Some(McpOAuthSetting::Enabled(*enabled));
+        }
+        Value::Object(map) => {
+            let mut oauth = McpOAuthConfig::default();
+            for (key, value) in map {
+                match key.as_str() {
+                    "client_id" | "client_secret" | "scope" | "redirect_uri"
+                    | "auth_server_metadata_url" => match value.as_str() {
+                        Some(text) => {
+                            let slot = match key.as_str() {
+                                "client_id" => &mut oauth.client_id,
+                                "client_secret" => &mut oauth.client_secret,
+                                "scope" => &mut oauth.scope,
+                                "redirect_uri" => &mut oauth.redirect_uri,
+                                _ => &mut oauth.auth_server_metadata_url,
+                            };
+                            *slot = Some(text.to_owned());
+                        }
+                        None => issues.push(format!(
+                            "`oauth.{key}` must be a string; the server was not imported."
+                        )),
+                    },
+                    "callback_port" => notices.push(
+                        "`oauth.callback_port` isn't supported; set `oauth.redirect_uri` to a fixed loopback callback instead."
+                            .to_owned(),
+                    ),
+                    other => notices.push(format!(
+                        "Ignored unsupported field `oauth.{other}`."
+                    )),
+                }
+            }
+            config.oauth = Some(McpOAuthSetting::Config(oauth));
+        }
+        _ => issues.push("`oauth` must be `true`, `false` or an object.".to_owned()),
     }
 }
 

@@ -27,6 +27,17 @@ function server(overrides: Partial<McpServerSetting>): McpServerSetting {
     resource_count: 2,
     resource_template_count: 1,
     has_instructions: true,
+    auth: 'none',
+    auth_message: null,
+    oauth: {
+      enabled: true,
+      configured: false,
+      client_id: null,
+      has_client_secret: false,
+      scope: null,
+      redirect_uri: null,
+      auth_server_metadata_url: null,
+    },
     ...overrides,
   };
 }
@@ -76,6 +87,9 @@ describe('McpPanel — connected capability summary (T57)', () => {
           onDeleteServer: asyncNoop,
           onSetServerEnabled: asyncNoop,
           onApplyImport: asyncNoop,
+          onStartMcpOAuth: asyncNoop,
+          onSignOutMcp: asyncNoop,
+          onRetryMcpAuth: asyncNoop,
         }),
       );
     });

@@ -11,6 +11,9 @@ use opencode_core::tool::Tool;
 use super::client::{McpClient, ServerCapabilities};
 use super::http::HttpTransport;
 use super::limits::{truncate_utf8, MAX_INSTRUCTIONS_TOTAL_BYTES, MAX_RESOURCE_URI_CHARS};
+use super::oauth::{
+    stored_authorized, HttpOAuth, McpAuthRegistry, McpAuthStatus, OAuthErrorKind, OAuthTokenStore,
+};
 use super::prompts::{self, McpPromptInfo, McpPromptResult};
 use super::resources::{
     McpResourceCatalog, McpResourceInfo, McpResourceRead, McpResourceTemplateInfo, McpServerFailure,
@@ -165,6 +168,15 @@ struct ManagerInner {
     startup_timeout: Duration,
     request_timeout: Duration,
     state: StdMutex<ManagerState>,
+    /// `0600` OAuth token store (T67). `None` disables OAuth token loading
+    /// (tests/embedders that never call [`McpManager::with_oauth_store`] still
+    /// get the environment-derived default).
+    oauth_store: Option<OAuthTokenStore>,
+    /// Live auth status per server, shared with the HTTP transports.
+    auth: Arc<McpAuthRegistry>,
+    /// Serializes token refreshes within this manager (one refresh per 401
+    /// burst, then the other requests reuse the new token).
+    oauth_refresh_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Drop for ManagerInner {
@@ -228,8 +240,37 @@ impl McpManager {
                 startup_timeout,
                 request_timeout,
                 state: StdMutex::new(ManagerState::default()),
+                oauth_store: OAuthTokenStore::default_store(),
+                auth: Arc::new(McpAuthRegistry::default()),
+                oauth_refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
             }),
         }
+    }
+
+    /// Bind OAuth token storage to an explicit `0600` file (tests/embedders).
+    ///
+    /// The default is `<data_dir>/mcp-oauth.json` from the environment
+    /// (`$XDG_DATA_HOME/opencode-rs` on Unix, `%LOCALAPPDATA%\opencode-rs` on
+    /// Windows). Call this on an unshared manager before handing clones to
+    /// tools / connecting.
+    pub fn with_oauth_store(mut self, store: OAuthTokenStore) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.oauth_store = Some(store);
+        }
+        self
+    }
+
+    /// Live OAuth auth status for one server (`none` when nothing is known:
+    /// stdio, `oauth = false`, or a plain HTTP server that needs no token).
+    ///
+    /// Updated on connect (`needs_auth` / `authorized`), on a silent refresh
+    /// and on a mid-session `401` that cannot be refreshed. Never contains a
+    /// token or client secret.
+    pub fn auth_status(&self, server: &str) -> McpAuthStatus {
+        self.inner
+            .auth
+            .get(server.trim())
+            .unwrap_or_else(McpAuthStatus::none)
     }
 
     /// Override the per-call timeout used for `prompts/get`, resource listing/reads and
@@ -267,12 +308,56 @@ impl McpManager {
         // order (as in `connect_all`) get deterministic namespaces.
         let namespace = self.reserve_namespace(&sanitize_server_name(&name));
         match self.connect_reserved(config, &name, &namespace).await {
-            Ok(info) => Ok(info),
+            Ok(info) => {
+                self.record_connected_auth(config, &name);
+                Ok(info)
+            }
             Err(error) => {
                 self.release_namespace(&namespace);
+                if matches!(error, McpError::AuthRequired { .. }) {
+                    self.inner
+                        .auth
+                        .set(&name, McpAuthStatus::needs_auth(error.to_string()));
+                } else if self.has_stored_token(config, &name) {
+                    // The server is unreachable or failed for a non-auth reason,
+                    // but a valid sign-in is still on disk: keep `authorized` so
+                    // the UI offers Reconnect / Sign out instead of Sign in.
+                    self.inner.auth.set(&name, McpAuthStatus::authorized());
+                }
                 Err(error)
             }
         }
+    }
+
+    /// Record the post-connect auth state: `authorized` when OAuth is enabled
+    /// and a matching, non-expired token is stored; `none` for an HTTP server
+    /// that connected without needing a token (and all non-OAuth servers).
+    fn record_connected_auth(&self, config: &McpServerConfig, name: &str) {
+        if !config.oauth_enabled() {
+            self.inner.auth.remove(name);
+            return;
+        }
+        self.inner.auth.set(
+            name,
+            if self.has_stored_token(config, name) {
+                McpAuthStatus::authorized()
+            } else {
+                McpAuthStatus::none()
+            },
+        );
+    }
+
+    /// True when OAuth is enabled for `config` and a matching, non-expired
+    /// token is stored for `name` (independent of whether the server is
+    /// reachable right now).
+    fn has_stored_token(&self, config: &McpServerConfig, name: &str) -> bool {
+        config.oauth_enabled()
+            && config.url.as_deref().is_some_and(|url| {
+                self.inner
+                    .oauth_store
+                    .as_ref()
+                    .is_some_and(|store| stored_authorized(store, name, url))
+            })
     }
 
     /// Connect every enabled server concurrently and return one outcome per config, in order.
@@ -915,9 +1000,49 @@ impl McpManager {
                 Ok(transport)
             }
             McpTransport::StreamableHttp => {
-                let transport: Arc<dyn RpcTransport> = Arc::new(HttpTransport::new(name, config)?);
-                Ok(transport)
+                // Validate URL/headers first so pre-T67 error messages are
+                // unchanged; then attach the OAuth token provider when enabled.
+                let transport = HttpTransport::new(name, config, None)?;
+                let Some(oauth) = self.http_oauth(config, name)? else {
+                    return Ok(Arc::new(transport));
+                };
+                Ok(Arc::new(transport.with_oauth(oauth)))
             }
+        }
+    }
+
+    /// Build the shared bearer-token provider for an OAuth-enabled HTTP server.
+    fn http_oauth(
+        &self,
+        config: &McpServerConfig,
+        name: &str,
+    ) -> Result<Option<Arc<HttpOAuth>>, McpError> {
+        if !config.oauth_enabled() {
+            return Ok(None);
+        }
+        let Some(store) = self.inner.oauth_store.clone() else {
+            return Ok(None);
+        };
+        let Some(url) = config.url.as_deref() else {
+            return Ok(None);
+        };
+        match HttpOAuth::new(
+            name,
+            url,
+            config.oauth_config().cloned(),
+            store,
+            Arc::clone(&self.inner.auth),
+            Arc::clone(&self.inner.oauth_refresh_lock),
+        ) {
+            Ok(oauth) => Ok(Some(Arc::new(oauth))),
+            Err(error) if error.kind() == OAuthErrorKind::Config => Err(McpError::InvalidConfig {
+                server: name.to_owned(),
+                message: error.message().to_owned(),
+            }),
+            Err(error) => Err(McpError::AuthRequired {
+                server: name.to_owned(),
+                message: error.message().to_owned(),
+            }),
         }
     }
 

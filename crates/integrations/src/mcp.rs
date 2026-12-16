@@ -113,8 +113,30 @@
 //! `resources/*`) is small and easier to keep deterministic against local mock servers. This
 //! client advertises revision `2025-06-18` and does **not** implement the `2026-07-28` sessionless
 //! handshake (its `_meta` envelope and `supportedVersions` negotiation); servers that only speak
-//! `2026-07-28` are not supported yet. OAuth, elicitation, sampling, resource subscriptions and
+//! `2026-07-28` are not supported yet. Elicitation, sampling, resource subscriptions and
 //! server-initiated requests beyond `ping` are intentionally out of scope.
+//!
+//! # OAuth for remote servers (T67)
+//!
+//! OAuth is handled by [`oauth`] and wired into the manager/HTTP transport:
+//!
+//! * `[mcp.servers.<name>.oauth]` (or `oauth = true|false`) configures an HTTP server's OAuth
+//!   (`client_id`, write-only `client_secret`, `scope`, loopback `redirect_uri`,
+//!   `auth_server_metadata_url`); stdio servers and `oauth = false` servers never use it.
+//! * A server with no stored token is probed unauthenticated; a `401` becomes
+//!   [`McpError::AuthRequired`] and the manager records `needs_auth` (the server is skipped as a
+//!   non-fatal failure, never blocking other servers). A stored token is sent as `Authorization:
+//!   Bearer`; expired tokens refresh silently at startup, and a mid-session `401` refreshes once
+//!   and retries the original request once (concurrent `401`s share one refresh). A failed
+//!   refresh marks the server `needs_auth`; the desktop settings UI then offers Sign in.
+//! * Tokens live in a separate `0600` JSON file ([`MCP_OAUTH_FILE_NAME`] in the app data dir,
+//!   atomic write, never in config/logs/the webview); [`McpOAuthFlow`] is the desktop-only
+//!   authorization-code + PKCE S256 + loopback-callback flow (DCR or configured client,
+//!   state validation, 5-minute timeout, injectable browser opener). The CLI/TUI reads the same
+//!   token store and refreshes silently but has no interactive sign-in.
+//! * [`McpManager::auth_status`] reports the live per-server [`McpAuthStatus`]
+//!   (`none`/`needs_auth`/`authorized`); pending/error desktop overrides are layered on by the
+//!   desktop host. [`McpAuthRegistry`](oauth) is internal.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -125,6 +147,7 @@ mod client;
 mod http;
 mod limits;
 mod manager;
+pub mod oauth;
 mod prompts;
 mod protocol;
 mod resource_tool;
@@ -144,6 +167,10 @@ pub use limits::{
 pub use manager::{
     render_instructions_section, McpManager, McpServerInfo, McpServerInstructions,
     McpServerOutcome, DEFAULT_REQUEST_TIMEOUT,
+};
+pub use oauth::{
+    McpAuthState, McpAuthStatus, McpOAuthFlow, OAuthBrowserOpener, OAuthError, OAuthTokenStore,
+    StoredOAuthClient, StoredServerAuth, StoredTokens, MCP_OAUTH_FILE_NAME,
 };
 pub use prompts::{
     McpPromptArgument, McpPromptInfo, McpPromptMessage, McpPromptResult, McpPromptRole,
@@ -181,10 +208,116 @@ fn default_true() -> bool {
     true
 }
 
+/// OAuth settings for a remote (Streamable HTTP) MCP server (T67).
+///
+/// Written as an `[mcp.servers.<name>.oauth]` table in the **global** config.
+/// Every field is optional: with no `client_id` the client registers itself
+/// dynamically (RFC 7591) at the authorization server, and the loopback
+/// callback is `http://127.0.0.1:<ephemeral port>/callback` unless
+/// `redirect_uri` pins one (`http://127.0.0.1:<port>/<path>` or
+/// `http://localhost:<port>/<path>`).
+///
+/// `client_secret` is a write-only secret: the desktop settings DTO reports
+/// only whether one is configured, and logs/errors never echo it. Tokens are
+/// never stored here — they live in the separate `0600` OAuth token file.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpOAuthConfig {
+    /// Pre-registered OAuth client id. When absent, dynamic client
+    /// registration is used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    /// Pre-registered OAuth client secret (write-only; `client_secret_post` /
+    /// `client_secret_basic` is selected from authorization-server metadata).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
+    /// Space-separated scope requested at authorization and refresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    /// Optional pre-registered loopback redirect URI
+    /// (`http://127.0.0.1:<port>/<path>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect_uri: Option<String>,
+    /// Optional explicit authorization-server metadata document URL (RFC 8414
+    /// or OpenID Connect discovery shape) for servers that do not publish
+    /// protected-resource metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_server_metadata_url: Option<String>,
+}
+
+impl std::fmt::Debug for McpOAuthConfig {
+    /// Redacted debug output: `client_secret` never appears in logs or panics.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("McpOAuthConfig")
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field("scope", &self.scope)
+            .field("redirect_uri", &self.redirect_uri)
+            .field("auth_server_metadata_url", &self.auth_server_metadata_url)
+            .finish()
+    }
+}
+
+/// The `oauth` key of one MCP server entry: `true`/`false` or a settings table.
+///
+/// * absent — OAuth is detected automatically for HTTP servers (a `401` makes
+///   the server `needs_auth` and the UI offers Sign in);
+/// * `oauth = false` — OAuth is disabled for this server: a `401` is a normal
+///   connection failure (use configured `headers`, for example a static token);
+/// * `oauth = true` or `[mcp.servers.<name>.oauth]` — OAuth is enabled with
+///   optional pre-registered client settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum McpOAuthSetting {
+    /// `oauth = true` (auto discovery + dynamic registration, or use stored
+    /// client registration/tokens) or `oauth = false` (disable OAuth).
+    Enabled(bool),
+    /// `[mcp.servers.<name>.oauth]` settings table.
+    Config(McpOAuthConfig),
+}
+
+impl McpOAuthSetting {
+    /// True unless this is the explicit `oauth = false` opt-out.
+    pub fn is_enabled(&self) -> bool {
+        !matches!(self, McpOAuthSetting::Enabled(false))
+    }
+
+    /// The settings table, when one is configured (not a bare boolean).
+    pub fn config(&self) -> Option<&McpOAuthConfig> {
+        match self {
+            McpOAuthSetting::Config(config) => Some(config),
+            McpOAuthSetting::Enabled(_) => None,
+        }
+    }
+}
+
+/// Parse one raw `oauth` TOML value (`bool` or table) into [`McpOAuthSetting`].
+///
+/// Shared by the runtime config loader and the desktop settings editor so both
+/// accept the same shapes and report the same clean error.
+pub fn oauth_setting_from_value(value: &toml::Value) -> Result<McpOAuthSetting, String> {
+    match value {
+        toml::Value::Boolean(enabled) => Ok(McpOAuthSetting::Enabled(*enabled)),
+        toml::Value::Table(table) => table
+            .clone()
+            .try_into::<McpOAuthConfig>()
+            .map(McpOAuthSetting::Config)
+            .map_err(|error| format!("invalid `oauth` settings: {error}")),
+        other => Err(format!(
+            "`oauth` must be a boolean or a table, found {}",
+            other.type_str()
+        )),
+    }
+}
+
 /// One `[mcp.servers.<name>]` entry in `config.toml` / `opencode.toml`.
 ///
 /// `name` is the map key from config (the loader fills it in). Stdio servers use
-/// `command`/`args`/`env`/`cwd`; Streamable HTTP servers use `url`/`headers`.
+/// `command`/`args`/`env`/`cwd`; Streamable HTTP servers use `url`/`headers`
+/// and optionally `oauth` (T67; never on stdio servers — ignored there).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServerConfig {
     /// Sanitized/unprefixed server name; loader fills this from the config map key.
@@ -205,9 +338,25 @@ pub struct McpServerConfig {
     pub headers: BTreeMap<String, String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// OAuth settings for a remote server (`oauth = true|false` or an
+    /// `[oauth]` table). `None` means OAuth auto-detection on HTTP 401.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<McpOAuthSetting>,
 }
 
 impl McpServerConfig {
+    /// True when OAuth may be used for this server: Streamable HTTP and not
+    /// explicitly disabled with `oauth = false`. Stdio servers never use OAuth.
+    pub fn oauth_enabled(&self) -> bool {
+        self.transport == McpTransport::StreamableHttp
+            && self.oauth.as_ref().is_none_or(McpOAuthSetting::is_enabled)
+    }
+
+    /// The configured OAuth settings table, when one exists.
+    pub fn oauth_config(&self) -> Option<&McpOAuthConfig> {
+        self.oauth.as_ref().and_then(McpOAuthSetting::config)
+    }
+
     /// Build an enabled stdio server config.
     ///
     /// `args`, `env` and `cwd` are left empty for the caller to fill in.
@@ -222,6 +371,7 @@ impl McpServerConfig {
             url: None,
             headers: BTreeMap::new(),
             enabled: true,
+            oauth: None,
         }
     }
 
@@ -239,6 +389,7 @@ impl McpServerConfig {
             url: Some(url.into()),
             headers: BTreeMap::new(),
             enabled: true,
+            oauth: None,
         }
     }
 }
@@ -389,6 +540,18 @@ pub enum McpError {
         /// Original prompt name.
         prompt: String,
         /// User-facing validation message including usage.
+        message: String,
+    },
+    /// The server answered HTTP 401 and OAuth could not produce a usable
+    /// token (never signed in, expired without a refresh token, or the refresh
+    /// token was rejected). The server is skipped as `needs_auth`, never fatal;
+    /// sign in from Settings → MCP servers.
+    #[error("{message}")]
+    AuthRequired {
+        /// Configured server name.
+        server: String,
+        /// Clean, secret-free user-facing message (names the server and the
+        /// next step).
         message: String,
     },
     /// No MCP servers are currently connected.

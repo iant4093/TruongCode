@@ -128,6 +128,9 @@ export function SettingsView({
   onDeleteMcpServer,
   onSetMcpServerEnabled,
   onApplyOpencodeMcpImport,
+  onStartMcpOAuth,
+  onSignOutMcp,
+  onRetryMcpAuth,
   remoteStatus,
   remoteLoading,
   remoteError,
@@ -233,6 +236,10 @@ export function SettingsView({
   onDeleteMcpServer: (name: string) => Promise<string | null>;
   onSetMcpServerEnabled: (name: string, enabled: boolean) => Promise<string | null>;
   onApplyOpencodeMcpImport: (path: string, names: string[]) => Promise<string | null>;
+  /** T67: MCP OAuth sign-in / sign-out / retry actions; each resolves with the host error or null. */
+  onStartMcpOAuth: (server: string) => Promise<string | null>;
+  onSignOutMcp: (server: string) => Promise<string | null>;
+  onRetryMcpAuth: (server: string) => Promise<string | null>;
   remoteStatus: RemoteStatus | null;
   remoteLoading: boolean;
   remoteError: string | null;
@@ -573,6 +580,9 @@ export function SettingsView({
               onDeleteServer={onDeleteMcpServer}
               onSetServerEnabled={onSetMcpServerEnabled}
               onApplyImport={onApplyOpencodeMcpImport}
+              onStartMcpOAuth={onStartMcpOAuth}
+              onSignOutMcp={onSignOutMcp}
+              onRetryMcpAuth={onRetryMcpAuth}
             />
           )}
         </div>
