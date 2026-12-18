@@ -70,7 +70,7 @@ strip-ansi-escapes = "=0.2.1"
 libc = "=0.2.191"
 # Same WebView2 bridge used by Tauri on Windows.
 webview2-com = "=0.39.1"
-if-addrs = "=0.15.0"
+if-addrs = "=0.16.0"
 windows-sys = { version = "=0.101.0", features = [
     "Win32_Foundation",
     "Win32_System_Console",
