@@ -1122,7 +1122,13 @@ mod tests {
         let mut map = BTreeMap::new();
         map.insert(definition.name.clone(), definition);
         let palette = collect_tui_commands(&map);
-        assert_eq!(palette.len(), 22);
+        let builtins = tui_builtin_commands();
+        assert_eq!(palette.len(), builtins.len() + 1);
+        assert_eq!(&palette[..builtins.len()], builtins.as_slice());
+        assert_eq!(
+            palette[21].kind,
+            SlashCommandKind::Builtin(BuiltinCommand::Copy)
+        );
         assert_eq!(
             palette[11].kind,
             SlashCommandKind::Builtin(BuiltinCommand::Fork)

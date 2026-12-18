@@ -8107,6 +8107,13 @@ impl AppRuntime {
         })
     }
 
+    /// Hold completion handling while a test queues a batch of real shell
+    /// exits. The shell supervisors publish their notices independently.
+    #[cfg(test)]
+    pub(crate) async fn hold_completion_dispatch(&self) -> impl Drop + '_ {
+        self.inner.lock().await
+    }
+
     /// Test-only: `(running auto-resumed session ids, scheduled session ids)`.
     #[cfg(test)]
     pub(crate) async fn auto_resume_debug(&self) -> (Vec<Uuid>, Vec<Uuid>) {

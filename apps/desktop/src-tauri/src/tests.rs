@@ -30040,12 +30040,12 @@ async fn multiple_shells_finishing_together_auto_resume_once_with_all_notices_ol
     #[cfg(windows)]
     let (first, second) = (
         &test_powershell("while (-not (Test-Path -LiteralPath 't90_gate.txt')) { Start-Sleep -Milliseconds 10 }; [Console]::Write('BATCH_ONE'+[char]10)"),
-        &test_powershell("Start-Sleep -Milliseconds 1200; [IO.File]::WriteAllText('t90_gate.txt',''); Start-Sleep -Milliseconds 50; [Console]::Write('BATCH_TWO'+[char]10)"),
+        &test_powershell("while (-not (Test-Path -LiteralPath 't90_second.txt')) { Start-Sleep -Milliseconds 10 }; [Console]::Write('BATCH_TWO'+[char]10)"),
     );
     #[cfg(not(windows))]
     let (first, second) = (
         "while [ ! -f t90_gate.txt ]; do sleep 0.01; done; printf 'BATCH_ONE\\n'",
-        "sleep 1.2; touch t90_gate.txt; sleep 0.05; printf 'BATCH_TWO\\n'",
+        "while [ ! -f t90_second.txt ]; do sleep 0.01; done; printf 'BATCH_TWO\\n'",
     );
     let provider = MockProvider::start(vec![
         ScriptedTurn::new(bash_background_tool_turn(first)),
@@ -30074,8 +30074,7 @@ async fn multiple_shells_finishing_together_auto_resume_once_with_all_notices_ol
             ..
         }
     ));
-    // Turn 2 starts the gate shell; it releases shell 1 after 1.2 s so both
-    // completions land inside the same 150 ms debounce window.
+    // Both real shells wait for the test to release them after turn 2.
     let mark_second = sink.events().len();
     let accepted_second = runtime
         .send_prompt("start the second shell")
@@ -30098,7 +30097,18 @@ async fn multiple_shells_finishing_together_auto_resume_once_with_all_notices_ol
             ..
         }
     ));
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
     let mark_auto = sink.events().len();
+    // Guarantee completion order and deliver both events together. Timing
+    // process exits with sleeps races the scheduler on busy hosted runners.
+    // The actual debounce, event listener and resume turn run unmodified.
+    {
+        let _dispatch = runtime.hold_completion_dispatch().await;
+        fixture.write_workspace_file("t90_gate.txt", "");
+        t90_wait_for_pending_notices(session_id, 1, EVENT_TIMEOUT).await;
+        fixture.write_workspace_file("t90_second.txt", "");
+        t90_wait_for_pending_notices(session_id, 2, EVENT_TIMEOUT).await;
+    }
     let auto = wait_for_event_after(
         &sink,
         mark_auto,
