@@ -9,6 +9,8 @@
 // quotes as `Review comment · <path>:<line>` with the commented code line and
 // the comment body. It shares the layout-preserving normalization of Review
 // passages and the same cap/dedupe/limit/send pipeline.
+// File context keeps complete source lines including whitespace and is
+// rejected by the viewer if it would exceed its larger per-card cap.
 //
 // A quote is a small in-memory record of a passage the user selected (or a
 // whole message they picked from the message context menu): its role, the
@@ -33,6 +35,7 @@ export type QuoteRole =
   | 'user'
   | 'assistant'
   | 'terminal'
+  | 'file'
   | 'review'
   | 'review-comment'
   | 'browser';
@@ -66,6 +69,11 @@ export interface MessageQuote extends QuoteDraft {
 export const MAX_QUOTES = 3;
 /** Per-quote cap (after normalization), including the ellipsis when truncated. */
 export const MAX_QUOTE_CHARS = 1200;
+/** Source selections are explicit line ranges. Reject oversized selections in the viewer. */
+export const MAX_FILE_CONTEXT_CHARS = 12_000;
+function quoteLimit(role: QuoteRole): number {
+  return role === 'file' ? MAX_FILE_CONTEXT_CHARS : MAX_QUOTE_CHARS;
+}
 /** Per-quote source-detail cap (review path / terminal label), including `…`. */
 export const MAX_QUOTE_DETAIL_CHARS = 120;
 /** Appended when a quote is capped; never counted twice. */
@@ -147,6 +155,7 @@ export function normalizeQuotePassage(raw: string): string {
  * layout via `normalizeQuotePassage`. Unknown sources fall back to prose.
  */
 export function normalizeQuoteTextForSource(source: QuoteSource, raw: string): string {
+  if (source === 'file') return raw.trim() ? raw.replace(/\r\n?/g, '\n') : '';
   return source === 'terminal' || source === 'review' || source === 'review-comment'
     ? normalizeQuotePassage(raw)
     : normalizeQuoteText(raw);
@@ -168,6 +177,7 @@ const QUOTE_SOURCE_NAMES: Record<string, string> = {
   user: 'User',
   assistant: 'Assistant',
   terminal: 'Terminal',
+  file: 'File',
   review: 'Review',
   'review-comment': 'Review comment',
   browser: 'Browser',
@@ -251,7 +261,7 @@ export function addMessageQuote(
   options: AddQuoteOptions,
 ): QuoteAddResult {
   const maxQuotes = Math.max(1, options.maxQuotes ?? MAX_QUOTES);
-  const maxChars = options.maxChars ?? MAX_QUOTE_CHARS;
+  const maxChars = options.maxChars ?? quoteLimit(draft.role);
   const text = capQuoteText(normalizeQuoteTextForSource(draft.role, draft.text), maxChars);
   if (text.length === 0) return { quotes, added: false, reason: 'empty' };
   const detail =
@@ -306,7 +316,7 @@ export function formatQuoteBlock(
   return normalized
     .split('\n')
     .map((line, index) => {
-      if (line.length === 0) return '>';
+      if (line.length === 0 && index > 0) return '>';
       return index === 0 ? `> [${label}] ${line}` : `> ${line}`;
     })
     .join('\n');
@@ -329,7 +339,7 @@ export function formatQuoteBlock(
  * ordinary sends keep their exact historical payload). An empty/whitespace
  * prompt yields only the quoted-context block (image-only sends can carry
  * quotes). At most `MAX_QUOTES` blocks are included and every block is
- * normalized/capped, bounding the quoted context to 3 × 1200 characters plus
+ * bounded to 1,200 characters for passages or 12,000 for source ranges, plus
  * the fixed header/role markers; the user's prompt is never truncated.
  */
 export function composePromptWithQuotes(
@@ -340,7 +350,7 @@ export function composePromptWithQuotes(
   for (const quote of quotes.slice(0, MAX_QUOTES)) {
     const block = formatQuoteBlock(
       quote.role,
-      capQuoteText(normalizeQuoteTextForSource(quote.role, quote.text)),
+      capQuoteText(normalizeQuoteTextForSource(quote.role, quote.text), quoteLimit(quote.role)),
       quote.detail,
     );
     if (block.length > 0) blocks.push(block);

@@ -43,7 +43,10 @@ use opencode_core::tool::{Tool, ToolContext, ToolDefinition, ToolError, ToolOutp
 use crate::file_tracker::blake3_hex;
 use crate::path_guard::guard_workspace_path;
 use crate::read::publish_diagnostics;
-use crate::write::{display_path, render_unified_diff, resolve_without_context, DiffKind};
+use crate::write::{
+    check_text_target, commit_text, display_path, render_unified_diff, resolve_without_context,
+    DiffKind,
+};
 
 /// Minimum character-level similarity for a block-anchor fuzzy candidate to be
 /// accepted by tier 3 of [`EditTool`].
@@ -53,9 +56,11 @@ pub const BLOCK_ANCHOR_MIN_SIMILARITY: f32 = 0.8;
 #[serde(deny_unknown_fields)]
 struct EditArgs {
     path: String,
+    #[serde(alias = "oldString")]
     old_string: String,
+    #[serde(alias = "newString")]
     new_string: String,
-    #[serde(default)]
+    #[serde(default, alias = "replaceAll")]
     replace_all: Option<bool>,
 }
 
@@ -171,14 +176,14 @@ impl Tool for EditTool {
 
         let guarded = guard_workspace_path(ctx, &args.path)?;
         let snapshot_path = guarded.snapshot_path();
-        let resolved = guarded.logical;
-        let io_path = guarded.canonical;
+        let resolved = guarded.logical.clone();
         let target = normalize_path(&resolved);
         let display = display_path(ctx, &resolved);
         ctx.check_permission(PermissionAction::Edit, target.clone())
             .await?;
 
-        let raw = match tokio::fs::read(&io_path).await {
+        check_text_target(ctx, &args.path, &guarded)?;
+        let raw = match tokio::fs::read(&guarded.canonical).await {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 return Err(ToolError::NotFound(display));
@@ -209,7 +214,7 @@ impl Tool for EditTool {
             replace_all,
             &display,
         )?;
-        if new_content == source {
+        if new_content == source || source.strip_prefix('\u{feff}') == Some(new_content.as_str()) {
             return Err(ToolError::InvalidInput(format!(
                 "No changes to apply: the edit leaves {display} unchanged"
             )));
@@ -224,9 +229,14 @@ impl Tool for EditTool {
             .await
             .map_err(|error| ToolError::Snapshot(error.to_string()))?;
 
-        tokio::fs::write(&io_path, new_content.as_bytes())
-            .await
-            .map_err(|error| ToolError::Io(format!("failed to write {display}: {error}")))?;
+        let new_content = commit_text(
+            ctx,
+            args.path,
+            guarded,
+            Some(source.as_bytes()),
+            new_content,
+        )
+        .await?;
 
         let hash = blake3_hex(new_content.as_bytes());
         ctx.file_tracker.record(&resolved, &hash);

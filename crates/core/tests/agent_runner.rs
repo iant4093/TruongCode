@@ -1646,6 +1646,74 @@ async fn messages_without_cacheable_parts_are_skipped_when_selecting_breakpoints
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+async fn conflicting_tool_frames_abort_the_whole_step_and_leave_paired_history() {
+    for invalid in [
+        call_start("call_2", "different"),
+        call_start("call_1", "read_a"),
+        call_args("missing", "{}"),
+        call_start(" ", "read_a"),
+    ] {
+        let (tool, calls) = mock_read_tool("read_a", "should not run");
+        let mut h = harness(
+            Options::new(vec![
+                Script::ok(vec![
+                    call_start("call_1", "read_a"),
+                    call_args("call_1", "{}"),
+                    call_start("call_2", "read_a"),
+                    invalid,
+                    call_args("call_2", "{}"),
+                    done(),
+                ]),
+                Script::ok(vec![text("recovered"), done()]),
+            ])
+            .with_tools(vec![tool]),
+        );
+        assert!(matches!(
+            h.run("ambiguous calls").await,
+            Err(AgentError::Provider(ProviderError::Stream { .. }))
+        ));
+        assert!(calls.lock().unwrap().is_empty());
+        assert!(tool_started(h.events()).is_empty());
+        assert_single_turn_finished(h.events(), 1, TurnStopReason::Error);
+        let messages = h.messages();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[2].parts.len(), 2);
+        assert!(messages[2]
+            .parts
+            .iter()
+            .all(|part| matches!(part, MessagePart::ToolResult { is_error: true, .. })));
+        assert_tool_calls_paired(&messages);
+        let next = h.run("resume").await.unwrap();
+        assert_eq!(next.final_text.as_deref(), Some("recovered"));
+        assert_eq!(h.requests()[1].messages[..3], messages);
+    }
+}
+
+#[tokio::test]
+async fn relay_duplicate_before_tool_input_executes_once() {
+    let (tool, calls) = mock_read_tool("read_a", "ok");
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![
+                call_start("same", "read_a"),
+                call_start("same", "read_a"),
+                call_args("same", r#"{"path":"a"}"#),
+                done(),
+            ]),
+            Script::ok(vec![text("done"), done()]),
+        ])
+        .with_tools(vec![tool]),
+    );
+    assert_eq!(
+        h.run("read").await.unwrap().reason,
+        TurnStopReason::Completed
+    );
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    assert_eq!(tool_started(h.events()).len(), 1);
+    assert_tool_calls_paired(&h.messages());
+}
+
+#[tokio::test]
 async fn invalid_tool_arguments_self_heal_without_executing_the_tool() {
     let (read_a, calls) = mock_read_tool("read_a", "should not run");
     let raw = r#"{"path": "a.txt""#;

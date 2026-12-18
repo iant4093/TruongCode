@@ -11648,6 +11648,43 @@ html[data-resolved-scheme='light'] .file-viewer-layer {
   font-variant-numeric: tabular-nums;
 }
 
+button.file-viewer-ln {
+  appearance: none;
+  background: transparent;
+  font: inherit;
+  border: none;
+  padding: 0 2px 0 0;
+  cursor: pointer;
+}
+
+button.file-viewer-ln:hover,
+button.file-viewer-ln:focus-visible,
+button.file-viewer-ln[aria-pressed="true"] {
+  color: var(--text-primary);
+  opacity: 1;
+}
+
+.file-viewer-line[data-selected] {
+  background: var(--surface-selected, rgba(100, 145, 230, 0.16));
+}
+
+.file-context-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 14px;
+  font-size: 12px;
+  border-top: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+}
+
+.file-context-bar kbd {
+  color: var(--text-muted);
+  font: inherit;
+}
+
 .file-viewer-text {
   font: inherit;
   white-space: pre;

@@ -146,11 +146,21 @@ pub enum BuiltinCommand {
     Detach,
     /// Fork the entire chat or a selected turn prefix.
     Fork,
+    /// Browse the conversation by prompt.
+    Timeline,
+    /// Find messages in the displayed transcript.
+    Find,
+    /// Change the active session title.
+    Rename,
+    /// Return from a worker to its parent.
+    Parent,
+    /// Open the keymap.
+    Help,
 }
 
 impl BuiltinCommand {
     /// Every built-in command in palette order.
-    pub const ALL: [BuiltinCommand; 12] = [
+    pub const ALL: [BuiltinCommand; 17] = [
         BuiltinCommand::Plan,
         BuiltinCommand::Build,
         BuiltinCommand::Compact,
@@ -163,7 +173,19 @@ impl BuiltinCommand {
         BuiltinCommand::Attach,
         BuiltinCommand::Detach,
         BuiltinCommand::Fork,
+        BuiltinCommand::Timeline,
+        BuiltinCommand::Find,
+        BuiltinCommand::Rename,
+        BuiltinCommand::Parent,
+        BuiltinCommand::Help,
     ];
+
+    fn navigation(self) -> bool {
+        matches!(
+            self,
+            Self::Timeline | Self::Find | Self::Rename | Self::Parent | Self::Help
+        )
+    }
 
     /// Command name without the leading slash.
     pub const fn name(self) -> &'static str {
@@ -180,6 +202,11 @@ impl BuiltinCommand {
             BuiltinCommand::Attach => "attach",
             BuiltinCommand::Detach => "detach",
             BuiltinCommand::Fork => "fork",
+            BuiltinCommand::Timeline => "timeline",
+            BuiltinCommand::Find => "find",
+            BuiltinCommand::Rename => "rename",
+            BuiltinCommand::Parent => "parent",
+            BuiltinCommand::Help => "help",
         }
     }
 
@@ -197,6 +224,11 @@ impl BuiltinCommand {
             BuiltinCommand::Agent => "Switch the active primary agent (T98)",
             BuiltinCommand::Attach => "Stage an image or PDF by path",
             BuiltinCommand::Detach => "Remove a staged file by number or all",
+            BuiltinCommand::Timeline => "Jump to a prompt · Alt+↑/↓ previous or next prompt",
+            BuiltinCommand::Find => "Find messages in this chat · Ctrl+F or /find text",
+            BuiltinCommand::Rename => "Rename this chat with /rename title",
+            BuiltinCommand::Parent => "Open the parent of this worker chat",
+            BuiltinCommand::Help => "Show keys and commands · F1",
             BuiltinCommand::Fork => "Copy this chat or use /fork N through turn N (starts at 1)",
         }
     }
@@ -328,20 +360,21 @@ pub fn builtin_commands() -> Vec<SlashCommand> {
     BuiltinCommand::ALL
         .iter()
         .filter(|command| {
-            !matches!(
-                command,
-                BuiltinCommand::Agent
-                    | BuiltinCommand::Attach
-                    | BuiltinCommand::Detach
-                    | BuiltinCommand::Fork
-            )
+            !command.navigation()
+                && !matches!(
+                    command,
+                    BuiltinCommand::Agent
+                        | BuiltinCommand::Attach
+                        | BuiltinCommand::Detach
+                        | BuiltinCommand::Fork
+                )
         })
         .copied()
         .map(SlashCommand::builtin)
         .collect()
 }
 
-/// The shared eight plus the terminal role picker, attachments and forks.
+/// The shared eight plus terminal-specific commands.
 pub fn tui_builtin_commands() -> Vec<SlashCommand> {
     BuiltinCommand::ALL
         .iter()
@@ -368,13 +401,18 @@ pub fn collect_commands(commands: &BTreeMap<String, CommandDefinition>) -> Vec<S
 /// `commands list` still see that file unchanged.
 pub fn collect_tui_commands(commands: &BTreeMap<String, CommandDefinition>) -> Vec<SlashCommand> {
     let mut palette = tui_builtin_commands();
+    // Preserve existing custom shortcuts when adding navigation commands.
+    palette.retain(|row| {
+        !matches!(row.kind, SlashCommandKind::Builtin(c)
+        if c.navigation() && commands.values().any(|def| def.name.eq_ignore_ascii_case(c.name())))
+    });
     palette.extend(
         commands
             .values()
             .filter(|definition| {
                 !BuiltinCommand::ALL
                     .iter()
-                    .any(|builtin| builtin.name() == definition.name)
+                    .any(|builtin| !builtin.navigation() && builtin.name() == definition.name)
             })
             .map(SlashCommand::from_definition),
     );
@@ -1002,7 +1040,7 @@ mod tests {
             names,
             vec![
                 "plan", "build", "compact", "undo", "redo", "clear", "model", "sessions", "agent",
-                "attach", "detach", "fork"
+                "attach", "detach", "fork", "timeline", "find", "rename", "parent", "help"
             ]
         );
         assert!(palette.iter().all(SlashCommand::is_builtin));
@@ -1026,7 +1064,7 @@ mod tests {
         assert!(redo.contains(&4));
         let agent = filter_slash_commands(&palette, "agent");
         assert_eq!(agent, vec![8]);
-        assert_eq!(filter_slash_commands(&palette, "").len(), 12);
+        assert_eq!(filter_slash_commands(&palette, "").len(), 17);
         assert!(
             filter_slash_commands(&builtin_commands(), "agent").is_empty(),
             "the shared menu has no /agent row"
@@ -1049,7 +1087,7 @@ mod tests {
         let mut map = BTreeMap::new();
         map.insert(definition.name.clone(), definition);
         let palette = collect_tui_commands(&map);
-        assert_eq!(palette.len(), 13);
+        assert_eq!(palette.len(), 18);
         assert_eq!(
             palette[11].kind,
             SlashCommandKind::Builtin(BuiltinCommand::Fork)

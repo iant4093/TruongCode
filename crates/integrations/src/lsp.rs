@@ -2,7 +2,7 @@
 //!
 //! [`LspManager`] implements [`opencode_core::lsp::LspClient`]. It starts one
 //! language server per language on the first [`LspClient::diagnostics`] call for
-//! a supported file (`.rs`, `.ts`, `.py`), keeps the document in sync with
+//! a supported Rust, TypeScript, JavaScript or Python file, keeps the document in sync with
 //! `textDocument/didOpen` / `textDocument/didChange`, and returns normalized,
 //! **1-based** diagnostics.
 //!
@@ -139,7 +139,24 @@ impl Language {
         }
     }
 
-    /// The LSP `languageId` sent in `textDocument/didOpen`.
+    /// Resolve the server family separately from the editor document type.
+    /// React and JS documents reuse one TypeScript project and process.
+    pub fn for_document(path: &Path) -> Option<(Self, &'static str)> {
+        let route = match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+            "tsx" => (Self::TypeScript, "typescriptreact"),
+            "jsx" => (Self::TypeScript, "javascriptreact"),
+            "mts" | "cts" => (Self::TypeScript, "typescript"),
+            "js" | "mjs" | "cjs" => (Self::TypeScript, "javascript"),
+            "pyi" | "pyw" => (Self::Python, "python"),
+            _ => {
+                let language = Self::from_path(path)?;
+                (language, language.language_id())
+            }
+        };
+        Some(route)
+    }
+
+    /// Default document type for this server family.
     pub fn language_id(self) -> &'static str {
         match self {
             Self::Rust => "rust",
@@ -496,7 +513,7 @@ impl LspClient for LspManager {
         if self.is_closed() {
             return Vec::new();
         }
-        let Some(language) = Language::from_path(path) else {
+        let Some((language, language_id)) = Language::for_document(path) else {
             tracing::trace!(path = %path.display(), "no language server configured for this file extension");
             return Vec::new();
         };
@@ -510,7 +527,7 @@ impl LspClient for LspManager {
         let Some(session) = self.session(language).await else {
             return Vec::new();
         };
-        let diagnostics = session.diagnostics(path).await;
+        let diagnostics = session.diagnostics(path, language_id).await;
         if !session.is_alive() {
             self.retire(language, &session).await;
         }

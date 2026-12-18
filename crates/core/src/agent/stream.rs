@@ -58,7 +58,7 @@ impl StepAccumulator {
         session_id: Uuid,
         message_id: Uuid,
         events: &EventBus,
-    ) {
+    ) -> Result<(), ProviderError> {
         match chunk {
             StreamChunk::TextDelta(delta) => {
                 append_text(&mut self.parts, &delta);
@@ -79,9 +79,16 @@ impl StepAccumulator {
             StreamChunk::ReasoningSignature(signature) => {
                 append_reasoning_signature(&mut self.parts, signature);
             }
-            StreamChunk::ToolCallStart { call_id, name } => self.start_call(call_id, name),
+            StreamChunk::ToolCallStart { call_id, name } => self.start_call(call_id, name)?,
             StreamChunk::ToolCallArgsDelta { call_id, delta } => {
-                self.append_call_arguments(&call_id, &delta);
+                let call = self
+                    .pending
+                    .iter_mut()
+                    .find(|c| c.call_id == call_id)
+                    .ok_or_else(|| ProviderError::Stream {
+                        message: "tool arguments arrived before the tool call started".into(),
+                    })?;
+                call.raw_arguments.push_str(&delta);
             }
             StreamChunk::Usage(usage) => {
                 // Usage chunks are cumulative snapshots of the step, not deltas.
@@ -90,30 +97,36 @@ impl StepAccumulator {
             }
             StreamChunk::Done { .. } => {}
         }
+        Ok(())
     }
 
-    fn start_call(&mut self, call_id: String, name: String) {
+    fn start_call(&mut self, call_id: String, name: String) -> Result<(), ProviderError> {
+        if call_id.trim().is_empty() {
+            return Err(ProviderError::Stream {
+                message: "tool call is missing an id".into(),
+            });
+        }
         if let Some(existing) = self.pending.iter_mut().find(|call| call.call_id == call_id) {
-            // Duplicate start for the same id: keep the first call (and its
-            // arguments) but fill in a missing name.
+            // A relay may repeat an initial header before sending any input.
+            // Never splice another operation's arguments into the first call.
+            if !existing.raw_arguments.is_empty()
+                || (!existing.name.is_empty() && existing.name != name)
+            {
+                return Err(ProviderError::Stream {
+                    message: "conflicting tool calls reused an id in the same step".into(),
+                });
+            }
             if existing.name.is_empty() {
                 existing.name = name;
             }
-            return;
+            return Ok(());
         }
         self.pending.push(PendingCall {
             call_id,
             name,
             raw_arguments: String::new(),
         });
-    }
-
-    fn append_call_arguments(&mut self, call_id: &str, delta: &str) {
-        // Argument deltas for an unknown call id are ignored: a call without a
-        // start chunk cannot be named or persisted coherently.
-        if let Some(call) = self.pending.iter_mut().find(|call| call.call_id == call_id) {
-            call.raw_arguments.push_str(delta);
-        }
+        Ok(())
     }
 
     /// Parse every pending call's complete argument string and append the
@@ -193,7 +206,11 @@ pub(crate) async fn consume_provider_stream(
             _ = cancel.cancelled() => return StreamStop::Cancelled,
             item = stream.next() => match item {
                 Some(Ok(StreamChunk::Done { stop_reason })) => return StreamStop::Done(super::continuation::Finish::classify(&stop_reason)),
-                Some(Ok(chunk)) => accumulator.apply(chunk, session_id, message_id, events),
+                Some(Ok(chunk)) => {
+                    if let Err(error) = accumulator.apply(chunk, session_id, message_id, events) {
+                        return StreamStop::Failed(error);
+                    }
+                }
                 Some(Err(error)) => return StreamStop::Failed(error),
                 None => {
                     return StreamStop::Failed(ProviderError::Stream {
@@ -211,7 +228,16 @@ mod tests {
 
     fn apply(accumulator: &mut StepAccumulator, chunk: StreamChunk) {
         let events = EventBus::new(16);
-        accumulator.apply(chunk, Uuid::nil(), Uuid::nil(), &events);
+        accumulator
+            .apply(chunk, Uuid::nil(), Uuid::nil(), &events)
+            .expect("valid chunk");
+    }
+
+    fn reject(accumulator: &mut StepAccumulator, chunk: StreamChunk) {
+        assert!(matches!(
+            accumulator.apply(chunk, Uuid::nil(), Uuid::nil(), &EventBus::new(16)),
+            Err(ProviderError::Stream { .. })
+        ));
     }
 
     #[test]
@@ -268,7 +294,7 @@ mod tests {
                 delta: "{\"path\":".into(),
             },
         );
-        apply(
+        reject(
             &mut accumulator,
             StreamChunk::ToolCallArgsDelta {
                 call_id: "unknown".into(),
@@ -313,7 +339,7 @@ mod tests {
                 name: "read".into(),
             },
         );
-        apply(
+        reject(
             &mut accumulator,
             StreamChunk::ToolCallStart {
                 call_id: "call-1".into(),

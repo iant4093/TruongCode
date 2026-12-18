@@ -154,7 +154,6 @@ import {
 import type { WorkspaceWatchMatch } from '../lib/workspaceWatch';
 import {
   formatFileSize,
-  splitFileLines,
   viewerLanguageLabel,
 } from '../lib/files';
 import {
@@ -180,6 +179,8 @@ import {
   type ContextMenuIcon,
 } from './ContextMenu';
 
+import { FileSource, type FileContextActions } from './FileSource';
+
 type MediaState =
   | { status: 'idle' }
   | { status: 'loading' }
@@ -204,7 +205,9 @@ export function FileViewer({
   onOpenInEditor,
   onReveal,
   onOpenFile,
+  fileContext,
 }: {
+  fileContext?: FileContextActions;
   /** Requested workspace-relative path (shown while loading / on error). */
   path: string;
   file: WorkspaceFileContent | null;
@@ -638,7 +641,7 @@ export function FileViewer({
       if (!scope) return;
       const focusables = Array.from(
         scope.querySelectorAll<HTMLElement>(
-          'button:not([disabled]), a[href], input:not([disabled]), [tabindex="0"]',
+          'button:not([disabled]):not([tabindex="-1"]), a[href], input:not([disabled]), [tabindex="0"]',
         ),
       ).filter((element) => element.offsetParent !== null);
       if (focusables.length === 0) {
@@ -775,7 +778,6 @@ export function FileViewer({
     tableFilterInputRef.current?.focus();
   }
 
-  const lines = file && !file.binary ? splitFileLines(file.content) : [];
   const staleLabel = freshnessBadgeLabel(freshness);
   const liveStatusVisible = staleLabel !== null || refreshing || justUpdated;
   const HeaderIcon =
@@ -1569,23 +1571,7 @@ export function FileViewer({
                   loaded in this read-only preview.
                 </div>
               )}
-              <div className="file-viewer-code-wrap">
-                <div
-                  className="file-viewer-code"
-                  role="region"
-                  aria-label={`Contents of ${file.path}`}
-                  tabIndex={0}
-                >
-                  {lines.map((line, index) => (
-                    <div className="file-viewer-line" key={index}>
-                      <span className="file-viewer-ln" aria-hidden="true">
-                        {index + 1}
-                      </span>
-                      <code className="file-viewer-text">{line}</code>
-                    </div>
-                  ))}
-                </div>
-              </div>
+              <FileSource file={file} context={fileContext} />
             </>
           ) : null}
         </div>

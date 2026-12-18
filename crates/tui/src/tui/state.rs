@@ -979,6 +979,17 @@ pub enum Overlay {
         /// Selected index into the primary-agent rows.
         selected: usize,
     },
+    /// Search the displayed conversation, newest first.
+    Navigation {
+        /// Restrict results to submitted prompts.
+        prompts_only: bool,
+        /// Single-line literal query.
+        query: String,
+        /// Entry offsets in the transcript.
+        matches: Vec<usize>,
+        /// Current result in the filtered list.
+        selected: usize,
+    },
     /// Full keymap + slash command help.
     Help,
 }
@@ -1002,6 +1013,7 @@ impl Overlay {
             Overlay::Model { .. }
                 | Overlay::Sessions { .. }
                 | Overlay::Agent { .. }
+                | Overlay::Navigation { .. }
                 | Overlay::Help
         )
     }
@@ -1067,6 +1079,10 @@ pub struct AppState {
     pub transcript: Vec<TranscriptEntry>,
     /// Whether the transcript sticks to the latest line.
     pub follow_latest: bool,
+    /// Resolve a logical message against the next frame's wrapped lines.
+    pub(super) pending_jump: Option<usize>,
+    pub(super) navigation_cursor: Option<usize>,
+    pub(super) help_offset: usize,
     /// Lines scrolled above the latest line when `follow_latest` is false.
     pub scroll_back: usize,
     /// Selected tool-card ordinal, if any.
@@ -1149,6 +1165,9 @@ impl AppState {
             turn_finished_seen: true,
             transcript: Vec::new(),
             follow_latest: true,
+            pending_jump: None,
+            navigation_cursor: None,
+            help_offset: 0,
             scroll_back: 0,
             selected_tool: None,
             overlay: Overlay::None,
@@ -1283,6 +1302,8 @@ impl AppState {
         self.last_error = None;
         self.last_stop = None;
         self.turn_finished_seen = true;
+        self.pending_jump = None;
+        self.navigation_cursor = None;
         self.follow_latest = true;
         self.scroll_back = 0;
         self.selected_tool = None;
@@ -1482,6 +1503,8 @@ impl AppState {
         self.stream_assistant = None;
         self.stream_reasoning = None;
         self.selected_tool = None;
+        self.pending_jump = None;
+        self.navigation_cursor = None;
         self.follow_latest = true;
         self.scroll_back = 0;
     }
@@ -1941,6 +1964,8 @@ impl AppState {
 
     /// Re-enable follow-latest and jump to the bottom.
     pub fn follow_latest(&mut self) {
+        self.pending_jump = None;
+        self.navigation_cursor = None;
         self.follow_latest = true;
         self.scroll_back = 0;
     }
@@ -2373,6 +2398,7 @@ impl AppState {
     /// Open the help overlay.
     pub fn open_help(&mut self) {
         self.reset_interrupt();
+        self.help_offset = 0;
         self.overlay = Overlay::Help;
     }
 
@@ -2717,6 +2743,8 @@ impl AppState {
         self.last_error = None;
         self.last_stop = None;
         self.turn_finished_seen = false;
+        self.pending_jump = None;
+        self.navigation_cursor = None;
         self.follow_latest = true;
         self.scroll_back = 0;
         self.selected_tool = None;
@@ -2997,6 +3025,11 @@ impl AppState {
             Overlay::Agent { selected } => {
                 *selected = wrap_index(*selected, agent_rows, delta);
             }
+            Overlay::Navigation {
+                selected, matches, ..
+            } => {
+                *selected = wrap_index(*selected, matches.len(), delta);
+            }
             Overlay::Help | Overlay::None => {}
         }
     }
@@ -3058,6 +3091,14 @@ impl AppState {
                 };
                 self.switch_agent(&agent.id)
             }
+            Overlay::Navigation {
+                selected, matches, ..
+            } => {
+                if let Some(&index) = matches.get(selected) {
+                    self.jump_to_entry(index);
+                }
+                Vec::new()
+            }
             Overlay::Help | Overlay::None => Vec::new(),
         }
     }
@@ -3071,7 +3112,14 @@ impl AppState {
         if self.worker_parent.is_some()
             && !matches!(
                 command.kind,
-                SlashCommandKind::Builtin(BuiltinCommand::Clear | BuiltinCommand::Sessions)
+                SlashCommandKind::Builtin(
+                    BuiltinCommand::Clear
+                        | BuiltinCommand::Sessions
+                        | BuiltinCommand::Timeline
+                        | BuiltinCommand::Find
+                        | BuiltinCommand::Parent
+                        | BuiltinCommand::Help
+                )
             )
         {
             self.worker_notice();
@@ -3086,7 +3134,16 @@ impl AppState {
                     BuiltinCommand::Fork => {
                         self.typed_fork().unwrap_or_else(|| self.submit_fork(None))
                     }
-                    BuiltinCommand::Attach | BuiltinCommand::Detach => {
+                    BuiltinCommand::Find | BuiltinCommand::Timeline => {
+                        self.open_navigation(builtin == BuiltinCommand::Timeline, "");
+                        Vec::new()
+                    }
+                    BuiltinCommand::Parent => self.open_parent(),
+                    BuiltinCommand::Help => {
+                        self.open_help();
+                        Vec::new()
+                    }
+                    BuiltinCommand::Rename | BuiltinCommand::Attach | BuiltinCommand::Detach => {
                         self.composer.set_text(&format!("/{} ", builtin.name()));
                         Vec::new()
                     }

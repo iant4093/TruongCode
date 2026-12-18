@@ -52,10 +52,23 @@ const MAX_COMPACTION_LINES: usize = 16;
 
 /// Render one complete frame of the TUI.
 pub fn draw(frame: &mut Frame, state: &AppState) {
+    draw_frame(frame, state);
+}
+
+/// Resolve a jump only after the frame is laid out. The next wheel event and
+/// PageUp/PageDown can use ordinary scroll offsets regardless of wrapping.
+pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
+    if let Some(offset) = draw_frame(frame, state) {
+        state.pending_jump = None;
+        state.scroll_back = offset;
+    }
+}
+
+fn draw_frame(frame: &mut Frame, state: &AppState) -> Option<usize> {
     let theme = Theme::default();
     let area = frame.area();
     if area.width == 0 || area.height == 0 {
-        return;
+        return None;
     }
     frame.render_widget(Block::new().style(theme.base()), area);
 
@@ -85,11 +98,12 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
     );
 
     render_status(frame, status_area, state, &theme);
-    render_transcript(frame, transcript_area, state, &theme);
+    let jump = render_transcript(frame, transcript_area, state, &theme);
     render_composer(frame, composer_area, state, &theme);
     render_footer(frame, footer_area, state, &theme);
     render_completion_popups(frame, area, composer_area, state, &theme);
     render_modal_overlays(frame, area, state, &theme);
+    jump
 }
 
 // ---------------------------------------------------------------------------
@@ -281,16 +295,24 @@ fn status_glyph(state: &AppState, theme: &Theme) -> (String, String, Style) {
 // Transcript
 // ---------------------------------------------------------------------------
 
-fn render_transcript(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
+fn render_transcript(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    theme: &Theme,
+) -> Option<usize> {
     if area.width == 0 || area.height == 0 {
-        return;
+        return None;
     }
     let width = usize::from(area.width);
     let height = usize::from(area.height);
-    let (lines, card_ranges) = transcript_lines(state, width, theme);
+    let mut jump = None;
+    let (lines, card_ranges) = transcript_layout(state, width, theme, &mut jump);
     let total = lines.len();
     let mut top = if state.follow_latest {
         total.saturating_sub(height)
+    } else if let Some(line) = jump {
+        line.min(total.saturating_sub(height))
     } else {
         total.saturating_sub(height.saturating_add(state.scroll_back))
     };
@@ -309,6 +331,7 @@ fn render_transcript(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
         Paragraph::new(Text::from(visible)).style(theme.base()),
         area,
     );
+    jump.map(|_| total.saturating_sub(height.saturating_add(top)))
 }
 
 /// Build the complete, already-wrapped transcript lines and the line range of
@@ -318,6 +341,15 @@ pub fn transcript_lines(
     state: &AppState,
     width: usize,
     theme: &Theme,
+) -> (Vec<Line<'static>>, Vec<(usize, usize)>) {
+    transcript_layout(state, width, theme, &mut None)
+}
+
+fn transcript_layout(
+    state: &AppState,
+    width: usize,
+    theme: &Theme,
+    jump: &mut Option<usize>,
 ) -> (Vec<Line<'static>>, Vec<(usize, usize)>) {
     let width = width.max(1);
     if state.transcript.is_empty() {
@@ -342,6 +374,9 @@ pub fn transcript_lines(
         let compact = state.mini_replay.is_some();
         if !out.is_empty() && !compact {
             out.push(Line::default());
+        }
+        if state.pending_jump == Some(index) {
+            *jump = Some(out.len());
         }
         match entry {
             TranscriptEntry::User { text } if compact => {
@@ -1128,7 +1163,14 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
             add_key_hint(&mut spans, "Enter", "switch", theme);
             add_key_hint(&mut spans, "Esc", "cancel", theme);
         }
+        Overlay::Navigation { .. } => {
+            add_key_hint(&mut spans, "Enter", "jump", theme);
+            add_key_hint(&mut spans, "↑↓", "choose", theme);
+            add_key_hint(&mut spans, "type", "filter", theme);
+            add_key_hint(&mut spans, "Esc", "close", theme);
+        }
         Overlay::Help => {
+            add_key_hint(&mut spans, "PgUp / PgDn", "scroll", theme);
             add_key_hint(&mut spans, "Esc", "close help", theme);
         }
         Overlay::None => {
@@ -1540,6 +1582,7 @@ fn render_modal_overlays(frame: &mut Frame, area: Rect, state: &AppState, theme:
         Overlay::Model { selected } => render_model_picker(frame, area, state, *selected, theme),
         Overlay::Sessions { .. } => render_session_picker(frame, area, state, theme),
         Overlay::Agent { selected } => render_agent_picker(frame, area, state, *selected, theme),
+        Overlay::Navigation { .. } => render_navigation(frame, area, state, theme),
         Overlay::Help => render_help(frame, area, state, theme),
         _ => {}
     }
@@ -2257,6 +2300,61 @@ fn render_agent_picker(
     frame.render_widget(Paragraph::new(Text::from(lines)), inner);
 }
 
+fn render_navigation(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
+    let Overlay::Navigation {
+        prompts_only,
+        query,
+        matches,
+        selected,
+    } = &state.overlay
+    else {
+        return;
+    };
+    let title = if *prompts_only { "Timeline" } else { "Find" };
+    let rect = centered_rect(
+        area,
+        area.width.saturating_sub(2).min(94),
+        area.height.saturating_sub(2).min(18),
+    );
+    let block = modal_block(
+        format!("{title} · {} results · newest first", matches.len()),
+        theme.accent,
+        theme,
+    );
+    let inner = block.inner(rect);
+    frame.render_widget(Clear, rect);
+    frame.render_widget(block, rect);
+    let width = usize::from(inner.width);
+    let mut lines = vec![Line::styled(
+        format!("› {query}▌"),
+        Style::new().fg(theme.accent),
+    )];
+    if matches.is_empty() {
+        lines.push(Line::styled("No matching messages", theme.muted_style()));
+    }
+    let rows = usize::from(inner.height.saturating_sub(1));
+    let start = visible_window(*selected, matches.len(), rows);
+    for (pos, &index) in matches.iter().enumerate().skip(start).take(rows) {
+        let Some(entry) = state.transcript.get(index) else {
+            continue;
+        };
+        let (role, text) = entry.searchable_text();
+        let marker = if pos == *selected { "›" } else { " " };
+        let style = if pos == *selected {
+            Style::new().bg(theme.selection_bg).fg(theme.text)
+        } else {
+            Style::new().fg(theme.text)
+        };
+        let text = markdown::sanitize(text)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let row = format!("{marker} {:>3} {role:<7} {text}", index + 1);
+        lines.push(Line::styled(truncate_display(&row, width), style));
+    }
+    frame.render_widget(Paragraph::new(Text::from(lines)), inner);
+}
+
 fn render_help(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     if area.width < 30 || area.height < 8 {
         return;
@@ -2268,12 +2366,25 @@ fn render_help(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         "Keymap",
         Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
     )));
+    let mut second_column = false;
     for (key, action) in KEY_BINDINGS {
-        content.push(Line::from(vec![
+        let line = Line::from(vec![
             Span::styled(format!(" {key} "), theme.keycap()),
             Span::raw("  "),
             Span::styled(*action, Style::new().fg(theme.text)),
-        ]));
+        ]);
+        if second_column && line.width() <= inner_width / 2 {
+            if let Some(previous) = content.last_mut() {
+                previous
+                    .spans
+                    .push(Span::raw(" ".repeat(inner_width / 2 - previous.width())));
+                previous.spans.extend(line.spans);
+                second_column = false;
+                continue;
+            }
+        }
+        second_column = line.width() + 2 <= inner_width / 2;
+        content.push(line);
     }
     content.push(Line::from(Span::styled(
         "Slash commands",
@@ -2326,8 +2437,12 @@ fn render_help(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     if inner.height == 0 || inner.width == 0 {
         return;
     }
+    let offset = state
+        .help_offset
+        .min(wrapped.len().saturating_sub(usize::from(inner.height)));
     let visible: Vec<Line<'static>> = wrapped
         .into_iter()
+        .skip(offset)
         .take(usize::from(inner.height))
         .collect();
     frame.render_widget(Paragraph::new(Text::from(visible)), inner);

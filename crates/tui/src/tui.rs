@@ -75,6 +75,7 @@ pub(crate) mod app;
 mod attachments;
 mod followups;
 mod fork;
+mod navigation;
 mod paste;
 
 /// Launch parameters for the interactive TUI.

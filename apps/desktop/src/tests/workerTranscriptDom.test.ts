@@ -277,3 +277,58 @@ describe('Reopening a closed worker transcript', () => {
     expect(container.querySelector('[data-tab-id="parent-tab"]')?.getAttribute('aria-selected')).toBe('true');
   });
 });
+
+describe('Selecting source in the active chat', () => {
+  async function openCode() {
+    const entry = { path: 'src/main.rs', name: 'main.rs', dir: 'src' };
+    bridge.invoke.mockResolvedValueOnce([entry]);
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'p', code: 'KeyP', ctrlKey: true, bubbles: true, cancelable: true,
+      }));
+    });
+    // Flush the empty-query search (setTimeout 0).
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    const option = container.querySelector<HTMLElement>('[role="option"]');
+    expect(option).not.toBeNull();
+    bridge.invoke.mockResolvedValueOnce({
+      ...entry, language: 'Rust', extension: 'rs', truncated: false, binary: false,
+      size: 32, content: 'before\n  let x = 2;\nafter',
+    });
+    await act(async () => option?.click());
+    expect(bridge.invoke).toHaveBeenCalledWith('read_workspace_file', { path: entry.path });
+  }
+
+  it('adds a range via Ctrl+Shift+L without submitting or losing the existing draft', async () => {
+    await mount(false, false, 'build');
+    await openCode();
+    act(() => container.querySelector<HTMLButtonElement>('[aria-label="Select line 2"]')?.click());
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'L', code: 'KeyL', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true,
+      }));
+    });
+    expect(container.querySelector('.file-viewer-panel')).toBeNull();
+    const card = container.querySelector('.composer-quote[data-quote-role="file"]');
+    expect(card?.textContent).toContain('src/main.rs:2');
+    expect(card?.textContent).toContain('let x = 2;');
+    const draft = container.querySelector<HTMLTextAreaElement>('.composer-input')!;
+    expect(draft.value).toBe('My parent draft');
+    expectNoSubmissions();
+    bridge.invoke.mockResolvedValueOnce({ session_id: owner.id });
+    await act(async () => {
+      draft.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    });
+    expect(bridge.invoke).toHaveBeenCalledWith('send_prompt', {
+      prompt: 'Quoted context:\n> [File · src/main.rs:2]   let x = 2;\n\nMy parent draft',
+    });
+  });
+
+  it('shows passive source in a worker transcript', async () => {
+    await mount(false);
+    await openCode();
+    expect(container.querySelector('.file-viewer-text')?.textContent).toBe('before');
+    expect(container.querySelector('.file-context-bar')).toBeNull();
+    expectNoSubmissions();
+  });
+});

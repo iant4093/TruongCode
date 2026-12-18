@@ -1811,3 +1811,61 @@ async fn command_transport_kills_and_reaps_real_child_on_initialize_timeout() {
     }
     assert!(gone, "language server child {pid} leaked after cleanup");
 }
+
+#[tokio::test]
+async fn web_document_ids_share_one_typescript_server_and_respect_disable() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = [
+        ("app.TSX", "typescriptreact"),
+        ("view.jsx", "javascriptreact"),
+        ("component.ts", "typescript"),
+        ("client.js", "javascript"),
+        ("a.mjs", "javascript"),
+        ("b.cjs", "javascript"),
+        ("c.mts", "typescript"),
+        ("d.cts", "typescript"),
+    ];
+    let server = fake_server(move |mut io| async move {
+        accept_initialize(&mut io, 3).await;
+        for (_, expected) in files {
+            let open = io.expect_recv("didOpen notification").await;
+            let doc = &open["params"]["textDocument"];
+            assert_eq!(open["method"], "textDocument/didOpen");
+            assert_eq!(doc["languageId"], expected);
+            publish_diagnostics(&mut io, doc["uri"].as_str().unwrap(), json!([]), 20).await;
+        }
+        serve_until_shutdown(&mut io).await;
+    });
+    let manager = server.manager(base_config(dir.path()));
+    for (name, _) in files {
+        let file = dir.path().join(name);
+        std::fs::write(&file, "export const ok = true;").unwrap();
+        assert!(manager.diagnostics(&file).await.is_empty());
+    }
+    manager.shutdown().await;
+    assert_eq!(server.transport.call_count(), 1);
+    assert_eq!(server.transport.calls()[0].0, Language::TypeScript);
+    let ids: Vec<_> = server
+        .messages()
+        .into_iter()
+        .filter(|msg| msg["method"] == "textDocument/didOpen")
+        .map(|msg| {
+            msg["params"]["textDocument"]["languageId"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(ids, files.map(|(_, id)| id));
+    let disabled = server.manager(base_config(dir.path()).without_language(Language::TypeScript));
+    assert!(disabled
+        .diagnostics(&dir.path().join("view.jsx"))
+        .await
+        .is_empty());
+    assert_eq!(server.transport.call_count(), 1);
+    disabled.shutdown().await;
+    assert_eq!(
+        Language::for_document(Path::new("types.pyi")),
+        Some((Language::Python, "python"))
+    );
+}

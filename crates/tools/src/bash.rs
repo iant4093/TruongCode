@@ -195,7 +195,7 @@ impl BashTool {
 #[derive(Debug, Deserialize)]
 struct BashArgs {
     command: String,
-    #[serde(default)]
+    #[serde(default, alias = "timeout")]
     timeout_ms: Option<u64>,
     #[serde(default)]
     workdir: Option<String>,
@@ -228,7 +228,8 @@ impl Tool for BashTool {
              and `bash_kill` (stop the process group). You are notified automatically when a \
              background shell exits; do not poll for it. Use `yield_ms` for a noninteractive command \
              that might take a while. It returns its result inline if it finishes within that window, \
-             otherwise you get the running shell ID. The total timeout still applies from launch.",
+             otherwise you get the running shell ID. The total timeout still applies from launch. \
+             The OPENCODE_SESSION_ID environment variable identifies the current session.",
             json!({
                 "type": "object",
                 "properties": {
@@ -344,7 +345,7 @@ impl Tool for BashTool {
         // T107: resolve the env secrets for this workspace at spawn time so a
         // secret added or rotated in Settings → Secrets applies to the next
         // command without rebuilding the runtime.
-        let secrets = self.resolve_secrets()?;
+        let mut secrets = self.resolve_secrets()?;
         // Redact the union of the values about to be injected and every value
         // the store reports for this workspace. The union keeps a concurrent
         // rotation/removal between the two reads from leaving the injected
@@ -353,6 +354,11 @@ impl Tool for BashTool {
         redaction_values.extend(self.resolve_redaction_values()?);
         let redactor = redactor_for_values(&redaction_values);
 
+        // Supply the real session to both PTY and piped children. Do this
+        // after redactor construction so ordinary session IDs remain visible.
+        #[cfg(windows)]
+        secrets.retain(|name, _| !name.eq_ignore_ascii_case("OPENCODE_SESSION_ID"));
+        secrets.insert("OPENCODE_SESSION_ID".into(), ctx.session_id.to_string());
         let command = shell.command(&args.command);
         if args.background || args.yield_ms.is_some() {
             // Only explicit background launches have no default deadline.

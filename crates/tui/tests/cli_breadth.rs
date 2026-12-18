@@ -569,7 +569,11 @@ fn help_and_parse_cover_every_new_subcommand() {
         ),
         (
             vec!["opencode-rs", "models", "--json"],
-            CliCommand::Models(ModelsArgs { json: true }),
+            CliCommand::Models(ModelsArgs {
+                json: true,
+                ids: false,
+                provider: None,
+            }),
         ),
     ] {
         let parsed = Cli::try_parse_from(args.iter().copied()).expect("list command parses");

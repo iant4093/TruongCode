@@ -59,6 +59,7 @@ export type KeymapActionId =
   | 'previousMessage'
   | 'nextMessage'
   | 'quickOpen'
+  | 'addFileSelection'
   | 'toggleFiles'
   | 'toggleReview'
   | 'toggleBrowser'
@@ -126,6 +127,13 @@ export const KEYMAP_ACTIONS: readonly KeymapAction[] = [
     label: 'Find in session',
     description: 'Find in the current session transcript (press again to select the query)',
     defaults: { mac: ['Mod+F'], other: ['Mod+F'] },
+  },
+  {
+    id: 'addFileSelection',
+    group: 'general',
+    label: 'Add selection to chat',
+    description: 'Add selected source lines from the file viewer to the composer',
+    defaults: { mac: ['Mod+Shift+L'], other: ['Mod+Shift+L'] },
   },
   {
     id: 'quickOpen',
@@ -1280,6 +1288,7 @@ function buildDefaultSwallow(isMac: boolean): Set<string> {
     // Arrow navigation defaults stay native when unbound so text selection and
     // caret movement keep working in inputs.
     if (
+      action.id === 'addFileSelection' ||
       action.id === 'previousMessage' ||
       action.id === 'nextMessage' ||
       action.id === 'jumpMessage' ||

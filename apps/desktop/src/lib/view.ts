@@ -68,6 +68,7 @@ export interface ShortcutHints {
   rename: string;
   /** mod+f — in-session find (transcript). */
   find: string;
+  addFileSelection: string;
   jumpMessage: string;
   previousMessage: string;
   nextMessage: string;
@@ -125,6 +126,7 @@ export function shortcutHints(isMac: boolean, overrides: KeymapOverrides = {}): 
     nextUnseen: label('nextUnseen'),
     rename: label('renameSession'),
     find: label('findInSession'),
+    addFileSelection: label('addFileSelection'),
     jumpMessage: label('jumpMessage'),
     previousMessage: label('previousMessage'),
     nextMessage: label('nextMessage'),

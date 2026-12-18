@@ -2,7 +2,7 @@
 //!
 //! Streams `POST {base_url}/chat/completions` SSE responses into
 //! [`opencode_core::provider::StreamChunk`]s. The adapter accumulates
-//! fragmented `delta.tool_calls` by `index`, captures `reasoning_content`,
+//! fragmented `delta.tool_calls` by `index`, captures scalar and structured reasoning,
 //! always requests usage (`stream_options.include_usage`), and applies the
 //! frozen provider retry policy before any chunk is yielded.
 
@@ -246,10 +246,8 @@ impl Provider for OpenAiCompatProvider {
 
     async fn stream(&self, request: CompletionRequest) -> Result<ProviderStream, ProviderError> {
         let client = self.client.as_ref().map_err(Clone::clone)?;
-        let body = serde_json::to_value(build_request_body(&request)).map_err(|error| {
-            ProviderError::Other(format!("failed to encode completion request: {error}"))
-        })?;
         let url = self.endpoint();
+        let body = encode_for_endpoint(&request, &url)?;
         let mut attempt: u32 = 0;
         loop {
             let error = match self
@@ -275,6 +273,27 @@ impl Provider for OpenAiCompatProvider {
 // =============================================================================
 // Request encoding
 // =============================================================================
+
+/// Only opt the native OpenAI endpoint into its completion budget. Custom
+/// servers can expose the same model IDs but still require max_tokens.
+fn encode_for_endpoint(
+    request: &CompletionRequest,
+    endpoint: &str,
+) -> Result<Value, ProviderError> {
+    let mut body = serde_json::to_value(build_request_body(request)).map_err(|error| {
+        ProviderError::Other(format!("failed to encode completion request: {error}"))
+    })?;
+    let native =
+        reqwest::Url::parse(endpoint).is_ok_and(|url| url.host_str() == Some("api.openai.com"));
+    if native {
+        if let Some(object) = body.as_object_mut() {
+            if let Some(value) = object.remove("max_tokens") {
+                object.insert("max_completion_tokens".into(), value);
+            }
+        }
+    }
+    Ok(body)
+}
 
 #[derive(Serialize)]
 struct ChatRequestBody<'a> {
@@ -709,10 +728,12 @@ struct ResponseState {
     first_line: bool,
     tools: BTreeMap<u64, PendingToolCall>,
     last_tool_index: Option<u64>,
+    next_free_index: u64,
     usage: Option<TokenUsage>,
     finish_reason: Option<String>,
     conflicting_finish: bool,
     refused: bool,
+    scalar_reasoning_seen: bool,
     queue: VecDeque<Result<StreamChunk, ProviderError>>,
     terminal: bool,
     done_emitted: bool,
@@ -733,10 +754,12 @@ impl ResponseState {
             first_line: true,
             tools: BTreeMap::new(),
             last_tool_index: None,
+            next_free_index: 0,
             usage: None,
             finish_reason: None,
             conflicting_finish: false,
             refused: false,
+            scalar_reasoning_seen: false,
             queue: VecDeque::new(),
             terminal: false,
             done_emitted: false,
@@ -952,17 +975,35 @@ impl ResponseState {
     }
 
     fn handle_delta(&mut self, delta: &serde_json::Map<String, Value>) {
-        // Some compatible endpoints stream a refusal separately and
-        // subsequently report an ordinary finish_reason of "stop".
-        self.refused |= delta
-            .get("refusal")
-            .and_then(Value::as_str)
-            .is_some_and(|v| !v.is_empty());
-        if let Some(reasoning) = delta.get("reasoning_content").and_then(Value::as_str) {
-            if !reasoning.is_empty() {
-                self.queue
-                    .push_back(Ok(StreamChunk::ReasoningDelta(reasoning.to_string())));
-            }
+        // Compatible gateways may send multiple aliases for the same
+        // reasoning. Choose one representation per frame, never encrypted data.
+        let scalar = ["reasoning_content", "reasoning", "reasoning_text"]
+            .iter()
+            .filter_map(|key| delta.get(*key)?.as_str())
+            .find(|text| !text.is_empty());
+        self.scalar_reasoning_seen |= scalar.is_some();
+        let details = delta
+            .get("reasoning_details")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|part| {
+                let key = match part.get("type")?.as_str()? {
+                    "reasoning.text" => "text",
+                    "reasoning.summary" => "summary",
+                    "summary" if !self.scalar_reasoning_seen => "summary",
+                    _ => return None,
+                };
+                part.get(key)?.as_str()
+            })
+            .collect::<String>();
+        let reasoning = if details.is_empty() {
+            scalar.map(str::to_owned)
+        } else {
+            Some(details)
+        };
+        if let Some(text) = reasoning {
+            self.queue.push_back(Ok(StreamChunk::ReasoningDelta(text)));
         }
         if let Some(content) = delta.get("content").and_then(Value::as_str) {
             if !content.is_empty() {
@@ -970,10 +1011,22 @@ impl ResponseState {
                     .push_back(Ok(StreamChunk::TextDelta(content.to_string())));
             }
         }
+        if let Some(refusal) = delta
+            .get("refusal")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            self.refused = true;
+            self.queue
+                .push_back(Ok(StreamChunk::TextDelta(refusal.to_owned())));
+        }
         if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
             let batch_len = tool_calls.len();
             for (position, item) in tool_calls.iter().enumerate() {
                 self.handle_tool_call_delta(item, position, batch_len);
+                if self.terminal {
+                    break;
+                }
             }
         }
     }
@@ -999,24 +1052,57 @@ impl ResponseState {
             // Unknown tool-call shape: ignore it (forward compatibility).
             return;
         }
-        let index = match explicit_index {
+        // Missing indexes are common on compatible routes. A previously
+        // seen ID is more reliable than its position in a sparse update.
+        let matched = id.and_then(|id| {
+            self.tools
+                .iter()
+                .find(|(_, call)| call.id.as_deref() == Some(id))
+                .map(|(index, _)| *index)
+        });
+        if explicit_index
+            .zip(matched)
+            .is_some_and(|(given, known)| given != known)
+        {
+            self.fail_stream("Provider reused a tool call ID across indexes.".into());
+            return;
+        }
+        let index = match explicit_index.or(matched) {
             Some(index) => index,
             None => {
-                let matched = id.and_then(|id| {
-                    self.tools
-                        .iter()
-                        .find(|(_, call)| call.id.as_deref() == Some(id))
-                        .map(|(index, _)| *index)
-                });
-                match matched {
-                    Some(index) => index,
-                    None if batch_len > 1 => position as u64,
-                    None => self.last_tool_index.unwrap_or(position as u64),
+                let fallback = if batch_len > 1 {
+                    position as u64
+                } else {
+                    self.last_tool_index.unwrap_or(position as u64)
+                };
+                if id.is_some()
+                    && self
+                        .tools
+                        .get(&fallback)
+                        .is_some_and(|call| call.id.is_some())
+                {
+                    // A new ID identifies a separate call, even if it arrived
+                    // as a single-element array with no explicit index.
+                    while self.tools.contains_key(&self.next_free_index) {
+                        self.next_free_index += 1;
+                    }
+                    self.next_free_index
+                } else {
+                    fallback
                 }
             }
         };
         self.last_tool_index = Some(index);
         let call = self.tools.entry(index).or_default();
+        if call.started_call_id.is_some()
+            && (id.is_some_and(|value| call.id.as_deref() != Some(value))
+                || name.is_some_and(|value| call.name.as_deref() != Some(value)))
+        {
+            self.fail_stream(format!(
+                "Provider changed the identity of tool call at index {index}."
+            ));
+            return;
+        }
         if let Some(id) = id {
             merge_identity(&mut call.id, id);
         }
@@ -1931,6 +2017,26 @@ mod reasoning_wire_tests {
             temperature: None,
             reasoning_effort: Some(effort),
             prompt_cache_breakpoints: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn native_openai_budget_is_endpoint_scoped() {
+        let mut request = request(ReasoningEffort::High);
+        request.model_id = "gpt-5.6".into();
+        let native =
+            super::encode_for_endpoint(&request, "https://api.openai.com/v1/chat/completions")
+                .unwrap();
+        assert_eq!(native["max_completion_tokens"], request.max_tokens);
+        assert!(native.get("max_tokens").is_none());
+        for endpoint in [
+            "http://localhost:11434/v1",
+            "https://api.openai.com.example.org/v1",
+            "https://openrouter.ai/api/v1",
+        ] {
+            let other = super::encode_for_endpoint(&request, endpoint).unwrap();
+            assert_eq!(other["max_tokens"], request.max_tokens);
+            assert!(other.get("max_completion_tokens").is_none());
         }
     }
 

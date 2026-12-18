@@ -4,7 +4,8 @@
 //! loaded first, then the workspace root `AGENTS.md`, then any nested
 //! `AGENTS.md` files along the ancestor chain from the workspace root down to
 //! the working directory (outermost first). Every loaded file keeps its source
-//! path and scope, and [`Instructions::text`] renders the combined prompt text
+//! path and scope. In project directories only, CLAUDE.md stands in for
+//! a missing AGENTS.md, matching read and cd. [`Instructions::text`] renders the combined prompt text
 //! with an `Instructions from: <path>` header per file.
 
 use std::collections::HashSet;
@@ -117,17 +118,22 @@ pub fn load_instructions_for(
     }
 
     for directory in candidates {
-        let path = directory.join(AGENTS_FILENAME);
-        let normalized = normalize_lexical(&path);
-        if !seen.insert(normalized) {
-            continue;
-        }
-        if let Some(content) = read_project_text(&root, &path)? {
-            files.push(InstructionFile {
-                path,
-                scope: ConfigScope::Project,
-                content,
-            });
+        for name in [AGENTS_FILENAME, "CLAUDE.md"] {
+            let path = directory.join(name);
+            if seen.contains(&path) {
+                break;
+            }
+            // An empty, unreadable or disallowed AGENTS.md still takes
+            // precedence. Only a genuinely missing file enables fallback.
+            if let Some(content) = read_project_text(&root, &path)? {
+                seen.insert(path.clone());
+                files.push(InstructionFile {
+                    path,
+                    scope: ConfigScope::Project,
+                    content,
+                });
+                break;
+            }
         }
     }
 

@@ -210,6 +210,8 @@ pub enum Command {
     Models(ModelsArgs),
     /// Manage provider credentials (store, list or remove API keys).
     Auth(AuthArgs),
+    /// Connect a provider with an API key (same as auth login).
+    Login(LoginArgs),
     /// Manage write-only env secrets injected into shell commands (T107).
     Secrets(SecretsArgs),
 }
@@ -534,6 +536,12 @@ pub struct DoctorArgs {
 /// `opencode-rs models [--json]`.
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub struct ModelsArgs {
+    /// Print one reusable provider/model ID per line.
+    #[arg(long, conflicts_with = "json")]
+    pub ids: bool,
+    /// Limit the listing to one configured provider.
+    #[arg(long, value_name = "ID")]
+    pub provider: Option<String>,
     /// Emit the catalog as JSON.
     #[arg(long)]
     pub json: bool,
@@ -550,6 +558,16 @@ pub struct AuthListArgs {
     pub format: Option<RunFormat>,
 }
 
+/// Connect using the local API key store. Never accept the key in argv.
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct LoginArgs {
+    /// Catalog provider ID. A terminal can also prompt for a provider.
+    pub provider: Option<String>,
+    /// Authentication method for this local connection.
+    #[arg(long, value_parser = ["api", "api-key"])]
+    pub method: Option<String>,
+}
+
 /// `opencode-rs auth <command>`.
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub struct AuthArgs {
@@ -561,6 +579,13 @@ pub struct AuthArgs {
 /// `opencode-rs auth <set|list|remove>`.
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum AuthCommand {
+    /// Connect a catalog provider using a hidden prompt or a key on stdin.
+    Login(LoginArgs),
+    /// Remove a saved key without changing environment credentials.
+    Logout {
+        /// Provider ID. In a terminal, choose from providers with saved keys.
+        provider: Option<String>,
+    },
     /// Store a provider API key in `auth.toml` (read from stdin, never echoed).
     Set {
         /// Provider id from the model catalog (for example `anthropic`).
@@ -729,6 +754,7 @@ async fn dispatch(command: Command) -> Result<i32, CliError> {
         Command::Doctor(args) => doctor_command(args).await,
         Command::Models(args) => models_command(args).await,
         Command::Auth(args) => auth_command(args).await,
+        Command::Login(args) => login_command(args).await,
         Command::Secrets(args) => secrets::secrets_command(args).await,
     }
 }
@@ -1747,9 +1773,33 @@ fn print_history_outcome(
 async fn models_command(args: ModelsArgs) -> Result<i32, CliError> {
     let workspace_root = runtime::current_workspace_root()?;
     let paths = runtime::config_paths(&workspace_root)?;
-    let catalog = catalog_for(&paths)?;
+    let mut catalog = catalog_for(&paths)?;
+    if let Some(provider) = args.provider.as_deref() {
+        if catalog.provider(provider).is_none() {
+            return Err(CliError::Message(format!(
+                "Unknown catalog provider `{provider}`."
+            )));
+        }
+        catalog.providers.retain(|p| p.id == provider);
+        catalog.models.retain(|model| model.provider == provider);
+    }
+    if args.ids {
+        let mut names: Vec<_> = catalog
+            .models
+            .iter()
+            .map(|m| format!("{}/{}", m.provider, m.id))
+            .collect();
+        names.sort_unstable();
+        let mut out = io::stdout().lock();
+        for name in names {
+            writeln!(out, "{}", display::label(&name))?;
+        }
+        return Ok(EXIT_SUCCESS);
+    }
     let config = load_config(&paths)?;
-    let default_model = config.model_id_for_mode(AgentMode::Build);
+    let default_model = config
+        .model_id_for_mode(AgentMode::Build)
+        .filter(|id| args.provider.is_none() || catalog.model(id).is_some());
     if args.json {
         let payload = ModelsJson {
             default_model,
@@ -2483,8 +2533,69 @@ async fn doctor_command(args: DoctorArgs) -> Result<i32, CliError> {
 // `auth set`
 // ---------------------------------------------------------------------------
 
+fn select_provider(provider: Option<String>, logout: bool) -> Result<String, CliError> {
+    if let Some(id) = provider {
+        return Ok(id);
+    }
+    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+        return Err(CliError::Message(
+            "Supply a provider ID when running without a terminal.".into(),
+        ));
+    }
+    let paths = runtime::config_paths(&runtime::current_workspace_root()?)?;
+    let mut ids: Vec<String> = if logout {
+        paths.auth_store().load()?.providers.into_keys().collect()
+    } else {
+        catalog_for(&paths)?
+            .providers
+            .into_iter()
+            .map(|provider| provider.id)
+            .collect()
+    };
+    if ids.is_empty() {
+        return Err(CliError::Message("No eligible providers found.".into()));
+    }
+    ids.sort_unstable();
+    eprintln!(
+        "{}",
+        if logout {
+            "Choose a saved key to remove"
+        } else {
+            "Choose a provider"
+        }
+    );
+    for (index, id) in ids.iter().enumerate() {
+        eprintln!("{:>3}. {}", index + 1, display::label(id));
+    }
+    eprint!("Provider number or ID (blank to cancel) > ");
+    io::stderr().flush()?;
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    let selection = line.trim();
+    if selection.is_empty() {
+        return Err(CliError::Message("Cancelled.".into()));
+    }
+    selection
+        .parse::<usize>()
+        .ok()
+        .and_then(|n| n.checked_sub(1))
+        .and_then(|i| ids.get(i))
+        .or_else(|| ids.iter().find(|id| id.as_str() == selection))
+        .cloned()
+        .ok_or_else(|| CliError::Message("Choose a provider from the list.".into()))
+}
+
+async fn login_command(args: LoginArgs) -> Result<i32, CliError> {
+    let provider = select_provider(args.provider, false)?;
+    auth_set(&provider).await
+}
+
 async fn auth_command(args: AuthArgs) -> Result<i32, CliError> {
     match args.command {
+        AuthCommand::Login(args) => login_command(args).await,
+        AuthCommand::Logout { provider } => {
+            auth::remove_command(&select_provider(provider, true)?).await
+        }
         AuthCommand::Set { provider } => auth_set(&provider).await,
         AuthCommand::List(list) => {
             auth::list_command(ListArgs {

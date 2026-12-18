@@ -91,6 +91,9 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
         "Scroll the transcript; PgDn at the bottom follows latest",
     ),
     ("Mouse wheel", "Scroll the transcript"),
+    ("Ctrl+F", "Find messages in this chat"),
+    ("Alt+↑ / ↓", "Previous or next prompt"),
+    ("Ctrl+Home / End", "First message or follow latest"),
     ("?", "Open this help (empty composer)"),
     ("F1", "Open this help from anywhere"),
     ("/", "Slash command palette at the start of the composer"),
@@ -243,6 +246,19 @@ impl AppState {
         // 6. Global control shortcuts.
         if ctrl {
             match key.code {
+                KeyCode::Char('f' | 'F') if !alt => {
+                    self.open_navigation(false, "");
+                    return Vec::new();
+                }
+                KeyCode::Home => {
+                    self.jump_to_entry(0);
+                    return Vec::new();
+                }
+                KeyCode::End => {
+                    self.selected_tool = None;
+                    self.follow_latest();
+                    return Vec::new();
+                }
                 KeyCode::Char('k' | 'K') if !alt => {
                     self.restore_followup();
                     return Vec::new();
@@ -289,6 +305,12 @@ impl AppState {
             }
         }
 
+        if !alt && !shift && key.code == KeyCode::Enter {
+            if let Some(effects) = self.typed_navigation() {
+                return effects;
+            }
+        }
+
         // 7. Completion popup navigation and acceptance.
         let popup_open = self.overlay.is_completion();
         if popup_open {
@@ -305,6 +327,11 @@ impl AppState {
                 KeyCode::Tab => return self.accept_overlay_selection(),
                 _ => {}
             }
+        }
+
+        if alt && matches!(key.code, KeyCode::Up | KeyCode::Down) {
+            self.adjacent_prompt(key.code == KeyCode::Down);
+            return Vec::new();
         }
 
         // 8. Tab toggles BUILD <-> PLAN when no completion popup is open.
@@ -742,7 +769,31 @@ impl AppState {
             return Vec::new();
         }
         match &self.overlay {
+            Overlay::Navigation { .. } if !ctrl && !alt => {
+                match key.code {
+                    KeyCode::Esc => self.overlay = Overlay::None,
+                    KeyCode::Up => self.move_overlay_selection(-1),
+                    KeyCode::Down => self.move_overlay_selection(1),
+                    KeyCode::Enter => return self.accept_overlay_selection(),
+                    KeyCode::Backspace => self.edit_navigation(None),
+                    KeyCode::Char(ch) if !ch.is_control() => {
+                        self.edit_navigation(Some(&ch.to_string()))
+                    }
+                    _ => {}
+                }
+                Vec::new()
+            }
             Overlay::Help => {
+                if !ctrl && !alt {
+                    match key.code {
+                        KeyCode::Down => self.help_offset = self.help_offset.saturating_add(1),
+                        KeyCode::Up => self.help_offset = self.help_offset.saturating_sub(1),
+                        KeyCode::PageDown => self.help_offset = self.help_offset.saturating_add(10),
+                        KeyCode::PageUp => self.help_offset = self.help_offset.saturating_sub(10),
+                        KeyCode::Home => self.help_offset = 0,
+                        _ => {}
+                    }
+                }
                 if !ctrl
                     && !alt
                     && matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?'))

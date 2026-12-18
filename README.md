@@ -1340,6 +1340,11 @@ The desktop studio in the shared **Codex Dark** theme — neutral-gray surfaces,
 
 **Terminal and headless CLI**
 
+- Run `opencode-rs login <provider>` or `auth login <provider>` to save a local API key. Omit the provider to choose it in a terminal. `auth logout <provider>` removes the saved key and leaves environment credentials untouched. `models --ids` prints reusable provider/model names. Add `--provider <id>` to filter any model listing.
+- Use `/timeline` to jump to a prompt, `/find <text>` or Ctrl+F to search visible history, and Alt+Up or Alt+Down to move between prompts. `/rename <title>`, `/parent` and `/help` work without a model request.
+- Select lines in the desktop file viewer and press Cmd/Ctrl+Shift+L to attach a snapshot with its source path and line range. Each selection is limited to 12,000 characters and can be removed before sending.
+- Project instruction discovery uses `CLAUDE.md` in a directory only when `AGENTS.md` is absent. JavaScript, JSX, TSX and JS/TS module files share the TypeScript language server for diagnostics.
+
 - Open a project with `opencode-rs ./project`. Use `mini -c --replay-limit 20` for a compact view of recent history or `mini -c --no-replay` to hide prior messages while keeping the model’s context. Add `-c` to resume, `-s <uuid> --fork` to branch, or `-p "Review the failing test"` to start with a prompt. Type `!` in an empty composer for a local shell command. Its output stays out of model requests and session exports.
 - Import user and assistant text from a local OpenCode export with `import --from-opencode` or **Import OpenCode conversation (text only)** in the desktop command palette. Attachments, tool calls, reasoning and permissions stay behind. Use `--directory` to select the destination workspace.
 - Register trusted MCP servers with `mcp add <name> --global`. Use `--url <url>` for HTTP or `-- <executable> [args]` for a local process. Add `--disabled` to keep it inactive. Registration writes the global settings without connecting. Use a program on PATH or an absolute executable path. Local programs with arguments start from the registration directory. Environment values and headers are saved in plaintext in the private configuration file. Avoid putting secrets in command arguments or shell history.

@@ -665,3 +665,47 @@ fn config_loader_populates_every_section_for_a_workspace() {
     assert_eq!(loaded.system_prompt.source, SystemPromptSource::Project);
     assert_eq!(loaded.paths, fixture.paths);
 }
+
+#[test]
+fn claude_fallback_is_per_directory_and_never_overrides_an_agents_file() {
+    let fixture = Fixture::new();
+    let root = fixture.workspace();
+    fixture.write(&fixture.paths.global_instructions, "global");
+    fixture.write(&root.join("CLAUDE.md"), "root fallback");
+    fixture.write(&root.join("src/CLAUDE.md"), "shadowed");
+    fixture.write(&root.join("src/AGENTS.md"), "preferred");
+    fixture.write(&root.join("src/web/CLAUDE.md"), "nested");
+    let loaded = fixture.load_from(&root.join("src/web"));
+    assert_eq!(
+        loaded
+            .instructions
+            .files
+            .iter()
+            .map(|file| file.content.as_str())
+            .collect::<Vec<_>>(),
+        ["global", "root fallback", "preferred", "nested"]
+    );
+    assert!(loaded.instructions.text.contains("CLAUDE.md"));
+    assert!(!loaded.instructions.text.contains("shadowed"));
+    fixture.write(&root.join("AGENTS.md"), "");
+    let loaded = fixture.load();
+    assert!(!loaded.instructions.text.contains("root fallback"));
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn claude_fallback_obeys_the_same_project_boundary_as_agents() {
+    let fixture = Fixture::new();
+    let outside = fixture.dir.path().join("private");
+    fixture.write(&outside, "outside workspace");
+    let file = fixture.workspace().join("CLAUDE.md");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, &file).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(&outside, &file).unwrap();
+    let error = load_instructions(&fixture.paths).unwrap_err();
+    assert_eq!(read_error_path(&error), Some(file.as_path()));
+    assert!(!error.to_string().contains("outside workspace"));
+    fixture.write(&fixture.workspace().join("AGENTS.md"), "first");
+    assert_eq!(fixture.load().instructions.files.len(), 1);
+}

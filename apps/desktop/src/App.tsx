@@ -1215,13 +1215,18 @@ export function App() {
   // memory only (same per-session containment as pending attachments). Switching
   // sessions/tabs clears them so a quote can never ride along into another
   // thread; a reload loses the cards by design while the raw draft persists.
-  const quotesSessionRef = useRef<string | null>(state.board.activeSessionId);
+  const quotesSessionRef = useRef({
+    activeSessionId: state.board.activeSessionId,
+    workspacePath: state.board.workspacePath,
+  });
   const quoteSeqRef = useRef(0);
   useEffect(() => {
-    if (quotesSessionRef.current === state.board.activeSessionId) return;
-    quotesSessionRef.current = state.board.activeSessionId;
+    if (sameComposerOrigin(quotesSessionRef.current, state.board)) return;
+    const { activeSessionId, workspacePath } = state.board;
+    quotesSessionRef.current = { activeSessionId, workspacePath };
     update((s) => (s.quotes.length > 0 ? { ...s, quotes: [] } : s));
-  }, [state.board.activeSessionId, update]);
+    if (ref.current.fileViewerOpen) closeFileViewer();
+  }, [state.board.activeSessionId, state.board.workspacePath, update]);
 
   // --- Composer drafts + prompt history store (T18) -----------------------
   // Loaded once synchronously at mount so the first session switch / reload
@@ -9711,7 +9716,7 @@ export function App() {
     // T17: Quick Open and the read-only file viewer are modal overlays; their
     // own capture handlers own Esc/Tab/arrows/Enter, so no shell shortcut may
     // fire behind them.
-    if (cur.quickOpenOpen || cur.fileViewerOpen) return;
+    if (cur.quickOpenOpen || cur.fileViewerOpen || action === 'addFileSelection') return;
 
     // T17 in-session find: while the find bar is open it owns Esc (close before
     // it can stop a turn), the effective find action (re-focus/select the
@@ -12715,6 +12720,22 @@ export function App() {
               onRetry={retryFileViewer}
               onRefresh={refreshFileViewer}
               watchEvent={state.fileViewerWatch}
+              fileContext={workerParent !== null || state.resyncing || state.pendingSessionId !== null ||
+                state.workspaceBusy ? undefined : {
+                  shortcut: shortcuts.addFileSelection,
+                  ariaShortcut: shortcutAriaMap.addFileSelection,
+                  matches: (event) => resolveKeymapAction(event,
+                    effectiveKeymap(state.preferences.keymapOverrides, IS_MAC_PLATFORM),
+                    IS_MAC_PLATFORM) === 'addFileSelection',
+                  onAdd: (draft) => {
+                    const cur = ref.current;
+                    if (!cur.fileViewerOpen || cur.fileViewerFile !== state.fileViewerFile ||
+                        !sameComposerOrigin(state.board, cur.board) || cur.pendingSessionId !== null ||
+                        cur.workspaceBusy || cur.resyncing || !handleAddQuote(draft)) return;
+                    fileViewerReturnFocusRef.current = null;
+                    closeFileViewer();
+                  },
+                }}
               onOpenInEditor={(path, editorId) => {
                 void handleOpenInEditor(path, editorId);
               }}

@@ -1518,3 +1518,110 @@ fn provider_debug_output_omits_api_key_and_endpoint_secrets() {
     assert!(!rendered.contains("key-value"));
     assert!(!rendered.contains("endpoint-value"));
 }
+
+async fn replay_deltas(deltas: Vec<Value>) -> Vec<Result<StreamChunk, ProviderError>> {
+    let mut sse_frames: Vec<_> = deltas
+        .into_iter()
+        .map(|delta| {
+            let payload = json!({"choices":[{"index":0,"delta":delta}]});
+            format!("data: {payload}\n\n")
+        })
+        .collect();
+    sse_frames.push("data: [DONE]\n\n".to_owned());
+    let server = MockServer::start(vec![CassetteTurn {
+        status: 200,
+        headers: HashMap::from([("content-type".into(), "text/event-stream".into())]),
+        sse_frames,
+    }])
+    .await;
+    collect_chunks(&provider(&server.base_url), base_request()).await
+}
+
+#[tokio::test]
+async fn sparse_parallel_ids_survive_unindexed_and_reordered_updates() {
+    let chunks=replay_deltas(vec![
+        json!({"tool_calls":[{"id":"a","function":{"name":"read","arguments":"{"}}]}),
+        json!({"tool_calls":[{"id":"b","function":{"name":"list","arguments":"{"}}]}),
+        json!({"tool_calls":[{"id":"b","function":{"arguments":"}"}},{"id":"a","function":{"arguments":"\"path\":\"x\"}"}}]}),
+    ]).await;
+    assert_eq!(
+        chunks,
+        vec![
+            Ok(StreamChunk::ToolCallStart {
+                call_id: "a".into(),
+                name: "read".into()
+            }),
+            Ok(StreamChunk::ToolCallArgsDelta {
+                call_id: "a".into(),
+                delta: "{".into()
+            }),
+            Ok(StreamChunk::ToolCallStart {
+                call_id: "b".into(),
+                name: "list".into()
+            }),
+            Ok(StreamChunk::ToolCallArgsDelta {
+                call_id: "b".into(),
+                delta: "{".into()
+            }),
+            Ok(StreamChunk::ToolCallArgsDelta {
+                call_id: "b".into(),
+                delta: "}".into()
+            }),
+            Ok(StreamChunk::ToolCallArgsDelta {
+                call_id: "a".into(),
+                delta: "\"path\":\"x\"}".into()
+            }),
+            Ok(StreamChunk::Done {
+                stop_reason: "stop".into()
+            })
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_started_tool_cannot_be_rebound_or_move_to_another_index() {
+    for change in [
+        json!({"index":0,"id":"different"}),
+        json!({"index":0,"function":{"name":"write","arguments":"{}"}}),
+        json!({"index":1,"id":"first","function":{"name":"read"}}),
+    ] {
+        let items = replay_deltas(vec![
+            json!({"tool_calls":[{"index":0,"id":"first","function":{"name":"read"}}]}),
+            json!({"tool_calls":[change]}),
+        ])
+        .await;
+        assert!(
+            matches!(
+                items.as_slice(),
+                [
+                    Ok(StreamChunk::ToolCallStart { .. }),
+                    Err(ProviderError::Stream { .. })
+                ]
+            ),
+            "{items:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn reasoning_fields_are_deduplicated_and_refusal_text_is_visible() {
+    let chunks=replay_deltas(vec![
+        json!({"reasoning_details":[{"type":"reasoning.summary","summary":"One."},{"type":"reasoning.encrypted","data":"opaque"}]}),
+        json!({"reasoning":"Two.","reasoning_text":"duplicate"}),
+        json!({"reasoning_text":"Three."}),
+        json!({"reasoning_content":"Four.","reasoning_details":[{"type":"summary","summary":"duplicate"}]}),
+        json!({"reasoning_details":[{"type":"reasoning.text","text":"Five."}],"reasoning":"duplicate"}),
+        json!({"refusal":"Not available."}),
+    ]).await;
+    let expected: Vec<_> = ["One.", "Two.", "Three.", "Four.", "Five."]
+        .into_iter()
+        .map(|s| Ok(StreamChunk::ReasoningDelta(s.into())))
+        .chain([
+            Ok(StreamChunk::TextDelta("Not available.".into())),
+            Ok(StreamChunk::Done {
+                stop_reason: "refusal".into(),
+            }),
+        ])
+        .collect();
+    assert_eq!(chunks, expected);
+}

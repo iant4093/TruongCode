@@ -368,7 +368,11 @@ impl ServerSession {
 
     /// Ensure the on-disk content of `path` is synced to the server and collect
     /// its diagnostics.
-    pub(crate) async fn diagnostics(&self, path: &Path) -> Vec<LspDiagnostic> {
+    pub(crate) async fn diagnostics(
+        &self,
+        path: &Path,
+        language_id: &'static str,
+    ) -> Vec<LspDiagnostic> {
         // One document operation at a time per language server. This keeps
         // didOpen/didChange versions ordered and makes concurrent `diagnostics`
         // calls safe; every wait below is bounded so the lock cannot be held
@@ -429,7 +433,7 @@ impl ServerSession {
                 let params = json!({
                     "textDocument": {
                         "uri": uri.as_str(),
-                        "languageId": self.language.language_id(),
+                        "languageId": language_id,
                         "version": version,
                         "text": text,
                     }

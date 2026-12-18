@@ -2541,13 +2541,13 @@ async fn trusted_shell_is_shared_by_foreground_background_and_yield() {
     let (name, syntax, command) = (
         "bash",
         "/bin/bash",
-        r#"vals=(alpha beta); [[ ${vals[1]} == beta ]] || exit 1; printf 'shell-%d\n' "$((7123 + 17))"; exit 7"#,
+        r#"vals=(alpha beta); [[ ${vals[1]} == beta ]] || exit 1; echo "$OPENCODE_SESSION_ID"; printf 'shell-%d\n' "$((7123 + 17))"; exit 7"#,
     );
     #[cfg(windows)]
     let (name, syntax, command) = (
         "powershell",
         "Windows PowerShell",
-        r#"Write-Output ("shell-" + (7123 + 17)); exit 7"#,
+        r#"Write-Output $env:OPENCODE_SESSION_ID; Write-Output ("shell-" + (7123 + 17)); exit 7"#,
     );
     if std::env::var_os(MARKER).is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -2558,6 +2558,7 @@ async fn trusted_shell_is_shared_by_foreground_background_and_yield() {
             ])
             .env(MARKER, "1")
             .env("TRUONGCODE_SHELL", name)
+            .env("OPENCODE_SESSION_ID", "stale-parent-session")
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
@@ -2593,6 +2594,7 @@ async fn trusted_shell_is_shared_by_foreground_background_and_yield() {
         .await
         .unwrap();
     assert!(foreground.content.contains("shell-7140"), "{foreground:?}");
+    assert!(foreground.content.contains(&h.session.to_string()));
     assert!(
         foreground.content.contains("Exit code: 7"),
         "{foreground:?}"
@@ -2604,6 +2606,7 @@ async fn trusted_shell_is_shared_by_foreground_background_and_yield() {
         .unwrap();
     assert_eq!(yielded.metadata["yielded"], false);
     assert_eq!(yielded.metadata["exit_code"], 7);
+    assert!(output_body(&yielded.content).contains(&h.session.to_string()));
     assert!(
         output_body(&yielded.content).contains("shell-7140"),
         "{yielded:?}"
@@ -2624,6 +2627,7 @@ async fn trusted_shell_is_shared_by_foreground_background_and_yield() {
         .await
         .unwrap();
     assert_eq!(waited.metadata["exit_code"], 7);
+    assert!(output_body(&waited.content).contains(&h.session.to_string()));
     assert!(
         output_body(&waited.content).contains("shell-7140"),
         "{waited:?}"

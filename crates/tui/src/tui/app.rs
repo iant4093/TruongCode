@@ -469,7 +469,7 @@ impl Host {
         loop {
             if dirty {
                 terminal
-                    .draw(|frame| render::draw(frame, &self.state))
+                    .draw(|frame| render::draw_interactive(frame, &mut self.state))
                     .map_err(TuiError::Io)?;
                 dirty = false;
             }
@@ -5316,6 +5316,46 @@ mod tests {
         submit_draft(&mut host, "/new").await;
         assert_ne!(host.session_id, source);
         assert_eq!(provider.turn_requests().len(), 1);
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn terminal_rename_parent_and_search_use_local_session_state_only() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_command("timeline", "---\ndescription: Custom\n---\nSaved query");
+        let mut host = test_host(&fixture).await;
+        let parent = host.session_id;
+        let repo = host.runtime.repository.clone();
+        submit_draft(&mut host, "/rename  Design chat  ").await;
+        assert_eq!(host.state.session_title, "Design chat");
+        assert_eq!(
+            repo.get_session(parent).unwrap().unwrap().title,
+            "Design chat"
+        );
+        let bad = format!("/rename {}", "x".repeat(121));
+        submit_draft(&mut host, &bad).await;
+        assert_eq!(host.state.composer.text(), bad);
+        assert_eq!(host.state.session_title, "Design chat");
+        host.state.composer.clear();
+        submit_draft(&mut host, "/timeline").await;
+        assert_eq!(host.state.composer.text().trim(), "Saved query");
+        host.state.composer.clear();
+        let child = repo
+            .create_session(
+                &NewSession::new(&host.runtime.workspace_key, host.runtime.model.id.clone())
+                    .with_parent_id(parent)
+                    .with_title("Worker"),
+            )
+            .unwrap();
+        host.load_session(child.id).await;
+        submit_draft(&mut host, "/find hidden").await;
+        assert!(matches!(host.state.overlay, Overlay::Navigation { .. }));
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        submit_draft(&mut host, "/parent").await;
+        assert_eq!(host.session_id, parent);
+        assert_eq!(host.state.session_title, "Design chat");
+        assert!(provider.turn_requests().is_empty());
         provider.shutdown();
     }
 

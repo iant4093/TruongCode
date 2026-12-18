@@ -63,6 +63,14 @@ impl AppState {
             form.error = None;
             return;
         }
+        if self.pending_permission.is_none()
+            && matches!(self.overlay, super::state::Overlay::Navigation { .. })
+        {
+            if text.len() <= MAX_PASTE_BYTES {
+                self.edit_navigation(Some(text));
+            }
+            return;
+        }
         if self.pending_permission.is_some() || self.overlay.is_modal() {
             return;
         }

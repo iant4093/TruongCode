@@ -337,6 +337,19 @@ async fn zero_timeout_is_rejected_before_spawn() -> Result<(), Box<dyn std::erro
         "unexpected error: {error:?}"
     );
     assert!(!temp.path().join("zero-timeout-sentinel").exists());
+    for args in [
+        json!({"command":"echo should-not-run", "timeout":0}),
+        json!({"command":"echo should-not-run", "timeout":500, "timeout_ms":600}),
+    ] {
+        let result = BashTool::new().execute(args, &ctx).await;
+        assert!(
+            matches!(
+                result,
+                Err(ToolError::InvalidInput(_) | ToolError::InvalidArguments(_))
+            ),
+            "{result:?}"
+        );
+    }
     assert!(requester.recorded().is_empty());
     Ok(())
 }

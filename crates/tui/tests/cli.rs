@@ -689,7 +689,11 @@ fn clap_parses_every_subcommand_and_run_flags() {
     let models = Cli::try_parse_from(["opencode-rs", "models"]).expect("models parses");
     assert_eq!(
         models.command,
-        Some(CliCommand::Models(ModelsArgs { json: false }))
+        Some(CliCommand::Models(ModelsArgs {
+            json: false,
+            ids: false,
+            provider: None
+        }))
     );
 
     let auth =

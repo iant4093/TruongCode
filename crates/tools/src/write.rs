@@ -4,7 +4,7 @@
 //! file tools (`edit` and `apply_patch`), so they render exactly the same
 //! unified-diff shape.
 
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
@@ -17,7 +17,7 @@ use opencode_core::permission::PermissionAction;
 use opencode_core::tool::{Tool, ToolContext, ToolDefinition, ToolError, ToolOutput};
 
 use crate::file_tracker::blake3_hex;
-use crate::path_guard::guard_workspace_path;
+use crate::path_guard::{guard_workspace_path, GuardedPath};
 use crate::read::publish_diagnostics;
 
 #[derive(Debug, Deserialize)]
@@ -102,6 +102,101 @@ pub(crate) fn render_unified_diff(
     diff
 }
 
+/// A permission prompt or snapshot may have taken arbitrarily long. Check
+/// both the logical mapping and the file type before opening the target.
+pub(crate) fn check_text_target(
+    ctx: &ToolContext,
+    input: &str,
+    expected: &GuardedPath,
+) -> Result<(), ToolError> {
+    if ctx.cancel.is_cancelled() {
+        return Err(ToolError::Cancelled);
+    }
+    if guard_workspace_path(ctx, input)? != *expected {
+        return Err(ToolError::StaleFile(
+            "File target changed during the operation".into(),
+        ));
+    }
+    match std::fs::symlink_metadata(&expected.canonical) {
+        Ok(meta) if meta.is_file() => Ok(()),
+        Ok(_) => Err(ToolError::InvalidInput(
+            "Target must be a regular file".into(),
+        )),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(ToolError::Io(error.to_string())),
+    }
+}
+
+/// Commit against the bytes used to prepare the diff. A new file requires
+/// exclusive creation. For an overwrite verify the opened handle and use
+/// that same handle to truncate and write, preserving permissions and links.
+pub(crate) async fn commit_text(
+    ctx: &ToolContext,
+    input: String,
+    target: GuardedPath,
+    before: Option<&[u8]>,
+    mut next: String,
+) -> Result<String, ToolError> {
+    if before.is_some_and(|bytes| bytes.starts_with(b"\xef\xbb\xbf"))
+        && !next.starts_with('\u{feff}')
+    {
+        next.insert(0, '\u{feff}');
+    }
+    let ctx = ctx.clone();
+    let expected = before.map(blake3::hash);
+    tokio::task::spawn_blocking(move || {
+        let display = display_path(&ctx, &target.logical);
+        let io =
+            |error: std::io::Error| ToolError::Io(format!("failed to write {display}: {error}"));
+        let stale = || {
+            ToolError::StaleFile(format!(
+                "{display} changed during the operation; re-read it before writing"
+            ))
+        };
+        check_text_target(&ctx, &input, &target)?;
+        if expected.is_none() {
+            if let Some(parent) = target.canonical.parent() {
+                std::fs::create_dir_all(parent).map_err(io)?;
+                check_text_target(&ctx, &input, &target)?;
+            }
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options
+            .read(expected.is_some())
+            .write(true)
+            .create_new(expected.is_none());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let mut file = options
+            .open(&target.canonical)
+            .map_err(|error| match error.kind() {
+                ErrorKind::AlreadyExists | ErrorKind::NotFound => stale(),
+                _ => io(error),
+            })?;
+        if let Some(expected) = expected {
+            if !file.metadata().map_err(io)?.is_file()
+                || blake3::Hasher::new()
+                    .update_reader(&mut file)
+                    .map_err(io)?
+                    .finalize()
+                    != expected
+            {
+                return Err(stale());
+            }
+            check_text_target(&ctx, &input, &target)?;
+            file.rewind().map_err(io)?;
+            file.set_len(0).map_err(io)?;
+        }
+        file.write_all(next.as_bytes()).map_err(io)?;
+        Ok(next)
+    })
+    .await
+    .map_err(|error| ToolError::Other(format!("file write task failed: {error}")))?
+}
+
 /// Creates or overwrites a file.
 ///
 /// Mutating flow: `ensure_writable` → `edit` permission check → snapshot →
@@ -136,7 +231,7 @@ impl Tool for WriteTool {
             self.name(),
             "Write a file to the local filesystem, creating missing parent directories automatically. \
              Overwrites an existing file only when its hash matches the last read/write recorded in \
-             the file tracker (or when no read was recorded yet). Returns a unified diff. Use \
+             the file tracker (or when no read was recorded yet). Preserves an existing UTF-8 BOM. Returns a unified diff. Use \
              `edit` for partial changes to existing files.",
             json!({
                 "type": "object",
@@ -182,12 +277,20 @@ impl Tool for WriteTool {
         // canonical target is inside the workspace).
         let guarded = guard_workspace_path(ctx, &args.path)?;
         let snapshot_path = guarded.snapshot_path();
-        let resolved = guarded.logical;
-        let io_path = guarded.canonical;
+        let resolved = guarded.logical.clone();
         let target = normalize_path(&resolved);
         let display = display_path(ctx, &resolved);
         ctx.check_permission(PermissionAction::Edit, target.clone())
             .await?;
+        check_text_target(ctx, &args.path, &guarded)?;
+
+        let existing = match tokio::fs::read(&guarded.canonical).await {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(ToolError::Io(format!("failed to read {display}: {error}")));
+            }
+        };
 
         ctx.snapshots
             .snapshot(
@@ -198,13 +301,6 @@ impl Tool for WriteTool {
             .await
             .map_err(|error| ToolError::Snapshot(error.to_string()))?;
 
-        let existing = match tokio::fs::read(&io_path).await {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == ErrorKind::NotFound => None,
-            Err(error) => {
-                return Err(ToolError::Io(format!("failed to read {display}: {error}")));
-            }
-        };
         if let Some(bytes) = &existing {
             if let Some(record) = ctx.file_tracker.get(&resolved) {
                 let current_hash = blake3_hex(bytes);
@@ -216,18 +312,8 @@ impl Tool for WriteTool {
             }
         }
 
-        if let Some(parent) = io_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                tokio::fs::create_dir_all(parent).await.map_err(|error| {
-                    ToolError::Io(format!(
-                        "failed to create parent directories for {display}: {error}"
-                    ))
-                })?;
-            }
-        }
-        tokio::fs::write(&io_path, args.content.as_bytes())
-            .await
-            .map_err(|error| ToolError::Io(format!("failed to write {display}: {error}")))?;
+        let content =
+            commit_text(ctx, args.path, guarded, existing.as_deref(), args.content).await?;
 
         let existed = existing.is_some();
         let before = existing
@@ -239,13 +325,13 @@ impl Tool for WriteTool {
         } else {
             DiffKind::Created
         };
-        let diff = render_unified_diff(&display, &before, &args.content, kind);
+        let diff = render_unified_diff(&display, &before, &content, kind);
 
-        let hash = blake3_hex(args.content.as_bytes());
+        let hash = blake3_hex(content.as_bytes());
         ctx.file_tracker.record(&resolved, &hash);
         publish_diagnostics(ctx, &resolved).await;
 
-        let bytes_written = args.content.len();
+        let bytes_written = content.len();
         let content = if existed {
             format!("Wrote {display} ({bytes_written} bytes)")
         } else {

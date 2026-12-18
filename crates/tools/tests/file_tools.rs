@@ -100,6 +100,7 @@ struct SnapshotCall {
 struct RecordingSnapshots {
     calls: Mutex<Vec<SnapshotCall>>,
     fail: AtomicBool,
+    before_return: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl RecordingSnapshots {
@@ -139,6 +140,9 @@ impl SnapshotManager for RecordingSnapshots {
             });
         if self.fail.load(Ordering::SeqCst) {
             return Err(SnapshotError::Other("snapshot unavailable".to_owned()));
+        }
+        if let Some(action) = self.before_return.lock().unwrap().take() {
+            action();
         }
         Ok(SnapshotRecord {
             id: Uuid::new_v4(),
@@ -2444,6 +2448,107 @@ async fn write_denied_permission_writes_nothing() {
     assert!(!h.exists("denied.txt"));
     assert!(h.snapshots.calls().is_empty());
     assert!(h.tracker.get(&target).is_none());
+}
+
+#[tokio::test]
+async fn edit_accepts_opencode_field_names_and_rejects_conflicting_spellings() {
+    let h = Harness::new(AgentMode::Build);
+    h.write_fixture("notes", "one one");
+    read_file(&h, "notes").await;
+    let mut args = json!({"path":"notes","oldString":"one","newString":"two","replaceAll":true});
+    let output = EditTool::new().execute(args.clone(), &h.ctx).await.unwrap();
+    assert_eq!(output.metadata["replacements"], 2);
+    assert_eq!(h.read_fixture("notes"), "two two");
+    args["old_string"] = json!("two");
+    let error = EditTool::new().execute(args, &h.ctx).await.unwrap_err();
+    assert!(matches!(error, ToolError::InvalidArguments(_)));
+    assert_eq!(h.permissions.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn text_mutations_preserve_the_existing_utf8_bom_and_track_actual_bytes() {
+    let h = Harness::new(AgentMode::Build);
+    let path = h.write_fixture("notes", "\u{feff}first");
+    for content in ["second", "\u{feff}second"] {
+        let result = WriteTool::new()
+            .execute(json!({"path":"notes","content":content}), &h.ctx)
+            .await
+            .unwrap();
+        let bytes = "\u{feff}second".as_bytes();
+        assert_eq!(h.read_fixture_bytes("notes"), bytes);
+        assert_eq!(result.metadata["bytes"], bytes.len());
+        assert_eq!(h.tracker.get(&path).unwrap().hash, hash_of(bytes));
+    }
+    EditTool::new()
+        .execute(
+            json!({"path":"notes","old_string":"\u{feff}second","new_string":"third"}),
+            &h.ctx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(h.read_fixture("notes"), "\u{feff}third");
+    assert_eq!(
+        h.tracker.get(&path).unwrap().hash,
+        hash_of("\u{feff}third".as_bytes())
+    );
+}
+
+#[tokio::test]
+async fn text_mutations_refuse_changes_and_creations_during_snapshot() {
+    for (tool, existed) in [
+        (&EditTool::new() as &dyn Tool, true),
+        (&WriteTool::new(), true),
+        (&WriteTool::new(), false),
+    ] {
+        let h = Harness::new(AgentMode::Build);
+        let path = h.resolve("notes");
+        if existed {
+            h.write_fixture("notes", "first");
+            read_file(&h, "notes").await;
+        }
+        let original = h.tracker.get(&path);
+        let changed = path.clone();
+        *h.snapshots.before_return.lock().unwrap() = Some(Box::new(move || {
+            std::fs::write(changed, "external").unwrap();
+        }));
+        let args = if tool.name() == "edit" {
+            json!({"path":"notes","old_string":"first","new_string":"second"})
+        } else {
+            json!({"path":"notes","content":"second"})
+        };
+        let error = tool.execute(args, &h.ctx).await.unwrap_err();
+        assert!(matches!(error, ToolError::StaleFile(_)), "{error:?}");
+        assert_eq!(h.read_fixture("notes"), "external");
+        assert_eq!(h.tracker.get(&path), original);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn text_mutations_recheck_parent_symlinks_after_snapshot() {
+    for tool in [&WriteTool::new() as &dyn Tool, &EditTool::new()] {
+        let h = Harness::new(AgentMode::Build);
+        let other = TempDir::new().unwrap();
+        let external = other.path().join("notes");
+        std::fs::write(&external, "first").unwrap();
+        h.write_fixture("folder/notes", "first");
+        read_file(&h, "folder/notes").await;
+        let parent = h.resolve("folder");
+        let outside = other.path().to_owned();
+        *h.snapshots.before_return.lock().unwrap() = Some(Box::new(move || {
+            std::fs::rename(&parent, parent.with_extension("old")).unwrap();
+            std::os::unix::fs::symlink(outside, &parent).unwrap();
+        }));
+        let args = if tool.name() == "edit" {
+            json!({"path":"folder/notes","old_string":"first","new_string":"second"})
+        } else {
+            json!({"path":"folder/notes","content":"second"})
+        };
+        let error = tool.execute(args, &h.ctx).await.unwrap_err();
+        assert!(matches!(error, ToolError::InvalidInput(_)), "{error:?}");
+        assert_eq!(std::fs::read_to_string(external).unwrap(), "first");
+        assert_eq!(h.read_fixture("folder.old/notes"), "first");
+    }
 }
 
 #[tokio::test]

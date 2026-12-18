@@ -3823,3 +3823,68 @@ fn bracketed_paste_keeps_secrets_masked_and_answers_in_the_question_editor() {
     assert!(!modal.submitting);
     assert!(form.composer.is_empty());
 }
+
+#[test]
+fn terminal_timeline_and_find_jump_in_wrapped_history_without_sending() {
+    let now = Instant::now();
+    let mut state = dashboard_state();
+    for turn in 0..15 {
+        state.transcript.push(TranscriptEntry::User {
+            text: format!("request {turn}: {}", "width ".repeat(16)),
+        });
+        state.transcript.push(TranscriptEntry::Assistant {
+            message_id: Uuid::new_v4(),
+            text: format!("Résumé response {turn}"),
+        });
+    }
+    let original = state.transcript.clone();
+    type_text(&mut state, "/timeline", now);
+    assert!(state.handle_key(press(KeyCode::Enter), now).is_empty());
+    assert!(
+        matches!(&state.overlay, Overlay::Navigation{prompts_only:true,matches,..} if matches.len()==15 && matches[0]==28)
+    );
+    state.handle_paste("request 2:");
+    let menu = buffer_text(&render_at(&state, 70, 16));
+    assert_contains(&menu, &["Timeline", "request 2:"], "filtered timeline");
+    assert!(state.handle_key(press(KeyCode::Enter), now).is_empty());
+    assert!(!state.follow_latest);
+    assert!(buffer_text(&render_at(&state, 50, 12)).contains("request 2:"));
+    state.handle_key(press_mod(KeyCode::Down, KeyModifiers::ALT), now);
+    assert!(buffer_text(&render_at(&state, 70, 15)).contains("request 3:"));
+    state.handle_key(press_mod(KeyCode::Up, KeyModifiers::ALT), now);
+    assert!(buffer_text(&render_at(&state, 70, 15)).contains("request 2:"));
+    type_text(&mut state, "/find RÉSUMÉ response 4", now);
+    assert!(state.handle_key(press(KeyCode::Enter), now).is_empty());
+    assert!(
+        matches!(&state.overlay, Overlay::Navigation{prompts_only:false,matches,..} if matches==&[9])
+    );
+    state.handle_key(press(KeyCode::Enter), now);
+    assert!(buffer_text(&render_at(&state, 70, 15)).contains("Résumé response 4"));
+    state.handle_key(press_mod(KeyCode::End, KeyModifiers::CONTROL), now);
+    assert!(state.follow_latest);
+    assert!(buffer_text(&render_at(&state, 70, 15)).contains("Résumé response 14"));
+    type_text(&mut state, "unsent draft", now);
+    state.handle_key(ctrl('f'), now);
+    type_text(&mut state, "no match", now);
+    state.handle_key(press(KeyCode::Enter), now);
+    assert!(buffer_text(&render_at(&state, 70, 15)).contains("No matching messages"));
+    state.handle_key(press(KeyCode::Esc), now);
+    assert_eq!(state.composer.text(), "unsent draft");
+    assert_eq!(state.transcript, original);
+}
+
+#[test]
+fn terminal_help_can_scroll_and_close_on_narrow_screens() {
+    let now = Instant::now();
+    let mut state = dashboard_state();
+    type_text(&mut state, "/help", now);
+    assert!(state.handle_key(press(KeyCode::Enter), now).is_empty());
+    let top = buffer_text(&render_at(&state, 55, 14));
+    assert!(top.contains("Keymap"));
+    state.handle_key(press(KeyCode::PageDown), now);
+    assert_ne!(buffer_text(&render_at(&state, 55, 14)), top);
+    state.handle_key(press(KeyCode::Home), now);
+    assert_eq!(buffer_text(&render_at(&state, 55, 14)), top);
+    state.handle_key(press(KeyCode::Esc), now);
+    assert!(state.overlay.is_none());
+}

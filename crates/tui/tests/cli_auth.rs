@@ -754,3 +754,61 @@ async fn mcp_auth_and_logout_reject_non_oauth_or_unconfigured_servers_cleanly() 
         "failed/rejected OAuth commands must never create the token store"
     );
 }
+
+#[tokio::test]
+async fn login_and_logout_share_the_key_store_and_never_echo_values() {
+    let env = TestEnv::new();
+    env.write_models();
+    let key = "private-sign-in-value";
+    for argv in [
+        &["auth", "login", "openai", "--method", "api-key"][..],
+        &["login", "openai"][..],
+    ] {
+        let result = env.run_cli(argv, Some(key), &[]).await;
+        assert_exit(&result, 0, "login");
+        assert_no_secret(&result, &[key], "login result");
+        assert_eq!(
+            load_auth_file(&env.auth_path()).unwrap().providers["openai"].api_key,
+            key
+        );
+        let removed = env.run_cli(&["auth", "logout", "openai"], None, &[]).await;
+        assert_exit(&removed, 0, "logout");
+        assert_no_secret(&removed, &[key], "logout result");
+        assert!(!load_auth_file(&env.auth_path())
+            .unwrap()
+            .providers
+            .contains_key("openai"));
+    }
+    for argv in [&["login"][..], &["auth", "login"], &["auth", "logout"]] {
+        let out = env.run_cli(argv, Some(key), &[]).await;
+        assert_exit(&out, 1, "piped credential commands require a provider");
+        assert_no_secret(&out, &[key], "missing provider");
+    }
+}
+
+#[tokio::test]
+async fn provider_model_inventory_can_print_reusable_ids_offline() {
+    let env = TestEnv::new();
+    env.write_models();
+    let out = env
+        .run_cli(&["models", "--ids", "--provider", "anthropic"], None, &[])
+        .await;
+    assert_exit(&out, 0, "IDs");
+    assert_eq!(stdout_of(&out).trim(), "anthropic/test-model");
+    let out = env
+        .run_cli(&["models", "--json", "--provider", "openai"], None, &[])
+        .await;
+    assert_exit(&out, 0, "provider filter");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["providers"].as_array().unwrap().len(), 1);
+    assert_eq!(report["providers"][0]["id"], "openai");
+    assert!(report["models"].as_array().unwrap().is_empty());
+    assert!(report["default_model"].is_null());
+    let unknown = env
+        .run_cli(&["models", "--ids", "--provider", "missing"], None, &[])
+        .await;
+    assert_exit(&unknown, 1, "unknown provider");
+    let incompatible = env.run_cli(&["models", "--ids", "--json"], None, &[]).await;
+    assert_exit(&incompatible, 2, "conflicting output formats");
+    assert!(!env.auth_path().exists());
+}
