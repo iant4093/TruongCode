@@ -475,6 +475,11 @@ export function closeTabRecord(
   };
 }
 
+/** Permanently deleted sessions must disappear from both tab lists, including duplicates. */
+export function excludeSessionTabs(tabs: readonly OpenTab[], removed: ReadonlySet<string>): OpenTab[] {
+  return tabs.filter((tab) => !removed.has(tab.sessionId));
+}
+
 export interface ReopenTabResult extends TabsState {
   restored: OpenTab | null;
   /** LRU tabs auto-closed to fit the caps when the reopened tab was added. */
@@ -498,14 +503,14 @@ export function reopenTab(
   }
   const recency = nextRecency(tabs, options.now);
   const existing = tabs.find((tab) => tab.id === closed.id);
-  if (existing) {
+  if (existing?.sessionId === closed.sessionId) {
     const touched = tabs.map((tab) =>
       tab.id === existing.id ? { ...tab, lastUsedAt: recency } : tab,
     );
     const restored = touched.find((tab) => tab.id === existing.id) ?? existing;
     return { tabs: touched, activeTabId: existing.id, restored, evicted: [] };
   }
-  const id = closed.id.length > 0 ? closed.id : makeTabId(closed.sessionId, tabs);
+  const id = !existing && closed.id.length > 0 ? closed.id : makeTabId(closed.sessionId, tabs);
   const record: OpenTab = { id, sessionId: closed.sessionId, lastUsedAt: recency };
   const capped = enforceTabCap([...tabs, record], record.id, options);
   if (!capped.tabs.some((tab) => tab.id === record.id)) {

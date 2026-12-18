@@ -12,7 +12,7 @@ use opencode_integrations::config::{
 use serde_json::json;
 use uuid::Uuid;
 
-use super::{CliError, EXIT_SUCCESS};
+use super::{runtime, CliError, EXIT_SUCCESS};
 
 /// Add either a local executable and arguments after -- or a remote endpoint.
 #[derive(Clone, PartialEq, Eq, clap::Args)]
@@ -34,7 +34,7 @@ pub struct McpAddArgs {
     /// Environment variable for a local server. Repeat for multiple variables.
     #[arg(long, value_name = "KEY=VALUE")]
     env: Vec<String>,
-    /// Executable followed by its arguments. No shell expansion.
+    /// PATH name or absolute executable. Arguments run from this registration directory.
     #[arg(last = true, value_name = "COMMAND")]
     command: Vec<String>,
 }
@@ -78,9 +78,32 @@ fn prepare(args: &McpAddArgs) -> Result<McpServerConfig, CliError> {
         (Some(url), true) if args.env.is_empty() => json!({
             "type":"remote", "url":url, "headers":pairs(&args.header,true)?, "enabled":!args.disabled
         }),
-        (None, false) if args.header.is_empty() => json!({
-            "type":"local", "command":args.command, "environment":pairs(&args.env,cfg!(windows))?, "enabled":!args.disabled
-        }),
+        (None, false) if args.header.is_empty() => {
+            let program = &args.command[0];
+            // A global entry is loaded from many workspaces. Never rediscover
+            // a relative executable against a later process's launch directory.
+            if !Path::new(program).is_absolute()
+                && (program.contains(['/', '\\', ':']) || matches!(program.as_str(), "." | ".."))
+            {
+                return Err(error("Use a bare executable name on PATH or an absolute executable path."));
+            }
+            // A script, module, or config path can be embedded in any argument.
+            // Pin the directory once instead of trying to interpret the argv.
+            let cwd = if args.command.len() > 1 {
+                let directory = runtime::current_workspace_root()
+                    .map_err(|_| error("Could not resolve the registration directory."))?;
+                let text = directory.to_str()
+                    .filter(|text| text.trim() == *text)
+                    .ok_or_else(|| error("Cannot represent this directory in global config.toml."))?;
+                Some(text.to_owned())
+            } else {
+                None
+            };
+            json!({
+                "type":"local", "command":args.command, "cwd":cwd,
+                "environment":pairs(&args.env,cfg!(windows))?, "enabled":!args.disabled
+            })
+        }
         _ => return Err(error("Use --url URL with optional --header, or -- COMMAND ARGS with optional --env before --.")),
     };
     let source = json!({"mcp":{"servers":{(args.name.clone()):entry}}}).to_string();

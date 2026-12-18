@@ -2617,6 +2617,17 @@ impl AppRuntime {
     /// next step. Without a runner/session the effective mode is stored and
     /// used by the next created session.
     pub async fn switch_mode(&self, mode: AgentMode) -> Result<AgentMode, String> {
+        self.switch_mode_for_session(mode, None, None).await
+    }
+
+    /// The desktop Enable editing action is bound to the chat shown when it was clicked.
+    /// Validate it under the same lock as the switch, including pending turns.
+    pub(crate) async fn switch_mode_for_session(
+        &self,
+        mode: AgentMode,
+        expected_session_id: Option<Uuid>,
+        expected_draft_workspace: Option<&str>,
+    ) -> Result<AgentMode, String> {
         let mut state = self.inner.lock().await;
         if state.retired {
             return Err("the TruongCode runtime has been shut down".to_owned());
@@ -2632,6 +2643,36 @@ impl AppRuntime {
             None => return Err(state.unavailable_error()),
         };
         require_primary(state.session.as_ref())?;
+        if let Some(workspace) = expected_draft_workspace {
+            if mode != AgentMode::Build
+                || !state.mode.is_read_only()
+                || state.session.is_some()
+                || expected_session_id.is_some()
+                || runtime.workspace_key != workspace
+                || state.pending_new_session
+            {
+                return Err("Return to the idle draft before enabling editing.".to_owned());
+            }
+        }
+        if let Some(id) = expected_session_id {
+            if mode != AgentMode::Build
+                || state.mode != AgentMode::Plan
+                || !state
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.id == id && s.mode == AgentMode::Plan)
+            {
+                return Err("Reopen the Plan session before enabling editing.".to_owned());
+            }
+            if state.session_turn_busy(id)
+                || state
+                    .running
+                    .values()
+                    .any(|turn| turn.command_parent == Some(id))
+            {
+                return Err("Finish the running turn before enabling editing.".to_owned());
+            }
+        }
         state.mode = mode;
         if let Some(session) = state.session.as_mut() {
             session.mode = mode;
@@ -4209,6 +4250,14 @@ impl AppRuntime {
             &runtime.workspace_root,
             limit,
         ))
+    }
+
+    /// Detect only editors usable from the displayed workspace.
+    pub async fn open_in_editors(&self) -> Result<Vec<crate::open_in::OpenInEditor>, String> {
+        let root = self.require_runtime().await?.workspace_root.clone();
+        tokio::task::spawn_blocking(move || crate::open_in::list_open_in_editors(&root))
+            .await
+            .map_err(|error| format!("Could not list editors: {error}"))
     }
 
     /// T32 open-in: reveal a workspace-relative file/folder (or the workspace

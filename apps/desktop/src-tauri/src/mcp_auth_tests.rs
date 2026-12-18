@@ -14,7 +14,7 @@
 //! `retry_mcp_auth`, `sign_out_mcp`, `set_mcp_server_enabled` and
 //! `delete_mcp_server`, with `mcp-auth-changed` events recorded in memory.
 //!
-//! `XDG_DATA_HOME` points at the fixture's data root for the duration of each
+//! The platform data-home variable points at the fixture for the duration of each
 //! test (serialized by [`ENV_LOCK`]) so the production default token path
 //! (`<data_dir>/mcp-oauth.json`) lands inside the temp lab, never the real
 //! home directory.
@@ -575,25 +575,31 @@ impl McpAuthEventSink for RecordingMcpAuthSink {
     }
 }
 
-/// Sets `XDG_DATA_HOME` for one test and restores it on drop. OAuth tests are
+// Match ConfigPaths::from_env, including the Windows data root.
+#[cfg(windows)]
+const DATA_HOME: &str = "LOCALAPPDATA";
+#[cfg(not(windows))]
+const DATA_HOME: &str = "XDG_DATA_HOME";
+
+/// Sets the platform data root for one test and restores it on drop. OAuth tests are
 /// serialized by [`ENV_LOCK`] because the variable is process-global.
-struct XdgDataHomeGuard {
+struct DataHomeGuard {
     previous: Option<std::ffi::OsString>,
 }
 
-impl XdgDataHomeGuard {
+impl DataHomeGuard {
     fn set(path: &Path) -> Self {
-        let previous = std::env::var_os("XDG_DATA_HOME");
-        std::env::set_var("XDG_DATA_HOME", path);
+        let previous = std::env::var_os(DATA_HOME);
+        std::env::set_var(DATA_HOME, path);
         Self { previous }
     }
 }
 
-impl Drop for XdgDataHomeGuard {
+impl Drop for DataHomeGuard {
     fn drop(&mut self) {
         match &self.previous {
-            Some(value) => std::env::set_var("XDG_DATA_HOME", value),
-            None => std::env::remove_var("XDG_DATA_HOME"),
+            Some(value) => std::env::set_var(DATA_HOME, value),
+            None => std::env::remove_var(DATA_HOME),
         }
     }
 }
@@ -625,7 +631,7 @@ struct Lab {
     opener_rx: UnboundedReceiver<String>,
     fail_first: Arc<AtomicBool>,
     mock: MockOAuthMcp,
-    _env: XdgDataHomeGuard,
+    _env: DataHomeGuard,
 }
 
 async fn start_lab() -> Lab {
@@ -637,7 +643,14 @@ async fn start_lab() -> Lab {
         .parent()
         .expect("data dir parent")
         .to_path_buf();
-    let env = XdgDataHomeGuard::set(&data_home);
+    let env = DataHomeGuard::set(&data_home);
+    // Fail before starting the runtime if an environment or platform change
+    // would cause the mock flow to touch credentials outside the private lab.
+    assert_eq!(
+        opencode_integrations::mcp::oauth::default_store_path(),
+        Some(fixture.paths().data_dir.join("mcp-oauth.json")),
+        "OAuth token storage must be isolated in the fixture"
+    );
     let (tx, opener_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let fail_first = Arc::new(AtomicBool::new(false));
     let opener = test_opener(Arc::clone(&fail_first), tx, "simulated browser failure");
@@ -923,7 +936,7 @@ async fn mcp_oauth_ipc_sign_in_reconnects_tools_and_sign_out() {
     let token_path = lab.token_file();
     assert!(
         token_path.exists(),
-        "token file written at the XDG data dir"
+        "token file written at the platform data dir"
     );
     #[cfg(unix)]
     assert_eq!(mode_of(&token_path), 0o600, "token file is 0600");

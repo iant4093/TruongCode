@@ -22,6 +22,9 @@ pub struct StatsArgs {
     /// Include all retained history for the selected scope.
     #[arg(long)]
     all: bool,
+    /// Filter by a local project directory. Use . for the current workspace.
+    #[arg(long, value_name = "DIRECTORY", conflicts_with = "all_projects", value_parser = super::interactive::directory)]
+    project: Option<std::path::PathBuf>,
     /// Include every workspace in the local database.
     #[arg(long)]
     all_projects: bool,
@@ -84,11 +87,14 @@ fn range(args: &StatsArgs, now: i64) -> (i64, i64) {
 pub(super) fn command(args: StatsArgs) -> Result<i32, CliError> {
     let workspace = runtime::current_workspace_root()?;
     let path = runtime::database_path(&runtime::config_paths(&workspace)?);
-    let key = normalize_path(&workspace);
+    let selected = args.project.as_deref().unwrap_or(&workspace);
+    let key = normalize_path(selected);
     let (from, to) = range(&args, now_millis());
     let report = Report {
         scope: if args.all_projects {
             "all projects"
+        } else if selected != workspace {
+            "selected workspace"
         } else {
             "current workspace"
         },

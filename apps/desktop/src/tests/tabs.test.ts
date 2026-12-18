@@ -14,6 +14,7 @@ import {
   closeTabRecord,
   cycleTab,
   duplicateTab,
+  excludeSessionTabs,
   lruEvictionCandidate,
   makeTabId,
   normalizeActiveTabId,
@@ -337,6 +338,19 @@ describe('T22/T73 auto-open: syncTabsWithSession + openSessionTab', () => {
 });
 
 describe('T22/T73 activate, close, reopen, duplicate', () => {
+  it('forgets every duplicate in a deleted tree without dropping the rest of the history', () => {
+    const tabs = [t('a'), t('parent'), t('child'), t('b'), t('parent', 'tab:parent~2')];
+    expect(excludeSessionTabs(tabs, new Set(['parent', 'child']))).toEqual([t('a'), t('b')]);
+  });
+
+  it('reopens under a fresh ID when the original ID now belongs to a different session', () => {
+    const other = t('other', 'tab:closed');
+    const result = reopenTab([other], other.id, t('closed'));
+    expect(result.tabs[0]).toEqual(other);
+    expect(result.restored?.sessionId).toBe('closed');
+    expect(result.activeTabId).toBe('tab:closed~2');
+  });
+
   it('activates a tab by id and marks it most-recently-used; unknown ids are ignored', () => {
     const tabs = [t('a1', 'tab:a1', 100), t('b2', 'tab:b2', 200)];
     expect(activateTab(tabs, 'tab:a1', 'tab:b2', { now: 300 })).toEqual({

@@ -15,7 +15,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # A queued macOS runner must not hold up Windows fixes on a later push.
+  # PR updates still supersede their predecessor. Releases serialize by ref.
+  group: ci-${{ github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -102,11 +104,15 @@ jobs:
       - name: Build and exercise standalone CLI
         shell: bash
         run: |
-          cargo build --release --locked -p opencode-tui --bin opencode-rs
+          TRUONGCODE_CLI_VERSION="$VERSION" cargo build --release --locked -p opencode-tui --bin opencode-rs
           mkdir -p release-assets
           cli="$PWD/target/release/opencode-rs"
           cd "$RUNNER_TEMP"
-          "$cli" --version
+          actual=$("$cli" --version | tr -d '\r')
+          if [[ "$actual" != "opencode-rs $VERSION" ]]; then
+            echo "::error::Expected CLI version $VERSION, got $actual"
+            exit 1
+          fi
           "$cli" run --help
           "$cli" models --json > bundled-models.json
           node -e "if (!require('./bundled-models.json').models?.length) throw new Error('Empty built-in model catalog')"

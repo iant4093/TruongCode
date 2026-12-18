@@ -122,7 +122,7 @@ import {
   startMcpOAuth,
   steerPrompt,
   stopSessionTurn,
-  switchMode,
+  enableEditing,
   undoSnapshot,
   upsertMcpServer,
   writeSessionExport,
@@ -348,6 +348,7 @@ import {
   closeTabRecord,
   cycleTab,
   duplicateTab as duplicateTabModel,
+  excludeSessionTabs,
   pruneTabs,
   reopenTab as reopenTabModel,
   runningSessionIdsForTabs,
@@ -816,8 +817,8 @@ interface AppState {
   deleteError: string | null;
   /** T31: session tree hidden while its 8 s Undo window is open (not persisted). */
   pendingDelete: PendingDeleteEntry | null;
-  /** T60: true while a legacy Plan session is being normalized to Build. */
-  legacyModePending: boolean;
+  /** Explicitly enabling editing in the displayed Plan session. */
+  enablingEditing: boolean;
   undoing: boolean;
   /** T58: redo snapshot in flight. */
   redoing: boolean;
@@ -1125,7 +1126,7 @@ function initialAppState(): AppState {
     deleting: false,
     deleteError: null,
     pendingDelete: null,
-    legacyModePending: false,
+    enablingEditing: false,
     undoing: false,
     redoing: false,
     importing: false,
@@ -1221,70 +1222,6 @@ export function App() {
     quotesSessionRef.current = state.board.activeSessionId;
     update((s) => (s.quotes.length > 0 ? { ...s, quotes: [] } : s));
   }, [state.board.activeSessionId, update]);
-
-  // T60: desktop no longer exposes Plan mode (OpenCode has no Build/Plan
-  // switch), so sessions stored with the legacy `plan` mode are normalized to
-  // the straight agentic Build flow once per load. `switch_mode` is the real
-  // runtime switch: it updates the runner's advertised tools and persists the
-  // session row. Merely inspecting a worker must never change its mode.
-  const legacyNormalizeRef = useRef<{ sessionId: string; attempts: number } | null>(null);
-  useEffect(() => {
-    if (state.phase !== 'ready') return;
-    if (
-      state.board.mode !== 'plan' ||
-      state.board.activeSessionId === null ||
-      workerParentId(state.board) !== null
-    ) {
-      legacyNormalizeRef.current = null;
-      return;
-    }
-    if (
-      state.legacyModePending ||
-      state.resyncing ||
-      state.pendingSessionId !== null ||
-      state.switchingModel ||
-      state.workspaceBusy ||
-      isUpdateInFlight(state.update.phase)
-    ) {
-      return;
-    }
-    const sessionId = state.board.activeSessionId;
-    const previous = legacyNormalizeRef.current;
-    const attempts = previous?.sessionId === sessionId ? previous.attempts : 0;
-    if (attempts >= 2) return; // bounded retry (2 tries) per session load
-    legacyNormalizeRef.current = { sessionId, attempts: attempts + 1 };
-    update((s) => ({ ...s, legacyModePending: true }));
-    void (async () => {
-      try {
-        const effective = await switchMode('build');
-        update((s) =>
-          // Only apply to the session we normalized; if the user switched
-          // away while the call was in flight, the new session's own effect
-          // handles its legacy mode (never overwrite an Explore board).
-          s.board.activeSessionId === sessionId && s.board.mode === 'plan'
-            ? { ...s, board: setMode(s.board, effective), legacyModePending: false }
-            : { ...s, legacyModePending: false },
-        );
-      } catch {
-        // One bounded retry happens because `legacyModePending` flips back;
-        // the composer still shows no Plan indicator and offers no read-only
-        // trap even if the host refuses the switch.
-        update((s) => ({ ...s, legacyModePending: false }));
-      }
-    })();
-  }, [
-    state.phase,
-    state.board.mode,
-    state.board.activeSessionId,
-    state.board.activeSession?.parent_id,
-    state.legacyModePending,
-    state.resyncing,
-    state.pendingSessionId,
-    state.switchingModel,
-    state.workspaceBusy,
-    state.update.phase,
-    update,
-  ]);
 
   // --- Composer drafts + prompt history store (T18) -----------------------
   // Loaded once synchronously at mount so the first session switch / reload
@@ -1504,6 +1441,7 @@ export function App() {
    * state and returns to the workbench; failure/undo returns there too.
    */
   const pendingDeleteHomeRef = useRef<string | null>(null);
+  const reopeningTabRef = useRef<OpenTab | null>(null);
   const deltaCoalescerRef = useRef<DeltaCoalescer | null>(null);
   /** Element focused before the model picker opened (restored on dismiss). */
   const modelPickerReturnFocusRef = useRef<HTMLElement | null>(null);
@@ -1542,11 +1480,12 @@ export function App() {
     openSessionLink,
   });
 
-  // T32: load installed editors once the runtime is ready. The system-default
-  // fallback keeps Open in editor working if the host call fails.
+  // An editor installed under the workspace cannot be launched on Windows.
+  // Forget the old workspace's choices even if the new probe fails.
   useEffect(() => {
     if (state.phase !== 'ready') return;
     let cancelled = false;
+    update((current) => ({ ...current, openInEditors: [...FALLBACK_OPEN_IN_EDITORS] }));
     void listOpenInEditors()
       .then((editors) => {
         if (cancelled || editors.length === 0) return;
@@ -1556,7 +1495,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [state.phase, update]);
+  }, [state.phase, state.board.workspacePath, update]);
 
   // --- Toasts --------------------------------------------------------------
   /**
@@ -4930,6 +4869,7 @@ export function App() {
     if (
       cur.phase !== 'ready' ||
       cur.board.busy ||
+      cur.enablingEditing ||
       cur.resyncing ||
       cur.pendingSessionId !== null ||
       currentPermission(cur.board.permissions) !== null ||
@@ -5287,6 +5227,55 @@ export function App() {
         board: commandFailed(s.board, `Could not switch model: ${describeError(reason)}`),
         switchingModel: false,
       }));
+    }
+  }
+
+  // Plan is a persisted safety boundary. Only an explicit user action may
+  // change it, and queued prompts must retain the mode they were queued in.
+  function showEnableEditing(board: WorkbenchState): boolean {
+    return workerParentId(board) === null &&
+      (board.mode === 'plan' || (board.mode === 'explore' && board.activeSessionId === null));
+  }
+
+  function canEnableEditing(cur: AppState): boolean {
+    return (
+      cur.phase === 'ready' &&
+      showEnableEditing(cur.board) &&
+      !cur.board.busy &&
+      !cur.board.cancelling &&
+      !cur.enablingEditing &&
+      !cur.resyncing &&
+      !cur.workspaceBusy &&
+      !cur.switchingModel &&
+      !cur.switchingAgent &&
+      !cur.switchingEffort &&
+      !cur.importing &&
+      !cur.deleting &&
+      cur.pendingSessionId === null &&
+      !isUpdateInFlight(cur.update.phase) &&
+      queueForSession(queuesRef.current, cur.board.activeSessionId).length === 0
+    );
+  }
+
+  async function handleEnableEditing(sessionId: string | null, workspacePath: string) {
+    const cur = ref.current;
+    const target = { activeSessionId: sessionId, workspacePath };
+    if (!sameComposerOrigin(target, cur.board) || !canEnableEditing(cur) || sendInFlightRef.current) {
+      return;
+    }
+    update((s) => ({ ...s, enablingEditing: true }));
+    try {
+      const mode = await enableEditing(sessionId, workspacePath);
+      update((s) => ({
+        ...s,
+        board: sameComposerOrigin(target, s.board) && showEnableEditing(s.board)
+          ? setMode(s.board, mode)
+          : s.board,
+        enablingEditing: false,
+      }));
+    } catch (reason) {
+      update((s) => ({ ...s, enablingEditing: false }));
+      pushToast('error', describeError(reason));
     }
   }
 
@@ -6565,7 +6554,8 @@ export function App() {
       // T22: drop the deleted tree's tabs now; the sync effect re-points the
       // active tab to the fallback/new thread.
       const prefsNow = ref.current.preferences;
-      const nextTabs = prefsNow.openTabs.filter((tab) => !removedIds.has(tab.sessionId));
+      const nextTabs = excludeSessionTabs(prefsNow.openTabs, removedIds);
+      update((s) => ({ ...s, closedTabs: excludeSessionTabs(s.closedTabs, removedIds) }));
       if (nextTabs.length !== prefsNow.openTabs.length) {
         const activeTab = prefsNow.openTabs.find((tab) => tab.id === prefsNow.activeTabId);
         updatePreferences({
@@ -7097,7 +7087,14 @@ export function App() {
       void refreshHomeOverview(true);
     } catch (reason) {
       const message = describeError(reason);
-      update((s) => ({ ...s, pendingSessionId: null }));
+      // A session can be deleted by another client while its tab is closed.
+      // Keep the history for a retry on other errors (e.g. a detached drive).
+      const missing = message === `session \`${sessionId}\` was not found`;
+      update((s) => ({
+        ...s,
+        pendingSessionId: null,
+        closedTabs: missing ? excludeSessionTabs(s.closedTabs, new Set([sessionId])) : s.closedTabs,
+      }));
       if (isTransientSwitchError(message)) {
         // T64: only a concurrent lifecycle/display switch is refused this
         // way; show the host's clean message (also for session-link chips —
@@ -7434,31 +7431,42 @@ export function App() {
 
   async function reopenClosedTab() {
     const cur = ref.current;
-    if (cur.phase !== 'ready' || cur.setupReconfigure) return;
-    const last = cur.closedTabs.length > 0 ? cur.closedTabs[cur.closedTabs.length - 1]! : null;
-    if (last === null) {
+    if (
+      cur.phase !== 'ready' || cur.setupReconfigure || cur.pendingSessionId !== null ||
+      cur.resyncing || cur.workspaceBusy || isUpdateInFlight(cur.update.phase) ||
+      reopeningTabRef.current !== null
+    ) return;
+    const last = cur.closedTabs.at(-1);
+    if (!last) {
       pushToast('info', 'No closed tabs.');
       return;
     }
-    update((s) => ({ ...s, closedTabs: s.closedTabs.slice(0, -1) }));
-    const reopened = reopenTabModel(
-      cur.preferences.openTabs,
-      cur.preferences.activeTabId,
-      last,
-      tabAutoOptions(cur),
-    );
-    updatePreferences({ openTabs: reopened.tabs, activeTabId: reopened.activeTabId });
-    if (reopened.restored === null) return;
-    if (last.sessionId === cur.board.activeSessionId) {
-      update((s) => ({ ...s, view: 'workbench' }));
+    if (cur.pendingDelete?.hiddenIds.includes(last.sessionId)) {
+      pushToast('info', 'Session deleted.');
       return;
     }
-    // Restore is already in the strip; switch to the session then keep the
-    // restored tab selected even if another tab points at the same session.
-    updatePreferences({ activeTabId: cur.preferences.activeTabId });
-    await handleSelectSession(last.sessionId, {});
-    if (ref.current.board.activeSessionId === last.sessionId && reopened.restored !== null) {
-      updatePreferences({ activeTabId: reopened.restored.id });
+    // A failed reopen must not consume the history item or evict a live tab.
+    // Open through the global route, including for sessions moved since close.
+    reopeningTabRef.current = last;
+    try {
+      if (last.sessionId !== cur.board.activeSessionId) await handleOpenSession(last.sessionId);
+      const after = ref.current;
+      if (after.board.activeSessionId !== last.sessionId || !after.closedTabs.includes(last)) return;
+      const reopened = reopenTabModel(
+        after.preferences.openTabs,
+        after.preferences.activeTabId,
+        last,
+        tabAutoOptions(after),
+      );
+      if (reopened.restored === null) return;
+      updatePreferences({ openTabs: reopened.tabs, activeTabId: reopened.activeTabId });
+      update((s) => ({
+        ...s,
+        closedTabs: s.closedTabs.filter((tab) => tab !== last),
+        view: 'workbench',
+      }));
+    } finally {
+      reopeningTabRef.current = null;
     }
   }
 
@@ -10537,6 +10545,8 @@ export function App() {
     if (cur.view !== 'workbench') return;
     const prefs = cur.preferences;
     const activeSessionId = cur.board.activeSessionId;
+    // Reopen restores its own record, including the original duplicate tab ID.
+    if (reopeningTabRef.current?.sessionId === activeSessionId) return;
     if (activeSessionId === null) {
       if (prefs.activeTabId !== null) updatePreferences({ activeTabId: null });
       return;
@@ -10659,6 +10669,9 @@ export function App() {
   // T23: queued follow-ups for the active session (the `new` bucket before any
   // session exists). The strip renders only while non-empty.
   const workerParent = workerParentId(board);
+  const onEnableEditing = useCallback(() => {
+    void handleEnableEditing(board.activeSessionId, board.workspacePath);
+  }, [board.activeSessionId, board.workspacePath]);
   const activeQueue = queueForSession(queues, board.activeSessionId);
   const queueLocked = state.resyncing || state.pendingSessionId !== null;
   // T36: a rewind is refused while a turn is running or cancelling, while a
@@ -11116,6 +11129,7 @@ export function App() {
     state.phase === 'ready' &&
     !board.busy &&
     !state.resyncing &&
+    !state.enablingEditing &&
     permissionRequest === null &&
     hasSendablePrompt(state.draft, state.pendingAttachments.length);
   const totalTokens = telemetry.inputTokens + telemetry.outputTokens;
@@ -12202,7 +12216,9 @@ export function App() {
               agent={board.agent}
               onAgent={onAgentStable}
               agentPending={state.switchingAgent}
-              modePending={state.legacyModePending}
+              modePending={state.enablingEditing}
+              onEnableEditing={showEnableEditing(board) ? onEnableEditing : undefined}
+              enableEditingDisabled={!canEnableEditing(state)}
               cycleAgentHint={shortcuts.cycleAgent}
               accessMode={activeAccessMode}
               onAccessMode={onAccessModeStable}

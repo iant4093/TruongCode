@@ -280,8 +280,17 @@ pub async fn skip_secret_request(
 pub async fn switch_mode(
     state: State<'_, Arc<AppRuntime>>,
     mode: AgentMode,
+    expected_session_id: Option<uuid::Uuid>,
+    expected_draft_workspace: Option<String>,
 ) -> Result<AgentMode, String> {
-    state.inner().switch_mode(mode).await
+    state
+        .inner()
+        .switch_mode_for_session(
+            mode,
+            expected_session_id,
+            expected_draft_workspace.as_deref(),
+        )
+        .await
 }
 
 /// Sessions for the active workspace, newest first.
@@ -1206,8 +1215,10 @@ pub fn workspace_watch_status(state: State<'_, Arc<AppRuntime>>) -> WorkspaceWat
 /// T32: installed editors for the Open in editor menu (`system` is always
 /// available; VS Code / Cursor / Zed / Sublime Text only when detected).
 #[tauri::command]
-pub fn open_in_editors() -> Vec<OpenInEditor> {
-    crate::open_in::list_open_in_editors()
+pub async fn open_in_editors(
+    state: State<'_, Arc<AppRuntime>>,
+) -> Result<Vec<OpenInEditor>, String> {
+    state.inner().open_in_editors().await
 }
 
 /// T32: reveal a workspace-relative file/folder (or the workspace root when

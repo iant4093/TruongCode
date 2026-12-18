@@ -771,13 +771,11 @@ async fn background_kill_output_is_redacted() {
             )
             .await
             .expect("bash_output");
-        if tail.content.contains("kill-prefix") {
-            assert!(
-                tail.content.contains("kill-prefix ***"),
-                "tail:\n{}",
-                tail.content
-            );
-            assert!(!tail.content.contains(secret));
+        // The prefix and redaction may arrive in different pipe reads.
+        // No intermediate frame may reveal even part of the secret.
+        assert!(!tail.content.contains(secret));
+        assert!(!tail.content.contains("t107-kill"));
+        if tail.content.contains("kill-prefix ***") {
             break;
         }
         assert!(

@@ -888,8 +888,35 @@ impl Drop for TemporaryJunction {
 
 #[cfg(windows)]
 impl TemporaryJunction {
+    // Some Git for Windows builds expand a junction while normalizing paths.
+    // Prefer the volume's existing DOS names in the target if available.
+    // GetShortPathNameW never creates a mapping or changes the filesystem.
+    fn target_name(canonical: &Path, local: &Path) -> Vec<u16> {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+        let mut input: Vec<u16> = canonical.as_os_str().encode_wide().collect();
+        input.push(0);
+        // Room for the verbatim prefix and a conventional drive path.
+        let mut buffer = [0u16; 264];
+        // SAFETY: input is NUL-terminated and the output capacity is given
+        // in WCHARs. A larger required size is treated as unavailable.
+        let len =
+            unsafe { GetShortPathNameW(input.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) }
+                as usize;
+        if len > 0 && len < buffer.len() {
+            let candidate = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len]));
+            if std::fs::canonicalize(&candidate).as_deref().ok() == Some(canonical) {
+                return strip_verbatim_prefix(&candidate)
+                    .as_os_str()
+                    .encode_wide()
+                    .collect();
+            }
+        }
+        local.as_os_str().encode_wide().collect()
+    }
+
     fn create(target: &Path) -> std::io::Result<Self> {
-        use std::os::windows::ffi::OsStrExt;
         use std::os::windows::fs::OpenOptionsExt;
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Storage::FileSystem::{
@@ -903,7 +930,7 @@ impl TemporaryJunction {
         {
             return Err(std::io::Error::other("junctions require a local drive"));
         }
-        let data = mount_point_buffer(&local.as_os_str().encode_wide().collect::<Vec<_>>())?;
+        let data = mount_point_buffer(&Self::target_name(&canonical, &local))?;
         // Create a new directory atomically. Transfer cleanup to the
         // non-recursive guard before turning it into a reparse point.
         let temporary = std::fs::canonicalize(std::env::temp_dir())?;
@@ -1046,9 +1073,13 @@ pub(crate) fn git_command(git_dir: &Path, work_tree: Option<&Path>) -> Command {
     }
     command.env("GIT_CONFIG_NOSYSTEM", "1");
     command.env("GIT_CONFIG_GLOBAL", null_device());
-    if let Some(work_tree) = work_tree {
+    if work_tree.is_some() {
         command.env("GIT_DIR", git_dir);
-        command.env("GIT_WORK_TREE", work_tree);
+        // git_process already selected this directory with -C (Windows) or
+        // current_dir (Unix). An absolute GIT_WORK_TREE makes Git walk each
+        // component again, dereferencing a short Windows junction before
+        // core.longpaths can take effect. "." keeps Git at the selected root.
+        command.env("GIT_WORK_TREE", ".");
     }
     command
 }
@@ -1482,6 +1513,45 @@ mod platform_tests {
         assert_eq!(std::fs::read(&target).unwrap(), b"before\n");
     }
 
+    #[tokio::test]
+    async fn deep_git_incremental_capture_keeps_ignores_and_only_restores_recorded_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("nested folder/".repeat(21));
+        std::fs::create_dir_all(workspace.join("src")).unwrap();
+        let target = workspace.join("src/file.txt");
+        let sibling = workspace.join("sibling.txt");
+        std::fs::write(workspace.join("src/.gitignore"), "ignored.txt\n").unwrap();
+        std::fs::write(workspace.join("src/ignored.txt"), "ignored").unwrap();
+        std::fs::write(&target, "before").unwrap();
+        std::fs::write(&sibling, "original").unwrap();
+        let manager = GitSnapshotManager::new(
+            workspace,
+            temp.path().join("state"),
+            temp.path().join("snapshots.db"),
+        )
+        .unwrap();
+        let session = Uuid::new_v4();
+        let first = manager
+            .snapshot_ephemeral(session, Uuid::new_v4(), std::slice::from_ref(&target))
+            .await
+            .unwrap();
+        let tree = manager.inner.list_tree(&first.git_tree_oid).unwrap();
+        assert!(tree.contains_key(b"sibling.txt".as_slice()));
+        assert!(!tree.contains_key(b"src/ignored.txt".as_slice()));
+        std::fs::write(&sibling, "later").unwrap();
+        std::fs::remove_file(&target).unwrap();
+        let deleted = manager
+            .snapshot_ephemeral(session, Uuid::new_v4(), std::slice::from_ref(&target))
+            .await
+            .unwrap();
+        assert_eq!(deleted.files, ["src/file.txt"]);
+        manager.restore(first.id).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "before");
+        manager.restore(deleted.id).await.unwrap();
+        assert!(!target.exists());
+        assert_eq!(std::fs::read_to_string(sibling).unwrap(), "later");
+    }
+
     #[test]
     fn windows_snapshot_paths_never_alias_metadata_or_streams() {
         for path in [
@@ -1502,6 +1572,10 @@ mod platform_tests {
     fn snapshot_git_drops_inherited_repository_overrides() {
         let cmd = git_command(Path::new("state"), Some(Path::new("workspace")));
         let env: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+        assert_eq!(
+            env.get(std::ffi::OsStr::new("GIT_WORK_TREE")),
+            Some(&Some(std::ffi::OsStr::new(".")))
+        );
         for name in [
             "GIT_INDEX_FILE",
             "GIT_COMMON_DIR",

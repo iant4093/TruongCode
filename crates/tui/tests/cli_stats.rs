@@ -151,6 +151,16 @@ fn stats_scope_includes_worker_usage_without_any_transcript_or_arguments() {
     assert_eq!(stats["models"][1]["model_id"], "other");
     assert!(!stats.to_string().contains("private-"));
     assert!(!stats.to_string().contains("another-project"));
+    assert_eq!(
+        lab.json(&["--project", ".", "--year", "2000"]),
+        lab.json(&["--year", "2000"])
+    );
+    let another = lab.paths.workspace_root.join("another project");
+    std::fs::create_dir(&another).unwrap();
+    let other = lab.json(&["--project", "another project", "--days", "2"]);
+    assert_eq!(other["scope"], "selected workspace");
+    assert_eq!(other["usage"]["steps"], 0);
+    assert!(!other.to_string().contains("another project"));
     let all = lab.json(&["--all-projects", "--days", "2"]);
     assert_eq!(all["sessions"], 2);
     assert_eq!(all["usage"]["steps"], 4);
@@ -184,6 +194,8 @@ fn stats_missing_database_stays_missing_and_bad_ranges_fail_cleanly() {
     for args in [
         &["--all", "--days", "3"][..],
         &["--days", "0"],
+        &["--project", ".", "--all-projects"],
+        &["--project", "missing-directory"],
         &["--year", "2000", "--all"],
         &["--limit", "0"],
     ] {

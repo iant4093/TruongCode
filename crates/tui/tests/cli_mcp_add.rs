@@ -248,3 +248,91 @@ fn refuses_config_file_and_directory_symlinks() {
     assert_eq!(fs::read_to_string(victim).unwrap(), "# untouched");
     assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
 }
+
+#[test]
+fn ambiguous_global_executables_are_rejected_even_when_the_file_exists() {
+    let lab = Lab::new();
+    let bin = lab.paths.workspace_root.join("tools");
+    fs::create_dir(&bin).unwrap();
+    fs::write(bin.join("server"), "secret").unwrap();
+    for command in [
+        ".",
+        "..",
+        "./tools/server",
+        "tools/server",
+        "../server",
+        r".\tools\server.exe",
+        r"tools\server.cmd",
+        r"C:server.exe",
+        r"\server.exe",
+    ] {
+        lab.invoke(&["test", "--global", "--", command], false);
+        assert!(!lab.paths.global_config.exists(), "{command}");
+    }
+}
+
+#[test]
+fn interpreter_arguments_stay_in_the_registration_directory_across_projects() {
+    let lab = Lab::new();
+    let registration = &lab.paths.workspace_root;
+    let other = lab.root.path().join("unrelated project");
+    fs::create_dir(&other).unwrap();
+    fs::write(registration.join("server.js"), "first").unwrap();
+    fs::write(other.join("server.js"), "second").unwrap();
+    fs::write(&lab.paths.project_config, "secret malformed [").unwrap();
+    lab.invoke(
+        &["script", "--global", "--", "node", "./server.js", "--stdio"],
+        true,
+    );
+    let executable = registration.join("trusted executable");
+    lab.invoke(
+        &[
+            "absolute",
+            "--global",
+            "--",
+            executable.to_str().unwrap(),
+            "--config=local.toml",
+        ],
+        true,
+    );
+    lab.invoke(&["bare", "--global", "--", "installed-server"], true);
+    lab.invoke(
+        &["remote", "--global", "--url", "https://example.invalid/mcp"],
+        true,
+    );
+
+    let paths = ConfigPaths::from_roots(
+        lab.root.path().join("cfg"),
+        lab.root.path().join("data"),
+        other,
+    );
+    let loaded = load_config(&paths).unwrap();
+    let script = &loaded.mcp_servers["script"];
+    assert_eq!(script.command.as_deref(), Some("node"));
+    assert_eq!(script.args, ["./server.js", "--stdio"]);
+    let cwd = std::path::Path::new(script.cwd.as_deref().unwrap());
+    assert!(cwd.is_absolute());
+    assert_eq!(
+        cwd.canonicalize().unwrap(),
+        registration.canonicalize().unwrap()
+    );
+    assert_eq!(
+        fs::read_to_string(cwd.join(&script.args[0])).unwrap(),
+        "first"
+    );
+    assert_eq!(
+        loaded.mcp_servers["absolute"].command.as_deref(),
+        executable.to_str()
+    );
+    assert_eq!(loaded.mcp_servers["absolute"].cwd, script.cwd);
+    assert_eq!(
+        loaded.mcp_servers["bare"].command.as_deref(),
+        Some("installed-server")
+    );
+    assert!(loaded.mcp_servers["bare"].cwd.is_none());
+    assert!(loaded.mcp_servers["remote"].cwd.is_none());
+    assert_eq!(
+        fs::read_to_string(&lab.paths.project_config).unwrap(),
+        "secret malformed ["
+    );
+}

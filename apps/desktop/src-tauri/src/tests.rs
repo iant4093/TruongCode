@@ -213,7 +213,10 @@ pub(crate) fn test_powershell(script: &str) -> String {
 fn delayed_shell(ms: u64, marker: Option<&str>) -> String {
     #[cfg(windows)]
     {
-        let mut script = format!("Start-Sleep -Milliseconds {ms}");
+        // Loading Start-Sleep can emit a first-use CLIXML progress record on
+        // stderr. Keep the real process and delay, with only the marker in its log.
+        let mut script =
+            format!("$ProgressPreference='SilentlyContinue'; [Threading.Thread]::Sleep({ms})");
         if let Some(marker) = marker {
             script.push_str(&format!("; [Console]::Write('{marker}'+[char]10)"));
         }
@@ -736,7 +739,7 @@ impl WorkspaceFixture {
     }
 
     /// T67 OAuth tests: the injected config/data paths (data_dir holds
-    /// `mcp-oauth.json` when `XDG_DATA_HOME` points at its parent).
+    /// `mcp-oauth.json` when the platform data root points at its parent).
     pub(crate) fn paths(&self) -> &ConfigPaths {
         &self.paths
     }
@@ -2612,6 +2615,76 @@ async fn cancel_turn_interrupts_the_active_turn_and_the_next_prompt_still_runs()
 // ---------------------------------------------------------------------------
 // Modes, sessions, models and workspace switching
 // ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn enable_editing_only_upgrades_the_expected_idle_plan() {
+    let (turn, release) = ScriptedTurn::gated(text_turn("reviewed"));
+    let provider = MockProvider::start(vec![turn]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, sink) = start_runtime(&fixture).await;
+    runtime.switch_mode(AgentMode::Plan).await.unwrap();
+    let first = runtime.new_session().await.unwrap().session.id;
+    let second = runtime.new_session().await.unwrap().session.id;
+    assert!(runtime
+        .switch_mode_for_session(AgentMode::Build, Some(first), None)
+        .await
+        .is_err());
+    assert_eq!(runtime.bootstrap().await.unwrap().mode, AgentMode::Plan);
+
+    runtime.send_prompt("review").await.unwrap();
+    assert!(runtime
+        .switch_mode_for_session(AgentMode::Build, Some(second), None)
+        .await
+        .unwrap_err()
+        .contains("running turn"));
+    release.send(()).unwrap();
+    wait_for_turn_finished(&sink, second, EVENT_TIMEOUT).await;
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    assert_eq!(
+        runtime
+            .switch_mode_for_session(AgentMode::Build, Some(second), None)
+            .await
+            .unwrap(),
+        AgentMode::Build
+    );
+    let sessions = runtime.list_sessions().await.unwrap();
+    assert_eq!(
+        sessions.iter().find(|s| s.id == first).unwrap().mode,
+        AgentMode::Plan
+    );
+    assert_eq!(
+        sessions.iter().find(|s| s.id == second).unwrap().mode,
+        AgentMode::Build
+    );
+    runtime.switch_mode(AgentMode::Explore).await.unwrap();
+    assert!(runtime
+        .switch_mode_for_session(AgentMode::Build, Some(second), None)
+        .await
+        .is_err());
+    assert_eq!(runtime.bootstrap().await.unwrap().mode, AgentMode::Explore);
+    let draft = runtime.begin_new_thread().await.unwrap();
+    assert_eq!(draft.mode, AgentMode::Explore);
+    assert!(runtime
+        .switch_mode_for_session(AgentMode::Build, None, Some("other workspace"))
+        .await
+        .is_err());
+    assert_eq!(
+        runtime
+            .switch_mode_for_session(AgentMode::Build, None, Some(&draft.workspace_path))
+            .await
+            .unwrap(),
+        AgentMode::Build
+    );
+    assert!(runtime.bootstrap().await.unwrap().session.is_none());
+    let loaded = runtime.load_session(&second.to_string()).await.unwrap();
+    assert_eq!(loaded.mode, AgentMode::Explore);
+    assert!(runtime
+        .switch_mode_for_session(AgentMode::Build, None, Some(&draft.workspace_path))
+        .await
+        .is_err());
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn switch_mode_persists_through_the_runner_and_applies_to_new_sessions() {
@@ -9626,6 +9699,12 @@ async fn tauri_ipc_commands_and_agent_event_channel_work_end_to_end() {
     let mode =
         invoke_ipc(&webview, "switch_mode", json!({"mode": "plan"})).expect("switch_mode IPC ok");
     assert_eq!(mode, json!("plan"));
+    invoke_ipc(
+        &webview,
+        "switch_mode",
+        json!({"mode": "build", "expectedSessionId": Uuid::new_v4()}),
+    )
+    .expect_err("stale Enable editing must leave the displayed Plan session alone");
     let listed = invoke_ipc(&webview, "list_sessions", json!({})).expect("list_sessions IPC ok");
     assert_eq!(listed[0]["mode"], "plan");
 
@@ -17107,8 +17186,10 @@ enabled = false
     );
 
     // Path errors are clean and never fall back to any discovery.
+    let absent = fixture._root.path().join("absent-opencode.json");
+    assert!(absent.is_absolute() && !absent.exists());
     let missing = runtime
-        .preview_opencode_mcp_import("/nonexistent/opencode.json")
+        .preview_opencode_mcp_import(absent.to_str().expect("absolute fixture path"))
         .await
         .expect_err("missing preview");
     assert!(missing.contains("no longer exists"), "{missing}");
@@ -17787,10 +17868,12 @@ enabled = false
             .contains("can't be imported"),
         "{non_importable}"
     );
+    let absent = fixture._root.path().join("absent-opencode.json");
+    assert!(absent.is_absolute() && !absent.exists());
     let missing = invoke_ipc(
         &webview,
         "preview_opencode_mcp_import",
-        json!({ "path": "/nonexistent/opencode.json" }),
+        json!({ "path": absent }),
     )
     .expect_err("missing path IPC");
     assert!(
@@ -18250,9 +18333,14 @@ async fn worktrees_ipc_commands_round_trip_and_return_clean_errors() {
     assert_eq!(listed["worktrees"][0]["locked"], false);
     assert_eq!(listed["worktrees"][0]["prunable"], false);
     assert_eq!(listed["branches"], json!(["main"]));
-    assert!(listed["worktrees_dir"]
+    let dir = listed["worktrees_dir"]
         .as_str()
-        .is_some_and(|dir| dir.starts_with('/')));
+        .expect("worktrees directory");
+    assert!(
+        Path::new(dir).is_absolute(),
+        "absolute worktree directory: {dir}"
+    );
+    assert_eq!(dir, opencode_core::normalize_path(Path::new(dir)));
     assert!(
         listed["worktrees"][0].get("workspace_path").is_none(),
         "worktree DTO must not leak internal session fields"
@@ -26770,7 +26858,8 @@ async fn custom_command_ipc_save_delete_and_composer_menu_refresh_wire() {
         path.ends_with("/.opencode/commands/review2.md"),
         "normalized path: {path}"
     );
-    assert!(path.starts_with('/'), "absolute normalized path: {path}");
+    assert!(Path::new(path).is_absolute(), "absolute path: {path}");
+    assert_eq!(path, opencode_core::normalize_path(Path::new(path)));
     assert!(
         std::path::Path::new(path).is_file(),
         "saved file exists at {path}"
@@ -29676,15 +29765,22 @@ async fn background_shell_completion_auto_resumes_idle_session_with_notice_and_f
         auto_request.contains("exit_code=") && auto_request.contains("exited"),
         "the notice carries status and exit code: {auto_request}"
     );
-    let log_path_text = auto_request
-        .find("Full log: /")
-        .and_then(|start| auto_request.get(start + "Full log: ".len()..))
-        .and_then(|rest| rest.split('\\').next())
-        .map(|path| path.trim().to_owned())
-        .unwrap_or_default();
-    assert!(
-        log_path_text.contains("background-shells"),
-        "the notice names the full log path: {auto_request}"
+    // Parse the completion notice itself. The system prompt and the earlier
+    // tool result also contain "Full log:" and must not satisfy this check.
+    let request: Value = serde_json::from_str(auto_request).expect("auto turn JSON");
+    let notice = request["messages"]
+        .as_array()
+        .and_then(|messages| messages.last())
+        .expect("completion message");
+    assert_eq!(notice["role"], "user");
+    let notice_text = notice["content"][0]["text"].as_str().expect("notice text");
+    assert!(notice_text.starts_with("<background-result"));
+    let log_path_text =
+        t90_line_value(notice_text, "Full log: ").expect("full log path in the completion notice");
+    assert!(Path::new(&log_path_text).is_absolute(), "{log_path_text}");
+    assert_eq!(
+        log_path_text,
+        opencode_core::normalize_path(Path::new(&log_path_text))
     );
 
     // Event stream: synthetic notice (SteerInjected), then the normal turn end.
@@ -29768,6 +29864,7 @@ async fn background_shell_completion_auto_resumes_idle_session_with_notice_and_f
     let shell_id = t90_shell_id_in_output(&spawn_output).expect("shell id");
     let expected_path =
         t90_log_session_dir(&fixture, accepted.session_id).join(format!("{shell_id}.log"));
+    assert_eq!(log_path_text, log_path);
     assert_eq!(log_path, opencode_core::normalize_path(&expected_path));
     assert_eq!(
         std::fs::read_to_string(&expected_path).expect("read full log"),

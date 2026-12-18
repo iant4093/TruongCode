@@ -198,7 +198,7 @@ pub fn build_report(workspace_root: &Path, paths: &ConfigPaths) -> DoctorReport 
     let db_path = database_path(paths);
     let mut report = DoctorReport {
         ok: true,
-        version: env!("CARGO_PKG_VERSION").to_owned(),
+        version: super::CLI_VERSION.to_owned(),
         workspace_root: workspace_key.clone(),
         workspace_key,
         paths: DoctorPaths {

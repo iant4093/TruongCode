@@ -268,6 +268,27 @@ async fn auth_list_reports_presence_source_and_aliases_without_printing_keys() {
     // --- Nothing stored, nothing in env: every provider is unusable. --------
     let empty = env.run_cli(&["auth", "list", "--json"], None, &[]).await;
     assert_exit(&empty, 0, "auth list --json (empty)");
+    let formatted = env
+        .run_cli(&["auth", "list", "--format", "json"], None, &[])
+        .await;
+    assert_exit(&formatted, 0, "auth list --format json");
+    assert_eq!(formatted.stdout, empty.stdout);
+    let table = env
+        .run_cli(&["auth", "list", "--format", "default"], None, &[])
+        .await;
+    assert_exit(&table, 0, "auth list --format default");
+    assert_eq!(
+        table.stdout,
+        env.run_cli(&["auth", "list"], None, &[]).await.stdout
+    );
+    let mixed = env
+        .run_cli(
+            &["auth", "list", "--format", "default", "--json"],
+            None,
+            &[],
+        )
+        .await;
+    assert_exit(&mixed, 2, "auth list with conflicting formats");
     let payload: Value = serde_json::from_str(stdout_of(&empty).trim()).expect("auth list JSON");
     assert_eq!(
         payload["auth_path"],

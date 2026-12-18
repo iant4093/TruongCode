@@ -79,7 +79,7 @@ if (!env.TAURI_SIGNING_PRIVATE_KEY && !env.TAURI_SIGNING_PRIVATE_KEY_PATH) {
   const keyFile = join(homedir(), '.tauri', `${APP_SLUG}.key`);
   if (!existsSync(keyFile)) {
     console.error(
-      `[release] No signing key. Run: npx tauri signer generate -w ~/.tauri/${APP_SLUG}.key`,
+      `[release] Supply the private key matching plugins.updater.pubkey through TAURI_SIGNING_PRIVATE_KEY, TAURI_SIGNING_PRIVATE_KEY_PATH or ~/.tauri/${APP_SLUG}.key. For a separate test build, pass --config with the matching test public key and its own updater endpoint.`,
     );
     process.exit(1);
   }

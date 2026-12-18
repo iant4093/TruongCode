@@ -2157,6 +2157,12 @@ html[data-reduce-motion='true'] .tool-result-image-loading {
   font-size: 11.5px;
 }
 
+.composer-toolbar .composer-enable-editing {
+  min-height: 26px;
+  padding: 3px 8px;
+  font-size: 11.5px;
+}
+
 .composer-actions {
   flex: none;
   display: flex;

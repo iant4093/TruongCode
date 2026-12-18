@@ -182,6 +182,8 @@ function ComposerImpl({
   onAgent = () => {},
   agentPending = false,
   modePending = false,
+  onEnableEditing,
+  enableEditingDisabled = false,
   cycleAgentHint = '',
   accessMode,
   onAccessMode,
@@ -244,7 +246,7 @@ function ComposerImpl({
   /** T56: status text shown in the footer while locked. */
   lockedStatus?: string;
   focusSignal: number;
-  /** Legacy runtime mode; only `explore` (read-only subagent) changes the UI. */
+  /** The saved runtime mode, independent of the per-chat access preference. */
   mode: AgentMode;
   /** T60: effective access mode of the displayed chat (Ask / Accept edits / Accept all). */
   accessMode: AccessMode;
@@ -317,8 +319,10 @@ function ComposerImpl({
   onAgent?: (agentId: string) => void;
   /** T65: true while `set_agent` is in flight (disables the picker). */
   agentPending?: boolean;
-  /** T65: true while a legacy mode transition is in flight (disables the picker). */
+  /** True while enabling edits in this Plan session. */
   modePending?: boolean;
+  onEnableEditing?: () => void;
+  enableEditingDisabled?: boolean;
   /** T65: effective `⌘.` hint for the tooltip ('' when unbound). */
   cycleAgentHint?: string;
   onCommand: (command: ComposerCommand) => void;
@@ -1836,13 +1840,29 @@ function ComposerImpl({
                 )}
               </div>
             )}
-            {mode === 'explore' && (
+            {mode !== 'build' && (
               <span
                 className="composer-readonly-note"
-                title="Subagent sessions run read-only in Explore mode"
+                title={mode === 'plan' ? 'Plan sessions run read-only' : 'Subagent sessions run read-only in Explore mode'}
               >
-                Read-only
+                {mode === 'plan' ? 'Plan · Read-only' : 'Read-only'}
               </span>
+            )}
+            {mode !== 'build' && onEnableEditing && (
+              <button
+                type="button"
+                className="button button-quiet composer-enable-editing"
+                disabled={
+                  enableEditingDisabled || busy || cancelling || locked || modePending ||
+                  agentPending || modelBusy || modelPickerOpen || reasoningPending || queuedCount > 0
+                }
+                onClick={onEnableEditing}
+                title={queuedCount > 0
+                  ? 'Finish or remove queued prompts before enabling editing'
+                  : 'Allow editing in this chat with the current access settings'}
+              >
+                {modePending ? 'Enabling…' : 'Enable editing'}
+              </button>
             )}
             <button
               type="button"

@@ -241,17 +241,11 @@ pub fn changes_for_event(workspace_root: &Path, event: &Event) -> Vec<WorkspaceF
         EventKind::Remove(_) => {
             simple_changes(workspace_root, &event.paths, WorkspaceChangeKind::Removed)
         }
-        EventKind::Modify(ModifyKind::Data(_)) => {
-            simple_changes(workspace_root, &event.paths, WorkspaceChangeKind::Changed)
-        }
-        // The watcher masks metadata events out; kept as `changed` for callers
-        // that construct events directly.
-        EventKind::Modify(ModifyKind::Metadata(_)) => {
-            simple_changes(workspace_root, &event.paths, WorkspaceChangeKind::Changed)
-        }
         EventKind::Modify(ModifyKind::Name(_)) => rename_changes(workspace_root, &event.paths),
-        EventKind::Modify(ModifyKind::Any | ModifyKind::Other) => {
-            simple_changes(workspace_root, &event.paths, WorkspaceChangeKind::Any)
+        // ReadDirectoryChangesW reports FILE_ACTION_MODIFIED as Modify(Any).
+        // Only the subtype is unknown. It is still a change to the named file.
+        EventKind::Modify(_) => {
+            simple_changes(workspace_root, &event.paths, WorkspaceChangeKind::Changed)
         }
         EventKind::Other | EventKind::Any => {
             simple_changes(workspace_root, &event.paths, WorkspaceChangeKind::Any)
@@ -826,6 +820,19 @@ mod tests {
             ),
         );
         assert_eq!(modified[0].kind, WorkspaceChangeKind::Changed);
+        let windows_modified = changes_for_event(
+            root,
+            &event(
+                EventKind::Modify(ModifyKind::Any),
+                &[Path::new("/work/project/src/a.ts")],
+            ),
+        );
+        assert_eq!(windows_modified, modified);
+        let unknown = changes_for_event(
+            root,
+            &event(EventKind::Any, &[Path::new("/work/project/src/a.ts")]),
+        );
+        assert_eq!(unknown, vec![change("src/a.ts", WorkspaceChangeKind::Any)]);
         let removed = changes_for_event(
             root,
             &event(

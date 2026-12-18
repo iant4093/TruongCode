@@ -4068,8 +4068,6 @@ mod tests {
         }
     }
 
-    /// Wait for the next ask-user form to be announced and presented, returning
-    /// a snapshot of its pending identity/questions (the modal stays active).
     async fn finish_local_command(host: &mut Host) -> String {
         let event = tokio::time::timeout(Duration::from_secs(10), host.bg_rx.recv())
             .await
@@ -4085,6 +4083,113 @@ mod tests {
             Some(TranscriptEntry::Notice { text, .. }) => text.clone(),
             other => panic!("missing local output: {other:?}"),
         }
+    }
+
+    async fn seed_shell_redo(host: &Host, fixture: &TuiFixture) -> PathBuf {
+        use opencode_core::snapshot::SnapshotManager;
+        let path = fixture.workspace.join("tracked.txt");
+        fixture.write_workspace_file("tracked.txt", "before");
+        host.runtime
+            .snapshot_manager
+            .snapshot(host.session_id, Uuid::new_v4(), std::slice::from_ref(&path))
+            .await
+            .unwrap();
+        fixture.write_workspace_file("tracked.txt", "after");
+        undo_last_snapshot(&host.runtime, host.session_id)
+            .await
+            .unwrap();
+        host.runner.config().file_tracker.record(&path, "before");
+        assert_shell_redo(host, &path, true);
+        path
+    }
+
+    fn assert_shell_redo(host: &Host, path: &Path, retained: bool) {
+        assert_eq!(
+            host.runtime.snapshot_history.redo_len(host.session_id),
+            usize::from(retained)
+        );
+        assert_eq!(
+            host.runner.config().file_tracker.get(path).is_some(),
+            retained
+        );
+    }
+
+    #[tokio::test]
+    async fn local_shell_keeps_redo_before_launch_but_clears_it_on_nonzero_exit() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_global_config("[permissions]\nbash = \"ask\"\n");
+        let mut host = test_host(&fixture).await;
+        let path = seed_shell_redo(&host, &fixture).await;
+        let command = "echo nope > forbidden.txt";
+        for decision in ['n', 'x'] {
+            submit_draft(&mut host, &format!("!{command}")).await;
+            answer_read_prompt(&mut host, command, decision).await;
+            if decision == 'x' {
+                // Cancel the turn while permission is still undecided.
+                host.execute_effect(Effect::CancelTurn).await;
+            }
+            let message = finish_local_command(&mut host).await;
+            assert!(
+                message.contains(if decision == 'n' {
+                    "denied"
+                } else {
+                    "cancelled"
+                }),
+                "{message}"
+            );
+            assert!(host.state.pending_permission.is_none());
+            assert_shell_redo(&host, &path, true);
+        }
+
+        // A failure after approval still precedes launch if env resolution
+        // fails. Corrupt only this test's isolated store while awaiting Ask.
+        submit_draft(&mut host, &format!("!{command}")).await;
+        answer_read_prompt(&mut host, command, 'x').await;
+        let store = fixture.paths.secrets_file();
+        std::fs::write(&store, "invalid JSON").unwrap();
+        host_key_plain(&mut host, KeyCode::Char('y')).await;
+        assert!(finish_local_command(&mut host)
+            .await
+            .contains("Could not run"));
+        assert_shell_redo(&host, &path, true);
+        assert!(!fixture.workspace.join("forbidden.txt").exists());
+        std::fs::remove_file(store).unwrap();
+
+        submit_draft(&mut host, "!exit 7").await;
+        answer_read_prompt(&mut host, "exit 7", 'y').await;
+        let output = finish_local_command(&mut host).await;
+        assert!(output.contains("Exit code: 7"), "{output}");
+        assert_shell_redo(&host, &path, false);
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn local_shell_clears_redo_at_launch_even_if_cancelled_while_running() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_global_config("[permissions]\nbash = \"allow\"\n");
+        let mut host = test_host(&fixture).await;
+        let path = seed_shell_redo(&host, &fixture).await;
+        #[cfg(unix)]
+        let command = "!echo ready > launched.txt; exec sleep 30";
+        #[cfg(windows)]
+        let command = "!echo ready > \"launched.txt\" & powershell.exe -NoProfile -NonInteractive -Command Start-Sleep -Seconds 30";
+        submit_draft(&mut host, command).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !fixture.workspace.join("launched.txt").is_file() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("child wrote a startup marker");
+        assert_shell_redo(&host, &path, false);
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        assert!(finish_local_command(&mut host).await.contains("cancelled"));
+        assert_shell_redo(&host, &path, false);
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
     }
 
     #[tokio::test]
@@ -4307,6 +4412,8 @@ mod tests {
         provider.shutdown();
     }
 
+    /// Wait for the next ask-user form to be announced and presented, returning
+    /// a snapshot of its pending identity/questions (the modal stays active).
     async fn next_question_modal(host: &mut Host) -> PendingQuestion {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         loop {

@@ -229,7 +229,13 @@ fn local_editor_path(path: &Path) -> bool {
 /// A portable installation may add only its bin directory to PATH. Find
 /// the known GUI executable beside that directory, never read or execute a
 /// batch file, and never use the process current directory for discovery.
-fn windows_editor(spec: &EditorSpec, probe: &Probe) -> Option<PathBuf> {
+fn windows_editor(spec: &EditorSpec, probe: &Probe, root: Option<&Path>) -> Option<PathBuf> {
+    // Keep looking after an unusable candidate. In particular a home-directory
+    // workspace can contain LOCALAPPDATA, but not a separate machine install.
+    let usable = |candidate: &Path| {
+        candidate.is_file()
+            && root.is_none_or(|root| verified_windows_program(candidate, root).is_ok())
+    };
     let gui = match spec.id {
         "vscode" => "Code.exe",
         "cursor" => "Cursor.exe",
@@ -244,7 +250,7 @@ fn windows_editor(spec: &EditorSpec, probe: &Probe) -> Option<PathBuf> {
     {
         for relative in spec.windows_apps {
             let candidate = dir.join(relative);
-            if candidate.is_file() {
+            if usable(&candidate) {
                 return Some(candidate);
             }
         }
@@ -258,16 +264,16 @@ fn windows_editor(spec: &EditorSpec, probe: &Probe) -> Option<PathBuf> {
             if let Some(sibling) = dir
                 .parent()
                 .map(|base| base.join(gui))
-                .filter(|p| p.is_file())
+                .filter(|p| usable(p))
             {
                 return Some(sibling);
             }
         }
-        if cli.is_file() {
+        if usable(&cli) {
             return Some(cli);
         }
         let native = dir.join(gui);
-        if native.is_file() {
+        if usable(&native) {
             return Some(native);
         }
     }
@@ -278,6 +284,14 @@ fn windows_editor(spec: &EditorSpec, probe: &Probe) -> Option<PathBuf> {
 /// default handler is always available and comes first, followed by the fixed
 /// editor order (VS Code, Cursor, Zed, Sublime Text).
 pub fn detect_editors(platform: Platform, probe: &Probe) -> Vec<DetectedEditor> {
+    detect_for_workspace(platform, probe, None)
+}
+
+fn detect_for_workspace(
+    platform: Platform,
+    probe: &Probe,
+    root: Option<&Path>,
+) -> Vec<DetectedEditor> {
     EDITOR_SPECS
         .iter()
         .map(|spec| {
@@ -306,7 +320,7 @@ pub fn detect_editors(platform: Platform, probe: &Probe) -> Vec<DetectedEditor> 
                 Platform::Linux => {
                     find_on_path(&probe.path_dirs, spec.cli).map(Launcher::Executable)
                 }
-                Platform::Windows => windows_editor(spec, probe).map(Launcher::Executable),
+                Platform::Windows => windows_editor(spec, probe, root).map(Launcher::Executable),
             };
             DetectedEditor {
                 id: spec.id,
@@ -319,9 +333,9 @@ pub fn detect_editors(platform: Platform, probe: &Probe) -> Vec<DetectedEditor> 
 }
 
 /// The public editor list for the current host (`open_in_editors` command).
-pub fn list_open_in_editors() -> Vec<OpenInEditor> {
+pub fn list_open_in_editors(root: &Path) -> Vec<OpenInEditor> {
     let platform = current_platform();
-    detect_editors(platform, &host_probe(platform))
+    detect_for_workspace(platform, &host_probe(platform), Some(root))
         .into_iter()
         .map(|editor| editor.info())
         .collect()
@@ -593,7 +607,6 @@ fn spawn_plan(plan: &LaunchPlan) -> Result<(), String> {
 /// Refuse a local code.exe planted in a project, including a PATH entry
 /// outside the project pointing into it through a junction. Canonical names
 /// must still identify the executable that was originally allowlisted.
-#[cfg(any(windows, test))]
 fn verified_windows_program(program: &Path, root: &Path) -> Result<PathBuf, String> {
     let rejected = || "Choose an installed application outside the workspace.".to_owned();
     if !local_editor_path(program)
@@ -738,7 +751,7 @@ pub fn open_in_editor(root: &Path, raw: Option<&str>, editor: Option<&str>) -> R
         return Err(unknown_editor_error());
     }
     let target = resolve_workspace_target(root, raw)?;
-    let detected = detect_editors(platform, &host_probe(platform));
+    let detected = detect_for_workspace(platform, &host_probe(platform), Some(root));
     let editor_id = requested.unwrap_or_else(|| default_editor_id(&detected));
     #[cfg(windows)]
     let target = windows_target(&target)?;
@@ -966,6 +979,48 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["system"]
         );
+    }
+
+    #[test]
+    fn windows_editor_choices_skip_workspace_programs_and_try_other_installations() {
+        let home = tempfile::tempdir().unwrap();
+        let programs = home.path().join("AppData/Local/Programs");
+        let machine = tempfile::tempdir().unwrap();
+        let portable = tempfile::tempdir().unwrap();
+        for base in [programs.as_path(), machine.path()] {
+            fs::create_dir_all(base.join("Microsoft VS Code")).unwrap();
+            fs::write(base.join("Microsoft VS Code/Code.exe"), "fake").unwrap();
+        }
+        fs::write(home.path().join("cursor.exe"), "untrusted").unwrap();
+        fs::write(home.path().join("zed.exe"), "untrusted").unwrap();
+        fs::write(portable.path().join("cursor.exe"), "fake").unwrap();
+        let probe = probe_with(
+            &[home.path(), portable.path()],
+            &[],
+            &[&programs, machine.path()],
+        );
+        let editors = detect_for_workspace(Platform::Windows, &probe, Some(home.path()));
+        let find = |id| editors.iter().find(|e| e.id == id).unwrap();
+        assert_eq!(
+            find("vscode").launcher,
+            Some(Launcher::Executable(
+                machine.path().join("Microsoft VS Code/Code.exe")
+            ))
+        );
+        assert_eq!(
+            find("cursor").launcher,
+            Some(Launcher::Executable(portable.path().join("cursor.exe")))
+        );
+        assert!(!find("zed").available);
+        assert_eq!(default_editor_id(&editors), "vscode");
+
+        let local_only = probe_with(&[home.path()], &[], &[&programs]);
+        let rejected = detect_for_workspace(Platform::Windows, &local_only, Some(home.path()));
+        assert_eq!(default_editor_id(&rejected), "system");
+        let project = home.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let outside = detect_for_workspace(Platform::Windows, &local_only, Some(&project));
+        assert_eq!(default_editor_id(&outside), "vscode");
     }
 
     #[test]

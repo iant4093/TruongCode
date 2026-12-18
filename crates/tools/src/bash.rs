@@ -60,6 +60,25 @@ use tokio_util::sync::CancellationToken;
 use crate::env_secrets::{redactor_for_values, EnvSecretProvider};
 use crate::path_guard::guard_workspace_path;
 
+tokio::task_local! {
+    static FOREGROUND_LAUNCH: Box<dyn Fn() + Send + Sync>;
+}
+
+/// Observe a foreground shell spawn through the normal tool registry and
+/// permission checks. The hook is scoped to this future, so concurrent
+/// commands cannot signal each other's observers. It runs synchronously
+/// before the first post-spawn await, including for short-lived children.
+pub async fn with_foreground_launch<F: std::future::Future>(
+    execute: F,
+    started: impl Fn() + Send + Sync + 'static,
+) -> F::Output {
+    FOREGROUND_LAUNCH.scope(Box::new(started), execute).await
+}
+
+fn foreground_started() {
+    let _ = FOREGROUND_LAUNCH.try_with(|started| started());
+}
+
 /// Default command timeout in milliseconds when `timeout_ms` is omitted.
 pub const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 
@@ -433,6 +452,7 @@ async fn run_raw_command(
     let mut child = builder.spawn().map_err(io_error)?;
     drop(builder); // Release our copies of the writers so the reader observes EOF.
     let job = child.raw_handle().and_then(ProcessTree::from_handle);
+    foreground_started();
     if job.is_none() && !matches!(child.try_wait(), Ok(Some(_))) {
         let _ = child.kill().await;
         return Err(ToolError::Io(
@@ -526,6 +546,7 @@ async fn run_command(
         ProcessTree::from_child(child.as_ref()),
         child.clone_killer(),
     );
+    foreground_started();
 
     // portable-pty 0.9.0 creates ConPTY with PSEUDOCONSOLE_INHERIT_CURSOR. The
     // console host then sends a Device Status Report cursor-position query

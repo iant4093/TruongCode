@@ -125,17 +125,21 @@ impl Host {
         let history = self.runtime.snapshot_history.clone();
         let snapshots = self.runtime.snapshot_manager.clone();
         tokio::spawn(async move {
+            let tracker = ctx.file_tracker.clone();
+            let execute = opencode_tools::bash::with_foreground_launch(
+                tool.execute(json!({"command": command}), &ctx),
+                move || {
+                    // A command can change files even if it later fails or is
+                    // cancelled. Approval and PTY allocation alone cannot.
+                    history.invalidate_redo(&snapshots, session);
+                    tracker.clear();
+                },
+            );
             let result = tokio::select! {
                 biased;
                 _ = ctx.cancel.cancelled() => Err(ToolError::Cancelled),
-                result = tool.execute(json!({"command": command}), &ctx) => result,
+                result = execute => result,
             };
-            // Even a nonzero exit or interrupted command can change files.
-            // A refused permission never invalidates a user's redo history.
-            if !matches!(result, Err(ToolError::PermissionDenied { .. })) {
-                history.invalidate_redo(&snapshots, session);
-                ctx.file_tracker.clear();
-            }
             let (kind, text) = format_result(result, &secrets);
             let _ = sender.send(Background::UserShell {
                 job_id,

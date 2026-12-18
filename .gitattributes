@@ -5,4 +5,6 @@
 *.jsonl text eol=lf
 *.sql text eol=lf
 *.nsh text eol=lf
+# Embedded JavaScript is served verbatim on every target.
+apps/desktop/src-tauri/src/*.js text eol=lf
 *.bmp binary

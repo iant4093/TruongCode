@@ -119,8 +119,8 @@ fn list_command(args: ListArgs) -> Result<i32, CliError> {
         }
     }
     let payload = SecretsListPayload {
-        store_path: store.path().display().to_string(),
-        workspace_path: format_utc_path(&workspace_root),
+        store_path: normalized_path(store.path()),
+        workspace_path: normalized_path(&workspace_root),
         global,
         project,
     };
@@ -228,7 +228,7 @@ fn remove_command(name: &str, global: bool, workspace: Option<&Path>) -> Result<
 }
 
 /// Normalized (`/`-separated) path string for the JSON payload.
-fn format_utc_path(path: &Path) -> String {
+fn normalized_path(path: &Path) -> String {
     opencode_core::normalize_path(path)
 }
 

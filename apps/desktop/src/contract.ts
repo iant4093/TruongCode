@@ -1269,9 +1269,12 @@ export function skipSecretRequest(secretRequestId: string): Promise<SecretReques
   return invoke<SecretRequestResolvedEvent>('skip_secret_request', { secretRequestId });
 }
 
-/** Switch the active/live mode (UI exposes build and plan). Returns the effective mode. */
-export function switchMode(mode: AgentMode): Promise<AgentMode> {
-  return invoke<AgentMode>('switch_mode', { mode });
+/** Bind the action to a specific saved chat or to the workspace's unpersisted draft. */
+export function enableEditing(sessionId: string | null, workspacePath: string): Promise<AgentMode> {
+  const target = sessionId === null
+    ? { expectedDraftWorkspace: workspacePath }
+    : { expectedSessionId: sessionId };
+  return invoke<AgentMode>('switch_mode', { mode: 'build', ...target });
 }
 
 /** Explicit archive overrides for local chats. Missing IDs use the desktop preference. */

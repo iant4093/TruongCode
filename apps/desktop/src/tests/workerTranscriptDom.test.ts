@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import type { AgentEvent, SessionDto, WorkspaceSnapshot } from '../contract';
 import { draftStorageKey, saveDrafts } from '../lib/drafts';
+import { PREFS_STORAGE_KEY } from '../lib/preferences';
 import { enqueuePrompt, loadQueueStore, queueForSession, saveQueueStore } from '../lib/followups';
 
 const bridge = vi.hoisted(() => ({
@@ -69,9 +70,13 @@ afterEach(() => {
   localStorage.clear();
 });
 
-async function mount(busy: boolean, emptyPlan = false) {
+async function mount(busy: boolean, emptyPlan = false, primaryMode?: SessionDto['mode'], draft = false) {
   let displayed: WorkspaceSnapshot = snapshot(worker, busy);
-  if (emptyPlan) {
+  if (primaryMode) {
+    const primary = { ...owner, mode: primaryMode };
+    displayed = { ...snapshot(primary, busy), mode: primaryMode, sessions: [worker, primary] };
+    if (draft) displayed = { ...displayed, session: null, messages: [] };
+  } else if (emptyPlan) {
     displayed = { ...displayed, session: { ...worker, mode: 'plan' }, mode: 'plan', messages: [] };
   }
   bridge.invoke.mockImplementation(async (command: string) => {
@@ -155,8 +160,120 @@ describe('Stored worker transcript in the desktop app', () => {
   it('leaves an empty Plan worker intact without offering a new thread', async () => {
     await mount(false, true);
     expect(container.querySelector('.worker-transcript')).not.toBeNull();
+    expect(container.querySelector('.composer-enable-editing')).toBeNull();
     expect(container.querySelector('.new-thread-stage, .composer-dock textarea')).toBeNull();
     expect(bridge.invoke.mock.calls.some(([command]) => command === 'switch_mode')).toBe(false);
     expectNoSubmissions();
+  });
+});
+
+describe('Opening stored primary sessions', () => {
+  const action = () => container.querySelector<HTMLButtonElement>('.composer-enable-editing');
+  const switches = () => bridge.invoke.mock.calls.filter(([command]) => command === 'switch_mode');
+
+  it('keeps Plan read-only until a deliberate edit request succeeds for that session', async () => {
+    await mount(false, false, 'plan');
+    expect(switches()).toEqual([]);
+    expect(container.querySelector('.composer-readonly-note')?.textContent).toBe('Plan · Read-only');
+    expect(action()?.textContent).toBe('Enable editing');
+    expect(action()?.disabled).toBe(false);
+    let resolve!: (mode: string) => void;
+    bridge.invoke.mockImplementationOnce(() => new Promise<string>((done) => { resolve = done; }));
+    await act(async () => action()?.click());
+    expect(switches()).toEqual([['switch_mode', { mode: 'build', expectedSessionId: owner.id }]]);
+    expect(action()?.disabled).toBe(true);
+    expect(action()?.textContent).toBe('Enabling…');
+    await act(async () => action()?.click());
+    expect(switches()).toHaveLength(1);
+    await act(async () => resolve('build'));
+    expect(action()).toBeNull();
+    expect(container.querySelector('.composer-readonly-note')).toBeNull();
+    expect(container.querySelector<HTMLTextAreaElement>('.composer-dock textarea')?.value)
+      .toBe('My parent draft');
+    expectNoSubmissions();
+  });
+
+  it('leaves a refused edit request read-only without automatic retries', async () => {
+    await mount(false, false, 'plan');
+    bridge.invoke.mockRejectedValueOnce('Finish the running turn before enabling editing.');
+    await act(async () => action()?.click());
+    expect(switches()).toHaveLength(1);
+    expect(container.querySelector('.composer-readonly-note')?.textContent).toContain('Read-only');
+    expect(action()?.disabled).toBe(false);
+  });
+
+  it('disables editing while a Plan turn is running', async () => {
+    await mount(true, false, 'plan');
+    expect(action()?.disabled).toBe(true);
+    await act(async () => action()?.click());
+    expect(switches()).toEqual([]);
+  });
+
+  it.each(['plan', 'explore'] as const)('keeps %s drafts read-only until explicitly enabled', async (mode) => {
+    await mount(false, false, mode, true);
+    expect(switches()).toEqual([]);
+    expect(container.querySelector('.composer-readonly-note')?.textContent).toContain('Read-only');
+    bridge.invoke.mockResolvedValueOnce('build');
+    await act(async () => action()?.click());
+    expect(switches()).toEqual([['switch_mode', { mode: 'build', expectedDraftWorkspace: '/work/demo' }]]);
+    expect(action()).toBeNull();
+    expectNoSubmissions();
+  });
+
+  it('never offers editing in stored Explore sessions', async () => {
+    await mount(false, false, 'explore');
+    expect(container.querySelector('.composer-readonly-note')?.textContent).toBe('Read-only');
+    expect(action()).toBeNull();
+    expect(switches()).toEqual([]);
+  });
+});
+
+describe('Reopening a closed worker transcript', () => {
+  async function closeWorker() {
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
+      openTabs: [{ id: 'worker-tab', sessionId: worker.id }, { id: 'parent-tab', sessionId: owner.id }],
+      activeTabId: 'parent-tab',
+    }));
+    await mount(false, false, 'build');
+    const tab = container.querySelector('[data-tab-id="worker-tab"]');
+    expect(tab).not.toBeNull();
+    await act(async () => {
+      tab?.dispatchEvent(new MouseEvent('auxclick', { bubbles: true, button: 1 }));
+    });
+    expect(container.querySelector('[data-tab-id="worker-tab"]')).toBeNull();
+  }
+
+  async function reopen() {
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 't', code: 'KeyT', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true,
+      }));
+    });
+  }
+
+  it('leaves the strip intact after a failed load, then retries the original tab', async () => {
+    await closeWorker();
+    const before = localStorage.getItem(PREFS_STORAGE_KEY);
+    bridge.invoke.mockRejectedValueOnce('workspace unavailable');
+    await reopen();
+    expect(bridge.invoke).toHaveBeenCalledWith('open_session_anywhere', { sessionId: worker.id });
+    expect(localStorage.getItem(PREFS_STORAGE_KEY)).toEqual(before);
+    expect(container.querySelector('[data-tab-id="worker-tab"]')).toBeNull();
+    bridge.invoke.mockResolvedValueOnce(snapshot(worker, false));
+    await reopen();
+    expect(container.querySelectorAll('[data-session-id="' + worker.id + '"][role="tab"]')).toHaveLength(1);
+    expect(container.querySelector('[data-tab-id="worker-tab"]')?.getAttribute('aria-selected')).toBe('true');
+    expect(container.querySelector('.worker-transcript')).not.toBeNull();
+    expectNoSubmissions();
+  });
+
+  it('forgets a transcript permanently deleted by another client', async () => {
+    await closeWorker();
+    bridge.invoke.mockRejectedValueOnce('session `' + worker.id + '` was not found');
+    await reopen();
+    await reopen();
+    expect(bridge.invoke.mock.calls.filter(([command]) => command === 'open_session_anywhere')).toHaveLength(1);
+    expect(container.querySelector('[data-tab-id="worker-tab"]')).toBeNull();
+    expect(container.querySelector('[data-tab-id="parent-tab"]')?.getAttribute('aria-selected')).toBe('true');
   });
 });

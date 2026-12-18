@@ -42,8 +42,8 @@ use opencode_integrations::config::{
 use opencode_storage::repository::{NewSession, SessionRecord, SqliteRepository};
 use opencode_storage::snapshots::GitSnapshotManager;
 use opencode_tui::cli::{
-    AuthArgs, AuthCommand, Cli, CliMode, Command as CliCommand, ListArgs, McpArgs, McpAuthArgs,
-    McpCommand, McpLogoutArgs, ModelsArgs, RunArgs, RunFormat, SessionsArgs, UndoArgs,
+    AuthArgs, AuthCommand, AuthListArgs, Cli, CliMode, Command as CliCommand, ListArgs, McpArgs,
+    McpAuthArgs, McpCommand, McpLogoutArgs, ModelsArgs, RunArgs, RunFormat, SessionsArgs, UndoArgs,
 };
 use opencode_tui::model_prompt::{optimize_system_prompt, META_ADDENDUM, MUSE_EMBER_ADDENDUM};
 use opencode_tui::runtime::{
@@ -707,7 +707,10 @@ fn clap_parses_every_subcommand_and_run_flags() {
     assert_eq!(
         auth_list.command,
         Some(CliCommand::Auth(AuthArgs {
-            command: AuthCommand::List(ListArgs { json: true })
+            command: AuthCommand::List(AuthListArgs {
+                json: true,
+                format: None
+            })
         }))
     );
     let auth_remove = Cli::try_parse_from(["opencode-rs", "auth", "remove", "anthropic"])

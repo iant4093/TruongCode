@@ -125,6 +125,7 @@ mod model;
 pub mod search;
 pub mod secrets;
 pub mod session;
+pub mod shell_completions;
 pub mod stats;
 mod stdin;
 pub mod transfer;
@@ -133,18 +134,31 @@ pub mod worktree;
 /// Binary name used by Clap help/version output.
 pub const BIN_NAME: &str = "opencode-rs";
 
+/// CI assigns the same version to the desktop and both standalone CLI archives.
+pub const CLI_VERSION: &str = match option_env!("TRUONGCODE_CLI_VERSION") {
+    Some(value) => value,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 /// Top-level Clap command. `command` is `None` for a bare `opencode-rs`
 /// invocation, which runs the default [`Command::Tui`].
 #[derive(Debug, Clone, PartialEq, Eq, Parser)]
 #[command(
     name = BIN_NAME,
-    version,
+    version = CLI_VERSION,
+    propagate_version = true,
     args_conflicts_with_subcommands = true,
     subcommand_precedence_over_arg = true,
     about = "Local AI coding agent: headless runner and terminal UI",
     long_about = "opencode-rs is a native local AI coding agent.\n\nRun a single prompt with `opencode-rs run \"<prompt>\"`, inspect sessions, review changes, undo/redo snapshots, export or import session JSON, inspect MCP servers, agents and commands, list models or store provider API keys. With no subcommand the interactive TUI is started."
 )]
 pub struct Cli {
+    /// Print shell completions and exit without opening a project.
+    #[arg(long, global = true, value_enum, value_name = "SHELL")]
+    pub completions: Option<shell_completions::Shell>,
+    /// Short alias for --version.
+    #[arg(short = 'v', global = true, action = clap::ArgAction::Version, hide = true)]
+    pub short_version: Option<bool>,
     /// Options for an implicit interactive launch.
     #[command(flatten)]
     pub interactive: InteractiveArgs,
@@ -525,6 +539,17 @@ pub struct ModelsArgs {
     pub json: bool,
 }
 
+/// Output selection for the credential inventory.
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct AuthListArgs {
+    /// Print JSON without any credential values.
+    #[arg(long, conflicts_with = "format")]
+    pub json: bool,
+    /// Choose a table or structured JSON.
+    #[arg(long, value_enum)]
+    pub format: Option<RunFormat>,
+}
+
 /// `opencode-rs auth <command>`.
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub struct AuthArgs {
@@ -542,7 +567,7 @@ pub enum AuthCommand {
         provider: String,
     },
     /// List catalog providers and key presence/source (never prints key values).
-    List(ListArgs),
+    List(AuthListArgs),
     /// Remove a stored provider API key from `auth.toml` (environment keys are untouched).
     Remove {
         /// Provider id from the model catalog (for example `anthropic`).
@@ -657,6 +682,16 @@ pub enum CliError {
 
 /// Run the parsed CLI, printing errors to stderr, and return the process exit code.
 pub async fn run(cli: Cli) -> i32 {
+    if let Some(shell) = cli.completions {
+        return match shell_completions::generate(shell, &mut io::stdout().lock()) {
+            Ok(()) => EXIT_SUCCESS,
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => EXIT_SUCCESS,
+            Err(error) => {
+                eprintln!("Could not print completions: {error}");
+                EXIT_ERROR
+            }
+        };
+    }
     init_logging();
     let command = cli.command.unwrap_or(Command::Tui(cli.interactive));
     match dispatch(command).await {
@@ -2451,7 +2486,12 @@ async fn doctor_command(args: DoctorArgs) -> Result<i32, CliError> {
 async fn auth_command(args: AuthArgs) -> Result<i32, CliError> {
     match args.command {
         AuthCommand::Set { provider } => auth_set(&provider).await,
-        AuthCommand::List(list) => auth::list_command(list).await,
+        AuthCommand::List(list) => {
+            auth::list_command(ListArgs {
+                json: list.json || list.format == Some(RunFormat::Json),
+            })
+            .await
+        }
         AuthCommand::Remove { provider } => auth::remove_command(&provider).await,
     }
 }
