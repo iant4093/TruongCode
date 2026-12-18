@@ -70,12 +70,16 @@ impl RecordingSink {
         String::from_utf8_lossy(&self.raw_bytes()).into_owned()
     }
 
-    /// Wait until the accumulated PTY output contains `needle`.
+    /// Unix queries print a line. A PTY read may stop partway through the
+    /// value after its marker. ConPTY can position the cursor without LF.
     fn wait_for_output(&self, needle: &str, timeout: Duration) -> String {
         let deadline = Instant::now() + timeout;
         loop {
             let text = self.output_text();
-            if text.contains(needle) {
+            if text
+                .split_once(needle)
+                .is_some_and(|(_, tail)| cfg!(windows) || tail.contains('\n'))
+            {
                 return text;
             }
             assert!(
@@ -370,12 +374,9 @@ fn echo_round_trip_reports_cwd_title_and_shell() {
             "printf 'TC_%s\\n' TERM_ECHO_OK; printf 'TC_CWD=%s\\n' \"$(pwd)\"\n",
         )
         .expect("write command");
-    let text = sink.wait_for_output("TC_TERM_ECHO_OK", WAIT);
-    let deadline = Instant::now() + WAIT;
+    sink.wait_for_output("TC_TERM_ECHO_OK", WAIT);
     let cwd_marker = format!("TC_CWD={}", workspace.to_string_lossy());
-    while !text.contains(&cwd_marker) && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    sink.wait_for_output(&cwd_marker, WAIT);
     assert!(
         sink.output_text().contains(&cwd_marker),
         "pwd should be the canonical workspace: {:?}",
@@ -408,7 +409,9 @@ fn ansi_and_truecolor_bytes_are_forwarded_unchanged() {
             "printf '\\033[31mTC_RED\\033[0m \\033[38;2;12;34;56mTC_TRUECOLOR\\033[0m \\033[1;32mTC_BOLD\\033[0m\\n'\n",
         )
         .expect("write ansi command");
-    let text = sink.wait_for_output("TC_TRUECOLOR", WAIT);
+    // The terminal echoes the literal printf command before the shell runs.
+    // Only the final real SGR reset proves the entire result was delivered.
+    let text = sink.wait_for_output("TC_BOLD\u{1b}[0m", WAIT);
     assert!(
         text.contains("\u{1b}[31mTC_RED\u{1b}[0m"),
         "ANSI red foreground must reach xterm verbatim"
@@ -627,7 +630,7 @@ fn env_scrub_removes_provider_keys_and_sets_term() {
     manager
         .write(
             &info.id,
-            "printf 'TC_ENV|TERM=%s|COLORTERM=%s|KEY=%s|NORMAL=%s\\n' \"$TERM\" \"$COLORTERM\" \"${TRUONGCODE_TERM_TEST_API_KEY:-absent}\" \"${TRUONGCODE_TERM_TEST_NORMAL:-absent}\"\n",
+            "printf 'TC_%s|TERM=%s|COLORTERM=%s|KEY=%s|NORMAL=%s\\n' ENV \"$TERM\" \"$COLORTERM\" \"${TRUONGCODE_TERM_TEST_API_KEY:-absent}\" \"${TRUONGCODE_TERM_TEST_NORMAL:-absent}\"\n",
         )
         .expect("write env query");
     let text = sink.wait_for_output("TC_ENV|", WAIT);
