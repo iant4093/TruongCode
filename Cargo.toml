@@ -115,7 +115,7 @@ tauri-plugin-shell = "=2.6.0"
 tauri-plugin-dialog = "=2.9.0"
 tauri-plugin-notification = "=2.8.1"
 axum = "=0.8.9"
-mdns-sd = "=0.22.0"
+mdns-sd = "=0.23.0"
 qrcode = { version = "=0.15.0", features = ["svg"] }
 
 # T75: macOS native WKWebView screenshot (already pinned transitively by Tauri/wry)
