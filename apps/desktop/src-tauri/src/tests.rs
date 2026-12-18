@@ -589,19 +589,21 @@ async fn serve_connection(
     let Some((head, body)) = read_request(&mut stream).await? else {
         return Ok(());
     };
-    if let Ok(mut guard) = requests.lock() {
-        guard.push(body.clone());
-    }
-    if let Ok(mut guard) = request_heads.lock() {
-        guard.push(head);
-    }
-    let turn = if body.contains("You create short titles") {
-        Some(ScriptedTurn::new(text_turn("Mock session title")))
-    } else {
-        match turns.lock() {
-            Ok(mut queue) => queue.pop_front(),
-            Err(poisoned) => poisoned.into_inner().pop_front(),
-        }
+    // Request counts act as barriers in concurrent tests. Claim the scripted
+    // reply and record the header before publishing arrival to those waiters.
+    let turn = {
+        let mut recorded = requests.lock().unwrap_or_else(|e| e.into_inner());
+        let reply = if body.contains("You create short titles") {
+            Some(ScriptedTurn::new(text_turn("Mock session title")))
+        } else {
+            turns.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
+        };
+        request_heads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(head);
+        recorded.push(body);
+        reply
     };
     let Some(turn) = turn else {
         let payload = json!({
@@ -23990,14 +23992,9 @@ async fn concurrent_cap_refuses_fifth_turn_and_same_session_send_is_refused() {
 /// while B keeps running to completion; its transcript is unaffected by A.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_displayed_turn_leaves_concurrent_turn_running() {
-    let provider = MockProvider::start(vec![
-        ScriptedTurn::delayed(text_turn("A never finishes"), Duration::from_secs(5)),
-        ScriptedTurn::delayed(
-            text_turn("B independent answer"),
-            Duration::from_millis(700),
-        ),
-    ])
-    .await;
+    let (a, hold_a) = ScriptedTurn::gated(text_turn("A never finishes"));
+    let (b, release_b) = ScriptedTurn::gated(text_turn("B independent answer"));
+    let provider = MockProvider::start(vec![a, b]).await;
     let fixture = WorkspaceFixture::new(&provider.base_url);
     let (runtime, sink) = start_runtime(&fixture).await;
     let session_a = runtime.new_session().await.expect("A").session;
@@ -24007,13 +24004,13 @@ async fn stop_displayed_turn_leaves_concurrent_turn_running() {
         .await
         .expect("display A");
     runtime.send_prompt("long A").await.expect("A accepted");
-    wait_for_requests(&provider, 1, EVENT_TIMEOUT).await;
+    wait_for_turn_requests(&provider, 1, EVENT_TIMEOUT).await;
     runtime
         .load_session(&session_b.id.to_string())
         .await
         .expect("display B");
     runtime.send_prompt("shorter B").await.expect("B accepted");
-    wait_for_requests(&provider, 2, EVENT_TIMEOUT).await;
+    wait_for_turn_requests(&provider, 2, EVENT_TIMEOUT).await;
 
     runtime
         .load_session(&session_a.id.to_string())
@@ -24036,14 +24033,21 @@ async fn stop_displayed_turn_leaves_concurrent_turn_running() {
         "B keeps running after A's Stop"
     );
 
+    drop(hold_a);
+    release_b
+        .send(())
+        .expect("B is still awaiting its own response");
     let finished_b = wait_for_turn_finished(&sink, session_b.id, EVENT_TIMEOUT).await;
-    assert!(matches!(
-        finished_b,
-        AgentEvent::TurnFinished {
-            reason: TurnStopReason::Completed,
-            ..
-        }
-    ));
+    assert!(
+        matches!(
+            finished_b,
+            AgentEvent::TurnFinished {
+                reason: TurnStopReason::Completed,
+                ..
+            }
+        ),
+        "B should complete independently after A's cancellation: {finished_b:?}"
+    );
     let idle = wait_until_idle(&runtime, EVENT_TIMEOUT).await;
     assert!(idle.running_session_ids.is_empty());
     let b = runtime
@@ -30420,11 +30424,16 @@ async fn auto_resume_at_the_concurrency_cap_leaves_notices_pending_for_the_next_
     // decide which session gets a slot. Hold the shell until all four model
     // requests are in flight and keep those responses gated until checked.
     #[cfg(windows)]
-    let shell = &test_powershell(
-        "for ($i=0; $i -lt 1500; $i++) { if (Test-Path -LiteralPath 'cap.ready') { [Console]::Write('CAP_DONE'+[char]10); exit 0 }; Start-Sleep -Milliseconds 20 }; exit 1"
-    );
+    let shell = &test_powershell(concat!(
+        "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; ",
+        "$gate = [IO.Path]::Combine($PWD.Path, 'cap.ready'); ",
+        "[IO.File]::WriteAllText([IO.Path]::Combine($PWD.Path, 'cap.started'), ''); ",
+        "for ($i=0; $i -lt 1500; $i++) { ",
+        "if ([IO.File]::Exists($gate)) { [Console]::Write('CAP_DONE'+[char]10); exit 0 }; ",
+        "[Threading.Thread]::Sleep(20) }; exit 1"
+    ));
     #[cfg(not(windows))]
-    let shell = "i=0; while [ ! -f cap.ready ]; do i=$((i+1)); [ $i -lt 1500 ] || exit 1; sleep 0.02; done; printf 'CAP_DONE\\n'";
+    let shell = ": > cap.started; i=0; while [ ! -f cap.ready ]; do i=$((i+1)); [ $i -lt 1500 ] || exit 1; sleep 0.02; done; printf 'CAP_DONE\\n'";
     let mut scripts = vec![
         ScriptedTurn::new(bash_background_tool_turn(shell)),
         ScriptedTurn::new(text_turn("started the cap shell")),
@@ -30456,6 +30465,23 @@ async fn auto_resume_at_the_concurrency_cap_leaves_notices_pending_for_the_next_
         .expect("prompt in A");
     assert_eq!(accepted.session_id, session_a);
     wait_for_turn_finished(&sink, session_a, EVENT_TIMEOUT).await;
+
+    // Tool completion confirms process creation, not that a cold PowerShell
+    // has initialized in the workspace. Separate startup from the four
+    // blocked model requests and from the post-release notice deadline.
+    let entries = BackgroundShells::global().list(session_a);
+    assert_eq!(entries.len(), 1, "expected one registered background shell");
+    let entry = &entries[0];
+    let started = fixture.workspace.join("cap.started");
+    let startup = Instant::now() + Duration::from_secs(30);
+    while !started.is_file() {
+        assert!(
+            entry.status().is_running() && Instant::now() < startup,
+            "cap shell did not reach the gate: {:?}",
+            entry.completion()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
     // Fill the remaining 3 slots + the free 4th slot with slow hidden turns.
     let mut slow_sessions = Vec::new();
@@ -30489,8 +30515,16 @@ async fn auto_resume_at_the_concurrency_cap_leaves_notices_pending_for_the_next_
     // The shell exits while all 4 slots are taken: the debounce fires at the
     // cap, refuses to start, and leaves the notice pending (no retry loop).
     wait_for_turn_requests(&provider, 6, EVENT_TIMEOUT).await;
+    assert!(
+        entry.status().is_running(),
+        "cap shell exited before release"
+    );
     std::fs::write(fixture.workspace.join("cap.ready"), "").expect("release cap shell");
     t90_wait_for_pending_notices(session_a, 1, EVENT_TIMEOUT).await;
+    assert_eq!(entry.completion().and_then(|c| c.exit_code), Some(0));
+    assert!(String::from_utf8_lossy(&entry.output(4096).bytes)
+        .lines()
+        .any(|line| line == "CAP_DONE"));
     tokio::time::sleep(BACKGROUND_RESUME_DEBOUNCE + Duration::from_millis(350)).await;
     assert_eq!(
         t90_turn_requests(&provider).len(),

@@ -324,7 +324,7 @@ fn trim_text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).trim().to_owned()
 }
 
-fn is_hex_oid(text: &str) -> bool {
+pub(crate) fn is_hex_oid(text: &str) -> bool {
     (text.len() == 40 || text.len() == 64) && text.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 

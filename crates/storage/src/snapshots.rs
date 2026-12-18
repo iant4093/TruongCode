@@ -384,13 +384,7 @@ impl Inner {
 
         self.ensure_git_dir()?;
         self.stage_snapshot_paths(&files)?;
-        let tree_output = self.run_git(&["write-tree"])?;
-        let git_tree_oid = String::from_utf8_lossy(&tree_output).trim().to_owned();
-        if git_tree_oid.is_empty() {
-            return Err(SnapshotError::Git(
-                "`git write-tree` returned an empty tree id".to_owned(),
-            ));
-        }
+        let git_tree_oid = write_tree_id(|| self.run_git(&["write-tree"]))?;
 
         let record = SnapshotRecord {
             id: Uuid::new_v4(),
@@ -1430,9 +1424,63 @@ fn select_snapshot(
     row.map(decode_record).transpose()
 }
 
+/// A successful write-tree always prints an object ID, even for an empty
+/// index. If stdout was empty, repeat just this content-addressed operation
+/// once under the same snapshot lock. Never restage the workspace here.
+fn write_tree_id(
+    mut write: impl FnMut() -> Result<Vec<u8>, SnapshotError>,
+) -> Result<String, SnapshotError> {
+    let mut bytes = write()?;
+    if bytes.trim_ascii().is_empty() {
+        bytes = write()?;
+    }
+    let oid = std::str::from_utf8(bytes.trim_ascii()).unwrap_or_default();
+    if !crate::git_review::is_hex_oid(oid) || oid.bytes().all(|b| b == b'0') {
+        return Err(SnapshotError::Git(
+            "`git write-tree` did not return a valid tree id".to_owned(),
+        ));
+    }
+    Ok(oid.to_owned())
+}
+
 #[cfg(test)]
 mod platform_tests {
     use super::*;
+
+    #[test]
+    fn tree_id_retries_only_empty_success_and_rejects_malformed_output() {
+        for width in [40, 64] {
+            let expected = "a".repeat(width);
+            let mut replies = [Vec::new(), format!("{expected}\r\n").into_bytes()].into_iter();
+            assert_eq!(
+                write_tree_id(|| Ok(replies.next().unwrap())).unwrap(),
+                expected
+            );
+            assert!(replies.next().is_none());
+        }
+        for (output, calls) in [
+            ("\n".to_owned(), 2),
+            ("a".repeat(39), 1),
+            ("g".repeat(40), 1),
+            ("0".repeat(64), 1),
+            (format!("{}\n{}", "a".repeat(40), "a".repeat(40)), 1),
+        ] {
+            let mut attempts = 0;
+            let result = write_tree_id(|| {
+                attempts += 1;
+                Ok(output.as_bytes().to_vec())
+            });
+            assert!(result.is_err());
+            assert_eq!(attempts, calls);
+        }
+        let mut attempts = 0;
+        let failure = write_tree_id(|| {
+            attempts += 1;
+            Err(SnapshotError::Git("index locked".into()))
+        });
+        assert!(matches!(failure, Err(SnapshotError::Git(message)) if message=="index locked"));
+        assert_eq!(attempts, 1);
+    }
 
     #[test]
     fn deep_git_junction_uses_byte_offsets_and_bounded_utf16_paths() {
