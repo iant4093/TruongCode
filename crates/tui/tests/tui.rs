@@ -3888,3 +3888,54 @@ fn terminal_help_can_scroll_and_close_on_narrow_screens() {
     state.handle_key(press(KeyCode::Esc), now);
     assert!(state.overlay.is_none());
 }
+
+#[test]
+fn terminal_transcript_visibility_is_reversible_and_applies_to_search() {
+    let mut state = populated_state();
+    let now = Instant::now();
+    let original = state.transcript.clone();
+    assert!(state.handle_key(press(KeyCode::F(6)), now).is_empty());
+    let hidden = buffer_text(&render_at(&state, 150, 42));
+    assert_contains(
+        &hidden,
+        &["thinking hidden", "hello friend"],
+        "hidden reasoning",
+    );
+    assert!(!hidden.contains("friendlier"));
+    state.handle_key(ctrl('f'), now);
+    type_text(&mut state, "friendlier", now);
+    assert!(buffer_text(&render_at(&state, 100, 22)).contains("No matching messages"));
+    state.handle_key(press(KeyCode::Esc), now);
+    assert!(state.handle_key(press(KeyCode::F(7)), now).is_empty());
+    let compact = buffer_text(&render_at(&state, 150, 42));
+    assert_contains(
+        &compact,
+        &["edit", "details hidden", "Turn complete"],
+        "hidden details",
+    );
+    assert!(!compact.contains("hello friend"));
+    assert!(!compact.contains("edited greeting.txt"));
+    state.handle_key(ctrl('o'), now);
+    state.handle_key(press(KeyCode::F(7)), now);
+    state.handle_key(press(KeyCode::F(6)), now);
+    assert_eq!(state.transcript, original);
+    assert_contains(
+        &buffer_text(&render_at(&state, 150, 42)),
+        &["friendlier", "hello friend"],
+        "restored transcript",
+    );
+    state.open_help();
+    let help = buffer_text(&render_at(&state, 150, 70));
+    assert_contains(
+        &help,
+        &[
+            "Shift+F2",
+            "recent model",
+            "F6",
+            "thinking",
+            "F7",
+            "tool details",
+        ],
+        "display controls in help",
+    );
+}

@@ -3898,3 +3898,65 @@ async fn file_flag_accepts_text_without_a_prompt_and_preserves_media_validation(
     );
     server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn responses_cli_reads_a_workspace_file_and_replays_the_call_id() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    env.write_workspace_file("note.txt", "workspace response test");
+    let turn = |item: Value| {
+        let completed =
+            json!({"type":"response.completed","response":{"status":"completed","output":[item]}});
+        json!({"status":200,"sse_frames":[format!("data: {completed}\n\n")]}).to_string()
+    };
+    let server=MockCassetteServer::start(write_cassette(&env,"responses",&[
+        turn(json!({"type":"function_call","id":"fc_test","call_id":"call_read","name":"read","arguments":json!({"path":"note.txt"}).to_string()})),
+        turn(json!({"type":"message","id":"msg_answer","role":"assistant","content":[{"type":"output_text","text":"Read complete."}]}))
+    ])).await;
+    env.write_models(server.base_url());
+    let catalog = std::fs::read_to_string(&env.models_path)
+        .unwrap()
+        .replace("/v1\"", "/v1/responses\"")
+        .replace("provider = \"anthropic\"", "provider = \"openai\"");
+    std::fs::write(&env.models_path, catalog).unwrap();
+    let mut command = env.command_in(
+        &env.workspace,
+        &[
+            "run",
+            "Inspect note.txt",
+            "--yes",
+            "--json",
+            "--title",
+            "Read",
+        ],
+    );
+    command.env("OPENAI_API_KEY", TEST_API_KEY);
+    let output = run_child(command, "run responses", None).await;
+    assert_exit(&output, 0, "run responses");
+    let requests = server.recorded_requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|req| req.path == "/v1/responses"));
+    let body = requests[1].json();
+    let input = body["input"].as_array().unwrap();
+    let tool_output = input
+        .iter()
+        .find(|item| item["type"] == "function_call_output")
+        .unwrap();
+    assert_eq!(tool_output["call_id"], "call_read");
+    assert!(
+        tool_output["output"]
+            .as_str()
+            .unwrap()
+            .contains("workspace response test"),
+        "{tool_output}"
+    );
+    let events = parse_events(&stdout_of(&output));
+    let history = env
+        .repository()
+        .load_messages(first_session_id(&events))
+        .unwrap();
+    assert!(history
+        .iter()
+        .flat_map(|msg| &msg.parts)
+        .any(|part| matches!(part,MessagePart::Text{text} if text=="Read complete.")));
+}

@@ -98,6 +98,15 @@ const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
   'open-model': Cpu,
   'cycle-variant': Gauge,
   'focus-composer': TextCursorInput,
+  'model-preset-1': Cpu,
+  'model-preset-2': Cpu,
+  'model-preset-3': Cpu,
+  'model-preset-4': Cpu,
+  'model-preset-5': Cpu,
+  'model-preset-6': Cpu,
+  'model-preset-7': Cpu,
+  'model-preset-8': Cpu,
+  'model-preset-9': Cpu,
 };
 
 const LISTBOX_ID = 'command-palette-listbox';

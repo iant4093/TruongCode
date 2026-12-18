@@ -1,0 +1,74 @@
+import type { ModelDto, ReasoningEffort } from '../contract';
+import { modelDisplayName } from './format';
+
+export const MODEL_SLOTS = [1, 2, 3, 4, 5, 6, 7, 8, 9] as const;
+export type ModelSlot = typeof MODEL_SLOTS[number];
+export type PresetAction = `modelPreset${ModelSlot}`;
+export type PresetCommand = `model-preset-${ModelSlot}`;
+
+export interface ModelPreset {
+  slot: ModelSlot;
+  modelId: string;
+  provider: string;
+  effort: ReasoningEffort | null;
+}
+export interface ModelPresetChoice {
+  preset: ModelPreset;
+  label: string;
+  shortcut: string;
+  disabledReason?: string;
+}
+
+export function presetAction(slot: ModelSlot): PresetAction {
+  return `modelPreset${slot}`;
+}
+
+export function slotForAction(id: string): ModelSlot | undefined {
+  return MODEL_SLOTS.find((slot) => id === presetAction(slot) || id === `model-preset-${slot}`);
+}
+
+// Never repair a malformed slot by picking a different cost/effort or provider.
+// Keep well-formed but unavailable slots for when their catalog returns.
+export function normalizePresets(value: unknown): ModelPreset[] {
+  if (!Array.isArray(value)) return [];
+  const slots = new Map<ModelSlot, ModelPreset>();
+  const validId = (id: unknown): id is string =>
+    typeof id === 'string' && id.trim() === id && id.length > 0 && id.length <= 512 && !/[\r\n\0]/.test(id);
+  for (const row of value) {
+    if (!row || typeof row !== 'object') continue;
+    const { slot, modelId, provider, effort } = row;
+    if (!MODEL_SLOTS.includes(slot) || slots.has(slot) || !validId(modelId) || !validId(provider)) continue;
+    if (![null, 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(effort)) continue;
+    slots.set(slot, { slot, modelId, provider, effort });
+    if (slots.size === MODEL_SLOTS.length) break;
+  }
+  return [...slots.values()].sort((a, b) => a.slot - b.slot);
+}
+
+export function changePreset(
+  presets: readonly ModelPreset[],
+  slot: ModelSlot,
+  value: Omit<ModelPreset, 'slot'> | null,
+): ModelPreset[] {
+  const rest = presets.filter((preset) => preset.slot !== slot);
+  if (value) rest.push({ ...value, slot });
+  return rest.sort((a, b) => a.slot - b.slot);
+}
+
+export function presetLabel(preset: Omit<ModelPreset, 'slot'>): string {
+  return modelDisplayName(preset.modelId) + ' · ' + (preset.effort ?? 'default');
+}
+
+export function incompatiblePreset(
+  preset: Omit<ModelPreset, 'slot'>,
+  catalog: readonly ModelDto[],
+  hidden: readonly string[],
+): string | undefined {
+  const model = catalog.find((m) => m.id === preset.modelId && m.provider === preset.provider);
+  if (!model) return 'Model or provider unavailable';
+  if (hidden.includes(model.id)) return 'Hidden in Models';
+  if (preset.effort !== null && !model.reasoning_variants.some((v) => v.id === preset.effort)) {
+    return 'Reasoning effort unavailable';
+  }
+  return undefined;
+}

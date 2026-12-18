@@ -89,6 +89,7 @@ describe('UI preference defaults', () => {
       soundVolume: 100,
       hiddenModels: [],
       favouriteModels: [],
+      modelPresets: [],
       interfaceLayout: 'side',
       sidebarVisible: true,
       openTabs: [],

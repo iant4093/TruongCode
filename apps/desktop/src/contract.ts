@@ -2495,8 +2495,11 @@ export function loadSession(sessionId: string): Promise<SessionDetail> {
 }
 
 /** Rebuild the runtime for another catalog model; keeps the workspace and active session. */
-export function setModel(modelId: string): Promise<WorkspaceSnapshot> {
-  return invoke<WorkspaceSnapshot>('set_model', { modelId });
+export function setModel(
+  modelId: string,
+  preset?: { session_id: string | null; workspace: string; provider: string; effort: ReasoningVariantId },
+): Promise<WorkspaceSnapshot> {
+  return invoke<WorkspaceSnapshot>('set_model', preset ? { modelId, preset } : { modelId });
 }
 
 /**

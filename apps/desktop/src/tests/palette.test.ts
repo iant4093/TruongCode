@@ -575,3 +575,15 @@ describe('Desktop navigation palette shortcuts', () => {
     }
   });
 });
+
+it('lists saved models under their actual preset numbers and marks a stale entry unavailable', () => {
+  const commands = paletteCommands(commandInput({
+    modelPresets: [{
+      preset: { slot: 7, modelId: 'catalog-id', provider: 'openai', effort: 'high' },
+      label: 'Test · high', shortcut: 'Alt+7', disabledReason: 'Model or provider unavailable',
+    }],
+  }));
+  expect(filterPaletteCommands(commands, 'model preset')).toEqual([
+    expect.objectContaining({ id: 'model-preset-7', shortcut: 'Alt+7', disabled: true }),
+  ]);
+});

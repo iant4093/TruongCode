@@ -1625,3 +1625,154 @@ async fn reasoning_fields_are_deduplicated_and_refusal_text_is_visible() {
         .collect();
     assert_eq!(chunks, expected);
 }
+
+fn responses_turn(frames: Vec<Value>) -> CassetteTurn {
+    CassetteTurn {
+        status: 200,
+        headers: HashMap::new(),
+        sse_frames: frames
+            .into_iter()
+            .map(|event| {
+                format!(
+                    "event: {}\r\ndata: {event}\r\n\r\n",
+                    event["type"].as_str().unwrap()
+                )
+            })
+            .collect(),
+    }
+}
+
+#[tokio::test]
+async fn explicit_responses_endpoint_retries_and_round_trips_function_items() {
+    let server = MockServer::start(vec![
+        parse_cassette_turn(r#"{"status":429,"headers":{"retry-after-ms":"0"}}"#,"retry"),
+        responses_turn(vec![
+            json!({"type":"response.output_text.delta","delta":"Checking","output_index":0,"content_index":0,"item_id":"msg_a"}),
+            json!({"type":"response.completed","response":{"id":"resp_a","status":"completed","output":[
+                {"type":"message","id":"msg_a","role":"assistant","content":[{"type":"output_text","text":"Checking."}]},
+                {"type":"function_call","id":"fc_b","call_id":"call_1","name":"read","arguments":"{}","status":"completed"}
+            ]}}),
+        ]),
+        responses_turn(vec![json!({"type":"response.completed","response":{"status":"completed","output":[
+            {"type":"message","id":"msg_b","role":"assistant","content":[{"type":"output_text","text":"Finished"}]}
+        ]}})]),
+    ]).await;
+    let p = provider(&format!("{}/v1/responses/", server.base_url));
+    let mut req = base_request();
+    req.tools.push(ToolDefinition::new(
+        "read",
+        "read a file",
+        json!({"type":"object"}),
+    ));
+    req.reasoning_effort = Some(ReasoningEffort::Medium);
+    req.messages[0].parts.extend([
+        MessagePart::Image {
+            media_type: "image/png".into(),
+            data: "AQ==".into(),
+            name: None,
+        },
+        MessagePart::Document {
+            media_type: "application/pdf".into(),
+            data: "Ag==".into(),
+            name: Some("doc.pdf".into()),
+        },
+    ]);
+    let items = collect_chunks(&p, req.clone()).await;
+    let chunks = ok_chunks(&items);
+    assert_eq!(
+        chunks
+            .iter()
+            .filter_map(|c| if let StreamChunk::TextDelta(t) = c {
+                Some(t.as_str())
+            } else {
+                None
+            })
+            .collect::<String>(),
+        "Checking."
+    );
+    assert!(chunks.iter().any(|c|matches!(c,StreamChunk::ToolCallStart{call_id,name} if call_id=="call_1" && name=="read")));
+    assert!(
+        matches!(chunks.last(),Some(StreamChunk::Done{stop_reason}) if stop_reason=="tool_calls")
+    );
+    req.messages.extend([
+        Message::new(
+            Uuid::nil(),
+            Role::Assistant,
+            vec![
+                MessagePart::reasoning("private summary", None),
+                MessagePart::text("Checking."),
+                MessagePart::tool_call("call_1", "read", json!({})),
+            ],
+            1001,
+        ),
+        Message::new(
+            Uuid::nil(),
+            Role::Tool,
+            vec![MessagePart::tool_result(
+                "call_1", "read", "ok", false, false,
+            )],
+            1002,
+        ),
+    ]);
+    let items = collect_chunks(&p, req).await;
+    assert!(matches!(ok_chunks(&items)[0],StreamChunk::TextDelta(text) if text=="Finished"));
+    let recorded = server.requests();
+    assert_eq!(recorded.len(), 3);
+    assert!(recorded
+        .iter()
+        .all(|r| r.path == "/v1/responses" && r.method == "POST"));
+    assert_eq!(recorded[0].body, recorded[1].body);
+    let body = &recorded[2].body;
+    assert_eq!(body["store"], false);
+    assert_eq!(body["stream"], true);
+    assert_eq!(body["max_output_tokens"], 128);
+    assert_eq!(body["reasoning"]["effort"], "medium");
+    assert_eq!(body["instructions"], "You are a concise test assistant.");
+    assert_eq!(body["tools"][0]["name"], "read");
+    assert_eq!(body["tools"][0]["strict"], false);
+    assert_eq!(
+        body["input"],
+        json!([
+            {"role":"user","content":[
+                {"type":"input_text","text":"Say hello."},
+                {"type":"input_image","image_url":"data:image/png;base64,AQ=="},
+                {"type":"input_file","filename":"doc.pdf","file_data":"data:application/pdf;base64,Ag=="}
+            ]},
+            {"role":"assistant","content":"Checking."},
+            {"type":"function_call","call_id":"call_1","name":"read","arguments":"{}"},
+            {"type":"function_call_output","call_id":"call_1","output":"ok"}
+        ])
+    );
+    for key in [
+        "messages",
+        "previous_response_id",
+        "stream_options",
+        "max_tokens",
+    ] {
+        assert!(body.get(key).is_none());
+    }
+}
+
+#[tokio::test]
+async fn responses_rejects_truncated_tool_turn_even_with_chat_done_sentinel() {
+    for sentinel in [false, true] {
+        let mut turn = responses_turn(vec![
+            json!({"type":"response.output_item.done","output_index":0,
+            "item":{"type":"function_call","id":"fc_b","call_id":"call_1","name":"write","arguments":"{}","status":"completed"}}),
+        ]);
+        if sentinel {
+            turn.sse_frames.push("data: [DONE]\n\n".into());
+        }
+        let server = MockServer::start(vec![turn]).await;
+        let items = collect_chunks(
+            &provider(&format!("{}/responses", server.base_url)),
+            base_request(),
+        )
+        .await;
+        assert!(
+            matches!(items.as_slice(),[Err(ProviderError::Stream{message})] if message.contains("Responses")),
+            "{items:?}"
+        );
+        assert_eq!(server.requests().len(), 1);
+    }
+}

@@ -59,6 +59,44 @@ pub const KEYCHAIN_SERVICE: &str = "opencode-rs";
 pub struct AuthProvider {
     /// Provider API key.
     pub api_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    inactive_profiles: BTreeMap<String, String>,
+}
+
+impl AuthProvider {
+    /// Construct a single-key entry compatible with existing auth files.
+    pub fn new(api_key: impl Into<String>) -> Self {
+        Self {
+            api_key: api_key.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Legacy single-key entries remain addressable as default.
+    pub fn active_profile(&self) -> &str {
+        self.active_profile.as_deref().unwrap_or("default")
+    }
+
+    /// Return labels only. Never expose inactive key material to the caller.
+    pub fn profile_names(&self) -> Vec<&str> {
+        std::iter::once(self.active_profile())
+            .chain(self.inactive_profiles.keys().map(String::as_str))
+            .collect()
+    }
+
+    fn activate(&mut self, name: &str, key: &str) {
+        if name != self.active_profile() && !self.api_key.is_empty() {
+            self.inactive_profiles.insert(
+                self.active_profile().to_owned(),
+                std::mem::take(&mut self.api_key),
+            );
+        }
+        self.inactive_profiles.remove(name);
+        self.active_profile = (name != "default").then(|| name.to_owned());
+        self.api_key = key.to_owned();
+    }
 }
 
 impl fmt::Debug for AuthProvider {
@@ -256,6 +294,84 @@ impl AuthStore {
         save_api_key(&self.path, provider_id, key)
     }
 
+    fn invalid(&self, message: &str) -> ConfigError {
+        ConfigError::Invalid {
+            path: self.path.clone(),
+            message: message.to_owned(),
+        }
+    }
+
+    /// Profile names are displayed as plain text in local pickers.
+    fn validate_profile(&self, provider: &str, name: &str) -> Result<(), ConfigError> {
+        if provider.trim().is_empty()
+            || name.is_empty()
+            || name.len() > 64
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        {
+            return Err(self.invalid("Choose a provider and a profile name of 1–64 letters, numbers, dashes, underscores or dots."));
+        }
+        Ok(())
+    }
+
+    /// Save and select a named local API key in one atomic auth file replacement.
+    pub fn save_profile(&self, provider: &str, name: &str, key: &str) -> Result<(), ConfigError> {
+        self.validate_profile(provider, name)?;
+        if key.trim().is_empty() {
+            return Err(self.invalid("API key must not be empty."));
+        }
+        let mut auth = self.load()?;
+        auth.providers
+            .entry(provider.trim().to_owned())
+            .or_default()
+            .activate(name, key.trim());
+        write_auth_file(&self.path, &auth)
+    }
+
+    /// Select a stored profile. Environment overrides remain in effect.
+    pub fn switch_profile(&self, provider: &str, name: &str) -> Result<(), ConfigError> {
+        self.validate_profile(provider, name)?;
+        let mut auth = self.load()?;
+        let missing = || self.invalid("No such saved profile. See auth list.");
+        let entry = auth
+            .providers
+            .get_mut(provider.trim())
+            .ok_or_else(missing)?;
+        if name == entry.active_profile() {
+            return Ok(());
+        }
+        let key = entry
+            .inactive_profiles
+            .remove(name)
+            .filter(|key| !key.trim().is_empty())
+            .ok_or_else(missing)?;
+        entry.activate(name, &key);
+        write_auth_file(&self.path, &auth)
+    }
+
+    /// Never silently select a different account when signing out.
+    pub fn remove_profile(&self, provider: &str, name: &str) -> Result<(), ConfigError> {
+        self.validate_profile(provider, name)?;
+        let mut auth = self.load()?;
+        let missing = || self.invalid("No such saved profile. See auth list.");
+        let entry = auth
+            .providers
+            .get_mut(provider.trim())
+            .ok_or_else(missing)?;
+        if name == entry.active_profile() {
+            if !entry.inactive_profiles.is_empty() {
+                return Err(
+                    self.invalid("Switch to another profile before removing the active one.")
+                );
+            }
+            auth.providers.remove(provider.trim());
+        } else {
+            entry.inactive_profiles.remove(name).ok_or_else(missing)?;
+        }
+        write_auth_file(&self.path, &auth)
+    }
+
     /// Remove a stored provider entry from `auth.toml`.
     ///
     /// Returns `true` when an entry was removed and `false` when the file or
@@ -275,9 +391,10 @@ pub fn load_auth_file(path: &Path) -> Result<AuthFile, ConfigError> {
     let Some(source) = read_optional_text(path)? else {
         return Ok(AuthFile::default());
     };
-    toml::from_str(&source).map_err(|error| ConfigError::Parse {
+    // TOML diagnostics quote the offending line, which can contain a key.
+    toml::from_str(&source).map_err(|_| ConfigError::Parse {
         path: path.to_path_buf(),
-        message: error.to_string(),
+        message: "Invalid credential file. Check the TOML syntax and provider entries.".to_owned(),
     })
 }
 
@@ -323,12 +440,11 @@ pub fn save_api_key(auth_path: &Path, provider_id: &str, key: &str) -> Result<()
         });
     }
     let mut auth = load_auth_file(auth_path)?;
-    auth.providers.insert(
-        provider_id.to_owned(),
-        AuthProvider {
-            api_key: key.to_owned(),
-        },
-    );
+    // An ordinary save rotates the selected key without discarding other profiles.
+    auth.providers
+        .entry(provider_id.to_owned())
+        .or_default()
+        .api_key = key.to_owned();
     write_auth_file(auth_path, &auth)
 }
 

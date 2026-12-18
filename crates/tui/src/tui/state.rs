@@ -189,6 +189,8 @@ pub enum Effect {
     Compact,
     /// Rebuild the runtime/runner with another catalog model.
     SwitchModel(String),
+    /// Move through recent models without changing their order.
+    CycleModel { reverse: bool },
     /// Answer a permission prompt through `PermissionEngine::respond`.
     AnswerPermission {
         /// Request id carried by `PermissionRequested`.
@@ -955,9 +957,9 @@ pub enum Overlay {
         /// Char index in the composer where the `@token` starts.
         token_start: usize,
     },
-    /// Model picker listing [`AppState::catalog_models`].
+    /// Model picker with recent choices before remaining catalog rows.
     Model {
-        /// Selected index into `catalog_models`.
+        /// Selected index into the displayed model rows.
         selected: usize,
     },
     /// T117: session manager listing persisted sessions, newest first.
@@ -1075,6 +1077,11 @@ pub struct AppState {
     pub model_id: String,
     /// All catalog models offered by the `/model` picker.
     pub catalog_models: Vec<ModelSpec>,
+    /// Newest explicit choices first. Cycling preserves this ordering.
+    pub(super) recent_models: Vec<String>,
+    /// Display controls only, independent from model effort and tool execution.
+    pub(super) hide_thinking: bool,
+    pub(super) hide_tool_details: bool,
     /// Slash-command palette (built-ins + loaded custom commands).
     pub commands: Vec<SlashCommand>,
     /// T98: loaded agents for `/agent` and per-command validation (Build
@@ -1176,6 +1183,9 @@ impl AppState {
             mode: AgentMode::Build,
             model_id: String::new(),
             catalog_models: Vec::new(),
+            recent_models: Vec::new(),
+            hide_thinking: false,
+            hide_tool_details: false,
             commands: tui_builtin_commands(),
             agents: Vec::new(),
             active_agent: None,
@@ -1296,6 +1306,29 @@ impl AppState {
     /// Record the active model after a successful runtime rebuild.
     pub fn set_model(&mut self, model_id: &str) {
         self.model_id = model_id.to_owned();
+        self.remember_model(model_id);
+    }
+
+    pub(super) fn remember_model(&mut self, id: &str) {
+        if !self.catalog_models.iter().any(|model| model.id == id) {
+            return;
+        }
+        self.recent_models.retain(|previous| previous != id);
+        self.recent_models.insert(0, id.to_owned());
+        self.recent_models.truncate(10);
+    }
+
+    /// Keep catalog order after the recent rows. Render and selection must
+    /// use the same ordering, even for an unavailable provider.
+    pub(super) fn model_picker_rows(&self) -> Vec<&ModelSpec> {
+        let mut rows: Vec<_> = self.catalog_models.iter().collect();
+        rows.sort_by_key(|model| {
+            self.recent_models
+                .iter()
+                .position(|id| id == &model.id)
+                .unwrap_or(usize::MAX)
+        });
+        rows
     }
 
     /// Reset per-session state and load `messages` into the transcript.
@@ -1917,6 +1950,9 @@ impl AppState {
 
     /// Toggle the expanded state of a tool card and select it.
     pub fn toggle_tool_card(&mut self, ordinal: usize) -> bool {
+        if self.hide_tool_details {
+            return false;
+        }
         let Some(card) = self.tool_card_at_mut(ordinal) else {
             return false;
         };
@@ -2007,7 +2043,7 @@ impl AppState {
             return;
         }
         let selected = self
-            .catalog_models
+            .model_picker_rows()
             .iter()
             .position(|model| model.id == self.model_id)
             .unwrap_or(0);
@@ -3103,7 +3139,7 @@ impl AppState {
             }
             Overlay::Model { selected } => {
                 self.overlay = Overlay::None;
-                self.catalog_models
+                self.model_picker_rows()
                     .get(selected)
                     .map(|model| Effect::SwitchModel(model.id.clone()))
                     .into_iter()

@@ -17,7 +17,7 @@
 //! unknown provider id with no stored entry.
 
 use std::collections::BTreeSet;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 
 use serde::Serialize;
 
@@ -44,6 +44,9 @@ pub struct AuthProviderRow {
     pub usable: bool,
     /// `"env"`, `"auth.toml"` or `null` — the source resolution would pick.
     pub source: Option<String>,
+    /// Saved profile labels with the selected name first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub profiles: Vec<String>,
 }
 
 /// `auth list --json` payload. Stable field names; never contains key material.
@@ -67,6 +70,18 @@ pub async fn list_command(args: ListArgs) -> Result<i32, CliError> {
     let paths = runtime::config_paths(&workspace_root)?;
     let catalog = catalog_for(&paths)?;
     let auth = paths.auth_store().load()?;
+    let profiles = |provider: &str| -> Vec<String> {
+        auth.providers
+            .get(provider)
+            .map(|entry| {
+                entry
+                    .profile_names()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
     let mut providers: Vec<AuthProviderRow> = Vec::new();
     let mut listed: BTreeSet<String> = BTreeSet::new();
     for spec in &catalog.providers {
@@ -90,6 +105,7 @@ pub async fn list_command(args: ListArgs) -> Result<i32, CliError> {
         };
         providers.push(AuthProviderRow {
             provider: spec.id.clone(),
+            profiles: profiles(&spec.id),
             env_var: Some(spec.api_key_env.clone()),
             env_aliases: aliases,
             stored,
@@ -107,6 +123,7 @@ pub async fn list_command(args: ListArgs) -> Result<i32, CliError> {
         let stored = !entry.api_key.trim().is_empty();
         providers.push(AuthProviderRow {
             provider: provider.clone(),
+            profiles: profiles(provider),
             env_var: None,
             env_aliases: Vec::new(),
             stored,
@@ -157,11 +174,97 @@ fn format_auth_table(payload: &AuthListPayload) -> String {
         })
         .collect();
     let mut output = super::render_table(&headers, &rows);
+    for row in &payload.providers {
+        if row.profiles.is_empty() {
+            continue;
+        }
+        let labels = row
+            .profiles
+            .iter()
+            .map(|name| super::display::label(name))
+            .collect::<Vec<_>>();
+        output.push_str(&format!(
+            "\n{} saved profiles (selected first)  {}\n",
+            super::display::label(&row.provider),
+            labels.join(", ")
+        ));
+    }
     output.push_str(&format!("\nAuth file: {}\n", payload.auth_path));
     output.push_str(
         "Key values are never printed. Store one with `opencode-rs auth set <provider>`; remove a stored key with `opencode-rs auth remove <provider>` (environment variables are untouched).\n",
     );
     output
+}
+
+pub(super) fn switch_command(provider: &str, name: Option<String>) -> Result<i32, CliError> {
+    let paths = runtime::config_paths(&runtime::current_workspace_root()?)?;
+    let catalog = catalog_for(&paths)?;
+    let store = paths.auth_store();
+    let profile = match name {
+        Some(profile) => profile,
+        None if io::stdin().is_terminal() && io::stderr().is_terminal() => {
+            let auth = store.load()?;
+            let entry = auth
+                .providers
+                .get(provider)
+                .ok_or_else(|| CliError::Message("No saved profiles for that provider.".into()))?;
+            let names = entry.profile_names();
+            for (i, label) in names.iter().enumerate() {
+                eprintln!(
+                    "{:>3}. {}{}",
+                    i + 1,
+                    super::display::label(label),
+                    if i == 0 { " (selected)" } else { "" }
+                );
+            }
+            eprint!("Choose a profile number (blank to cancel) > ");
+            io::stderr().flush()?;
+            let mut line = String::new();
+            io::stdin().read_line(&mut line)?;
+            line.trim()
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| i.checked_sub(1))
+                .and_then(|i| names.get(i))
+                .ok_or_else(|| CliError::Message("No profile selected.".into()))?
+                .to_string()
+        }
+        None => {
+            return Err(CliError::Message(
+                "Supply a profile name. See auth list.".into(),
+            ))
+        }
+    };
+    store.switch_profile(provider, &profile)?;
+    println!(
+        "Selected {profile} for {}.",
+        super::display::label(provider)
+    );
+    if let Some(name) = first_present_env(&catalog, provider) {
+        println!("Environment variable {name} still takes precedence.");
+    }
+    Ok(EXIT_SUCCESS)
+}
+
+pub(super) async fn logout_command(provider: &str, profile: Option<&str>) -> Result<i32, CliError> {
+    let store = runtime::config_paths(&runtime::current_workspace_root()?)?.auth_store();
+    if let Some(profile) = profile {
+        store.remove_profile(provider, profile)?;
+        println!(
+            "Removed saved profile {profile} for {}.",
+            super::display::label(provider)
+        );
+        return Ok(EXIT_SUCCESS);
+    }
+    if store
+        .load()?
+        .providers
+        .get(provider)
+        .is_some_and(|p| p.profile_names().len() > 1)
+    {
+        return Err(CliError::Message("Multiple saved profiles. Specify --profile or use auth remove to delete all profiles for this provider.".into()));
+    }
+    remove_command(provider).await
 }
 
 fn yes_no(flag: bool) -> &'static str {

@@ -19,6 +19,7 @@
 // field, and a failing storage backend never breaks the app.
 
 import type { ModelDto } from '../contract';
+import { normalizePresets, type ModelPreset } from './modelPresets';
 import {
   sanitizeKeymapOverrides,
   type KeymapOverrides,
@@ -159,6 +160,7 @@ export interface UiPreferences {
   hiddenModels: string[];
   /** Model ids starred in the searchable model picker (T18); shown as a Favourites section. */
   favouriteModels: string[];
+  modelPresets: ModelPreset[];
   /** T22/T66 interface layout: Side tabs (default), Top tabs (no sidebar) or Inbox (status-sorted sidebar). */
   interfaceLayout: InterfaceLayout;
   /** T22 sidebar visibility in Side tabs (toggled with ⇧⌘B; persists). Inbox always keeps its sidebar. */
@@ -213,6 +215,7 @@ export const DEFAULT_PREFERENCES: UiPreferences = {
   soundVolume: DEFAULT_SOUND_VOLUME,
   hiddenModels: [],
   favouriteModels: [],
+  modelPresets: [],
   interfaceLayout: 'side',
   sidebarVisible: true,
   openTabs: [],
@@ -450,6 +453,7 @@ export function parsePreferences(raw: unknown, isMac = detectMacForPreferences()
     soundVolume: clampSoundVolume(raw.soundVolume ?? DEFAULT_PREFERENCES.soundVolume),
     hiddenModels: normalizeModelIds(raw.hiddenModels),
     favouriteModels: normalizeModelIds(raw.favouriteModels),
+    modelPresets: normalizePresets(raw.modelPresets),
     interfaceLayout: layoutOk ? (raw.interfaceLayout as InterfaceLayout) : DEFAULT_PREFERENCES.interfaceLayout,
     sidebarVisible: boolOr(raw.sidebarVisible, DEFAULT_PREFERENCES.sidebarVisible),
     openTabs,
@@ -465,6 +469,7 @@ export function defaultPreferences(): UiPreferences {
     soundByEvent: { ...DEFAULT_PREFERENCES.soundByEvent },
     hiddenModels: [],
     favouriteModels: [],
+    modelPresets: [],
     openTabs: [],
     keymapOverrides: {},
   };

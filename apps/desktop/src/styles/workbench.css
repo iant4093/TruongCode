@@ -11071,6 +11071,69 @@ html[data-resolved-scheme='light'] .remote-troubleshoot-warn {
   display: inline-flex;
   align-items: center;
   gap: 2px;
+  flex-wrap: wrap;
+}
+
+.preset-close {
+  margin-left: auto;
+}
+
+.preset-current,
+.preset-note {
+  margin: 4px 10px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.preset-note,
+.preset-use small,
+.preset-number,
+.preset-shortcut {
+  color: var(--text-muted);
+}
+
+.preset-current {
+  margin-bottom: 12px;
+  font-weight: 500;
+}
+
+.preset-row {
+  display: flex;
+  align-items: center;
+  padding: 3px 8px;
+  border-top: 1px solid var(--border-subtle);
+  gap: 8px;
+}
+
+.preset-number {
+  font-variant-numeric: tabular-nums;
+}
+
+.preset-use {
+  flex: 1;
+  min-width: 0;
+  padding: 6px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  text-align: left;
+  color: var(--text-primary);
+}
+
+.preset-use:hover:not(:disabled) {
+  background: var(--surface-input);
+}
+
+.preset-use span,
+.preset-use small {
+  display: block;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.preset-shortcut {
+  font-size: 11px;
 }
 
 .model-picker-action {

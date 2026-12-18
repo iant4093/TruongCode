@@ -414,9 +414,8 @@ fn debug_output_redacts_key_material() {
     );
     assert!(debug.contains("<redacted>"), "debug: {debug}");
 
-    let provider = AuthProvider {
-        api_key: "sk-another-secret".to_owned(),
-    };
+    let provider = AuthProvider::new("sk-another-secret");
+    assert_eq!(provider.profile_names(), ["default"]);
     let provider_debug = format!("{provider:?}");
     assert!(!provider_debug.contains("sk-another-secret"));
     assert!(provider_debug.contains("<redacted>"));

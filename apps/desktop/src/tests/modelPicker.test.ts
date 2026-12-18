@@ -3,6 +3,8 @@
 // and keyboard index helpers.
 import { describe, expect, it } from 'vitest';
 import { model } from './fixtures';
+import { changePreset, incompatiblePreset, normalizePresets, slotForAction } from '../lib/modelPresets';
+import { parsePreferences } from '../lib/preferences';
 import {
   MODEL_PICKER_FAVOURITES_TITLE,
   buildModelPicker,
@@ -240,5 +242,43 @@ describe('model picker navigation helpers', () => {
     expect(nextIndex).toBe(0);
     expect(after.groups[0]?.models[0]?.id).toBe('gpt-4.1');
     expect(after.groups[0]?.models[0]?.current).toBe(true);
+  });
+});
+
+describe('Model presets', () => {
+  const profile = { modelId: 'muse-ember-1.1', provider: 'meta', effort: 'high' as const };
+
+  it('retains stable numbers and distinct efforts across replacement, removal and reload', () => {
+    const first = changePreset([], 9, profile);
+    const next = changePreset(first, 2, { ...profile, effort: null });
+    expect(next.map((p) => p.slot)).toEqual([2, 9]);
+    const reloaded = parsePreferences({ modelPresets: next, favouriteModels: ['different'] });
+    expect(reloaded.modelPresets).toEqual(next);
+    expect(changePreset(next, 2, null)).toEqual(first);
+    expect(changePreset(first, 9, { ...profile, effort: 'low' })).toEqual([
+      { ...profile, slot: 9, effort: 'low' },
+    ]);
+    expect(slotForAction('model-preset-9')).toBe(9);
+    expect(slotForAction('modelPreset9')).toBe(9);
+    expect(slotForAction('model-preset-10')).toBeUndefined();
+  });
+
+  it('rejects invalid slots and effort values without guessing a replacement', () => {
+    const valid = { ...profile, slot: 7 };
+    const raw = [null, 7, {}, { ...valid, slot: 0 }, { ...valid, slot: 10 },
+      { ...valid, effort: 'future' }, { ...valid, provider: '' }, { ...valid, effort: undefined },
+      valid, { ...valid, effort: 'max' }];
+    expect(normalizePresets(raw)).toEqual([valid]);
+    expect(parsePreferences({ favouriteModels: ['a'] }).modelPresets).toEqual([]);
+  });
+
+  it('keeps hidden, missing, reassigned and incompatible entries unavailable', () => {
+    const available = model({ id: profile.modelId, provider: 'meta',
+      reasoning_variants: [{ id: 'default', label: 'Default' }, { id: 'high', label: 'High' }] });
+    expect(incompatiblePreset(profile, [], [])).toContain('unavailable');
+    expect(incompatiblePreset(profile, [{ ...available, provider: 'changed' }], [])).toContain('unavailable');
+    expect(incompatiblePreset(profile, [available], [available.id])).toContain('Hidden');
+    expect(incompatiblePreset(profile, [{ ...available, reasoning_variants: [] }], [])).toContain('effort');
+    expect(incompatiblePreset(profile, [available], [])).toBeUndefined();
   });
 });

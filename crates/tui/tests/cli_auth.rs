@@ -812,3 +812,96 @@ async fn provider_model_inventory_can_print_reusable_ids_offline() {
     assert_exit(&incompatible, 2, "conflicting output formats");
     assert!(!env.auth_path().exists());
 }
+
+#[tokio::test]
+async fn named_logins_preserve_legacy_keys_and_switch_without_printing_credentials() {
+    let env = TestEnv::new();
+    env.write_models();
+    let secrets = [
+        "single-key-secret",
+        "named-key-secret",
+        "rotated-key-secret",
+        "env-key-secret",
+    ];
+    for (args, input) in [
+        (&["auth", "set", "openai"][..], secrets[0]),
+        (&["login", "openai", "--profile", "work"][..], secrets[1]),
+        (&["auth", "set", "openai"][..], secrets[2]),
+    ] {
+        let result = env.run_cli(args, Some(input), &[]).await;
+        assert_exit(&result, 0, "save key");
+        assert_no_secret(&result, &secrets, "save key");
+    }
+    let saved = || load_auth_file(&env.auth_path()).unwrap();
+    assert_eq!(saved().providers["openai"].api_key, secrets[2]);
+    let disk = std::fs::read_to_string(env.auth_path()).unwrap();
+    assert!(!disk.contains(secrets[1]));
+    for secret in secrets {
+        assert!(!format!("{:?}", saved()).contains(secret));
+    }
+    for args in [
+        &["auth", "switch", "openai", "missing"][..],
+        &["auth", "switch", "openai"],
+        &["auth", "logout", "openai"],
+        &["auth", "logout", "openai", "--profile", "work"],
+        &["login", "openai", "--profile", "../invalid"],
+    ] {
+        let out = env.run_cli(args, Some(secrets[1]), &[]).await;
+        assert_exit(&out, 1, "invalid selection");
+        assert_no_secret(&out, &secrets, "rejected selection");
+        assert_eq!(std::fs::read_to_string(env.auth_path()).unwrap(), disk);
+    }
+    let overrides = [("OPENAI_API_KEY", secrets[3])];
+    let result = env
+        .run_cli(&["auth", "switch", "openai", "default"], None, &overrides)
+        .await;
+    assert_exit(&result, 0, "select default");
+    assert_no_secret(&result, &secrets, "select default");
+    assert!(stdout_of(&result).contains("OPENAI_API_KEY"));
+    assert_eq!(saved().providers["openai"].api_key, secrets[0]);
+    let listed = env
+        .run_cli(&["auth", "list", "--json"], None, &overrides)
+        .await;
+    assert_no_secret(&listed, &secrets, "profile inventory");
+    let inventory: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    let provider = inventory["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["provider"] == "openai")
+        .unwrap();
+    assert_eq!(provider["profiles"], serde_json::json!(["default", "work"]));
+    assert_eq!(provider["source"], "env");
+    let out = env
+        .run_cli(
+            &["auth", "logout", "openai", "--profile", "work"],
+            None,
+            &[],
+        )
+        .await;
+    assert_exit(&out, 0, "remove inactive profile");
+    assert_no_secret(&out, &secrets, "remove inactive");
+    assert_eq!(saved().providers["openai"].profile_names(), vec!["default"]);
+    assert_eq!(saved().providers["openai"].api_key, secrets[0]);
+    assert!(!std::fs::read_to_string(env.auth_path())
+        .unwrap()
+        .contains(secrets[2]));
+}
+
+#[tokio::test]
+async fn malformed_auth_file_never_echoes_a_line_containing_a_key() {
+    let env = TestEnv::new();
+    env.write_models();
+    let path = env.auth_path();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let bad = "[providers.openai]\napi_key = 'secret-value-in-malformed-toml\n";
+    std::fs::write(&path, bad).unwrap();
+    let out = env.run_cli(&["auth", "list", "--json"], None, &[]).await;
+    assert_exit(&out, 1, "malformed credentials");
+    assert_no_secret(
+        &out,
+        &["secret-value-in-malformed-toml"],
+        "credential parser",
+    );
+    assert_eq!(std::fs::read_to_string(path).unwrap(), bad);
+}

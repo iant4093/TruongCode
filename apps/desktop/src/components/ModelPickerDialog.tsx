@@ -8,7 +8,8 @@
 // model change (`set_model`); this component is a thin, controlled view.
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
-import { Boxes, Check, Plug, Search, Star, X } from 'lucide-react';
+import { ArrowLeft, Boxes, Check, ListOrdered, Plug, Search, Star, X } from 'lucide-react';
+import { MODEL_SLOTS, type ModelPresetChoice, type ModelSlot } from '../lib/modelPresets';
 import type { ModelDto } from '../contract';
 import {
   buildModelPicker,
@@ -43,6 +44,7 @@ export function ModelPickerDialog({
   onManageModels,
   onConnectProvider,
   onDismiss,
+  presets,
 }: {
   models: readonly ModelDto[];
   currentModelId: string;
@@ -58,7 +60,18 @@ export function ModelPickerDialog({
   onConnectProvider: () => void;
   /** Esc / close button / click-away: App restores the previously focused control. */
   onDismiss: () => void;
+  presets?: {
+    choices: readonly ModelPresetChoice[];
+    currentLabel: string;
+    canSave: boolean;
+    shortcut: (slot: ModelSlot) => string;
+    save: (slot: ModelSlot) => void;
+    remove: (slot: ModelSlot) => void;
+    apply: (slot: ModelSlot) => void;
+  };
 }) {
+  const [showPresets, setShowPresets] = useState(false);
+  const presetBack = useRef<HTMLButtonElement>(null);
   const [query, setQuery] = useState('');
   const [activeId, setActiveId] = useState<string | null>(currentModelId);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -112,8 +125,13 @@ export function ModelPickerDialog({
   useEffect(() => {
     if (activeOptionId === undefined) return;
     const element = document.getElementById(activeOptionId);
-    element?.scrollIntoView({ block: 'nearest' });
-  }, [activeOptionId, query, favouriteSignature]);
+    element?.scrollIntoView?.({ block: 'nearest' });
+  }, [activeOptionId, query, favouriteSignature, showPresets]);
+
+  useEffect(() => {
+    if (showPresets) presetBack.current?.focus();
+    else inputRef.current?.focus();
+  }, [showPresets]);
 
   function selectRow(row: ModelPickerRow | undefined) {
     if (!row) return;
@@ -166,6 +184,7 @@ export function ModelPickerDialog({
       return;
     }
 
+    if (showPresets) return;
     // Arrow/Home/End navigation ignores modifier chords (word/selection
     // movement inside the search field keeps normal behaviour).
     const plain =
@@ -196,6 +215,57 @@ export function ModelPickerDialog({
 
   const hasQuery = result.query.length > 0;
   const noRows = rows.length === 0;
+
+  if (presets && showPresets) {
+    return (
+      <div className="model-picker-backdrop" onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onDismiss();
+      }}>
+        <div className="model-picker-panel" role="dialog" aria-modal="true"
+          aria-label="Model presets" ref={panelRef} onKeyDown={handlePanelKeyDown}>
+          <div className="model-picker-search">
+            <button className="icon-button" type="button" ref={presetBack}
+              aria-label="Back to models" onClick={() => setShowPresets(false)}>
+              <ArrowLeft size={15} aria-hidden="true" />
+            </button>
+            <strong>Model presets</strong>
+            <button className="icon-button preset-close" type="button" aria-label="Close" onClick={onDismiss}>
+              <X size={15} aria-hidden="true" />
+            </button>
+          </div>
+          <div className="model-picker-list">
+            <p className="preset-note">Save the current model and effort in a numbered slot.</p>
+            <p className="preset-current" title={presets.currentLabel}>{presets.currentLabel}</p>
+            {MODEL_SLOTS.map((slot) => {
+              const item = presets.choices.find((row) => row.preset.slot === slot);
+              const label = item?.label ?? 'Empty';
+              return (
+                <div className="preset-row" key={slot} data-preset-slot={slot}>
+                  <span className="preset-number">{slot}</span>
+                  <button type="button" className="preset-use" disabled={!item || !!item.disabledReason}
+                    aria-label={'Use preset ' + slot + ' · ' + label}
+                    title={item?.disabledReason ?? item?.preset.modelId}
+                    onClick={() => presets.apply(slot)}>
+                    <span>{label}</span>
+                    {item && <small>{item.disabledReason ?? item.preset.provider}</small>}
+                  </button>
+                  <kbd className="preset-shortcut">{presets.shortcut(slot)}</kbd>
+                  <button type="button" className="button button-quiet" disabled={!presets.canSave}
+                    aria-label={(item ? 'Replace preset ' : 'Save preset ') + slot}
+                    title={'Save ' + presets.currentLabel + ' in slot ' + slot}
+                    onClick={() => presets.save(slot)}>{item ? 'Replace' : 'Save'}</button>
+                  <button type="button" className="icon-button" disabled={!item}
+                    aria-label={'Clear preset ' + slot} onClick={() => presets.remove(slot)}>
+                    <X size={13} aria-hidden="true" />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div
@@ -418,6 +488,13 @@ export function ModelPickerDialog({
 
         <div className="model-picker-footer">
           <div className="model-picker-actions">
+            {presets && (
+              <button type="button" className="button button-quiet model-picker-action"
+                onClick={() => setShowPresets(true)}>
+                <ListOrdered size={13} aria-hidden="true" />
+                Presets
+              </button>
+            )}
             <button
               type="button"
               className="button button-quiet model-picker-action"

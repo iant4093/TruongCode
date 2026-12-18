@@ -1040,8 +1040,9 @@ pub async fn list_models(state: State<'_, Arc<AppRuntime>>) -> Result<Vec<ModelD
 pub async fn set_model(
     state: State<'_, Arc<AppRuntime>>,
     model_id: String,
+    preset: Option<crate::app::ModelPresetInput>,
 ) -> Result<WorkspaceSnapshot, String> {
-    state.inner().set_model(&model_id).await
+    state.inner().set_model_with_preset(&model_id, preset).await
 }
 
 /// Rebuild the runtime for another project directory.

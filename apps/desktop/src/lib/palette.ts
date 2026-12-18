@@ -9,6 +9,7 @@ import type { HomeSession, WorkspaceFileMatch } from '../contract';
 import { homeSessionProject, homeSessionTitle, sortHomeSessions } from './home';
 import { orderPinnedFirst } from './sessionState';
 import type { ShortcutHints } from './view';
+import type { ModelPresetChoice, PresetCommand } from './modelPresets';
 
 /** Maximum number of recent-session rows shown in the palette (per query). */
 export const PALETTE_SESSION_LIMIT = 8;
@@ -57,6 +58,7 @@ export type PaletteCommandId =
   | 'go-forward'
   | 'manage-mcp'
   | 'manage-providers'
+  | PresetCommand
   | 'focus-composer';
 
 export interface PaletteCommand {
@@ -81,6 +83,7 @@ export interface PaletteCommandInput {
   hasSession: boolean;
   canNavigateMessages?: boolean;
   canGoBack?: boolean;
+  modelPresets?: readonly ModelPresetChoice[];
   canGoForward?: boolean;
   settingsLocked?: boolean;
   /** True while a turn is running. */
@@ -397,6 +400,18 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
       disabledReason: input.settingsLocked ? 'Another action is in progress' : undefined,
     },
   ];
+  for (const choice of input.modelPresets ?? []) {
+    const { slot, provider, modelId } = choice.preset;
+    commands.push({
+      id: `model-preset-${slot}`,
+      label: 'Model preset ' + slot + ' · ' + choice.label,
+      description: provider + ' / ' + modelId,
+      keywords: ['favorite', 'favourite', 'reasoning', 'switch'],
+      shortcut: choice.shortcut,
+      disabled: !!choice.disabledReason,
+      disabledReason: choice.disabledReason,
+    });
+  }
   return commands;
 }
 

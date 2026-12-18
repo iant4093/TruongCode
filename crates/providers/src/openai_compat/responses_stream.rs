@@ -1,0 +1,610 @@
+//! Incremental, stateless Responses SSE decoding. Display text as it arrives,
+//! but release function calls only after validating the entire completed turn.
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use opencode_core::message::TokenUsage;
+use opencode_core::provider::StreamChunk;
+use serde_json::Value;
+
+const CONFLICT: &str = "Conflicting output identities in Responses stream.";
+const INCOMPLETE: &str = "Incomplete function call in Responses stream.";
+const INVALID: &str = "Malformed Responses stream event.";
+
+#[derive(Default)]
+pub(super) struct Decoder {
+    response_id: String,
+    // Positions determine dispatch order. Item IDs route argument deltas,
+    // while call IDs alone identify calls in the next model request.
+    items: BTreeMap<u64, Item>,
+    indices: HashMap<String, u64>,
+    terminal: bool,
+}
+
+#[derive(Default)]
+struct Item {
+    id: String,
+    kind: String,
+    parts: BTreeMap<u64, Part>,
+    name: String,
+    call_id: String,
+    args: Part,
+    added: bool,
+    incomplete: bool,
+    refused: bool,
+}
+
+#[derive(Default)]
+struct Part {
+    value: String,
+    done: bool,
+}
+
+impl Part {
+    // Done events and terminal output contain snapshots, not more deltas.
+    fn push<'a>(&mut self, text: &'a str, snapshot: bool) -> Result<&'a str, String> {
+        let new = if self.done {
+            if !snapshot || text != self.value {
+                return Err(CONFLICT.into());
+            }
+            ""
+        } else if snapshot {
+            self.done = true;
+            text.strip_prefix(&self.value).ok_or(CONFLICT)?
+        } else {
+            text
+        };
+        self.value.push_str(new);
+        Ok(new)
+    }
+}
+
+fn bind(slot: &mut String, field: &str) -> Result<(), String> {
+    if field.is_empty() || field.contains(char::is_whitespace) || field.contains(char::is_control) {
+        return Err(INVALID.into());
+    }
+    if slot.is_empty() {
+        slot.push_str(field);
+    } else if slot != field {
+        return Err(CONFLICT.into());
+    }
+    Ok(())
+}
+
+impl Item {
+    fn bind_call(&mut self, value: &Value) -> Result<(), String> {
+        for (key, slot) in [("name", &mut self.name), ("call_id", &mut self.call_id)] {
+            if let Some(field) = value.get(key) {
+                bind(slot, field.as_str().ok_or(INVALID)?)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn text(
+        &mut self,
+        channel: &str,
+        index: u64,
+        value: &str,
+        snapshot: bool,
+        out: &mut Vec<StreamChunk>,
+    ) -> Result<(), String> {
+        let summary = channel == "summary_text";
+        bind(
+            &mut self.kind,
+            if summary { "reasoning" } else { "message" },
+        )?;
+        self.refused |= channel == "refusal";
+        let delta = self.parts.entry(index).or_default().push(value, snapshot)?;
+        if !delta.is_empty() {
+            out.push(if summary {
+                StreamChunk::ReasoningDelta(delta.to_owned())
+            } else {
+                StreamChunk::TextDelta(delta.to_owned())
+            });
+        }
+        Ok(())
+    }
+
+    fn content(
+        &mut self,
+        part: &Value,
+        index: u64,
+        out: &mut Vec<StreamChunk>,
+    ) -> Result<(), String> {
+        let channel = match part["type"].as_str() {
+            Some(kind @ ("output_text" | "refusal" | "summary_text")) => kind,
+            _ => return Ok(()),
+        };
+        let value = &part[if channel == "refusal" {
+            "refusal"
+        } else {
+            "text"
+        }];
+        self.text(channel, index, value.as_str().ok_or(INVALID)?, true, out)
+    }
+
+    fn update(
+        &mut self,
+        item: &Value,
+        added: bool,
+        out: &mut Vec<StreamChunk>,
+    ) -> Result<(), String> {
+        bind(&mut self.kind, item["type"].as_str().ok_or(INVALID)?)?;
+        if !added
+            && item
+                .get("status")
+                .is_some_and(|s| !s.is_null() && s != "completed")
+        {
+            self.incomplete = true;
+        }
+        if self.kind == "function_call" {
+            if added && self.added {
+                return Err(CONFLICT.into());
+            }
+            self.added |= added;
+            self.bind_call(item)?;
+            if let Some(args) = item.get("arguments") {
+                self.args.push(args.as_str().ok_or(INVALID)?, !added)?;
+            }
+        } else if matches!(self.kind.as_str(), "message" | "reasoning") {
+            let key = if self.kind == "reasoning" {
+                "summary"
+            } else {
+                "content"
+            };
+            if let Some(parts) = item[key].as_array() {
+                for (index, part) in parts.iter().enumerate() {
+                    if added {
+                        self.refused |= part["type"] == "refusal";
+                    } else {
+                        self.content(part, index as u64, out)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Decoder {
+    fn item(&mut self, index: Option<u64>, id: Option<&str>) -> Result<&mut Item, String> {
+        let known = id.and_then(|id| self.indices.get(id)).copied();
+        // Some relays send item IDs without indices. Preserve encounter
+        // order and verify the positions against any terminal output.
+        let index = index.or(known).unwrap_or_else(|| {
+            if id.is_some() {
+                self.items
+                    .last_key_value()
+                    .map_or(0, |(&i, _)| i.saturating_add(1))
+            } else {
+                0
+            }
+        });
+        if known.is_some_and(|old| old != index) {
+            return Err(CONFLICT.into());
+        }
+        let item = self.items.entry(index).or_default();
+        if let Some(id) = id {
+            bind(&mut item.id, id)?;
+            if known.is_none() {
+                self.indices.insert(id.to_owned(), index);
+            }
+        }
+        Ok(item)
+    }
+
+    pub(super) fn event(&mut self, value: &Value) -> Result<Vec<StreamChunk>, String> {
+        if self.terminal {
+            return Err("Responses stream already ended.".into());
+        }
+        let result = self.decode(value);
+        self.terminal |= result.is_err();
+        result
+    }
+
+    fn decode(&mut self, value: &Value) -> Result<Vec<StreamChunk>, String> {
+        if !value["error"].is_null() || !value["response"]["error"].is_null() {
+            return Err("Responses request failed.".into());
+        }
+        let kind = value["type"].as_str().unwrap_or_default();
+        let mut out = Vec::new();
+        let done = kind.ends_with(".done");
+        let route = || {
+            let index = value
+                .get("output_index")
+                .map(|v| v.as_u64().ok_or(INVALID))
+                .transpose()?;
+            let id = value
+                .get("item_id")
+                .map(|v| v.as_str().ok_or(INVALID))
+                .transpose()?;
+            Ok::<_, &str>((index, id))
+        };
+        let content = value["content_index"].as_u64().unwrap_or_default();
+        let summary = value["summary_index"].as_u64().unwrap_or_default();
+        match kind {
+            "error" | "response.error" | "response.failed" | "response.cancelled" => {
+                return Err("Responses request failed or was cancelled.".into());
+            }
+            "response.created"
+            | "response.in_progress"
+            | "response.completed"
+            | "response.incomplete" => {
+                let response = &value["response"];
+                if let Some(id) = response["id"].as_str() {
+                    bind(&mut self.response_id, id)?;
+                }
+                if matches!(kind, "response.completed" | "response.incomplete") {
+                    self.terminal = true;
+                    self.finish(response, kind == "response.incomplete", &mut out)?;
+                }
+            }
+            "response.output_item.added" | "response.output_item.done" => {
+                let (index, id) = route()?;
+                let item = &value["item"];
+                self.item(index, item_id(item, id)?)?
+                    .update(item, !done, &mut out)?;
+            }
+            "response.function_call_arguments.delta" | "response.function_call_arguments.done" => {
+                let (index, id) = route()?;
+                let slot = index.or_else(|| id.and_then(|id| self.indices.get(id).copied()));
+                if !slot.is_some_and(|i| self.items.get(&i).is_some_and(|it| it.added)) {
+                    return Err(INCOMPLETE.into());
+                }
+                let item = self.item(index, id)?;
+                item.bind_call(value)?;
+                let field = if done { "arguments" } else { "delta" };
+                item.args
+                    .push(value[field].as_str().ok_or(INCOMPLETE)?, done)?;
+            }
+            "response.output_text.delta"
+            | "response.output_text.done"
+            | "response.refusal.delta"
+            | "response.refusal.done"
+            | "response.reasoning_summary_text.delta"
+            | "response.reasoning_summary_text.done" => {
+                let (index, id) = route()?;
+                let (channel, part, field) = if kind.starts_with("response.reasoning") {
+                    ("summary_text", summary, "text")
+                } else if kind.starts_with("response.refusal") {
+                    ("refusal", content, "refusal")
+                } else {
+                    ("output_text", content, "text")
+                };
+                let text = value[if done { field } else { "delta" }]
+                    .as_str()
+                    .ok_or(INVALID)?;
+                self.item(index, id)?
+                    .text(channel, part, text, done, &mut out)?;
+            }
+            "response.content_part.added" if value["part"]["type"] == "refusal" => {
+                let (index, id) = route()?;
+                self.item(index, id)?.refused = true;
+            }
+            "response.content_part.done" | "response.reasoning_summary_part.done" => {
+                let (index, id) = route()?;
+                let part = if kind == "response.content_part.done" {
+                    content
+                } else {
+                    summary
+                };
+                self.item(index, id)?
+                    .content(&value["part"], part, &mut out)?;
+            }
+            _ => {}
+        }
+        Ok(out)
+    }
+
+    fn finish(
+        &mut self,
+        response: &Value,
+        incomplete: bool,
+        out: &mut Vec<StreamChunk>,
+    ) -> Result<(), String> {
+        let expected = if incomplete {
+            "incomplete"
+        } else {
+            "completed"
+        };
+        if !response.is_object() || response.get("status").is_some_and(|s| s != expected) {
+            return Err("Invalid terminal status in Responses stream.".into());
+        }
+        let mut stop = match (
+            incomplete,
+            response["incomplete_details"]["reason"].as_str(),
+        ) {
+            (false, None) => "stop",
+            (true, Some("max_output_tokens")) => "length",
+            (true, Some("content_filter")) => "content_filter",
+            _ => return Err("Unrecognized incomplete Responses result.".into()),
+        };
+        if let Some(items) = response.get("output") {
+            let items = items.as_array().ok_or(INVALID)?;
+            for (index, item) in items.iter().enumerate() {
+                if incomplete && item["type"] == "function_call" {
+                    continue;
+                }
+                self.item(Some(index as u64), item_id(item, None)?)?
+                    .update(item, false, out)?;
+            }
+            if !incomplete
+                && self
+                    .items
+                    .iter()
+                    .any(|(&i, item)| item.kind == "function_call" && i >= items.len() as u64)
+            {
+                return Err(INCOMPLETE.into());
+            }
+        }
+        if self.items.values().any(|item| item.refused) {
+            stop = "refusal";
+        }
+        if stop == "stop" {
+            let mut ids = HashSet::new();
+            for item in self.items.values() {
+                if item.incomplete {
+                    return Err("Unfinished output item in completed response.".into());
+                }
+                if item.kind != "function_call" {
+                    continue;
+                }
+                if item.name.is_empty()
+                    || item.call_id.is_empty()
+                    || !item.args.done
+                    || !ids.insert(&item.call_id)
+                    || !serde_json::from_str::<Value>(&item.args.value).is_ok_and(|v| v.is_object())
+                {
+                    return Err(INCOMPLETE.into());
+                }
+                stop = "tool_calls";
+                out.push(StreamChunk::ToolCallStart {
+                    call_id: item.call_id.clone(),
+                    name: item.name.clone(),
+                });
+                out.push(StreamChunk::ToolCallArgsDelta {
+                    call_id: item.call_id.clone(),
+                    delta: item.args.value.clone(),
+                });
+            }
+        }
+        if let Some(usage) = response["usage"].as_object() {
+            let count = |n: Option<&Value>| n.and_then(super::value_as_u32).unwrap_or_default();
+            let details = usage.get("input_tokens_details");
+            out.push(StreamChunk::Usage(TokenUsage {
+                input_tokens: count(usage.get("input_tokens")),
+                output_tokens: count(usage.get("output_tokens")),
+                cache_read_tokens: count(details.and_then(|d| d.get("cached_tokens"))),
+                cache_write_tokens: count(details.and_then(|d| d.get("cache_write_tokens"))),
+            }));
+        }
+        out.push(StreamChunk::Done {
+            stop_reason: stop.into(),
+        });
+        Ok(())
+    }
+}
+
+fn item_id<'a>(item: &'a Value, mut id: Option<&'a str>) -> Result<Option<&'a str>, String> {
+    for key in ["id", "item_id"] {
+        if let Some(value) = item.get(key) {
+            let current = value.as_str().ok_or(INVALID)?;
+            if id.is_some_and(|prior| prior != current) {
+                return Err(CONFLICT.into());
+            }
+            id = Some(current);
+        }
+    }
+    Ok(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use StreamChunk::*;
+
+    fn call(id: &str, call: &str, args: &str) -> Value {
+        json!({"type":"function_call", "id":id, "call_id":call, "name":"read", "arguments":args})
+    }
+
+    fn done(reason: &str) -> StreamChunk {
+        Done {
+            stop_reason: reason.to_owned(),
+        }
+    }
+
+    fn completed(output: Value) -> Value {
+        json!({"type":"response.completed","response":{"status":"completed","output":output}})
+    }
+
+    #[test]
+    fn text_and_summary_snapshots_emit_only_missing_suffixes_and_no_encrypted_fields() {
+        let mut decoder = Decoder::default();
+        let mut chunks = Vec::new();
+        for event in [
+            json!({"type":"response.created","response":{"id":"resp"}}),
+            json!({"type":"response.reasoning_summary_text.delta","item_id":"r","output_index":0,"delta":"Plan"}),
+            json!({"type":"response.reasoning_summary_text.done","item_id":"r","output_index":0,"text":"Plan."}),
+            json!({"type":"response.output_text.delta","item_id":"m","output_index":1,"delta":"Hel"}),
+            json!({"type":"response.output_text.done","item_id":"m","output_index":1,"text":"Hello"}),
+            json!({"type":"response.completed","response":{"id":"resp","usage":{"input_tokens":19,"output_tokens":4,"input_tokens_details":{"cached_tokens":7}},
+            "output":[
+                {"type":"reasoning","id":"r","encrypted_content":"never emit","summary":[{"type":"summary_text","text":"Plan."}]},
+                {"type":"message","id":"m","content":[{"type":"output_text","text":"Hello"},{"type":"output_text","text":"!"}]}
+            ]}}),
+        ] {
+            chunks.extend(decoder.event(&event).unwrap());
+        }
+        assert_eq!(
+            chunks,
+            vec![
+                ReasoningDelta("Plan".into()),
+                ReasoningDelta(".".into()),
+                TextDelta("Hel".into()),
+                TextDelta("lo".into()),
+                TextDelta("!".into()),
+                Usage(TokenUsage {
+                    input_tokens: 19,
+                    output_tokens: 4,
+                    cache_read_tokens: 7,
+                    cache_write_tokens: 0
+                }),
+                done("stop")
+            ]
+        );
+        assert!(decoder.event(&completed(json!([]))).is_err());
+    }
+
+    #[test]
+    fn interleaved_arguments_stay_buffered_and_release_once_in_output_order() {
+        let mut decoder = Decoder::default();
+        let args = r#"{"path":"a"}"#;
+        let a = call("fc_a", "call_a", args);
+        let b = call("fc_b", "call_b", "{}");
+        for event in [
+            json!({"type":"response.output_item.added","output_index":1,"item":call("fc_b","call_b","")}),
+            json!({"type":"response.output_item.added","output_index":0,"item":call("fc_a","call_a","")}),
+            json!({"type":"response.function_call_arguments.delta","item_id":"fc_a","output_index":0,"delta":"{"}),
+            json!({"type":"response.function_call_arguments.delta","item_id":"fc_b","delta":"{}"}),
+            json!({"type":"response.function_call_arguments.delta","item_id":"fc_a","delta":&args[1..]}),
+            json!({"type":"response.function_call_arguments.done","item_id":"fc_b","arguments":"{}"}),
+            json!({"type":"response.output_item.done","output_index":1,"item":b}),
+        ] {
+            assert!(decoder.event(&event).unwrap().is_empty());
+        }
+        assert_eq!(
+            decoder.event(&completed(json!([a, b]))).unwrap(),
+            vec![
+                ToolCallStart {
+                    call_id: "call_a".into(),
+                    name: "read".into()
+                },
+                ToolCallArgsDelta {
+                    call_id: "call_a".into(),
+                    delta: args.into()
+                },
+                ToolCallStart {
+                    call_id: "call_b".into(),
+                    name: "read".into()
+                },
+                ToolCallArgsDelta {
+                    call_id: "call_b".into(),
+                    delta: "{}".into()
+                },
+                done("tool_calls")
+            ]
+        );
+    }
+
+    #[test]
+    fn terminal_only_and_finalized_stream_only_calls_are_equivalent() {
+        let output = call("fc", "call", "{}");
+        let mut decoder = Decoder::default();
+        let expected = decoder.event(&completed(json!([output]))).unwrap();
+        assert!(matches!(&expected[0], ToolCallStart {call_id,..} if call_id == "call"));
+        let mut decoder = Decoder::default();
+        assert!(decoder
+            .event(&json!({"type":"response.output_item.done","output_index":0,"item":output}))
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            decoder
+                .event(&json!({"type":"response.completed","response":{"status":"completed"}}))
+                .unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn incomplete_failed_and_refused_responses_never_release_buffered_calls() {
+        for (reason, expected) in [
+            ("max_output_tokens", "length"),
+            ("content_filter", "content_filter"),
+        ] {
+            let mut decoder = Decoder::default();
+            decoder.event(&json!({"type":"response.output_item.added","output_index":0,"item":call("fc","call","{")})).unwrap();
+            assert_eq!(decoder.event(&json!({"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":reason}}})).unwrap(), vec![done(expected)]);
+        }
+        let mut decoder = Decoder::default();
+        assert_eq!(
+            decoder
+                .event(&json!({"type":"response.refusal.delta","output_index":1,"delta":"No."}))
+                .unwrap(),
+            vec![TextDelta("No.".into())]
+        );
+        let refusal = json!({"type":"message","content":[{"type":"refusal","refusal":"No."}]});
+        assert_eq!(
+            decoder
+                .event(&completed(json!([call("fc", "call", "{}"), refusal])))
+                .unwrap(),
+            vec![done("refusal")]
+        );
+        for kind in ["error", "response.failed", "response.cancelled"] {
+            let mut decoder = Decoder::default();
+            assert!(decoder.event(&json!({"type":"response.output_item.done","output_index":0,"item":call("fc","call","{}")})).unwrap().is_empty());
+            let error = decoder
+                .event(&json!({"type":kind,"message":"SENSITIVE"}))
+                .unwrap_err();
+            assert!(!error.contains("SENSITIVE"));
+        }
+    }
+
+    #[test]
+    fn refusal_header_blocks_tools_even_if_refusal_text_is_missing() {
+        let mut decoder = Decoder::default();
+        decoder.event(&json!({"type":"response.content_part.added","output_index":1,"part":{"type":"refusal"}})).unwrap();
+        let output = json!([call("fc","c","{}"),{"type":"message","content":[]}]);
+        assert_eq!(
+            decoder.event(&completed(output)).unwrap(),
+            vec![done("refusal")]
+        );
+    }
+
+    #[test]
+    fn id_only_relay_routes_parallel_arguments_and_rejects_changed_final_bytes() {
+        let mut decoder = Decoder::default();
+        for (id, call_id) in [("first", "a"), ("second", "b")] {
+            decoder
+                .event(&json!({"type":"response.output_item.added","item":call(id,call_id,"")}))
+                .unwrap();
+        }
+        for id in ["second", "first"] {
+            decoder.event(&json!({"type":"response.function_call_arguments.done","item_id":id,"arguments":"{}"})).unwrap();
+        }
+        let output = json!([
+            call("first", "a", "{}"),
+            call("second", "b", r#"{"extra":1}"#)
+        ]);
+        assert!(decoder.event(&completed(output)).is_err());
+    }
+
+    #[test]
+    fn rejects_unfinished_or_conflicting_calls_without_argument_disclosure() {
+        for event in [
+            json!({"type":"response.completed","response":{}}),
+            json!({"error":{"message":"SENSITIVE"}}),
+            json!({"type":"response.completed","response":{"error":{"message":"SENSITIVE"}}}),
+            json!({"type":"response.completed","response":{"status":"failed"}}),
+            completed(json!([])),
+            completed(json!([call("fc", "other", "{}")])),
+            completed(json!([call("changed", "call", "{}")])),
+            completed(json!([call("fc", "call", "{}"), call("fc2", "call", "{}")])),
+            completed(json!([call("fc", "call", "SENSITIVE")])),
+            completed(json!([call("fc", "call", "[]")])),
+            json!({"type":"response.output_item.done","item":{"id":"fc","type":"function_call","name":"write"}}),
+            json!({"type":"response.output_item.done","output_index":0,"item_id":"other","item":call("fc","call","{}")}),
+            json!({"type":"response.function_call_arguments.delta","output_index":-1,"item_id":"fc","delta":"{}"}),
+            json!({"type":"response.function_call_arguments.done","output_index":0,"call_id":"other","arguments":"{}"}),
+            json!({"type":"response.function_call_arguments.delta","output_index":1,"item_id":"fc","delta":"SENSITIVE"}),
+        ] {
+            let mut decoder = Decoder::default();
+            assert!(decoder.event(&json!({"type":"response.output_item.added","output_index":0,"item":call("fc","call","")})).unwrap().is_empty());
+            let error = decoder.event(&event).unwrap_err();
+            assert!(!error.contains("SENSITIVE"));
+            assert!(decoder
+                .event(&completed(json!([call("fc", "call", "{}")])))
+                .is_err());
+        }
+    }
+}

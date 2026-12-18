@@ -1,10 +1,13 @@
-//! OpenAI-compatible Chat Completions streaming adapter (owned by T1.A2).
+//! OpenAI-compatible Chat Completions and stateless Responses streaming.
 //!
 //! Streams `POST {base_url}/chat/completions` SSE responses into
 //! [`opencode_core::provider::StreamChunk`]s. The adapter accumulates
 //! fragmented `delta.tool_calls` by `index`, captures scalar and structured reasoning,
 //! always requests usage (`stream_options.include_usage`), and applies the
 //! frozen provider retry policy before any chunk is yielded.
+
+mod responses_request;
+mod responses_stream;
 
 use crate::timeout::{
     http_client, response_retry_after, retry_veto, should_retry, ProviderTimeouts,
@@ -31,7 +34,8 @@ const ERROR_EXCERPT_CHARS: usize = 512;
 /// Connection settings for [`OpenAiCompatProvider`].
 ///
 /// `base_url` is the API prefix (for OpenAI: `https://api.openai.com/v1`); the
-/// adapter appends `/chat/completions`. A trailing `/` is ignored.
+/// adapter appends `/chat/completions`. An explicit endpoint ending in
+/// `/responses` selects the Responses API. A trailing `/` is ignored.
 #[derive(Clone, PartialEq, Eq)]
 pub struct OpenAiCompatConfig {
     pub base_url: String,
@@ -103,8 +107,18 @@ impl OpenAiCompatProvider {
         self
     }
 
+    fn uses_responses(&self) -> bool {
+        self.config
+            .base_url
+            .trim_end_matches('/')
+            .ends_with("/responses")
+    }
+
     fn endpoint(&self) -> String {
         let base = self.config.base_url.trim_end_matches('/');
+        if self.uses_responses() || base.ends_with("/chat/completions") {
+            return base.to_owned();
+        }
         format!("{base}/chat/completions")
     }
 
@@ -228,7 +242,10 @@ impl OpenAiCompatProvider {
         let body = response
             .bytes_stream()
             .map(|item| item.map(|chunk| chunk.to_vec()));
-        let state = ResponseState::new(Box::pin(body), self.config.api_key.clone());
+        let mut state = ResponseState::new(Box::pin(body), self.config.api_key.clone());
+        if self.uses_responses() {
+            state.responses = Some(responses_stream::Decoder::default());
+        }
         Box::pin(futures::stream::unfold(state, |mut state| async move {
             let item = state.next_item().await?;
             Some((item, state))
@@ -245,7 +262,11 @@ impl Provider for OpenAiCompatProvider {
     async fn stream(&self, request: CompletionRequest) -> Result<ProviderStream, ProviderError> {
         let client = self.client.as_ref().map_err(Clone::clone)?;
         let url = self.endpoint();
-        let body = encode_for_endpoint(&request, &url)?;
+        let body = if self.uses_responses() {
+            responses_request::encode(&request)
+        } else {
+            encode_for_endpoint(&request, &url)?
+        };
         let mut attempt: u32 = 0;
         loop {
             let error = match self
@@ -731,6 +752,7 @@ struct ResponseState {
     data: String,
     has_event_data: bool,
     first_line: bool,
+    responses: Option<responses_stream::Decoder>,
     tools: BTreeMap<u64, PendingToolCall>,
     last_tool_index: Option<u64>,
     next_free_index: u64,
@@ -757,6 +779,7 @@ impl ResponseState {
             data: String::new(),
             has_event_data: false,
             first_line: true,
+            responses: None,
             tools: BTreeMap::new(),
             last_tool_index: None,
             next_free_index: 0,
@@ -888,6 +911,11 @@ impl ResponseState {
 
     fn handle_event(&mut self, event_name: &str, payload: &str) {
         let trimmed = payload.trim();
+        if self.responses.is_some() && event_name == "error" {
+            // Do not echo provider bodies, which may contain tool arguments.
+            self.fail_stream("Responses provider returned an error event".into());
+            return;
+        }
         if event_name == "error" {
             let detail = match serde_json::from_str::<Value>(trimmed) {
                 Ok(value) => {
@@ -923,7 +951,19 @@ impl ResponseState {
                 return;
             }
         };
-        self.handle_json(&value);
+        if let Some(decoder) = &mut self.responses {
+            match decoder.event(&value) {
+                Ok(chunks) => {
+                    self.terminal = matches!(chunks.last(), Some(StreamChunk::Done { .. }));
+                    self.queue.extend(chunks.into_iter().map(Ok));
+                }
+                Err(message) => {
+                    self.fail_stream(redact_secret(&bounded_excerpt(&message), &self.api_key))
+                }
+            }
+        } else {
+            self.handle_json(&value);
+        }
     }
 
     fn handle_json(&mut self, value: &Value) {
@@ -1156,6 +1196,10 @@ impl ResponseState {
         if self.terminal || self.done_emitted {
             return;
         }
+        if self.responses.is_some() {
+            self.fail_stream("Responses stream ended without a terminal response".into());
+            return;
+        }
         if self.conflicting_finish {
             if let Some(usage) = self.usage.take() {
                 self.queue.push_back(Ok(StreamChunk::Usage(usage)));
@@ -1208,7 +1252,7 @@ impl ResponseState {
         if self.terminal {
             return;
         }
-        if self.finish_reason.is_some() {
+        if self.responses.is_some() || self.finish_reason.is_some() {
             self.finalize_completion();
         } else {
             let message = redact_secret(

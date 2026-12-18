@@ -441,6 +441,9 @@ fn transcript_layout(
                 }
                 out.extend(body);
             }
+            TranscriptEntry::Reasoning { .. } if state.hide_thinking => {
+                out.push(Line::styled("┄ thinking hidden · F6", theme.muted_style()));
+            }
             TranscriptEntry::Reasoning { message_id, text } => {
                 let streaming =
                     state.busy && is_last && state.stream_reasoning == Some(*message_id);
@@ -579,7 +582,13 @@ fn render_tool_card(
             Style::new().fg(theme.error).add_modifier(Modifier::BOLD),
         ),
     };
-    let caret = if card.expanded { "▾" } else { "▸" };
+    let caret = if state.hide_tool_details {
+        "·"
+    } else if card.expanded {
+        "▾"
+    } else {
+        "▸"
+    };
     let mut spans: Vec<Span<'static>> = vec![
         Span::styled(
             format!("  {caret} "),
@@ -593,7 +602,11 @@ fn render_tool_card(
             Style::new().fg(theme.text).add_modifier(Modifier::BOLD),
         ),
     ];
-    let arguments = card.arguments_summary();
+    let arguments = if state.hide_tool_details {
+        String::new()
+    } else {
+        card.arguments_summary()
+    };
     if !arguments.is_empty() {
         let budget = width.saturating_sub(24).clamp(8, 72);
         spans.push(Span::styled(" ", Style::new().fg(theme.muted)));
@@ -624,6 +637,9 @@ fn render_tool_card(
             theme.muted
         }),
     ));
+    if state.hide_tool_details {
+        spans.push(Span::styled(" · details hidden · F7", theme.muted_style()));
+    }
     let mut header = Line::from(spans);
     if selected {
         let padding = width.saturating_sub(header.width());
@@ -636,7 +652,7 @@ fn render_tool_card(
         header.style = Style::new().bg(theme.selection_bg);
     }
     out.push(header);
-    if !card.expanded {
+    if !card.expanded || state.hide_tool_details {
         return;
     }
 
@@ -1713,7 +1729,7 @@ fn render_model_picker(
     } else {
         let window = visible_window(selected, state.catalog_models.len(), inner_height);
         for (index, model) in state
-            .catalog_models
+            .model_picker_rows()
             .iter()
             .enumerate()
             .skip(window)
@@ -1750,6 +1766,8 @@ fn render_model_picker(
             ];
             if is_current {
                 spans.push(Span::styled("  ● current", Style::new().fg(theme.success)));
+            } else if state.recent_models.contains(&model.id) {
+                spans.push(Span::styled("  recent", Style::new().fg(theme.accent_soft)));
             }
             let mut line = Line::from(spans);
             if is_selected {

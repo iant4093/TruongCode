@@ -34728,3 +34728,49 @@ fn windows_installer_uses_native_webview_bootstrap_and_non_destructive_hooks() {
     );
     assert_eq!(config["plugins"]["updater"]["requireSignedVersion"], true);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_preset_ipc_applies_one_guarded_pair_and_rolls_back_missing_auth() {
+    let fixture = WorkspaceFixture::new("http://127.0.0.1:9");
+    enable_reasoning_catalog(&fixture, "http://127.0.0.1:9");
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    let (runtime, _) = start_runtime(&fixture).await;
+    app.manage(Arc::clone(&runtime));
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let id = runtime.new_session().await.unwrap().session.id;
+    let workspace = runtime.bootstrap().await.unwrap().workspace_path;
+    let preset = |model: &str, provider: &str, effort: &str, session: Uuid| {
+        invoke_ipc(
+            &webview,
+            "set_model",
+            json!({"modelId":model, "preset":{
+                "provider":provider, "effort":effort, "session_id":session, "workspace":workspace
+            }}),
+        )
+    };
+    let changed = preset(CHEAP_MODEL, "anthropic", "high", id).unwrap();
+    assert_eq!(changed["model_id"], CHEAP_MODEL);
+    assert_eq!(changed["session"]["id"], id.to_string());
+    assert_eq!(changed["reasoning_effort"], "high");
+    let before = std::fs::read(&fixture.paths.global_config).unwrap();
+    let config = read_global_config(&fixture.paths.global_config).unwrap();
+    assert_eq!(config["default_model"].as_str(), Some(CHEAP_MODEL));
+    assert_eq!(config["reasoning_effort"].as_str(), Some("high"));
+    assert!(preset(TEST_MODEL, "other", "high", id).is_err());
+    assert!(preset(TEST_MODEL, "anthropic", "low", Uuid::new_v4()).is_err());
+    assert!(preset("gpt-test", "openai", "high", id).is_err());
+    fixture.paths.auth_store().remove_api_key("openai").unwrap();
+    assert!(preset("gpt-test", "openai", "default", id).is_err());
+    assert_eq!(std::fs::read(&fixture.paths.global_config).unwrap(), before);
+    let unchanged = runtime.bootstrap().await.unwrap();
+    assert_eq!(unchanged.model_id, CHEAP_MODEL);
+    assert_eq!(unchanged.session.unwrap().model_id, CHEAP_MODEL);
+    assert_eq!(unchanged.reasoning_effort, Some(ReasoningEffort::High));
+    let reset = preset(CHEAP_MODEL, "anthropic", "default", id).unwrap();
+    assert_eq!(reset["reasoning_effort"], Value::Null);
+    runtime.shutdown().await;
+}

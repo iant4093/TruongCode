@@ -91,6 +91,9 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
         "Scroll the transcript; PgDn at the bottom follows latest",
     ),
     ("Mouse wheel", "Scroll the transcript"),
+    ("F2 / Shift+F2", "Next / previous recent model"),
+    ("F6", "Hide or show thinking"),
+    ("F7", "Hide or restore tool details"),
     ("Ctrl+F", "Find messages in this chat"),
     ("Alt+↑ / ↓", "Previous or next prompt"),
     ("Ctrl+Home / End", "First message or follow latest"),
@@ -208,6 +211,35 @@ impl AppState {
 
         // Any other key disarms a pending idle quit.
         self.reset_interrupt();
+
+        // Session-manager F2 and modal approvals have priority. No shortcut
+        // should discard an unsent draft, or interrupt a running model turn.
+        if !ctrl && !alt && key.kind == KeyEventKind::Press {
+            match key.code {
+                KeyCode::F(2) => {
+                    if self.worker_parent.is_some() {
+                        self.worker_notice();
+                    } else if self.busy || self.cancelling {
+                        self.push_notice(
+                            NoticeKind::Warning,
+                            "Wait for this turn to finish before switching models.",
+                        );
+                    } else {
+                        return vec![Effect::CycleModel { reverse: shift }];
+                    }
+                    return Vec::new();
+                }
+                KeyCode::F(6) if !shift => {
+                    self.hide_thinking = !self.hide_thinking;
+                    return Vec::new();
+                }
+                KeyCode::F(7) if !shift => {
+                    self.hide_tool_details = !self.hide_tool_details;
+                    return Vec::new();
+                }
+                _ => {}
+            }
+        }
 
         // F8 also works on terminals that intercept Ctrl+Q for flow control.
         let queue_key = (ctrl && matches!(key.code, KeyCode::Char('q' | 'Q')))
@@ -441,7 +473,12 @@ impl AppState {
             KeyCode::Char(ch) if !alt => {
                 if self.composer.is_empty() {
                     match ch {
-                        't' | 'T' if !self.has_files() && !self.busy && self.tool_count() > 0 => {
+                        't' | 'T'
+                            if !self.hide_tool_details
+                                && !self.has_files()
+                                && !self.busy
+                                && self.tool_count() > 0 =>
+                        {
                             self.toggle_latest_tool();
                             return Vec::new();
                         }

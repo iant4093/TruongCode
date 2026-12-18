@@ -171,6 +171,9 @@ impl AppState {
             .enumerate()
             .rev()
             .filter_map(|(index, entry)| {
+                if self.hide_thinking && matches!(entry, TranscriptEntry::Reasoning { .. }) {
+                    return None;
+                }
                 if prompts_only && !matches!(entry, TranscriptEntry::User { .. }) {
                     return None;
                 }

@@ -153,6 +153,15 @@ const MAC_KEYS: Record<KeymapActionId, string[]> = {
   cycleVariant: ['⇧⌘D'],
   cycleAgent: ['⌘.'],
   reverseCycleAgent: ['⇧⌘.'],
+  modelPreset1: ['⌥1'],
+  modelPreset2: ['⌥2'],
+  modelPreset3: ['⌥3'],
+  modelPreset4: ['⌥4'],
+  modelPreset5: ['⌥5'],
+  modelPreset6: ['⌥6'],
+  modelPreset7: ['⌥7'],
+  modelPreset8: ['⌥8'],
+  modelPreset9: ['⌥9'],
   toggleTerminal: ['⌘J', '⌃`'],
 };
 
@@ -193,6 +202,15 @@ const OTHER_KEYS: Record<KeymapActionId, string[]> = {
   cycleVariant: ['Ctrl+Shift+D'],
   cycleAgent: ['Ctrl+.'],
   reverseCycleAgent: ['Ctrl+Shift+.'],
+  modelPreset1: ['Alt+1'],
+  modelPreset2: ['Alt+2'],
+  modelPreset3: ['Alt+3'],
+  modelPreset4: ['Alt+4'],
+  modelPreset5: ['Alt+5'],
+  modelPreset6: ['Alt+6'],
+  modelPreset7: ['Alt+7'],
+  modelPreset8: ['Alt+8'],
+  modelPreset9: ['Alt+9'],
   toggleTerminal: ['Ctrl+J', 'Ctrl+`'],
 };
 
@@ -250,7 +268,8 @@ describe('action registry', () => {
     // T242: jump to message and previous/next user prompts.
     // T271: Add selection to chat from a source file.
     // T278: Back, Forward, MCP servers and Providers.
-    expect(ACTION_IDS).toHaveLength(37);
+    // T285: nine independently rebindable model presets.
+    expect(ACTION_IDS).toHaveLength(46);
     expect(KEYMAP_GROUPS.map((group) => group.title)).toEqual([
       'General',
       'Tabs',
@@ -1271,6 +1290,7 @@ describe('fixed shortcut helpers (hardcoded in App, never editable)', () => {
       const swallow = defaultSwallowChords(isMac);
       for (const action of KEYMAP_ACTIONS) {
         if (
+          action.id.startsWith('modelPreset') ||
           action.id === 'addFileSelection' ||
           action.id === 'jumpMessage' ||
           action.id === 'previousMessage' ||
@@ -1376,7 +1396,7 @@ describe('Settings → Shortcuts model', () => {
       'Models',
       'Terminal',
     ]);
-    expect(shortcutRowCounts(mac)).toEqual({ editable: 37, fixed: 14 });
+    expect(shortcutRowCounts(mac)).toEqual({ editable: 46, fixed: 14 });
     for (const group of mac) {
       for (const row of group.rows) {
         if (row.kind === 'action') {
@@ -1390,7 +1410,7 @@ describe('Settings → Shortcuts model', () => {
       }
     }
     const other = shortcutGroups(false);
-    expect(shortcutRowCounts(other)).toEqual({ editable: 37, fixed: 14 });
+    expect(shortcutRowCounts(other)).toEqual({ editable: 46, fixed: 14 });
     for (const group of other) {
       for (const row of group.rows) {
         if (row.kind === 'action') expect(row.keys, row.action.id).toEqual(OTHER_KEYS[row.action.id]);

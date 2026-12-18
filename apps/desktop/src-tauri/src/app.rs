@@ -145,6 +145,39 @@ use crate::workspace_watch::{
 };
 use crate::worktrees::{WorktreeCreateResult, WorktreeList, WorktreeSettings};
 
+/// A saved picker slot. Bind to the chat or draft that issued the request so
+/// a late shortcut cannot update a different workspace, model or provider.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelPresetInput {
+    pub workspace: String,
+    pub session_id: Option<Uuid>,
+    pub provider: String,
+    pub effort: String,
+}
+
+impl ModelPresetInput {
+    fn validate(
+        &self,
+        runtime: &Runtime,
+        model_id: &str,
+    ) -> Result<Option<ReasoningEffort>, String> {
+        let model = runtime
+            .loaded
+            .catalog
+            .model(model_id)
+            .filter(|model| model.provider == self.provider)
+            .ok_or_else(|| "This model preset is no longer in the catalog.".to_owned())?;
+        let effort = parse_reasoning_effort_arg(Some(&self.effort))?;
+        if self.effort != effort.map_or("default", ReasoningEffort::as_str)
+            || effort.is_some_and(|value| !model.reasoning_efforts().contains(&value))
+        {
+            return Err("This reasoning effort is unavailable. Save the preset again.".to_owned());
+        }
+        Ok(effort)
+    }
+}
+
 /// Environment variable that overrides the workspace opened at startup.
 ///
 /// When unset the startup workspace is the process current directory (unless
@@ -5773,6 +5806,14 @@ impl AppRuntime {
     /// returns the actionable error. On success the active session's
     /// `model_id` is updated and its runner is rebuilt for the new model.
     pub async fn set_model(&self, model_id: &str) -> Result<WorkspaceSnapshot, String> {
+        self.set_model_with_preset(model_id, None).await
+    }
+
+    pub(crate) async fn set_model_with_preset(
+        &self,
+        model_id: &str,
+        preset: Option<ModelPresetInput>,
+    ) -> Result<WorkspaceSnapshot, String> {
         let model_id = model_id.trim();
         if model_id.is_empty() {
             return Err("model id cannot be empty".to_owned());
@@ -5784,21 +5825,60 @@ impl AppRuntime {
                 // T65: picking the model that is already shown is a no-op only
                 // for Build; with a custom agent active a model pick resets to
                 // Build so the chosen chat model really takes effect.
-                if runtime.model.id == model_id && state.agent == DEFAULT_AGENT_ID {
+                if preset.is_none()
+                    && runtime.model.id == model_id
+                    && state.agent == DEFAULT_AGENT_ID
+                {
                     drop(state);
                     return self.snapshot().await;
                 }
             }
         }
-        self.begin_transition().await?;
+        if preset.is_some() {
+            self.begin_scoped_idle_transition(
+                &[],
+                "Finish the running turn before applying a model preset.",
+            )
+            .await?;
+        } else {
+            self.begin_transition().await?;
+        }
+        let mut rollback = None;
         let result: Result<(), String> = async {
             let runtime = self.require_runtime().await?;
-            let mode = self.inner.lock().await.mode;
-            // Picking another model resets the reasoning variant to that model's
-            // default (Default/None): a variant selected for the previous model
-            // must never carry across a model switch. Persisting "default" also
-            // keeps the next launch/new session on the reset value.
-            if let Err(error) = persist_reasoning_effort(&runtime.loaded.paths, None) {
+            let mode = {
+                let state = self.inner.lock().await;
+                require_primary(state.session.as_ref())?;
+                if let Some(input) = &preset {
+                    if state.session.as_ref().map(|s| s.id) != input.session_id
+                        || runtime.workspace_key != input.workspace
+                    {
+                        return Err("The active chat changed. Choose the preset again.".to_owned());
+                    }
+                    if input.session_id.is_some_and(|id| state.running.values().any(|turn| turn.command_parent == Some(id))) {
+                        return Err("Finish the running turn before applying a model preset.".to_owned());
+                    }
+                }
+                state.mode
+            };
+            if let Some(input) = &preset {
+                input.validate(&runtime, model_id)?;
+                // One atomic config replacement and one rebuild for the pair.
+                // Preserve the original bytes for rollback on failed auth,
+                // stale catalog or a project override that prevents application.
+                let path = runtime.loaded.paths.global_config.clone();
+                let old = match std::fs::read_to_string(&path) {
+                    Ok(text) => Some(text),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) => return Err(format!("Could not read the global config: {e}")),
+                };
+                let mut config = read_global_config(&path)?;
+                config.insert("default_model".to_owned(), toml::Value::String(model_id.to_owned()));
+                config.insert("reasoning_effort".to_owned(), toml::Value::String(input.effort.clone()));
+                let text = serialize_global_config(&config)?;
+                write_global_config(&path, &text)?;
+                rollback = Some((path, old, text));
+            } else if let Err(error) = persist_reasoning_effort(&runtime.loaded.paths, None) {
                 tracing::warn!(%error, "failed to reset the reasoning variant for the model switch");
             }
             let new_runtime = build_runtime(
@@ -5811,6 +5891,14 @@ impl AppRuntime {
             )
             .await
             .map_err(|error| format!("failed to switch to model `{model_id}`: {error}"))?;
+            if let Some(input) = &preset {
+                if new_runtime.model.id != model_id
+                    || input.validate(&new_runtime, model_id) != Ok(new_runtime.reasoning_effort)
+                {
+                    new_runtime.shutdown().await;
+                    return Err("The current configuration cannot apply this model preset.".to_owned());
+                }
+            }
             let active_session = self.inner.lock().await.session.clone();
             if let Some(session) = &active_session {
                 if let Err(error) = new_runtime
@@ -5823,6 +5911,9 @@ impl AppRuntime {
                 // T65: choosing a chat model returns the session to Build; the
                 // custom agent's override is never written to `sessions.model_id`.
                 if let Err(error) = new_runtime.repository.set_session_agent(session.id, None) {
+                    if preset.is_some() {
+                        let _ = new_runtime.repository.update_session_model(session.id, session.model_id.clone());
+                    }
                     new_runtime.shutdown().await;
                     return Err(format!("failed to reset the session agent: {error}"));
                 }
@@ -5831,14 +5922,16 @@ impl AppRuntime {
             // next launch start on the same model (opencode's last-used-model
             // behavior). A config write problem must not undo an otherwise
             // successful in-memory switch; surface it in the debug log only.
-            match self.paths_for(&new_runtime.workspace_root) {
-                Ok(paths) => {
-                    if let Err(error) = persist_default_model(&paths, model_id) {
-                        tracing::warn!(%error, %model_id, "failed to remember the selected model");
+            if preset.is_none() {
+                match self.paths_for(&new_runtime.workspace_root) {
+                    Ok(paths) => {
+                        if let Err(error) = persist_default_model(&paths, model_id) {
+                            tracing::warn!(%error, %model_id, "failed to remember the selected model");
+                        }
                     }
-                }
-                Err(error) => {
-                    tracing::warn!(%error, %model_id, "failed to resolve config paths for the selected model");
+                    Err(error) => {
+                        tracing::warn!(%error, %model_id, "failed to resolve config paths for the selected model");
+                    }
                 }
             }
             let (new_runtime, new_bridge) = self.adopt_display_runtime(new_runtime);
@@ -5870,6 +5963,16 @@ impl AppRuntime {
             Ok(())
         }
         .await;
+        if result.is_err() {
+            if let Some((path, old, written)) = rollback {
+                // Don't clobber an external edit made during a failed rebuild.
+                if std::fs::read_to_string(&path).as_ref().ok() == Some(&written) {
+                    if let Err(error) = restore_global_config(&path, old.as_deref()) {
+                        tracing::warn!(%error, "failed to roll back the model preset");
+                    }
+                }
+            }
+        }
         self.end_transition().await;
         result?;
         self.snapshot().await

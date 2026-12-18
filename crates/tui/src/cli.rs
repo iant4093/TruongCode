@@ -564,6 +564,9 @@ pub struct AuthListArgs {
 pub struct LoginArgs {
     /// Catalog provider ID. A terminal can also prompt for a provider.
     pub provider: Option<String>,
+    /// Save and select a named local key, retaining the previous profile.
+    #[arg(long)]
+    pub profile: Option<String>,
     /// Authentication method for this local connection.
     #[arg(long, value_parser = ["api", "api-key"])]
     pub method: Option<String>,
@@ -582,10 +585,20 @@ pub struct AuthArgs {
 pub enum AuthCommand {
     /// Connect a catalog provider using a hidden prompt or a key on stdin.
     Login(LoginArgs),
+    /// Select a saved local API-key profile. Environment variables still take precedence.
+    Switch {
+        /// Provider ID. Omit in a terminal to choose from saved providers.
+        provider: Option<String>,
+        /// Profile name. Omit in a terminal to choose from saved profiles.
+        profile: Option<String>,
+    },
     /// Remove a saved key without changing environment credentials.
     Logout {
         /// Provider ID. In a terminal, choose from providers with saved keys.
         provider: Option<String>,
+        /// Remove one named profile. Required when multiple profiles exist.
+        #[arg(long)]
+        profile: Option<String>,
     },
     /// Store a provider API key in `auth.toml` (read from stdin, never echoed).
     Set {
@@ -594,7 +607,7 @@ pub enum AuthCommand {
     },
     /// List catalog providers and key presence/source (never prints key values).
     List(AuthListArgs),
-    /// Remove a stored provider API key from `auth.toml` (environment keys are untouched).
+    /// Remove all stored profiles for one provider (environment keys are untouched).
     Remove {
         /// Provider id from the model catalog (for example `anthropic`).
         provider: String,
@@ -2570,7 +2583,7 @@ fn select_provider(provider: Option<String>, logout: bool) -> Result<String, Cli
     eprintln!(
         "{}",
         if logout {
-            "Choose a saved key to remove"
+            "Choose a provider with saved keys"
         } else {
             "Choose a provider"
         }
@@ -2598,16 +2611,19 @@ fn select_provider(provider: Option<String>, logout: bool) -> Result<String, Cli
 
 async fn login_command(args: LoginArgs) -> Result<i32, CliError> {
     let provider = select_provider(args.provider, false)?;
-    auth_set(&provider).await
+    auth_set(&provider, args.profile.as_deref()).await
 }
 
 async fn auth_command(args: AuthArgs) -> Result<i32, CliError> {
     match args.command {
         AuthCommand::Login(args) => login_command(args).await,
-        AuthCommand::Logout { provider } => {
-            auth::remove_command(&select_provider(provider, true)?).await
+        AuthCommand::Switch { provider, profile } => {
+            auth::switch_command(&select_provider(provider, true)?, profile)
         }
-        AuthCommand::Set { provider } => auth_set(&provider).await,
+        AuthCommand::Logout { provider, profile } => {
+            auth::logout_command(&select_provider(provider, true)?, profile.as_deref()).await
+        }
+        AuthCommand::Set { provider } => auth_set(&provider, None).await,
         AuthCommand::List(list) => {
             auth::list_command(ListArgs {
                 json: list.json || list.format == Some(RunFormat::Json),
@@ -2618,7 +2634,7 @@ async fn auth_command(args: AuthArgs) -> Result<i32, CliError> {
     }
 }
 
-async fn auth_set(provider: &str) -> Result<i32, CliError> {
+async fn auth_set(provider: &str, profile: Option<&str>) -> Result<i32, CliError> {
     let workspace_root = runtime::current_workspace_root()?;
     let paths: ConfigPaths = runtime::config_paths(&workspace_root)?;
     let catalog = catalog_for(&paths)?;
@@ -2662,7 +2678,11 @@ async fn auth_set(provider: &str) -> Result<i32, CliError> {
     }
 
     let auth_store = paths.auth_store();
-    auth_store.save_api_key(provider, key)?;
+    if let Some(name) = profile {
+        auth_store.save_profile(provider, name, key)?;
+    } else {
+        auth_store.save_api_key(provider, key)?;
+    }
     // Never print the key itself: only where it was stored.
     println!(
         "Saved API key for provider `{provider}` to {}",

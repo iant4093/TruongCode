@@ -30,8 +30,8 @@
 //! through its `Err` result instead.
 //!
 //! Usage is estimated from the newest [`MessagePart::StepMeta`] recorded
-//! after the last compaction: `input_tokens + cache_read_tokens + cache_write_tokens +
-//! output_tokens` divided by `ModelSpec::context_window`.
+//! after the last compaction. Total prompt and output tokens are divided by
+//! `ModelSpec::context_window`. Include cached tokens only once.
 
 use std::sync::Arc;
 
@@ -203,7 +203,20 @@ pub(crate) fn normalize_threshold(threshold: f64) -> f64 {
     }
 }
 
-/// Context tokens counted from a step's usage report:
+/// OpenAI reports cached tokens as a breakdown of its prompt total. Other
+/// adapters such as Anthropic report disjoint input and cache buckets.
+/// Adjust only the compaction estimate, preserving usage for telemetry.
+fn context_usage(adapter: &str, mut usage: TokenUsage) -> TokenUsage {
+    if adapter == "openai_compat" {
+        usage.input_tokens = usage
+            .input_tokens
+            .saturating_sub(usage.cache_read_tokens)
+            .saturating_sub(usage.cache_write_tokens);
+    }
+    usage
+}
+
+/// Context tokens counted from a normalized step's usage report:
 /// `input + cache_read + cache_write + output`.
 pub(crate) fn usage_tokens(usage: &TokenUsage) -> u64 {
     u64::from(usage.input_tokens)
@@ -255,7 +268,7 @@ impl AgentRunner {
     /// the runner's model context window.
     pub(crate) fn compaction_due(&self, usage: &TokenUsage) -> bool {
         reaches_threshold(
-            usage,
+            &context_usage(self.config().provider.name(), *usage),
             self.config().model.context_window,
             self.config().compaction_threshold,
         )
@@ -569,6 +582,21 @@ mod tests {
     #[test]
     fn usage_counts_input_cache_and_output_tokens() {
         assert_eq!(usage_tokens(&usage(10, 5, 20, 15)), 50);
+    }
+
+    #[test]
+    fn cached_prompt_tokens_count_once_for_the_selected_adapter() {
+        let raw = usage(600, 50, 300, 100);
+        let chat = context_usage("openai_compat", raw);
+        assert_eq!(usage_tokens(&chat), 650);
+        assert!(!reaches_threshold(&chat, 1000, 0.8));
+        assert!(reaches_threshold(&chat, 1000, 0.65));
+        assert_eq!(usage_tokens(&context_usage("anthropic", raw)), 1050);
+        // A gateway supplying only cache telemetry still contributes tokens.
+        assert_eq!(
+            usage_tokens(&context_usage("openai_compat", usage(0, 2, 20, 10))),
+            32
+        );
     }
 
     #[test]

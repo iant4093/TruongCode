@@ -49,6 +49,8 @@ export function detectMacPlatform(): boolean {
   }
 }
 
+import { MODEL_SLOTS, presetAction, type PresetAction } from './modelPresets';
+
 export type KeymapGroupId = 'general' | 'tabs' | 'sessions' | 'composer' | 'models' | 'terminal';
 
 export type KeymapActionId =
@@ -87,6 +89,7 @@ export type KeymapActionId =
   | 'cycleVariant'
   | 'cycleAgent'
   | 'reverseCycleAgent'
+  | PresetAction
   | 'toggleTerminal'
   | 'focusComposer';
 
@@ -392,6 +395,13 @@ export const KEYMAP_ACTIONS: readonly KeymapAction[] = [
     // OpenCode `agent.cycle.reverse` (`base::Bind::AgentBack`): mod+shift+.
     defaults: { mac: ['Mod+Shift+.'], other: ['Mod+Shift+.'] },
   },
+  ...MODEL_SLOTS.map((slot): KeymapAction => ({
+    id: presetAction(slot),
+    group: 'models',
+    label: 'Model preset ' + slot,
+    description: 'Use the model and reasoning effort saved in slot ' + slot,
+    defaults: { mac: ['Alt+' + slot], other: ['Alt+' + slot] },
+  })),
   {
     id: 'toggleTerminal',
     group: 'terminal',
@@ -1320,6 +1330,7 @@ function buildDefaultSwallow(isMac: boolean): Set<string> {
     // Arrow navigation defaults stay native when unbound so text selection and
     // caret movement keep working in inputs.
     if (
+      action.id.startsWith('modelPreset') ||
       action.id === 'addFileSelection' ||
       action.id === 'previousMessage' ||
       action.id === 'nextMessage' ||

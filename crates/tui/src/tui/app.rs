@@ -381,7 +381,17 @@ impl Host {
         state.mini_replay = options.mini_replay;
         state.begin_session(&session, &messages);
         state.set_active_agent(agent.clone());
-        state.model_id = runtime.model.id.clone();
+        // Reconstruct recents from a bounded sample of primary chats in
+        // this workspace. Workers and unknown models must not become targets.
+        if let Ok(rows) = runtime
+            .repository
+            .list_sessions_for_workspace(&runtime.workspace_key, Some(64))
+        {
+            for row in rows.into_iter().rev().filter(|row| row.parent_id.is_none()) {
+                state.remember_model(&row.model_id);
+            }
+        }
+        state.set_model(&runtime.model.id);
         let (bg_tx, bg_rx) = mpsc::unbounded_channel();
         // T90: listen for background-shell completions in this workspace and
         // wake the host after the shared debounce window. The handler only
@@ -586,6 +596,7 @@ impl Host {
                     | Effect::SetMode(_)
                     | Effect::SetAgent(_)
                     | Effect::SwitchModel(_)
+                    | Effect::CycleModel { .. }
                     | Effect::Compact
                     | Effect::Undo
                     | Effect::Redo
@@ -725,7 +736,8 @@ impl Host {
             Effect::Undo => self.undo().await,
             Effect::Redo => self.redo().await,
             Effect::Compact => self.start_compaction(),
-            Effect::SwitchModel(model_id) => self.switch_model(model_id).await,
+            Effect::SwitchModel(model_id) => self.switch_model(model_id, true).await,
+            Effect::CycleModel { reverse } => self.cycle_model(reverse).await,
             Effect::AnswerPermission {
                 request_id,
                 decision,
@@ -961,7 +973,7 @@ impl Host {
                 self.runner = runner;
                 self.session_id = session.id;
                 self.state.begin_session(&session, &[]);
-                self.state.model_id = self.runtime.model.id.clone();
+                self.state.set_model(&self.runtime.model.id);
                 self.refresh_agent_choices();
             }
             Err(error) => self.state.push_notice(
@@ -1135,7 +1147,7 @@ impl Host {
         self.active_agent = active_agent.clone();
         self.session_id = session.id;
         self.state.begin_session(&session, messages);
-        self.state.model_id = self.runtime.model.id.clone();
+        self.state.set_model(&self.runtime.model.id);
         self.state.set_active_agent(active_agent);
         self.refresh_agent_choices();
         for warning in agent_warnings {
@@ -1396,7 +1408,7 @@ impl Host {
         }
     }
 
-    async fn switch_model(&mut self, model_id: String) {
+    async fn switch_model(&mut self, model_id: String, promote: bool) {
         if self.state.busy {
             self.state.push_notice(
                 NoticeKind::Warning,
@@ -1425,7 +1437,14 @@ impl Host {
                     );
                 }
                 self.rebuild_runner();
-                self.state.set_model(&model_id);
+                self.state
+                    .catalog_models
+                    .clone_from(&self.runtime.loaded.catalog.models);
+                if promote {
+                    self.state.set_model(&model_id);
+                } else {
+                    self.state.model_id = model_id.clone();
+                }
                 self.refresh_agent_choices();
                 self.state
                     .push_notice(NoticeKind::Success, format!("Model switched to {model_id}"));
@@ -5392,6 +5411,74 @@ mod tests {
         submit_draft(&mut host, "/cd --reset").await;
         assert_eq!(host.state.composer.text(), "/cd --reset");
         assert!(host.active_job.is_none());
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn recent_model_cycle_stays_in_workspace_and_wraps_without_reordering_or_sending() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let catalog = fixture.paths.model_catalog.as_ref().unwrap();
+        let mut body = std::fs::read_to_string(catalog).unwrap();
+        for model in ["third", "worker-only", "another-workspace"] {
+            body.push_str(&format!(
+                "\n[[models]]\nid = \"{model}\"\nprovider = \"anthropic\"\ncontext_window = 4096\nmax_output = 1024\n"
+            ));
+        }
+        std::fs::write(catalog, body).unwrap();
+        let mut host = test_host(&fixture).await;
+        host_key_plain(&mut host, KeyCode::F(2)).await;
+        assert!(matches!(host.state.overlay, Overlay::Model { .. }));
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        let repo = host.runtime.repository.clone();
+        let workspace = host.runtime.workspace_key.clone();
+        for id in ["test-cheap", "third", "deleted"] {
+            repo.create_session(&NewSession::new(&workspace, id))
+                .unwrap();
+        }
+        repo.create_session(
+            &NewSession::new(&workspace, "worker-only").with_parent_id(host.session_id),
+        )
+        .unwrap();
+        repo.create_session(&NewSession::new("/other", "another-workspace"))
+            .unwrap();
+        drop(host);
+
+        let mut host = test_host(&fixture).await;
+        let expected = ["test-model", "third", "test-cheap"];
+        assert_eq!(host.state.recent_models, expected);
+        host.state.open_models();
+        let screen = rendered_screen(&host.state);
+        assert!(screen.contains("recent"));
+        assert!(screen.find("third").unwrap() < screen.find("test-cheap").unwrap());
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        type_into(&mut host.state, "unsent draft");
+        for id in ["third", "test-cheap", "test-model"] {
+            host_key_plain(&mut host, KeyCode::F(2)).await;
+            assert_eq!(host.state.model_id, id);
+            assert_eq!(host.runner.config().model.id, id);
+            assert_eq!(host.state.recent_models, expected);
+            assert_eq!(
+                repo.get_session(host.session_id).unwrap().unwrap().model_id,
+                id
+            );
+        }
+        host_key(&mut host, KeyCode::F(2), KeyModifiers::SHIFT).await;
+        assert_eq!(host.state.model_id, "test-cheap");
+        assert_eq!(host.state.composer.text(), "unsent draft");
+        host.state.open_models();
+        host_key_plain(&mut host, KeyCode::Up).await;
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.state.model_id, "third");
+        assert_eq!(
+            host.state.recent_models,
+            ["third", "test-model", "test-cheap"]
+        );
+        host.state.busy = true;
+        host_key_plain(&mut host, KeyCode::F(2)).await;
+        assert_eq!(host.state.model_id, "third");
+        host.state.busy = false;
         assert!(provider.turn_requests().is_empty());
         provider.shutdown();
     }

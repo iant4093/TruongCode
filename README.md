@@ -1340,6 +1340,9 @@ The desktop studio in the shared **Codex Dark** theme — neutral-gray surfaces,
 
 **Terminal and headless CLI**
 
+- Save separate API keys with `opencode-rs login openai --profile work`. An existing unnamed key becomes `default`. See saved labels with `auth list` and select one with `auth switch openai default`. Environment variables still take precedence. Use `auth logout openai --profile work` for one inactive key. `auth remove openai` deletes every local profile for that provider.
+- To opt into stateless Responses streaming, give an `openai_compat` provider a full endpoint such as `https://api.openai.com/v1/responses`. TruongCode sends local history with `store: false`. A base URL ending in `/v1` continues to use Chat Completions.
+- Use F2 and Shift+F2 to cycle recent terminal models. F6 and F7 toggle reasoning and tool details. On desktop, save a model and its reasoning effort in a numbered preset in the model picker.
 - Run `opencode-rs login <provider>` or `auth login <provider>` to save a local API key. Omit the provider to choose it in a terminal. `auth logout <provider>` removes the saved key and leaves environment credentials untouched. `models --ids` prints reusable provider/model names. Add `--provider <id>` to filter any model listing.
 - Use `/timeline` to jump to a prompt, `/find <text>` or Ctrl+F to search visible history, and Alt+Up or Alt+Down to move between prompts. `/rename <title>`, `/parent` and `/help` work without a model request.
 - Use `/cd <path>` or `/cd --reset` inside a terminal chat to change its working directory within the workspace. Use `/variants` to pick reasoning effort until you switch chats, agents or models. `/status` shows session usage.

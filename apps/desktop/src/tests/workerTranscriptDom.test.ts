@@ -6,6 +6,7 @@ import { App } from '../App';
 import type { AgentEvent, SessionDto, WorkspaceSnapshot } from '../contract';
 import { draftStorageKey, saveDrafts } from '../lib/drafts';
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
+import { model } from './fixtures';
 import { enqueuePrompt, loadQueueStore, queueForSession, saveQueueStore } from '../lib/followups';
 
 const bridge = vi.hoisted(() => ({
@@ -70,7 +71,10 @@ afterEach(() => {
   localStorage.clear();
 });
 
-async function mount(busy: boolean, emptyPlan = false, primaryMode?: SessionDto['mode'], draft = false) {
+async function mount(
+  busy: boolean, emptyPlan = false, primaryMode?: SessionDto['mode'], draft = false,
+  models: WorkspaceSnapshot['models'] = [],
+) {
   let displayed: WorkspaceSnapshot = snapshot(worker, busy);
   if (primaryMode) {
     const primary = { ...owner, mode: primaryMode };
@@ -78,6 +82,11 @@ async function mount(busy: boolean, emptyPlan = false, primaryMode?: SessionDto[
     if (draft) displayed = { ...displayed, session: null, messages: [] };
   } else if (emptyPlan) {
     displayed = { ...displayed, session: { ...worker, mode: 'plan' }, mode: 'plan', messages: [] };
+  }
+  if (models.length) {
+    displayed.models = models;
+    displayed.reasoning_variants = models[0]!.reasoning_variants;
+    displayed.reasoning_effort = 'high';
   }
   bridge.invoke.mockImplementation(async (command: string) => {
     switch (command) {
@@ -449,5 +458,65 @@ describe('Desktop back and forward navigation', () => {
     expect(toggle.getAttribute('aria-disabled')).toBe('true');
     await act(async () => toggle.click());
     expect(bridge.invoke.mock.calls.some(([name]) => name === 'set_mcp_server_enabled')).toBe(false);
+  });
+});
+
+describe('Numbered model presets', () => {
+  const models = ['test', 'other'].map((id) => model({ id, provider: 'anthropic',
+    reasoning_variants: [{ id: 'default', label: 'Default' }, { id: 'high', label: 'High' }] }));
+  const preset = { slot: 6, modelId: 'other', provider: 'anthropic', effort: 'high' };
+  const calls = () => bridge.invoke.mock.calls.filter(([cmd]) => cmd === 'set_model');
+  const prefs = () => JSON.parse(localStorage.getItem(PREFS_STORAGE_KEY)!);
+
+  async function slot(n: number) {
+    const event = new KeyboardEvent('keydown', {
+      key: String(n), code: 'Digit' + n, altKey: true, bubbles: true, cancelable: true,
+    });
+    await act(async () => { window.dispatchEvent(event); });
+    return event;
+  }
+
+  it('only saves on request, remembers effort, replaces a slot and clears it without switching', async () => {
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ modelPresets: [preset] }));
+    await mount(false, false, 'build', false, models);
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="composer-model-button"]')!.click());
+    const buttons = Array.from(container.querySelectorAll<HTMLButtonElement>('.model-picker-action'));
+    act(() => buttons.find((button) => button.textContent?.includes('Presets'))!.click());
+    const press = (label: string) => act(() => container.querySelector<HTMLButtonElement>('[aria-label="' + label + '"]')!.click());
+    expect(prefs().modelPresets).toEqual([preset]);
+    press('Save preset 9');
+    const saved = { slot: 9, modelId: 'test', provider: 'anthropic', effort: 'high' };
+    expect(prefs().modelPresets).toEqual([preset, saved]);
+    expect(prefs().favouriteModels).toContain('test');
+    press('Replace preset 6');
+    expect(prefs().modelPresets[0]).toEqual({ ...saved, slot: 6 });
+    press('Clear preset 6');
+    expect(prefs().modelPresets).toEqual([saved]);
+    expect(calls()).toEqual([]);
+  });
+
+  it('submits the model, effort, provider and active chat as one guarded IPC request', async () => {
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ modelPresets: [preset] }));
+    await mount(false, false, 'build', false, models);
+    expect((await slot(3)).defaultPrevented).toBe(false);
+    bridge.invoke.mockResolvedValueOnce({ ...snapshot(owner, false), models, model_id: 'other', reasoning_effort: 'high' });
+    expect((await slot(6)).defaultPrevented).toBe(true);
+    expect(calls()).toEqual([['set_model', {
+      modelId: 'other', preset: {
+        provider: 'anthropic', effort: 'high', session_id: owner.id, workspace: '/work/demo',
+      },
+    }]]);
+    expect(bridge.invoke.mock.calls.some(([cmd]) => cmd === 'set_reasoning_effort')).toBe(false);
+    expectNoSubmissions();
+  });
+
+  it('does not start a switch with a missing profile or a running turn', async () => {
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ modelPresets: [
+      preset, { ...preset, slot: 7, modelId: 'missing' },
+    ] }));
+    await mount(true, false, 'build', false, models);
+    await slot(6);
+    await slot(7);
+    expect(calls()).toEqual([]);
   });
 });

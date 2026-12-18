@@ -206,6 +206,15 @@ import { adjacentPrompt, promptRows, scrollToPrompt, type PromptCursor } from '.
 import { HomeView } from './components/HomeView';
 import { Inspector } from './components/Inspector';
 import { ModelPickerDialog } from './components/ModelPickerDialog';
+import {
+  changePreset,
+  incompatiblePreset,
+  presetAction,
+  presetLabel,
+  slotForAction,
+  type ModelPreset,
+  type ModelSlot,
+} from './lib/modelPresets';
 import { MoveSessionModal } from './components/MoveSessionModal';
 import { NoticeBanner } from './components/Notice';
 import { PermissionModal } from './components/PermissionModal';
@@ -556,6 +565,7 @@ import {
   effectiveKeymap,
   fixedTabIndex,
   fixedZoomStep,
+  formatChord,
   matchesFixedFindNext,
   matchesFixedFindPrevious,
   matchesFixedReloadSwallow,
@@ -5222,7 +5232,53 @@ export function App() {
     }
   }
 
-  async function handleSelectModel(modelId: string) {
+  function presetDisabledReason(cur: AppState, preset: ModelPreset) {
+    const stale = incompatiblePreset(preset, cur.board.models, cur.preferences.hiddenModels);
+    if (stale) return stale;
+    if (workerParentId(cur.board) !== null) return 'Worker transcripts are view-only';
+    if (cur.board.busy || cur.board.cancelling) return 'Finish the running turn first';
+    if (navigationLocked(cur)) return 'The workspace is busy';
+    return undefined;
+  }
+
+  function currentPreset(cur: AppState) {
+    const model = cur.board.models.find((m) => m.id === cur.board.modelId);
+    if (!model) return null;
+    const profile = {
+      modelId: model.id,
+      provider: model.provider,
+      effort: cur.board.reasoningEffort ?? null,
+    };
+    return incompatiblePreset(profile, cur.board.models, cur.preferences.hiddenModels) ? null : profile;
+  }
+
+  function saveModelPreset(slot: ModelSlot) {
+    const cur = ref.current;
+    const profile = currentPreset(cur);
+    if (!profile || workerParentId(cur.board) !== null || !cur.modelPickerOpen) return;
+    // The star is a browsing convenience. Neither reordering nor unstarring
+    // favourites can change the meaning of a numbered keyboard shortcut.
+    const favourites = cur.preferences.favouriteModels;
+    updatePreferences({
+      modelPresets: changePreset(cur.preferences.modelPresets, slot, profile),
+      favouriteModels: favourites.includes(profile.modelId) ? favourites : [...favourites, profile.modelId],
+    });
+  }
+
+  function applyModelPreset(slot: ModelSlot) {
+    const cur = ref.current;
+    const preset = cur.preferences.modelPresets.find((row) => row.slot === slot);
+    if (!preset) return;
+    const blocked = presetDisabledReason(cur, preset);
+    if (blocked) {
+      pushToast('info', blocked);
+      return;
+    }
+    if (cur.modelPickerOpen) closeModelPicker(true);
+    void handleSelectModel(preset.modelId, preset);
+  }
+
+  async function handleSelectModel(modelId: string, preset?: ModelPreset) {
     flushPendingDeltas();
     const cur = ref.current;
     if (
@@ -5230,13 +5286,23 @@ export function App() {
       cur.switchingModel ||
       cur.switchingEffort ||
       cur.resyncing ||
-      modelId === cur.board.modelId
+      (modelId === cur.board.modelId && (!preset ||
+        (cur.board.agent === 'build' && cur.board.reasoningEffort === preset.effort)))
     ) {
       return;
     }
     update((s) => ({ ...s, switchingModel: true }));
     try {
-      const snapshot = await setModel(modelId);
+      const snapshot = await setModel(modelId, preset && {
+        workspace: cur.board.workspacePath,
+        session_id: cur.board.activeSessionId,
+        provider: preset.provider,
+        effort: preset.effort ?? 'default',
+      });
+      if (!sameComposerOrigin(cur.board, ref.current.board)) {
+        update((s) => ({ ...s, switchingModel: false }));
+        return;
+      }
       update((s) => ({
         ...s,
         board: stateFromSnapshot(snapshot, s.board),
@@ -5246,7 +5312,8 @@ export function App() {
       lastResyncAtRef.current = Date.now();
       void refreshProjects(true);
       void refreshHomeOverview(true);
-      pushToast('success', `Model switched to ${modelDisplayName(snapshot.model_id)}.`);
+      pushToast('success', preset ? `Preset ${preset.slot} · ${presetLabel(preset)}`
+        : `Model switched to ${modelDisplayName(snapshot.model_id)}.`);
     } catch (reason) {
       update((s) => ({
         ...s,
@@ -8303,6 +8370,11 @@ export function App() {
     const paletteAnchor = paletteReturnFocusRef.current;
     paletteReturnFocusRef.current = null;
     closePalette(false);
+    const slot = slotForAction(id);
+    if (slot) {
+      applyModelPreset(slot);
+      return;
+    }
     switch (id) {
       case 'go-back':
       case 'go-forward':
@@ -10093,6 +10165,19 @@ export function App() {
     // Fixed keys that remain hardcoded: tab 1–9 selection, interface zoom,
     // and the macOS Cmd+R reload swallow. They are reserved from binding, so
     // they can never collide with an editable action.
+    const slot = action && slotForAction(action);
+    if (slot) {
+      // Unassigned Option+digit keys remain available for typing symbols.
+      if (busyGuard || cur.view !== 'workbench' || event.repeat ||
+          !cur.preferences.modelPresets.some((preset) => preset.slot === slot) ||
+          document.querySelector('[aria-modal="true"]')) return;
+      const target = event.target;
+      if (target instanceof HTMLElement && (target.matches('input, select, textarea:not(.composer-input)') ||
+          target.isContentEditable)) return;
+      event.preventDefault();
+      applyModelPreset(slot);
+      return;
+    }
     const fixedTab = fixedTabIndex(event, IS_MAC_PLATFORM);
     const zoomStep = fixedZoomStep(event, IS_MAC_PLATFORM);
     const swallowReload = matchesFixedReloadSwallow(event, IS_MAC_PLATFORM);
@@ -11281,7 +11366,23 @@ export function App() {
     : 0;
   const canGoBack = historyTarget(state, 'back') !== null;
   const canGoForward = historyTarget(state, 'forward') !== null;
+  const presetBindings = useMemo(
+    () => effectiveKeymap(state.preferences.keymapOverrides, IS_MAC_PLATFORM).bindings,
+    [state.preferences.keymapOverrides],
+  );
+  const presetShortcut = (slot: ModelSlot) => {
+    const binding = presetBindings[presetAction(slot)][0];
+    return binding ? formatChord(binding, IS_MAC_PLATFORM) : '';
+  };
+  const presetChoices = state.preferences.modelPresets.map((preset) => ({
+    preset,
+    label: presetLabel(preset),
+    shortcut: presetShortcut(preset.slot),
+    disabledReason: presetDisabledReason(state, preset),
+  }));
+  const currentProfile = state.modelPickerOpen ? currentPreset(state) : null;
   const paletteCommandList = paletteCommands({
+    modelPresets: presetChoices,
     canGoBack,
     canGoForward,
     settingsLocked: navigationLocked(state),
@@ -13168,6 +13269,17 @@ export function App() {
       {state.modelPickerOpen && state.phase === 'ready' && !state.setupReconfigure && (
         <ModelPickerDialog
           models={board.models}
+          presets={workerParent === null ? {
+            choices: presetChoices,
+            currentLabel: currentProfile ? presetLabel(currentProfile) : 'Choose an available model first.',
+            canSave: currentProfile !== null && !navigationLocked(state),
+            shortcut: presetShortcut,
+            save: saveModelPreset,
+            remove: (slot) => updatePreferences({
+              modelPresets: changePreset(ref.current.preferences.modelPresets, slot, null),
+            }),
+            apply: applyModelPreset,
+          } : undefined}
           currentModelId={board.modelId}
           favouriteIds={state.preferences.favouriteModels}
           hiddenModelIds={state.preferences.hiddenModels}

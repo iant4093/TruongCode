@@ -13,6 +13,45 @@ pub(super) struct VariantDefaults {
 }
 
 impl Host {
+    /// Cycle the valid recent choices in a stable order. Promoting the target
+    /// on each keypress would just alternate between the two newest models.
+    pub(super) async fn cycle_model(&mut self, reverse: bool) {
+        if self.state.busy || self.active_job.is_some() || self.state.worker_parent.is_some() {
+            return;
+        }
+        let recent = &self.state.recent_models;
+        let count = recent.len();
+        let start = recent.iter().position(|id| id == &self.runtime.model.id);
+        let next = (0..count).find_map(|offset| {
+            let index = if reverse {
+                (start.unwrap_or(0) + count - 1 - offset) % count
+            } else {
+                (start.map_or(0, |i| i + 1) + offset) % count
+            };
+            let id = &recent[index];
+            if id == &self.runtime.model.id {
+                return None;
+            }
+            let model = self.runtime.loaded.catalog.model(id)?;
+            if model.provider != self.runtime.model.provider
+                && self
+                    .runtime
+                    .loaded
+                    .resolve_api_key_for_provider(&model.provider)
+                    .is_err()
+            {
+                return None;
+            }
+            Some(id.clone())
+        });
+        if let Some(id) = next {
+            self.switch_model(id, false).await;
+        } else {
+            // A new workspace may only have the current model in history.
+            self.state.open_models();
+        }
+    }
+
     pub(super) fn open_variants(&mut self) {
         if self.state.busy || self.active_job.is_some() {
             self.state.push_notice(
