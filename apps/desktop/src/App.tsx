@@ -93,6 +93,7 @@ import {
   pickSessionExportPath,
   pickSessionImportPath,
   renameSession,
+  type TitleTarget,
   pickWorkspaceDirectory,
   replyPermission,
   removePermissionRule,
@@ -766,6 +767,7 @@ interface AppState {
   paletteOpen: boolean;
   /** Rename session dialog (Ctrl+R, palette, `/rename`). */
   renameOpen: boolean;
+  renameSuggestion: TitleTarget | null;
   renameBusy: boolean;
   renameError: string | null;
   /** Host slash commands + workspace files for the composer popups. */
@@ -1112,6 +1114,7 @@ function initialAppState(): AppState {
     remoteBusy: false,
     paletteOpen: false,
     renameOpen: false,
+    renameSuggestion: null,
     renameBusy: false,
     renameError: null,
     composerMenu: null,
@@ -1237,8 +1240,20 @@ export function App() {
     const { activeSessionId, workspacePath } = state.board;
     if (sameComposerOrigin(attachmentsOriginRef.current, state.board)) return;
     attachmentsOriginRef.current = { activeSessionId, workspacePath };
-    update((s) => (s.pendingAttachments.length > 0 ? { ...s, pendingAttachments: [] } : s));
+    update((s) => s.pendingAttachments.length || s.renameOpen
+      ? { ...s, pendingAttachments: [], renameOpen: false, renameSuggestion: null, renameBusy: false }
+      : s);
   }, [state.board.activeSessionId, state.board.workspacePath, update]);
+
+  const titleTarget = state.renameSuggestion;
+  const staleTitle = titleTarget && (titleTarget.session_id !== state.board.activeSessionId ||
+    titleTarget.workspace !== state.board.workspacePath ||
+    titleTarget.title !== state.board.activeSession?.title || state.board.busy);
+  useEffect(() => {
+    if (staleTitle) {
+      update((s) => ({ ...s, renameOpen: false, renameSuggestion: null, renameBusy: false }));
+    }
+  }, [staleTitle, update]);
 
   // T46: quote cards belong to the thread they were captured in and live in
   // memory only (same per-session containment as pending attachments). Switching
@@ -8451,6 +8466,9 @@ export function App() {
       case 'rename-session':
         handleOpenRename();
         return;
+      case 'generate-title':
+        handleOpenRename(true);
+        return;
       case 'export-session':
         void handleExportSession();
         return;
@@ -8529,8 +8547,15 @@ export function App() {
     }
   }
 
-  function handleOpenRename() {
+  function titleGenerationBlocked(cur: AppState): string | undefined {
+    if (!cur.board.activeSession || workerParentId(cur.board) !== null) return 'Open a primary chat';
+    if (navigationLocked(cur) || cur.board.busy) return 'Wait for the chat to become idle';
+    if (!cur.board.turns.some((turn) => turn.request && !turn.steerPending)) return 'Send a prompt first';
+  }
+
+  function handleOpenRename(suggest = false) {
     const cur = ref.current;
+    if (suggest && titleGenerationBlocked(cur)) return;
     if (cur.phase !== 'ready' || isUpdateInFlight(cur.update.phase) || cur.resyncing) return;
     if (cur.board.activeSessionId === null) {
       pushToast('info', 'Start a conversation before renaming.');
@@ -8540,6 +8565,11 @@ export function App() {
       ...s,
       paletteOpen: false,
       renameOpen: true,
+      renameSuggestion: suggest && cur.board.activeSession ? {
+        session_id: cur.board.activeSession.id,
+        workspace: cur.board.workspacePath,
+        title: cur.board.activeSession.title,
+      } : null,
       renameBusy: false,
       renameError: null,
       projectMenuAnchor: null,
@@ -8552,20 +8582,24 @@ export function App() {
     update((s) => ({
       ...s,
       renameOpen: false,
+      renameSuggestion: null,
       renameError: null,
       focusSignal: s.focusSignal + 1,
     }));
   }
 
   async function submitRename(title: string) {
-    if (ref.current.renameBusy || !ref.current.renameOpen) return;
+    const cur = ref.current;
+    if (cur.renameBusy || !cur.renameOpen) return;
     update((s) => ({ ...s, renameBusy: true, renameError: null }));
     try {
-      const snapshot = await renameSession(title);
+      const snapshot = await renameSession(title, cur.renameSuggestion ?? undefined);
+      if (!sameComposerOrigin(cur.board, ref.current.board)) return;
       update((s) => ({
         ...s,
         board: stateFromSnapshot(snapshot, s.board),
         renameOpen: false,
+        renameSuggestion: null,
         renameBusy: false,
         renameError: null,
         focusSignal: s.focusSignal + 1,
@@ -8574,6 +8608,7 @@ export function App() {
       void refreshHomeOverview(true);
       pushToast('success', 'Session renamed.');
     } catch (reason) {
+      if (!sameComposerOrigin(cur.board, ref.current.board)) return;
       update((s) => ({
         ...s,
         renameBusy: false,
@@ -11386,6 +11421,7 @@ export function App() {
     canGoBack,
     canGoForward,
     settingsLocked: navigationLocked(state),
+    titleGenerationBlocked: titleGenerationBlocked(state),
     hints: shortcuts,
     canNavigateMessages: state.view === 'workbench' && !state.findOpen && turns.some((turn) => turn.request && !turn.steerPending),
     hasSession: board.activeSessionId !== null,
@@ -13291,9 +13327,10 @@ export function App() {
         />
       )}
 
-      {state.renameOpen && state.phase === 'ready' && (
+      {state.renameOpen && !staleTitle && state.phase === 'ready' && (
         <RenameSessionModal
           key={board.activeSessionId ?? 'no-session'}
+          suggestion={state.renameSuggestion}
           currentTitle={board.activeSession?.title ?? ''}
           busy={state.renameBusy}
           error={state.renameError}

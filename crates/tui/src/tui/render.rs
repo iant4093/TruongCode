@@ -216,6 +216,12 @@ fn render_status(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme)
 
     let (glyph, label, glyph_style) = status_glyph(state, theme);
     let mut right: Vec<Span<'static>> = Vec::new();
+    if state.stash_len() != 0 && state.stash_available() {
+        right.push(Span::styled(
+            format!("F10 · {} stashed  ", state.stash_len()),
+            Style::new().fg(theme.secondary).bg(theme.surface),
+        ));
+    }
     if !state.follow_latest {
         right.push(Span::styled(
             "▲ scrolled  ",
@@ -1183,6 +1189,16 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
             add_key_hint(&mut spans, "Enter", "switch", theme);
             add_key_hint(&mut spans, "Esc", "cancel", theme);
         }
+        Overlay::Stash { deleting, .. } => {
+            if *deleting {
+                add_key_hint(&mut spans, "Del / Ctrl+D", "confirm removal", theme);
+            } else {
+                add_key_hint(&mut spans, "Enter", "restore", theme);
+                add_key_hint(&mut spans, "↑↓", "choose", theme);
+                add_key_hint(&mut spans, "Del / Ctrl+D", "remove", theme);
+            }
+            add_key_hint(&mut spans, "Esc", "close", theme);
+        }
         Overlay::ConfirmExit => {
             add_key_hint(&mut spans, "y", "exit", theme);
             add_key_hint(&mut spans, "n / Esc", "cancel", theme);
@@ -1612,6 +1628,9 @@ fn render_modal_overlays(frame: &mut Frame, area: Rect, state: &AppState, theme:
         Overlay::Sessions { .. } => render_session_picker(frame, area, state, theme),
         Overlay::Agent { selected } => render_agent_picker(frame, area, state, *selected, theme),
         Overlay::Navigation { .. } => render_navigation(frame, area, state, theme),
+        Overlay::Stash { selected, deleting } if state.stash_available() => {
+            render_stash(frame, area, state, *selected, *deleting, theme);
+        }
         Overlay::Variants {
             model,
             choices,
@@ -1650,7 +1669,7 @@ fn render_modal_overlays(frame: &mut Frame, area: Rect, state: &AppState, theme:
             let inner = block.inner(rect);
             frame.render_widget(Clear, rect);
             frame.render_widget(block, rect);
-            frame.render_widget(Paragraph::new("y Exit · n / Esc Stay\nQueued prompts and staged files will be discarded.\nRunning background shells will stop.").wrap(ratatui::widgets::Wrap { trim: true }),inner);
+            frame.render_widget(Paragraph::new("y Exit · n / Esc Stay\nQueued prompts, stashes and staged files will be discarded.\nRunning background shells will stop.").wrap(ratatui::widgets::Wrap { trim: true }),inner);
         }
         Overlay::Help => render_help(frame, area, state, theme),
         _ => {}
@@ -2371,6 +2390,66 @@ fn render_agent_picker(
     frame.render_widget(Paragraph::new(Text::from(lines)), inner);
 }
 
+fn render_stash(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    selected: usize,
+    deleting: bool,
+    theme: &Theme,
+) {
+    let count = state.stash_len();
+    let rect = centered_rect(
+        area,
+        area.width.saturating_sub(2).min(92),
+        (count as u16 + 2).clamp(4, 16),
+    );
+    let title = if deleting {
+        "Press Del or Ctrl+D again to remove".to_owned()
+    } else if state.has_files() || !state.composer.is_empty() {
+        "Stash · save your current draft with F9 before restoring".to_owned()
+    } else {
+        format!("Stash · {count} · newest first · cleared on exit")
+    };
+    let block = modal_block(
+        title,
+        if deleting {
+            theme.warning
+        } else {
+            theme.accent
+        },
+        theme,
+    );
+    let inner = block.inner(rect);
+    frame.render_widget(Clear, rect);
+    frame.render_widget(block, rect);
+    let height = usize::from(inner.height);
+    let start = visible_window(selected, count, height);
+    let now = opencode_core::now_millis();
+    let mut lines = Vec::new();
+    for index in start..count.min(start + height) {
+        if let Some(preview) = state.stash_preview(index, now) {
+            let (marker, style) = if index == selected {
+                (
+                    "›",
+                    Style::new()
+                        .fg(if deleting {
+                            theme.warning
+                        } else {
+                            theme.accent
+                        })
+                        .bg(theme.selection_bg),
+                )
+            } else {
+                (" ", Style::new().fg(theme.text))
+            };
+            let row = truncate_display(&format!("{marker} {preview}"), usize::from(inner.width));
+            lines.push(Line::styled(row, style));
+        }
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
 fn render_navigation(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let Overlay::Navigation {
         prompts_only,
@@ -2480,7 +2559,7 @@ fn render_help(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
     )));
     content.push(Line::from(Span::styled(
-        "Question form: ↑↓ highlight · Space select/toggle · Enter submit · Esc skip · Ctrl+C cancel turn (Esc in Other… returns to the options)",
+        "Question form: ↑↓ highlight · Space select/toggle · Enter submit · Esc skip · Ctrl+C cancel turn (Esc in Other… goes back)",
         Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
     )));
     content.push(Line::from(Span::styled(

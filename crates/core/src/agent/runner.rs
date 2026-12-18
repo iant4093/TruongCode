@@ -1915,6 +1915,31 @@ impl AgentRunner {
             .collect()
     }
 
+    fn title_provider(&self) -> Option<(Arc<dyn Provider>, ModelSpec)> {
+        self.config.title_model.clone().or_else(|| {
+            if self.one_shot_titles {
+                return None;
+            }
+            self.config
+                .subagent
+                .as_ref()
+                .map(|subagent| (Arc::clone(&subagent.provider), subagent.model.clone()))
+        })
+    }
+
+    /// Preview a requested title without updating the session or consuming
+    /// its automatic title attempt. Failed completions return no suggestion.
+    pub async fn suggest_title(&self) -> Result<Option<String>, AgentError> {
+        let id = self.config.session_id;
+        let Some(prompt) = first_user_prompt(&self.config.store.load_messages(id)?) else {
+            return Ok(None);
+        };
+        let Some((provider, model)) = self.title_provider() else {
+            return Ok(None);
+        };
+        Ok(title::request_title(provider, &model, &prompt, id, self.config.title_timeout).await)
+    }
+
     /// Title at most once after a completed turn. Skip named sessions and
     /// stores without session metadata.
     async fn maybe_title(&self, first_user_prompt: Option<&str>) {
@@ -1935,15 +1960,7 @@ impl AgentRunner {
                 return;
             }
         }
-        let cheap = self.config.title_model.clone().or_else(|| {
-            if self.one_shot_titles {
-                return None;
-            }
-            self.config
-                .subagent
-                .as_ref()
-                .map(|subagent| (Arc::clone(&subagent.provider), subagent.model.clone()))
-        });
+        let cheap = self.title_provider();
         let finish = title::finish_title(
             session_id,
             first_user_prompt.unwrap_or_default().to_owned(),

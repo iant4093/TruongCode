@@ -94,6 +94,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("F2 / Shift+F2", "Next / previous recent model"),
     ("F6", "Hide or show thinking"),
     ("F7", "Hide or restore tool details"),
+    ("F9 / Shift+F9 / F10", "Stash / restore / list drafts in memory"),
     ("Ctrl+F", "Find messages in this chat"),
     ("Alt+↑ / ↓", "Previous or next prompt"),
     ("Ctrl+Home / End", "First message or follow latest"),
@@ -151,6 +152,9 @@ impl AppState {
     /// window so tests can advance time deterministically.
     pub fn handle_key(&mut self, key: KeyEvent, now: Instant) -> Vec<Effect> {
         if key.kind == KeyEventKind::Release {
+            return Vec::new();
+        }
+        if self.suppress_stash_repeat(key.kind == KeyEventKind::Repeat) {
             return Vec::new();
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -235,6 +239,18 @@ impl AppState {
                 }
                 KeyCode::F(7) if !shift => {
                     self.hide_tool_details = !self.hide_tool_details;
+                    return Vec::new();
+                }
+                KeyCode::F(9) | KeyCode::F(10) => {
+                    if self.worker_parent.is_some() {
+                        self.worker_notice();
+                    } else if key.code == KeyCode::F(10) {
+                        self.open_stash();
+                    } else if shift {
+                        self.restore_stash(0);
+                    } else {
+                        self.stash_draft();
+                    }
                     return Vec::new();
                 }
                 _ => {}
@@ -806,6 +822,22 @@ impl AppState {
             return Vec::new();
         }
         match &self.overlay {
+            Overlay::Stash { .. } if !alt => {
+                match key.code {
+                    KeyCode::Esc => self.close_overlay(),
+                    KeyCode::Up if !ctrl => self.move_overlay_selection(-1),
+                    KeyCode::Down if !ctrl => self.move_overlay_selection(1),
+                    KeyCode::Enter if !ctrl && key.kind == KeyEventKind::Press => {
+                        return self.accept_overlay_selection();
+                    }
+                    KeyCode::Delete if key.kind == KeyEventKind::Press => self.delete_stashed(),
+                    KeyCode::Char('d' | 'D') if ctrl && key.kind == KeyEventKind::Press => {
+                        self.delete_stashed();
+                    }
+                    _ => {}
+                }
+                Vec::new()
+            }
             Overlay::Navigation { .. } if !ctrl && !alt => {
                 match key.code {
                     KeyCode::Esc => self.overlay = Overlay::None,

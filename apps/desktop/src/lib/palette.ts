@@ -39,6 +39,7 @@ export type PaletteCommandId =
   | 'open-project'
   | 'settings'
   | 'rename-session'
+  | 'generate-title'
   | 'export-session'
   | 'save-session-export'
   | 'import-session'
@@ -86,6 +87,7 @@ export interface PaletteCommandInput {
   modelPresets?: readonly ModelPresetChoice[];
   canGoForward?: boolean;
   settingsLocked?: boolean;
+  titleGenerationBlocked?: string;
   /** True while a turn is running. */
   busy: boolean;
   inspectorOpen: boolean;
@@ -108,6 +110,7 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
     input;
   const noSession = hasSession ? undefined : 'No active session';
   const busyReason = busy ? 'Unavailable while a turn is running' : undefined;
+  const titleBlocked = noSession ?? busyReason ?? input.titleGenerationBlocked;
   const commands: PaletteCommand[] = [
     {
       id: 'new-session',
@@ -236,6 +239,14 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
       shortcut: hints.rename,
       disabled: !hasSession,
       disabledReason: noSession,
+    },
+    {
+      id: 'generate-title',
+      label: 'Generate title…',
+      description: 'Suggest a title from the first prompt',
+      keywords: ['suggest', 'regenerate'],
+      disabled: !!titleBlocked,
+      disabledReason: titleBlocked,
     },
     {
       id: 'export-session',

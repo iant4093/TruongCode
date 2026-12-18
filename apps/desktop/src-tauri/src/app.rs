@@ -196,6 +196,46 @@ pub const HOME_SESSION_LIMIT: usize = 200;
 /// Maximum length (Unicode scalar values) accepted by `rename_session`.
 pub const SESSION_TITLE_MAX_CHARS: usize = 120;
 
+/// The exact chat and original title shown when a suggestion was requested.
+#[derive(serde::Deserialize)]
+pub struct TitleTarget {
+    pub session_id: Uuid,
+    pub workspace: String,
+    pub title: String,
+}
+
+impl TitleTarget {
+    fn check(&self, state: &Inner) -> Result<SessionRecord, String> {
+        let changed = || "The chat changed. Request a new title suggestion.".to_owned();
+        let runtime = state.runtime.as_ref().ok_or_else(changed)?;
+        require_primary(state.session.as_ref())?;
+        if state.retired
+            || state.transitioning
+            || state.display_switching
+            || state.session.as_ref().map(|s| s.id) != Some(self.session_id)
+            || runtime.workspace_key != self.workspace
+        {
+            return Err(changed());
+        }
+        if state.session_turn_busy(self.session_id)
+            || state
+                .running
+                .values()
+                .any(|t| t.command_parent == Some(self.session_id))
+        {
+            return Err("Finish the running turn before generating a title.".to_owned());
+        }
+        runtime
+            .repository
+            .get_session(self.session_id)
+            .map_err(|e| format!("Could not read the chat: {e}"))?
+            .filter(|s| {
+                s.title == self.title && s.workspace_path == self.workspace && s.parent_id.is_none()
+            })
+            .ok_or_else(changed)
+    }
+}
+
 /// T65: default primary agent id — the built-in agentic **Build** agent.
 pub const DEFAULT_AGENT_ID: &str = "build";
 /// T65: clean refusal from `set_agent` while a turn is running (idle-only:
@@ -3192,6 +3232,31 @@ impl AppRuntime {
         Ok(detail)
     }
 
+    /// Ask the existing title model for an editable suggestion, never a write.
+    pub async fn generate_title(&self, target: TitleTarget) -> Result<String, String> {
+        let (runner, before) = {
+            let state = self.inner.lock().await;
+            let before = target.check(&state)?;
+            let runner = state.runner.clone().ok_or("No active chat.")?;
+            (runner, before)
+        };
+        let suggestion = runner
+            .suggest_title()
+            .await
+            .map_err(|_| "Could not load the conversation.")?
+            .ok_or("Could not generate a title. Try again or enter a title manually.")?;
+        let state = self.inner.lock().await;
+        if target.check(&state)? != before
+            || !state
+                .runner
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(active, &runner))
+        {
+            return Err("The chat changed. Request a new title suggestion.".to_owned());
+        }
+        Ok(suggestion)
+    }
+
     /// Rename the active session.
     ///
     /// The title is trimmed; it must be non-empty and at most
@@ -3201,6 +3266,14 @@ impl AppRuntime {
     /// breadcrumb and Home overview can all update from one payload. Model,
     /// mode, messages and the running turn are untouched.
     pub async fn rename_session(&self, title: &str) -> Result<WorkspaceSnapshot, String> {
+        self.rename_checked(title, None).await
+    }
+
+    pub(crate) async fn rename_checked(
+        &self,
+        title: &str,
+        expected: Option<TitleTarget>,
+    ) -> Result<WorkspaceSnapshot, String> {
         let title = title.trim();
         if title.is_empty() {
             return Err("Session title cannot be empty.".to_owned());
@@ -3210,23 +3283,23 @@ impl AppRuntime {
                 "Session title must be {SESSION_TITLE_MAX_CHARS} characters or fewer."
             ));
         }
-        let session = {
-            let state = self.inner.lock().await;
-            state.session.clone()
-        }
-        .ok_or_else(|| "Start a conversation before renaming.".to_owned())?;
-        let runtime = self.require_runtime().await?;
-        runtime
-            .repository
-            .update_session_title(session.id, title)
-            .map_err(|error| format!("failed to rename session `{}`: {error}", session.id))?;
-        let updated = runtime
-            .repository
-            .get_session(session.id)
-            .map_err(|error| format!("failed to load session `{}`: {error}", session.id))?
-            .ok_or_else(|| format!("session `{}` was not found", session.id))?;
         {
             let mut state = self.inner.lock().await;
+            if let Some(target) = expected {
+                target.check(&state)?;
+            }
+            let session = state
+                .session
+                .as_ref()
+                .ok_or("Start a conversation before renaming.")?;
+            let runtime = state
+                .runtime
+                .as_ref()
+                .ok_or_else(|| state.unavailable_error())?;
+            let updated = runtime
+                .repository
+                .update_session_title(session.id, title)
+                .map_err(|error| format!("failed to rename session `{}`: {error}", session.id))?;
             state.session = Some(updated);
         }
         self.snapshot().await

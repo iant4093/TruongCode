@@ -132,7 +132,7 @@ fn title_input(prompt: &str) -> String {
 ///
 /// Returns `None` on any failure (launch error, stream error, truncated
 /// stream, timeout, empty result) so the caller falls back to the prompt.
-async fn request_title(
+pub(super) async fn request_title(
     provider: Arc<dyn Provider>,
     model: &ModelSpec,
     prompt: &str,

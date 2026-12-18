@@ -424,6 +424,77 @@ async fn webfetch_maps_timeout_to_typed_timeout_error() {
 }
 
 #[tokio::test]
+async fn webfetch_accepts_seconds_and_preserves_millisecond_timeout_behavior() {
+    let permissions = Permissions::allowing();
+    let (_temp, ctx) = temp_context(permissions.clone());
+    let url = spawn_server(
+        ServerConfig::new("200 OK", "text/plain", "late".to_owned())
+            .with_delay(Duration::from_millis(500)),
+    )
+    .await;
+    let error = WebfetchTool
+        .execute(json!({"url": &url, "timeout":0.05}), &ctx)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, ToolError::Timeout(ref msg) if msg.contains("50 ms")),
+        "{error:?}"
+    );
+    for mut args in [json!({"timeout":120}), json!({"timeout_ms":120000})] {
+        let base = spawn_server(ServerConfig::new("200 OK", "text/plain", "ok".to_owned())).await;
+        let url = format!("{base}@example?q=user@example.com");
+        args["url"] = json!(url);
+        let output = WebfetchTool.execute(args, &ctx).await.unwrap();
+        assert_eq!(output.content, "ok");
+        assert_eq!(
+            permissions.requests().last(),
+            Some(&(PermissionAction::Webfetch, url))
+        );
+    }
+}
+
+#[tokio::test]
+async fn webfetch_rejects_ambiguous_timeout_units_and_credentials_before_permission() {
+    let permissions = Permissions::denying();
+    let (_temp, ctx) = temp_context(permissions.clone());
+    let schema = WebfetchTool.definition().parameters;
+    assert_eq!(schema["properties"]["timeout"]["type"], "number");
+    assert_eq!(schema["properties"]["timeout"]["maximum"], 120);
+    assert_eq!(schema["properties"]["timeout_ms"]["maximum"], 120000);
+    for mut args in [
+        json!({"timeout_ms":1000, "timeout":1}),
+        json!({"timeout":0}),
+        json!({"timeout":-1}),
+        json!({"timeout":120.001}),
+        json!({"timeout_ms":120001}),
+        json!({"timeout_ms":u64::MAX}),
+    ] {
+        args["url"] = json!("https://example.com/");
+        let result = WebfetchTool.execute(args, &ctx).await;
+        assert!(
+            matches!(result, Err(ToolError::InvalidInput(_))),
+            "{result:?}"
+        );
+    }
+    for url in [
+        "https://private-user:private-key@example.com/private-path",
+        "http://private-user@example.com/",
+        "https://:private-key@example.com/",
+        "https://%70rivate-user@example.com/",
+        "https://@example.com/",
+    ] {
+        let error = WebfetchTool
+            .execute(json!({"url":url}), &ctx)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ToolError::InvalidInput(ref msg) if msg.contains("credentials")));
+        assert!(!error.to_string().contains("private"));
+        assert!(!error.to_string().contains("example.com"));
+    }
+    assert!(permissions.requests().is_empty());
+}
+
+#[tokio::test]
 async fn webfetch_maps_connection_failure_to_readable_error() {
     // Bind and immediately drop a listener so the port is (almost certainly)
     // closed: connecting yields a fast connection-refused error, no network.

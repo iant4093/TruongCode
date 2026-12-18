@@ -1328,8 +1328,18 @@ export function searchSessionTranscripts(
  * `WorkspaceSnapshot`, so sidebar, breadcrumb and Home can update from one
  * payload; model, mode and messages are preserved.
  */
-export function renameSession(title: string): Promise<WorkspaceSnapshot> {
-  return invoke<WorkspaceSnapshot>('rename_session', { title });
+export function renameSession(title: string, expected?: TitleTarget): Promise<WorkspaceSnapshot> {
+  return invoke<WorkspaceSnapshot>('rename_session', expected ? { title, expected } : { title });
+}
+
+export interface TitleTarget {
+  session_id: string;
+  workspace: string;
+  title: string;
+}
+
+export function generateTitle(target: TitleTarget): Promise<string> {
+  return invoke<string>('generate_title', { target });
 }
 
 /** Permission effects editable in Settings → Permissions (T6.3). */

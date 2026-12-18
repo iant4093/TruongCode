@@ -2,7 +2,7 @@
 //! history, inspect prompt drafts, or forward search text to a provider.
 use super::{
     sessions::validate_session_title,
-    state::{AppState, Effect, NoticeKind, Overlay, TranscriptEntry},
+    state::{AppState, CopyTarget, Effect, NoticeKind, Overlay, TranscriptEntry},
 };
 
 const QUERY_LIMIT: usize = 256;
@@ -84,6 +84,20 @@ impl AppState {
         match name.to_ascii_lowercase().as_str() {
             "exit" | "status" | "parent" | "help" => {
                 self.push_notice(NoticeKind::Warning, format!("/{name} takes no arguments."));
+            }
+            "copy" => {
+                let target = match args.trim() {
+                    "" => CopyTarget::Reply,
+                    "id" => CopyTarget::Id,
+                    "chat" => CopyTarget::Chat,
+                    _ => {
+                        self.push_notice(NoticeKind::Warning, "Use /copy, /copy id or /copy chat.");
+                        return Some(Vec::new());
+                    }
+                };
+                self.overlay = Overlay::None;
+                self.composer.clear();
+                return Some(vec![Effect::Copy(target)]);
             }
             "find" | "timeline" => {
                 self.composer.clear();

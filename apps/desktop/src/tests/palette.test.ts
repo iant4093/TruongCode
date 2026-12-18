@@ -72,6 +72,7 @@ describe('paletteCommands', () => {
       'open-project',
       'settings',
       'rename-session',
+      'generate-title',
       'export-session',
       'save-session-export',
       'import-session',
@@ -93,7 +94,7 @@ describe('paletteCommands', () => {
       'manage-mcp',
       'manage-providers',
     ]);
-    expect(commands).toHaveLength(36);
+    expect(commands).toHaveLength(37);
     const byId = Object.fromEntries(commands.map((c) => [c.id, c]));
     expect(byId['new-session']?.label).toBe('New session');
     expect(byId['new-session']?.shortcut).toBe('⌘T');
@@ -167,6 +168,7 @@ describe('paletteCommands', () => {
       'previous-message',
       'next-message',
       'rename-session',
+      'generate-title',
       'export-session',
       'save-session-export',
       'fork-session',
@@ -215,7 +217,7 @@ describe('paletteCommands', () => {
   it('disables turn-conflicting commands while busy and explains why; rename/export/inspector stay usable', () => {
     const commands = paletteCommands(commandInput({ busy: true }));
     const byId = Object.fromEntries(commands.map((c) => [c.id, c]));
-    for (const id of ['undo', 'redo', 'compact', 'import-session', 'import-opencode']) {
+    for (const id of ['undo', 'redo', 'compact', 'import-session', 'import-opencode', 'generate-title']) {
       expect(byId[id]?.disabled, id).toBe(true);
       expect(byId[id]?.disabledReason).toBe('Unavailable while a turn is running');
     }
@@ -359,6 +361,7 @@ describe('filterPaletteCommands', () => {
     expect(filterPaletteCommands(commands, '  TITLE ').map((c) => c.id)).toEqual([
       'search-sessions',
       'rename-session',
+      'generate-title',
     ]);
     expect(filterPaletteCommands(commands, 'SETTINGS').map((c) => c.id)).toEqual(['settings']);
     expect(filterPaletteCommands(commands, 'clipboard').map((c) => c.id)).toEqual(['export-session']);
@@ -479,13 +482,13 @@ describe('paletteResults + keyboard navigation', () => {
 
   it('orders matching commands first, then sessions, and keys entries stably', () => {
     const all = paletteResults(commands, sessions, '');
-    expect(all.commands).toHaveLength(36);
+    expect(all.commands).toHaveLength(37);
     expect(all.sessions).toHaveLength(2);
-    expect(all.entries).toHaveLength(38);
+    expect(all.entries).toHaveLength(39);
     expect(all.entries[0]?.kind).toBe('command');
-    expect(all.entries[36]?.kind).toBe('session');
+    expect(all.entries[37]?.kind).toBe('session');
     expect(paletteEntryKey(all.entries[0] as PaletteEntry)).toBe('command:new-session');
-    expect(paletteEntryKey(all.entries[36] as PaletteEntry)).toBe('session:tc-1');
+    expect(paletteEntryKey(all.entries[37] as PaletteEntry)).toBe('session:tc-1');
 
     const filtered = paletteResults(commands, sessions, 'session');
     expect(filtered.commands.map((c) => c.id)).toEqual([

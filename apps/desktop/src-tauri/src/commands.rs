@@ -688,13 +688,23 @@ pub async fn set_reasoning_effort(
     state.inner().set_reasoning_effort(effort.as_deref()).await
 }
 
+/// Preview a title without renaming the chat.
+#[tauri::command]
+pub async fn generate_title(
+    state: State<'_, Arc<AppRuntime>>,
+    target: crate::app::TitleTarget,
+) -> Result<String, String> {
+    state.inner().generate_title(target).await
+}
+
 /// Rename the active session; resolves with the refreshed workspace snapshot.
 #[tauri::command]
 pub async fn rename_session(
     state: State<'_, Arc<AppRuntime>>,
     title: String,
+    expected: Option<crate::app::TitleTarget>,
 ) -> Result<WorkspaceSnapshot, String> {
-    state.inner().rename_session(&title).await
+    state.inner().rename_checked(&title, expected).await
 }
 
 /// Export a session as pretty-printed JSON (metadata + messages/parts).

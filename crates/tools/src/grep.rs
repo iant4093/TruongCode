@@ -19,12 +19,15 @@ use serde_json::{json, Value};
 
 use crate::path_guard::guard_workspace_path;
 use crate::search;
+use crate::truncate::MAX_TOOL_OUTPUT_BYTES;
 
 /// Maximum number of matching lines returned by one `grep` call.
 const MAX_GREP_MATCHES: usize = 100;
 
-/// Longest matched line preview, in Unicode scalar values, before the ellipsis.
-const MAX_LINE_CHARS: usize = 500;
+/// Preview widths count Unicode scalar values, excluding markers.
+const DEFAULT_LINE_CHARS: usize = 500;
+const MAX_LINE_CHARS: usize = 2_000;
+const MAX_SUBMATCHES: usize = 100;
 
 /// Marker appended to a matched line that was cut at [`MAX_LINE_CHARS`].
 const LINE_ELLIPSIS: char = '…';
@@ -46,6 +49,8 @@ struct GrepArgs {
     literal: bool,
     #[serde(alias = "caseSensitive")]
     case_sensitive: Option<bool>,
+    #[serde(alias = "maxLineChars")]
+    max_line_chars: Option<usize>,
     #[serde(default)]
     output_mode: OutputMode,
     #[serde(default)]
@@ -84,6 +89,10 @@ impl Tool for GrepTool {
                     "hidden": {"type":"boolean","description":"Include hidden paths while respecting ignore rules. Defaults to false."},
                     "literal": {"type":"boolean","description":"Search for exact text instead of a regex."},
                     "case_sensitive":{"type":"boolean","description":"Match case (default true)."},
+                    "max_line_chars":{
+                        "type":"integer","minimum":1,"maximum":MAX_LINE_CHARS,"default":DEFAULT_LINE_CHARS,
+                        "description":"Preview characters per matching line. Long lines show the first match. Use next_offset to page large results."
+                    },
                     "output_mode":{"type":"string","enum":["content","files","count"],"description":"Matching lines (default), file paths, or matching line counts per file. Offset and limit apply to output rows."},
                     "pattern": {
                         "type": "string",
@@ -119,6 +128,12 @@ impl Tool for GrepTool {
             return Err(ToolError::InvalidInput(
                 "Search pattern cannot be empty".into(),
             ));
+        }
+        let width = args.max_line_chars.unwrap_or(DEFAULT_LINE_CHARS);
+        if !(1..=MAX_LINE_CHARS).contains(&width) {
+            return Err(ToolError::InvalidInput(format!(
+                "max_line_chars must be between 1 and {MAX_LINE_CHARS}"
+            )));
         }
         let matcher = RegexMatcherBuilder::new()
             .fixed_strings(args.literal)
@@ -202,6 +217,7 @@ impl Tool for GrepTool {
                 }
                 let mut collector = MatchCollector {
                     matcher: &matcher,
+                    width,
                     path: &path,
                     rows: Vec::new(),
                     skip,
@@ -248,6 +264,22 @@ impl Tool for GrepTool {
                     }
                 }
             }
+            // Fit whole rows before computing the continuation offset. A
+            // generic byte truncation would lose rows on the next request.
+            let mut bytes = matches.iter().map(String::len).sum::<usize>()
+                + matches.len().saturating_sub(1);
+            // Reserve a newline and the Page::finish notice with any usize offset.
+            while bytes > MAX_TOOL_OUTPUT_BYTES - if more { 80 } else { 0 } {
+                if matches.len() == 1 {
+                    return Err(ToolError::InvalidInput(
+                        "A grep result exceeds 32 KiB. Use a shorter working path or reduce max_line_chars.".into()
+                    ));
+                }
+                if let Some(last) = matches.pop() {
+                    bytes -= last.len() + 1;
+                }
+                more = true;
+            }
             Ok(page.finish(matches, more, "No matches found", json!({})))
         })
         .await
@@ -257,6 +289,7 @@ impl Tool for GrepTool {
 // Roll back skipped rows as well as matches if the file proves binary.
 struct MatchCollector<'a> {
     matcher: &'a RegexMatcher,
+    width: usize,
     path: &'a str,
     rows: Vec<String>,
     skip: usize,
@@ -289,7 +322,7 @@ impl Sink for MatchCollector<'_> {
         }
         let number = mat.line_number().unwrap_or(0);
         let raw = String::from_utf8_lossy(mat.bytes());
-        let text = truncate_line(raw.trim_end_matches(['\r', '\n']), self.matcher);
+        let text = truncate_line(raw.trim_end_matches(['\r', '\n']), self.matcher, self.width);
         self.rows.push(format!("{}:{number}: {text}", self.path));
         Ok(true)
     }
@@ -307,17 +340,23 @@ impl Sink for MatchCollector<'_> {
 /// Only run a second match on long lines. Keep a visible prefix for
 /// early hits and shift the window for late hits, preserving the matching
 /// text even in generated files containing thousands of characters per line.
-fn truncate_line(text: &str, matcher: &RegexMatcher) -> String {
-    let Some((prefix_end, _)) = text.char_indices().nth(MAX_LINE_CHARS) else {
+fn truncate_line(text: &str, matcher: &RegexMatcher, limit: usize) -> String {
+    let Some((prefix_end, _)) = text.char_indices().nth(limit) else {
         return text.to_owned();
     };
-    let first = matcher.find(text.as_bytes()).ok().flatten();
+    // Count only for clipped lines, and bound work on repetitive data.
+    let mut hits = Vec::new();
+    let _ = matcher.find_iter(text.as_bytes(), |hit| {
+        hits.push(hit);
+        hits.len() < MAX_SUBMATCHES
+    });
+    let first = hits.first();
     let mut start = 0;
     if let Some(hit) = first.filter(|hit| hit.end() > prefix_end || hit.start() >= prefix_end) {
         let at = text.floor_char_boundary(hit.start());
         let end = text.ceil_char_boundary(hit.end());
-        let width = text[at..end].chars().take(MAX_LINE_CHARS).count();
-        let remaining = MAX_LINE_CHARS - width;
+        let width = text[at..end].chars().take(limit).count();
+        let remaining = limit - width;
         let following = text[end..].chars().take(remaining).count();
         let before = (remaining - following).max(remaining / 2);
         start = if before == 0 {
@@ -330,13 +369,35 @@ fn truncate_line(text: &str, matcher: &RegexMatcher) -> String {
                 .map_or(0, |(i, _)| i)
         };
     }
+    let end = text[start..]
+        .char_indices()
+        .nth(limit)
+        .map_or(text.len(), |(offset, _)| start + offset);
     let mut preview = String::new();
+    if hits.len() > 1 {
+        let hidden = hits
+            .iter()
+            .filter(|hit| hit.start() < start || hit.end() > end)
+            .count();
+        let suffix = if hits.len() == MAX_SUBMATCHES {
+            "+"
+        } else {
+            ""
+        };
+        preview = if hidden > 0 {
+            format!(
+                "[{}{suffix} matches, {hidden}{suffix} outside preview] ",
+                hits.len()
+            )
+        } else {
+            format!("[{}{suffix} matches] ", hits.len())
+        };
+    }
     if start > 0 {
         preview.push(LINE_ELLIPSIS);
     }
-    let mut chars = text[start..].chars();
-    preview.extend(chars.by_ref().take(MAX_LINE_CHARS));
-    if chars.next().is_some() {
+    preview.push_str(&text[start..end]);
+    if end < text.len() {
         preview.push(LINE_ELLIPSIS);
     }
     preview

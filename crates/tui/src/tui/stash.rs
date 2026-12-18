@@ -1,0 +1,250 @@
+//! Unsent drafts belong to one terminal workspace and never enter history,
+//! provider requests, or disk until the user explicitly restores and sends.
+use super::{AppState, NoticeKind, Overlay, UserShell};
+use crate::cli::attachments::PendingFiles;
+use opencode_core::agent::UserAttachment;
+use std::{collections::VecDeque, fmt};
+
+const MAX_DRAFTS: usize = 50;
+const MAX_TEXT_BYTES: usize = 64 * 1024;
+// Includes encoded attachments. One full validated file batch always fits.
+const MAX_STASH_BYTES: usize = 32 * 1024 * 1024;
+
+struct Draft {
+    text: String,
+    cursor: usize,
+    files: PendingFiles,
+    bytes: usize,
+    created: i64,
+}
+
+#[derive(Default)]
+pub(super) struct Stash {
+    entries: VecDeque<Draft>,
+    restored: bool,
+}
+
+impl fmt::Debug for Stash {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Stash")
+            .field("count", &self.entries.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl AppState {
+    pub(in crate::tui) fn stash_len(&self) -> usize {
+        self.stash.entries.len()
+    }
+
+    pub(in crate::tui) fn stash_available(&self) -> bool {
+        self.worker_parent.is_none()
+            && self.user_shell == UserShell::Off
+            && self.pending_secret.is_none()
+            && self.pending_question.is_none()
+            && self.pending_permission.is_none()
+    }
+
+    pub(in crate::tui) fn stash_preview(&self, index: usize, now: i64) -> Option<String> {
+        if !self.stash_available() {
+            return None;
+        }
+        let draft = self.stash.entries.get(index)?;
+        let age = crate::tui::sessions::format_session_age(draft.created, now);
+        let count = draft.files.iter().len();
+        let files = match count {
+            0 => String::new(),
+            1 => " · 1 file".into(),
+            n => format!(" · {n} files"),
+        };
+        let preview: String = draft
+            .text
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("(files only)")
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(120)
+            .collect();
+        Some(format!("{age}{files}  {preview}"))
+    }
+
+    pub(in crate::tui) fn stash_draft(&mut self) {
+        if !self.stash_available() {
+            return;
+        }
+        if self.composer.history_pos.is_some() && !self.composer.draft.is_empty() {
+            self.push_notice(
+                NoticeKind::Warning,
+                "Return to your draft with ↓ before stashing.",
+            );
+            return;
+        }
+        if self.composer.chars().iter().all(|c| c.is_whitespace()) && !self.has_files() {
+            self.push_notice(
+                NoticeKind::Info,
+                "Type a draft or stage a file before pressing F9.",
+            );
+            return;
+        }
+        let text_bytes: usize = self.composer.chars().iter().map(|ch| ch.len_utf8()).sum();
+        let file_bytes: usize = self
+            .pending_files
+            .iter()
+            .map(|file| match file {
+                UserAttachment::Image(image) => image.data.len(),
+                UserAttachment::Document(pdf) => pdf.data.len(),
+            })
+            .sum();
+        let bytes = text_bytes.saturating_add(file_bytes);
+        let used = self
+            .stash
+            .entries
+            .iter()
+            .map(|draft| draft.bytes)
+            .sum::<usize>();
+        if text_bytes > MAX_TEXT_BYTES {
+            self.push_notice(
+                NoticeKind::Warning,
+                "Stash text is limited to 64 KiB. Your draft was kept.",
+            );
+            return;
+        }
+        if self.stash_len() >= MAX_DRAFTS || bytes > MAX_STASH_BYTES.saturating_sub(used) {
+            self.push_notice(
+                NoticeKind::Warning,
+                "Stash full (50 drafts or 32 MiB). Use F10 to remove a draft.",
+            );
+            return;
+        }
+        self.stash.entries.push_front(Draft {
+            text: self.composer.text(),
+            cursor: self.composer.cursor(),
+            files: std::mem::take(&mut self.pending_files),
+            bytes,
+            created: opencode_core::now_millis(),
+        });
+        self.composer.clear();
+        self.close_overlay();
+    }
+
+    pub(in crate::tui) fn open_stash(&mut self) {
+        if !self.stash_available() {
+            return;
+        }
+        if self.stash.entries.is_empty() {
+            self.push_notice(NoticeKind::Info, "Stash empty. Press F9 to save a draft.");
+            return;
+        }
+        self.overlay = Overlay::Stash {
+            selected: 0,
+            deleting: false,
+        };
+    }
+
+    pub(in crate::tui) fn restore_stash(&mut self, index: usize) {
+        if !self.stash_available() {
+            return;
+        }
+        if !self.composer.is_empty() || self.has_files() {
+            if matches!(self.overlay, Overlay::Stash { .. }) {
+                self.close_overlay();
+            }
+            self.push_notice(
+                NoticeKind::Warning,
+                "Stash your current draft and files with F9 before restoring.",
+            );
+            return;
+        }
+        let Some(draft) = self.stash.entries.remove(index) else {
+            self.push_notice(NoticeKind::Info, "Stash empty. Press F9 to save a draft.");
+            return;
+        };
+        self.close_overlay();
+        self.composer.set_text(&draft.text);
+        self.composer.cursor = draft.cursor;
+        self.pending_files = draft.files;
+        self.stash.restored = true;
+    }
+
+    /// Holding Enter on the picker must not submit the freshly restored draft.
+    pub(in crate::tui) fn suppress_stash_repeat(&mut self, repeat: bool) -> bool {
+        self.stash.restored &= repeat;
+        self.stash.restored
+    }
+
+    pub(in crate::tui) fn delete_stashed(&mut self) {
+        if !self.stash_available() {
+            return;
+        }
+        let Overlay::Stash { selected, deleting } = &mut self.overlay else {
+            return;
+        };
+        if !*deleting {
+            *deleting = true;
+            return;
+        }
+        self.stash.entries.remove(*selected);
+        *deleting = false;
+        if self.stash.entries.is_empty() {
+            self.close_overlay();
+        } else {
+            *selected = (*selected).min(self.stash.entries.len() - 1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stash_keeps_file_only_snapshots_and_refuses_to_replace_staged_files() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("tiny.pdf");
+        let original = b"%PDF-1.7\noriginal\n%%EOF";
+        std::fs::write(&path, original).unwrap();
+        let mut state = AppState::new(root.path());
+        state.pending_files.append(&path).unwrap();
+        state.stash_draft();
+        assert!(!state.has_files());
+        assert_eq!(state.stash_len(), 1);
+        assert!(state
+            .stash_preview(0, opencode_core::now_millis())
+            .unwrap()
+            .contains("1 file"));
+        assert!(!format!("{state:?}").contains("JVBER"));
+        std::fs::write(&path, b"%PDF-1.7\nnew\n%%EOF").unwrap();
+        state.pending_files.append(&path).unwrap();
+        state.restore_stash(0);
+        assert_eq!(state.stash_len(), 1);
+        assert!(state.pending_files.remove(0));
+        std::fs::remove_file(path).unwrap();
+        state.restore_stash(0);
+        assert_eq!(state.stash_len(), 0);
+        assert!(state.composer.is_empty());
+        assert!(matches!(state.pending_files.iter().next(),
+            Some(UserAttachment::Document(pdf)) if pdf.data == opencode_core::encode_base64(original)));
+    }
+
+    #[test]
+    fn stash_checks_byte_and_count_limits_without_dropping_an_older_draft() {
+        let mut state = AppState::new("/workspace");
+        state.composer.set_text(&"λ".repeat(MAX_TEXT_BYTES / 2 + 1));
+        state.stash_draft();
+        assert_eq!(state.stash_len(), 0);
+        assert_eq!(state.composer.text().len(), MAX_TEXT_BYTES + 2);
+        for index in 0..MAX_DRAFTS {
+            state.composer.set_text(&format!("entry {index}"));
+            state.stash_draft();
+        }
+        state.composer.set_text("still here");
+        state.stash_draft();
+        assert_eq!(state.stash_len(), MAX_DRAFTS);
+        assert_eq!(state.composer.text(), "still here");
+        state.composer.clear();
+        state.restore_stash(MAX_DRAFTS - 1);
+        assert_eq!(state.composer.text(), "entry 0");
+    }
+}

@@ -6,6 +6,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { Pencil } from 'lucide-react';
+import { generateTitle, type TitleTarget } from '../contract';
 import {
   SESSION_TITLE_MAX_CHARS,
   validateSessionTitle,
@@ -14,12 +15,14 @@ import { Spinner } from './ui';
 
 export function RenameSessionModal({
   currentTitle,
+  suggestion,
   busy,
   error,
   onCancel,
   onSubmit,
 }: {
   currentTitle: string;
+  suggestion?: TitleTarget | null;
   busy: boolean;
   /** Server-side failure from the last save attempt (kept in the dialog). */
   error: string | null;
@@ -27,6 +30,8 @@ export function RenameSessionModal({
   onSubmit: (title: string) => Promise<void> | void;
 }) {
   const [value, setValue] = useState(currentTitle);
+  const [generating, setGenerating] = useState(Boolean(suggestion));
+  const [suggestionError, setSuggestionError] = useState<string | null>(null);
   const [validation, setValidation] = useState<string | null>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -44,10 +49,35 @@ export function RenameSessionModal({
   }
 
   useEffect(() => {
+    if (!suggestion) return;
+    let cancelled = false;
+    // React may immediately remount effects in development. Only send once.
+    queueMicrotask(async () => {
+      if (cancelled) return;
+      try {
+        const next = await generateTitle(suggestion);
+        if (!cancelled) setValue(next);
+      } catch {
+        if (!cancelled) setSuggestionError('Could not generate a title. Try again or enter one manually.');
+      } finally {
+        if (!cancelled) setGenerating(false);
+      }
+    });
+    return () => { cancelled = true; };
+  }, [suggestion]);
+
+  useEffect(() => {
     queueMicrotask(() => {
+      if (generating) {
+        panelRef.current?.focus();
+        return;
+      }
       inputRef.current?.focus();
       inputRef.current?.select();
     });
+  }, [generating]);
+
+  useEffect(() => {
     const handleWindowKeydown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         if (!busyRef.current) {
@@ -88,6 +118,7 @@ export function RenameSessionModal({
 
   function change(next: string) {
     setValue(next);
+    setSuggestionError(null);
     if (validation !== null) {
       setValidation(validateSessionTitle(next));
     }
@@ -95,7 +126,7 @@ export function RenameSessionModal({
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (busy) return;
+    if (busy || generating) return;
     const message = validateSessionTitle(value);
     if (message !== null) {
       setValidation(message);
@@ -109,7 +140,7 @@ export function RenameSessionModal({
   const trimmed = value.trim();
   const count = Array.from(trimmed).length;
   const over = count > SESSION_TITLE_MAX_CHARS;
-  const shownError = validation ?? error;
+  const shownError = validation ?? error ?? suggestionError;
 
   return (
     <div
@@ -128,7 +159,9 @@ export function RenameSessionModal({
         tabIndex={-1}
       >
         <h3 id="rename-title">Rename session</h3>
-        <p id="rename-desc">Updates everywhere after saving.</p>
+        <p id="rename-desc">
+          {suggestion ? <>Review before saving. Current title “{currentTitle}”</> : 'Updates everywhere after saving.'}
+        </p>
 
         <form onSubmit={submit} noValidate>
           <label className="settings-field" htmlFor="rename-title-input">
@@ -145,7 +178,7 @@ export function RenameSessionModal({
             spellCheck={false}
             autoComplete="off"
             autoCapitalize="off"
-            disabled={busy}
+            disabled={busy || generating}
             aria-invalid={shownError !== null || over ? 'true' : undefined}
             aria-describedby="rename-title-hint"
           />
@@ -165,10 +198,10 @@ export function RenameSessionModal({
               {shownError}
             </div>
           )}
-          {busy && (
+          {(busy || generating) && (
             <p className="muted workspace-busy" role="status">
               <Spinner size={13} />
-              Saving…
+              {generating ? 'Generating title…' : 'Saving…'}
             </p>
           )}
           <div className="confirm-actions workspace-actions">
@@ -178,7 +211,7 @@ export function RenameSessionModal({
             <button
               type="submit"
               className="button button-primary"
-              disabled={busy}
+              disabled={busy || generating}
               title="Save title (Enter)"
             >
               {busy ? (

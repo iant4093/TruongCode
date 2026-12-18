@@ -1224,3 +1224,84 @@ async fn grep_centers_long_unicode_lines_on_the_first_real_match() {
         }
     }
 }
+
+#[tokio::test]
+async fn grep_wider_previews_keep_unicode_intact_and_count_clipped_hits() {
+    let temp = TempDir::new().unwrap();
+    let ctx = context(temp.path(), Permissions::allowing());
+    let prefix = "🦀".repeat(1200);
+    let suffix = "λ".repeat(1000);
+    let line = format!("{prefix}F[x] {suffix}f[x]");
+    write_file(temp.path(), "wide", format!("{line}\nF[x] f[x]\n"));
+    let mut args =
+        json!({"pattern":"f[x]","literal":true,"case_sensitive":false,"max_line_chars":2000});
+    let output = GrepTool.execute(args.clone(), &ctx).await.unwrap();
+    let first = output.content.lines().next().unwrap();
+    let preview = first
+        .strip_prefix("wide:1: [2 matches, 1 outside preview] ")
+        .unwrap();
+    assert_eq!(preview.strip_suffix('…').unwrap().chars().count(), 2000);
+    assert!(preview.contains("🦀F[x] λ"));
+    assert_eq!(output.content.lines().nth(1), Some("wide:2: F[x] f[x]"));
+    assert_eq!(output.metadata["count"], 2);
+    args["max_line_chars"] = json!(1);
+    args["pattern"] = json!("🦀");
+    let tiny = GrepTool.execute(args, &ctx).await.unwrap();
+    assert_eq!(
+        tiny.content,
+        "wide:1: [100+ matches, 99+ outside preview] 🦀…"
+    );
+}
+
+#[tokio::test]
+async fn grep_byte_budget_keeps_complete_rows_and_a_resumable_offset() {
+    use opencode_tools::truncate::MAX_TOOL_OUTPUT_BYTES;
+    let temp = TempDir::new().unwrap();
+    let ctx = context(temp.path(), Permissions::allowing());
+    let line = format!("needle{}", "🦀".repeat(1994));
+    write_file(temp.path(), "big", format!("{line}\n").repeat(12));
+    let mut offset = 1;
+    while offset <= 12 {
+        let output = GrepTool
+            .execute(
+                json!({
+                    "pattern":"needle","max_line_chars":2000,"offset":offset
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(output.content.len() <= MAX_TOOL_OUTPUT_BYTES);
+        let count = output.metadata["count"].as_u64().unwrap();
+        assert!(count > 0);
+        let mut rows = output.content.lines();
+        for number in offset..offset + count {
+            assert_eq!(rows.next().unwrap(), format!("big:{number}: {line}"));
+        }
+        offset += count;
+        assert_eq!(output.truncated, offset <= 12);
+        if output.truncated {
+            assert_eq!(output.metadata["next_offset"], offset);
+            assert!(rows.next().unwrap().contains(&format!("offset={offset}.")));
+        }
+        assert_eq!(rows.next(), None);
+    }
+    assert_eq!(offset, 13);
+}
+
+#[tokio::test]
+async fn grep_enforces_preview_width_before_asking_for_permission() {
+    let temp = TempDir::new().unwrap();
+    let permissions = Permissions::allowing();
+    let ctx = context(temp.path(), permissions.clone());
+    let spec = GrepTool.definition().parameters;
+    assert_eq!(spec["properties"]["max_line_chars"]["default"], 500);
+    assert_eq!(spec["properties"]["max_line_chars"]["maximum"], 2000);
+    for width in [0, 2001] {
+        let result = GrepTool
+            .execute(json!({"pattern":"x","max_line_chars":width}), &ctx)
+            .await;
+        assert!(matches!(result, Err(ToolError::InvalidInput(_))));
+    }
+    assert!(permissions.requests().is_empty());
+}

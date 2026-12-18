@@ -612,6 +612,7 @@ impl Host {
             Effect::OpenVariants => self.open_variants(),
             Effect::SetVariant(effort) => self.set_variant(effort),
             Effect::ShowStatus => self.show_status(),
+            Effect::Copy(target) => super::clipboard::copy(&mut self.state, target).await,
             Effect::Queue { session } => {
                 if let Some(job) = self
                     .active_job

@@ -11,6 +11,7 @@ import { enqueuePrompt, loadQueueStore, queueForSession, saveQueueStore } from '
 
 const bridge = vi.hoisted(() => ({
   invoke: vi.fn(),
+  title: vi.fn(),
   agentEvent: null as null | ((event: { payload: AgentEvent }) => void),
 }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: bridge.invoke }));
@@ -58,6 +59,7 @@ beforeEach(() => {
     matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn(),
   }));
   bridge.invoke.mockReset();
+  bridge.title.mockReset();
   bridge.agentEvent = null;
   container = document.createElement('div');
   document.body.appendChild(container);
@@ -91,6 +93,8 @@ async function mount(
   bridge.invoke.mockImplementation(async (command: string) => {
     switch (command) {
       case 'bootstrap': return displayed;
+      case 'generate_title': return bridge.title();
+      case 'rename_session': return displayed;
       case 'load_session':
         displayed = snapshot(owner, false);
         if (busy) {
@@ -125,6 +129,58 @@ function expectNoSubmissions() {
   expect(queueForSession(loadQueueStore(), worker.id).map((entry) => entry.text))
     .toEqual(['Earlier queued worker prompt']);
 }
+
+describe('Generate title', () => {
+  const target = { session_id: owner.id, workspace: '/work/demo', title: owner.title };
+  const originalScroll = Element.prototype.scrollIntoView;
+  beforeEach(() => { Element.prototype.scrollIntoView = vi.fn(); });
+  afterEach(() => { Element.prototype.scrollIntoView = originalScroll; });
+
+  async function chooseTitle() {
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'k', code: 'KeyK', ctrlKey: true, bubbles: true, cancelable: true,
+      }));
+    });
+    const command = container.querySelector<HTMLElement>('[aria-label="Generate title…"]')!;
+    await act(async () => command.click());
+    return command;
+  }
+
+  it('previews in Rename and only saves after confirmation with the original target', async () => {
+    await mount(false, false, 'build');
+    bridge.title.mockResolvedValueOnce('New suggestion');
+    await chooseTitle();
+    expect(bridge.invoke).toHaveBeenCalledWith('generate_title', { target });
+    expect(bridge.invoke.mock.calls.some(([name]) => name === 'rename_session')).toBe(false);
+    expect(container.querySelector<HTMLInputElement>('#rename-title-input')?.value).toBe('New suggestion');
+    await act(async () => container.querySelector<HTMLButtonElement>('.rename-dialog [type=submit]')!.click());
+    expect(bridge.invoke).toHaveBeenCalledWith('rename_session', {
+      title: 'New suggestion', expected: target,
+    });
+  });
+
+  it('ignores a cancelled preview and retains the original title on failure', async () => {
+    await mount(false, false, 'build');
+    let resolve!: (value: string) => void;
+    bridge.title.mockReturnValueOnce(new Promise<string>((done) => { resolve = done; }));
+    await chooseTitle();
+    expect(container.querySelector<HTMLButtonElement>('.rename-dialog [type=submit]')?.disabled).toBe(true);
+    await act(async () => container.querySelector<HTMLButtonElement>('.rename-dialog [type=button]')!.click());
+    bridge.title.mockRejectedValueOnce(new Error('failed'));
+    await chooseTitle();
+    await act(async () => resolve('Late answer'));
+    expect(container.querySelector('.rename-dialog [role=alert]')?.textContent).toContain('Could not generate');
+    expect(container.querySelector<HTMLInputElement>('#rename-title-input')?.value).toBe(owner.title);
+    expect(bridge.invoke.mock.calls.some(([name]) => name === 'rename_session')).toBe(false);
+  });
+
+  it('keeps generation unavailable in a worker transcript', async () => {
+    await mount(false);
+    expect((await chooseTitle()).getAttribute('aria-disabled')).toBe('true');
+    expect(bridge.title).not.toHaveBeenCalled();
+  });
+});
 
 describe('Stored worker transcript in the desktop app', () => {
   it('keeps history visible and opens the parent with its own saved draft', async () => {

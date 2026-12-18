@@ -18,6 +18,9 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use uuid::Uuid;
 
+#[path = "stash.rs"]
+mod stash;
+
 use opencode_core::event::{AgentEvent, TurnStopReason};
 use opencode_core::message::{Message, MessagePart, Role, TokenUsage, ToolResultImage};
 use opencode_core::mode::AgentMode;
@@ -108,6 +111,14 @@ pub enum CustomCommandSubmit {
     Run(CommandInvocation),
 }
 
+/// Clipboard requests contain no transcript or credential data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyTarget {
+    Reply,
+    Id,
+    Chat,
+}
+
 /// One user-visible action the async host must perform against the runtime.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
@@ -138,6 +149,8 @@ pub enum Effect {
     SetVariant(Option<ReasoningEffort>),
     /// Show local session information.
     ShowStatus,
+    /// Copy from the current view only.
+    Copy(CopyTarget),
     /// Leave the TUI (idle double-tap Esc / Ctrl+C or confirmed /exit).
     Quit,
     /// Apply a mode switch (`runner.set_mode` also persists it).
@@ -998,6 +1011,13 @@ pub enum Overlay {
     },
     /// Explicit confirmation before /exit closes the host.
     ConfirmExit,
+    /// Workspace-local unsent drafts, newest first.
+    Stash {
+        /// Position in the bounded stash, never the draft itself.
+        selected: usize,
+        /// A second deliberate delete is required to discard a draft.
+        deleting: bool,
+    },
     /// Search the displayed conversation, newest first.
     Navigation {
         /// Restrict results to submitted prompts.
@@ -1034,6 +1054,7 @@ impl Overlay {
                 | Overlay::Agent { .. }
                 | Overlay::Variants { .. }
                 | Overlay::ConfirmExit
+                | Overlay::Stash { .. }
                 | Overlay::Navigation { .. }
                 | Overlay::Help
         )
@@ -1146,6 +1167,7 @@ pub struct AppState {
     pub(super) fork_histories: HashMap<Option<Uuid>, Vec<String>>,
     pub(super) followups: super::followups::Followups,
     pub(super) pending_files: crate::cli::attachments::PendingFiles,
+    stash: stash::Stash,
     /// First press time of an idle Esc / Ctrl+C double-tap.
     pub last_interrupt_at: Option<Instant>,
     /// Whether the next Esc / Ctrl+C press quits.
@@ -1219,6 +1241,7 @@ impl AppState {
             fork_histories: HashMap::new(),
             followups: Default::default(),
             pending_files: Default::default(),
+            stash: Default::default(),
             last_interrupt_at: None,
             quit_armed: false,
             stream_assistant: None,
@@ -1336,6 +1359,9 @@ impl AppState {
     /// Used for startup, `/clear`, Ctrl+N and Ctrl+L session switches. The
     /// prompt history survives session switches; the composer draft does not.
     pub fn begin_session(&mut self, session: &SessionRecord, messages: &[Message]) {
+        if session.workspace_path != opencode_core::normalize_path(&self.workspace_root) {
+            self.stash = Default::default();
+        }
         self.user_shell = UserShell::Off;
         self.followups.pause();
         let bucket = |id| self.fork_histories.contains_key(&Some(id)).then_some(id);
@@ -3062,7 +3088,12 @@ impl AppState {
     /// wrapping around the ends.
     pub fn move_overlay_selection(&mut self, delta: isize) {
         let agent_rows = self.primary_agent_indices().len();
+        let stashed = self.stash_len();
         match &mut self.overlay {
+            Overlay::Stash { selected, deleting } => {
+                *selected = wrap_index(*selected, stashed, delta);
+                *deleting = false;
+            }
             Overlay::Slash {
                 selected, matches, ..
             } => {
@@ -3115,6 +3146,12 @@ impl AppState {
         }
         let overlay = self.overlay.clone();
         match overlay {
+            Overlay::Stash { selected, deleting } => {
+                if !deleting {
+                    self.restore_stash(selected);
+                }
+                Vec::new()
+            }
             Overlay::Slash {
                 selected, matches, ..
             } => match matches.get(selected).copied() {
@@ -3197,6 +3234,7 @@ impl AppState {
                         | BuiltinCommand::Help
                         | BuiltinCommand::Exit
                         | BuiltinCommand::Status
+                        | BuiltinCommand::Copy
                 )
             )
         {
@@ -3222,6 +3260,7 @@ impl AppState {
                         Vec::new()
                     }
                     BuiltinCommand::Status => vec![Effect::ShowStatus],
+                    BuiltinCommand::Copy => vec![Effect::Copy(CopyTarget::Reply)],
                     BuiltinCommand::Variants => vec![Effect::OpenVariants],
                     BuiltinCommand::Exit => {
                         if self.busy || self.cancelling {

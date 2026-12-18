@@ -34730,6 +34730,70 @@ fn windows_installer_uses_native_webview_bootstrap_and_non_destructive_hooks() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn generate_title_ipc_previews_only_for_the_expected_idle_chat() {
+    let (turn, release) = ScriptedTurn::gated(text_turn("done"));
+    let provider = MockProvider::start(vec![turn]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    let (runtime, sink) = start_runtime(&fixture).await;
+    app.manage(Arc::clone(&runtime));
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let id = runtime.new_session().await.unwrap().session.id;
+    let workspace = runtime
+        .rename_session("My custom name")
+        .await
+        .unwrap()
+        .workspace_path;
+    let target = json!({"session_id": id, "workspace": workspace, "title":"My custom name"});
+    let preview = || invoke_ipc(&webview, "generate_title", json!({"target": target}));
+    assert!(preview().is_err(), "no prompts");
+    assert_eq!(provider.request_count(), 0);
+    let prompt = runtime.send_prompt("Review the changes").await.unwrap();
+    assert_eq!(prompt.session_id, id);
+    assert!(preview().is_err(), "running");
+    release.send(()).unwrap();
+    wait_for_turn_finished(&sink, id, EVENT_TIMEOUT).await;
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    let mut foreign = target.clone();
+    foreign["workspace"] = json!("other");
+    assert!(invoke_ipc(&webview, "generate_title", json!({"target": foreign})).is_err());
+    let count = provider.request_count();
+    let suggestion = preview().unwrap();
+    assert_eq!(suggestion, "Mock session title");
+    assert_eq!(provider.request_count(), count + 1);
+    assert_eq!(
+        persisted_title(&runtime, id).await.as_deref(),
+        Some("My custom name")
+    );
+    let save = || {
+        invoke_ipc(
+            &webview,
+            "rename_session",
+            json!({"title":suggestion, "expected":target}),
+        )
+    };
+    save().unwrap();
+    assert_eq!(
+        persisted_title(&runtime, id).await.as_deref(),
+        Some("Mock session title")
+    );
+    runtime.rename_session("Changed elsewhere").await.unwrap();
+    assert!(preview().is_err());
+    assert!(save().is_err());
+    assert_eq!(
+        persisted_title(&runtime, id).await.as_deref(),
+        Some("Changed elsewhere")
+    );
+    runtime.new_session().await.unwrap();
+    runtime.rename_session("My custom name").await.unwrap();
+    assert!(save().is_err(), "same title in a different chat");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn model_preset_ipc_applies_one_guarded_pair_and_rolls_back_missing_auth() {
     let fixture = WorkspaceFixture::new("http://127.0.0.1:9");
     enable_reasoning_catalog(&fixture, "http://127.0.0.1:9");

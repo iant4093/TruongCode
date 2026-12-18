@@ -3890,6 +3890,101 @@ fn terminal_help_can_scroll_and_close_on_narrow_screens() {
 }
 
 #[test]
+fn prompt_stash_preserves_cursor_and_only_restores_into_an_empty_composer() {
+    let now = Instant::now();
+    let mut state = dashboard_state();
+    let original = "!literal draft Δ\nsecond line";
+    state.handle_paste(original);
+    state.handle_key(press(KeyCode::Left), now);
+    let cursor = state.composer.cursor();
+    assert!(state.handle_key(press(KeyCode::F(9)), now).is_empty());
+    assert!(state.composer.is_empty());
+    assert!(!format!("{state:?}").contains("literal draft"));
+    state.handle_paste("another draft");
+    state.handle_key(press(KeyCode::F(9)), now);
+    state.begin_session(
+        &session_record(Uuid::new_v4(), "Same workspace", AgentMode::Plan),
+        &[],
+    );
+    assert!(state.handle_key(press(KeyCode::F(10)), now).is_empty());
+    let picker = buffer_text(&render_at(&state, 110, 25));
+    assert!(picker.find("another draft").unwrap() < picker.find("literal draft").unwrap());
+    assert!(!picker.contains("second line"));
+    state.handle_paste("do not overwrite");
+    state.handle_key(press(KeyCode::Down), now);
+    assert!(state.handle_key(press(KeyCode::Enter), now).is_empty());
+    assert_eq!(state.composer.text(), original);
+    assert_eq!(state.composer.cursor(), cursor);
+    let mut repeat = press(KeyCode::Enter);
+    repeat.kind = crossterm::event::KeyEventKind::Repeat;
+    assert!(state.handle_key(repeat, now).is_empty());
+    assert!(!state.busy);
+    let pop = press_mod(KeyCode::F(9), KeyModifiers::SHIFT);
+    assert!(state.handle_key(pop, now).is_empty());
+    assert_eq!(state.composer.text(), original);
+    assert!(state.composer.history().is_empty());
+    assert!(!buffer_text(&render_at(&state, 100, 25)).contains("! shell"));
+    state.composer.clear();
+    assert!(state.handle_key(pop, now).is_empty());
+    assert_eq!(state.composer.text(), "another draft");
+    assert!(state.composer.history().is_empty());
+}
+
+#[test]
+fn prompt_stash_delete_needs_confirmation_and_secret_prompts_own_the_keys() {
+    let mut state = dashboard_state();
+    let now = Instant::now();
+    for draft in ["keep draft", "remove draft"] {
+        state.handle_paste(draft);
+        state.handle_key(press(KeyCode::F(9)), now);
+    }
+    state.handle_key(press(KeyCode::F(10)), now);
+    state.handle_key(ctrl('d'), now);
+    assert!(matches!(
+        state.overlay,
+        Overlay::Stash { deleting: true, .. }
+    ));
+    state.handle_key(press(KeyCode::Down), now);
+    assert!(matches!(
+        state.overlay,
+        Overlay::Stash {
+            deleting: false,
+            selected: 1
+        }
+    ));
+    state.handle_key(press(KeyCode::Up), now);
+    state.handle_key(ctrl('d'), now);
+    state.handle_key(ctrl('d'), now);
+    let screen = buffer_text(&render_at(&state, 110, 25));
+    assert!(screen.contains("keep draft"));
+    assert!(!screen.contains("remove draft"));
+    state.present_secret_request(pending_secret("EXAMPLE_KEY", None, EnvSecretScope::Project));
+    state.handle_paste("masked-value");
+    for key in [
+        press(KeyCode::F(9)),
+        press_mod(KeyCode::F(9), KeyModifiers::SHIFT),
+        press(KeyCode::F(10)),
+    ] {
+        assert!(state.handle_key(key, now).is_empty());
+    }
+    let screen = buffer_text(&render_at(&state, 110, 25));
+    assert!(!screen.contains("keep draft") && !screen.contains("masked-value"));
+    assert_eq!(state.pending_secret.as_ref().unwrap().value, "masked-value");
+    assert!(state.composer.is_empty());
+    state.clear_secret_requests();
+    state.handle_key(press(KeyCode::Esc), now);
+    state.handle_key(press_mod(KeyCode::F(9), KeyModifiers::SHIFT), now);
+    assert_eq!(state.composer.text(), "keep draft");
+    state.composer.clear();
+    state.handle_key(press(KeyCode::Char('!')), now);
+    state.handle_paste("never stash this shell command");
+    state.handle_key(press(KeyCode::F(9)), now);
+    state.handle_key(press(KeyCode::Esc), now);
+    state.handle_key(press_mod(KeyCode::F(9), KeyModifiers::SHIFT), now);
+    assert!(state.composer.is_empty());
+}
+
+#[test]
 fn terminal_transcript_visibility_is_reversible_and_applies_to_search() {
     let mut state = populated_state();
     let now = Instant::now();

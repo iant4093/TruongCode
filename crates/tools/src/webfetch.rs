@@ -13,8 +13,9 @@ use serde_json::{json, Value};
 use self::format::{Content, Format};
 use crate::truncate::MAX_TOOL_OUTPUT_BYTES;
 
-/// Default request timeout in milliseconds.
-const DEFAULT_TIMEOUT_MS: u64 = 30_000;
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_TIMEOUT_SECONDS: u64 = 120;
+const MAX_TIMEOUT_MS: u64 = MAX_TIMEOUT_SECONDS * 1_000;
 
 /// Hard cap on the response body read from the network (5 MiB).
 const MAX_RESPONSE_BYTES: usize = 5 * 1024 * 1024;
@@ -37,8 +38,31 @@ struct WebfetchArgs {
     url: String,
     #[serde(default)]
     format: Format,
-    #[serde(default)]
+    timeout: Option<f64>,
     timeout_ms: Option<u64>,
+}
+
+impl WebfetchArgs {
+    fn deadline(&self) -> Result<Duration, ToolError> {
+        match (self.timeout, self.timeout_ms) {
+            (None, None) => Ok(DEFAULT_TIMEOUT),
+            (Some(_), Some(_)) => Err(ToolError::InvalidInput(
+                "Use either timeout in seconds or timeout_ms in milliseconds.".into(),
+            )),
+            (Some(seconds), None) if seconds > 0.0 && seconds <= MAX_TIMEOUT_SECONDS as f64 => {
+                // The network timer has millisecond precision. A small
+                // positive duration must never round down to a zero timeout.
+                Ok(Duration::from_secs_f64(seconds).max(Duration::from_millis(1)))
+            }
+            (Some(_), None) => Err(ToolError::InvalidInput(format!(
+                "timeout must be positive and at most {MAX_TIMEOUT_SECONDS} seconds."
+            ))),
+            (None, Some(ms @ 1..=MAX_TIMEOUT_MS)) => Ok(Duration::from_millis(ms)),
+            (None, Some(_)) => Err(ToolError::InvalidInput(format!(
+                "timeout_ms must be between 1 and {MAX_TIMEOUT_MS} milliseconds."
+            ))),
+        }
+    }
 }
 
 #[async_trait]
@@ -58,7 +82,7 @@ impl Tool for WebfetchTool {
                 "properties": {
                     "url": {
                         "type": "string",
-                        "description": "The HTTP or HTTPS URL to fetch."
+                        "description": "The HTTP or HTTPS URL to fetch, without embedded credentials."
                     },
                     "format": {
                         "type": "string",
@@ -66,10 +90,17 @@ impl Tool for WebfetchTool {
                         "default": "markdown",
                         "description": "For HTML pages return plain text, Markdown with links, or raw HTML source. Other textual responses are returned as received."
                     },
+                    "timeout": {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                        "maximum": MAX_TIMEOUT_SECONDS,
+                        "description": "Optional timeout in seconds (default 30). Fractions are supported. Omit timeout_ms when supplied."
+                    },
                     "timeout_ms": {
                         "type": "integer",
                         "minimum": 1,
-                        "description": "Optional request timeout in milliseconds (default 30000)."
+                        "maximum": MAX_TIMEOUT_MS,
+                        "description": "Optional timeout in milliseconds (default 30000). Omit timeout when supplied."
                     }
                 },
                 "required": ["url"]
@@ -88,24 +119,32 @@ impl Tool for WebfetchTool {
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let args: WebfetchArgs = serde_json::from_value(args)
             .map_err(|error| ToolError::InvalidArguments(format!("Invalid arguments: {error}")))?;
-        if args.timeout_ms == Some(0) {
-            return Err(ToolError::InvalidInput(
-                "timeout_ms must be greater than 0".to_owned(),
-            ));
-        }
+        let timeout = args.deadline()?;
 
         let parsed = reqwest::Url::parse(&args.url)
             .map_err(|error| ToolError::InvalidInput(format!("invalid URL: {error}")))?;
-        match parsed.scheme() {
-            "http" | "https" => {}
-            scheme => {
-                return Err(ToolError::InvalidInput(format!(
-                    "unsupported URL scheme `{scheme}`: only http and https are allowed"
-                )));
-            }
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(ToolError::InvalidInput(
+                "Unsupported URL scheme. Only http and https are allowed.".into(),
+            ));
         }
         if parsed.host_str().is_none() {
             return Err(ToolError::InvalidInput("URL has no host".into()));
+        }
+        // Userinfo can disguise the destination in a URL permission rule.
+        // Reject even an empty userinfo delimiter stripped by URL parsing.
+        let authority = args.url.split_once(':').and_then(|(_, rest)| {
+            rest.trim_start_matches(['/', '\\'])
+                .split(['/', '\\', '?', '#'])
+                .next()
+        });
+        if !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || authority.is_some_and(|value| value.contains('@'))
+        {
+            return Err(ToolError::InvalidInput(
+                "The URL must not include credentials.".into(),
+            ));
         }
 
         // The permission target is the exact URL string as supplied by the model.
@@ -115,7 +154,6 @@ impl Tool for WebfetchTool {
         // HTTP failures must not echo URLs containing credentials, query
         // tokens, private paths or server-supplied redirect destinations.
         let origin = format!("{}/", parsed.origin().ascii_serialization());
-        let timeout = Duration::from_millis(args.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS));
         // Redirects are never followed automatically: the permission check above
         // covers only `args.url`, and a redirect could point at a different origin
         // (including localhost / link-local metadata) that the user never
@@ -241,4 +279,24 @@ fn floor_char_boundary(text: &str, mut index: usize) -> usize {
         index -= 1;
     }
     index
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_duration_defaults_to_thirty_seconds_and_supports_fractional_seconds() {
+        for (mut value, expected_ms) in [
+            (json!({}), 30_000),
+            (json!({"timeout":0.0001}), 1),
+            (json!({"timeout":1.125}), 1_125),
+            (json!({"timeout_ms":1_125}), 1_125),
+            (json!({"timeout":120}), 120_000),
+        ] {
+            value["url"] = json!("https://example.com/");
+            let args: WebfetchArgs = serde_json::from_value(value).unwrap();
+            assert_eq!(args.deadline().unwrap(), Duration::from_millis(expected_ms));
+        }
+    }
 }

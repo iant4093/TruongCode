@@ -1,0 +1,193 @@
+//! Explicit terminal copy commands. Only inspect the already displayed
+//! transcript, never reload history omitted by Mini or copy tool payloads.
+use std::io::{self, Write};
+
+use super::state::{AppState, CopyTarget, NoticeKind, TranscriptEntry};
+use opencode_core::image::encode_base64;
+
+// Leave room for base64 expansion and the control sequence inside the
+// 100 KiB limit used by a number of terminals.
+const MAX_BYTES: usize = 72 * 1024;
+const TOO_LONG: &str = "Text is too long to copy. Use export for longer conversations.";
+
+fn append(out: &mut String, prefix: &str, text: &str) -> Result<(), &'static str> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(());
+    }
+    let sep = if out.is_empty() { "" } else { "\n\n" };
+    if out.len() + sep.len() + prefix.len() + text.len() > MAX_BYTES {
+        return Err(TOO_LONG);
+    }
+    out.push_str(sep);
+    out.push_str(prefix);
+    out.extend(
+        text.chars()
+            .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t')),
+    );
+    Ok(())
+}
+
+fn payload(state: &AppState, target: CopyTarget) -> Result<String, &'static str> {
+    let mut out = String::new();
+    let entries = &state.transcript;
+    match target {
+        CopyTarget::Id => {
+            return state
+                .session_id
+                .map(|id| id.to_string())
+                .ok_or("No open session.")
+        }
+        CopyTarget::Chat => {
+            for entry in entries {
+                match entry {
+                    TranscriptEntry::User { text } => append(&mut out, "## You\n\n", text)?,
+                    TranscriptEntry::Assistant { text, .. } => {
+                        append(&mut out, "## Assistant\n\n", text)?
+                    }
+                    _ => {}
+                }
+            }
+        }
+        CopyTarget::Reply => {
+            for entry in entries.iter().rev() {
+                match entry {
+                    TranscriptEntry::Compaction { summary } => {
+                        append(&mut out, "", summary)?;
+                        break;
+                    }
+                    TranscriptEntry::Assistant {
+                        message_id: last, ..
+                    } => {
+                        for part in entries {
+                            if let TranscriptEntry::Assistant { message_id, text } = part {
+                                if message_id == last {
+                                    append(&mut out, "", text)?;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if out.trim().is_empty() {
+        return Err("No visible text to copy.");
+    }
+    Ok(out)
+}
+
+fn osc52(mut writer: impl Write, text: &str) -> io::Result<()> {
+    write!(writer, "\x1b]52;c;{}\x07", encode_base64(text.as_bytes()))?;
+    writer.flush()
+}
+
+#[cfg(target_os = "macos")]
+async fn local_pasteboard(text: &str) -> io::Result<()> {
+    use std::{process::Stdio, time::Duration};
+    use tokio::{io::AsyncWriteExt, process::Command};
+    let mut child = Command::new("/usr/bin/pbcopy")
+        .env_clear()
+        .env("LANG", "en_US.UTF-8")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let mut input = child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("No clipboard input"))?;
+        input.write_all(text.as_bytes()).await?;
+        drop(input);
+        if child.wait().await?.success() {
+            Ok(())
+        } else {
+            Err(io::Error::other("Clipboard unavailable"))
+        }
+    })
+    .await
+    .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+}
+
+async fn send(text: &str) -> io::Result<&'static str> {
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("SSH_CONNECTION").is_none() && std::env::var_os("SSH_TTY").is_none() {
+        local_pasteboard(text).await?;
+        return Ok("Copied to clipboard.");
+    }
+    osc52(io::stdout().lock(), text)?;
+    Ok("Copy sent to terminal. Requires OSC 52 clipboard support.")
+}
+
+pub(super) async fn copy(state: &mut AppState, target: CopyTarget) {
+    match payload(state, target) {
+        Err(message) => state.push_notice(NoticeKind::Warning, message),
+        Ok(text) => match send(&text).await {
+            Ok(message) => state.push_notice(NoticeKind::Info, message),
+            Err(_) => state.push_notice(NoticeKind::Error, "Clipboard unavailable."),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::state::Effect;
+    use uuid::Uuid;
+
+    #[test]
+    fn clipboard_actions_only_copy_visible_conversation_text() {
+        let mut state = AppState::new(".");
+        let id = Uuid::new_v4();
+        state.session_id = Some(id);
+        state.composer.set_text("/copy id");
+        assert_eq!(
+            state.typed_navigation(),
+            Some(vec![Effect::Copy(CopyTarget::Id)])
+        );
+        assert_eq!(payload(&state, CopyTarget::Id).unwrap(), id.to_string());
+        assert!(payload(&state, CopyTarget::Reply).is_err());
+        state.transcript.push(TranscriptEntry::User {
+            text: "question".into(),
+        });
+        state.transcript.push(TranscriptEntry::Assistant {
+            message_id: id,
+            text: "one".into(),
+        });
+        state.transcript.push(TranscriptEntry::Reasoning {
+            message_id: id,
+            text: "private".into(),
+        });
+        state.transcript.push(TranscriptEntry::Assistant {
+            message_id: id,
+            text: "two".into(),
+        });
+        state.push_notice(NoticeKind::Info, "shell notice");
+        assert_eq!(payload(&state, CopyTarget::Reply).unwrap(), "one\n\ntwo");
+        let chat = payload(&state, CopyTarget::Chat).unwrap();
+        assert!(chat.contains("question") && chat.contains("two"));
+        assert!(!chat.contains("private") && !chat.contains("shell notice"));
+        state.transcript.push(TranscriptEntry::Compaction {
+            summary: "latest".into(),
+        });
+        assert_eq!(payload(&state, CopyTarget::Reply).unwrap(), "latest");
+        state.transcript.push(TranscriptEntry::User {
+            text: "界".repeat(MAX_BYTES),
+        });
+        assert_eq!(payload(&state, CopyTarget::Chat), Err(TOO_LONG));
+        state.composer.set_text("/copy invalid");
+        assert_eq!(state.typed_navigation(), Some(Vec::new()));
+        assert_eq!(state.composer.text(), "/copy invalid");
+    }
+
+    #[test]
+    fn terminal_clipboard_request_never_writes_untrusted_control_sequences() {
+        let mut request = Vec::new();
+        osc52(&mut request, "ok\x1b\x07").unwrap();
+        assert_eq!(request, b"\x1b]52;c;b2sbBw==\x07");
+    }
+}
