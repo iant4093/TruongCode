@@ -1127,3 +1127,42 @@ async fn custom_agent_statement_denies_respect_specificity_and_the_base_engine()
         );
     }
 }
+
+#[tokio::test]
+async fn inspecting_denies_preserves_agent_precedence_without_granting_or_prompting() {
+    use opencode_core::permission::engine::{AgentPermissionPolicy, AgentPermissionRequester};
+    use PermissionAction::Read;
+    use PermissionEffect::{Allow, Deny};
+    use PermissionScope::{Global, Project};
+    let (engine, mut events) = interactive(vec![rule(Read, "**/private", Deny, Global)]);
+    let engine = Arc::new(engine);
+    assert!(!engine.is_explicitly_denied(Read, "src/ask"));
+    assert!(engine.is_explicitly_denied(Read, r"src\private"));
+    for source in [Project, Global] {
+        let policy = AgentPermissionPolicy::new(
+            source,
+            [
+                rule(Read, "**/private", Allow, source),
+                rule(Read, "**/blocked", Deny, source),
+            ],
+        )
+        .unwrap();
+        let requester = AgentPermissionRequester::new(engine.clone(), policy);
+        for (name, denied) in [("src/private", source == Project), ("src/blocked", true)] {
+            assert_eq!(requester.is_explicitly_denied(Read, name), denied);
+            assert_eq!(
+                requester.request(request(Read, name)).await.unwrap() == PermissionDecision::Deny,
+                denied
+            );
+        }
+        assert!(!requester.is_explicitly_denied(Read, "src/ask"));
+    }
+    assert_no_event(&mut events);
+    // A negative filter result does not settle or bypass a subsequent Ask.
+    let task = tokio::spawn(async move { engine.request(request(Read, "src/ask")).await });
+    assert!(matches!(
+        next_event(&mut events).await,
+        AgentEvent::PermissionRequested { .. }
+    ));
+    task.abort();
+}

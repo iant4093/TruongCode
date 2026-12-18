@@ -7,7 +7,7 @@ use opencode_core::{normalize_path, PermissionAction, ToolContext, ToolError};
 use std::path::Path;
 use tokio::fs;
 
-use crate::path_guard::guard_workspace_path;
+use crate::path_guard::{guard_workspace_path, DenyFilter};
 
 const MAX_COMPONENTS: usize = 24;
 const MAX_ENTRIES: usize = 512;
@@ -53,6 +53,12 @@ async fn unchanged(ctx: &ToolContext, path: &Path) -> bool {
     let Ok(guarded) = guard_workspace_path(ctx, input) else {
         return false;
     };
+    let Ok(filter) = DenyFilter::new(ctx, PermissionAction::Read) else {
+        return false;
+    };
+    if filter.blocked(&guarded) {
+        return false;
+    }
     let Ok(root) = fs::canonicalize(&ctx.workspace_root).await else {
         return false;
     };

@@ -362,6 +362,14 @@ struct DenialRecordingRequester {
 
 #[async_trait]
 impl PermissionRequester for DenialRecordingRequester {
+    fn is_explicitly_denied(
+        &self,
+        action: opencode_core::permission::PermissionAction,
+        target: &str,
+    ) -> bool {
+        self.inner.is_explicitly_denied(action, target)
+    }
+
     async fn request(
         &self,
         request: PermissionRequest,

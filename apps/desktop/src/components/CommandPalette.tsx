@@ -11,6 +11,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
+  ArrowLeft,
+  ArrowRight,
+  Plug,
+  KeyRound,
   ArrowDown,
   ArrowUp,
   CornerDownLeft,
@@ -58,6 +62,10 @@ import { formatRelativeTime } from '../lib/format';
 import { homeSessionProject, homeSessionTitle } from '../lib/home';
 
 const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
+  'go-back': ArrowLeft,
+  'go-forward': ArrowRight,
+  'manage-mcp': Plug,
+  'manage-providers': KeyRound,
   'new-session': Plus,
   home: Home,
   'search-sessions': Search,

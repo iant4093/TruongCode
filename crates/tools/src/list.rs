@@ -90,7 +90,9 @@ impl Tool for ListTool {
             .map_err(|_| ToolError::InvalidInput("depth is too large".to_owned()))?;
 
         let page = args.options.page(MAX_LIST_ENTRIES)?;
-        search::run(ctx, PermissionAction::Read, args.path, move |root, ctx| {
+        let action = PermissionAction::Read;
+        search::run(ctx, action, args.path, move |guarded, ctx, filter| {
+            let root = guarded.logical.clone();
             let root_display = display_path(&root, &ctx.working_dir);
             let metadata = std::fs::metadata(&root).map_err(|error| match error.kind() {
                 std::io::ErrorKind::NotFound => {
@@ -106,7 +108,11 @@ impl Tool for ListTool {
                 )));
             }
 
-            let walker = args.options.walker(&root).max_depth(Some(depth)).build();
+            let walker = args
+                .options
+                .walker(&guarded, filter)
+                .max_depth(Some(depth))
+                .build();
 
             let mut entries: Vec<(String, bool)> = Vec::new();
             for entry in walker.flatten() {

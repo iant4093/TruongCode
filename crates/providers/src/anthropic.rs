@@ -40,7 +40,11 @@
 //! from 500 ms (capped at 8 s) plus jitter, honoring `Retry-After` below 15 minutes. Longer waits surface the HTTP error. Tests
 //! shrink every delay through [`AnthropicProvider::with_retry_policy`].
 
-use crate::timeout::{http_client, parse_retry_after, should_retry, ProviderTimeouts};
+#[cfg(test)]
+use crate::timeout::parse_retry_after;
+use crate::timeout::{
+    http_client, response_retry_after, retry_veto, should_retry, ProviderTimeouts,
+};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::pin::Pin;
@@ -198,13 +202,14 @@ impl AnthropicProvider {
                             retry_after: None,
                         });
                     }
-                    let retry_after = response
-                        .headers()
-                        .get("retry-after")
-                        .and_then(|value| value.to_str().ok())
-                        .and_then(parse_retry_after);
+                    let retry_after = response_retry_after(response.headers());
+                    let veto = retry_veto(response.headers());
                     let excerpt = self.timeouts.read_error(read_error_excerpt(response)).await;
-                    map_http_error(status, &excerpt, retry_after, &self.config.api_key)
+                    let error = map_http_error(status, &excerpt, retry_after, &self.config.api_key);
+                    if veto {
+                        return Err(error);
+                    }
+                    error
                 }
                 Err(error) => ProviderError::Transport {
                     message: redact_secret(

@@ -1,10 +1,9 @@
 //! Shared pagination, cancellation and guarded dispatch for native searches.
-use crate::path_guard::guard_workspace_path;
+use crate::path_guard::{guard_workspace_path, DenyFilter, GuardedPath};
 use ignore::WalkBuilder;
-use opencode_core::{normalize_path, PermissionAction, ToolContext, ToolError, ToolOutput};
+use opencode_core::{PermissionAction, ToolContext, ToolError, ToolOutput};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::path::PathBuf;
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct Options {
@@ -35,8 +34,9 @@ impl Options {
         })
     }
 
-    pub fn walker(&self, root: &std::path::Path) -> WalkBuilder {
-        let mut builder = WalkBuilder::new(root);
+    pub fn walker(&self, root: &GuardedPath, filter: DenyFilter) -> WalkBuilder {
+        let root = root.clone();
+        let mut builder = WalkBuilder::new(&root.logical);
         builder
             .hidden(!self.hidden)
             .git_ignore(true)
@@ -46,7 +46,22 @@ impl Options {
             .parents(true)
             .require_git(false)
             .follow_links(false)
-            .filter_entry(|e| e.depth() == 0 || e.file_name() != ".git");
+            .filter_entry(move |entry| {
+                if entry.depth() == 0 {
+                    return true;
+                }
+                if entry.file_name() == ".git" {
+                    return false;
+                }
+                let path = entry.path();
+                if entry.path_is_symlink() {
+                    return filter.visible_link(path);
+                }
+                // follow_links(false) keeps every non-link descendant under
+                // the same physical root, even when the root is an alias.
+                path.strip_prefix(&root.logical)
+                    .is_ok_and(|suffix| filter.visible(path, &root.canonical.join(suffix)))
+            });
         builder
     }
 }
@@ -93,15 +108,16 @@ pub(crate) async fn run(
     ctx: &ToolContext,
     action: PermissionAction,
     path: Option<String>,
-    job: impl FnOnce(PathBuf, ToolContext) -> Result<ToolOutput, ToolError> + Send + 'static,
+    job: impl FnOnce(GuardedPath, ToolContext, DenyFilter) -> Result<ToolOutput, ToolError>
+        + Send
+        + 'static,
 ) -> Result<ToolOutput, ToolError> {
     let input = path.unwrap_or_else(|| ".".to_owned());
     let guarded = guard_workspace_path(ctx, &input)?;
     if ctx.cancel.is_cancelled() {
         return Err(ToolError::Cancelled);
     }
-    ctx.check_permission(action, normalize_path(&guarded.logical))
-        .await?;
+    guarded.check_permission(ctx, action).await?;
     let worker = ctx.clone();
     let task = tokio::task::spawn_blocking(move || {
         if worker.cancel.is_cancelled() {
@@ -112,7 +128,8 @@ pub(crate) async fn run(
                 "Search path changed during approval".into(),
             ));
         }
-        job(guarded.logical, worker)
+        let filter = DenyFilter::new(&worker, action)?;
+        job(guarded, worker, filter)
     });
     tokio::select! {
         biased;

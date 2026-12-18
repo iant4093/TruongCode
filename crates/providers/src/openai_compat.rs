@@ -6,7 +6,9 @@
 //! always requests usage (`stream_options.include_usage`), and applies the
 //! frozen provider retry policy before any chunk is yielded.
 
-use crate::timeout::{http_client, parse_retry_after, should_retry, ProviderTimeouts};
+use crate::timeout::{
+    http_client, response_retry_after, retry_veto, should_retry, ProviderTimeouts,
+};
 use std::collections::{BTreeMap, VecDeque};
 use std::pin::Pin;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -142,11 +144,7 @@ impl OpenAiCompatProvider {
                 retry_after: None,
             };
         }
-        let retry_after = response
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(parse_retry_after);
+        let retry_after = response_retry_after(response.headers());
         let excerpt = self
             .timeouts
             .read_error(self.read_error_excerpt(response))
@@ -258,7 +256,14 @@ impl Provider for OpenAiCompatProvider {
                 Ok(response) if response.status().is_success() => {
                     return Ok(self.timeouts.guard_stream(self.response_stream(response)));
                 }
-                Ok(response) => self.classify_http_error(response).await,
+                Ok(response) => {
+                    let veto = retry_veto(response.headers());
+                    let error = self.classify_http_error(response).await;
+                    if veto {
+                        return Err(error);
+                    }
+                    error
+                }
                 Err(error) => error,
             };
             if !should_retry(&error) || attempt >= self.retry.max_retries {

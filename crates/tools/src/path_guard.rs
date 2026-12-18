@@ -23,8 +23,10 @@ use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use opencode_core::tool::{ToolContext, ToolError};
+use opencode_core::{normalize_path, PermissionAction, PermissionRequester};
 
 /// A tool path after lexical resolution and workspace containment validation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +39,24 @@ pub struct GuardedPath {
 }
 
 impl GuardedPath {
+    /// Preserve the ordinary prompt for the requested spelling. A denial
+    /// on an alias or ancestor can veto the request but never authorize it.
+    pub async fn check_permission(
+        &self,
+        ctx: &ToolContext,
+        action: PermissionAction,
+    ) -> Result<(), ToolError> {
+        let filter = DenyFilter::new(ctx, action)?;
+        if let Some((action, target)) = filter.denial(&self.logical, &self.canonical) {
+            // Report an actual denied request to the CLI's denial recorder.
+            // Even if the rule changed during this check, fail closed.
+            ctx.check_permission(action, target.clone()).await?;
+            return Err(ToolError::PermissionDenied { action, target });
+        }
+        ctx.check_permission(action, normalize_path(&self.logical))
+            .await
+    }
+
     /// Path to record in a snapshot. Normal paths stay lexical so restore keeps
     /// the user's spelling; a final component that is a symlink is replaced by
     /// its canonical target so undo restores the real file rather than turning
@@ -50,6 +70,120 @@ impl GuardedPath {
         } else {
             self.logical.clone()
         }
+    }
+}
+
+/// Silent veto for paths below an approved root. The walker's directory
+/// filter prunes whole subtrees, so ordinary entries need only a leaf check.
+#[derive(Clone)]
+pub(crate) struct DenyFilter {
+    requester: Arc<dyn PermissionRequester>,
+    action: PermissionAction,
+    workspace: PathBuf,
+    physical: PathBuf,
+}
+
+impl DenyFilter {
+    pub(crate) fn new(ctx: &ToolContext, action: PermissionAction) -> Result<Self, ToolError> {
+        Ok(Self {
+            requester: Arc::clone(&ctx.permission_requester),
+            action,
+            workspace: ctx.workspace_root.clone(),
+            physical: fs::canonicalize(&ctx.workspace_root)?,
+        })
+    }
+
+    fn denied_action(&self, target: &str) -> Option<PermissionAction> {
+        if self.requester.is_explicitly_denied(self.action, target) {
+            return Some(self.action);
+        }
+        // Searching is also a way to reveal file names and contents.
+        if matches!(self.action, PermissionAction::Glob | PermissionAction::Grep)
+            && self
+                .requester
+                .is_explicitly_denied(PermissionAction::Read, target)
+        {
+            return Some(PermissionAction::Read);
+        }
+        None
+    }
+
+    fn denied_path(&self, path: &Path) -> Option<(PermissionAction, String)> {
+        let target = normalize_path(path);
+        if let Some(action) = self.denied_action(&target) {
+            return Some((action, target));
+        }
+        // Canonicalization may expose a platform prefix that users omit
+        // when writing an absolute denial in configuration.
+        #[cfg(windows)]
+        if let Some(verbatim) = target.strip_prefix("//?/") {
+            let plain = verbatim
+                .strip_prefix("UNC/")
+                .map_or_else(|| verbatim.to_owned(), |unc| format!("//{unc}"));
+            if let Some(action) = self.denied_action(&plain) {
+                return Some((action, plain));
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(plain) = target.strip_prefix("/private") {
+            if ["/var", "/tmp", "/etc"]
+                .iter()
+                .any(|root| Path::new(plain).starts_with(root))
+            {
+                if let Some(action) = self.denied_action(plain) {
+                    return Some((action, plain.to_owned()));
+                }
+            }
+        }
+        None
+    }
+
+    fn ancestors(&self, path: &Path, root: &Path) -> Option<(PermissionAction, String)> {
+        path.ancestors()
+            .take_while(|p| *p == path || p.starts_with(root))
+            .find_map(|p| self.denied_path(p))
+    }
+
+    /// Direct requests can jump into a denied directory without a walk.
+    fn denial(&self, logical: &Path, canonical: &Path) -> Option<(PermissionAction, String)> {
+        if let Some(denied) = self.ancestors(logical, &self.workspace) {
+            return Some(denied);
+        }
+        if canonical != logical || self.workspace != self.physical {
+            if let Some(denied) = self.ancestors(canonical, &self.physical) {
+                return Some(denied);
+            }
+        }
+        if self.workspace != self.physical {
+            let alias = self
+                .workspace
+                .join(canonical.strip_prefix(&self.physical).ok()?);
+            if alias != logical {
+                return self.ancestors(&alias, &self.workspace);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn visible(&self, logical: &Path, canonical: &Path) -> bool {
+        let Ok(relative) = canonical.strip_prefix(&self.physical) else {
+            return false;
+        };
+        self.denied_path(logical).is_none()
+            && (canonical == logical || self.denied_path(canonical).is_none())
+            && (self.workspace == self.physical
+                || logical.strip_prefix(&self.workspace) == Ok(relative)
+                || self.denied_path(&self.workspace.join(relative)).is_none())
+    }
+
+    pub(crate) fn visible_link(&self, path: &Path) -> bool {
+        fs::canonicalize(path).is_ok_and(|target| {
+            target.starts_with(&self.physical) && self.denial(path, &target).is_none()
+        })
+    }
+
+    pub(crate) fn blocked(&self, target: &GuardedPath) -> bool {
+        self.denial(&target.logical, &target.canonical).is_some()
     }
 }
 

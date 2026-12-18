@@ -53,6 +53,10 @@ export type KeymapGroupId = 'general' | 'tabs' | 'sessions' | 'composer' | 'mode
 
 export type KeymapActionId =
   | 'commandPalette'
+  | 'goBack'
+  | 'goForward'
+  | 'manageMcp'
+  | 'manageProviders'
   | 'searchSessions'
   | 'findInSession'
   | 'jumpMessage'
@@ -113,6 +117,34 @@ export const KEYMAP_ACTIONS: readonly KeymapAction[] = [
     description: 'Open the command palette',
     // OpenCode `command.palette`: mod+k, mod+shift+p (both platforms).
     defaults: { mac: ['Mod+K', 'Mod+Shift+P'], other: ['Mod+K', 'Mod+Shift+P'] },
+  },
+  {
+    id: 'goBack',
+    group: 'general',
+    label: 'Go back',
+    description: 'Return to the previously visited page',
+    defaults: { mac: ['Mod+['], other: ['Mod+['] },
+  },
+  {
+    id: 'goForward',
+    group: 'general',
+    label: 'Go forward',
+    description: 'Revisit the next page in history',
+    defaults: { mac: ['Mod+]'], other: ['Mod+]'] },
+  },
+  {
+    id: 'manageMcp',
+    group: 'general',
+    label: 'Manage MCP servers',
+    description: 'Connect, inspect or disable tool servers',
+    defaults: { mac: ['Mod+;'], other: ['Mod+;'] },
+  },
+  {
+    id: 'manageProviders',
+    group: 'general',
+    label: 'Manage providers',
+    description: 'Connect a provider or update credentials',
+    defaults: { mac: ['Mod+Shift+;'], other: ['Mod+Shift+;'] },
   },
   {
     id: 'searchSessions',

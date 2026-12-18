@@ -120,6 +120,10 @@ const MAC_KEYS: Record<KeymapActionId, string[]> = {
   commandPalette: ['⌘K', '⇧⌘P'],
   searchSessions: ['⇧⌘F'],
   findInSession: ['⌘F'],
+  goBack: ['⌘['],
+  goForward: ['⌘]'],
+  manageMcp: ['⌘;'],
+  manageProviders: ['⇧⌘;'],
   addFileSelection: ['⇧⌘L'],
   jumpMessage: ['⇧⌘J'],
   previousMessage: ['⌥⌘['],
@@ -156,6 +160,10 @@ const OTHER_KEYS: Record<KeymapActionId, string[]> = {
   commandPalette: ['Ctrl+K', 'Ctrl+Shift+P'],
   searchSessions: ['Ctrl+Shift+F'],
   findInSession: ['Ctrl+F'],
+  goBack: ['Ctrl+['],
+  goForward: ['Ctrl+]'],
+  manageMcp: ['Ctrl+;'],
+  manageProviders: ['Ctrl+Shift+;'],
   addFileSelection: ['Ctrl+Shift+L'],
   jumpMessage: ['Ctrl+Shift+J'],
   previousMessage: ['Ctrl+Alt+['],
@@ -204,6 +212,10 @@ describe('action registry', () => {
       'openProject',
       'openSettings',
       'findInSession',
+      'goBack',
+      'goForward',
+      'manageMcp',
+      'manageProviders',
       'addFileSelection',
       'jumpMessage',
       'previousMessage',
@@ -237,7 +249,8 @@ describe('action registry', () => {
     // T65: +2 (Cycle agent ⌘., Reverse cycle agent ⇧⌘.) → 29 editable.
     // T242: jump to message and previous/next user prompts.
     // T271: Add selection to chat from a source file.
-    expect(ACTION_IDS).toHaveLength(33);
+    // T278: Back, Forward, MCP servers and Providers.
+    expect(ACTION_IDS).toHaveLength(37);
     expect(KEYMAP_GROUPS.map((group) => group.title)).toEqual([
       'General',
       'Tabs',
@@ -1363,7 +1376,7 @@ describe('Settings → Shortcuts model', () => {
       'Models',
       'Terminal',
     ]);
-    expect(shortcutRowCounts(mac)).toEqual({ editable: 33, fixed: 14 });
+    expect(shortcutRowCounts(mac)).toEqual({ editable: 37, fixed: 14 });
     for (const group of mac) {
       for (const row of group.rows) {
         if (row.kind === 'action') {
@@ -1377,7 +1390,7 @@ describe('Settings → Shortcuts model', () => {
       }
     }
     const other = shortcutGroups(false);
-    expect(shortcutRowCounts(other)).toEqual({ editable: 33, fixed: 14 });
+    expect(shortcutRowCounts(other)).toEqual({ editable: 37, fixed: 14 });
     for (const group of other) {
       for (const row of group.rows) {
         if (row.kind === 'action') expect(row.keys, row.action.id).toEqual(OTHER_KEYS[row.action.id]);

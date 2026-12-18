@@ -12,8 +12,10 @@ use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use opencode_core::file_tracker::{FileRecord, FileTracker};
+use opencode_core::permission::engine::{PermissionEngine, PermissionMode};
 use opencode_core::permission::{
-    PermissionAction, PermissionDecision, PermissionError, PermissionRequest, PermissionRequester,
+    PermissionAction, PermissionDecision, PermissionEffect, PermissionError, PermissionRequest,
+    PermissionRequester, PermissionRule, PermissionScope,
 };
 use opencode_core::snapshot::{SnapshotError, SnapshotManager, SnapshotRecord};
 use opencode_core::tool::{Tool, ToolContext, ToolError};
@@ -21,6 +23,7 @@ use opencode_core::{normalize_path, AgentMode, EventBus};
 use opencode_tools::glob::GlobTool;
 use opencode_tools::grep::GrepTool;
 use opencode_tools::list::ListTool;
+use opencode_tools::read::ReadTool;
 use serde_json::json;
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
@@ -153,6 +156,222 @@ fn set_mtime(path: &Path, seconds_since_epoch: u64) {
 
 fn target(path: &Path) -> String {
     normalize_path(path)
+}
+
+fn path_rule(action: PermissionAction, path: &Path, effect: PermissionEffect) -> PermissionRule {
+    PermissionRule {
+        action,
+        pattern: globset::escape(&normalize_path(path)),
+        effect,
+        scope: PermissionScope::Global,
+    }
+}
+
+#[tokio::test]
+async fn root_approval_prunes_denied_entries_before_paging_without_prompting_for_children() {
+    use PermissionAction::{Glob, Grep, Read};
+    use PermissionEffect::{Allow, Deny};
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    for file in ["a-private/child.txt", "b-private.txt", "c-visible.txt"] {
+        write_file(root, file, format!("needle {file}"));
+    }
+    let mut ctx = context(root, Permissions::allowing());
+    let mut events = ctx.events.subscribe();
+    ctx.permission_requester = Arc::new(
+        PermissionEngine::new(
+            ctx.events.clone(),
+            vec![
+                path_rule(Read, root, Allow),
+                path_rule(Glob, root, Allow),
+                path_rule(Grep, root, Allow),
+                path_rule(Read, &root.join("a-private"), Deny),
+                path_rule(Read, &root.join("b-private.txt"), Deny),
+            ],
+            PermissionMode::Interactive,
+        )
+        .unwrap(),
+    );
+    for (tool, args) in [
+        (
+            &ReadTool::for_agent() as &dyn Tool,
+            json!({"path":".", "limit":1}),
+        ),
+        (&ListTool::new(), json!({"limit":1})),
+        (&GlobTool::new(), json!({"pattern":"**/*", "limit":1})),
+        (&GrepTool::new(), json!({"pattern":"needle", "limit":1})),
+        (
+            &GrepTool::new(),
+            json!({"pattern":"needle", "output_mode":"files"}),
+        ),
+        (
+            &GrepTool::new(),
+            json!({"pattern":"needle", "output_mode":"count"}),
+        ),
+    ] {
+        let result = tokio::time::timeout(Duration::from_secs(3), tool.execute(args, &ctx))
+            .await
+            .expect("no per-entry prompt")
+            .unwrap();
+        assert!(!result.content.contains("private"), "{result:?}");
+        assert!(result.content.contains("c-visible.txt"), "{result:?}");
+        assert!(!result.truncated, "{result:?}");
+        assert!(result.metadata.get("next_offset").is_none());
+        if tool.name() == "read" {
+            assert_eq!(result.metadata["total_entries"], 1);
+        } else {
+            assert_eq!(result.metadata["count"], 1);
+        }
+    }
+    let denied = tokio::time::timeout(
+        Duration::from_secs(3),
+        GrepTool::new().execute(
+            json!({"path":"a-private/child.txt","pattern":"needle"}),
+            &ctx,
+        ),
+    )
+    .await
+    .expect("denied ancestor bypasses prompt")
+    .unwrap_err();
+    assert_eq!(
+        denied,
+        ToolError::PermissionDenied {
+            action: Read,
+            target: normalize_path(&root.join("a-private"))
+        }
+    );
+    assert!(
+        events.try_recv().is_err(),
+        "discovery must not prompt for children"
+    );
+}
+
+#[tokio::test]
+async fn search_specific_denials_are_isolated_and_cover_platform_path_spellings() {
+    use PermissionAction::{Glob, Grep};
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let filtered = normalize_path(&root);
+    let plain = filtered
+        .strip_prefix("//?/")
+        .or_else(|| filtered.strip_prefix("/private"))
+        .unwrap_or(&filtered);
+    let plain = Path::new(plain);
+    write_file(&root, "a-glob-only.txt", "needle");
+    write_file(&root, "b-grep-only/child.txt", "needle");
+    let mut ctx = context(&root, Permissions::allowing());
+    ctx.permission_requester = Arc::new(
+        PermissionEngine::new(
+            ctx.events.clone(),
+            vec![
+                path_rule(Grep, &plain.join("a-glob-only.txt"), PermissionEffect::Deny),
+                path_rule(Glob, &plain.join("b-grep-only"), PermissionEffect::Deny),
+            ],
+            PermissionMode::AutoApprove,
+        )
+        .unwrap(),
+    );
+    let glob = GlobTool::new()
+        .execute(json!({"pattern":"**/*"}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(glob.content, "a-glob-only.txt");
+    let grep = GrepTool::new()
+        .execute(json!({"pattern":"needle"}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(grep.content, "b-grep-only/child.txt:1: needle");
+    let list = ListTool::new().execute(json!({}), &ctx).await.unwrap();
+    assert!(
+        list.content.contains("a-glob-only.txt") && list.content.contains("b-grep-only/child.txt")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn alias_walks_check_both_spellings_and_prune_links_to_denied_files() {
+    use std::os::unix::fs::symlink;
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    for file in [
+        "physical/hidden",
+        "physical/logical-deny",
+        "physical/visible",
+    ] {
+        write_file(root, file, "needle");
+    }
+    symlink("physical", root.join("alias")).unwrap();
+    symlink("physical/hidden", root.join("innocent")).unwrap();
+    let mut ctx = context(root, Permissions::allowing());
+    ctx.permission_requester = Arc::new(
+        PermissionEngine::new(
+            ctx.events.clone(),
+            vec![
+                path_rule(
+                    PermissionAction::Read,
+                    &root.join("physical/hidden"),
+                    PermissionEffect::Deny,
+                ),
+                path_rule(
+                    PermissionAction::Read,
+                    &root.join("alias/logical-deny"),
+                    PermissionEffect::Deny,
+                ),
+            ],
+            PermissionMode::AutoApprove,
+        )
+        .unwrap(),
+    );
+    for (tool, args) in [
+        (&ReadTool::for_agent() as &dyn Tool, json!({"path":"alias"})),
+        (&ListTool::new(), json!({"path":"alias"})),
+        (&GlobTool::new(), json!({"path":"alias","pattern":"**/*"})),
+        (&GrepTool::new(), json!({"path":"alias","pattern":"needle"})),
+    ] {
+        let result = tool.execute(args, &ctx).await.unwrap();
+        assert!(result.content.contains("visible"), "{result:?}");
+        assert!(
+            !result.content.contains("hidden") && !result.content.contains("logical-deny"),
+            "{result:?}"
+        );
+    }
+    let top = ListTool::new().execute(json!({}), &ctx).await.unwrap();
+    assert!(!top.content.contains("innocent"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn read_alias_does_not_attach_denied_guidance_or_claim_it_for_sibling_reads() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    write_file(root, "physical/notes", "notes");
+    write_file(root, "physical/AGENTS.md", "private guidance");
+    write_file(root, "physical/CLAUDE.md", "fallback");
+    std::os::unix::fs::symlink("physical", root.join("alias")).unwrap();
+    let mut ctx = context(root, Permissions::allowing());
+    ctx.permission_requester = Arc::new(
+        PermissionEngine::new(
+            ctx.events.clone(),
+            [path_rule(
+                PermissionAction::Read,
+                &root.join("alias/AGENTS.md"),
+                PermissionEffect::Deny,
+            )],
+            PermissionMode::AutoApprove,
+        )
+        .unwrap(),
+    );
+    let mut output = ReadTool::for_agent()
+        .execute(json!({"path":"alias/notes"}), &ctx)
+        .await
+        .unwrap();
+    let original = output.content.clone();
+    opencode_tools::read::instructions::attach(&ctx, &mut output, |_| {
+        panic!("denied guidance claimed")
+    })
+    .await
+    .unwrap();
+    assert_eq!(output.content, original);
 }
 
 // ---------------------------------------------------------------------------

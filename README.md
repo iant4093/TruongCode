@@ -1342,6 +1342,10 @@ The desktop studio in the shared **Codex Dark** theme — neutral-gray surfaces,
 
 - Run `opencode-rs login <provider>` or `auth login <provider>` to save a local API key. Omit the provider to choose it in a terminal. `auth logout <provider>` removes the saved key and leaves environment credentials untouched. `models --ids` prints reusable provider/model names. Add `--provider <id>` to filter any model listing.
 - Use `/timeline` to jump to a prompt, `/find <text>` or Ctrl+F to search visible history, and Alt+Up or Alt+Down to move between prompts. `/rename <title>`, `/parent` and `/help` work without a model request.
+- Use `/cd <path>` or `/cd --reset` inside a terminal chat to change its working directory within the workspace. Use `/variants` to pick reasoning effort until you switch chats, agents or models. `/status` shows session usage.
+- Attach source files with `opencode-rs run --file src/lib.rs "Review this module"`. UTF-8 files share the `--context-file` limit. Text comes before images and PDFs. Attachments go to the provider and stay in chat history.
+- Use Cmd/Ctrl+[ and Cmd/Ctrl+] on desktop to go back and forward, or open **Manage MCP servers** from the command palette. Server switches affect global settings.
+- Directory searches skip explicitly denied files and folders, including denied targets reached through symlinks. Direct requests for those paths still report a denial.
 - Select lines in the desktop file viewer and press Cmd/Ctrl+Shift+L to attach a snapshot with its source path and line range. Each selection is limited to 12,000 characters and can be removed before sending.
 - Project instruction discovery uses `CLAUDE.md` in a directory only when `AGENTS.md` is absent. JavaScript, JSX, TSX and JS/TS module files share the TypeScript language server for diagnostics.
 

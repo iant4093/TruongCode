@@ -91,6 +91,14 @@ pub struct DenyAllPermissionRequester;
 
 #[async_trait]
 impl PermissionRequester for DenyAllPermissionRequester {
+    fn is_explicitly_denied(
+        &self,
+        _action: crate::permission::PermissionAction,
+        _target: &str,
+    ) -> bool {
+        true
+    }
+
     async fn request(
         &self,
         _request: PermissionRequest,

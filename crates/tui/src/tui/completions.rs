@@ -156,11 +156,19 @@ pub enum BuiltinCommand {
     Parent,
     /// Open the keymap.
     Help,
+    /// Change the session directory.
+    Cd,
+    /// Choose the reasoning effort.
+    Variants,
+    /// Show local runtime and usage details.
+    Status,
+    /// Confirm leaving the terminal.
+    Exit,
 }
 
 impl BuiltinCommand {
     /// Every built-in command in palette order.
-    pub const ALL: [BuiltinCommand; 17] = [
+    pub const ALL: [BuiltinCommand; 21] = [
         BuiltinCommand::Plan,
         BuiltinCommand::Build,
         BuiltinCommand::Compact,
@@ -178,12 +186,24 @@ impl BuiltinCommand {
         BuiltinCommand::Rename,
         BuiltinCommand::Parent,
         BuiltinCommand::Help,
+        BuiltinCommand::Cd,
+        BuiltinCommand::Variants,
+        BuiltinCommand::Status,
+        BuiltinCommand::Exit,
     ];
 
-    fn navigation(self) -> bool {
+    fn yields_to_custom(self) -> bool {
         matches!(
             self,
-            Self::Timeline | Self::Find | Self::Rename | Self::Parent | Self::Help
+            Self::Timeline
+                | Self::Find
+                | Self::Rename
+                | Self::Parent
+                | Self::Help
+                | Self::Cd
+                | Self::Variants
+                | Self::Status
+                | Self::Exit
         )
     }
 
@@ -207,6 +227,10 @@ impl BuiltinCommand {
             BuiltinCommand::Rename => "rename",
             BuiltinCommand::Parent => "parent",
             BuiltinCommand::Help => "help",
+            BuiltinCommand::Cd => "cd",
+            BuiltinCommand::Variants => "variants",
+            BuiltinCommand::Status => "status",
+            BuiltinCommand::Exit => "exit",
         }
     }
 
@@ -229,6 +253,10 @@ impl BuiltinCommand {
             BuiltinCommand::Rename => "Rename this chat with /rename title",
             BuiltinCommand::Parent => "Open the parent of this worker chat",
             BuiltinCommand::Help => "Show keys and commands · F1",
+            BuiltinCommand::Cd => "Set the chat directory with /cd path or /cd --reset",
+            BuiltinCommand::Variants => "Choose reasoning effort · /effort or /thinking",
+            BuiltinCommand::Status => "Show session status and token usage · /usage",
+            BuiltinCommand::Exit => "Confirm exit · /quit or /q",
             BuiltinCommand::Fork => "Copy this chat or use /fork N through turn N (starts at 1)",
         }
     }
@@ -360,7 +388,7 @@ pub fn builtin_commands() -> Vec<SlashCommand> {
     BuiltinCommand::ALL
         .iter()
         .filter(|command| {
-            !command.navigation()
+            !command.yields_to_custom()
                 && !matches!(
                     command,
                     BuiltinCommand::Agent
@@ -404,7 +432,7 @@ pub fn collect_tui_commands(commands: &BTreeMap<String, CommandDefinition>) -> V
     // Preserve existing custom shortcuts when adding navigation commands.
     palette.retain(|row| {
         !matches!(row.kind, SlashCommandKind::Builtin(c)
-        if c.navigation() && commands.values().any(|def| def.name.eq_ignore_ascii_case(c.name())))
+        if c.yields_to_custom() && commands.values().any(|def| def.name.eq_ignore_ascii_case(c.name())))
     });
     palette.extend(
         commands
@@ -412,7 +440,7 @@ pub fn collect_tui_commands(commands: &BTreeMap<String, CommandDefinition>) -> V
             .filter(|definition| {
                 !BuiltinCommand::ALL
                     .iter()
-                    .any(|builtin| !builtin.navigation() && builtin.name() == definition.name)
+                    .any(|builtin| !builtin.yields_to_custom() && builtin.name() == definition.name)
             })
             .map(SlashCommand::from_definition),
     );
@@ -1040,7 +1068,8 @@ mod tests {
             names,
             vec![
                 "plan", "build", "compact", "undo", "redo", "clear", "model", "sessions", "agent",
-                "attach", "detach", "fork", "timeline", "find", "rename", "parent", "help"
+                "attach", "detach", "fork", "timeline", "find", "rename", "parent", "help", "cd",
+                "variants", "status", "exit"
             ]
         );
         assert!(palette.iter().all(SlashCommand::is_builtin));
@@ -1064,7 +1093,7 @@ mod tests {
         assert!(redo.contains(&4));
         let agent = filter_slash_commands(&palette, "agent");
         assert_eq!(agent, vec![8]);
-        assert_eq!(filter_slash_commands(&palette, "").len(), 17);
+        assert_eq!(filter_slash_commands(&palette, "").len(), 21);
         assert!(
             filter_slash_commands(&builtin_commands(), "agent").is_empty(),
             "the shared menu has no /agent row"
@@ -1087,7 +1116,7 @@ mod tests {
         let mut map = BTreeMap::new();
         map.insert(definition.name.clone(), definition);
         let palette = collect_tui_commands(&map);
-        assert_eq!(palette.len(), 18);
+        assert_eq!(palette.len(), 22);
         assert_eq!(
             palette[11].kind,
             SlashCommandKind::Builtin(BuiltinCommand::Fork)

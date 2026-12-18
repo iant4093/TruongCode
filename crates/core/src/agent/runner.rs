@@ -1442,6 +1442,12 @@ impl AgentRunner {
             let step_number = steps;
             let assistant_id = Uuid::new_v4();
             let mut request = build_completion_request(config, &tool_definitions, &history);
+            if step_number == max_steps && !tool_definitions.is_empty() {
+                // The last call is still allowed to finish work, but there
+                // cannot be another model response to explain a tool result.
+                // Keep this turn-local hint out of stored history.
+                request.system_prompt.insert_str(0, "This is the last model response available for this turn. Summarize completed work, verification, and anything still unresolved. If you call another tool, you will not receive its result until a later turn.\n\n");
+            }
             let directory = super::cwd::StepDirectory::resolve(
                 &self.directory,
                 session_id,

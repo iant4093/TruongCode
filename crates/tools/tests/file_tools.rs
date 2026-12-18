@@ -3621,6 +3621,70 @@ async fn apply_patch_inserts_lines_with_zero_count_hunks() {
 // Workspace containment and symlink safety (security regression tests)
 // ---------------------------------------------------------------------------
 
+#[cfg(unix)]
+#[tokio::test]
+async fn direct_access_through_aliases_respects_parent_and_file_denials_before_prompt() {
+    use opencode_core::permission::engine::{PermissionEngine, PermissionMode};
+    use opencode_core::permission::{PermissionEffect, PermissionRule, PermissionScope};
+    use std::os::unix::fs::symlink;
+    let mut h = Harness::new(AgentMode::Build);
+    h.write_fixture("private/notes", "first\n");
+    symlink("private", h.resolve("alias")).unwrap();
+    symlink("private/notes", h.resolve("link")).unwrap();
+    let denied = h.resolve("private").canonicalize().unwrap();
+    h.ctx.permission_requester = Arc::new(
+        PermissionEngine::new(
+            h.ctx.events.clone(),
+            [PermissionAction::Read, PermissionAction::Edit]
+                .into_iter()
+                .map(|action| PermissionRule {
+                    action,
+                    pattern: globset::escape(&normalize_path(&denied)),
+                    scope: PermissionScope::Global,
+                    effect: PermissionEffect::Deny,
+                }),
+            PermissionMode::Interactive,
+        )
+        .unwrap(),
+    );
+    for (tool, args) in [
+        (&ReadTool::for_agent() as &dyn Tool, json!({"path":"link"})),
+        (&ReadTool::new(), json!({"path":"alias/notes"})),
+        (&ReadTool::for_agent(), json!({"path":"private/notes"})),
+        (
+            &EditTool::new(),
+            json!({"path":"link","old_string":"first","new_string":"second"}),
+        ),
+        (
+            &WriteTool::new(),
+            json!({"path":"alias/missing/new","content":"no"}),
+        ),
+        (
+            &ApplyPatchTool::new(),
+            json!({"patch":"*** Begin Patch\n*** Add File: alias/new\n+no\n*** End Patch"}),
+        ),
+    ] {
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            tool.execute(args, &h.ctx),
+        )
+        .await
+        .expect("denied physical path must not prompt")
+        .unwrap_err();
+        assert_eq!(
+            error,
+            ToolError::PermissionDenied {
+                action: tool.permission_action().unwrap(),
+                target: normalize_path(&denied),
+            }
+        );
+    }
+    assert!(h.drain_events().is_empty());
+    assert!(h.snapshots.calls().is_empty());
+    assert!(!h.exists("private/missing") && !h.exists("private/new"));
+    assert_eq!(h.read_fixture("private/notes"), "first\n");
+}
+
 #[tokio::test]
 async fn out_of_workspace_paths_and_symlinks_are_rejected_before_permission() {
     let h = Harness::new(AgentMode::Build);

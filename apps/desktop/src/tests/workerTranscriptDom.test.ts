@@ -332,3 +332,122 @@ describe('Selecting source in the active chat', () => {
     expectNoSubmissions();
   });
 });
+
+describe('Desktop back and forward navigation', () => {
+  const back = () => container.querySelector<HTMLButtonElement>('.session-navigation [aria-label="Go back"]')!;
+  const forward = () => container.querySelector<HTMLButtonElement>('.session-navigation [aria-label="Go forward"]')!;
+  const calls = () => bridge.invoke.mock.calls.filter(([command]) => command === 'open_session_anywhere');
+  const storedTabs = () => JSON.parse(localStorage.getItem(PREFS_STORAGE_KEY)!).openTabs as { id: string }[];
+
+  async function shortcut(key: string, shiftKey = false) {
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', {
+        key, ctrlKey: true, shiftKey, code: key === '[' ? 'BracketLeft' : key === ']' ? 'BracketRight' : 'Semicolon',
+        bubbles: true, cancelable: true,
+      }));
+    });
+  }
+
+  async function openParentWithFullStrip() {
+    const tabs = [
+      { id: 'owner', sessionId: owner.id },
+      ...Array.from({ length: 7 }, (_, i) => ({ id: 'copy-' + i, sessionId: worker.id })),
+    ];
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ openTabs: tabs, activeTabId: 'copy-3' }));
+    await mount(false);
+    expect(forward().disabled).toBe(true);
+    await act(async () => container.querySelector<HTMLButtonElement>('.worker-transcript button')?.click());
+    expect(back().disabled).toBe(false);
+    expect(back().getAttribute('aria-keyshortcuts')).toBe('Control+[');
+    expect(container.querySelector('[data-tab-id="owner"]')?.getAttribute('aria-selected')).toBe('true');
+    expect(storedTabs().map((tab) => tab.id)).toEqual(tabs.map((tab) => tab.id));
+  }
+
+  it('travels only after load confirmation, preserving the exact duplicate tab, draft and full strip', async () => {
+    await openParentWithFullStrip();
+    const before = storedTabs().map((tab) => tab.id);
+    let resolve!: (next: WorkspaceSnapshot) => void;
+    bridge.invoke.mockImplementationOnce(() => new Promise<WorkspaceSnapshot>((done) => { resolve = done; }));
+    await act(async () => back().click());
+    expect(back().disabled).toBe(true);
+    expect(forward().disabled).toBe(true);
+    await shortcut('[');
+    expect(calls()).toEqual([['open_session_anywhere', { sessionId: worker.id }]]);
+    expect(container.querySelector('[data-tab-id="owner"]')?.getAttribute('aria-selected')).toBe('true');
+    await act(async () => resolve(snapshot(worker, false)));
+    expect(container.querySelector('[data-tab-id="copy-3"]')?.getAttribute('aria-selected')).toBe('true');
+    expect(forward().disabled).toBe(false);
+    bridge.invoke.mockResolvedValueOnce(snapshot(owner, false));
+    await shortcut(']');
+    expect(calls()[1]).toEqual(['open_session_anywhere', { sessionId: owner.id }]);
+    expect(storedTabs().map((tab) => tab.id)).toEqual(before);
+    expect(forward().disabled).toBe(true);
+    expect(container.querySelector<HTMLTextAreaElement>('.composer-dock textarea')?.value).toBe('My parent draft');
+    expectNoSubmissions();
+  });
+
+  it('preserves the cursor and tab recency after transient errors and forgets a deleted destination', async () => {
+    await openParentWithFullStrip();
+    const before = storedTabs();
+    bridge.invoke.mockRejectedValueOnce('workspace unavailable');
+    await shortcut('[');
+    expect(storedTabs()).toEqual(before);
+    expect(forward().disabled).toBe(true);
+    bridge.invoke.mockRejectedValueOnce('session `' + worker.id + '` was not found');
+    await shortcut('[');
+    expect(calls()).toHaveLength(2);
+    expect(storedTabs()).toEqual(before);
+    await shortcut('[');
+    expect(calls()).toHaveLength(2);
+    // Home was behind the first visit. Forward returns to the current tab.
+    await shortcut(']');
+    expect(container.querySelector('[data-tab-id="owner"]')?.getAttribute('aria-selected')).toBe('true');
+    expectNoSubmissions();
+  });
+
+  it('opens the provider page and returns to the same chat through Settings history', async () => {
+    await mount(false, false, 'build');
+    await shortcut(';', true);
+    expect(container.querySelector('#settings-panel-providers')).not.toBeNull();
+    await shortcut('[');
+    expect(container.querySelector('.composer-input')).not.toBeNull();
+    expect(forward().disabled).toBe(false);
+    await shortcut(']');
+    expect(container.querySelector('#settings-panel-providers')).not.toBeNull();
+    expect(calls()).toEqual([]);
+  });
+
+  it('offers only explicit toggles with no command details and updates the live MCP menu', async () => {
+    await mount(false, false, 'build');
+    const server = {
+      name: 'Calendar', enabled: true, connected: true, tool_count: 2, auth: 'none',
+      command: 'not-for-display', url: 'https://private.invalid/token',
+    };
+    bridge.invoke.mockResolvedValueOnce({ mcp_servers: [server] });
+    await shortcut(';');
+    const modal = container.querySelector('.mcp-picker')!;
+    expect(modal.textContent).toContain('Calendar');
+    expect(modal.textContent).toContain('2 tools');
+    expect(modal.textContent).not.toContain('not-for-display');
+    expect(modal.textContent).not.toContain('private.invalid');
+    const toggle = modal.querySelector<HTMLButtonElement>('[role="switch"]')!;
+    expect(toggle.getAttribute('aria-checked')).toBe('true');
+    bridge.invoke.mockResolvedValueOnce({ mcp_servers: [{ ...server, enabled: false, connected: false }] });
+    await act(async () => toggle.click());
+    expect(bridge.invoke).toHaveBeenCalledWith('set_mcp_server_enabled', { name: 'Calendar', enabled: false });
+    expect(toggle.getAttribute('aria-checked')).toBe('false');
+    await shortcut(';');
+    expect(container.querySelector('.mcp-picker')).toBeNull();
+    expect(container.querySelector<HTMLTextAreaElement>('.composer-input')?.value).toBe('My parent draft');
+  });
+
+  it('locks MCP configuration when the displayed turn is running', async () => {
+    await mount(true, false, 'build');
+    bridge.invoke.mockResolvedValueOnce({ mcp_servers: [{ name: 'Calendar', auth: 'none', enabled: false }] });
+    await shortcut(';');
+    const toggle = container.querySelector<HTMLButtonElement>('.mcp-picker [role="switch"]')!;
+    expect(toggle.getAttribute('aria-disabled')).toBe('true');
+    await act(async () => toggle.click());
+    expect(bridge.invoke.mock.calls.some(([name]) => name === 'set_mcp_server_enabled')).toBe(false);
+  });
+});

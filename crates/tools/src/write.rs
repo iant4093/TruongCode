@@ -280,7 +280,8 @@ impl Tool for WriteTool {
         let resolved = guarded.logical.clone();
         let target = normalize_path(&resolved);
         let display = display_path(ctx, &resolved);
-        ctx.check_permission(PermissionAction::Edit, target.clone())
+        guarded
+            .check_permission(ctx, PermissionAction::Edit)
             .await?;
         check_text_target(ctx, &args.path, &guarded)?;
 

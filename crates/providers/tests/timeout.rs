@@ -72,6 +72,7 @@ enum Stall {
     ErrorBody,
     ToolStart,
     ExcessiveRetry(&'static str),
+    VetoRetry(&'static str, u64),
 }
 
 async fn exercise(adapter: Adapter, stall: Stall) {
@@ -104,6 +105,9 @@ async fn exercise(adapter: Adapter, stall: Stall) {
             Stall::ToolStart => format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{}",
                 adapter.tool_start()
+            ),
+            Stall::VetoRetry(millis, _) => format!(
+                "HTTP/1.1 503 Unavailable\r\nX-Should-Retry: False\r\nRetry-After-Ms: {millis}\r\nRetry-After: 2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             ),
             Stall::ExcessiveRetry(value) => format!(
                 "HTTP/1.1 429 Too Many Requests\r\nRetry-After: {value}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
@@ -143,6 +147,10 @@ async fn exercise(adapter: Adapter, stall: Stall) {
             Stall::ErrorBody => assert!(
                 matches!(error, ProviderError::Http { status: 400, message, .. } if message.contains("Timed out"))
             ),
+            Stall::VetoRetry(_, expected) => {
+                assert_eq!(error.status(), Some(503));
+                assert_eq!(error.retry_after(), Some(Duration::from_millis(expected)));
+            }
             Stall::ExcessiveRetry(_) => {
                 assert_eq!(error.status(), Some(429));
                 assert_eq!(error.retry_after(), Some(Duration::from_secs(900)));
@@ -177,6 +185,22 @@ async fn excessive_retry_after_is_bounded_and_fails_without_sleeping_or_retrying
     for adapter in [Adapter::Anthropic, Adapter::Chat] {
         for value in ["900", "18446744073709551615", "1e300"] {
             exercise(adapter, Stall::ExcessiveRetry(value)).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn retry_veto_preserves_status_and_preferred_bounded_delay_without_replay() {
+    for adapter in [Adapter::Anthropic, Adapter::Chat] {
+        for (raw, millis) in [
+            ("0", 0),
+            ("3.3", 4),
+            ("150", 150),
+            ("infinity", 2000),
+            ("-1", 2000),
+            ("1e200", 900_000),
+        ] {
+            exercise(adapter, Stall::VetoRetry(raw, millis)).await;
         }
     }
 }

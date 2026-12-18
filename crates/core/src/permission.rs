@@ -164,6 +164,15 @@ pub enum PermissionError {
 /// UI modals never collide.
 #[async_trait]
 pub trait PermissionRequester: Send + Sync {
+    /// Check only for an explicit policy denial, without prompting, approving
+    /// or changing state. Directory traversal uses this after obtaining its
+    /// root permission. A false result never grants permission.
+    ///
+    /// Existing requesters without inspectable rules retain their behavior.
+    fn is_explicitly_denied(&self, _action: PermissionAction, _target: &str) -> bool {
+        false
+    }
+
     async fn request(
         &self,
         request: PermissionRequest,

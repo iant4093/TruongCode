@@ -91,7 +91,9 @@ impl Tool for GlobTool {
             .compile_matcher();
 
         let page = args.options.page(MAX_GLOB_RESULTS)?;
-        search::run(ctx, PermissionAction::Glob, args.path, move |root, ctx| {
+        let action = PermissionAction::Glob;
+        search::run(ctx, action, args.path, move |guarded, ctx, filter| {
+            let root = guarded.logical.clone();
             let root_display = display_path(&root, &ctx.working_dir);
             let metadata = std::fs::metadata(&root).map_err(|error| match error.kind() {
                 std::io::ErrorKind::NotFound => {
@@ -107,7 +109,7 @@ impl Tool for GlobTool {
                 )));
             }
 
-            let walker = args.options.walker(&root).build();
+            let walker = args.options.walker(&guarded, filter).build();
 
             let mut matches: Vec<(String, SystemTime)> = Vec::new();
             for entry in walker.flatten() {

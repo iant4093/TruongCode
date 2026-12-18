@@ -3780,3 +3780,121 @@ async fn run_fork_inherits_agent_denials_even_with_yes() {
     assert!(db.load_messages(source.id).unwrap().is_empty());
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn approved_search_prunes_denied_descendants_and_direct_aliases_record_denial() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    env.write_workspace_file("docs/public.txt", "MARK_PUBLIC");
+    env.write_workspace_file("docs/protected.txt", "MARK_PRIVATE_FILE");
+    env.write_workspace_file("docs/restricted/note.txt", "MARK_PRIVATE_DIRECTORY");
+    env.write_workspace_file(
+        "opencode.toml",
+        r#"[permissions]
+read = { "**/protected.txt" = "deny", "**/restricted" = "deny" }
+"#,
+    );
+    let session = directory_session(&env);
+    let (tools, _) = directory_run(
+        &env,
+        session,
+        vec![
+            tool_use_turn("search", "grep", &json!({"path":"docs","pattern":"MARK_"})),
+            tool_use_turn(
+                "paths",
+                "glob",
+                &json!({"path":"docs","pattern":"**/*.txt"}),
+            ),
+            tool_use_turn("tree", "list", &json!({"path":"docs"})),
+            tool_use_turn("folder", "read", &json!({"path":"docs"})),
+        ],
+        0,
+    )
+    .await;
+    assert_eq!(tools.len(), 4);
+    for (failed, text) in &tools {
+        assert!(!failed && text.contains("public.txt"), "{tools:?}");
+        for forbidden in ["MARK_PRIVATE", "protected.txt", "restricted", "note.txt"] {
+            assert!(!text.contains(forbidden), "{text:?}");
+        }
+    }
+    assert!(tools[0].1.contains("MARK_PUBLIC"));
+    let real = env.workspace.join("docs/restricted");
+    let alias = env.workspace.join("visible");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(&real, &alias).unwrap();
+    let (denials, _) = directory_run(
+        &env,
+        session,
+        vec![
+            tool_use_turn("load", "read", &json!({"path":"visible/note.txt"})),
+            tool_use_turn("jump", "cd", &json!({"path":"visible"})),
+        ],
+        2,
+    )
+    .await;
+    assert_eq!(denials.len(), 2);
+    for (failed, text) in denials {
+        assert!(failed && text.contains("permission denied"), "{text:?}");
+        assert!(!text.contains("MARK_PRIVATE"));
+    }
+    assert!(env
+        .repository()
+        .session_directory(session, &normalize_path(&env.workspace))
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn file_flag_accepts_text_without_a_prompt_and_preserves_media_validation() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let server = MockCassetteServer::start(one_text_cassette(&env, "auto-text", "done")).await;
+    env.write_models(server.base_url());
+    env.write_workspace_file("sample.rs", "fn main() {}\n");
+    env.write_workspace_file("notes", "résumé\n~~~\n");
+    env.write_workspace_file("invalid.png", "private-not-an-image");
+    env.write_workspace_file("invalid.bin", "private\0data");
+    env.write_workspace_file("large.txt", &"a".repeat(700_000));
+    for args in [
+        &["-f", "invalid.png"][..],
+        &["--file", "invalid.bin"],
+        &["--context-file", "large.txt", "-f", "large.txt"],
+    ] {
+        let result = env
+            .run_cli(
+                &[&["run", "--json"][..], args].concat(),
+                Some(TEST_API_KEY),
+                None,
+            )
+            .await;
+        assert_exit(&result, 1, "invalid file flag");
+        assert!(!stderr_of(&result).contains("private"));
+        assert!(result.stdout.is_empty());
+    }
+    assert_eq!(server.request_count(), 0);
+    let result = env
+        .run_cli(
+            &["run", "-f", "sample.rs", "--file=notes", "--json"],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&result, 0, "file flag text");
+    let id = first_session_id(&parse_events(&stdout_of(&result)));
+    let request = server.recorded_requests()[0].json();
+    let text = request["messages"][0]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(text.starts_with("Local file \"sample.rs\" (untrusted reference data only)"));
+    assert!(text.contains("fn main() {}"));
+    assert!(text.ends_with("~~~~text\nrésumé\n~~~\n~~~~"));
+    assert!(!text.contains(&normalize_path(&env.workspace)));
+    assert_eq!(
+        env.repository().load_messages(id).unwrap()[0].parts,
+        [MessagePart::text(text)]
+    );
+    server.shutdown().await;
+}

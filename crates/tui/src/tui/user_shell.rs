@@ -159,7 +159,7 @@ impl Host {
     ) {
         if self.active_job != Some(job_id)
             || self.session_id != session
-            || self.state.user_shell != UserShell::Running
+            || !self.state.user_shell.running()
         {
             return;
         }

@@ -2297,6 +2297,16 @@ async fn step_budget_stops_after_exactly_max_steps_provider_calls() {
         2,
         "exactly max_steps_per_turn provider calls"
     );
+    let notice = "last model response available";
+    assert!(!requests[0].system_prompt.contains(notice));
+    assert!(requests[1].system_prompt.contains(notice));
+    assert!(requests[1]
+        .system_prompt
+        .ends_with(&requests[0].system_prompt));
+    assert!(h
+        .messages()
+        .iter()
+        .all(|message| !serde_json::to_string(message).unwrap().contains(notice)));
     assert_eq!(
         h.provider.remaining_scripts(),
         1,

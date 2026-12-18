@@ -8,7 +8,7 @@ use opencode_core::agent::{MAX_TOOL_OUTPUT_BYTES, MAX_TOOL_OUTPUT_LINES};
 use opencode_core::{normalize_path, PermissionAction, ToolContext, ToolError, ToolOutput};
 use serde_json::json;
 
-use crate::path_guard::guard_workspace_path;
+use crate::path_guard::{guard_workspace_path, DenyFilter};
 
 const MAX_BYTES: usize = 12 * 1024;
 const MAX_LINES: usize = 80;
@@ -16,7 +16,12 @@ pub const HEADER: &str = "[Directory guidance ";
 
 // Only use a fallback when the higher priority file does not exist. In
 // particular a denied AGENTS.md must not silently switch to CLAUDE.md.
-fn candidate(dir: &Path, ctx: &ToolContext) -> Option<(String, std::path::PathBuf, String)> {
+fn candidate(
+    dir: &Path,
+    alias: Option<&Path>,
+    ctx: &ToolContext,
+    filter: &DenyFilter,
+) -> Option<(String, std::path::PathBuf, String)> {
     for name in ["AGENTS.md", "CLAUDE.md"] {
         let path = dir.join(name);
         let guarded = guard_workspace_path(ctx, path.to_str()?).ok()?;
@@ -25,6 +30,11 @@ fn candidate(dir: &Path, ctx: &ToolContext) -> Option<(String, std::path::PathBu
             Ok(meta) if meta.is_file() => meta,
             _ => return None,
         };
+        if filter.blocked(&guarded)
+            || alias.is_some_and(|dir| !filter.visible(&dir.join(name), &guarded.canonical))
+        {
+            return None;
+        }
         let key = format!(
             "{}:{}:{:?}",
             normalize_path(&path),
@@ -56,6 +66,9 @@ pub async fn attach(
     let Ok(cwd) = std::fs::canonicalize(&ctx.working_dir) else {
         return Ok(());
     };
+    let Ok(filter) = DenyFilter::new(ctx, PermissionAction::Read) else {
+        return Ok(());
+    };
     let start = if output.metadata["total_entries"].is_number() {
         target.canonical.as_path()
     } else if let Some(dir) = target.canonical.parent() {
@@ -74,7 +87,16 @@ pub async fn attach(
         if ctx.cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
-        let Some((logical, real, tag)) = candidate(dir, ctx) else {
+        // Guidance is discovered by physical location, but it must also
+        // respect a deny on the spelling the model used to reach that folder.
+        let alias = target
+            .canonical
+            .strip_prefix(dir)
+            .ok()
+            .and_then(|tail| target.logical.ancestors().nth(tail.components().count()))
+            .filter(|path| *path != dir && path.starts_with(&ctx.workspace_root))
+            .filter(|path| std::fs::canonicalize(path).as_deref().ok() == Some(dir));
+        let Some((logical, real, tag)) = candidate(dir, alias, ctx, &filter) else {
             continue;
         };
         if real == target.canonical || !claim(&tag) {
@@ -89,7 +111,7 @@ pub async fn attach(
             Err(_) => continue,
         }
         // Permission prompts can be open while files move or are replaced.
-        if !matches!(candidate(dir,ctx),Some((_,current,version)) if current==real && version==tag)
+        if !matches!(candidate(dir,alias,ctx,&filter),Some((_,current,version)) if current==real && version==tag)
         {
             continue;
         }

@@ -94,6 +94,35 @@ pub(crate) fn parse_retry_after(raw: &str) -> Option<Duration> {
     Duration::try_from_secs_f64(seconds.min(MAX_RETRY_AFTER.as_secs_f64())).ok()
 }
 
+/// Milliseconds are the more specific gateway hint. Honor zero. Invalid
+/// values fall back to numeric Retry-After seconds. Saturation at the shared
+/// cap causes the caller to surface the response without sleeping.
+pub(crate) fn response_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    if let Some(millis) = headers
+        .get("retry-after-ms")
+        .and_then(|header| header.to_str().ok())
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value >= 0.0)
+    {
+        return Some(Duration::from_millis(millis.ceil() as u64).min(MAX_RETRY_AFTER));
+    }
+    headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()
+        .and_then(parse_retry_after)
+}
+
+/// Only narrow the local retry policy. A remote true cannot trigger a
+/// replay of a request rejected by the authentication or safety checks.
+pub(crate) fn retry_veto(headers: &reqwest::header::HeaderMap) -> bool {
+    headers
+        .get_all("x-should-retry")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .any(|value| value.trim().eq_ignore_ascii_case("false"))
+}
+
 /// A very long server delay is a reason to surface the original status,
 /// not to silently block a turn or retry earlier than requested.
 pub(crate) fn should_retry(error: &ProviderError) -> bool {

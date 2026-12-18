@@ -11,6 +11,7 @@ const MAX_CONTEXT_BYTES: usize = 1024 * 1024;
 pub(super) fn append(
     prefix: Option<String>,
     files: &[PathBuf],
+    explicit_text_count: usize,
     media_count: usize,
 ) -> Result<String, CliError> {
     if files.len() + media_count > MAX_MESSAGE_ATTACHMENTS {
@@ -20,15 +21,23 @@ pub(super) fn append(
     }
     let mut prompt = prefix.unwrap_or_default();
     let mut remaining = MAX_CONTEXT_BYTES;
-    for path in files {
+    for (index, path) in files.iter().enumerate() {
         let invalid = |reason: &str| {
-            CliError::Message(format!("cannot read --context-file {path:?}: {reason}"))
+            if index < explicit_text_count {
+                CliError::Message(format!("cannot read --context-file {path:?}: {reason}"))
+            } else {
+                CliError::Message(format!("cannot attach {path:?}: expected a PNG, JPEG, WebP, GIF, PDF or UTF-8 text file ({reason})"))
+            }
         };
         let bytes = attachments::read_bounded(path, remaining)
             .map_err(|error| invalid(&error.to_string()))?;
         remaining -= bytes.len();
         if image_mime_for_bytes(&bytes).is_some() || bytes.starts_with(b"%PDF-") {
-            return Err(invalid("use --file for images and PDFs"));
+            return Err(invalid(if index < explicit_text_count {
+                "use --file for images and PDFs"
+            } else {
+                "image or PDF data requires a matching file extension"
+            }));
         }
         let text = std::str::from_utf8(&bytes).map_err(|_| invalid("expected UTF-8 text"))?;
         if text

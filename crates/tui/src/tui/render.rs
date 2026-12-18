@@ -877,6 +877,8 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Them
         " worker transcript · view-only ".to_owned()
     } else if state.user_shell == UserShell::Editing {
         " ! shell · local only ".to_owned()
+    } else if state.user_shell == UserShell::ChangingDirectory {
+        " /cd · changing directory… ".to_owned()
     } else if state.user_shell == UserShell::Running {
         if state.cancelling {
             " ! shell · cancelling… ".to_owned()
@@ -1010,6 +1012,8 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Them
             "Type one command · Esc discards it".to_owned()
         } else if state.user_shell == UserShell::Running {
             "Waiting for shell output…".to_owned()
+        } else if state.user_shell == UserShell::ChangingDirectory {
+            "Waiting for directory access…".to_owned()
         } else if state.busy {
             if state.cancelling {
                 "cancelling — waiting for the runner to stop…".to_owned()
@@ -1162,6 +1166,15 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
             add_key_hint(&mut spans, "↑ ↓", "choose agent", theme);
             add_key_hint(&mut spans, "Enter", "switch", theme);
             add_key_hint(&mut spans, "Esc", "cancel", theme);
+        }
+        Overlay::ConfirmExit => {
+            add_key_hint(&mut spans, "y", "exit", theme);
+            add_key_hint(&mut spans, "n / Esc", "cancel", theme);
+        }
+        Overlay::Variants { .. } => {
+            add_key_hint(&mut spans, "↑↓", "choose effort", theme);
+            add_key_hint(&mut spans, "Enter", "apply", theme);
+            add_key_hint(&mut spans, "Esc", "close", theme);
         }
         Overlay::Navigation { .. } => {
             add_key_hint(&mut spans, "Enter", "jump", theme);
@@ -1583,6 +1596,46 @@ fn render_modal_overlays(frame: &mut Frame, area: Rect, state: &AppState, theme:
         Overlay::Sessions { .. } => render_session_picker(frame, area, state, theme),
         Overlay::Agent { selected } => render_agent_picker(frame, area, state, *selected, theme),
         Overlay::Navigation { .. } => render_navigation(frame, area, state, theme),
+        Overlay::Variants {
+            model,
+            choices,
+            selected,
+        } => {
+            let area = centered_rect(area, 64, choices.len() as u16 + 2);
+            let block = modal_block(format!("Reasoning effort · {model}"), theme.accent, theme);
+            let inner = block.inner(area);
+            let height = usize::from(inner.height);
+            let offset = visible_window(*selected, choices.len(), height);
+            let lines: Vec<_> = choices
+                .iter()
+                .enumerate()
+                .skip(offset)
+                .take(height)
+                .map(|(index, choice)| {
+                    let label =
+                        choice.map_or("Default", opencode_core::provider::ReasoningEffort::label);
+                    if index == *selected {
+                        Line::styled(
+                            format!(" › {label}"),
+                            Style::new().fg(theme.accent).bg(theme.selection_bg),
+                        )
+                    } else {
+                        Line::raw(format!("   {label}"))
+                    }
+                })
+                .collect();
+            frame.render_widget(Clear, area);
+            frame.render_widget(block, area);
+            frame.render_widget(Paragraph::new(lines), inner);
+        }
+        Overlay::ConfirmExit => {
+            let rect = centered_rect(area, 63, 6);
+            let block = modal_block("Exit TruongCode?".into(), theme.warning, theme);
+            let inner = block.inner(rect);
+            frame.render_widget(Clear, rect);
+            frame.render_widget(block, rect);
+            frame.render_widget(Paragraph::new("y Exit · n / Esc Stay\nQueued prompts and staged files will be discarded.\nRunning background shells will stop.").wrap(ratatui::widgets::Wrap { trim: true }),inner);
+        }
         Overlay::Help => render_help(frame, area, state, theme),
         _ => {}
     }

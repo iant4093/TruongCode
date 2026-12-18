@@ -1,10 +1,10 @@
 //! Consecutive pages for the model. A normal tool spill would lose the
 //! middle of the requested range and point outside the guarded workspace.
 
-use std::path::Path;
+use crate::path_guard::{DenyFilter, GuardedPath};
 
 use opencode_core::agent::{MAX_TOOL_OUTPUT_BYTES, MAX_TOOL_OUTPUT_LINES};
-use opencode_core::{ToolError, ToolOutput};
+use opencode_core::{PermissionAction, ToolContext, ToolError, ToolOutput};
 use serde_json::json;
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -106,24 +106,28 @@ impl Page {
 }
 
 pub(super) async fn directory(
-    path: &Path,
+    directory: &GuardedPath,
     target: &str,
     offset: i64,
     limit: usize,
-    cancel: &CancellationToken,
+    ctx: &ToolContext,
 ) -> Result<ToolOutput, ToolError> {
     let offset = usize::try_from(offset).map_err(|_| {
         ToolError::InvalidInput(
             "Directory offsets start at 1. Negative offsets apply only to text files.".into(),
         )
     })?;
-    let mut dir = tokio::fs::read_dir(path)
+    let filter = DenyFilter::new(ctx, PermissionAction::Read)?;
+    let mut dir = tokio::fs::read_dir(&directory.canonical)
         .await
         .map_err(|e| read_error(target, e))?;
     let mut names = Vec::new();
     while let Some(entry) = dir.next_entry().await.map_err(|e| read_error(target, e))? {
-        if cancel.is_cancelled() {
+        if ctx.cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
+        }
+        if !filter.visible(&directory.logical.join(entry.file_name()), &entry.path()) {
+            continue;
         }
         // file_type does not follow links. No target outside the guarded
         // directory needs to be inspected to list immediate children.

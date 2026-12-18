@@ -22,9 +22,38 @@ impl TranscriptEntry {
 }
 
 impl AppState {
+    pub(super) fn local_alias(&self, name: &str) -> Option<&'static str> {
+        let mapped = match name.to_ascii_lowercase().as_str() {
+            "new" => "clear",
+            "resume" | "continue" => "sessions",
+            "agents" => "agent",
+            "models" => "model",
+            "thinking" | "effort" => "variants",
+            "usage" => "status",
+            "quit" | "q" => "exit",
+            _ => return None,
+        };
+        (!self
+            .commands
+            .iter()
+            .any(|row| row.name.eq_ignore_ascii_case(name))
+            && self
+                .commands
+                .iter()
+                .any(|row| row.is_builtin() && row.name == mapped))
+        .then_some(mapped)
+    }
+
     pub(super) fn typed_navigation(&mut self) -> Option<Vec<Effect>> {
         let draft = self.composer.text();
-        let (name, args) = draft.strip_prefix('/')?.split_once(char::is_whitespace)?;
+        let body = draft.strip_prefix('/')?;
+        let (name, args) = body.split_once(char::is_whitespace).unwrap_or((body, ""));
+        // An open palette owns no-argument selections (including when the
+        // user moved the highlighted row away from an exact match).
+        if body == name && self.overlay.is_completion() {
+            return None;
+        }
+        let name = self.local_alias(name).unwrap_or(name);
         if !self
             .commands
             .iter()
@@ -32,10 +61,67 @@ impl AppState {
         {
             return None;
         }
+        if args.trim().is_empty()
+            && matches!(
+                name.to_ascii_lowercase().as_str(),
+                "exit"
+                    | "variants"
+                    | "cd"
+                    | "status"
+                    | "sessions"
+                    | "model"
+                    | "agent"
+                    | "help"
+                    | "parent"
+            )
+        {
+            let index = self
+                .commands
+                .iter()
+                .position(|row| row.is_builtin() && row.name.eq_ignore_ascii_case(name))?;
+            return Some(self.select_slash_command(index));
+        }
         match name.to_ascii_lowercase().as_str() {
+            "exit" | "status" | "parent" | "help" => {
+                self.push_notice(NoticeKind::Warning, format!("/{name} takes no arguments."));
+            }
             "find" | "timeline" => {
                 self.composer.clear();
                 self.open_navigation(name.eq_ignore_ascii_case("timeline"), args.trim());
+            }
+            "cd" | "variants" if self.worker_parent.is_some() => self.worker_notice(),
+            "cd" | "variants" if self.busy || self.cancelling => {
+                self.push_notice(NoticeKind::Warning, "Wait for this turn to finish first.")
+            }
+            "cd" => {
+                let path = args.trim();
+                if path.is_empty() || args.chars().any(char::is_control) {
+                    self.push_notice(
+                        NoticeKind::Warning,
+                        "Use /cd path or /cd --reset to return to the workspace root.",
+                    );
+                } else if let Some(session) = self.session_id {
+                    self.overlay = Overlay::None;
+                    return Some(vec![Effect::ChangeDirectory {
+                        session,
+                        path: (path != "--reset").then(|| path.to_owned()),
+                    }]);
+                }
+            }
+            "variants" => {
+                let effort = if args.trim().eq_ignore_ascii_case("default") {
+                    None
+                } else if let Some(effort) = opencode_core::provider::ReasoningEffort::parse(args) {
+                    Some(effort)
+                } else {
+                    self.push_notice(
+                        NoticeKind::Warning,
+                        "Use /variants to see available reasoning efforts.",
+                    );
+                    return Some(Vec::new());
+                };
+                self.overlay = Overlay::None;
+                return Some(vec![Effect::SetVariant(effort)]);
             }
             "rename" => {
                 if self.worker_parent.is_some() {

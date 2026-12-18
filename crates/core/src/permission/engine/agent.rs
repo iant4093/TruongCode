@@ -158,6 +158,43 @@ pub struct AgentPermissionRequester {
 }
 
 impl AgentPermissionRequester {
+    // Share precedence between normal authorization and traversal pruning.
+    fn override_for(&self, action: PermissionAction, target: &str) -> Option<PermissionEffect> {
+        let agent_effect = self.policy.evaluate(action, target)?;
+        // A trusted global agent can override the whole-command default.
+        // Its broad allow or ask must not hide a specifically denied command
+        // elsewhere in a list or substitution, including under --yes.
+        if !self.policy.is_narrowing_only()
+            && action == PermissionAction::Shell
+            && shell::component_denied(
+                &self.engine.state.rules_read(),
+                shell::Policy::Engine,
+                target,
+            )
+        {
+            return Some(PermissionEffect::Deny);
+        }
+        // A custom agent cannot opt a user into sharing older conversations.
+        let history = action == PermissionAction::Read && target.starts_with("history://");
+        let effective = if self.policy.is_narrowing_only() || history {
+            // Project agent: narrowing only. Even if a caller constructed a
+            // project policy that still contained an `allow` (the constructor
+            // strips them), it could never widen the base result.
+            let base_effect = self.engine.evaluate(action, target);
+            match (base_effect, agent_effect) {
+                (PermissionEffect::Deny, _) | (_, PermissionEffect::Deny) => PermissionEffect::Deny,
+                (_, PermissionEffect::Ask) => PermissionEffect::Ask,
+                (PermissionEffect::Ask, PermissionEffect::Allow) => PermissionEffect::Ask,
+                (PermissionEffect::Allow, PermissionEffect::Allow) => PermissionEffect::Allow,
+            }
+        } else {
+            // Global (trusted) agent: the matching agent rule overrides the
+            // base engine result in both directions.
+            agent_effect
+        };
+        Some(effective)
+    }
+
     /// Apply `policy` on top of `engine` (which also owns the prompt queue,
     /// prompt mode, event bus and `AllowAlways` approval hook).
     pub fn new(engine: Arc<PermissionEngine>, policy: AgentPermissionPolicy) -> Self {
@@ -182,45 +219,19 @@ impl fmt::Debug for AgentPermissionRequester {
 
 #[async_trait]
 impl PermissionRequester for AgentPermissionRequester {
+    fn is_explicitly_denied(&self, action: PermissionAction, target: &str) -> bool {
+        match self.override_for(action, target) {
+            Some(effect) => effect == PermissionEffect::Deny,
+            None => self.engine.is_explicitly_denied(action, target),
+        }
+    }
+
     async fn request(
         &self,
         request: PermissionRequest,
     ) -> Result<PermissionDecision, PermissionError> {
-        let Some(agent_effect) = self.policy.evaluate(request.action, &request.target) else {
-            // No agent rule matched: unchanged base engine behavior.
+        let Some(effective) = self.override_for(request.action, &request.target) else {
             return self.engine.request(request).await;
-        };
-        // A trusted global agent can override the whole-command default.
-        // Its broad allow or ask must not hide a specifically denied command
-        // elsewhere in a list or substitution, including under --yes.
-        if !self.policy.is_narrowing_only()
-            && request.action == PermissionAction::Shell
-            && shell::component_denied(
-                &self.engine.state.rules_read(),
-                shell::Policy::Engine,
-                &request.target,
-            )
-        {
-            return Ok(PermissionDecision::Deny);
-        }
-        // A custom agent cannot opt a user into sharing older conversations.
-        let history =
-            request.action == PermissionAction::Read && request.target.starts_with("history://");
-        let effective = if self.policy.is_narrowing_only() || history {
-            // Project agent: narrowing only. Even if a caller constructed a
-            // project policy that still contained an `allow` (the constructor
-            // strips them), it could never widen the base result.
-            let base_effect = self.engine.evaluate(request.action, &request.target);
-            match (base_effect, agent_effect) {
-                (PermissionEffect::Deny, _) | (_, PermissionEffect::Deny) => PermissionEffect::Deny,
-                (_, PermissionEffect::Ask) => PermissionEffect::Ask,
-                (PermissionEffect::Ask, PermissionEffect::Allow) => PermissionEffect::Ask,
-                (PermissionEffect::Allow, PermissionEffect::Allow) => PermissionEffect::Allow,
-            }
-        } else {
-            // Global (trusted) agent: the matching agent rule overrides the
-            // base engine result in both directions.
-            agent_effect
         };
         match effective {
             PermissionEffect::Allow => Ok(PermissionDecision::Allow),

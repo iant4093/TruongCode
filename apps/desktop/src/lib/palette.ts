@@ -53,6 +53,10 @@ export type PaletteCommandId =
   | 'compact'
   | 'open-model'
   | 'cycle-variant'
+  | 'go-back'
+  | 'go-forward'
+  | 'manage-mcp'
+  | 'manage-providers'
   | 'focus-composer';
 
 export interface PaletteCommand {
@@ -76,6 +80,9 @@ export interface PaletteCommandInput {
   /** True when the workspace has an active session to act on. */
   hasSession: boolean;
   canNavigateMessages?: boolean;
+  canGoBack?: boolean;
+  canGoForward?: boolean;
+  settingsLocked?: boolean;
   /** True while a turn is running. */
   busy: boolean;
   inspectorOpen: boolean;
@@ -352,6 +359,42 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
       description: 'Jump to prompt',
       keywords: ['prompt', 'input', 'type', 'write', 'ask'],
       shortcut: hints.focusComposer,
+    },
+    {
+      id: 'go-back',
+      label: 'Go back',
+      description: 'Return to the previously visited page',
+      keywords: ['history'],
+      shortcut: hints.goBack,
+      disabled: !input.canGoBack,
+      disabledReason: !input.canGoBack ? 'No earlier page available' : undefined,
+    },
+    {
+      id: 'go-forward',
+      label: 'Go forward',
+      description: 'Revisit the next page in history',
+      keywords: ['navigation'],
+      shortcut: hints.goForward,
+      disabled: !input.canGoForward,
+      disabledReason: !input.canGoForward ? 'No later page available' : undefined,
+    },
+    {
+      id: 'manage-mcp',
+      label: 'Manage MCP servers',
+      description: 'Connect, inspect or disable tool servers',
+      keywords: ['integrations'],
+      shortcut: hints.manageMcp,
+      disabled: input.settingsLocked,
+      disabledReason: input.settingsLocked ? 'Another action is in progress' : undefined,
+    },
+    {
+      id: 'manage-providers',
+      label: 'Manage providers',
+      description: 'Connect a provider or update credentials',
+      keywords: ['api key'],
+      shortcut: hints.manageProviders,
+      disabled: input.settingsLocked,
+      disabledReason: input.settingsLocked ? 'Another action is in progress' : undefined,
     },
   ];
   return commands;

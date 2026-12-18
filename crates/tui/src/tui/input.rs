@@ -518,7 +518,7 @@ impl AppState {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let cancel =
             key.code == KeyCode::Esc || (ctrl && matches!(key.code, KeyCode::Char('c' | 'C')));
-        if self.user_shell == UserShell::Running {
+        if self.user_shell.running() {
             if cancel {
                 return self.interrupt(now);
             }
@@ -803,7 +803,20 @@ impl AppState {
                 Vec::new()
             }
             Overlay::Sessions { .. } => self.handle_sessions_overlay_key(key),
-            Overlay::Model { .. } | Overlay::Agent { .. } => {
+            Overlay::ConfirmExit => {
+                if !ctrl && !alt {
+                    match key.code {
+                        KeyCode::Char('y' | 'Y') if !self.busy && !self.cancelling => {
+                            self.overlay = Overlay::None;
+                            return vec![Effect::Quit];
+                        }
+                        KeyCode::Char('n' | 'N') | KeyCode::Esc => self.overlay = Overlay::None,
+                        _ => {}
+                    }
+                }
+                Vec::new()
+            }
+            Overlay::Model { .. } | Overlay::Agent { .. } | Overlay::Variants { .. } => {
                 if ctrl || alt {
                     return Vec::new();
                 }

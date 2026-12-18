@@ -23,6 +23,7 @@ use opencode_core::message::{Message, MessagePart, Role, TokenUsage, ToolResultI
 use opencode_core::mode::AgentMode;
 use opencode_core::model::ModelSpec;
 use opencode_core::permission::{PermissionDecision, PermissionRequest};
+use opencode_core::provider::ReasoningEffort;
 use opencode_core::todo::TodoItem;
 use opencode_integrations::config::{expand_command_template, parse_command_draft};
 use opencode_integrations::env_secrets::{EnvSecretScope, MAX_ENV_SECRET_VALUE_BYTES};
@@ -129,7 +130,15 @@ pub enum Effect {
     SetAgent(Option<String>),
     /// Call `runner.cancel()` for the active turn.
     CancelTurn,
-    /// Leave the TUI (idle double-tap Esc / Ctrl+C).
+    /// Change the directory for the current session only.
+    ChangeDirectory { session: Uuid, path: Option<String> },
+    /// Query the active runner rather than the default catalog model.
+    OpenVariants,
+    /// Set an in-memory reasoning preference for this chat.
+    SetVariant(Option<ReasoningEffort>),
+    /// Show local session information.
+    ShowStatus,
+    /// Leave the TUI (idle double-tap Esc / Ctrl+C or confirmed /exit).
     Quit,
     /// Apply a mode switch (`runner.set_mode` also persists it).
     SetMode(AgentMode),
@@ -979,6 +988,14 @@ pub enum Overlay {
         /// Selected index into the primary-agent rows.
         selected: usize,
     },
+    /// Active runner reasoning options. None selects the provider default.
+    Variants {
+        model: String,
+        choices: Vec<Option<ReasoningEffort>>,
+        selected: usize,
+    },
+    /// Explicit confirmation before /exit closes the host.
+    ConfirmExit,
     /// Search the displayed conversation, newest first.
     Navigation {
         /// Restrict results to submitted prompts.
@@ -1013,6 +1030,8 @@ impl Overlay {
             Overlay::Model { .. }
                 | Overlay::Sessions { .. }
                 | Overlay::Agent { .. }
+                | Overlay::Variants { .. }
+                | Overlay::ConfirmExit
                 | Overlay::Navigation { .. }
                 | Overlay::Help
         )
@@ -1026,6 +1045,13 @@ pub(crate) enum UserShell {
     Off,
     Editing,
     Running,
+    ChangingDirectory,
+}
+
+impl UserShell {
+    pub(super) fn running(self) -> bool {
+        matches!(self, Self::Running | Self::ChangingDirectory)
+    }
 }
 
 /// Complete TUI state (transcript, composer, overlays, modal, status).
@@ -3030,7 +3056,10 @@ impl AppState {
             } => {
                 *selected = wrap_index(*selected, matches.len(), delta);
             }
-            Overlay::Help | Overlay::None => {}
+            Overlay::Variants {
+                choices, selected, ..
+            } => *selected = wrap_index(*selected, choices.len(), delta),
+            Overlay::Help | Overlay::None | Overlay::ConfirmExit => {}
         }
     }
 
@@ -3099,7 +3128,18 @@ impl AppState {
                 }
                 Vec::new()
             }
-            Overlay::Help | Overlay::None => Vec::new(),
+            Overlay::Variants {
+                choices, selected, ..
+            } => {
+                self.overlay = Overlay::None;
+                choices
+                    .get(selected)
+                    .copied()
+                    .map(Effect::SetVariant)
+                    .into_iter()
+                    .collect()
+            }
+            Overlay::Help | Overlay::None | Overlay::ConfirmExit => Vec::new(),
         }
     }
 
@@ -3119,6 +3159,8 @@ impl AppState {
                         | BuiltinCommand::Find
                         | BuiltinCommand::Parent
                         | BuiltinCommand::Help
+                        | BuiltinCommand::Exit
+                        | BuiltinCommand::Status
                 )
             )
         {
@@ -3143,7 +3185,23 @@ impl AppState {
                         self.open_help();
                         Vec::new()
                     }
-                    BuiltinCommand::Rename | BuiltinCommand::Attach | BuiltinCommand::Detach => {
+                    BuiltinCommand::Status => vec![Effect::ShowStatus],
+                    BuiltinCommand::Variants => vec![Effect::OpenVariants],
+                    BuiltinCommand::Exit => {
+                        if self.busy || self.cancelling {
+                            self.push_notice(
+                                NoticeKind::Warning,
+                                "Wait for the turn to finish or cancel it before exiting.",
+                            );
+                        } else {
+                            self.overlay = Overlay::ConfirmExit;
+                        }
+                        Vec::new()
+                    }
+                    BuiltinCommand::Cd
+                    | BuiltinCommand::Rename
+                    | BuiltinCommand::Attach
+                    | BuiltinCommand::Detach => {
                         self.composer.set_text(&format!("/{} ", builtin.name()));
                         Vec::new()
                     }
@@ -3247,11 +3305,8 @@ impl AppState {
             return None;
         }
         let query: String = prefix[1..].iter().collect();
-        let matches = if query.eq_ignore_ascii_case("new") && self.new_is_alias() {
-            filter_slash_commands(&self.commands, "clear")
-        } else {
-            filter_slash_commands(&self.commands, &query)
-        };
+        let lookup = self.local_alias(&query).unwrap_or(&query);
+        let matches = filter_slash_commands(&self.commands, lookup);
         Some((query, matches))
     }
 

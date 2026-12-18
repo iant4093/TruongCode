@@ -15,6 +15,22 @@ use opencode_core::image::{encode_base64, image_mime_for_bytes, sanitize_image_n
 
 use super::CliError;
 
+/// Recognized media must always take the strict binary validation path.
+pub(super) fn media_type(path: &Path) -> Option<&'static str> {
+    let extension = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    Some(match extension.to_ascii_lowercase().as_str() {
+        "pdf" => PDF_MEDIA_TYPE,
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        _ => return None,
+    })
+}
+
 pub(super) fn load(paths: &[PathBuf]) -> Result<Vec<UserAttachment>, CliError> {
     if paths.len() > MAX_MESSAGE_ATTACHMENTS {
         return Err(too_many());
@@ -72,18 +88,8 @@ impl PendingFiles {
         }
         let invalid =
             |message: &str| CliError::Message(format!("cannot attach {path:?}: {message}"));
-        let extension = path
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or_default();
-        let mime = match extension.to_ascii_lowercase().as_str() {
-            "pdf" => PDF_MEDIA_TYPE,
-            "png" => "image/png",
-            "jpg" | "jpeg" => "image/jpeg",
-            "webp" => "image/webp",
-            "gif" => "image/gif",
-            _ => return Err(invalid("expected a PNG, JPEG, WebP, GIF or PDF file")),
-        };
+        let mime = media_type(path)
+            .ok_or_else(|| invalid("expected a PNG, JPEG, WebP, GIF or PDF file"))?;
         let limit = if mime == PDF_MEDIA_TYPE {
             MAX_DOCUMENT_BYTES
         } else {
@@ -135,7 +141,15 @@ pub(super) fn read_bounded(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
     if !selected.is_file() {
         return Err(io::Error::other("expected a regular file"));
     }
-    let file = File::open(path)?;
+    let mut options = File::options();
+    options.read(true);
+    // A FIFO swapped in after the metadata check must not block the client.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let file = options.open(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(io::Error::other("expected a regular file"));

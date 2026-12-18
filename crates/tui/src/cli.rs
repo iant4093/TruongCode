@@ -252,7 +252,8 @@ pub struct RunArgs {
     /// contents after the prompt and stdin. Session history stores this text.
     #[arg(long = "context-file", value_name = "PATH")]
     pub context_files: Vec<PathBuf>,
-    /// Attach a local PNG, JPEG, WebP, GIF or PDF. Repeat in the desired order.
+    /// Attach UTF-8 text, PNG, JPEG, WebP, GIF or PDF files. May be repeated.
+    /// Text shares the --context-file budget and precedes media.
     ///
     /// Files are sent to the provider and stored in session history. Up to 8
     /// files (20 MiB total), including up to 4 images (8 MiB each, 16 MiB
@@ -828,6 +829,15 @@ async fn run_command(mut args: RunArgs) -> Result<i32, CliError> {
                 .map_err(|error| CliError::Message(format!("invalid --title: {error}")))?,
         );
     }
+    let explicit_text_count = args.context_files.len();
+    args.files.retain(|path| {
+        if attachments::media_type(path).is_some() {
+            true
+        } else {
+            args.context_files.push(path.clone());
+            false
+        }
+    });
     if args.stdin || !args.context_files.is_empty() {
         let mut text = (!args.prompt.is_empty()).then(|| args.prompt.join(" "));
         if args.stdin {
@@ -837,6 +847,7 @@ async fn run_command(mut args: RunArgs) -> Result<i32, CliError> {
             text = Some(context::append(
                 text,
                 &args.context_files,
+                explicit_text_count,
                 args.files.len(),
             )?);
         }

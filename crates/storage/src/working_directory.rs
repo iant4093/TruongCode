@@ -13,6 +13,18 @@ const SCHEMA: &str = "
         workspace TEXT NOT NULL,
         directory TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS session_manual_cwd (
+        session_id TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        workspace TEXT NOT NULL,
+        directory TEXT NOT NULL
+    );
+    CREATE TRIGGER IF NOT EXISTS forget_manual_cwd_on_move
+    AFTER UPDATE OF workspace_path ON sessions
+    WHEN NEW.workspace_path != OLD.workspace_path
+    BEGIN DELETE FROM session_manual_cwd WHERE session_id = OLD.id; END;
+    CREATE TRIGGER IF NOT EXISTS forget_manual_cwd_on_tool
+    AFTER INSERT ON session_cwd
+    BEGIN DELETE FROM session_manual_cwd WHERE session_id = NEW.session_id; END;
     CREATE INDEX IF NOT EXISTS idx_session_cwd_session ON session_cwd(session_id);
     CREATE TRIGGER IF NOT EXISTS forget_moved_cwd
     AFTER UPDATE OF workspace_path ON sessions
@@ -86,9 +98,6 @@ pub(crate) fn copy_directories(
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    if entries.is_empty() {
-        return Ok(());
-    }
     let mut insert = db.prepare(
         "INSERT INTO session_cwd(session_id,caller,workspace,directory)
          SELECT s.id,m.id,s.workspace_path,?4 FROM sessions s JOIN messages m ON m.session_id=s.id
@@ -109,6 +118,17 @@ pub(crate) fn copy_directories(
             }
         }
     }
+    // A manual override belongs to the current session, not a message.
+    // Only a complete copy inherits it. Earlier prefixes retain their own
+    // assistant directory history. The insert must follow the tool rows.
+    db.execute(
+        "INSERT INTO session_manual_cwd(session_id,workspace,directory)
+         SELECT t.id,c.workspace,c.directory FROM session_manual_cwd c
+         JOIN sessions s ON c.session_id=s.id AND c.workspace=s.workspace_path
+         JOIN sessions t ON t.id=?1 AND t.workspace_path=c.workspace AND t.parent_id IS NULL
+         WHERE c.session_id=?2 AND (SELECT COUNT(*) FROM messages WHERE session_id=s.id)=?3",
+        params![target, source.to_string(), remapped.len() as i64],
+    )?;
     Ok(())
 }
 
@@ -157,6 +177,16 @@ impl SqliteRepository {
         if db.is_readonly(rusqlite::MAIN_DB)? && !db.table_exists(None, "session_cwd")? {
             return Ok(None);
         }
+        if !db.is_readonly(rusqlite::MAIN_DB)? || db.table_exists(None, "session_manual_cwd")? {
+            if let Some(manual) = db.query_row(
+                "SELECT c.directory FROM session_manual_cwd c JOIN sessions s ON c.session_id=s.id
+                 WHERE c.session_id=?1 AND c.workspace=?2 AND s.workspace_path=c.workspace AND s.parent_id IS NULL",
+                params![session.to_string(), workspace],
+                |row| row.get(0),
+            ).optional()? {
+                return Ok(Some(manual));
+            }
+        }
         // Start with this session's small set of directory changes. Otherwise
         // SQLite can walk the entire transcript backwards on every step when
         // no cd was ever issued.
@@ -170,6 +200,23 @@ impl SqliteRepository {
                 |row| row.get(0),
             )
             .optional()?)
+    }
+
+    /// Set a user-selected, already permission-checked directory without
+    /// fabricating a model turn. The next successful agent cd supersedes it.
+    pub fn set_manual_directory(
+        &self,
+        session: Uuid,
+        workspace: &str,
+        directory: &str,
+    ) -> Result<bool, StorageError> {
+        let db = self.lock()?;
+        Ok(db.execute(
+            "INSERT INTO session_manual_cwd(session_id,workspace,directory)
+             SELECT id,workspace_path,?3 FROM sessions WHERE id=?1 AND workspace_path=?2 AND parent_id IS NULL
+             ON CONFLICT(session_id) DO UPDATE SET directory=excluded.directory,workspace=excluded.workspace",
+            params![session.to_string(), workspace, directory],
+        )? == 1)
     }
 
     /// Bind a change to its invoking assistant in the same workspace. Return
@@ -344,6 +391,32 @@ mod tests {
         repo.move_session_to_workspace(full.session.id, "/work")
             .unwrap();
         assert_directory(&repo, full.session.id, None);
+    }
+
+    #[test]
+    fn manual_navigation_is_local_and_inherited_only_by_complete_copies() {
+        let repo = SqliteRepository::open_in_memory().unwrap();
+        let target = NewSession::new("/work", "test");
+        let id = repo.create_session(&target).unwrap().id;
+        assert!(!repo.set_manual_directory(id, "/other", "bad").unwrap());
+        assert!(repo.set_manual_directory(id, "/work", "first").unwrap());
+        assert!(repo.load_messages(id).unwrap().is_empty());
+        assert_directory(&repo, id, Some("first"));
+        let first = navigate(&repo, id, "lib");
+        assert_directory(&repo, id, Some("lib"));
+        navigate(&repo, id, "second");
+        assert!(repo.set_manual_directory(id, "/work", "last").unwrap());
+        let source = repo.get_session(id).unwrap().unwrap();
+        let full = repo
+            .fork_session_for_run(&source, target, None, None)
+            .unwrap();
+        let prefix = repo.fork_session_from_message(id, first, "prefix").unwrap();
+        assert_directory(&repo, full.session.id, Some("last"));
+        assert_directory(&repo, prefix.session.id, Some("lib"));
+        repo.move_session_to_workspace(id, "/else").unwrap();
+        repo.move_session_to_workspace(id, "/work").unwrap();
+        assert_directory(&repo, id, None);
+        assert_directory(&repo, full.session.id, Some("last"));
     }
 
     #[test]

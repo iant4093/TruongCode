@@ -137,7 +137,9 @@ impl Tool for GrepTool {
         };
 
         let page = args.options.page(MAX_GREP_MATCHES)?;
-        search::run(ctx, PermissionAction::Grep, args.path, move |root, ctx| {
+        let action = PermissionAction::Grep;
+        search::run(ctx, action, args.path, move |guarded, ctx, filter| {
+            let root = guarded.logical.clone();
             let root_display = display_path(&root, &ctx.working_dir);
             let metadata = std::fs::metadata(&root).map_err(|error| match error.kind() {
                 std::io::ErrorKind::NotFound => {
@@ -151,7 +153,7 @@ impl Tool for GrepTool {
             let files = if metadata.is_file() {
                 vec![root.clone()]
             } else if metadata.is_dir() {
-                let walker = args.options.walker(&root).build();
+                let walker = args.options.walker(&guarded, filter.clone()).build();
                 let mut files: Vec<PathBuf> = walker
                     .flatten()
                     .take_while(|_| !ctx.cancel.is_cancelled())
@@ -195,7 +197,7 @@ impl Tool for GrepTool {
                 // introduced after the walk. Never open a substituted FIFO.
                 let Some(input) = file.to_str() else { continue };
                 let guarded = guard_workspace_path(&ctx, input)?;
-                if !guarded.canonical.is_file() {
+                if filter.blocked(&guarded) || !guarded.canonical.is_file() {
                     continue;
                 }
                 let mut collector = MatchCollector {

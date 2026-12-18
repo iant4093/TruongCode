@@ -597,6 +597,10 @@ impl PermissionEngine {
 
 #[async_trait]
 impl PermissionRequester for PermissionEngine {
+    fn is_explicitly_denied(&self, action: PermissionAction, target: &str) -> bool {
+        self.evaluate(action, target) == PermissionEffect::Deny
+    }
+
     async fn request(
         &self,
         request: PermissionRequest,

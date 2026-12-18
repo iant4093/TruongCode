@@ -252,11 +252,12 @@ impl Tool for ReadTool {
         // request: a workspace symlink that points outside is a containment
         // failure, not something a permission prompt can authorize.
         let guarded = guard_workspace_path(ctx, &args.path)?;
-        let resolved = guarded.logical;
-        let read_path = guarded.canonical;
-        let target = normalize_path(&resolved);
-        ctx.check_permission(PermissionAction::Read, target.clone())
+        guarded
+            .check_permission(ctx, PermissionAction::Read)
             .await?;
+        let resolved = guarded.logical.clone();
+        let read_path = guarded.canonical.clone();
+        let target = normalize_path(&resolved);
 
         if ctx.cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
@@ -279,7 +280,7 @@ impl Tool for ReadTool {
                 if pages.is_some() {
                     return Err(pdf_only());
                 }
-                return page::directory(&read_path, &target, offset, limit, &ctx.cancel).await;
+                return page::directory(&guarded, &target, offset, limit, ctx).await;
             }
             if !kind.is_file() {
                 return Err(ToolError::InvalidInput(format!(

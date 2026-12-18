@@ -91,80 +91,101 @@ impl Tool for ChangeDirectory {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        if !args.is_object() {
-            return Err(ToolError::InvalidArguments(
-                "Expected an object containing path".into(),
-            ));
-        }
-        let args: Args =
-            serde_json::from_value(args).map_err(|e| ToolError::InvalidArguments(e.to_string()))?;
-        let input = match &args.path {
-            Value::Null => ctx.workspace_root.to_str().ok_or_else(unavailable)?,
-            Value::String(path) if !path.trim().is_empty() && !path.contains(char::is_control) => {
-                path
-            }
-            _ => {
-                return Err(ToolError::InvalidArguments(
-                    "path must be a non-empty directory string or null".into(),
-                ))
-            }
-        };
-        let guarded = guard_workspace_path(ctx, input)?;
-        let target = super::strip_verbatim_prefix(guarded.canonical);
-        let workspace = normalize_path(&ctx.workspace_root);
-        let relative = target
-            .strip_prefix(&ctx.workspace_root)
-            .map_err(|_| unavailable())?;
-        let relative = if relative.as_os_str().is_empty() {
-            ".".to_owned()
-        } else {
-            let raw = relative.to_str().ok_or_else(unavailable)?;
-            if raw.contains(char::is_control) || (cfg!(unix) && raw.contains('\\')) {
-                return Err(unavailable());
-            }
-            normalize_path(relative)
-        };
-        let destination = normalize_path(&target);
-        let logical = normalize_path(&guarded.logical);
-        ctx.check_permission(PermissionAction::Read, logical.clone())
-            .await?;
-        if destination != logical {
-            ctx.check_permission(PermissionAction::Read, destination.clone())
-                .await?;
-        }
-        if !target.is_dir() {
-            return Err(ToolError::InvalidInput(
-                "cd requires an existing directory.".into(),
-            ));
-        }
-        let mut output = ToolOutput::text(format!(
-            "Working directory from the next step: {destination}"
+        change_directory(&self.0, args, ctx, false).await
+    }
+}
+
+/// Local TUI navigation uses the same path guard, approval, and final
+/// revalidation. It doesn't read instruction files or fabricate a chat turn.
+pub(crate) async fn manual(
+    repo: &SqliteRepository,
+    path: Option<String>,
+    ctx: &ToolContext,
+) -> Result<ToolOutput, ToolError> {
+    change_directory(repo, json!({"path":path}), ctx, true).await
+}
+
+async fn change_directory(
+    repo: &SqliteRepository,
+    args: Value,
+    ctx: &ToolContext,
+    manual: bool,
+) -> Result<ToolOutput, ToolError> {
+    if !args.is_object() {
+        return Err(ToolError::InvalidArguments(
+            "Expected an object containing path".into(),
         ));
-        // The current directory may have gone away. Start from the known
-        // workspace boundary so absolute recovery still includes guidance.
+    }
+    let args: Args =
+        serde_json::from_value(args).map_err(|e| ToolError::InvalidArguments(e.to_string()))?;
+    let input = match &args.path {
+        Value::Null => ctx.workspace_root.to_str().ok_or_else(unavailable)?,
+        Value::String(path) if !path.trim().is_empty() && !path.contains(char::is_control) => path,
+        _ => {
+            return Err(ToolError::InvalidArguments(
+                "path must be a non-empty directory string or null".into(),
+            ))
+        }
+    };
+    let guarded = guard_workspace_path(ctx, input)?;
+    let target = super::strip_verbatim_prefix(guarded.canonical.clone());
+    let workspace = normalize_path(&ctx.workspace_root);
+    let relative = target
+        .strip_prefix(&ctx.workspace_root)
+        .map_err(|_| unavailable())?;
+    let relative = if relative.as_os_str().is_empty() {
+        ".".to_owned()
+    } else {
+        let raw = relative.to_str().ok_or_else(unavailable)?;
+        if raw.contains(char::is_control) || (cfg!(unix) && raw.contains('\\')) {
+            return Err(unavailable());
+        }
+        normalize_path(relative)
+    };
+    let destination = normalize_path(&target);
+    let logical = normalize_path(&guarded.logical);
+    guarded
+        .check_permission(ctx, PermissionAction::Read)
+        .await?;
+    if destination != logical {
+        ctx.check_permission(PermissionAction::Read, destination.clone())
+            .await?;
+    }
+    if !target.is_dir() {
+        return Err(ToolError::InvalidInput(
+            "cd requires an existing directory.".into(),
+        ));
+    }
+    let mut output = ToolOutput::text(format!(
+        "Working directory from the next step: {destination}"
+    ));
+    // The current directory may have gone away. Start from the known
+    // workspace boundary so absolute recovery still includes guidance.
+    if !manual {
         let mut root_ctx = ctx.clone();
         root_ctx.working_dir = ctx.workspace_root.clone();
         output.metadata = json!({"path":destination,"total_entries":0});
         instructions::attach(&root_ctx, &mut output, |_| true).await?;
-        output.metadata = json!({"cwd":destination});
-        if ctx.cancel.is_cancelled() {
-            return Err(ToolError::Cancelled);
-        }
-        // Recheck the granted path after all permission prompts.
-        if super::strip_verbatim_prefix(guard_workspace_path(ctx, input)?.canonical) != target
-            || !target.is_dir()
-        {
-            return Err(unavailable());
-        }
-        if !self
-            .0
-            .set_session_directory(ctx.session_id, ctx.message_id, &workspace, &relative)
-            .map_err(|_| ToolError::Other("Could not save session directory.".into()))?
-        {
-            return Err(ToolError::InvalidInput(
-                "Only one cd per current session step is allowed.".into(),
-            ));
-        }
-        Ok(output)
     }
+    output.metadata = json!({"cwd":destination});
+    if ctx.cancel.is_cancelled() {
+        return Err(ToolError::Cancelled);
+    }
+    // Recheck the granted path after all permission prompts.
+    if super::strip_verbatim_prefix(guard_workspace_path(ctx, input)?.canonical) != target
+        || !target.is_dir()
+    {
+        return Err(unavailable());
+    }
+    let saved = if manual {
+        repo.set_manual_directory(ctx.session_id, &workspace, &relative)
+    } else {
+        repo.set_session_directory(ctx.session_id, ctx.message_id, &workspace, &relative)
+    };
+    if !saved.map_err(|_| ToolError::Other("Could not save session directory.".into()))? {
+        return Err(ToolError::InvalidInput(
+            "Only one cd per current session step is allowed.".into(),
+        ));
+    }
+    Ok(output)
 }

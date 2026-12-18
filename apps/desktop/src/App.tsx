@@ -14,6 +14,8 @@ import {
   AlertTriangle,
   AppWindow,
   ArrowDown,
+  ArrowLeft,
+  ArrowRight,
   CheckCircle2,
   ChevronsUpDown,
   CircleAlert,
@@ -198,6 +200,7 @@ import { DeleteSessionModal } from './components/DeleteSessionModal';
 import { FileViewer } from './components/FileViewer';
 import { FilesPanel } from './components/FilesPanel';
 import { FindBar } from './components/FindBar';
+import { McpPicker } from './components/McpPicker';
 import { MessageNav } from './components/MessageNav';
 import { adjacentPrompt, promptRows, scrollToPrompt, type PromptCursor } from './lib/messageNav';
 import { HomeView } from './components/HomeView';
@@ -318,6 +321,16 @@ import {
 } from './lib/sidebarProjects';
 import { adjacentSessionId, fallbackSessionId, sessionSubtreeIds, sessionTitle } from './lib/sessions';
 import { buildSessionLinkIndex, selectMentionSessions } from './lib/sessionMentions';
+import {
+  destination,
+  initialNavigation,
+  pruneNavigation,
+  traverse,
+  visit,
+  type Direction,
+  type NavigationHistory,
+  type Place,
+} from './lib/navigationHistory';
 import { paletteCommands, type PaletteCommandId } from './lib/palette';
 import {
   applyQuestionResolved,
@@ -846,6 +859,9 @@ interface AppState {
   showJump: boolean;
   /** T22 closed-tab stack (in-memory; newest last) for ⇧⌘T reopen. */
   closedTabs: OpenTab[];
+  navigation: NavigationHistory;
+  navigating: boolean;
+  mcpPickerOpen: boolean;
   messageNavSession: string | null;
   messageNavAnnouncement: { sessionId: string; turnId?: string; text: string } | null;
   /** T17 in-session find (⌘F): query, active match, total + overlay rectangles. */
@@ -1144,6 +1160,9 @@ function initialAppState(): AppState {
     followLatest: true,
     showJump: false,
     closedTabs: [],
+    navigation: initialNavigation,
+    navigating: false,
+    mcpPickerOpen: false,
     messageNavSession: null,
     messageNavAnnouncement: null,
     findOpen: false,
@@ -3337,6 +3356,7 @@ export function App() {
     settingsSeqRef.current += 1;
     try {
       const overview = await setMcpServerEnabled(name, enabled);
+      void refreshComposerMenu(true);
       update((s) => ({
         ...s,
         settingsOverview: overview,
@@ -3794,6 +3814,7 @@ export function App() {
   function handleWindowFocus() {
     const cur = ref.current;
     const modalOpenNow =
+      cur.mcpPickerOpen ||
       cur.messageNavSession !== null ||
       currentPermission(cur.board.permissions) !== null ||
       cur.workspaceOpen ||
@@ -6560,7 +6581,11 @@ export function App() {
       // active tab to the fallback/new thread.
       const prefsNow = ref.current.preferences;
       const nextTabs = excludeSessionTabs(prefsNow.openTabs, removedIds);
-      update((s) => ({ ...s, closedTabs: excludeSessionTabs(s.closedTabs, removedIds) }));
+      update((s) => ({
+        ...s,
+        closedTabs: excludeSessionTabs(s.closedTabs, removedIds),
+        navigation: pruneNavigation(s.navigation, s.preferences.openTabs, s.board.workspacePath, removedIds),
+      }));
       if (nextTabs.length !== prefsNow.openTabs.length) {
         const activeTab = prefsNow.openTabs.find((tab) => tab.id === prefsNow.activeTabId);
         updatePreferences({
@@ -7099,6 +7124,9 @@ export function App() {
         ...s,
         pendingSessionId: null,
         closedTabs: missing ? excludeSessionTabs(s.closedTabs, new Set([sessionId])) : s.closedTabs,
+        navigation: missing
+          ? pruneNavigation(s.navigation, s.preferences.openTabs, s.board.workspacePath, new Set([sessionId]))
+          : s.navigation,
       }));
       if (isTransientSwitchError(message)) {
         // T64: only a concurrent lifecycle/display switch is refused this
@@ -7397,6 +7425,7 @@ export function App() {
    *  neighbour or lands on Home. T56: closing the active tab while a turn runs
    *  only changes what is displayed; the turn keeps running in the background. */
   async function closeTabById(tabId: string) {
+    if (ref.current.navigating) return;
     const cur = ref.current;
     if (cur.phase !== 'ready' || cur.setupReconfigure) return;
     const prefs = cur.preferences;
@@ -7434,7 +7463,71 @@ export function App() {
     void refreshHomeOverview(true);
   }
 
+  function navigationLocked(cur: AppState): boolean {
+    return cur.phase !== 'ready' || cur.setupReconfigure || cur.navigating ||
+      cur.pendingSessionId !== null || cur.resyncing || cur.workspaceBusy ||
+      cur.switchingModel || cur.switchingAgent || cur.switchingEffort || cur.enablingEditing ||
+      cur.importing || cur.deleting || cur.moving || cur.workspaceOpen ||
+      currentPermission(cur.board.permissions) !== null || isUpdateInFlight(cur.update.phase);
+  }
+
+  function historyTarget(cur: AppState, direction: Direction): Place | null {
+    if (navigationLocked(cur) || !cur.navigation.current) return null;
+    const target = destination(cur.navigation, direction);
+    if (target?.kind === 'session' &&
+      (cur.pendingDelete?.hiddenIds.includes(target.sessionId) ||
+       !cur.preferences.openTabs.some((t) => t.id === target.tabId && t.sessionId === target.sessionId))) {
+      return null;
+    }
+    if (target?.kind === 'draft' && target.workspace !== cur.board.workspacePath) return null;
+    return target;
+  }
+
+  async function navigateHistory(direction: Direction) {
+    const cur = ref.current;
+    const target = historyTarget(cur, direction);
+    if (!target) return;
+    update((s) => ({ ...s, navigating: true }));
+    try {
+      switch (target.kind) {
+        case 'home':
+          handleOpenHome();
+          break;
+        case 'search':
+          handleOpenSearch();
+          break;
+        case 'settings':
+          openSettingsView(target.tab);
+          break;
+        case 'draft':
+          await enterNewThread();
+          if (ref.current.board.activeSessionId !== null || ref.current.view !== 'workbench') return;
+          break;
+        case 'session': {
+          // Load first. Activating the destination speculatively would change
+          // recency on failure and could evict an unrelated tab at the cap.
+          if (target.sessionId !== cur.board.activeSessionId) {
+            await handleOpenSession(target.sessionId, { fromMention: true });
+          }
+          const after = ref.current;
+          if (after.board.activeSessionId !== target.sessionId) return;
+          const { openTabs, activeTabId } = after.preferences;
+          if (!openTabs.some((t) => t.id === target.tabId && t.sessionId === target.sessionId)) return;
+          const selected = activateTab(openTabs, activeTabId, target.tabId);
+          updatePreferences({ openTabs: selected.tabs, activeTabId: selected.activeTabId });
+          update((s) => ({ ...s, view: 'workbench' }));
+          break;
+        }
+      }
+      update((s) => destination(s.navigation, direction) === target
+        ? { ...s, navigation: traverse(s.navigation, direction) } : s);
+    } finally {
+      update((s) => ({ ...s, navigating: false }));
+    }
+  }
+
   async function reopenClosedTab() {
+    if (ref.current.navigating) return;
     const cur = ref.current;
     if (
       cur.phase !== 'ready' || cur.setupReconfigure || cur.pendingSessionId !== null ||
@@ -7479,6 +7572,7 @@ export function App() {
    *  the existing behavior (new tab id, no backend switch); a background tab is
    *  activated first so its duplicate points at the live session. */
   async function duplicateTabById(tabId: string) {
+    if (ref.current.navigating) return;
     let cur = ref.current;
     if (cur.phase !== 'ready' || cur.setupReconfigure) return;
     const tab = cur.preferences.openTabs.find((entry) => entry.id === tabId);
@@ -7534,12 +7628,14 @@ export function App() {
   }
 
   function closeOtherTabsAction() {
+    if (ref.current.navigating) return;
     const activeTabId = ref.current.preferences.activeTabId;
     if (activeTabId === null) return;
     void closeOtherTabsFor(activeTabId);
   }
 
   function closeAllTabsAction() {
+    if (ref.current.navigating) return;
     const cur = ref.current;
     if (cur.phase !== 'ready' || cur.setupReconfigure) return;
     if (cur.preferences.openTabs.length === 0) return;
@@ -8185,12 +8281,39 @@ export function App() {
     openSettingsView('providers');
   }
 
+  const mcpPickerFocus = useRef<HTMLElement | null>(null);
+
+  function openMcpPicker(anchor: HTMLElement | null) {
+    if (navigationLocked(ref.current)) return;
+    mcpPickerFocus.current = anchor;
+    update((s) => ({ ...s, mcpPickerOpen: true }));
+    void refreshSettingsOverview();
+  }
+
+  function closeMcpPicker(manage = false) {
+    const anchor = mcpPickerFocus.current;
+    mcpPickerFocus.current = null;
+    update((s) => ({ ...s, mcpPickerOpen: false }));
+    if (manage) openSettingsView('mcp');
+    else restoreShellFocus(anchor);
+  }
+
   function runPaletteCommand(id: PaletteCommandId) {
     const cur = ref.current;
     const paletteAnchor = paletteReturnFocusRef.current;
     paletteReturnFocusRef.current = null;
     closePalette(false);
     switch (id) {
+      case 'go-back':
+      case 'go-forward':
+        void navigateHistory(id === 'go-back' ? 'back' : 'forward');
+        return;
+      case 'manage-mcp':
+        openMcpPicker(paletteAnchor);
+        return;
+      case 'manage-providers':
+        openSettingsView('providers');
+        return;
       case 'jump-message':
         openMessageNav(paletteAnchor);
         return;
@@ -9686,6 +9809,13 @@ export function App() {
     const keymap = effectiveKeymap(cur.preferences.keymapOverrides, IS_MAC_PLATFORM);
     const action = resolveKeymapAction(event, keymap, IS_MAC_PLATFORM);
 
+    if (cur.mcpPickerOpen) {
+      if (event.key === 'Escape' || action === 'manageMcp') {
+        event.preventDefault();
+        closeMcpPicker();
+      }
+      return;
+    }
     if (cur.messageNavSession !== null) {
       if (event.key === 'Escape') {
         event.preventDefault();
@@ -10005,6 +10135,22 @@ export function App() {
         // no busyGuard — the terminal stays reachable during a running turn.
         event.preventDefault();
         toggleTerminalPanel();
+        return;
+      }
+      case 'goBack':
+      case 'goForward':
+      case 'manageMcp':
+      case 'manageProviders': {
+        event.preventDefault();
+        if (event.repeat || busyGuard || navigationLocked(cur) ||
+            document.querySelector('[aria-modal="true"]')) return;
+        if (action === 'manageMcp') {
+          openMcpPicker(document.activeElement instanceof HTMLElement ? document.activeElement : null);
+        } else if (action === 'manageProviders') {
+          openSettingsView('providers');
+        } else {
+          void navigateHistory(action === 'goBack' ? 'back' : 'forward');
+        }
         return;
       }
       case 'closeTab': {
@@ -10551,7 +10697,7 @@ export function App() {
     const prefs = cur.preferences;
     const activeSessionId = cur.board.activeSessionId;
     // Reopen restores its own record, including the original duplicate tab ID.
-    if (reopeningTabRef.current?.sessionId === activeSessionId) return;
+    if (cur.navigating || reopeningTabRef.current?.sessionId === activeSessionId) return;
     if (activeSessionId === null) {
       if (prefs.activeTabId !== null) updatePreferences({ activeTabId: null });
       return;
@@ -10569,9 +10715,36 @@ export function App() {
     state.phase,
     state.setupReconfigure,
     state.view,
+    state.navigating,
     state.board.activeSessionId,
     tabPinnedKey,
     tabRunningKey,
+  ]);
+
+  // Observe the confirmed view after tabs synchronize. Optimistic tab
+  // touches, in-flight loads and display refreshes do not create visits.
+  useEffect(() => {
+    update((s) => {
+      if (s.phase !== 'ready' || s.navigating || s.pendingSessionId !== null ||
+          s.setupReconfigure || s.resyncing || s.workspaceBusy) return s;
+      const { activeSessionId, workspacePath } = s.board;
+      const { openTabs, activeTabId } = s.preferences;
+      let place: Place;
+      if (s.view === 'settings') place = { kind: 'settings', tab: s.settingsTab };
+      else if (s.view !== 'workbench') place = { kind: s.view };
+      else if (activeSessionId === null) place = { kind: 'draft', workspace: workspacePath };
+      else {
+        const tab = openTabs.find((t) => t.id === activeTabId && t.sessionId === activeSessionId);
+        if (!tab) return s;
+        place = { kind: 'session', tabId: tab.id, sessionId: activeSessionId };
+      }
+      const navigation = pruneNavigation(visit(s.navigation, place), openTabs, workspacePath);
+      return s.navigation === navigation ? s : { ...s, navigation };
+    });
+  }, [
+    state.phase, state.view, state.settingsTab, state.board.activeSessionId, state.board.workspacePath,
+    state.preferences.activeTabId, state.preferences.openTabs, state.setupReconfigure, state.navigating,
+    state.pendingSessionId, state.resyncing, state.workspaceBusy, update,
   ]);
 
   // T73: archived sessions auto-close their tabs unless the session is the one
@@ -10988,7 +11161,16 @@ export function App() {
       update((s) => ({ ...s, messageNavSession: null }));
     }
   }, [messageNavOpen, state.messageNavSession, update]);
+  const showMcpPicker = state.mcpPickerOpen && state.phase === 'ready' && !state.setupReconfigure &&
+    permissionRequest === null && !state.secretRequests.pending.length && !state.questions.pending.length;
+  useEffect(() => {
+    if (state.mcpPickerOpen && !showMcpPicker) {
+      mcpPickerFocus.current = null;
+      update((s) => ({ ...s, mcpPickerOpen: false }));
+    }
+  }, [showMcpPicker, state.mcpPickerOpen, update]);
   const modalOpen =
+    showMcpPicker ||
     messageNavOpen ||
     permissionRequest !== null ||
     state.workspaceOpen ||
@@ -11097,7 +11279,12 @@ export function App() {
           !pendingDeletedIds.includes(session.id),
       ).length
     : 0;
+  const canGoBack = historyTarget(state, 'back') !== null;
+  const canGoForward = historyTarget(state, 'forward') !== null;
   const paletteCommandList = paletteCommands({
+    canGoBack,
+    canGoForward,
+    settingsLocked: navigationLocked(state),
     hints: shortcuts,
     canNavigateMessages: state.view === 'workbench' && !state.findOpen && turns.some((turn) => turn.request && !turn.steerPending),
     hasSession: board.activeSessionId !== null,
@@ -11748,6 +11935,18 @@ export function App() {
     board.activeSessionId !== null && state.sessionMenu?.sessionId === board.activeSessionId;
   const sessionHeader = (
     <header className="session-panel-header" data-tauri-drag-region>
+      <div className="session-navigation" role="group" aria-label="Navigation history">
+        <button type="button" className="icon-button topbar-action" aria-label="Go back"
+          aria-keyshortcuts={shortcutAriaMap.goBack} title={['Go back', shortcuts.goBack].filter(Boolean).join(' · ')}
+          disabled={!canGoBack} onClick={() => void navigateHistory('back')}>
+          <ArrowLeft size={15} aria-hidden="true" />
+        </button>
+        <button type="button" className="icon-button topbar-action" aria-label="Go forward"
+          aria-keyshortcuts={shortcutAriaMap.goForward} title={['Go forward', shortcuts.goForward].filter(Boolean).join(' · ')}
+          disabled={!canGoForward} onClick={() => void navigateHistory('forward')}>
+          <ArrowRight size={15} aria-hidden="true" />
+        </button>
+      </div>
       <nav className="session-panel-crumb" aria-label="Breadcrumb" data-tauri-drag-region>
         {breadcrumb.project !== null ? (
           <>
@@ -12931,6 +13130,17 @@ export function App() {
         {state.view === 'workbench' && state.messageNavAnnouncement?.sessionId === board.activeSessionId
           ? state.messageNavAnnouncement?.text : null}
       </span>
+      {showMcpPicker && (
+        <McpPicker
+          servers={state.settingsOverview?.mcp_servers ?? []}
+          loading={state.settingsLoading}
+          failed={state.settingsError !== null}
+          locked={board.busy || runningSessionIds.length > 0 || navigationLocked(state)}
+          onToggle={handleSetMcpServerEnabled}
+          onDismiss={() => closeMcpPicker()}
+          onManage={() => closeMcpPicker(true)}
+        />
+      )}
       {messageNavOpen && (
         <MessageNav
           key={state.messageNavSession}

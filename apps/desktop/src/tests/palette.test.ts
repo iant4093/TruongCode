@@ -88,8 +88,12 @@ describe('paletteCommands', () => {
       'open-model',
       'cycle-variant',
       'focus-composer',
+      'go-back',
+      'go-forward',
+      'manage-mcp',
+      'manage-providers',
     ]);
-    expect(commands).toHaveLength(32);
+    expect(commands).toHaveLength(36);
     const byId = Object.fromEntries(commands.map((c) => [c.id, c]));
     expect(byId['new-session']?.label).toBe('New session');
     expect(byId['new-session']?.shortcut).toBe('⌘T');
@@ -475,13 +479,13 @@ describe('paletteResults + keyboard navigation', () => {
 
   it('orders matching commands first, then sessions, and keys entries stably', () => {
     const all = paletteResults(commands, sessions, '');
-    expect(all.commands).toHaveLength(32);
+    expect(all.commands).toHaveLength(36);
     expect(all.sessions).toHaveLength(2);
-    expect(all.entries).toHaveLength(34);
+    expect(all.entries).toHaveLength(38);
     expect(all.entries[0]?.kind).toBe('command');
-    expect(all.entries[32]?.kind).toBe('session');
+    expect(all.entries[36]?.kind).toBe('session');
     expect(paletteEntryKey(all.entries[0] as PaletteEntry)).toBe('command:new-session');
-    expect(paletteEntryKey(all.entries[32] as PaletteEntry)).toBe('session:tc-1');
+    expect(paletteEntryKey(all.entries[36] as PaletteEntry)).toBe('session:tc-1');
 
     const filtered = paletteResults(commands, sessions, 'session');
     expect(filtered.commands.map((c) => c.id)).toEqual([
@@ -553,5 +557,21 @@ describe('paletteResults + keyboard navigation', () => {
     expect(firstSelectableIndex(allDisabled)).toBe(-1);
     expect(movePaletteIndex(allDisabled, -1, 1)).toBe(-1);
     expect(movePaletteIndex(allDisabled, 0, -1)).toBe(-1);
+  });
+});
+
+describe('Desktop navigation palette shortcuts', () => {
+  it('offers history directions independently and targets MCP and providers directly', () => {
+    const byId = Object.fromEntries(paletteCommands(commandInput({
+      canGoBack: true, canGoForward: false,
+    })).map((command) => [command.id, command]));
+    expect(byId['go-back']).toMatchObject({ disabled: false, shortcut: '⌘[' });
+    expect(byId['go-forward']).toMatchObject({ disabled: true, shortcut: '⌘]' });
+    expect(byId['manage-mcp']?.shortcut).toBe('⌘;');
+    expect(byId['manage-providers']?.shortcut).toBe('⇧⌘;');
+    const locked = paletteCommands(commandInput({ settingsLocked: true }));
+    for (const id of ['go-back', 'go-forward', 'manage-mcp', 'manage-providers']) {
+      expect(locked.find((command) => command.id === id)?.disabled).toBe(true);
+    }
   });
 });

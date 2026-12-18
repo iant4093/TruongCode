@@ -65,6 +65,8 @@ use crate::tui::state::{
 use crate::tui::terminal::TuiTerminal;
 use crate::tui::{redo_last_snapshot, undo_last_snapshot, TuiError, TuiOptions, UndoError};
 
+#[path = "local_commands.rs"]
+mod local_commands;
 #[path = "user_shell.rs"]
 mod user_shell;
 
@@ -124,6 +126,7 @@ enum Background {
 /// Event-loop host owning the runtime, the current runner/session and state.
 pub(crate) struct Host {
     runtime: Runtime,
+    variant_base: Option<local_commands::VariantDefaults>,
     options: TuiOptions,
     runner: AgentRunner,
     session_id: Uuid,
@@ -169,7 +172,7 @@ pub(crate) struct Host {
 
 impl Drop for Host {
     fn drop(&mut self) {
-        if self.state.user_shell == UserShell::Running {
+        if self.state.user_shell.running() {
             self.runner.cancel();
         }
         // T101: never leave a `question` tool future waiting if the host is
@@ -408,6 +411,7 @@ impl Host {
             }
         });
         Ok(Self {
+            variant_base: None,
             runtime,
             options,
             runner,
@@ -546,7 +550,7 @@ impl Host {
                     self.execute_effect(effect).await;
                 }
             }
-            Event::Paste(_) if self.state.user_shell == UserShell::Running => {}
+            Event::Paste(_) if self.state.user_shell.running() => {}
             Event::Paste(text)
                 if self.state.user_shell == UserShell::Editing && text.contains(['\n', '\r']) =>
             {
@@ -571,6 +575,9 @@ impl Host {
                 effect,
                 Effect::SendPrompt(_)
                     | Effect::RunShell { .. }
+                    | Effect::ChangeDirectory { .. }
+                    | Effect::OpenVariants
+                    | Effect::SetVariant(_)
                     | Effect::Fork { .. }
                     | Effect::SendCommand(_)
                     | Effect::AttachFile { .. }
@@ -590,6 +597,10 @@ impl Host {
         match effect {
             Effect::SendPrompt(prompt) => self.start_turn(prompt, false),
             Effect::RunShell { session } => self.start_user_shell(session),
+            Effect::ChangeDirectory { session, path } => self.start_directory_change(session, path),
+            Effect::OpenVariants => self.open_variants(),
+            Effect::SetVariant(effort) => self.set_variant(effort),
+            Effect::ShowStatus => self.show_status(),
             Effect::Queue { session } => {
                 if let Some(job) = self
                     .active_job
@@ -944,6 +955,7 @@ impl Host {
         .with_mode(mode);
         match self.runtime.repository.create_session(&new_session) {
             Ok(session) => {
+                self.restore_variant();
                 self.runtime.announce_session(&session);
                 let runner = self.runtime.runner_for(&session);
                 self.runner = runner;
@@ -1057,6 +1069,7 @@ impl Host {
     async fn activate_session(&mut self, session: SessionRecord, messages: &[Message]) {
         self.cancel_active_work();
         self.active_job = None;
+        self.restore_variant();
 
         if session.parent_id.is_some() {
             // Inspect stored messages without changing models, normalizing
@@ -1442,6 +1455,7 @@ impl Host {
         new_runtime
             .attach_request_secret_tool(Arc::clone(&self.secrets), self.secret_store.clone());
         let new_events = new_runtime.events.subscribe();
+        self.variant_base = None;
         let old_runtime = std::mem::replace(&mut self.runtime, new_runtime);
         self.options = options;
         self.events = new_events;
@@ -1569,6 +1583,7 @@ impl Host {
                 return;
             }
         };
+        self.restore_variant();
         let runner = self
             .runtime
             .runner_for_agent(&session, normalized.as_deref());
@@ -5316,6 +5331,147 @@ mod tests {
         submit_draft(&mut host, "/new").await;
         assert_ne!(host.session_id, source);
         assert_eq!(provider.turn_requests().len(), 1);
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn direct_cd_checks_permissions_retains_history_and_recovers_from_a_missing_directory() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_global_config("[permissions]\nread = \"ask\"\n");
+        fixture.write_workspace_file("my dir/test.txt", "ok");
+        let mut host = test_host(&fixture).await;
+        let session = host.session_id;
+        let repo = host.runtime.repository.clone();
+        let root = host.runtime.workspace_key.clone();
+        submit_draft(&mut host, "/cd ../outside").await;
+        assert!(finish_local_command(&mut host)
+            .await
+            .contains("inside this workspace"));
+        submit_draft(&mut host, "/cd my dir").await;
+        answer_read_prompt(&mut host, &format!("{root}/my dir"), 'x').await;
+        host.execute_effect(Effect::CancelTurn).await;
+        assert!(finish_local_command(&mut host).await.contains("cancelled"));
+        assert_eq!(repo.session_directory(session, &root).unwrap(), None);
+        for decision in ['n', 'y'] {
+            submit_draft(&mut host, "/cd my dir").await;
+            answer_read_prompt(&mut host, &format!("{root}/my dir"), decision).await;
+            let notice = finish_local_command(&mut host).await;
+            assert!(
+                notice.contains(if decision == 'n' { "denied" } else { "my dir" }),
+                "{notice}"
+            );
+            assert_eq!(
+                repo.session_directory(session, &root).unwrap().as_deref(),
+                (decision == 'y').then_some("my dir")
+            );
+        }
+        std::fs::remove_dir_all(fixture.workspace.join("my dir")).unwrap();
+        submit_draft(&mut host, "/cd --reset").await;
+        answer_read_prompt(&mut host, &root, 'y').await;
+        assert!(finish_local_command(&mut host)
+            .await
+            .contains("Working directory"));
+        assert_eq!(
+            repo.session_directory(session, &root).unwrap().as_deref(),
+            Some(".")
+        );
+        assert!(repo.load_messages(session).unwrap().is_empty());
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn direct_cd_obeys_custom_primary_tools_and_keeps_the_draft() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_project_agent("limited", "---\nmode: primary\ntools: read\n---\nReview.");
+        let mut host = test_host(&fixture).await;
+        submit_draft(&mut host, "/agent limited").await;
+        assert_eq!(host.active_agent.as_deref(), Some("limited"));
+        submit_draft(&mut host, "/cd --reset").await;
+        assert_eq!(host.state.composer.text(), "/cd --reset");
+        assert!(host.active_job.is_none());
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn terminal_variants_reach_the_active_provider_and_default_resets_per_chat() {
+        use opencode_core::provider::ReasoningEffort;
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let catalog = fixture.paths.model_catalog.as_ref().unwrap();
+        let body = std::fs::read_to_string(catalog).unwrap().replace(
+            "max_output = 16384",
+            "max_output = 16384\nsupports_thinking = true",
+        );
+        std::fs::write(catalog, body).unwrap();
+        fixture.write_global_config("reasoning_effort = \"low\"\n");
+        let mut host = test_host(&fixture).await;
+        assert_eq!(
+            host.runner.config().reasoning_effort,
+            Some(ReasoningEffort::Low)
+        );
+        submit_draft(&mut host, "/variants").await;
+        assert!(matches!(
+            host.state.overlay,
+            Overlay::Variants { selected: 1, .. }
+        ));
+        assert!(rendered_screen(&host.state).contains("Reasoning effort"));
+        host_key_plain(&mut host, KeyCode::Down).await;
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert_eq!(
+            host.runner.config().reasoning_effort,
+            Some(ReasoningEffort::Medium)
+        );
+        submit_draft(&mut host, "compute this").await;
+        next_turn(&mut host).await;
+        assert_eq!(
+            request_json(&provider.turn_requests()[0])["thinking"]["budget_tokens"],
+            4096
+        );
+        submit_draft(&mut host, "/effort default").await;
+        assert_eq!(host.runner.config().reasoning_effort, None);
+        submit_draft(&mut host, "/usage").await;
+        assert!(rendered_screen(&host.state).contains("Session usage"));
+        submit_draft(&mut host, "/new").await;
+        assert_eq!(
+            host.runner.config().reasoning_effort,
+            Some(ReasoningEffort::Low)
+        );
+        assert_eq!(provider.turn_requests().len(), 1);
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn local_command_aliases_preserve_custom_names_and_require_explicit_quit_confirmation() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_command("q", "---\ndescription: shortcut\n---\nCustom query");
+        let mut host = test_host(&fixture).await;
+        for command in ["/resume", "/continue", "/models", "/agents"] {
+            submit_draft(&mut host, command).await;
+            match command {
+                "/models" => assert!(matches!(host.state.overlay, Overlay::Model { .. })),
+                "/agents" => assert!(matches!(host.state.overlay, Overlay::Agent { .. })),
+                _ => assert!(matches!(host.state.overlay, Overlay::Sessions { .. })),
+            }
+            host_key_plain(&mut host, KeyCode::Esc).await;
+        }
+        submit_draft(&mut host, "/q").await;
+        assert_eq!(host.state.composer.text().trim(), "Custom query");
+        host.state.composer.clear();
+        submit_draft(&mut host, "/exit").await;
+        assert!(matches!(host.state.overlay, Overlay::ConfirmExit));
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        assert!(!host.quitting);
+        submit_draft(&mut host, "/quit").await;
+        host.state.handle_paste("y");
+        assert!(!host.quitting);
+        host_key_plain(&mut host, KeyCode::Char('y')).await;
+        assert!(host.quitting);
+        assert!(provider.turn_requests().is_empty());
         provider.shutdown();
     }
 

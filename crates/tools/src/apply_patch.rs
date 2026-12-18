@@ -43,7 +43,7 @@ use opencode_core::permission::PermissionAction;
 use opencode_core::tool::{Tool, ToolContext, ToolDefinition, ToolError, ToolOutput};
 
 use crate::file_tracker::blake3_hex;
-use crate::path_guard::guard_workspace_path;
+use crate::path_guard::{guard_workspace_path, GuardedPath};
 use crate::read::publish_diagnostics;
 use crate::write::{display_path, render_unified_diff, resolve_without_context, DiffKind};
 
@@ -222,9 +222,13 @@ impl Tool for ApplyPatchTool {
 
         // Permission is requested for every touched path before any file is
         // read or mutated; one denial aborts the whole patch.
-        for path in &paths {
-            ctx.check_permission(PermissionAction::Edit, normalize_path(path))
-                .await?;
+        for (logical, canonical) in paths.iter().zip(&io_paths) {
+            GuardedPath {
+                logical: logical.clone(),
+                canonical: canonical.clone(),
+            }
+            .check_permission(ctx, PermissionAction::Edit)
+            .await?;
         }
 
         // Original bytes for every touched path: used for diffs and rollback.

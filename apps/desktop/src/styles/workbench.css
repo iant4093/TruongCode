@@ -7992,6 +7992,14 @@ html[data-resolved-scheme='light'] .windows-captions-layer .caption-button:not(.
   border-bottom: 1px solid rgba(255, 255, 255, 0.045);
 }
 
+.session-navigation {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 1px;
+  margin-right: -6px;
+}
+
 .session-panel-crumb {
   display: flex;
   align-items: center;
@@ -25179,4 +25187,38 @@ html[data-resolved-scheme='light'] .websearch-result-fallback {
 .turn[aria-current='true'] > .turn-request-row .turn-bubble {
   outline: 2px solid var(--text-muted);
   outline-offset: 3px;
+}
+
+.palette-panel.mcp-picker {
+  max-width: 480px;
+}
+
+.mcp-picker .palette-row {
+  width: 100%;
+  text-align: left;
+  justify-content: space-between;
+  background: transparent;
+  border: none;
+  color: var(--text-primary);
+}
+
+.mcp-picker .palette-row:hover,
+.mcp-picker .palette-row:focus-visible {
+  background: var(--surface-input);
+}
+
+.mcp-picker .palette-row[aria-disabled="true"] {
+  cursor: default;
+  opacity: 0.64;
+}
+
+.mcp-picker-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 14px;
+  border-top: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+  font-size: 12px;
 }
