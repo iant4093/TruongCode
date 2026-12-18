@@ -29,7 +29,7 @@ export const MAX_COMPOSER_ITEMS = 10;
 
 /**
  * Maximum number of slash-command rows rendered in the composer popup. The
- * sixteen built-in desktop commands (ending with `/reload`, T69) plus custom
+ * built-in desktop commands (ending with `/reload`, T69) plus custom
  * commands and a few connected MCP prompts (T57) fit without truncation; the popup
  * itself is height-capped and scrolls when the composer sits low in a short
  * viewport (e.g. 940×640 empty state). Typing filters the full command list.
@@ -609,6 +609,8 @@ export function applySlash(replacement = ''): { value: string; caret: number } {
  */
 export function commandPrefill(name: string): string | null {
   switch (name.trim().toLowerCase()) {
+    case 'cd':
+      return '/cd ';
     case 'review':
       return REVIEW_PROMPT;
     case 'init':
@@ -616,6 +618,32 @@ export function commandPrefill(name: string): string | null {
     default:
       return null;
   }
+}
+
+/** The argument is a literal directory, never a shell command. Empty means
+ * show usage. A non-command returns undefined and --reset maps to IPC null. */
+export function directoryArgument(text: string): string | null | undefined {
+  const draft = text.trim();
+  if (!/^\/cd(?:\s|$)/i.test(draft)) return undefined;
+  const argument = draft.slice(3).trim();
+  return argument === '--reset' ? null : argument;
+}
+
+/** Only suggest ancestors of already indexed workspace-relative files. */
+export function indexedDirectories(files: readonly string[]): string[] {
+  const directories = new Set<string>();
+  for (const file of files) {
+    if (/^[a-z]:|[\\\p{Cc}]/iu.test(file)) continue;
+    const parts = file.split('/');
+    if (parts.some((part) => !part || part === '.' || part === '..')) continue;
+    parts.pop();
+    let path = '';
+    for (const part of parts) {
+      path = path ? `${path}/${part}` : part;
+      directories.add(path);
+    }
+  }
+  return [...directories];
 }
 
 /** Fallback definitions for commands the desktop executes directly. */
@@ -711,6 +739,13 @@ const DESKTOP_COMMANDS: Record<string, ComposerCommand> = {
     template: null,
     builtin: true,
   },
+  cd: {
+    name: 'cd',
+    description: 'Change this chat’s directory inside the workspace',
+    hint: '<path> or --reset',
+    template: null,
+    builtin: true,
+  },
   // T69: OpenCode-style slash extras backed by existing real shell actions.
   terminal: {
     name: 'terminal',
@@ -750,6 +785,7 @@ const DESKTOP_ORDER = [
   'import',
   'open',
   'fork',
+  'cd',
   'terminal',
   'mcp',
   'reload',

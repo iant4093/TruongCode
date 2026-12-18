@@ -1342,6 +1342,10 @@ export function generateTitle(target: TitleTarget): Promise<string> {
   return invoke<string>('generate_title', { target });
 }
 
+export function changeSessionDirectory(sessionId: string, workspace: string, path: string | null) {
+  return invoke<string>('change_session_directory', { sessionId, workspace, path });
+}
+
 /** Permission effects editable in Settings → Permissions (T6.3). */
 export type PermissionEffect = 'allow' | 'ask' | 'deny';
 

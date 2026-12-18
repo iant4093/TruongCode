@@ -433,8 +433,9 @@ describe('custom command template expansion (T79)', () => {
       mcp_prompts: [],
     };
     const commands = buildDesktopCommands(menu);
-    // T69: all sixteen desktop built-ins remain, with the custom commands after.
-    expect(commands.filter((command) => command.builtin)).toHaveLength(16);
+    // All desktop built-ins remain, with the custom commands after.
+    expect(commands.filter((command) => command.builtin)).toHaveLength(17);
+    expect(commands.map((command) => command.name)).toContain('cd');
     expect(commands.map((command) => command.name)).toContain('terminal');
     expect(commands.map((command) => command.name)).toContain('mcp');
     expect(commands.map((command) => command.name)).toContain('reload');

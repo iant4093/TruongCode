@@ -3890,6 +3890,74 @@ fn terminal_help_can_scroll_and_close_on_narrow_screens() {
 }
 
 #[test]
+fn assistant_shortcuts_respect_worker_busy_permission_and_completion_boundaries() {
+    let now = Instant::now();
+    let shortcuts = [
+        ctrl('t'),
+        press(KeyCode::BackTab),
+        press_mod(KeyCode::Tab, KeyModifiers::SHIFT),
+        press(KeyCode::F(4)),
+    ];
+    let mut state = agent_dashboard_state();
+    state.composer.set_text("leave this intact");
+    state.busy = true;
+    for key in shortcuts {
+        assert!(state.handle_key(key, now).is_empty());
+    }
+    state.busy = false;
+    state.apply_event(&AgentEvent::PermissionRequested {
+        request: PermissionRequest {
+            id: Uuid::new_v4(),
+            session_id: state.session_id.unwrap(),
+            action: PermissionAction::Read,
+            target: "example".to_owned(),
+            description: None,
+        },
+    });
+    for key in shortcuts {
+        assert!(state.handle_key(key, now).is_empty());
+    }
+    assert!(state
+        .pending_permission
+        .as_ref()
+        .unwrap()
+        .answered
+        .is_none());
+    assert_eq!(state.composer.text(), "leave this intact");
+    assert!(state.active_agent.is_none());
+    let mut child = session_record(Uuid::new_v4(), "Delegated", AgentMode::Explore);
+    child.parent_id = state.session_id;
+    state.begin_session(&child, &[]);
+    for key in shortcuts {
+        assert!(state.handle_key(key, now).is_empty());
+    }
+    assert!(state.active_agent.is_none());
+    assert_eq!(state.mode, AgentMode::Explore);
+
+    let mut state = agent_dashboard_state();
+    type_text(&mut state, "/review", now);
+    let overlay = state.overlay.clone();
+    for key in shortcuts {
+        assert!(state.handle_key(key, now).is_empty());
+        assert_eq!(state.overlay, overlay);
+    }
+    assert_eq!(state.composer.text(), "/review");
+    assert!(state.handle_key(press(KeyCode::Tab), now).is_empty());
+    assert_eq!(state.composer.text(), "Review this carefully: $ARGUMENTS");
+    assert_eq!(state.handle_key(ctrl('t'), now), vec![Effect::CycleVariant]);
+    assert_eq!(
+        state.handle_key(press(KeyCode::BackTab), now),
+        vec![Effect::SetAgent(Some("coach".into()))]
+    );
+    state.open_help();
+    assert_contains(
+        &buffer_text(&render_at(&state, 140, 32)),
+        &["Shift+Tab", "F4", "Ctrl+T", "Cycle reasoning effort"],
+        "assistant shortcuts",
+    );
+}
+
+#[test]
 fn prompt_stash_preserves_cursor_and_only_restores_into_an_empty_composer() {
     let now = Instant::now();
     let mut state = dashboard_state();

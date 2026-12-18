@@ -688,6 +688,20 @@ pub async fn set_reasoning_effort(
     state.inner().set_reasoning_effort(effort.as_deref()).await
 }
 
+/// Set the active chat's local working directory, or reset it with null.
+#[tauri::command]
+pub async fn change_session_directory(
+    state: State<'_, Arc<AppRuntime>>,
+    session_id: String,
+    workspace: String,
+    path: Option<String>,
+) -> Result<String, String> {
+    state
+        .inner()
+        .change_session_directory(&session_id, &workspace, path)
+        .await
+}
+
 /// Preview a title without renaming the chat.
 #[tauri::command]
 pub async fn generate_title(

@@ -2553,7 +2553,6 @@ fn render_help(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             Span::styled(description, Style::new().fg(theme.muted)),
         ]));
     }
-    content.push(Line::default());
     content.push(Line::from(Span::styled(
         "Permission modal: y allow once · a allow always · n / Esc deny",
         Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),

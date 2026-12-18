@@ -588,6 +588,7 @@ impl Host {
                     | Effect::ChangeDirectory { .. }
                     | Effect::OpenVariants
                     | Effect::SetVariant(_)
+                    | Effect::CycleVariant
                     | Effect::Fork { .. }
                     | Effect::SendCommand(_)
                     | Effect::AttachFile { .. }
@@ -610,7 +611,8 @@ impl Host {
             Effect::RunShell { session } => self.start_user_shell(session),
             Effect::ChangeDirectory { session, path } => self.start_directory_change(session, path),
             Effect::OpenVariants => self.open_variants(),
-            Effect::SetVariant(effort) => self.set_variant(effort),
+            Effect::SetVariant(effort) => self.set_variant(effort, true),
+            Effect::CycleVariant => self.cycle_variant(),
             Effect::ShowStatus => self.show_status(),
             Effect::Copy(target) => super::clipboard::copy(&mut self.state, target).await,
             Effect::Queue { session } => {
@@ -1409,6 +1411,27 @@ impl Host {
         }
     }
 
+    fn cycle_variant(&mut self) {
+        let config = self.runner.config();
+        let choices = config.model.reasoning_efforts();
+        if choices.is_empty() {
+            self.state.push_notice(
+                NoticeKind::Info,
+                "This model has no adjustable reasoning effort.",
+            );
+            return;
+        }
+        let next = match config.reasoning_effort {
+            None => choices.first().copied(),
+            Some(current) => choices
+                .iter()
+                .position(|&choice| choice == current)
+                .and_then(|index| choices.get(index + 1))
+                .copied(),
+        };
+        self.set_variant(next, false);
+    }
+
     async fn switch_model(&mut self, model_id: String, promote: bool) {
         if self.state.busy {
             self.state.push_notice(
@@ -1546,7 +1569,7 @@ impl Host {
     /// previous selection is restored.
     fn switch_agent(&mut self, requested: Option<String>) {
         let previous = self.active_agent.clone();
-        if self.state.busy {
+        if self.state.busy || self.state.cancelling || self.active_job.is_some() {
             self.state.push_notice(
                 NoticeKind::Warning,
                 "Cannot switch agents while a turn is running — press Esc to cancel first",
@@ -5480,6 +5503,75 @@ mod tests {
         host_key_plain(&mut host, KeyCode::F(2)).await;
         assert_eq!(host.state.model_id, "third");
         host.state.busy = false;
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn assistant_shortcuts_use_the_active_models_efforts_and_keep_the_plan_draft() {
+        use opencode_core::provider::ReasoningEffort;
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let catalog = fixture.paths.model_catalog.as_ref().unwrap();
+        let body = std::fs::read_to_string(catalog).unwrap().replace(
+            "max_output = 8192",
+            "max_output = 8192\nsupports_thinking = true",
+        );
+        std::fs::write(catalog, body).unwrap();
+        fixture.write_project_agent(
+            "alpha",
+            "---\nmode: primary\nmodel: test-cheap\ntools: read\n---\nReview.",
+        );
+        fixture.write_project_agent("middle", "---\nmode: subagent\n---\nDelegate.");
+        fixture.write_project_agent("omega", "---\nmode: all\n---\nPropose.");
+        fixture.write_workspace_file("draft.pdf", "%PDF-1.7\nsource\n%%EOF");
+        let mut host = test_host(&fixture).await;
+        submit_draft(&mut host, "/attach draft.pdf").await;
+        host_key_plain(&mut host, KeyCode::Tab).await;
+        let draft = "Check these changes Δ";
+        type_into(&mut host.state, draft);
+        host_key_plain(&mut host, KeyCode::Left).await;
+        let cursor = host.state.composer.cursor();
+        host_key(&mut host, KeyCode::Char('t'), KeyModifiers::CONTROL).await;
+        assert_eq!(host.runner.config().reasoning_effort, None);
+        assert!(rendered_screen(&host.state).contains("no adjustable reasoning"));
+
+        host_key(&mut host, KeyCode::Tab, KeyModifiers::SHIFT).await;
+        assert_eq!(host.active_agent.as_deref(), Some("alpha"));
+        assert_eq!(host.runner.config().model.id, "test-cheap");
+        for effort in [
+            Some(ReasoningEffort::Low),
+            Some(ReasoningEffort::Medium),
+            Some(ReasoningEffort::High),
+            Some(ReasoningEffort::XHigh),
+            Some(ReasoningEffort::Max),
+            None,
+        ] {
+            host_key(&mut host, KeyCode::Char('t'), KeyModifiers::CONTROL).await;
+            assert_eq!(host.runner.config().reasoning_effort, effort);
+            assert_eq!(host.runner.mode(), AgentMode::Plan);
+            assert_eq!(host.state.composer.cursor(), cursor);
+            assert_eq!(host.state.composer.text(), draft);
+            assert!(host.state.has_files());
+        }
+        let repo = host.runtime.repository.clone();
+        for (key, expected) in [
+            (KeyCode::BackTab, Some("omega")),
+            (KeyCode::BackTab, None),
+            (KeyCode::F(4), Some("omega")),
+        ] {
+            host_key_plain(&mut host, key).await;
+            assert_eq!(host.active_agent.as_deref(), expected);
+            assert_eq!(
+                repo.get_session_agent(host.session_id).unwrap().as_deref(),
+                expected
+            );
+            assert_eq!(host.runner.mode(), AgentMode::Plan);
+            assert_eq!(host.state.mode, AgentMode::Plan);
+            assert_eq!(host.state.composer.text(), draft);
+            assert!(host.state.has_files());
+        }
+        assert!(repo.load_messages(host.session_id).unwrap().is_empty());
         assert!(provider.turn_requests().is_empty());
         provider.shutdown();
     }

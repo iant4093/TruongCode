@@ -34848,3 +34848,135 @@ async fn model_preset_ipc_applies_one_guarded_pair_and_rolls_back_missing_auth()
     assert_eq!(reset["reasoning_effort"], Value::Null);
     runtime.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manual_directory_ipc_is_local_to_the_target_chat_and_the_next_provider_step() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(tool_use_turn(
+            "read-dir",
+            "read",
+            &json!({"path":"note.txt"}),
+        )),
+        ScriptedTurn::new(text_turn("Done.")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    std::fs::create_dir_all(fixture.paths.global_config.parent().unwrap()).unwrap();
+    std::fs::write(
+        &fixture.paths.global_config,
+        "[permissions]\nread = \"allow\"\n",
+    )
+    .unwrap();
+    let nested = fixture.workspace.join("folder with spaces");
+    std::fs::create_dir(&nested).unwrap();
+    std::fs::write(nested.join("note.txt"), "nested-file-marker").unwrap();
+    fixture.write_workspace_file("note.txt", "wrong-file-marker");
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    let (runtime, sink) = start_runtime(&fixture).await;
+    app.manage(Arc::clone(&runtime));
+    let view = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let id = runtime.new_session().await.unwrap().session.id;
+    let key = runtime.bootstrap().await.unwrap().workspace_path;
+    let repo = opencode_storage::repository::SqliteRepository::open(
+        opencode_tui::runtime::database_path(&fixture.paths),
+    )
+    .unwrap();
+    let change = |path: Value| {
+        invoke_ipc(
+            &view,
+            "change_session_directory",
+            json!({"sessionId":id,"workspace":key,"path":path}),
+        )
+    };
+    for path in ["..", "note.txt", "missing", "  "] {
+        assert!(change(json!(path)).is_err(), "{path}");
+    }
+    assert!(invoke_ipc(
+        &view,
+        "change_session_directory",
+        json!({"sessionId":id,"workspace":"foreign","path":null})
+    )
+    .is_err());
+    assert_eq!(repo.session_directory(id, &key).unwrap(), None);
+    assert_eq!(
+        change(json!("folder with spaces")).unwrap(),
+        json!(format!("{key}/folder with spaces"))
+    );
+    assert_eq!(
+        repo.session_directory(id, &key).unwrap().as_deref(),
+        Some("folder with spaces")
+    );
+    assert!(repo.load_messages(id).unwrap().is_empty());
+    assert_eq!(provider.request_count(), 0);
+    runtime.send_prompt("Inspect the note").await.unwrap();
+    wait_for_turn_finished(&sink, id, EVENT_TIMEOUT).await;
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    let requests = provider.requests();
+    assert!(requests.iter().any(|s| s.contains("nested-file-marker")));
+    assert!(!requests.iter().any(|s| s.contains("wrong-file-marker")));
+    assert_eq!(change(Value::Null).unwrap(), json!(key));
+    assert_eq!(
+        repo.session_directory(id, &key).unwrap().as_deref(),
+        Some(".")
+    );
+    let next = runtime.new_session().await.unwrap().session.id;
+    assert!(change(json!("folder with spaces")).is_err());
+    assert_eq!(repo.session_directory(next, &key).unwrap(), None);
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manual_directory_approval_protects_state_and_rejects_competing_turns() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    std::fs::create_dir(fixture.workspace.join("sub")).unwrap();
+    std::fs::create_dir_all(fixture.paths.global_config.parent().unwrap()).unwrap();
+    std::fs::write(
+        &fixture.paths.global_config,
+        "[permissions]\nread = \"ask\"\n",
+    )
+    .unwrap();
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    let id = runtime.new_session().await.unwrap().session.id;
+    let key = runtime.bootstrap().await.unwrap().workspace_path;
+    let repo = opencode_storage::repository::SqliteRepository::open(
+        opencode_tui::runtime::database_path(&fixture.paths),
+    )
+    .unwrap();
+    let launch = || {
+        let host = Arc::clone(&runtime);
+        let key = key.clone();
+        tokio::spawn(async move {
+            host.change_session_directory(&id.to_string(), &key, Some("sub".into()))
+                .await
+        })
+    };
+    let first = launch();
+    let req = wait_for_pending_permission(&runtime).await;
+    assert_eq!(req.session_id, id);
+    assert_eq!(req.action, PermissionAction::Read);
+    assert!(req.target.ends_with("/sub"));
+    assert!(runtime.send_prompt("must wait").await.is_err());
+    assert!(launch().await.unwrap().is_err());
+    assert!(runtime
+        .reply_permission(&req.id.to_string(), PermissionDecision::Deny)
+        .await
+        .unwrap());
+    assert!(first.await.unwrap().unwrap_err().contains("denied"));
+    assert_eq!(repo.session_directory(id, &key).unwrap(), None);
+    let second = launch();
+    let req = wait_for_pending_permission(&runtime).await;
+    assert!(runtime
+        .reply_permission(&req.id.to_string(), PermissionDecision::Allow)
+        .await
+        .unwrap());
+    assert_eq!(second.await.unwrap().unwrap(), format!("{key}/sub"));
+    assert_eq!(provider.request_count(), 0);
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}

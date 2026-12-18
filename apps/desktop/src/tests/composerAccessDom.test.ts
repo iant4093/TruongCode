@@ -258,10 +258,10 @@ describe('Composer — per-chat access control (T60)', () => {
     const texts = rows.map((row) => row.textContent ?? '');
     expect(rows.length).toBeGreaterThan(0);
     expect(texts.some((text) => text.includes('/compact'))).toBe(true);
+    expect(texts.some((text) => text.includes('/cd') && text.includes('--reset'))).toBe(true);
     expect(texts.some((text) => /\/plan\b/.test(text))).toBe(false);
     expect(texts.some((text) => /\/build\b/.test(text))).toBe(false);
-    // 16 desktop built-ins remain (T69 adds /terminal, /mcp, /reload), none
-    // of them /plan or /build.
+    // All desktop built-ins remain, none of them /plan or /build.
     expect(COMMANDS.map((command) => command.name)).toEqual([
       'compact',
       'undo',
@@ -276,6 +276,7 @@ describe('Composer — per-chat access control (T60)', () => {
       'import',
       'open',
       'fork',
+      'cd',
       'terminal',
       'mcp',
       'reload',

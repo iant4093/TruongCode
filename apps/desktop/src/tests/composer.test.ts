@@ -30,12 +30,14 @@ import {
   buildMcpPromptArguments,
   buildMentionItems,
   commandPrefill,
+  directoryArgument,
   detectComposerTrigger,
   filterAgents,
   filterCommands,
   filterSkills,
   filterWorkspaceFiles,
   groupMentionItems,
+  indexedDirectories,
   isMentionableSkillId,
   matchMcpPromptDraft,
   mcpPromptUsage,
@@ -78,6 +80,24 @@ const FILES = [
 ];
 
 describe('slash command trigger', () => {
+  it('derives unique directory choices only from indexed workspace files', () => {
+    expect(indexedDirectories([
+      'a/deep dir/file', 'a/deep dir/other', 'a/src/file', 'README', '/outside/file',
+      '../outside/file', 'c:/outside/file', 'a/../outside/file', 'a/bad\nname/file',
+    ])).toEqual(['a', 'a/deep dir', 'a/src']);
+  });
+
+  it('recognizes only the complete /cd token and preserves literal paths', () => {
+    expect(directoryArgument('/cd')).toBe('');
+    expect(directoryArgument('/cd --reset')).toBeNull();
+    expect(directoryArgument('  /CD path with spaces  ')).toBe('path with spaces');
+    expect(directoryArgument('/cd C:\\dev\\workspace')).toBe('C:\\dev\\workspace');
+    expect(directoryArgument('/cd ./--reset')).toBe('./--reset');
+    expect(directoryArgument('/cdrom files')).toBeUndefined();
+    expect(directoryArgument('explain /cd foo')).toBeUndefined();
+    expect(commandPrefill('cd')).toBe('/cd ');
+  });
+
   it('opens for a draft that starts with a single slash token', () => {
     expect(slashQuery('/')).toBe('');
     expect(slashQuery('/pl')).toBe('pl');
@@ -342,6 +362,7 @@ describe('desktop command list', () => {
       'import',
       'open',
       'fork',
+      'cd',
       'terminal',
       'mcp',
       'reload',
@@ -385,6 +406,7 @@ describe('desktop command list', () => {
       'import',
       'open',
       'fork',
+      'cd',
       'terminal',
       'mcp',
       'reload',
@@ -417,11 +439,12 @@ describe('desktop command list', () => {
       'import',
       'open',
       'fork',
+      'cd',
       'terminal',
       'mcp',
       'reload',
     ]);
-    expect(visible).toHaveLength(16);
+    expect(visible).toHaveLength(17);
     expect(visible.some((entry) => entry.name === 'plan' || entry.name === 'build')).toBe(false);
     expect(MAX_SLASH_ITEMS).toBeGreaterThanOrEqual(visible.length);
     expect(visible[visible.length - 1]?.name).toBe('reload');

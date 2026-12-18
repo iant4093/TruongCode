@@ -63,6 +63,8 @@ use crate::tui::state::{
 pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("!", "Open a local shell in an empty prompt (Build only). Enter runs once, Esc clears and exits."),
     ("Tab", "Toggle BUILD / PLAN mode (or accept a completion)"),
+    ("Shift+Tab / F4", "Next / previous primary agent"),
+    ("Ctrl+T", "Cycle reasoning effort, including Default"),
     (
         "Enter",
         "Send prompt; with an empty composer toggle the selected tool card",
@@ -215,6 +217,32 @@ impl AppState {
 
         // Any other key disarms a pending idle quit.
         self.reset_interrupt();
+
+        // Terminals report Shift+Tab as either BackTab or a modified Tab.
+        // Keep ordinary Tab and the completion popup's selection independent.
+        let next_agent =
+            !ctrl && !alt && (key.code == KeyCode::BackTab || (key.code == KeyCode::Tab && shift));
+        let previous_agent = key.code == KeyCode::F(4) && key.modifiers.is_empty();
+        let cycle_variant =
+            key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Char('t' | 'T'));
+        if next_agent || previous_agent || cycle_variant {
+            if key.kind != KeyEventKind::Press || self.overlay.is_completion() {
+                return Vec::new();
+            }
+            if self.worker_parent.is_some() {
+                self.worker_notice();
+            } else if self.busy || self.cancelling {
+                self.push_notice(
+                    NoticeKind::Warning,
+                    "Wait for this turn to finish before changing the agent or reasoning effort.",
+                );
+            } else if cycle_variant {
+                return vec![Effect::CycleVariant];
+            } else {
+                return self.cycle_agent(previous_agent);
+            }
+            return Vec::new();
+        }
 
         // Session-manager F2 and modal approvals have priority. No shortcut
         // should discard an unsent draft, or interrupt a running model turn.

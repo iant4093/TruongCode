@@ -147,6 +147,8 @@ pub enum Effect {
     OpenVariants,
     /// Set an in-memory reasoning preference for this chat.
     SetVariant(Option<ReasoningEffort>),
+    /// Move the active runner to its next supported effort, including Default.
+    CycleVariant,
     /// Show local session information.
     ShowStatus,
     /// Copy from the current view only.
@@ -2503,6 +2505,26 @@ impl AppState {
             .enumerate()
             .filter_map(|(index, agent)| agent.primary.then_some(index))
             .collect()
+    }
+
+    /// The active mode is independent of the primary agent. Cycle exactly
+    /// the same selectable rows as the picker, including the default agent.
+    pub(super) fn cycle_agent(&mut self, reverse: bool) -> Vec<Effect> {
+        let rows = self.primary_agent_indices();
+        if rows.len() < 2 {
+            self.push_notice(NoticeKind::Info, "No other primary agents are available.");
+            return Vec::new();
+        }
+        let current = rows
+            .iter()
+            .position(|&row| self.agents[row].id == self.active_agent_label());
+        let next = match current {
+            Some(index) => wrap_index(index, rows.len(), if reverse { -1 } else { 1 }),
+            None if reverse => rows.len() - 1,
+            None => 0,
+        };
+        let name = self.agents[rows[next]].id.clone();
+        self.switch_agent(&name)
     }
 
     /// Open the `/agent` primary-agent picker. A running turn blocks the

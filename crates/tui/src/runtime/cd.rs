@@ -95,14 +95,63 @@ impl Tool for ChangeDirectory {
     }
 }
 
-/// Local TUI navigation uses the same path guard, approval, and final
-/// revalidation. It doesn't read instruction files or fabricate a chat turn.
-pub(crate) async fn manual(
-    repo: &SqliteRepository,
-    path: Option<String>,
-    ctx: &ToolContext,
-) -> Result<ToolOutput, ToolError> {
-    change_directory(repo, json!({"path":path}), ctx, true).await
+impl super::Runtime {
+    /// Prepare a local, user-requested directory change with the current
+    /// agent's tools and permission policy. The caller reserves an idle
+    /// primary session until the returned future completes.
+    pub fn prepare_directory_change(
+        &self,
+        runner: &opencode_core::agent::AgentRunner,
+        session: Uuid,
+        path: Option<String>,
+    ) -> Result<
+        impl std::future::Future<Output = Result<String, ToolError>> + Send + 'static,
+        &'static str,
+    > {
+        let config = runner.config();
+        if config.session_id != session
+            || config.workspace_root != self.workspace_root
+            || runner.is_cancelled()
+            || !config.tools.iter().any(|t| t.name() == "cd")
+        {
+            return Err("The active agent does not expose the cd tool.");
+        }
+        let repo = self.repository.clone();
+        let working_dir = match current(&repo, session, &config.workspace_root, &config.working_dir)
+        {
+            Ok(dir) => dir,
+            Err(_) if path.as_ref().is_none_or(|p| Path::new(p).is_absolute()) => {
+                config.workspace_root.clone()
+            }
+            Err(_) => return Err("The current directory is unavailable. Use /cd --reset."),
+        };
+        let ctx = ToolContext {
+            session_id: session,
+            message_id: Uuid::new_v4(),
+            call_id: format!("local-{}", Uuid::new_v4()),
+            workspace_root: config.workspace_root.clone(),
+            working_dir,
+            agent_mode: runner.mode(),
+            cancel: config.cancel.child_token(),
+            file_tracker: config.file_tracker.clone(),
+            snapshots: config.snapshots.clone(),
+            lsp_client: config.lsp_client.clone(),
+            permission_requester: config.permission_requester.clone(),
+            events: config.events.clone(),
+        };
+        Ok(async move {
+            let args = json!({"path":path});
+            let output = tokio::select! {
+                biased;
+                _ = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
+                result = change_directory(&repo, args, &ctx, true) => result?,
+            };
+            output.metadata["cwd"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(unavailable)
+        })
+    }
 }
 
 async fn change_directory(

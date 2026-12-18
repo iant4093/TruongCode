@@ -110,8 +110,11 @@ import {
   applyMention,
   buildMentionItems,
   detectComposerTrigger,
+  directoryArgument,
   filterCommands,
+  filterWorkspaceFiles,
   groupMentionItems,
+  indexedDirectories,
   isMentionableSkillId,
   mentionEmptyLabel,
   removeMention,
@@ -159,6 +162,7 @@ const MAX_HEIGHT = 192;
 
 type PopupItem =
   | { kind: 'command'; command: ComposerCommand }
+  | { kind: 'directory'; path: string }
   | MentionItem;
 
 function ComposerImpl({
@@ -543,8 +547,17 @@ function ComposerImpl({
 
   const trigger = useMemo(() => {
     if (dismissed || locked) return null;
+    if (/^\/cd[ \t]/i.test(value) && commands.some((c) => c.builtin && c.name === 'cd')) {
+      const query = directoryArgument(value);
+      if (query == null || !workspacePath || /[\r\n]/.test(value)) return null;
+      return { kind: 'directory' as const, query, start: 0, end: value.length };
+    }
     return detectComposerTrigger(value, caret);
-  }, [value, caret, dismissed, locked]);
+  }, [value, caret, dismissed, locked, commands, workspacePath]);
+
+  const completingDirectory = trigger?.kind === 'directory';
+  const directories = useMemo(() => completingDirectory ? indexedDirectories(files) : [],
+    [completingDirectory, files]);
 
   // Only mention-safe skill ids (no whitespace, no leading `@`) can be inserted
   // as one `@<id>` token; others stay available to the model via the prompt
@@ -572,6 +585,10 @@ function ComposerImpl({
 
   const items = useMemo<PopupItem[]>(() => {
     if (trigger === null) return [];
+    if (trigger.kind === 'directory') {
+      return filterWorkspaceFiles(directories, trigger.query.replaceAll('\\', '/'))
+        .map((path) => ({ kind: 'directory' as const, path }));
+    }
     if (trigger.kind === 'slash') {
       return filterCommands(commands, trigger.query, MAX_SLASH_ITEMS).map((command) => ({
         kind: 'command' as const,
@@ -593,7 +610,7 @@ function ComposerImpl({
       },
       mentionAgents,
     );
-  }, [trigger, commands, files, mentionSkills, mentionAgents, mentionSessions]);
+  }, [trigger, commands, files, directories, mentionSkills, mentionAgents, mentionSessions]);
 
   // Sections are rendered whenever the popup can offer skills, agents or
   // sessions, so the `@` popup reads "Skills" / "Agents" / "Sessions" /
@@ -604,7 +621,8 @@ function ComposerImpl({
     (mentionSkills.length > 0 || mentionAgents.length > 0 || mentionSessions.length > 0);
   const mentionGroups = useMemo<MentionGroup[]>(() => {
     if (trigger?.kind !== 'mention' || !showMentionSections) return [];
-    return groupMentionItems(items.filter((item): item is MentionItem => item.kind !== 'command'));
+    return groupMentionItems(items.filter((item): item is MentionItem =>
+      item.kind !== 'command' && item.kind !== 'directory'));
   }, [trigger, showMentionSections, items]);
 
   const triggerKind = trigger?.kind ?? null;
@@ -655,7 +673,7 @@ function ComposerImpl({
 
   // The workspace file list is live: refresh it when a popup opens.
   useEffect(() => {
-    if (triggerKind !== null) onMenuOpen?.();
+    if (triggerKind === 'slash' || triggerKind === 'mention') onMenuOpen?.();
   }, [triggerKind, onMenuOpen]);
 
   // Clicking anywhere outside the popup and the input dismisses it; typing
@@ -752,6 +770,14 @@ function ComposerImpl({
   function selectItem(index: number) {
     const item = items[index];
     if (!item || trigger === null) return;
+    if (item.kind === 'directory') {
+      // The chat may already be nested. Anchor indexed paths at the workspace.
+      const next = `/cd ${workspacePath.replace(/[\\/]$/, '')}/${item.path}`;
+      pendingCaret.current = next.length;
+      setDismissed(true);
+      onChange(next);
+      return;
+    }
     if (item.kind === 'command') {
       // App clears the slash text (or fills a template) and bumps focusSignal;
       // keep focus here too so the mouse path does not lose the caret.
@@ -1207,7 +1233,9 @@ function ComposerImpl({
         selectItem(active);
         return;
       }
-      if (event.key === 'Enter') {
+      // Directory suggestions complete on Tab or click. Enter always uses
+      // the exact typed path, including folders missing from the index.
+      if (event.key === 'Enter' && !completingDirectory) {
         if (event.nativeEvent.isComposing || event.keyCode === 229) return;
         // Shift+Enter keeps its newline meaning while the menu is open; every
         // other Enter selects the highlighted row instead of sending the
@@ -1422,19 +1450,21 @@ function ComposerImpl({
         </div>
       );
     }
+    const Icon = item.kind === 'directory' ? Folder : FileText;
     return (
       <div
         key={`file:${item.path}:${index}`}
         id={optionId}
         role="option"
         aria-selected={selected}
-        data-mention-kind="file"
+        data-mention-kind={item.kind}
         className={`composer-popup-row composer-popup-file${selected ? ' is-active' : ''}`}
         onMouseMove={() => setActiveIndex(index)}
         onClick={() => selectItem(index)}
       >
-        <FileText size={13} className="composer-popup-icon" aria-hidden="true" />
+        <Icon size={13} className="composer-popup-icon" aria-hidden="true" />
         <span className="composer-popup-path mono">{item.path}</span>
+        {item.kind === 'directory' && <span className="composer-popup-hint">Tab to complete</span>}
       </div>
     );
   }
@@ -1457,7 +1487,7 @@ function ComposerImpl({
           style={{ maxHeight: popupMaxHeight }}
           role="listbox"
           aria-label={
-            trigger?.kind === 'slash'
+            completingDirectory ? 'Workspace directories' : trigger?.kind === 'slash'
               ? 'Slash commands'
               : showMentionSections
                 ? mentionAgents.length > 0

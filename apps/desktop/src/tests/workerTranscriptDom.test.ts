@@ -3,7 +3,7 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
-import type { AgentEvent, SessionDto, WorkspaceSnapshot } from '../contract';
+import type { AgentEvent, ComposerCommand, SessionDto, WorkspaceSnapshot } from '../contract';
 import { draftStorageKey, saveDrafts } from '../lib/drafts';
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
 import { model } from './fixtures';
@@ -12,6 +12,8 @@ import { enqueuePrompt, loadQueueStore, queueForSession, saveQueueStore } from '
 const bridge = vi.hoisted(() => ({
   invoke: vi.fn(),
   title: vi.fn(),
+  cd: vi.fn(),
+  commands: [] as ComposerCommand[],
   agentEvent: null as null | ((event: { payload: AgentEvent }) => void),
 }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: bridge.invoke }));
@@ -60,6 +62,8 @@ beforeEach(() => {
   }));
   bridge.invoke.mockReset();
   bridge.title.mockReset();
+  bridge.cd.mockReset();
+  bridge.commands = [];
   bridge.agentEvent = null;
   container = document.createElement('div');
   document.body.appendChild(container);
@@ -94,6 +98,7 @@ async function mount(
     switch (command) {
       case 'bootstrap': return displayed;
       case 'generate_title': return bridge.title();
+      case 'change_session_directory': return bridge.cd();
       case 'rename_session': return displayed;
       case 'load_session':
         displayed = snapshot(owner, false);
@@ -103,7 +108,9 @@ async function mount(
         }
         return displayed;
       case 'get_home_overview': return { workspace_path: '/work/demo', sessions: [], projects: [] };
-      case 'get_composer_menu': return { files: [], commands: [], skills: [], mcp_prompts: [] };
+      case 'get_composer_menu': return {
+        files: ['source files/example.rs', 'src/lib.rs'], commands: bridge.commands, skills: [], mcp_prompts: [],
+      };
       case 'list_empty_sessions':
       case 'list_projects':
       case 'pending_questions':
@@ -112,7 +119,7 @@ async function mount(
     }
   });
   saveDrafts({ [draftStorageKey(owner.id)]: 'My parent draft' });
-  saveQueueStore(enqueuePrompt({}, worker.id, 'Earlier queued worker prompt').store);
+  saveQueueStore(enqueuePrompt(loadQueueStore(), worker.id, 'Earlier queued worker prompt').store);
   await act(async () => root.render(createElement(App)));
   return () => {
     displayed = snapshot(displayed.session ?? worker, false);
@@ -129,6 +136,139 @@ function expectNoSubmissions() {
   expect(queueForSession(loadQueueStore(), worker.id).map((entry) => entry.text))
     .toEqual(['Earlier queued worker prompt']);
 }
+
+async function typeDraft(text: string) {
+  const input = container.querySelector<HTMLTextAreaElement>('.composer-input')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, text);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  return input;
+}
+
+async function enterDraft(altKey = false) {
+  await act(async () => {
+    container.querySelector('.composer-input')!.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'Enter', bubbles: true, cancelable: true, altKey,
+    }));
+  });
+}
+
+describe('Chat directory', () => {
+  const target = { sessionId: owner.id, workspace: '/work/demo' };
+  it('completes an indexed workspace folder on Tab without fetching files or changing directory', async () => {
+    await mount(false, false, 'build');
+    bridge.invoke.mockClear();
+    const input = await typeDraft('/cd sour');
+    expect(container.querySelector('[aria-label="Workspace directories"] .composer-popup-path')?.textContent)
+      .toBe('source files');
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    });
+    expect(input.value).toBe('/cd /work/demo/source files');
+    expect(container.querySelector('[aria-label="Workspace directories"]')).toBeNull();
+    expect(bridge.invoke).not.toHaveBeenCalled();
+    bridge.cd.mockResolvedValueOnce('/work/demo/source files');
+    await enterDraft();
+    expect(bridge.invoke).toHaveBeenCalledWith('change_session_directory', {
+      ...target, path: '/work/demo/source files',
+    });
+    expectNoSubmissions();
+  });
+
+  it('prefills via the slash palette, changes a literal path and resets without queueing', async () => {
+    await mount(false, false, 'build');
+    const input = await typeDraft('/cd');
+    expect(container.querySelector('.composer-popup-name')?.textContent).toBe('/cd');
+    await enterDraft();
+    expect(input.value).toBe('/cd ');
+    expect(bridge.cd).not.toHaveBeenCalled();
+    bridge.cd.mockResolvedValueOnce('/work/demo/source files');
+    await typeDraft('/cd source files');
+    await enterDraft();
+    expect(bridge.invoke).toHaveBeenCalledWith('change_session_directory', { ...target, path: 'source files' });
+    expect(container.textContent).toContain('Chat directory set to /work/demo/source files');
+    expect(input.value).toBe('');
+    bridge.cd.mockResolvedValueOnce('/work/demo');
+    await typeDraft('/cd --reset');
+    await enterDraft(true);
+    expect(bridge.invoke).toHaveBeenCalledWith('change_session_directory', { ...target, path: null });
+    expect(queueForSession(loadQueueStore(), owner.id)).toHaveLength(0);
+    expectNoSubmissions();
+  });
+
+  it('retains the draft on refusal and protects newer edits while approval is pending', async () => {
+    await mount(false, false, 'build');
+    bridge.cd.mockRejectedValueOnce('Outside workspace');
+    const input = await typeDraft('/cd ../private');
+    await enterDraft();
+    expect(input.value).toBe('/cd ../private');
+    expect(container.textContent).toContain('Outside workspace');
+    let resolve!: (directory: string) => void;
+    bridge.cd.mockReturnValueOnce(new Promise<string>((done) => { resolve = done; }));
+    await typeDraft('/cd src');
+    await enterDraft();
+    await enterDraft();
+    expect(bridge.cd).toHaveBeenCalledTimes(2);
+    await typeDraft('Follow up here');
+    await act(async () => resolve('/work/demo/src'));
+    expect(input.value).toBe('Follow up here');
+    expectNoSubmissions();
+  });
+
+  it('never steers or queues /cd into a running turn', async () => {
+    await mount(true, false, 'build');
+    const input = await typeDraft('/cd src');
+    await enterDraft();
+    await enterDraft(true);
+    expect(input.value).toBe('/cd src');
+    expect(bridge.cd).not.toHaveBeenCalled();
+    expect(queueForSession(loadQueueStore(), owner.id)).toHaveLength(0);
+    expectNoSubmissions();
+  });
+
+  it('uses the regular read permission dialog without starting a turn', async () => {
+    await mount(false, false, 'build');
+    let resolve!: (directory: string) => void;
+    bridge.cd.mockReturnValueOnce(new Promise<string>((done) => { resolve = done; }));
+    const input = await typeDraft('/cd src');
+    await enterDraft();
+    const request = { id: 'read-dir', session_id: owner.id, action: 'read' as const, target: '/work/demo/src' };
+    await act(async () => bridge.agentEvent?.({ payload: { type: 'permission_requested', request } }));
+    expect(container.querySelector('[role=alertdialog] .permission-target')?.textContent).toBe(request.target);
+    bridge.invoke.mockResolvedValueOnce(true);
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'y', bubbles: true, cancelable: true }));
+    });
+    expect(bridge.invoke).toHaveBeenCalledWith('reply_permission', { requestId: request.id, decision: 'allow' });
+    await act(async () => {
+      bridge.agentEvent?.({ payload: { type: 'permission_resolved', request_id: request.id, decision: 'allow' } });
+      resolve(request.target);
+    });
+    expect(container.querySelector('[role=alertdialog]')).toBeNull();
+    expect(input.value).toBe('');
+    expectNoSubmissions();
+  });
+
+  it('holds a raw directory command restored from an old queue', async () => {
+    saveQueueStore(enqueuePrompt({}, owner.id, '/cd private').store);
+    await mount(false, false, 'build');
+    await act(async () => container.querySelector<HTMLButtonElement>('.followup-queue-send-next')!.click());
+    expect(queueForSession(loadQueueStore(), owner.id)[0]?.text).toBe('/cd private');
+    expect(bridge.cd).not.toHaveBeenCalled();
+    expectNoSubmissions();
+  });
+
+  it('allows an existing custom command to shadow /cd', async () => {
+    bridge.commands = [{ name: 'cd', template: 'Explain $ARGUMENTS', builtin: false, description: 'Docs', hint: null }];
+    await mount(false, false, 'build');
+    await typeDraft('/cd terms');
+    bridge.invoke.mockResolvedValueOnce({ session_id: owner.id });
+    await enterDraft();
+    expect(bridge.invoke).toHaveBeenCalledWith('send_prompt', { prompt: 'Explain terms' });
+    expect(bridge.cd).not.toHaveBeenCalled();
+  });
+});
 
 describe('Generate title', () => {
   const target = { session_id: owner.id, workspace: '/work/demo', title: owner.title };
@@ -387,6 +527,39 @@ describe('Selecting source in the active chat', () => {
     expect(bridge.invoke).toHaveBeenCalledWith('send_prompt', {
       prompt: 'Quoted context:\n> [File · src/main.rs:2]   let x = 2;\n\nMy parent draft',
     });
+  });
+
+  it('keeps staged documents and quotes when changing directory', async () => {
+    await mount(false, false, 'build');
+    await openCode();
+    act(() => container.querySelector<HTMLButtonElement>('[aria-label="Select line 2"]')!.click());
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'L', code: 'KeyL', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true,
+      }));
+    });
+    const pdf = container.querySelector<HTMLInputElement>('[data-testid=composer-pdf-input]')!;
+    const file = new File(['%PDF-1.7\n%%EOF'], 'review.pdf', { type: 'application/pdf' });
+    Object.defineProperty(pdf, 'files', { value: [file] });
+    const read = vi.spyOn(FileReader.prototype, 'readAsDataURL');
+    try {
+      await act(async () => {
+        pdf.dispatchEvent(new Event('change', { bubbles: true }));
+        const reader = read.mock.contexts[0] as FileReader;
+        await new Promise((done) => reader.addEventListener('loadend', done, { once: true }));
+      });
+    } finally {
+      read.mockRestore();
+    }
+    expect(container.querySelector('.composer-attachment-document')?.textContent).toContain('review.pdf');
+    bridge.cd.mockResolvedValueOnce('/work/demo/src');
+    const input = await typeDraft('/cd src');
+    await enterDraft();
+    expect(input.value).toBe('');
+    expect(bridge.cd).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('.composer-quote')?.textContent).toContain('src/main.rs:2');
+    expect(container.querySelector('.composer-attachment-document')?.textContent).toContain('review.pdf');
+    expectNoSubmissions();
   });
 
   it('shows passive source in a worker transcript', async () => {

@@ -93,6 +93,7 @@ import {
   pickSessionExportPath,
   pickSessionImportPath,
   renameSession,
+  changeSessionDirectory,
   type TitleTarget,
   pickWorkspaceDirectory,
   replyPermission,
@@ -288,6 +289,7 @@ import {
   buildDesktopCommands,
   buildMcpPromptArguments,
   commandPrefill,
+  directoryArgument,
   matchMcpPromptDraft,
   mcpPromptUsage,
 } from './lib/composer';
@@ -1874,6 +1876,7 @@ export function App() {
         ) return;
         const item = queueForSession(queuesRef.current, sessionId)[0];
         if (item === undefined) return;
+        if (holdQueuedDirectory(item.text, sessionId)) return;
         try {
           // T91: carry the queued custom-command overrides (agent/model/
           // subtask) through the hidden-session send as well.
@@ -1954,6 +1957,7 @@ export function App() {
     const queued = queueForSession(queuesRef.current, targetSessionId);
     const current = queued.find((entry) => entry.id === item.id);
     if (current === undefined) return;
+    if (holdQueuedDirectory(current.text, targetSessionId)) return;
     drainingRef.current = true;
     try {
       commitQueues(removeQueuedPrompt(queuesRef.current, targetSessionId, current.id));
@@ -2096,6 +2100,7 @@ export function App() {
     flushPendingDeltas();
     const cur = ref.current;
     if (workerParentId(cur.board) !== null) return;
+    if (consumeDirectoryCommand(cur)) return;
     // T34: the queue is text-only. Never enqueue (or silently drop) a prompt
     // while attachments are staged; the composer blocks Enter/Alt+Enter/Queue with
     // the same short toast, and this is the App-side guard for any caller.
@@ -2188,6 +2193,7 @@ export function App() {
     flushPendingDeltas();
     const cur = ref.current;
     if (workerParentId(cur.board) !== null) return;
+    if (consumeDirectoryCommand(cur)) return;
     if (cur.phase !== 'ready' || cur.resyncing || cur.pendingSessionId !== null) return;
     if (cur.pendingAttachments.length > 0) {
       pushToast('error', IMAGE_ERRORS.steer);
@@ -2314,6 +2320,7 @@ export function App() {
 
   /** Inline edit save; returns a user-facing error or null on success. */
   function handleEditQueued(id: string, text: string): string | null {
+    if (directoryArgument(text) !== undefined) return 'Run /cd directly in an idle chat.';
     const sessionId = ref.current.board.activeSessionId;
     const result = updateQueuedPrompt(queuesRef.current, sessionId, id, text);
     if (!result.ok) {
@@ -2338,6 +2345,43 @@ export function App() {
   }
 
   // --- Composer menu (slash commands + @ workspace files) ------------------
+  // Older versions could queue raw /cd text. Leave it editable but never
+  // auto-send it or change a background chat's directory on the user's behalf.
+  function holdQueuedDirectory(text: string, sessionId: string | null): boolean {
+    if (directoryArgument(text) === undefined) return false;
+    heldQueuesRef.current.add(queueStorageKey(sessionId));
+    pushToast('warning', 'A queued /cd was paused. Run it directly in an idle chat.');
+    return true;
+  }
+
+  // Intercept before send, queue or steer can compose attachments or quotes.
+  function consumeDirectoryCommand(cur: AppState): boolean {
+    const path = directoryArgument(cur.draft);
+    if (path === undefined || matchCustomCommandDraft(cur.draft, cur.composerMenu?.commands ?? [])) {
+      return false;
+    }
+    const sessionId = cur.board.activeSessionId;
+    if (!sessionId || !cur.board.activeSession) {
+      pushToast('info', 'Start a conversation before changing its directory.');
+    } else if (navigationLocked(cur) || cur.board.busy || cur.board.cancelling ||
+      drainingRef.current || sendInFlightRef.current) {
+      pushToast('info', 'Wait for this chat to become idle before using /cd.');
+    } else if (path === '' || (path && /[\r\n]/.test(path))) {
+      pushToast('info', 'Use /cd <path> inside this workspace or /cd --reset.');
+    } else {
+      sendInFlightRef.current = true;
+      void changeSessionDirectory(sessionId, cur.board.workspacePath, path).then((directory) => {
+        const current = ref.current;
+        if (!sameComposerOrigin(cur.board, current.board) || current.pendingSessionId !== null) return;
+        if (current.draft === cur.draft) handleDraftChange('');
+        pushToast('success', `Chat directory set to ${directory}`);
+      }, (reason) => {
+        if (sameComposerOrigin(cur.board, ref.current.board)) pushToast('error', describeError(reason));
+      }).finally(() => { sendInFlightRef.current = false; });
+    }
+    return true;
+  }
+
   // The menu is additive: when the host cannot list files (for example while
   // the runtime is unavailable) the composer keeps its local built-in commands.
   const composerMenuAtRef = useRef(0);
@@ -4917,6 +4961,7 @@ export function App() {
     flushPendingDeltas();
     const cur = ref.current;
     if (workerParentId(cur.board) !== null) return;
+    if (consumeDirectoryCommand(cur)) return;
     if (
       cur.phase !== 'ready' ||
       cur.board.busy ||

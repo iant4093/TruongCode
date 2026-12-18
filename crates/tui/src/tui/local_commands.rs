@@ -1,11 +1,6 @@
 //! Host-only slash actions. Do not add their text to provider history.
 use super::{Background, Host, NoticeKind, Overlay, UserShell, Uuid};
-use crate::runtime::cd;
-use opencode_core::{
-    provider::ReasoningEffort,
-    tool::{ToolContext, ToolError},
-};
-use std::path::Path;
+use opencode_core::{provider::ReasoningEffort, tool::ToolError};
 
 pub(super) struct VariantDefaults {
     runtime: Option<ReasoningEffort>,
@@ -88,7 +83,7 @@ impl Host {
         }
     }
 
-    pub(super) fn set_variant(&mut self, effort: Option<ReasoningEffort>) {
+    pub(super) fn set_variant(&mut self, effort: Option<ReasoningEffort>, clear_draft: bool) {
         let config = self.runner.config();
         if self.state.busy
             || self.active_job.is_some()
@@ -128,7 +123,9 @@ impl Host {
         if self.runner.mode() != self.state.mode {
             self.runner.set_mode(self.state.mode);
         }
-        self.state.composer.clear();
+        if clear_draft {
+            self.state.composer.clear();
+        }
         let label = effort.map_or("Default", ReasoningEffort::label);
         self.state.push_notice(
             NoticeKind::Success,
@@ -195,45 +192,15 @@ impl Host {
         if self.runner.is_cancelled() {
             self.rebuild_runner();
         }
-        let config = self.runner.config();
-        if config.session_id != session
-            || self.runner.is_cancelled()
-            || !config.tools.iter().any(|t| t.name() == "cd")
+        let change = match self
+            .runtime
+            .prepare_directory_change(&self.runner, session, path)
         {
-            self.state.push_notice(
-                NoticeKind::Warning,
-                "The active agent does not expose the cd tool.",
-            );
-            return;
-        }
-        let repo = self.runtime.repository.clone();
-        let working_dir =
-            match cd::current(&repo, session, &config.workspace_root, &config.working_dir) {
-                Ok(dir) => dir,
-                Err(_) if path.as_ref().is_none_or(|p| Path::new(p).is_absolute()) => {
-                    config.workspace_root.clone()
-                }
-                Err(_) => {
-                    self.state.push_notice(
-                        NoticeKind::Warning,
-                        "The current directory is unavailable. Use /cd --reset.",
-                    );
-                    return;
-                }
-            };
-        let ctx = ToolContext {
-            session_id: session,
-            message_id: Uuid::new_v4(),
-            call_id: format!("local-{}", Uuid::new_v4()),
-            workspace_root: config.workspace_root.clone(),
-            working_dir,
-            agent_mode: self.runner.mode(),
-            cancel: config.cancel.child_token(),
-            file_tracker: config.file_tracker.clone(),
-            snapshots: config.snapshots.clone(),
-            lsp_client: config.lsp_client.clone(),
-            permission_requester: config.permission_requester.clone(),
-            events: config.events.clone(),
+            Ok(change) => change,
+            Err(error) => {
+                self.state.push_notice(NoticeKind::Warning, error);
+                return;
+            }
         };
         self.state.composer.clear();
         self.state.user_shell = UserShell::ChangingDirectory;
@@ -246,13 +213,8 @@ impl Host {
         self.active_job = Some(job_id);
         let sender = self.bg_tx.clone();
         tokio::spawn(async move {
-            let result = tokio::select! {
-                biased;
-                _ = ctx.cancel.cancelled() => Err(ToolError::Cancelled),
-                result = cd::manual(&repo, path, &ctx) => result,
-            };
-            let (kind, text) = match result {
-                Ok(output) => (NoticeKind::Success, output.content),
+            let (kind, text) = match change.await {
+                Ok(dir) => (NoticeKind::Success, format!("Working directory from the next step: {dir}")),
                 Err(ToolError::Cancelled) => (NoticeKind::Warning, "Directory change cancelled.".into()),
                 Err(ToolError::PermissionDenied{..}) => (NoticeKind::Warning, "Directory access denied.".into()),
                 Err(_) => (

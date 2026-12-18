@@ -3232,6 +3232,49 @@ impl AppRuntime {
         Ok(detail)
     }
 
+    /// Navigate inside an existing chat. Reserve the displayed session while
+    /// approvals are pending, but never hold the state lock over a prompt.
+    pub async fn change_session_directory(
+        &self,
+        session_id: &str,
+        workspace: &str,
+        path: Option<String>,
+    ) -> Result<String, String> {
+        let id = parse_session_id(session_id)?;
+        self.begin_scoped_idle_transition(&[id], "Finish the turn before changing directory.")
+            .await?;
+        let result = async {
+            let change = {
+                let state = self.inner.lock().await;
+                let runtime = state
+                    .runtime
+                    .as_ref()
+                    .ok_or_else(|| state.unavailable_error())?;
+                let session = state.session.as_ref().ok_or("Open a chat first.")?;
+                if session.id != id
+                    || session.workspace_path != workspace
+                    || runtime.workspace_key != workspace
+                {
+                    return Err("The active chat changed. Try again.".to_owned());
+                }
+                require_primary(Some(session))?;
+                let runner = runtime.runner_for_agent(session, Some(&state.agent));
+                runtime.prepare_directory_change(&runner, id, path)?
+            };
+            match tokio::time::timeout(Duration::from_secs(120), change).await {
+                Ok(Ok(directory)) => Ok(directory),
+                Ok(Err(opencode_core::tool::ToolError::PermissionDenied { .. })) => {
+                    Err("Directory access denied.".to_owned())
+                }
+                Ok(Err(_)) => Err("Choose an existing directory inside this workspace.".to_owned()),
+                Err(_) => Err("Directory change timed out.".to_owned()),
+            }
+        }
+        .await;
+        self.end_transition().await;
+        result
+    }
+
     /// Ask the existing title model for an editable suggestion, never a write.
     pub async fn generate_title(&self, target: TitleTarget) -> Result<String, String> {
         let (runner, before) = {
