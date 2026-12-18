@@ -58,6 +58,8 @@ use opencode_core::snapshot::{SnapshotError, SnapshotManager, SnapshotRecord};
 
 use crate::migrations::{LATEST_SCHEMA_VERSION, MIGRATIONS};
 
+pub(crate) mod staging;
+
 /// Columns selected when loading a `snapshots` row, in [`decode_record`] order.
 const SNAPSHOT_COLUMNS: &str = "id, session_id, message_id, git_tree_oid, files_json, created_at";
 
@@ -421,7 +423,7 @@ impl Inner {
     fn stage_snapshot_paths(&self, files: &[String]) -> Result<(), SnapshotError> {
         let index_seeded = self.git_dir.join("index").is_file();
         if !index_seeded || files.is_empty() {
-            self.run_git(&["add", "-A"])?;
+            self.run_git_in(&["add", "-A"], None)?;
             return Ok(());
         }
 
@@ -460,7 +462,7 @@ impl Inner {
         }
         let mut args: Vec<&str> = vec!["--literal-pathspecs", "add", "-A", "--"];
         args.extend(stageable.iter().map(String::as_str));
-        self.run_git(&args)?;
+        self.run_git_in(&args, Some(&stageable))?;
         Ok(())
     }
 
@@ -566,10 +568,9 @@ impl Inner {
     ) -> Result<crate::review::SessionReview, SnapshotError> {
         let _guard = self.acquire_lock()?;
         let connection = self.open_database()?;
-        let work_tree = GitWorktreePath::new(&self.git_work_tree)?;
         crate::review::review_session(
             &self.git_dir,
-            work_tree.as_path(),
+            &self.git_work_tree,
             &self.canonical_workspace_root,
             &connection,
             session_id,
@@ -735,8 +736,21 @@ impl Inner {
 
     /// Run one Git command against the hidden repository and workspace.
     fn run_git(&self, args: &[&str]) -> Result<Vec<u8>, SnapshotError> {
-        let work_tree = GitWorktreePath::new(&self.git_work_tree)?;
-        let output = git_command(&self.git_dir, Some(work_tree.as_path()))
+        self.run_git_in(args, Some(&[]))
+    }
+
+    /// Only add needs the current workspace bytes. Pure index/object queries
+    /// use an empty short directory if the real root exceeds MAX_PATH.
+    fn run_git_in(
+        &self,
+        args: &[&str],
+        files: Option<&[String]>,
+    ) -> Result<Vec<u8>, SnapshotError> {
+        let staging = staging::prepare(&self.git_work_tree, &self.git_dir, files)?;
+        let work_tree = staging
+            .as_ref()
+            .map_or(self.git_work_tree.as_path(), tempfile::TempDir::path);
+        let output = git_command(&self.git_dir, Some(work_tree))
             .args(args)
             .output()
             .map_err(|error| {
@@ -1050,6 +1064,15 @@ pub(crate) fn git_process(workspace: Option<&Path>) -> Command {
 /// path argument.
 pub(crate) fn git_command(git_dir: &Path, work_tree: Option<&Path>) -> Command {
     let mut command = git_process(work_tree);
+    // Even git init can inherit an unusable current directory from a CLI
+    // launched inside a deep checkout. Use the short absolute location.
+    #[cfg(windows)]
+    if let Some(base) = work_tree
+        .or_else(|| git_dir.parent())
+        .filter(|dir| dir.is_absolute())
+    {
+        command.current_dir(base);
+    }
     // A CLI started by a Git hook may inherit the user's repository and
     // index. Never let hidden snapshots stage files in that repository.
     for key in [

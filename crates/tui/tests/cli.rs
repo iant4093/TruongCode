@@ -1876,8 +1876,7 @@ async fn sigterm_cancels_turn_and_exits_143() {
 }
 
 #[cfg(windows)]
-#[path = "support/windows_shell.rs"]
-mod windows_shell;
+const SIGNAL_PROBE: &str = "TRUONGCODE_SIGNAL_TEST_PROBE";
 
 #[cfg(windows)]
 #[tokio::test]
@@ -1896,6 +1895,7 @@ async fn ctrl_break_cancels_turn_and_exits_130() {
                 "--nocapture",
             ])
             .env(HELPER, "1")
+            .env_remove(SIGNAL_PROBE)
             .kill_on_drop(true);
         let output = tokio::time::timeout(Duration::from_secs(50), helper.output())
             .await
@@ -1905,7 +1905,26 @@ async fn ctrl_break_cancels_turn_and_exits_130() {
         assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
         return;
     }
+    if std::env::var_os(SIGNAL_PROBE).is_some() {
+        // This invocation is the actual shell descendant. Publish the PID
+        // atomically so the parent cannot observe a partial process number.
+        assert!(std::path::Path::new("signal-probe.cmd").is_file());
+        std::fs::write("sleep.pid.tmp", std::process::id().to_string()).unwrap();
+        std::fs::rename("sleep.pid.tmp", "sleep.pid").unwrap();
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        panic!("the shell descendant was never cancelled");
+    }
     assert_signal_cancels_turn("Ctrl+Break", 130).await;
+}
+
+#[cfg(windows)]
+fn windows_process_running(pid: u32) -> bool {
+    let probe = std::process::Command::new("tasklist.exe")
+        .args(["/NH", "/FO", "CSV", "/FI", &format!("PID eq {pid}")])
+        .output()
+        .expect("probe test shell descendant");
+    assert!(probe.status.success(), "{probe:?}");
+    String::from_utf8_lossy(&probe.stdout).contains(&format!(",\"{pid}\","))
 }
 
 #[cfg(windows)]
@@ -1934,10 +1953,22 @@ async fn assert_signal_cancels_turn(signal: &str, exit_code: i32) {
     let mut command = env.command(&["run", "start a slow command", "--yes", "--json"]);
     command
         .env("ANTHROPIC_API_KEY", TEST_API_KEY)
+        .env_remove("TRUONGCODE_SHELL")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(windows)]
-    command.creation_flags(0x200); // CREATE_NEW_PROCESS_GROUP
+    {
+        // Avoid PowerShell cold startup and encoded command handling. The
+        // short, unquoted batch filename still exercises the real ConPTY path.
+        std::fs::write(
+            env.workspace.join("signal-probe.cmd"),
+            format!("@\"%{SIGNAL_PROBE}%\" --exact ctrl_break_cancels_turn_and_exits_130\r\n"),
+        )
+        .unwrap();
+        command
+            .env(SIGNAL_PROBE, std::env::current_exe().unwrap())
+            .creation_flags(0x200); // CREATE_NEW_PROCESS_GROUP
+    }
     let mut child = command.spawn().expect("spawn opencode-rs for signal test");
     let pid = child.id().expect("child pid");
     let stdout = child.stdout.take().expect("child stdout pipe");
@@ -1952,34 +1983,41 @@ async fn assert_signal_cancels_turn(signal: &str, exit_code: i32) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     let mut events = Vec::new();
     let mut shell_pid = None;
-    while let Ok(Ok(Some(line))) = tokio::time::timeout_at(deadline, lines.next_line()).await {
-        let event: AgentEvent = serde_json::from_str(&line).unwrap_or_else(|error| {
-            panic!("invalid event JSON during {signal} test: {error}\n{line}")
-        });
-        let is_bash_start =
-            matches!(&event, AgentEvent::ToolCallStarted { name, .. } if name == "bash");
-        events.push(event);
-        if is_bash_start && shell_pid.is_none() {
-            // ToolCallStarted precedes spawn. Wait for the actual child so
-            // cancellation also exercises process cleanup.
-            let pid_file = env.workspace.join("sleep.pid");
-            shell_pid = Some(
-                tokio::time::timeout_at(deadline, async {
-                    loop {
-                        if let Some(pid) = std::fs::read_to_string(&pid_file)
-                            .ok()
-                            .and_then(|value| value.trim().parse::<u32>().ok())
-                        {
-                            break pid;
-                        }
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                })
-                .await
-                .expect("test sleep process started"),
-            );
+    let mut bash_started = false;
+    let pid_file = env.workspace.join("sleep.pid");
+    loop {
+        // ToolCallStarted precedes spawn. Drain CLI events while waiting for
+        // the actual descendant, including any error that prevents startup.
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => {
+                panic!("{signal} test timed out, shell PID {shell_pid:?}: {events:?}");
+            }
+            line = lines.next_line() => {
+                let Some(line) = line.expect("read CLI event") else { break };
+                let event: AgentEvent = serde_json::from_str(&line).unwrap_or_else(|error| {
+                    panic!("invalid event JSON during {signal} test: {error}\n{line}")
+                });
+                if matches!(&event, AgentEvent::ToolCallStarted { name, .. } if name == "bash") {
+                    bash_started = true;
+                }
+                events.push(event);
+                continue;
+            }
+            _ = tokio::time::sleep(Duration::from_millis(10)), if bash_started && shell_pid.is_none() => {}
+        }
+        if let Some(descendant) = std::fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|value| value.trim().parse::<u32>().ok())
+        {
+            shell_pid = Some(descendant);
             #[cfg(windows)]
-            send_ctrl_break(pid);
+            {
+                assert!(
+                    windows_process_running(descendant),
+                    "descendant exited before Ctrl+Break"
+                );
+                send_ctrl_break(pid);
+            }
             #[cfg(unix)]
             {
                 let status = std::process::Command::new("kill")
@@ -1991,12 +2029,16 @@ async fn assert_signal_cancels_turn(signal: &str, exit_code: i32) {
             }
         }
     }
-    let shell_pid = shell_pid.expect("expected a ToolCallStarted(bash) event before the deadline");
     let status = tokio::time::timeout(Duration::from_secs(15), child.wait())
         .await
         .expect("the child must exit promptly after cancellation")
         .expect("wait for opencode-rs child");
     let stderr = stderr_task.await.expect("stderr reader task");
+    let shell_pid = shell_pid.unwrap_or_else(|| {
+        panic!(
+            "missing shell startup before {signal}, status {status}: {events:?}; stderr: {stderr}"
+        )
+    });
     assert_eq!(
         status.code(),
         Some(exit_code),
@@ -2004,15 +2046,9 @@ async fn assert_signal_cancels_turn(signal: &str, exit_code: i32) {
     );
     #[cfg(windows)]
     {
-        let probe = std::process::Command::new("tasklist.exe")
-            .args(["/NH", "/FO", "CSV", "/FI", &format!("PID eq {shell_pid}")])
-            .output()
-            .expect("probe test PowerShell process");
-        assert!(probe.status.success(), "{probe:?}");
-        let rows = String::from_utf8_lossy(&probe.stdout);
         assert!(
-            !rows.contains(&format!(",\"{shell_pid}\",")),
-            "PowerShell {shell_pid} survived {signal}: {rows}"
+            !windows_process_running(shell_pid),
+            "shell descendant {shell_pid} survived {signal}"
         );
     }
     #[cfg(unix)]
@@ -2061,7 +2097,7 @@ fn write_sleep_tool_cassette(path: &std::path::Path) {
     #[cfg(unix)]
     let command = "echo $$ > sleep.pid; exec sleep 30";
     #[cfg(windows)]
-    let command = windows_shell::powershell("[IO.File]::WriteAllText((Join-Path $PWD 'sleep.pid'), $PID.ToString()); Start-Sleep -Seconds 30");
+    let command = r".\signal-probe.cmd";
     let event = |name: &str, data: Value| format!("event: {name}\ndata: {data}\n\n");
     let frames = vec![
         event(

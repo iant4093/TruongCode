@@ -298,9 +298,12 @@ fn review_session_inner(
 
     let temp_index =
         TempIndex(std::env::temp_dir().join(format!("truongcode-review-{}.index", Uuid::new_v4())));
+    // Only the selected session paths are staged. All filesystem checks
+    // above and below continue to use the real canonical workspace.
+    let staging = crate::snapshots::staging::prepare(work_tree, git_dir, Some(&paths))?;
     let engine = ReviewGit {
         git_dir,
-        work_tree,
+        work_tree: staging.as_ref().map_or(work_tree, tempfile::TempDir::path),
         index: &temp_index.0,
     };
 
