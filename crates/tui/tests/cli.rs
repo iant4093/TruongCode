@@ -485,7 +485,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
     let session_id = Uuid::parse_str("11111111-2222-3333-4444-555555555555").expect("uuid");
 
     let tui = Cli::try_parse_from(["opencode-rs", "tui"]).expect("tui parses");
-    assert_eq!(tui.command, Some(CliCommand::Tui));
+    assert_eq!(tui.command, Some(CliCommand::Tui(Default::default())));
 
     let run = Cli::try_parse_from([
         "opencode-rs",

@@ -50,6 +50,9 @@
 //! directory or absolute); it never writes to the source file. No path from
 //! the export is ever written to disk.
 
+mod opencode;
+pub use opencode::parse_opencode_text;
+
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read as _, Write as _};

@@ -2523,7 +2523,7 @@ async fn run_context_file_rejects_binary_special_and_excess_inputs_before_openin
     env.write_models(server.base_url());
     env.write_workspace_file("empty", "");
     env.write_workspace_file("blank", "  \r\n");
-    env.write_workspace_file("nul", "private text\0");
+    env.write_workspace_file("contains-nul", "private text\0");
     env.write_workspace_file("binary", "private text\u{7}");
     env.write_workspace_file("image", "GIF89a");
     env.write_workspace_file("doc", "%PDF-1.7");
@@ -2539,7 +2539,7 @@ async fn run_context_file_rejects_binary_special_and_excess_inputs_before_openin
         (vec!["link"], "regular file"),
         (vec!["empty"], "empty"),
         (vec!["blank"], "nonempty"),
-        (vec!["nul"], "binary"),
+        (vec!["contains-nul"], "binary"),
         (vec!["binary"], "binary"),
         (vec!["image"], "use --file"),
         (vec!["doc"], "use --file"),

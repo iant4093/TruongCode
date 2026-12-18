@@ -198,6 +198,8 @@ import { DeleteSessionModal } from './components/DeleteSessionModal';
 import { FileViewer } from './components/FileViewer';
 import { FilesPanel } from './components/FilesPanel';
 import { FindBar } from './components/FindBar';
+import { MessageNav } from './components/MessageNav';
+import { adjacentPrompt, promptRows, scrollToPrompt, type PromptCursor } from './lib/messageNav';
 import { HomeView } from './components/HomeView';
 import { Inspector } from './components/Inspector';
 import { ModelPickerDialog } from './components/ModelPickerDialog';
@@ -843,6 +845,8 @@ interface AppState {
   showJump: boolean;
   /** T22 closed-tab stack (in-memory; newest last) for ⇧⌘T reopen. */
   closedTabs: OpenTab[];
+  messageNavSession: string | null;
+  messageNavAnnouncement: { sessionId: string; turnId?: string; text: string } | null;
   /** T17 in-session find (⌘F): query, active match, total + overlay rectangles. */
   findOpen: boolean;
   findQuery: string;
@@ -1139,6 +1143,8 @@ function initialAppState(): AppState {
     followLatest: true,
     showJump: false,
     closedTabs: [],
+    messageNavSession: null,
+    messageNavAnnouncement: null,
     findOpen: false,
     findQuery: '',
     findIndex: 0,
@@ -1424,6 +1430,8 @@ export function App() {
   const wasEmptyThreadRef = useRef(false);
   const lastErrorNotifyAtRef = useRef(0);
   const scrollerRef = useRef<HTMLDivElement>(null);
+  const promptCursor = useRef<PromptCursor | null>(null);
+  const messageNavFocus = useRef<HTMLElement | null>(null);
   const scrollContentRef = useRef<HTMLDivElement>(null);
   // T17 find / Quick Open / file viewer focus + request bookkeeping.
   const findInputRef = useRef<HTMLInputElement>(null);
@@ -3842,6 +3850,7 @@ export function App() {
   function handleWindowFocus() {
     const cur = ref.current;
     const modalOpenNow =
+      cur.messageNavSession !== null ||
       currentPermission(cur.board.permissions) !== null ||
       cur.workspaceOpen ||
       cur.modelPickerOpen ||
@@ -7846,6 +7855,55 @@ export function App() {
     if (select) input.select();
   }
 
+  function openMessageNav(anchor: Element | null) {
+    const cur = ref.current;
+    const id = cur.board.activeSessionId;
+    if (!id || !canUseWorkbenchOverlay() || cur.findOpen || cur.quickOpenOpen ||
+        cur.fileViewerOpen || !cur.board.turns.some((turn) => turn.request && !turn.steerPending)) return;
+    messageNavFocus.current = anchor instanceof HTMLElement ? anchor : null;
+    update((s) => ({ ...s, messageNavSession: id, projectMenuAnchor: null, sessionMenu: null }));
+  }
+
+  function navigatePrompt(sessionId: string, target: string | -1 | 1) {
+    const cur = ref.current;
+    const scroller = scrollerRef.current;
+    if (!scroller || sessionId !== cur.board.activeSessionId || !canUseWorkbenchOverlay()) return;
+    const turnId = typeof target === 'string'
+      ? target
+      : adjacentPrompt(scroller, sessionId, promptCursor.current, target);
+    if (turnId === undefined) return;
+    if (turnId === null) {
+      jumpToLatest();
+      update((s) => ({ ...s, messageNavAnnouncement: { sessionId, text: 'Latest message' } }));
+      return;
+    }
+    const row = promptRows(cur.board.turns).find((entry) => entry.turnId === turnId);
+    if (!row) return;
+    const cursor = scrollToPrompt(scroller, sessionId, turnId);
+    if (!cursor) return;
+    promptCursor.current = cursor;
+    const near = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 2;
+    update((s) => ({
+      ...s,
+      followLatest: near,
+      showJump: !near,
+      messageNavAnnouncement: { sessionId, turnId, text: `Message ${row.number}. ${row.label.slice(0, 160)}` },
+    }));
+  }
+
+  function closeMessageNav(turnId?: string) {
+    const id = ref.current.messageNavSession;
+    if (!id) return;
+    const anchor = messageNavFocus.current;
+    messageNavFocus.current = null;
+    update((s) => ({ ...s, messageNavSession: null }));
+    requestAnimationFrame(() => {
+      if (ref.current.board.activeSessionId !== id || !canUseWorkbenchOverlay()) return;
+      (anchor?.isConnected ? anchor : scrollerRef.current)?.focus({ preventScroll: true });
+      if (turnId) navigatePrompt(id, turnId);
+    });
+  }
+
   /** Open the in-session find bar (⌘F / palette). */
   function openFind() {
     const cur = ref.current;
@@ -8120,6 +8178,16 @@ export function App() {
     paletteReturnFocusRef.current = null;
     closePalette(false);
     switch (id) {
+      case 'jump-message':
+        openMessageNav(paletteAnchor);
+        return;
+      case 'previous-message':
+      case 'next-message':
+        if (cur.board.activeSessionId) {
+          navigatePrompt(cur.board.activeSessionId, id === 'previous-message' ? -1 : 1);
+          restoreShellFocus(paletteAnchor);
+        }
+        return;
       case 'find-in-session': {
         findReturnFocusRef.current = paletteAnchor;
         update((s) => ({
@@ -8180,6 +8248,9 @@ export function App() {
         return;
       case 'save-session-export':
         void handleSaveSessionExport();
+        return;
+      case 'import-opencode':
+        void handleImportSession(true);
         return;
       case 'import-session':
         void handleImportSession();
@@ -8628,7 +8699,7 @@ export function App() {
    * workspace and opens the new session). Cancelling the picker is a silent
    * no-op; invalid files and busy/import/transition refusals toast cleanly.
    */
-  async function handleImportSession() {
+  async function handleImportSession(fromOpencode = false) {
     flushPendingDeltas();
     const cur = ref.current;
     if (
@@ -8647,9 +8718,9 @@ export function App() {
     }
     update((s) => ({ ...s, importing: true }));
     try {
-      const selected = await pickSessionImportPath();
+      const selected = await pickSessionImportPath(fromOpencode);
       if (selected === null) return;
-      const snapshot = await importSessionFile(selected);
+      const snapshot = await importSessionFile(selected, fromOpencode);
       lastResyncAtRef.current = Date.now();
       lastTurnCountRef.current = 0;
       lastSessionKeyRef.current = null;
@@ -9281,6 +9352,10 @@ export function App() {
   // --- Scroll / follow -----------------------------------------------------
   function handleScroll(event: UIEvent<HTMLDivElement>) {
     const el = event.currentTarget;
+    if (promptCursor.current && Math.abs(el.scrollTop - promptCursor.current.scrollTop) >= 1) {
+      promptCursor.current = null;
+      update((s) => ({ ...s, messageNavAnnouncement: null }));
+    }
     const near = el.scrollHeight - el.scrollTop - el.clientHeight <= 56;
     update((s) =>
       s.followLatest === near && s.showJump === !near
@@ -9290,7 +9365,8 @@ export function App() {
   }
 
   function jumpToLatest() {
-    update((s) => ({ ...s, followLatest: true, showJump: false }));
+    promptCursor.current = null;
+    update((s) => ({ ...s, messageNavAnnouncement: null, followLatest: true, showJump: false }));
     const el = scrollerRef.current;
     if (!el) return;
     el.scrollTo({
@@ -9597,6 +9673,13 @@ export function App() {
     const keymap = effectiveKeymap(cur.preferences.keymapOverrides, IS_MAC_PLATFORM);
     const action = resolveKeymapAction(event, keymap, IS_MAC_PLATFORM);
 
+    if (cur.messageNavSession !== null) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        closeMessageNav();
+      }
+      return;
+    }
     // The palette is modal: only its own search field (or the fallback Esc
     // below) handles keys; no shell shortcut fires behind it.
     if (cur.paletteOpen) {
@@ -10005,6 +10088,20 @@ export function App() {
         if (cur.board.reasoningVariants.length <= 1) return;
         event.preventDefault();
         cycleReasoningVariant();
+        return;
+      }
+      case 'jumpMessage':
+      case 'previousMessage':
+      case 'nextMessage': {
+        if (busyGuard || cur.workspaceBusy || !cur.board.activeSessionId || !canUseWorkbenchOverlay() ||
+            cur.findOpen || cur.secretRequests.pending.length || cur.questions.pending.length ||
+            event.getModifierState('AltGraph')) return;
+        // Leave editing chords and international Ctrl+Alt character entry to native fields.
+        if (event.target instanceof HTMLElement &&
+            (event.target.isContentEditable || event.target.closest('input, textarea, select'))) return;
+        event.preventDefault();
+        if (action === 'jumpMessage') openMessageNav(document.activeElement);
+        else navigatePrompt(cur.board.activeSessionId, action === 'previousMessage' ? -1 : 1);
         return;
       }
       case 'findInSession': {
@@ -10861,7 +10958,20 @@ export function App() {
     };
   });
   const statusText = streamingLabel(board);
+  const messageNavOpen = state.messageNavSession !== null &&
+    state.messageNavSession === board.activeSessionId && state.view === 'workbench' &&
+    state.phase === 'ready' && !state.setupReconfigure && permissionRequest === null &&
+    state.secretRequests.pending.length === 0 && state.questions.pending.length === 0 &&
+    !state.workspaceOpen && !state.workspaceBusy && !state.modelPickerOpen && !state.paletteOpen &&
+    state.pendingSessionId === null && !state.resyncing;
+  useEffect(() => {
+    if (!messageNavOpen && state.messageNavSession !== null) {
+      messageNavFocus.current = null;
+      update((s) => ({ ...s, messageNavSession: null }));
+    }
+  }, [messageNavOpen, state.messageNavSession, update]);
   const modalOpen =
+    messageNavOpen ||
     permissionRequest !== null ||
     state.workspaceOpen ||
     state.paletteOpen ||
@@ -10971,6 +11081,7 @@ export function App() {
     : 0;
   const paletteCommandList = paletteCommands({
     hints: shortcuts,
+    canNavigateMessages: state.view === 'workbench' && !state.findOpen && turns.some((turn) => turn.request && !turn.steerPending),
     hasSession: board.activeSessionId !== null,
     busy: board.busy,
     inspectorOpen: dockTabOpen(state.workspaceDock, 'inspector'),
@@ -11242,6 +11353,8 @@ export function App() {
     lastTurnCountRef.current = turnCount;
     let follow = current.followLatest;
     if (switched || added) {
+      promptCursor.current = null;
+      if (current.messageNavAnnouncement) update((s) => ({ ...s, messageNavAnnouncement: null }));
       follow = true;
       update((s) =>
         s.followLatest && !s.showJump ? s : { ...s, followLatest: true, showJump: false },
@@ -12257,6 +12370,8 @@ export function App() {
                         <TurnCard
                           key={turn.id}
                           turn={turn}
+                          navigationTarget={state.messageNavAnnouncement?.sessionId === board.activeSessionId &&
+                            state.messageNavAnnouncement?.turnId === turn.id}
                           selectedCallId={turnSelectedCallId(turn, board.selectedToolCallId)}
                           onSelectTool={handleSelectTool}
                           onForkHere={handleForkHere}
@@ -12775,6 +12890,18 @@ export function App() {
         />
       )}
 
+      <span className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+        {state.view === 'workbench' && state.messageNavAnnouncement?.sessionId === board.activeSessionId
+          ? state.messageNavAnnouncement?.text : null}
+      </span>
+      {messageNavOpen && (
+        <MessageNav
+          key={state.messageNavSession}
+          rows={promptRows(turns)}
+          onDismiss={() => closeMessageNav()}
+          onPick={closeMessageNav}
+        />
+      )}
       {state.paletteOpen && state.phase === 'ready' && !state.setupReconfigure && (
         <CommandPalette
           watchTick={state.paletteWatchTick}

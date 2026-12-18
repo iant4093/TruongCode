@@ -55,6 +55,9 @@ export type KeymapActionId =
   | 'commandPalette'
   | 'searchSessions'
   | 'findInSession'
+  | 'jumpMessage'
+  | 'previousMessage'
+  | 'nextMessage'
   | 'quickOpen'
   | 'toggleFiles'
   | 'toggleReview'
@@ -239,6 +242,27 @@ export const KEYMAP_ACTIONS: readonly KeymapAction[] = [
     label: 'Toggle sidebar',
     description: 'Toggle sidebar (Side tabs)',
     defaults: { mac: ['Mod+Shift+B'], other: ['Mod+Shift+B'] },
+  },
+  {
+    id: 'jumpMessage',
+    group: 'sessions',
+    label: 'Jump to message…',
+    description: 'Choose a user prompt',
+    defaults: { mac: ['Mod+Shift+J'], other: ['Mod+Shift+J'] },
+  },
+  {
+    id: 'previousMessage',
+    group: 'sessions',
+    label: 'Previous message',
+    description: 'Go to the previous user prompt',
+    defaults: { mac: ['Mod+Alt+['], other: ['Mod+Alt+['] },
+  },
+  {
+    id: 'nextMessage',
+    group: 'sessions',
+    label: 'Next message',
+    description: 'Go to the next user prompt',
+    defaults: { mac: ['Mod+Alt+]'], other: ['Mod+Alt+]'] },
   },
   {
     id: 'previousSession',
@@ -1256,6 +1280,9 @@ function buildDefaultSwallow(isMac: boolean): Set<string> {
     // Arrow navigation defaults stay native when unbound so text selection and
     // caret movement keep working in inputs.
     if (
+      action.id === 'previousMessage' ||
+      action.id === 'nextMessage' ||
+      action.id === 'jumpMessage' ||
       action.id === 'previousSession' ||
       action.id === 'nextSession' ||
       action.id === 'previousUnseen' ||

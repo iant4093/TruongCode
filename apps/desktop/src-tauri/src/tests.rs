@@ -466,6 +466,7 @@ fn two_question_answers() -> Vec<QuestionAnswerInput> {
 pub(crate) struct ScriptedTurn {
     frames: Vec<String>,
     delay: Duration,
+    release: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
 impl ScriptedTurn {
@@ -473,11 +474,26 @@ impl ScriptedTurn {
         Self {
             frames,
             delay: Duration::ZERO,
+            release: None,
         }
     }
 
     fn delayed(frames: Vec<String>, delay: Duration) -> Self {
-        Self { frames, delay }
+        Self {
+            delay,
+            ..Self::new(frames)
+        }
+    }
+
+    fn gated(frames: Vec<String>) -> (Self, tokio::sync::oneshot::Sender<()>) {
+        let (release, gate) = tokio::sync::oneshot::channel();
+        (
+            Self {
+                release: Some(gate),
+                ..Self::new(frames)
+            },
+            release,
+        )
     }
 }
 
@@ -600,6 +616,11 @@ async fn serve_connection(
         let _ = stream.shutdown().await;
         return Ok(());
     };
+    if let Some(release) = turn.release {
+        if release.await.is_err() {
+            return Ok(());
+        }
+    }
     if !turn.delay.is_zero() {
         tokio::time::sleep(turn.delay).await;
     }
@@ -11475,6 +11496,61 @@ async fn rename_and_export_ipc_commands_are_registered_with_the_documented_wire_
         json_text,
         "import never writes to the selected file"
     );
+    // Only the explicit OpenCode path may consume this format. No generic
+    // fallback, trusted workspace/model metadata or executable tool history.
+    let external = export_dir.path().join("opencode.json");
+    let payload = json!({
+        "info":{"id":"ses_external", "title":"Imported text", "directory":"/private/source",
+                "model":"private-model", "mode":"explore", "permission":"allow"},
+        "messages":[
+            {"type":"user", "id":"msg_first", "text":"Visible request"},
+            {"type":"assistant", "id":"msg_second","content":[
+                {"type":"reasoning","text":"PRIVATE_REASONING"},
+                {"type":"tool","text":"PRIVATE_TOOL"},
+                {"type":"text","synthetic":true,"text":"PRIVATE_CONTEXT"},
+                {"type":"text","text":"Visible reply"}
+            ]}
+        ]
+    })
+    .to_string();
+    std::fs::write(&external, &payload).expect("write OpenCode fixture");
+    invoke_ipc(&webview, "import_session_file", json!({"path":external}))
+        .expect_err("ordinary session import cannot guess a foreign format");
+    invoke_ipc(
+        &webview,
+        "import_session_file",
+        json!({"path":saved_path,"fromOpencode":true}),
+    )
+    .expect_err("explicit OpenCode import cannot fall back to a native export");
+    let migrated = invoke_ipc(
+        &webview,
+        "import_session_file",
+        json!({"path":external,"fromOpencode":true}),
+    )
+    .expect("opt-in migration");
+    assert_eq!(migrated["sessions"].as_array().map(Vec::len), Some(3));
+    assert_eq!(migrated["workspace_path"], imported["workspace_path"]);
+    assert_eq!(
+        migrated["session"]["model_id"],
+        imported["session"]["model_id"]
+    );
+    assert_eq!(migrated["session"]["mode"], imported["session"]["mode"]);
+    assert_eq!(migrated["session"]["title"], "Imported text");
+    assert_eq!(migrated["messages"].as_array().map(Vec::len), Some(2));
+    assert_eq!(
+        migrated["messages"][0]["parts"],
+        json!([{"type":"text","text":"Visible request"}])
+    );
+    assert_eq!(
+        migrated["messages"][1]["parts"],
+        json!([{"type":"text","text":"Visible reply"}])
+    );
+    assert!(!migrated.to_string().contains("PRIVATE_"));
+    assert_eq!(
+        std::fs::read_to_string(&external).expect("untouched source"),
+        payload
+    );
+
     let relative_import = invoke_ipc(
         &webview,
         "import_session_file",
@@ -30233,20 +30309,26 @@ async fn user_prompt_racing_the_auto_resume_delivers_the_notice_in_that_turn_onl
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn auto_resume_at_the_concurrency_cap_leaves_notices_pending_for_the_next_user_turn() {
+    // Process startup time (particularly cold Windows PowerShell) must not
+    // decide which session gets a slot. Hold the shell until all four model
+    // requests are in flight and keep those responses gated until checked.
+    #[cfg(windows)]
+    let shell = &test_powershell(
+        "for ($i=0; $i -lt 1500; $i++) { if (Test-Path -LiteralPath 'cap.ready') { [Console]::Write('CAP_DONE'+[char]10); exit 0 }; Start-Sleep -Milliseconds 20 }; exit 1"
+    );
+    #[cfg(not(windows))]
+    let shell = "i=0; while [ ! -f cap.ready ]; do i=$((i+1)); [ $i -lt 1500 ] || exit 1; sleep 0.02; done; printf 'CAP_DONE\\n'";
     let mut scripts = vec![
-        ScriptedTurn::new(bash_background_tool_turn(&delayed_shell(
-            1400,
-            Some("CAP_DONE"),
-        ))),
+        ScriptedTurn::new(bash_background_tool_turn(shell)),
         ScriptedTurn::new(text_turn("started the cap shell")),
     ];
     // Four slow turns that hold all MAX_CONCURRENT_TURNS (4) slots when the
     // shell exits.
+    let mut releases = Vec::new();
     for index in 0..4 {
-        scripts.push(ScriptedTurn::delayed(
-            text_turn(&format!("slow turn {index}")),
-            Duration::from_millis(2000),
-        ));
+        let (turn, release) = ScriptedTurn::gated(text_turn(&format!("slow turn {index}")));
+        scripts.push(turn);
+        releases.push(release);
     }
     scripts.push(ScriptedTurn::new(text_turn(
         "the next user turn saw CAP_DONE",
@@ -30299,6 +30381,8 @@ async fn auto_resume_at_the_concurrency_cap_leaves_notices_pending_for_the_next_
     }
     // The shell exits while all 4 slots are taken: the debounce fires at the
     // cap, refuses to start, and leaves the notice pending (no retry loop).
+    wait_for_turn_requests(&provider, 6, EVENT_TIMEOUT).await;
+    std::fs::write(fixture.workspace.join("cap.ready"), "").expect("release cap shell");
     t90_wait_for_pending_notices(session_a, 1, EVENT_TIMEOUT).await;
     tokio::time::sleep(BACKGROUND_RESUME_DEBOUNCE + Duration::from_millis(350)).await;
     assert_eq!(
@@ -30327,6 +30411,9 @@ async fn auto_resume_at_the_concurrency_cap_leaves_notices_pending_for_the_next_
     );
 
     // Let the slow turns finish; nothing auto-starts for A afterwards.
+    for release in releases {
+        release.send(()).expect("model request remains in flight");
+    }
     wait_until_idle(&runtime, Duration::from_secs(8)).await;
     assert_eq!(
         BackgroundShells::global().pending_notice_count(session_a),

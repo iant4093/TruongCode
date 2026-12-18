@@ -238,6 +238,7 @@ function TurnCardImpl({
   onOpenSessionLink,
   onQuote,
   sendingImage = false,
+  navigationTarget = false,
 }: {
   turn: TurnView;
   selectedCallId: string | null;
@@ -259,6 +260,7 @@ function TurnCardImpl({
    * + validation phase is not mistaken for a stuck provider.
    */
   sendingImage?: boolean;
+  navigationTarget?: boolean;
 }) {
   const feed = useMemo(() => turnFeed(turn), [turn]);
   // T46 source anchors recorded with a quote: the request message for user
@@ -471,6 +473,8 @@ function TurnCardImpl({
     <article
       className={`turn${streaming ? ' is-streaming' : ''}`}
       data-turn-id={turn.id}
+      data-prompt-turn={turn.request && !turn.steerPending ? '' : undefined}
+      aria-current={navigationTarget ? 'true' : undefined}
       onContextMenu={handleTurnContextMenu}
     >
       {turn.request && (

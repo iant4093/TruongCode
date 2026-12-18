@@ -1,0 +1,266 @@
+//! Register a trusted global MCP server without connecting to it. Keep
+//! existing TOML bytes intact and validate the proposed file before replacing it.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+
+use opencode_integrations::config::{
+    load_config, parse_opencode_mcp_import, ConfigPaths, McpServerConfig, McpTransport,
+};
+use serde_json::json;
+use uuid::Uuid;
+
+use super::{CliError, EXIT_SUCCESS};
+
+/// Add either a local executable and arguments after -- or a remote endpoint.
+#[derive(Clone, PartialEq, Eq, clap::Args)]
+pub struct McpAddArgs {
+    /// Lowercase server name. May include digits, hyphens and underscores.
+    name: String,
+    /// Confirm registration in the trusted global config. Project MCP is disabled.
+    #[arg(long, required = true)]
+    global: bool,
+    /// Register without enabling the server.
+    #[arg(long)]
+    disabled: bool,
+    /// Streamable HTTP endpoint.
+    #[arg(long, value_name = "URL")]
+    url: Option<String>,
+    /// HTTP header for a remote server. Repeat for multiple headers.
+    #[arg(long, value_name = "NAME=VALUE")]
+    header: Vec<String>,
+    /// Environment variable for a local server. Repeat for multiple variables.
+    #[arg(long, value_name = "KEY=VALUE")]
+    env: Vec<String>,
+    /// Executable followed by its arguments. No shell expansion.
+    #[arg(last = true, value_name = "COMMAND")]
+    command: Vec<String>,
+}
+
+// Even accidental debug logging of CLI arguments must not expose credentials.
+impl std::fmt::Debug for McpAddArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpAddArgs")
+            .field("disabled", &self.disabled)
+            .finish_non_exhaustive()
+    }
+}
+
+fn error(message: &str) -> CliError {
+    CliError::Message(message.into())
+}
+
+fn pairs(values: &[String], case_insensitive: bool) -> Result<BTreeMap<&str, &str>, CliError> {
+    let mut result = BTreeMap::new();
+    for pair in values {
+        let (key, value) = pair
+            .split_once('=')
+            .ok_or_else(|| error("Expected a NAME=VALUE pair."))?;
+        if (case_insensitive
+            && result
+                .keys()
+                .any(|other: &&str| other.eq_ignore_ascii_case(key)))
+            || result.insert(key, value).is_some()
+        {
+            return Err(error("Duplicate environment variable or HTTP header."));
+        }
+    }
+    Ok(result)
+}
+
+fn prepare(args: &McpAddArgs) -> Result<McpServerConfig, CliError> {
+    if !args.global {
+        return Err(error("MCP registration requires --global."));
+    }
+    let entry = match (&args.url, args.command.is_empty()) {
+        (Some(url), true) if args.env.is_empty() => json!({
+            "type":"remote", "url":url, "headers":pairs(&args.header,true)?, "enabled":!args.disabled
+        }),
+        (None, false) if args.header.is_empty() => json!({
+            "type":"local", "command":args.command, "environment":pairs(&args.env,cfg!(windows))?, "enabled":!args.disabled
+        }),
+        _ => return Err(error("Use --url URL with optional --header, or -- COMMAND ARGS with optional --env before --.")),
+    };
+    let source = json!({"mcp":{"servers":{(args.name.clone()):entry}}}).to_string();
+    let server = parse_opencode_mcp_import(&source)
+        .ok()
+        .and_then(|outcome| outcome.servers.into_iter().next())
+        .filter(|server| server.importable && server.name == args.name)
+        .ok_or_else(|| {
+            error("Invalid MCP server. Check the name, command or HTTP(S) URL and key/value pairs.")
+        })?;
+    let mut config = server.config;
+    // Import trims values for a form. CLI argv is already tokenized. Keep
+    // significant argument whitespace and reject controls before persistence.
+    if let Some((program, argv)) = args.command.split_first() {
+        if config.command.as_ref() != Some(program)
+            || argv
+                .iter()
+                .any(|arg| arg.chars().any(char::is_control) || arg.chars().count() > 2048)
+        {
+            return Err(error("Invalid command or argument."));
+        }
+        config.args = argv.to_vec();
+    }
+    Ok(config)
+}
+
+fn direct_entry(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Reject junctions and other reparse points as well as symlinks.
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+    }
+    #[cfg(not(windows))]
+    {
+        !metadata.is_symlink()
+    }
+}
+
+fn verify_directory(path: &Path) -> Result<(), CliError> {
+    if fs::symlink_metadata(path).is_ok_and(|meta| direct_entry(&meta) && meta.is_dir()) {
+        Ok(())
+    } else {
+        Err(error(
+            "The global config directory must be a real directory.",
+        ))
+    }
+}
+
+fn read_current(path: &Path) -> Result<Option<String>, CliError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if direct_entry(&metadata) && metadata.is_file() => fs::read_to_string(path)
+            .map(Some)
+            .map_err(|_| error("Could not read the global configuration.")),
+        Ok(_) => Err(error(
+            "Global config.toml must be a regular file, not a link.",
+        )),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(error("Could not inspect the global configuration.")),
+    }
+}
+
+struct Pending {
+    path: PathBuf,
+    published: bool,
+}
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn register(mut paths: ConfigPaths, config: &McpServerConfig) -> Result<(), CliError> {
+    let dir = &paths.global_config_dir;
+    if !dir.is_absolute() {
+        return Err(error("The global config directory must be absolute."));
+    }
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(dir)
+        .map_err(|_| error("Could not create the global config directory."))?;
+    verify_directory(dir)?;
+    let destination = paths.global_config.clone();
+    let original = read_current(&destination)?;
+    let mut table =
+        toml::Table::try_from(config).map_err(|_| error("Could not encode the MCP server."))?;
+    table.remove("name");
+    match config.transport {
+        McpTransport::Stdio => {
+            table.remove("headers");
+        }
+        McpTransport::StreamableHttp => {
+            table.remove("env");
+            table.remove("args");
+        }
+    }
+    let servers = BTreeMap::from([(&config.name, table)]);
+    let addition = toml::to_string(&BTreeMap::from([(
+        "mcp",
+        BTreeMap::from([("servers", servers)]),
+    )]))
+    .map_err(|_| error("Could not encode the MCP settings."))?;
+
+    // A fixed sibling opened exclusively also serializes concurrent add calls.
+    // Acquire ownership before installing our cleanup guard.
+    let temp = dir.join(".config.toml.mcp-add.tmp");
+    let mut options = fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temp).map_err(|_| {
+        error("Could not create a private temporary file. Check directory permissions and concurrent registrations.")
+    })?;
+    let mut pending = Pending {
+        path: temp,
+        published: false,
+    };
+    let existing = original.as_deref().unwrap_or_default();
+    let parsed = toml::from_str::<toml::Table>(existing)
+        .map_err(|_| error("Invalid global config.toml."))?;
+    if parsed
+        .get("mcp")
+        .and_then(|m| m.get("servers"))
+        .and_then(|s| s.get(&config.name))
+        .is_some()
+    {
+        return Err(error("This MCP server is already registered."));
+    }
+    writeln!(file, "{existing}\n{addition}")
+        .and_then(|()| file.sync_all())
+        .map_err(|_| error("Could not save the proposed MCP configuration."))?;
+    drop(file);
+    // Use the production settings loader on exactly the staged file. Point
+    // the optional project layer at a nonexistent root to avoid consulting
+    // the invoking workspace for a trusted global operation.
+    paths.global_config = pending.path.clone();
+    paths.workspace_root = dir.join(Uuid::new_v4().to_string());
+    paths.project_config = paths.workspace_root.join("opencode.toml");
+    let loaded = load_config(&paths)
+        .map_err(|_| error("Invalid global config.toml or incompatible MCP table."))?;
+    if loaded.mcp_server(&config.name) != Some(config) {
+        return Err(error(
+            "MCP registration did not round-trip through the settings loader.",
+        ));
+    }
+    verify_directory(dir)?;
+    if read_current(&destination)? != original
+        || !fs::symlink_metadata(&pending.path)
+            .is_ok_and(|meta| direct_entry(&meta) && meta.is_file())
+    {
+        return Err(error(
+            "Global config.toml changed during registration. Retry the command.",
+        ));
+    }
+    fs::rename(&pending.path, destination)
+        .map_err(|_| error("Could not atomically replace global config.toml."))?;
+    pending.published = true;
+    Ok(())
+}
+
+pub(super) fn command(args: McpAddArgs) -> Result<i32, CliError> {
+    let config = prepare(&args)?;
+    let paths = ConfigPaths::from_env(".")
+        .map_err(|_| error("Could not locate the global configuration."))?;
+    register(paths, &config)?;
+    println!(
+        "Registered a {}global MCP server.",
+        if config.enabled { "" } else { "disabled " }
+    );
+    Ok(EXIT_SUCCESS)
+}

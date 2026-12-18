@@ -3530,6 +3530,13 @@ impl AppRuntime {
     /// [`Self::import_session_file`]) is only read, never written.
     pub async fn import_session_json(&self, json: &str) -> Result<WorkspaceSnapshot, String> {
         let parsed = crate::session_import::parse_session_import(json)?;
+        self.import_parsed_session(parsed).await
+    }
+
+    async fn import_parsed_session(
+        &self,
+        parsed: crate::session_import::ParsedSessionImport,
+    ) -> Result<WorkspaceSnapshot, String> {
         self.begin_scoped_idle_transition(&[], "Turn is running. Stop it first, then import.")
             .await?;
         let result: Result<(), String> = async {
@@ -3571,6 +3578,18 @@ impl AppRuntime {
         self.end_transition().await;
         result?;
         self.snapshot().await
+    }
+
+    /// Explicit local OpenCode migration. Use the current workspace, model and
+    /// mode, with only visible user and assistant text from the source.
+    pub(crate) async fn import_opencode_text_file(
+        &self,
+        path: &str,
+    ) -> Result<WorkspaceSnapshot, String> {
+        let json = crate::session_import::read_session_import_file(path)?;
+        let parsed = opencode_tui::cli::transfer::parse_opencode_text(&json)
+            .map_err(|error| error.to_string())?;
+        self.import_parsed_session(parsed).await
     }
 
     /// T58: read a user-selected session export file (absolute, existing

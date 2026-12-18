@@ -60,9 +60,13 @@ use crate::tui::sessions::{
 };
 use crate::tui::state::{
     AgentChoice, AppState, CommandInvocation, Effect, NoticeKind, Overlay, TranscriptEntry,
+    UserShell,
 };
 use crate::tui::terminal::TuiTerminal;
 use crate::tui::{redo_last_snapshot, undo_last_snapshot, TuiError, TuiOptions, UndoError};
+
+#[path = "user_shell.rs"]
+mod user_shell;
 
 /// Tick interval for the spinner animation while a turn is active.
 const TICK_INTERVAL: Duration = Duration::from_millis(120);
@@ -94,6 +98,12 @@ struct SubtaskOutcome {
 
 /// Results sent back from background turn / compaction tasks.
 enum Background {
+    UserShell {
+        job_id: u64,
+        session: Uuid,
+        kind: NoticeKind,
+        text: String,
+    },
     Turn {
         job_id: u64,
         result: Result<TurnOutcome, AgentError>,
@@ -159,6 +169,9 @@ pub(crate) struct Host {
 
 impl Drop for Host {
     fn drop(&mut self) {
+        if self.state.user_shell == UserShell::Running {
+            self.runner.cancel();
+        }
         // T101: never leave a `question` tool future waiting if the host is
         // dropped (quit path, error return or test teardown).
         self.questions.cancel_all();
@@ -308,7 +321,16 @@ fn persist_subtask_result(repository: &SqliteRepository, record: SubtaskRecord<'
 impl Host {
     /// Build the host and its first session. The event receiver is subscribed
     /// **before** `create_session` so the `SessionCreated` event is observed.
-    pub(crate) fn new(mut runtime: Runtime, options: TuiOptions) -> Result<Self, TuiError> {
+    pub(crate) fn new(runtime: Runtime, options: TuiOptions) -> Result<Self, TuiError> {
+        Self::open(runtime, options, None, None)
+    }
+
+    pub(crate) fn open(
+        mut runtime: Runtime,
+        options: TuiOptions,
+        existing: Option<SessionRecord>,
+        agent: Option<String>,
+    ) -> Result<Self, TuiError> {
         // T101: only the interactive TUI host attaches the ask-user `question`
         // tool (headless `run` and plain `Runtime::build` never register it).
         // The broker's events feed a dedicated channel selected in the loop.
@@ -328,8 +350,21 @@ impl Host {
         let secret_store = EnvSecretStore::from_paths(&runtime.loaded.paths);
         runtime.attach_request_secret_tool(Arc::clone(&secrets), secret_store.clone());
         let events = runtime.events.subscribe();
-        let session = runtime.create_session()?;
-        let runner = runtime.runner_for(&session);
+        let (session, messages) = if let Some(session) = existing {
+            let messages = load_replay(&runtime.repository, &session, options.mini_replay)
+                .map_err(crate::runtime::RuntimeError::from)?;
+            (session, messages)
+        } else {
+            let session = runtime.create_session()?;
+            if let Some(name) = agent.as_deref() {
+                if let Err(error) = runtime.repository.set_session_agent(session.id, Some(name)) {
+                    let _ = runtime.repository.delete_session(session.id);
+                    return Err(crate::runtime::RuntimeError::from(error).into());
+                }
+            }
+            (session, Vec::new())
+        };
+        let runner = runtime.runner_for_agent(&session, agent.as_deref());
         let mut state = AppState::new(runtime.workspace_root.clone())
             .with_mode(session.mode)
             .with_model(runtime.model.id.clone())
@@ -340,7 +375,9 @@ impl Host {
                 &runtime.workspace_root,
                 MAX_WORKSPACE_FILES,
             ));
-        state.begin_session(&session, &[]);
+        state.mini_replay = options.mini_replay;
+        state.begin_session(&session, &messages);
+        state.set_active_agent(agent.clone());
         state.model_id = runtime.model.id.clone();
         let (bg_tx, bg_rx) = mpsc::unbounded_channel();
         // T90: listen for background-shell completions in this workspace and
@@ -381,7 +418,7 @@ impl Host {
             bg_rx,
             job_seq: 0,
             active_job: None,
-            active_agent: None,
+            active_agent: agent,
             turn_runner: None,
             subtask: None,
             denied_at_turn_start: false,
@@ -394,6 +431,18 @@ impl Host {
             secret_rx,
             turn_children: HashSet::new(),
         })
+    }
+
+    /// Submit once through the composer, without synthesizing typed command
+    /// prefixes. Interactive permission prompts still use the normal event loop.
+    pub(crate) async fn submit_initial(&mut self, prompt: &str) {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        self.state.composer.set_text(prompt);
+        self.handle_terminal_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )))
+        .await;
     }
 
     /// Run the event loop until the user quits, then shut down MCP/LSP children
@@ -497,6 +546,15 @@ impl Host {
                     self.execute_effect(effect).await;
                 }
             }
+            Event::Paste(_) if self.state.user_shell == UserShell::Running => {}
+            Event::Paste(text)
+                if self.state.user_shell == UserShell::Editing && text.contains(['\n', '\r']) =>
+            {
+                self.state.push_notice(
+                    NoticeKind::Warning,
+                    "Paste a single command without line breaks.",
+                );
+            }
             Event::Paste(text) => self.state.handle_paste(&text),
             Event::Mouse(mouse) => self.state.handle_mouse(mouse.kind),
             Event::Resize(_, _) => {
@@ -512,6 +570,7 @@ impl Host {
             && matches!(
                 effect,
                 Effect::SendPrompt(_)
+                    | Effect::RunShell { .. }
                     | Effect::Fork { .. }
                     | Effect::SendCommand(_)
                     | Effect::AttachFile { .. }
@@ -530,6 +589,7 @@ impl Host {
         }
         match effect {
             Effect::SendPrompt(prompt) => self.start_turn(prompt, false),
+            Effect::RunShell { session } => self.start_user_shell(session),
             Effect::Queue { session } => {
                 if let Some(job) = self
                     .active_job
@@ -980,16 +1040,17 @@ impl Host {
             );
             return;
         }
-        let messages = match self.runtime.repository.load_messages(id) {
-            Ok(messages) => messages,
-            Err(error) => {
-                self.state.push_notice(
-                    NoticeKind::Error,
-                    format!("Failed to load session messages: {error}"),
-                );
-                return;
-            }
-        };
+        let messages =
+            match load_replay(&self.runtime.repository, &session, self.options.mini_replay) {
+                Ok(messages) => messages,
+                Err(error) => {
+                    self.state.push_notice(
+                        NoticeKind::Error,
+                        format!("Failed to load session messages: {error}"),
+                    );
+                    return;
+                }
+            };
         self.activate_session(session, &messages).await;
     }
 
@@ -1123,7 +1184,10 @@ impl Host {
     ) -> Result<(SessionRecord, Vec<Message>), StorageError> {
         let repo = &self.runtime.repository;
         if let Some(next) = remaining.iter().find(|row| row.parent_id.is_none()) {
-            return Ok((next.clone(), repo.load_messages(next.id)?));
+            return Ok((
+                next.clone(),
+                load_replay(repo, next, self.options.mini_replay)?,
+            ));
         }
         let new = NewSession::new(
             self.runtime.workspace_key.clone(),
@@ -2018,6 +2082,14 @@ impl Host {
 
     async fn handle_background(&mut self, message: Background) {
         match message {
+            Background::UserShell {
+                job_id,
+                session,
+                kind,
+                text,
+            } => {
+                self.finish_user_shell(job_id, session, kind, text);
+            }
             Background::ShellCompleted { session_id } => {
                 // T90: debounced completion wake-up. Only the displayed session
                 // can auto-resume in the single-session TUI, and only while it
@@ -2026,7 +2098,11 @@ impl Host {
                 // the pending count is the final source of truth. Never retry
                 // in a loop: a refused/idle-race attempt simply waits for the
                 // next user turn or the next completion.
-                if self.quitting || self.state.busy || session_id != self.session_id {
+                if self.quitting
+                    || self.state.busy
+                    || self.state.user_shell != UserShell::Off
+                    || session_id != self.session_id
+                {
                     return;
                 }
                 if BackgroundShells::global().pending_notice_count(session_id) == 0 {
@@ -2219,6 +2295,17 @@ impl Host {
                     .finish_subtask(&call_id, &output, is_error, truncated, stop);
             }
         }
+    }
+}
+
+fn load_replay(
+    repo: &SqliteRepository,
+    session: &SessionRecord,
+    limit: Option<usize>,
+) -> Result<Vec<Message>, StorageError> {
+    match limit {
+        Some(limit) if session.parent_id.is_none() => repo.load_replay_messages(session.id, limit),
+        _ => repo.load_messages(session.id),
     }
 }
 
@@ -2579,6 +2666,154 @@ mod tests {
             .await
             .expect("build TUI runtime");
         Host::new(runtime, fixture.options()).expect("build TUI host")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn launch_restores_history_and_sends_one_prompt_using_the_selected_agent() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_project_agent(
+            "coach",
+            "---\ndescription: Coach\nmode: primary\n---\nLAUNCH_AGENT_MARKER\n",
+        );
+        let options = fixture.options();
+        let runtime = Runtime::build(options.runtime_options())
+            .await
+            .expect("build");
+        let session = runtime
+            .create_session_with_title("Original")
+            .expect("session");
+        runtime
+            .repository
+            .append_message(&Message::new(
+                session.id,
+                Role::User,
+                vec![MessagePart::text("INITIAL_USER_MARKER")],
+                opencode_core::now_millis(),
+            ))
+            .expect("initial user");
+        runtime
+            .repository
+            .append_message(&Message::new(
+                session.id,
+                Role::Assistant,
+                vec![MessagePart::text("INITIAL_REPLY_MARKER")],
+                opencode_core::now_millis(),
+            ))
+            .expect("initial reply");
+        runtime
+            .repository
+            .set_session_agent(session.id, Some("coach"))
+            .expect("save agent");
+        let saved = runtime
+            .repository
+            .get_session_agent(session.id)
+            .expect("load agent");
+        let mut host =
+            Host::open(runtime, options, Some(session.clone()), saved).expect("open session");
+        assert_eq!(host.session_id, session.id);
+        assert_eq!(host.state.session_title, "Original");
+        assert_eq!(host.state.active_agent_label(), "coach");
+        assert_eq!(host.runtime.repository.list_sessions().unwrap().len(), 1);
+        assert!(rendered_screen(&host.state).contains("INITIAL_REPLY_MARKER"));
+        assert!(provider.turn_requests().is_empty());
+        // Command-line text is not a typed '!' key event. A launch must not
+        // accidentally opt into the terminal's local shell mode.
+        host.submit_initial("! explain this notation").await;
+        next_turn(&mut host).await;
+        let requests = provider.turn_requests();
+        assert_eq!(requests.len(), 1);
+        for marker in [
+            "INITIAL_USER_MARKER",
+            "INITIAL_REPLY_MARKER",
+            "LAUNCH_AGENT_MARKER",
+            "! explain this notation",
+        ] {
+            assert!(requests[0].contains(marker), "missing {marker}");
+        }
+        assert_eq!(host.runtime.repository.list_sessions().unwrap().len(), 1);
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn mini_replay_keeps_permissions_and_cancellation_across_resize() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_global_config("[permissions]\nbash = \"ask\"\n");
+        let mut options = fixture.options();
+        options.mini_replay = Some(0);
+        let runtime = Runtime::build(options.runtime_options()).await.unwrap();
+        let mut host = Host::new(runtime, options).unwrap();
+        submit_draft(&mut host, "!echo denied > marker.txt").await;
+        answer_read_prompt(&mut host, "echo denied > marker.txt", 'x').await;
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 14)).unwrap();
+        for (width, height) in [(60, 14), (32, 10), (98, 21)] {
+            terminal.backend_mut().resize(width, height);
+            host.handle_terminal_event(Event::Resize(width, height))
+                .await;
+            terminal
+                .draw(|frame| render::draw(frame, &host.state))
+                .unwrap();
+            assert!(host.state.pending_permission.is_some());
+        }
+        assert!(rendered_screen(&host.state).contains("allow once"));
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        assert!(finish_local_command(&mut host).await.contains("denied"));
+        assert!(!fixture.workspace.join("marker.txt").exists());
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn mini_replay_bounds_the_screen_but_preserves_full_provider_context_and_forks() {
+        for limit in [0, 1, 2] {
+            let provider = MockAnthropic::start().await;
+            let fixture = TuiFixture::new(&provider.base_url);
+            let mut options = fixture.options();
+            options.mini_replay = Some(limit);
+            let runtime = Runtime::build(options.runtime_options()).await.unwrap();
+            let session = runtime.create_session_with_title("Replayed").unwrap();
+            let repo = &runtime.repository;
+            for (role, text) in [
+                (Role::User, "EARLIER_USER"),
+                (Role::Assistant, "EARLIER_REPLY"),
+                (Role::User, "RECENT_USER"),
+                (Role::Assistant, "RECENT_REPLY"),
+            ] {
+                let msg = Message::text(session.id, role, text, opencode_core::now_millis());
+                repo.append_message(&msg).unwrap();
+            }
+            let saved = repo.get_session(session.id).unwrap().unwrap();
+            let fork = repo.fork_session_copy(&saved, "Copy", None, false).unwrap();
+            assert_eq!(repo.load_messages(fork.session.id).unwrap().len(), 4);
+            assert_eq!(
+                repo.load_replay_messages(saved.id, limit).unwrap().len(),
+                limit
+            );
+            let mut host = Host::open(runtime, options, Some(saved), None).unwrap();
+            let screen = rendered_screen(&host.state);
+            assert!(screen.contains("mini"));
+            assert!(!screen.contains("EARLIER_USER"));
+            assert!(!screen.contains("EARLIER_REPLY"));
+            assert_eq!(screen.contains("RECENT_USER"), limit == 2);
+            assert_eq!(screen.contains("RECENT_REPLY"), limit >= 1);
+            assert_eq!(host.state.transcript.len(), limit);
+            host.submit_initial("next question").await;
+            next_turn(&mut host).await;
+            let requests = provider.turn_requests();
+            for marker in [
+                "EARLIER_USER",
+                "EARLIER_REPLY",
+                "RECENT_USER",
+                "RECENT_REPLY",
+                "next question",
+            ] {
+                assert!(requests[0].contains(marker), "{marker}");
+            }
+            assert!(rendered_screen(&host.state).contains("next question"));
+            provider.shutdown();
+        }
     }
 
     fn rendered_screen(state: &AppState) -> String {
@@ -3737,6 +3972,7 @@ mod tests {
                 outcome
             }
             Background::Subtask(_) => panic!("expected a turn result, got a subtask"),
+            Background::UserShell { .. } => panic!("expected a turn result, got a local command"),
             Background::Compact { .. } => panic!("expected a turn result, got compaction"),
             Background::ShellCompleted { .. } => panic!("expected a turn result, got shell wakeup"),
         }
@@ -3756,6 +3992,9 @@ mod tests {
                 child_id
             }
             Background::Turn { .. } => panic!("expected a subtask result, got a turn"),
+            Background::UserShell { .. } => {
+                panic!("expected a subtask result, got a local command")
+            }
             Background::Compact { .. } => panic!("expected a subtask result, got compaction"),
             Background::ShellCompleted { .. } => {
                 panic!("expected a subtask result, got shell wakeup")
@@ -3831,6 +4070,243 @@ mod tests {
 
     /// Wait for the next ask-user form to be announced and presented, returning
     /// a snapshot of its pending identity/questions (the modal stays active).
+    async fn finish_local_command(host: &mut Host) -> String {
+        let event = tokio::time::timeout(Duration::from_secs(10), host.bg_rx.recv())
+            .await
+            .expect("local shell finished")
+            .unwrap();
+        assert!(matches!(event, Background::UserShell { .. }));
+        host.handle_background(event).await;
+        assert_eq!(host.state.user_shell, UserShell::Off);
+        assert!(!host.state.busy);
+        assert!(host.active_job.is_none());
+        assert!(host.state.composer.history().is_empty());
+        match host.state.transcript.last() {
+            Some(TranscriptEntry::Notice { text, .. }) => text.clone(),
+            other => panic!("missing local output: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn local_shell_is_typed_only_and_never_treats_pastes_as_keypresses() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        host.handle_terminal_event(Event::Paste("!echo pasted\r\n".into()))
+            .await;
+        assert_eq!(host.state.user_shell, UserShell::Off);
+        assert_eq!(host.state.composer.text(), "!echo pasted\n");
+        host.state.composer.clear();
+        host_type(&mut host, "!").await;
+        assert_eq!(host.state.user_shell, UserShell::Editing);
+        assert!(rendered_screen(&host.state).contains("shell · local only"));
+        host.handle_terminal_event(Event::Paste("echo injected\r\necho second".into()))
+            .await;
+        assert!(host.state.composer.is_empty());
+        host.handle_terminal_event(Event::Paste("/new".into()))
+            .await;
+        assert_eq!(host.state.composer.text(), "/new");
+        let id = host.session_id;
+        for key in [KeyCode::Char('q'), KeyCode::Char('s'), KeyCode::Char('n')] {
+            host_key(&mut host, key, KeyModifiers::CONTROL).await;
+        }
+        host_key_plain(&mut host, KeyCode::F(8)).await;
+        assert_eq!(host.session_id, id);
+        assert!(host.state.queued().is_none());
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        assert_eq!(host.state.user_shell, UserShell::Off);
+        assert!(host.state.composer.is_empty());
+        assert!(!host.state.quit_armed);
+        host_type(&mut host, "!").await;
+        host_key_plain(&mut host, KeyCode::Backspace).await;
+        assert_eq!(host.state.user_shell, UserShell::Off);
+        assert!(host.active_job.is_none());
+        assert!(provider.turn_requests().is_empty());
+        // An in-progress turn must not absorb a user command as steering,
+        // queue text or an ordinary model prompt once the turn finishes.
+        host.state.busy = true;
+        host_type(&mut host, "!echo unsubmitted").await;
+        assert_eq!(host.state.user_shell, UserShell::Editing);
+        for ch in ['q', 's'] {
+            host_key(&mut host, KeyCode::Char(ch), KeyModifiers::CONTROL).await;
+        }
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert!(host.active_job.is_none());
+        assert!(host.state.queued().is_none());
+        assert_eq!(host.state.composer.text(), "echo unsubmitted");
+        host.state.busy = false;
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn local_shell_shortcut_does_not_apply_to_initial_or_recalled_prompts() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_global_config("[permissions]\nbash = \"allow\"\n");
+        let mut host = test_host(&fixture).await;
+        let prompt = "!echo literal > unintended.txt";
+        host.submit_initial(prompt).await;
+        next_turn(&mut host).await;
+        assert_eq!(host.state.user_shell, UserShell::Off);
+        assert_eq!(
+            last_user_text(&request_json(&provider.turn_requests()[0])),
+            prompt
+        );
+        assert!(host.state.composer.history_prev());
+        assert_eq!(host.state.composer.text(), prompt);
+        assert_eq!(
+            press_key(&mut host.state, KeyCode::Enter),
+            [Effect::SendPrompt(prompt.to_owned())]
+        );
+        assert!(!fixture.workspace.join("unintended.txt").exists());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn local_shell_requests_one_shot_permission_and_never_persists_or_sends_a_command() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_global_config("[permissions]\nbash = \"ask\"\n");
+        let mut host = test_host(&fixture).await;
+        submit_draft(&mut host, "!echo private-input > denied.txt").await;
+        answer_read_prompt(&mut host, "echo private-input > denied.txt", 'a').await;
+        assert!(host
+            .state
+            .pending_permission
+            .as_ref()
+            .unwrap()
+            .answered
+            .is_none());
+        assert!(!rendered_screen(&host.state).contains("allow always"));
+        host_key_plain(&mut host, KeyCode::Char('n')).await;
+        let denied = finish_local_command(&mut host).await;
+        assert!(denied.contains("denied"));
+        assert!(!denied.contains("private-input"));
+        assert!(!fixture.workspace.join("denied.txt").exists());
+        submit_draft(&mut host, "!echo LOCAL_ONLY").await;
+        answer_read_prompt(&mut host, "echo LOCAL_ONLY", 'y').await;
+        let output = finish_local_command(&mut host).await;
+        assert!(output.contains("LOCAL_ONLY"), "{output}");
+        assert!(output.contains("Exit code: 0"));
+        assert!(rendered_screen(&host.state).contains("LOCAL_ONLY"));
+        assert!(provider.turn_requests().is_empty());
+        assert!(host
+            .runtime
+            .repository
+            .load_messages(host.session_id)
+            .unwrap()
+            .is_empty());
+        assert!(host
+            .runtime
+            .repository
+            .list_approvals(&host.runtime.workspace_key)
+            .unwrap()
+            .is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn local_shell_obeys_plan_worker_and_custom_agent_exclusions() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_global_config("[permissions]\nbash = \"allow\"\n");
+        fixture.write_project_agent("reader", "---\nmode: primary\ntools: read\n---\nRead only.");
+        let mut host = test_host(&fixture).await;
+        host_key_plain(&mut host, KeyCode::Tab).await;
+        submit_draft(&mut host, "!echo forbidden > plan.txt").await;
+        assert_eq!(host.state.mode, AgentMode::Plan);
+        assert!(host.active_job.is_none());
+        assert!(rendered_screen(&host.state).contains("requires Build"));
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        host_key_plain(&mut host, KeyCode::Tab).await;
+        host.switch_agent(Some("reader".into()));
+        submit_draft(&mut host, "!echo forbidden > agent.txt").await;
+        assert!(host.active_job.is_none());
+        assert!(rendered_screen(&host.state).contains("does not expose"));
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        host.state.worker_parent = Some(Uuid::new_v4());
+        submit_draft(&mut host, "!echo forbidden > worker.txt").await;
+        assert_eq!(host.state.user_shell, UserShell::Off);
+        for name in ["worker.txt", "agent.txt", "plan.txt"] {
+            assert!(!fixture.workspace.join(name).exists());
+        }
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn local_shell_reuses_session_directory_redacts_secrets_and_recovers_after_cancel() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_global_config("[permissions]\nbash = \"allow\"\n");
+        fixture.write_workspace_file("nested/input.txt", "present");
+        let mut host = test_host(&fixture).await;
+        let message = Message::text(
+            host.session_id,
+            Role::Assistant,
+            "changed directory",
+            opencode_core::now_millis(),
+        );
+        host.runtime.repository.append_message(&message).unwrap();
+        assert!(host
+            .runtime
+            .repository
+            .set_session_directory(
+                host.session_id,
+                message.id,
+                &host.runtime.workspace_key,
+                "nested"
+            )
+            .unwrap());
+        host.secret_store
+            .set(
+                &host.runtime.workspace_root,
+                "LOCAL_TEST_VALUE",
+                "private-value-237",
+                EnvSecretScope::Project,
+            )
+            .unwrap();
+
+        submit_draft(&mut host, "!echo private-value-237").await;
+        assert!(host.state.composer.is_empty());
+        assert!(host.active_job.is_none());
+        assert!(!rendered_screen(&host.state).contains("private-value-237"));
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        #[cfg(unix)]
+        let probe = "!echo $LOCAL_TEST_VALUE";
+        #[cfg(windows)]
+        let probe = "!echo %LOCAL_TEST_VALUE%";
+        submit_draft(&mut host, probe).await;
+        let output = finish_local_command(&mut host).await;
+        assert!(output.contains("***"), "{output}");
+        assert!(!output.contains("private-value-237"));
+        #[cfg(unix)]
+        let long = "!sleep 30";
+        #[cfg(windows)]
+        let long = "!powershell.exe -NoProfile -NonInteractive -Command Start-Sleep -Seconds 30";
+        submit_draft(&mut host, long).await;
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        assert!(finish_local_command(&mut host).await.contains("cancelled"));
+        submit_draft(&mut host, "!echo ready > done.txt").await;
+        let output = finish_local_command(&mut host).await;
+        assert!(output.contains("Exit code: 0"), "{output}");
+        assert_eq!(
+            fixture.read_workspace_file("nested/done.txt").trim(),
+            "ready"
+        );
+        assert!(!fixture.workspace.join("done.txt").exists());
+        assert_eq!(
+            host.runtime
+                .repository
+                .load_messages(host.session_id)
+                .unwrap(),
+            [message]
+        );
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
     async fn next_question_modal(host: &mut Host) -> PendingQuestion {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         loop {

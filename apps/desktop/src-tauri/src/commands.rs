@@ -735,7 +735,11 @@ pub async fn write_session_export(
 pub async fn import_session_file(
     state: State<'_, Arc<AppRuntime>>,
     path: String,
+    from_opencode: Option<bool>,
 ) -> Result<WorkspaceSnapshot, String> {
+    if from_opencode == Some(true) {
+        return state.inner().import_opencode_text_file(&path).await;
+    }
     state.inner().import_session_file(&path).await
 }
 

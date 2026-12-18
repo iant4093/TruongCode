@@ -42,7 +42,7 @@ use crate::tui::sessions::{
 };
 use crate::tui::state::{
     format_tokens, AppState, NoticeKind, Overlay, PermissionModal, QuestionModal, SecretModal,
-    ToolCard, ToolStatus, TranscriptEntry, MAX_COMPOSER_ROWS,
+    ToolCard, ToolStatus, TranscriptEntry, UserShell, MAX_COMPOSER_ROWS,
 };
 use crate::tui::theme::Theme;
 
@@ -119,7 +119,11 @@ fn render_status(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            "opencode-rs",
+            if state.mini_replay.is_some() {
+                "mini"
+            } else {
+                "opencode-rs"
+            },
             Style::new()
                 .fg(theme.text)
                 .bg(theme.surface)
@@ -141,24 +145,29 @@ fn render_status(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme)
         ));
         left.push(Span::styled("  ", surface));
     }
+    left.push(Span::styled(
+        state.model_id.clone(),
+        Style::new()
+            .fg(theme.accent_soft)
+            .bg(theme.surface)
+            .add_modifier(Modifier::BOLD),
+    ));
+    // A bounded replay cannot provide reliable session-wide cost totals.
+    if state.mini_replay.is_none() {
+        left.extend([
+            Span::styled("   ", surface),
+            Span::styled(
+                format!("tok {}", format_tokens(state.tokens.tokens())),
+                Style::new().fg(theme.secondary).bg(theme.surface),
+            ),
+            Span::styled("  ", surface),
+            Span::styled(
+                format!("${:.4}", state.tokens.cost_usd),
+                Style::new().fg(theme.success).bg(theme.surface),
+            ),
+        ]);
+    }
     left.extend([
-        Span::styled(
-            state.model_id.clone(),
-            Style::new()
-                .fg(theme.accent_soft)
-                .bg(theme.surface)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("   ", surface),
-        Span::styled(
-            format!("tok {}", format_tokens(state.tokens.tokens())),
-            Style::new().fg(theme.secondary).bg(theme.surface),
-        ),
-        Span::styled("  ", surface),
-        Span::styled(
-            format!("${:.4}", state.tokens.cost_usd),
-            Style::new().fg(theme.success).bg(theme.surface),
-        ),
         Span::styled("  │  ", separator),
         Span::styled(state.workspace_name.clone(), workspace_style),
         Span::styled(" · ", separator),
@@ -312,6 +321,17 @@ pub fn transcript_lines(
 ) -> (Vec<Line<'static>>, Vec<(usize, usize)>) {
     let width = width.max(1);
     if state.transcript.is_empty() {
+        if let Some(limit) = state.mini_replay {
+            let hint = if limit == 0 {
+                "Replay off · Ctrl+L sessions"
+            } else {
+                "/ commands · @ files · ! shell"
+            };
+            return (
+                vec![Line::from(Span::styled(hint, theme.muted_style()))],
+                Vec::new(),
+            );
+        }
         return (welcome_lines(state, theme), Vec::new());
     }
     let mut out: Vec<Line<'static>> = Vec::new();
@@ -319,10 +339,35 @@ pub fn transcript_lines(
     let total_entries = state.transcript.len();
     for (index, entry) in state.transcript.iter().enumerate() {
         let is_last = index + 1 == total_entries;
-        if !out.is_empty() {
+        let compact = state.mini_replay.is_some();
+        if !out.is_empty() && !compact {
             out.push(Line::default());
         }
         match entry {
+            TranscriptEntry::User { text } if compact => {
+                out.extend(render_text_block(
+                    text,
+                    width,
+                    theme.base(),
+                    &[Span::styled("› ", Style::new().fg(theme.user))],
+                ));
+            }
+            TranscriptEntry::Assistant { message_id, text } if compact => {
+                let mut body = render_markdown(text, width.saturating_sub(2).max(1), theme);
+                if state.busy && is_last && state.stream_assistant == Some(*message_id) {
+                    append_cursor(&mut body, theme.accent);
+                }
+                for (index, mut line) in body.into_iter().enumerate() {
+                    line.spans.insert(
+                        0,
+                        Span::styled(
+                            if index == 0 { "◆ " } else { "  " },
+                            Style::new().fg(theme.accent),
+                        ),
+                    );
+                    out.push(line);
+                }
+            }
             TranscriptEntry::User { text } => {
                 out.push(Line::from(vec![
                     Span::styled(
@@ -452,6 +497,18 @@ fn render_notice(
         NoticeKind::Error => ("✗", theme.error),
     };
     let style = Style::new().fg(color);
+    if let Some((heading, output)) = text.split_once('\n') {
+        render_notice(out, kind, heading, width, theme);
+        for row in output.lines() {
+            out.extend(markdown::wrap_line(
+                Line::from(Span::styled(format!("  {row}"), theme.base())),
+                width,
+                WrapMode::Hard,
+                &[Span::raw("  ")],
+            ));
+        }
+        return;
+    }
     let line = Line::from(vec![
         Span::styled(format!("{glyph} "), style.add_modifier(Modifier::BOLD)),
         Span::styled(text.to_owned(), style),
@@ -725,6 +782,10 @@ fn file_columns(width: usize) -> usize {
     (width / 26).clamp(2, 4)
 }
 
+fn compact_prompt(state: &AppState) -> bool {
+    state.mini_replay.is_some() && !state.has_files() && state.queued().is_none()
+}
+
 fn composer_height(state: &AppState, width: u16) -> u16 {
     if width < 4 {
         return 1;
@@ -732,6 +793,9 @@ fn composer_height(state: &AppState, width: u16) -> u16 {
     let inner = usize::from(width.saturating_sub(2)).max(1);
     let (rows, _, _) = composer_layout(state.composer.chars(), state.composer.cursor(), inner);
     let visible = rows.len().clamp(1, MAX_COMPOSER_ROWS);
+    if compact_prompt(state) {
+        return visible as u16;
+    }
     let file_rows = state
         .pending_files
         .iter()
@@ -745,7 +809,8 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Them
     if area.height == 0 || area.width == 0 {
         return;
     }
-    if area.height < 3 || area.width < 4 {
+    let compact = compact_prompt(state);
+    if (!compact && area.height < 3) || area.width < 4 {
         let (text, style) = if state.composer.is_empty() {
             if state.busy {
                 let placeholder = if state.cancelling {
@@ -775,6 +840,14 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Them
     };
     let title = if state.worker_parent.is_some() {
         " worker transcript · view-only ".to_owned()
+    } else if state.user_shell == UserShell::Editing {
+        " ! shell · local only ".to_owned()
+    } else if state.user_shell == UserShell::Running {
+        if state.cancelling {
+            " ! shell · cancelling… ".to_owned()
+        } else {
+            " ! shell · running… ".to_owned()
+        }
     } else if state.busy {
         if state.cancelling {
             " prompt · cancelling… ".to_owned()
@@ -799,8 +872,26 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Them
             ),
             Span::styled(title, Style::new().fg(theme.accent_soft)),
         ]));
-    let mut inner = block.inner(area);
-    frame.render_widget(block, area);
+    let mut inner = if compact {
+        let glyph = if state.user_shell == UserShell::Off {
+            "› "
+        } else {
+            "! "
+        };
+        frame.render_widget(Block::new().style(Style::new().bg(theme.ink)), area);
+        frame.render_widget(
+            Span::styled(
+                glyph,
+                Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+            ),
+            area,
+        );
+        Rect::new(area.x + 2, area.y, area.width - 2, area.height)
+    } else {
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        inner
+    };
     if inner.height == 0 || inner.width == 0 {
         return;
     }
@@ -880,6 +971,10 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Them
     if empty {
         let placeholder = if state.worker_parent.is_some() {
             "Use Ctrl+L to open the parent chat".to_owned()
+        } else if state.user_shell == UserShell::Editing {
+            "Type one command · Esc discards it".to_owned()
+        } else if state.user_shell == UserShell::Running {
+            "Waiting for shell output…".to_owned()
         } else if state.busy {
             if state.cancelling {
                 "cancelling — waiting for the runner to stop…".to_owned()
@@ -888,6 +983,8 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Them
             }
         } else if state.has_files() {
             "Add a prompt or press Enter to send the staged files".to_owned()
+        } else if compact {
+            "Ask or type / for commands".to_owned()
         } else {
             "Ask opencode-rs to build, explain or plan…   / commands · @ files".to_owned()
         };
@@ -966,7 +1063,9 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
     }
     if state.pending_permission.is_some() {
         add_key_hint(&mut spans, "y", "allow once", theme);
-        add_key_hint(&mut spans, "a", "allow always", theme);
+        if state.user_shell != UserShell::Running {
+            add_key_hint(&mut spans, "a", "allow always", theme);
+        }
         add_key_hint(&mut spans, "n / Esc", "deny", theme);
         return Line::from(spans);
     }
@@ -1033,7 +1132,13 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
             add_key_hint(&mut spans, "Esc", "close help", theme);
         }
         Overlay::None => {
-            if state.worker_parent.is_some() {
+            if state.user_shell == UserShell::Editing {
+                add_key_hint(&mut spans, "Enter", "run locally", theme);
+                add_key_hint(&mut spans, "Esc", "discard command", theme);
+            } else if state.user_shell == UserShell::Running {
+                add_key_hint(&mut spans, "Esc / Ctrl+C", "cancel command", theme);
+                add_key_hint(&mut spans, "PgUp / PgDn", "scroll", theme);
+            } else if state.worker_parent.is_some() {
                 add_key_hint(&mut spans, "Ctrl+L", "sessions", theme);
                 add_key_hint(&mut spans, "Ctrl+N", "new chat", theme);
                 add_key_hint(&mut spans, "PgUp / PgDn", "scroll", theme);
@@ -1065,6 +1170,9 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
                 add_key_hint(&mut spans, "Enter", "send", theme);
                 add_key_hint(&mut spans, "?", "help", theme);
                 add_key_hint(&mut spans, "Esc ×2", "quit", theme);
+                if state.composer.is_empty() && !state.has_files() && !state.mode.is_read_only() {
+                    add_key_hint(&mut spans, "!", "shell", theme);
+                }
                 add_key_hint(&mut spans, "Ctrl+N", "new", theme);
                 add_key_hint(&mut spans, "Ctrl+L", "sessions", theme);
                 add_key_hint(&mut spans, "Ctrl+U", "undo", theme);
@@ -1441,6 +1549,7 @@ fn render_modal_overlays(frame: &mut Frame, area: Rect, state: &AppState, theme:
             area,
             modal,
             state.session_id != Some(modal.request.session_id),
+            state.user_shell != UserShell::Running,
             theme,
         );
     }
@@ -2229,6 +2338,7 @@ fn render_permission_modal(
     area: Rect,
     modal: &PermissionModal,
     delegated: bool,
+    allow_always: bool,
     theme: &Theme,
 ) {
     if area.width < 26 || area.height < 8 {
@@ -2236,7 +2346,13 @@ fn render_permission_modal(
     }
     let width = area.width.saturating_sub(6).clamp(40, 82).min(area.width);
     let inner_width = usize::from(width.saturating_sub(2)).max(1);
-    let content = permission_modal_lines(&modal.request, modal.answered, inner_width, theme);
+    let content = permission_content(
+        &modal.request,
+        modal.answered,
+        inner_width,
+        allow_always,
+        theme,
+    );
     let max_height = area.height.saturating_sub(2).max(5);
     let desired = u16::try_from(content.len() + 2).unwrap_or(u16::MAX);
     let height = desired.min(max_height).max(5);
@@ -2269,6 +2385,16 @@ pub fn permission_modal_lines(
     request: &PermissionRequest,
     answered: Option<PermissionDecision>,
     inner_width: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    permission_content(request, answered, inner_width, true, theme)
+}
+
+fn permission_content(
+    request: &PermissionRequest,
+    answered: Option<PermissionDecision>,
+    inner_width: usize,
+    allow_always: bool,
     theme: &Theme,
 ) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = Vec::new();
@@ -2341,13 +2467,15 @@ pub fn permission_modal_lines(
                 theme.success,
                 theme,
             ));
-            lines.push(permission_choice_line(
-                "a",
-                "allow always",
-                "always allow this target in the project",
-                theme.secondary,
-                theme,
-            ));
+            if allow_always {
+                lines.push(permission_choice_line(
+                    "a",
+                    "allow always",
+                    "always allow this target in the project",
+                    theme.secondary,
+                    theme,
+                ));
+            }
             lines.push(permission_choice_line(
                 "n / Esc",
                 "deny",

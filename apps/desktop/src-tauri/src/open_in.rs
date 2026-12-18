@@ -385,6 +385,9 @@ pub fn resolve_workspace_target(root: &Path, raw: Option<&str>) -> Result<Worksp
         {
             return Err(outside_error(raw));
         }
+        #[cfg(windows)]
+        opencode_tools::path_guard::validate_windows_input(input, &root)
+            .map_err(|_| outside_error(raw))?;
         let candidate = root.join(input);
         let canonical = fs::canonicalize(&candidate)
             .map_err(|_| format!("`{raw}` was not found in the workspace."))?;
@@ -620,15 +623,22 @@ fn verified_windows_program(program: &Path, root: &Path) -> Result<PathBuf, Stri
 /// before handing them a normal Win32 spelling.
 #[cfg(windows)]
 fn windows_target(target: &WorkspaceTarget) -> Result<WorkspaceTarget, String> {
-    let absolute = opencode_tools::bash::windows_shell_directory(&target.absolute)
-        .map_err(|_| "Open in requires a verified local Windows path.".to_owned())?;
-    if absolute.components().any(|component| matches!(component, Component::Normal(name) if name.to_string_lossy().contains(':'))) {
-        return Err("Cannot open an alternate data stream.".to_owned());
-    }
     Ok(WorkspaceTarget {
-        absolute,
+        absolute: verified_windows_path(&target.absolute)?,
         ..target.clone()
     })
+}
+
+#[cfg(windows)]
+pub(crate) fn verified_windows_path(path: &Path) -> Result<PathBuf, String> {
+    let absolute = opencode_tools::bash::windows_shell_directory(path)
+        .map_err(|_| "Open in requires a verified local Windows path.".to_owned())?;
+    if absolute.components().any(|component| {
+        matches!(component, Component::Normal(name) if name.to_string_lossy().contains(':'))
+    }) {
+        return Err("Cannot open an alternate data stream.".to_owned());
+    }
+    Ok(absolute)
 }
 
 /// A shell namespace folder can have a special meaning to Explorer.
@@ -648,19 +658,23 @@ fn windows_explorer(root: &Path, target: &WorkspaceTarget, reveal: bool) -> Resu
     if windows_select_item(target, reveal) {
         return select_windows_item(&target.absolute);
     }
+    open_windows_item(root, &target.absolute)
+}
+
+/// Hand an already verified folder or previewable download to the trusted
+/// Explorer executable. Untrusted workspace files use selection only.
+#[cfg(windows)]
+pub(crate) fn open_windows_item(root: &Path, path: &Path) -> Result<(), String> {
     let windows = std::env::var_os("SystemRoot")
         .ok_or_else(|| "Could not find Windows Explorer.".to_owned())?;
     let explorer = verified_windows_program(&PathBuf::from(windows).join("explorer.exe"), root)?;
-    spawn_plan(&LaunchPlan::new(
-        explorer,
-        [target.absolute.clone().into_os_string()],
-    ))
+    spawn_plan(&LaunchPlan::new(explorer, [path.as_os_str().to_owned()]))
 }
 
 /// Select an item by its binary shell ID. No command-line parsing, shortcut
 /// resolution or file association is involved, even for paths with commas.
 #[cfg(windows)]
-fn select_windows_item(path: &Path) -> Result<(), String> {
+pub(crate) fn select_windows_item(path: &Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::RPC_E_CHANGED_MODE;
     use windows_sys::Win32::System::Com::{

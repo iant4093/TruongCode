@@ -38,7 +38,9 @@
 //! `shell = { "git *" = "allow" }` from approving `git status; cat ~/.ssh/id_rsa`
 //! while keeping `shell = "allow"` (the catch-all) and explicit whole-command
 //! approvals working. It is deliberately conservative: a quoted operator in a
-//! simple command also yields `Ask` under a prefix glob.
+//! simple command also yields `Ask` under a prefix glob. Specific denies are
+//! checked on literal statements in a compound command as well as the full
+//! request. Individual statements can never grant permission.
 //!
 //! # Request flow
 //!
@@ -112,6 +114,7 @@ use crate::permission::{
 };
 
 pub mod agent;
+mod shell;
 pub use agent::{AgentPermissionPolicy, AgentPermissionRequester};
 
 /// How the engine settles `Ask` outcomes.
@@ -390,8 +393,13 @@ impl PermissionEngine {
     /// otherwise [`PermissionEffect::Ask`]. See the [module documentation](self)
     /// for the full precedence contract.
     pub fn evaluate(&self, action: PermissionAction, target: &str) -> PermissionEffect {
-        let normalized = normalize_target(target);
-        evaluate_rules(&self.state.rules_read(), action, &normalized)
+        let rules = self.state.rules_read();
+        if action == PermissionAction::Shell
+            && shell::component_denied(&rules, shell::Policy::Engine, target)
+        {
+            return PermissionEffect::Deny;
+        }
+        evaluate_rules(&rules, action, &normalize_target(target))
     }
 
     /// Snapshot of the engine's current rules in evaluation order, including

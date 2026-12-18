@@ -1867,6 +1867,16 @@ async fn stdio_drains_stderr_so_child_does_not_block() {
 
 #[tokio::test]
 async fn stdio_startup_timeout_skips_slow_servers_without_blocking() {
+    // Prime the exact child executable and transport before measuring the
+    // five concurrent starts. Windows may scan a freshly linked test binary
+    // on first use. Keep both the startup deadline and the elapsed bound.
+    #[cfg(windows)]
+    {
+        let (warm, info) =
+            connected_manager(stdio_config("Fast", "normal", None), SMALL_TIMEOUT).await;
+        assert_eq!(info.tool_count, 7);
+        warm.shutdown().await;
+    }
     let timeout = Duration::from_millis(500);
     let manager = McpManager::with_timeout(timeout);
     let slow_names = ["slow-a", "slow-b", "slow-c", "slow-d"];

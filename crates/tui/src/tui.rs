@@ -71,7 +71,7 @@ pub mod state;
 pub mod terminal;
 pub mod theme;
 
-mod app;
+pub(crate) mod app;
 mod attachments;
 mod followups;
 mod fork;
@@ -86,6 +86,8 @@ pub struct TuiOptions {
     pub mode: AgentMode,
     /// Optional model id override (`--model`).
     pub model: Option<String>,
+    /// Compact layout, with this many replayed messages (zero hides history).
+    pub(crate) mini_replay: Option<usize>,
     /// Explicit config/auth roots (tests and embedders). `None` resolves them
     /// from the process environment.
     paths: Option<ConfigPaths>,
@@ -101,6 +103,7 @@ impl TuiOptions {
             workspace_root: workspace_root.into(),
             mode: AgentMode::Build,
             model: None,
+            mini_replay: None,
             paths: None,
             state_root: None,
         }

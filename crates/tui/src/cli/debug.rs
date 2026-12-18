@@ -1,0 +1,241 @@
+//! Local diagnostics. Only the paths command prints paths. Configuration
+//! output projects a fixed set of counts, booleans and closed enums. Never
+//! serialize a loaded config, parser diagnostic or warning directly.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use clap::Subcommand;
+use opencode_core::permission::{PermissionEffect, PermissionScope};
+use opencode_integrations::config::{
+    ConfigError, ConfigLoader, ConfigPaths, LoadedConfig, SystemPromptSource, APP_DIR,
+};
+use serde_json::{json, Value};
+
+use super::{display, inventory, runtime, CliError, EXIT_SUCCESS};
+
+const PATH_NAMES: [&str; 10] = [
+    "home", "data", "config", "cache", "state", "tmp", "bin", "log", "repos", "db",
+];
+
+/// Offline diagnostics that do not start a provider, agent, or integration.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum DebugCommand {
+    /// Show local storage paths. Supply a name for just that path.
+    Paths {
+        /// Path to print. The log is the debug log file and repos is the worktree root.
+        #[arg(value_parser = PATH_NAMES)]
+        name: Option<String>,
+        /// Print the selected paths as a JSON object.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List agent identities and scopes without prompts, descriptions or model IDs.
+    Agents {
+        /// Print compact JSON instead of pretty-printed JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Summarize configuration sources, trust boundaries and effective settings.
+    Config {
+        /// Print compact JSON instead of pretty-printed JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+pub(super) async fn command(args: DebugCommand) -> Result<i32, CliError> {
+    let root = runtime::current_workspace_root()
+        .map_err(|_| CliError::Message("Could not resolve the workspace directory.".into()))?;
+    let paths = runtime::config_paths(&root).map_err(|_| {
+        CliError::Message("Could not resolve the local configuration directories.".into())
+    })?;
+    let (report, compact) = match args {
+        DebugCommand::Paths { name, json } => return show_paths(&paths, name.as_deref(), json),
+        DebugCommand::Agents { json } => (agent_report(&paths)?, json),
+        DebugCommand::Config { json } => {
+            let loaded = ConfigLoader::new(paths.clone())
+                .load()
+                .map_err(|err| config_error(&paths, &err))?;
+            (config_report(&loaded), json)
+        }
+    };
+    if compact {
+        println!("{}", serde_json::to_string(&report)?);
+    } else {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    }
+    Ok(EXIT_SUCCESS)
+}
+
+fn show_paths(paths: &ConfigPaths, name: Option<&str>, json: bool) -> Result<i32, CliError> {
+    fn env_path(key: &str) -> Option<PathBuf> {
+        std::env::var_os(key)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    }
+    let base = directories::BaseDirs::new();
+    let home = env_path(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .or_else(|| base.as_ref().map(|b| b.home_dir().to_owned()));
+    let cache = env_path("XDG_CACHE_HOME")
+        .or_else(|| base.as_ref().map(|b| b.cache_dir().to_owned()))
+        .map(|dir| dir.join(APP_DIR));
+    let state = opencode_storage::snapshots::default_state_root().map(|dir| dir.join(APP_DIR));
+    let bin = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_owned));
+    let mut selected = BTreeMap::new();
+    for key in PATH_NAMES {
+        if name.is_some_and(|n| n != key) {
+            continue;
+        }
+        let path = match key {
+            "home" => home.clone(),
+            "data" => Some(paths.data_dir.clone()),
+            "config" => Some(paths.global_config_dir.clone()),
+            "cache" => cache.clone(),
+            "state" => state.clone(),
+            "tmp" => Some(std::env::temp_dir()),
+            "bin" => bin.clone(),
+            "log" => state.as_ref().map(|dir| dir.join("debug.log")),
+            "repos" => Some(paths.data_dir.join("worktrees")),
+            "db" => Some(runtime::database_path(paths)),
+            _ => None,
+        }
+        .ok_or_else(|| CliError::Message(format!("Could not locate the {key} path.")))?;
+        if json {
+            selected.insert(key, path);
+        } else {
+            let shown = path.to_string_lossy();
+            if name.is_some() {
+                println!("{}", display::label(&shown));
+            } else {
+                println!("{key:<10} {}", display::label(&shown));
+            }
+        }
+    }
+    if json {
+        println!("{}", serde_json::to_string(&selected)?);
+    }
+    Ok(EXIT_SUCCESS)
+}
+
+fn config_error(paths: &ConfigPaths, error: &ConfigError) -> CliError {
+    let (problem, path) = match error {
+        ConfigError::Read { path, .. } => ("Could not read", path),
+        ConfigError::Parse { path, .. } => ("Could not parse", path),
+        ConfigError::Invalid { path, .. } => ("Invalid setting in", path),
+        _ => return CliError::Message("Could not load local configuration.".into()),
+    };
+    let source = if path == &paths.global_config {
+        "global config.toml"
+    } else if path == &paths.project_config {
+        "project opencode.toml"
+    } else if path == &paths.user_model_catalog() || paths.model_catalog.as_ref() == Some(path) {
+        "the model catalog"
+    } else if path.starts_with(&paths.global_config_dir) {
+        "a global configuration source"
+    } else if path.starts_with(&paths.workspace_root) {
+        "a workspace configuration source"
+    } else {
+        "a configuration source"
+    };
+    CliError::Message(format!(
+        "{problem} {source}. Details withheld to protect sensitive values."
+    ))
+}
+
+fn agent_report(paths: &ConfigPaths) -> Result<Value, CliError> {
+    let mut list = inventory::agents_list(paths).map_err(|err| config_error(paths, &err))?;
+    list.agents.sort_by(|a, b| a.name.cmp(&b.name));
+    let agents: Vec<_> = list
+        .agents
+        .iter()
+        .map(|agent| {
+            json!({
+                "name": agent.name,
+                "scope": agent.scope,
+                "mode": agent.mode,
+                "built_in": agent.built_in,
+                "model_configured": agent.model.is_some()
+            })
+        })
+        .collect();
+    Ok(json!({"agents": agents, "notice_count":list.notices.len()}))
+}
+
+fn config_report(loaded: &LoadedConfig) -> Value {
+    let config = &loaded.config;
+    let paths = &loaded.paths;
+    let prompt = match loaded.system_prompt.source {
+        SystemPromptSource::Global => "global",
+        SystemPromptSource::Project => "project",
+        SystemPromptSource::Bundled => "bundled",
+    };
+    let catalog = if paths.model_catalog.is_some() {
+        "external"
+    } else if paths.user_model_catalog().is_file() {
+        "bundled_with_overlay"
+    } else {
+        "bundled"
+    };
+    let layers: Vec<_> = loaded
+        .instructions
+        .files
+        .iter()
+        .map(|file| file.scope)
+        .collect();
+    let permissions = |scope: PermissionScope| {
+        let count = |effect| {
+            config
+                .permissions
+                .iter()
+                .filter(|rule| rule.scope == scope && rule.effect == effect)
+                .count()
+        };
+        json!({"allow":count(PermissionEffect::Allow), "ask":count(PermissionEffect::Ask), "deny":count(PermissionEffect::Deny)})
+    };
+    json!({
+        "redacted": true,
+        "sources": {
+            "global_config": paths.global_config.is_file(),
+            "project_config": paths.project_config.is_file(),
+            "model_catalog": catalog,
+            "system_prompt": prompt,
+            "instructions": layers,
+        },
+        "trust": {
+            "mcp_servers": "global_only",
+            "websearch_provider": "global_only",
+            "project_permissions": "narrowing_only",
+            "worktree_startup": "project_only",
+        },
+        "effective": {
+            "default_model_configured": config.default_model.is_some(),
+            "title_model_configured": config.title_model.is_some(),
+            "agent_model_overrides": {
+                "build": config.agents.build.is_some(),
+                "plan": config.agents.plan.is_some(),
+                "explore": config.agents.explore.is_some(),
+                "general": config.agents.general.is_some(),
+            },
+            "max_steps_per_turn": config.max_steps_per_turn,
+            "compaction_threshold": config.compaction_threshold,
+            "reasoning_effort": config.reasoning_effort,
+            "websearch_provider": config.websearch_provider.id(),
+            "worktree_startup_configured": config.worktree.startup.is_some(),
+            "permissions": {
+                "global": permissions(PermissionScope::Global),
+                "project": permissions(PermissionScope::Project),
+            },
+            "mcp_servers": config.mcp_servers.len(),
+            "enabled_mcp_servers": config.mcp_servers.values().filter(|s| s.enabled).count(),
+            "providers": loaded.catalog.providers.len(),
+            "models": loaded.catalog.models.len(),
+            "custom_agents": loaded.custom_agents.len(),
+            "agent_notices": loaded.custom_agent_notices.len(),
+            "commands": loaded.commands.len(),
+            "skills": loaded.skills.len(),
+        },
+    })
+}

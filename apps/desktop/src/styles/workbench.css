@@ -25114,3 +25114,26 @@ html[data-resolved-scheme='light'] .websearch-result-fallback {
   gap: 6px;
   margin-left: auto;
 }
+
+.palette-panel.message-nav {
+  width: 520px;
+  max-height: min(460px, 72vh);
+}
+
+.message-nav .message-number {
+  flex: none;
+  min-width: 3ch;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.message-nav .palette-row:hover {
+  color: var(--text-primary);
+  background: var(--surface-input);
+}
+
+.turn[aria-current='true'] > .turn-request-row .turn-bubble {
+  outline: 2px solid var(--text-muted);
+  outline-offset: 3px;
+}

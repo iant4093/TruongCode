@@ -796,6 +796,39 @@ impl SqliteRepository {
         let connection = self.lock()?;
         load_messages_on(&connection, session_id)
     }
+
+    /// Display-only tail for a compact terminal. Limit message IDs before
+    /// joining their parts and keep any trailing tool results together with
+    /// the assistant call. Agent context and forks use full history.
+    pub fn load_replay_messages(
+        &self,
+        session_id: Uuid,
+        limit: usize,
+    ) -> Result<Vec<Message>, StorageError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "WITH recent AS (
+                 SELECT seq FROM messages
+                  WHERE session_id = ?1 AND role IN ('user', 'assistant')
+                  ORDER BY seq DESC LIMIT ?2
+             )
+             SELECT m.id, m.role, m.created_at, p.kind, p.payload_json
+             FROM messages m LEFT JOIN message_parts p ON p.message_id = m.id
+             WHERE m.session_id = ?1 AND m.seq >= (SELECT MIN(seq) FROM recent)
+             ORDER BY m.seq ASC, p.seq ASC",
+        )?;
+        decode_message_rows(
+            session_id,
+            &mut statement,
+            params![
+                session_id.to_string(),
+                i64::try_from(limit).unwrap_or(i64::MAX)
+            ],
+        )
+    }
 }
 
 /// Load every message of `session_id` in display order on an existing
@@ -817,7 +850,15 @@ pub(crate) fn load_messages_on(
          FROM messages m LEFT JOIN message_parts p ON p.message_id = m.id \
          WHERE m.session_id = ?1 ORDER BY m.seq ASC, p.seq ASC",
     )?;
-    let rows = statement.query_map(params![session_id.to_string()], |row| {
+    decode_message_rows(session_id, &mut statement, params![session_id.to_string()])
+}
+
+fn decode_message_rows(
+    session_id: Uuid,
+    statement: &mut rusqlite::Statement<'_>,
+    parameters: impl rusqlite::Params,
+) -> Result<Vec<Message>, StorageError> {
+    let rows = statement.query_map(parameters, |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,

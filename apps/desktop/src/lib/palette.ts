@@ -32,12 +32,16 @@ export type PaletteCommandId =
   | 'next-session'
   | 'previous-unseen'
   | 'next-unseen'
+  | 'jump-message'
+  | 'previous-message'
+  | 'next-message'
   | 'open-project'
   | 'settings'
   | 'rename-session'
   | 'export-session'
   | 'save-session-export'
   | 'import-session'
+  | 'import-opencode'
   | 'fork-session'
   | 'delete-session'
   | 'undo'
@@ -71,6 +75,7 @@ export interface PaletteCommandInput {
   hints: ShortcutHints;
   /** True when the workspace has an active session to act on. */
   hasSession: boolean;
+  canNavigateMessages?: boolean;
   /** True while a turn is running. */
   busy: boolean;
   inspectorOpen: boolean;
@@ -173,6 +178,33 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
       disabledReason: canUnseen ? undefined : 'No unseen sessions',
     },
     {
+      id: 'jump-message',
+      label: 'Jump to message…',
+      description: 'Choose a user prompt',
+      keywords: ['message', 'prompt'],
+      shortcut: hints.jumpMessage,
+      disabled: !hasSession || input.canNavigateMessages === false,
+      disabledReason: noSession ?? (input.canNavigateMessages === false ? 'No visible user messages' : undefined),
+    },
+    {
+      id: 'previous-message',
+      label: 'Previous message',
+      description: 'Go to the previous user prompt',
+      keywords: ['message', 'prompt'],
+      shortcut: hints.previousMessage,
+      disabled: !hasSession || input.canNavigateMessages === false,
+      disabledReason: noSession ?? (input.canNavigateMessages === false ? 'No visible user messages' : undefined),
+    },
+    {
+      id: 'next-message',
+      label: 'Next message',
+      description: 'Go to the next user prompt',
+      keywords: ['message', 'prompt'],
+      shortcut: hints.nextMessage,
+      disabled: !hasSession || input.canNavigateMessages === false,
+      disabledReason: noSession ?? (input.canNavigateMessages === false ? 'No visible user messages' : undefined),
+    },
+    {
       id: 'open-project',
       label: 'Open project…',
       description: 'Switch workspace',
@@ -216,6 +248,14 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
       label: 'Import session JSON…',
       description: 'Import a session export as a new thread',
       keywords: ['import', 'upload', 'open', 'json', 'load', 'backup'],
+      disabled: busy,
+      disabledReason: busyReason,
+    },
+    {
+      id: 'import-opencode',
+      label: 'Import OpenCode conversation (text only)…',
+      description: 'Bring visible user and assistant text into a new thread',
+      keywords: ['opencode', 'json', 'migrate', 'import'],
       disabled: busy,
       disabledReason: busyReason,
     },

@@ -55,12 +55,13 @@ use crate::questions::{
 };
 use crate::tui::sessions::SessionAction;
 use crate::tui::state::{
-    AppState, CustomCommandSubmit, Effect, NoticeKind, Overlay, QuestionModal, INTERRUPT_WINDOW,
-    MOUSE_SCROLL_LINES,
+    AppState, CustomCommandSubmit, Effect, NoticeKind, Overlay, QuestionModal, UserShell,
+    INTERRUPT_WINDOW, MOUSE_SCROLL_LINES,
 };
 
 /// Full keymap shown in the help overlay (key, action).
 pub const KEY_BINDINGS: &[(&str, &str)] = &[
+    ("!", "Open a local shell in an empty prompt (Build only). Enter runs once, Esc clears and exits."),
     ("Tab", "Toggle BUILD / PLAN mode (or accept a completion)"),
     (
         "Enter",
@@ -170,6 +171,22 @@ impl AppState {
         // 3. Modal overlays (model picker, session switcher, help) consume keys.
         if self.overlay.is_modal() {
             return self.handle_overlay_key(key);
+        }
+
+        if self.user_shell != UserShell::Off {
+            return self.handle_shell_key(key, now);
+        }
+        if key.code == KeyCode::Char('!')
+            && key.kind == KeyEventKind::Press
+            && !ctrl
+            && !alt
+            && self.composer.is_empty()
+            && self.overlay.is_none()
+            && self.worker_parent.is_none()
+        {
+            self.reset_interrupt();
+            self.user_shell = UserShell::Editing;
+            return Vec::new();
         }
 
         // 4. Ctrl+C always means cancel (busy) or arm/complete double-tap quit.
@@ -467,6 +484,78 @@ impl AppState {
         }
     }
 
+    // Shell editing never enters prompt history, completions, slash commands,
+    // attachment handling, follow-ups, or the agent steering path.
+    fn handle_shell_key(&mut self, key: KeyEvent, now: Instant) -> Vec<Effect> {
+        self.reset_interrupt();
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let cancel =
+            key.code == KeyCode::Esc || (ctrl && matches!(key.code, KeyCode::Char('c' | 'C')));
+        if self.user_shell == UserShell::Running {
+            if cancel {
+                return self.interrupt(now);
+            }
+            match key.code {
+                KeyCode::PageUp => self.scroll_page_up(),
+                KeyCode::PageDown => self.scroll_page_down(),
+                _ => {}
+            }
+            return Vec::new();
+        }
+        if cancel || (key.code == KeyCode::Backspace && self.composer.cursor() == 0) {
+            self.composer.clear();
+            self.user_shell = UserShell::Off;
+            return Vec::new();
+        }
+        match key.code {
+            KeyCode::Enter if key.modifiers.is_empty() && key.kind == KeyEventKind::Press => {
+                if self.busy {
+                    self.push_notice(
+                        NoticeKind::Warning,
+                        "Wait for the current turn to finish. Your command was kept.",
+                    );
+                } else if self.mode.is_read_only() || self.worker_parent.is_some() {
+                    self.push_notice(
+                        NoticeKind::Warning,
+                        "Shell requires Build mode. Esc discards the command.",
+                    );
+                } else if self.has_files() {
+                    self.push_notice(
+                        NoticeKind::Warning,
+                        "Detach files before running a command. Esc exits shell mode.",
+                    );
+                } else if self.composer.text().contains(['\r', '\n']) {
+                    self.push_notice(NoticeKind::Warning, "Run one line at a time.");
+                } else if let Some(session) = self.session_id {
+                    if !self.composer.text().trim().is_empty() {
+                        return vec![Effect::RunShell { session }];
+                    }
+                }
+            }
+            KeyCode::Char('a' | 'A') if ctrl => self.composer.home(),
+            KeyCode::Char('e' | 'E') if ctrl => self.composer.end(),
+            KeyCode::Char(ch)
+                if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) && !ch.is_control() =>
+            {
+                self.composer.insert_char(ch)
+            }
+            KeyCode::Home => self.composer.home(),
+            KeyCode::End => self.composer.end(),
+            KeyCode::Left => self.composer.move_left(),
+            KeyCode::Right => self.composer.move_right(),
+            KeyCode::Delete => {
+                self.composer.delete();
+            }
+            KeyCode::Backspace => {
+                self.composer.backspace();
+            }
+            KeyCode::PageUp => self.scroll_page_up(),
+            KeyCode::PageDown => self.scroll_page_down(),
+            _ => {}
+        }
+        Vec::new()
+    }
+
     fn interrupt(&mut self, now: Instant) -> Vec<Effect> {
         if self.busy {
             self.cancelling = true;
@@ -501,7 +590,7 @@ impl AppState {
             KeyCode::Char('y') | KeyCode::Char('Y') => {
                 Some(opencode_core::permission::PermissionDecision::Allow)
             }
-            KeyCode::Char('a') | KeyCode::Char('A') => {
+            KeyCode::Char('a' | 'A') if self.user_shell != UserShell::Running => {
                 Some(opencode_core::permission::PermissionDecision::AllowAlways)
             }
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {

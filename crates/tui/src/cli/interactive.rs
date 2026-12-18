@@ -1,0 +1,165 @@
+//! Interactive startup uses the same session validation as headless turns.
+//! Never create a temporary conversation when opening or forking an existing one.
+
+use std::io::{self, IsTerminal};
+use std::path::PathBuf;
+
+use clap::Args;
+use uuid::Uuid;
+
+use super::{
+    build_run_runtime, display, model, normalize_path, resolve_continued_session, runtime,
+    select_session, tui, CliError, CliMode, ConfigLoader, Runtime, SqliteRepository, TuiOptions,
+};
+
+/// Options accepted by both the root command and the explicit TUI subcommand.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Args)]
+#[command(group(clap::ArgGroup::new("resume_source").args(["session", "resume"])))]
+pub struct InteractiveArgs {
+    /// Existing project directory. Defaults to the current working directory.
+    #[arg(value_parser = directory)]
+    pub directory: Option<PathBuf>,
+    /// Open the latest unarchived top-level session in this workspace.
+    #[arg(short = 'c', long = "continue")]
+    pub resume: bool,
+    /// Open a specific top-level session in this workspace.
+    #[arg(short = 's', long, value_name = "UUID")]
+    pub session: Option<Uuid>,
+    /// Copy the selected conversation before opening it.
+    #[arg(long, requires = "resume_source")]
+    pub fork: bool,
+    /// Send a prompt once when the terminal is ready, then stay interactive.
+    #[arg(short = 'p', long, value_name = "TEXT", value_parser = prompt)]
+    pub prompt: Option<String>,
+    /// Catalog ID or provider/model, optionally with a #reasoning variant.
+    #[arg(short = 'm', long, value_name = "ID")]
+    pub model: Option<String>,
+    /// Start with a custom primary agent, or build for the default agent.
+    #[arg(long, value_name = "NAME")]
+    pub agent: Option<String>,
+    /// Override the selected session's mode.
+    #[arg(long, value_enum)]
+    pub mode: Option<CliMode>,
+}
+
+/// Use the compact terminal layout and limit visible history on open.
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct MiniArgs {
+    #[command(flatten)]
+    pub interactive: InteractiveArgs,
+    /// Replay recent messages when opening a session (the default).
+    #[arg(long, conflicts_with = "no_replay")]
+    pub replay: bool,
+    /// Hide prior messages without changing the model's conversation.
+    #[arg(long)]
+    pub no_replay: bool,
+    /// Maximum number of recent messages to display when replaying.
+    #[arg(long, default_value = "200", value_name = "N")]
+    pub replay_limit: std::num::NonZeroUsize,
+}
+
+pub(super) fn directory(raw: &str) -> Result<PathBuf, String> {
+    let path = PathBuf::from(raw);
+    if !path.is_dir() {
+        return Err("expected a subcommand or an existing directory".into());
+    }
+    runtime::canonicalize_workspace(&path).map_err(|error| error.to_string())
+}
+
+fn prompt(raw: &str) -> Result<String, String> {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    if normalized.trim().is_empty() || display::prose(&normalized) != normalized {
+        return Err("expected nonempty prompt text without terminal control codes".into());
+    }
+    Ok(normalized)
+}
+
+pub(super) async fn launch(args: InteractiveArgs) -> Result<i32, CliError> {
+    launch_with_layout(args, None).await
+}
+
+pub(super) async fn launch_mini(args: MiniArgs) -> Result<i32, CliError> {
+    let limit = if args.no_replay {
+        0
+    } else {
+        args.replay_limit.get()
+    };
+    launch_with_layout(args.interactive, Some(limit)).await
+}
+
+async fn launch_with_layout(args: InteractiveArgs, mini: Option<usize>) -> Result<i32, CliError> {
+    let root = match args.directory {
+        Some(dir) => dir,
+        None => runtime::current_workspace_root()?,
+    };
+    let paths = runtime::config_paths(&root)?;
+    let repository = SqliteRepository::open(runtime::database_path(&paths))?;
+    let existing = resolve_continued_session(
+        &repository,
+        &normalize_path(&root),
+        args.session,
+        args.resume,
+        args.fork,
+    )?;
+    let mode = args
+        .mode
+        .map(CliMode::as_agent_mode)
+        .or_else(|| existing.as_ref().map(|session| session.mode))
+        .unwrap_or_default();
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err(CliError::Message(
+            "The interactive UI requires a terminal. Use opencode-rs run for scripts.".into(),
+        ));
+    }
+    let mut options = TuiOptions::new(root)
+        .with_paths(paths.clone())
+        .with_mode(mode);
+    options.mini_replay = mini;
+    let runtime_options = options.runtime_options().with_repository(repository);
+    tui::terminal::install_panic_hook();
+    let runtime = if let Some(model) = &args.model {
+        let loaded = ConfigLoader::new(paths).load()?;
+        let (id, variant) = model::resolve(&loaded.catalog, model)?;
+        let mut runtime = Runtime::build_loaded(runtime_options.with_model(id), loaded).await?;
+        if let Some(variant) = variant {
+            variant.apply(&mut runtime);
+        }
+        runtime
+    } else {
+        let (runtime, warning) = build_run_runtime(runtime_options, existing.as_ref()).await?;
+        if let Some(note) = warning {
+            eprintln!("warning: {}", display::prose(&note));
+        }
+        runtime
+    };
+    tui::app::report_mcp_outcomes(&runtime);
+    let selected = select_session(
+        &runtime,
+        existing,
+        mode,
+        args.agent.as_deref(),
+        args.fork,
+        None,
+    );
+    let (session, agent) = match selected {
+        Ok(row) => row,
+        Err(error) => {
+            runtime.shutdown().await;
+            return Err(error);
+        }
+    };
+    let (guard, terminal) = match tui::terminal::enter_terminal() {
+        Ok(pair) => pair,
+        Err(error) => {
+            runtime.shutdown().await;
+            return Err(error.into());
+        }
+    };
+    let mut host = tui::app::Host::open(runtime, options, session, agent)?;
+    if let Some(text) = args.prompt {
+        host.submit_initial(&text).await;
+    }
+    let result = host.run(terminal).await;
+    drop(guard);
+    Ok(result?)
+}

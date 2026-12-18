@@ -112,6 +112,8 @@ pub enum CustomCommandSubmit {
 pub enum Effect {
     /// Run a turn with the given prompt on the current runner/session.
     SendPrompt(String),
+    /// Run the current shell draft locally. Keep the text out of debug events.
+    RunShell { session: Uuid },
     /// Request admission of the displayed draft to the active parent turn.
     /// The host clears the draft only after the runner accepts it.
     Steer { session: Uuid },
@@ -1005,9 +1007,20 @@ impl Overlay {
     }
 }
 
+/// Only a typed shortcut can enter shell mode. Composer text alone, including
+/// pasted or restored text beginning with a bang, never selects this mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UserShell {
+    Off,
+    Editing,
+    Running,
+}
+
 /// Complete TUI state (transcript, composer, overlays, modal, status).
 #[derive(Debug)]
 pub struct AppState {
+    /// Affects display only. The runner and fork paths use stored history.
+    pub(crate) mini_replay: Option<usize>,
     /// Workspace root the session operates in.
     pub workspace_root: PathBuf,
     /// Workspace directory name shown in the status rail.
@@ -1037,6 +1050,7 @@ pub struct AppState {
     pub tokens: TokenTotals,
     /// Whether a turn (or explicit compaction) is running.
     pub busy: bool,
+    pub(crate) user_shell: UserShell,
     /// Whether cancellation was requested for the running turn.
     pub cancelling: bool,
     /// Animation tick (spinner frame) incremented by the host.
@@ -1111,6 +1125,7 @@ impl AppState {
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| workspace_root.display().to_string());
         Self {
+            mini_replay: None,
             workspace_root,
             workspace_name,
             session_id: None,
@@ -1125,6 +1140,7 @@ impl AppState {
             workspace_files: Vec::new(),
             tokens: TokenTotals::default(),
             busy: false,
+            user_shell: UserShell::Off,
             cancelling: false,
             tick: 0,
             last_exit_code: 0,
@@ -1242,6 +1258,7 @@ impl AppState {
     /// Used for startup, `/clear`, Ctrl+N and Ctrl+L session switches. The
     /// prompt history survives session switches; the composer draft does not.
     pub fn begin_session(&mut self, session: &SessionRecord, messages: &[Message]) {
+        self.user_shell = UserShell::Off;
         self.followups.pause();
         let bucket = |id| self.fork_histories.contains_key(&Some(id)).then_some(id);
         let previous = self.session_id.and_then(bucket);
@@ -1284,7 +1301,23 @@ impl AppState {
         self.quit_armed = false;
         self.composer.clear();
         self.pending_files = Default::default();
-        self.load_messages(messages);
+        // Worker transcripts are explicitly opened for inspection. A replay
+        // preference only limits conversations that can actually be resumed.
+        let replay = match self.mini_replay {
+            Some(0) if session.parent_id.is_none() => &[][..],
+            Some(limit) if session.parent_id.is_none() => {
+                let start = messages
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .filter(|(_, message)| matches!(message.role, Role::User | Role::Assistant))
+                    .nth(limit - 1)
+                    .map_or(0, |(index, _)| index);
+                &messages[start..]
+            }
+            _ => messages,
+        };
+        self.load_messages(replay);
     }
 
     /// Rebuild transcript entries, tool cards and token totals from persisted

@@ -120,6 +120,9 @@ const MAC_KEYS: Record<KeymapActionId, string[]> = {
   commandPalette: ['⌘K', '⇧⌘P'],
   searchSessions: ['⇧⌘F'],
   findInSession: ['⌘F'],
+  jumpMessage: ['⇧⌘J'],
+  previousMessage: ['⌥⌘['],
+  nextMessage: ['⌥⌘]'],
   quickOpen: ['⌘P'],
   toggleFiles: ['⌘\\'],
   toggleReview: ['⌥⌘B', '⇧⌘R'],
@@ -152,6 +155,9 @@ const OTHER_KEYS: Record<KeymapActionId, string[]> = {
   commandPalette: ['Ctrl+K', 'Ctrl+Shift+P'],
   searchSessions: ['Ctrl+Shift+F'],
   findInSession: ['Ctrl+F'],
+  jumpMessage: ['Ctrl+Shift+J'],
+  previousMessage: ['Ctrl+Alt+['],
+  nextMessage: ['Ctrl+Alt+]'],
   quickOpen: ['Ctrl+P'],
   toggleFiles: ['Ctrl+\\'],
   toggleReview: ['Ctrl+Shift+R'],
@@ -196,6 +202,9 @@ describe('action registry', () => {
       'openProject',
       'openSettings',
       'findInSession',
+      'jumpMessage',
+      'previousMessage',
+      'nextMessage',
       'quickOpen',
       'toggleFiles',
       'toggleReview',
@@ -223,7 +232,8 @@ describe('action registry', () => {
     // T60: -1 (Toggle Build / Plan removed — no artificial mode switch).
     // T66: +2 editable actions (Previous / Next unread session ⌥⇧↑ / ⌥⇧↓).
     // T65: +2 (Cycle agent ⌘., Reverse cycle agent ⇧⌘.) → 29 editable.
-    expect(ACTION_IDS).toHaveLength(29);
+    // T242: jump to message and previous/next user prompts.
+    expect(ACTION_IDS).toHaveLength(32);
     expect(KEYMAP_GROUPS.map((group) => group.title)).toEqual([
       'General',
       'Tabs',
@@ -1239,11 +1249,14 @@ describe('fixed shortcut helpers (hardcoded in App, never editable)', () => {
     expect(matchesFixedReloadSwallow(eventFor('Mod+R', false), false)).toBe(false);
   });
 
-  it('leaves the previous/next-session and unseen arrow chords out of the swallowed defaults', () => {
+  it('leaves message, session and unseen navigation chords out of the swallowed defaults', () => {
     for (const isMac of [true, false]) {
       const swallow = defaultSwallowChords(isMac);
       for (const action of KEYMAP_ACTIONS) {
         if (
+          action.id === 'jumpMessage' ||
+          action.id === 'previousMessage' ||
+          action.id === 'nextMessage' ||
           action.id === 'previousSession' ||
           action.id === 'nextSession' ||
           action.id === 'previousUnseen' ||
@@ -1345,7 +1358,7 @@ describe('Settings → Shortcuts model', () => {
       'Models',
       'Terminal',
     ]);
-    expect(shortcutRowCounts(mac)).toEqual({ editable: 29, fixed: 14 });
+    expect(shortcutRowCounts(mac)).toEqual({ editable: 32, fixed: 14 });
     for (const group of mac) {
       for (const row of group.rows) {
         if (row.kind === 'action') {
@@ -1359,7 +1372,7 @@ describe('Settings → Shortcuts model', () => {
       }
     }
     const other = shortcutGroups(false);
-    expect(shortcutRowCounts(other)).toEqual({ editable: 29, fixed: 14 });
+    expect(shortcutRowCounts(other)).toEqual({ editable: 32, fixed: 14 });
     for (const group of other) {
       for (const row of group.rows) {
         if (row.kind === 'action') expect(row.keys, row.action.id).toEqual(OTHER_KEYS[row.action.id]);

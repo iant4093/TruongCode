@@ -566,9 +566,10 @@ impl Inner {
     ) -> Result<crate::review::SessionReview, SnapshotError> {
         let _guard = self.acquire_lock()?;
         let connection = self.open_database()?;
+        let work_tree = GitWorktreePath::new(&self.git_work_tree)?;
         crate::review::review_session(
             &self.git_dir,
-            &self.git_work_tree,
+            work_tree.as_path(),
             &self.canonical_workspace_root,
             &connection,
             session_id,
@@ -734,7 +735,8 @@ impl Inner {
 
     /// Run one Git command against the hidden repository and workspace.
     fn run_git(&self, args: &[&str]) -> Result<Vec<u8>, SnapshotError> {
-        let output = git_command(&self.git_dir, Some(&self.git_work_tree))
+        let work_tree = GitWorktreePath::new(&self.git_work_tree)?;
+        let output = git_command(&self.git_dir, Some(work_tree.as_path()))
             .args(args)
             .output()
             .map_err(|error| {
@@ -824,6 +826,169 @@ impl Inner {
         migrate_database(&connection)?;
         Ok(connection)
     }
+}
+
+/// Git for Windows applies MAX_PATH when changing directories, even with
+/// core.longpaths enabled. Only the child process gets a short path. Canonical
+/// containment checks, hashing, SQLite and restore keep using the real root.
+#[derive(Debug, Clone)]
+pub(crate) struct GitWorktreePath {
+    path: PathBuf,
+    #[cfg(windows)]
+    _junction: Option<Arc<TemporaryJunction>>,
+}
+
+impl GitWorktreePath {
+    pub(crate) fn new(path: &Path) -> Result<Self, SnapshotError> {
+        let path = strip_verbatim_prefix(path);
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            if path.as_os_str().encode_wide().count() >= 260 {
+                let junction = TemporaryJunction::create(&path).map_err(|error| {
+                    SnapshotError::Io(format!(
+                        "cannot prepare a short Git workspace path: {error}"
+                    ))
+                })?;
+                return Ok(Self {
+                    path: junction.path.clone(),
+                    _junction: Some(Arc::new(junction)),
+                });
+            }
+        }
+        Ok(Self {
+            path,
+            #[cfg(windows)]
+            _junction: None,
+        })
+    }
+
+    pub(crate) fn as_path(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// Own just the newly created directory entry. Never recursively clean up a
+/// junction: its target is the user's workspace. Keep the handle open without
+/// write or delete sharing so the entry cannot be retargeted or replaced.
+#[cfg(windows)]
+#[derive(Debug)]
+struct TemporaryJunction {
+    path: PathBuf,
+    handle: Option<std::fs::File>,
+}
+
+#[cfg(windows)]
+impl Drop for TemporaryJunction {
+    fn drop(&mut self) {
+        drop(self.handle.take());
+        let _ = std::fs::remove_dir(&self.path);
+    }
+}
+
+#[cfg(windows)]
+impl TemporaryJunction {
+    fn create(target: &Path) -> std::io::Result<Self> {
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        };
+        use windows_sys::Win32::System::{Ioctl::FSCTL_SET_REPARSE_POINT, IO::DeviceIoControl};
+
+        let canonical = std::fs::canonicalize(target)?;
+        let local = strip_verbatim_prefix(&canonical);
+        if !matches!(local.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_)))
+        {
+            return Err(std::io::Error::other("junctions require a local drive"));
+        }
+        let data = mount_point_buffer(&local.as_os_str().encode_wide().collect::<Vec<_>>())?;
+        // Create a new directory atomically. Transfer cleanup to the
+        // non-recursive guard before turning it into a reparse point.
+        let temporary = std::fs::canonicalize(std::env::temp_dir())?;
+        if temporary.starts_with(&canonical) {
+            return Err(std::io::Error::other(
+                "temporary Git path would be inside the workspace",
+            ));
+        }
+        let dir = tempfile::Builder::new()
+            .prefix("tc-git-")
+            .tempdir_in(strip_verbatim_prefix(&temporary))?;
+        let mut junction = Self {
+            path: dir.keep(),
+            handle: None,
+        };
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&junction.path)?;
+        let mut returned = 0;
+        // SAFETY: file owns the writable directory handle; data is a bounded
+        // REPARSE_DATA_BUFFER and returned is live for this synchronous call.
+        let ok = unsafe {
+            DeviceIoControl(
+                file.as_raw_handle(),
+                FSCTL_SET_REPARSE_POINT,
+                data.as_ptr().cast(),
+                data.len() as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        junction.handle = Some(file);
+        if std::fs::canonicalize(&junction.path)? != canonical {
+            return Err(std::io::Error::other(
+                "short Git path resolved to a different workspace",
+            ));
+        }
+        Ok(junction)
+    }
+}
+
+/// Windows mount-point reparse records contain byte offsets into a UTF-16
+/// path buffer. The substitute name is an absolute NT path; the display name
+/// is the ordinary drive path. Neither length includes its NUL terminator.
+#[cfg(any(windows, test))]
+fn mount_point_buffer(target: &[u16]) -> std::io::Result<Vec<u8>> {
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xa000_0003;
+    const MAX_REPARSE_BYTES: usize = 16 * 1024;
+    let nt_prefix = r"\??\".encode_utf16().collect::<Vec<_>>();
+    let size = 16 + (nt_prefix.len() + 2 * target.len() + 2) * 2;
+    if size > MAX_REPARSE_BYTES || target.contains(&0) {
+        return Err(std::io::Error::other(
+            "invalid or oversized Git junction path",
+        ));
+    }
+    let substitute_bytes = (nt_prefix.len() + target.len()) * 2;
+    let mut data = Vec::with_capacity(size);
+    data.extend(IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
+    for field in [
+        size - 8,
+        0,
+        0,
+        substitute_bytes,
+        substitute_bytes + 2,
+        target.len() * 2,
+    ] {
+        data.extend((field as u16).to_le_bytes());
+    }
+    for unit in nt_prefix
+        .into_iter()
+        .chain(target.iter().copied())
+        .chain([0])
+        .chain(target.iter().copied())
+        .chain([0])
+    {
+        data.extend(unit.to_le_bytes());
+    }
+    Ok(data)
 }
 
 /// Global options shared by repository review and hidden snapshots. Keep all
@@ -1214,6 +1379,56 @@ fn select_snapshot(
 #[cfg(test)]
 mod platform_tests {
     use super::*;
+
+    #[test]
+    fn deep_git_junction_uses_byte_offsets_and_bounded_utf16_paths() {
+        let path = r"C:\deep folder\📁";
+        let units: Vec<_> = path.encode_utf16().collect();
+        let data = mount_point_buffer(&units).unwrap();
+        let field = |index| usize::from(u16::from_le_bytes([data[index], data[index + 1]]));
+        assert_eq!(&data[..4], &[3, 0, 0, 160]);
+        assert_eq!(field(4), data.len() - 8);
+        assert_eq!(field(6), 0);
+        assert_eq!(field(8), 0);
+        assert_eq!(field(10), units.len() * 2 + 8);
+        assert_eq!(field(12), field(10) + 2);
+        assert_eq!(field(14), units.len() * 2);
+        let names = data[16..]
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            String::from_utf16(&names).unwrap(),
+            format!("\\??\\{path}\0{path}\0")
+        );
+        assert!(mount_point_buffer(&vec![65; 10_000]).is_err());
+        assert!(mount_point_buffer(&[65, 0, 66]).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn deep_git_junction_only_removes_its_own_entry_after_last_owner() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("folder name/".repeat(26));
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("keep.txt"), "untouched").unwrap();
+        let first = GitWorktreePath::new(&workspace).unwrap();
+        let second = first.clone();
+        let short = first.as_path().to_owned();
+        assert_ne!(short, workspace);
+        assert_eq!(
+            std::fs::canonicalize(&short).unwrap(),
+            std::fs::canonicalize(&workspace).unwrap()
+        );
+        drop(first);
+        assert!(short.join("keep.txt").is_file());
+        drop(second);
+        assert!(std::fs::symlink_metadata(short).is_err());
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("keep.txt")).unwrap(),
+            "untouched"
+        );
+    }
 
     #[test]
     #[cfg(windows)]

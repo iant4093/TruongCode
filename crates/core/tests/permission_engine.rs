@@ -960,3 +960,170 @@ async fn duplicate_request_ids_are_rejected_while_pending() {
         PermissionDecision::Allow
     );
 }
+
+#[tokio::test]
+async fn shell_statement_denies_survive_catch_all_approval_and_yes() {
+    use PermissionAction::Shell;
+    use PermissionEffect::{Allow, Deny};
+    use PermissionScope::{Global, Project};
+
+    let events = EventBus::new(8);
+    let mut receiver = events.subscribe();
+    let engine = PermissionEngine::new(
+        events,
+        [
+            rule(Shell, "restricted *", Deny, Global),
+            rule(Shell, "stop", Deny, Global),
+            rule(Shell, "blocked", Deny, Project),
+            rule(Shell, "*", Allow, Global),
+            rule(Shell, "git *", Allow, Global),
+            rule(Shell, "echo ok && restricted one", Allow, Project),
+            rule(Shell, "project-only", Deny, Project),
+        ],
+        PermissionMode::AutoApprove,
+    )
+    .unwrap();
+    for target in [
+        "echo ok && restricted one",
+        "git status || restricted two",
+        "echo ok; restricted three; echo done",
+        "echo ok | restricted four",
+        "echo ok & restricted five",
+        "echo α\r\n\trestricted\tsix",
+        "  stop   && echo ok",
+        "echo ok; stop",
+        "echo ok; 'stop'",
+        r#"echo ok; "restricted" 'seven'"#,
+        "echo ok; (restricted eight)",
+        "echo ok && { restricted file; }",
+        "if true; then restricted file; fi",
+        "echo ok && NAME=demo restricted file",
+        "echo $(restricted nine)",
+        r#"echo "before $(echo $(restricted ten)) after""#,
+        "echo `restricted eleven`",
+        "echo ok && stop >output",
+        "stop\n[workdir: /tmp/project with spaces]",
+        "echo ok && stop\n[workdir: C:\\work]",
+        "echo ok && project-only",
+    ] {
+        assert_eq!(engine.evaluate(Shell, target), Deny, "{target}");
+        assert_eq!(
+            engine.request(request(Shell, target)).await.unwrap(),
+            PermissionDecision::Deny,
+            "{target}"
+        );
+    }
+    #[cfg(windows)]
+    assert_eq!(engine.evaluate(Shell, "echo 'a && stop && b'"), Deny);
+    // A later rule still overrides a project-scoped deny, never a global one.
+    assert_eq!(engine.evaluate(Shell, "echo ok && blocked"), Allow);
+    assert_no_event(&mut receiver);
+}
+
+#[test]
+fn literal_shell_text_is_not_a_statement_and_fragments_never_grant() {
+    use PermissionAction::Shell;
+    use PermissionEffect::{Allow, Ask, Deny};
+    use PermissionScope::Global;
+
+    let (engine, _) = interactive(vec![
+        rule(Shell, "*", Allow, Global),
+        rule(Shell, "restricted *", Deny, Global),
+        rule(Shell, "stop", Deny, Global),
+    ]);
+    for target in [
+        "echo 'ok; restricted value'",
+        r#"echo "ok && restricted value""#,
+        "printf '%s' '$(restricted value)'",
+        "echo 'literal `restricted value`'",
+        "echo ok > stop",
+        "echo ok && echo done",
+        "echo ok\n[workdir: /tmp/stop]",
+        "echo λ",
+    ] {
+        assert_eq!(engine.evaluate(Shell, target), Allow, "{target}");
+    }
+    #[cfg(unix)]
+    assert_eq!(
+        engine.evaluate(Shell, r"echo ok\; restricted literal"),
+        Allow
+    );
+
+    let (narrow, _) = interactive(vec![
+        rule(Shell, "echo *", Allow, Global),
+        rule(Shell, "git status", Allow, Global),
+        rule(Shell, "restricted *", Deny, Global),
+    ]);
+    assert_eq!(narrow.evaluate(Shell, "git status && echo done"), Ask);
+    assert_eq!(narrow.evaluate(Shell, "echo ok; echo done"), Ask);
+    assert_eq!(
+        narrow.evaluate(Shell, "git status\n[workdir: /tmp/project]"),
+        Ask
+    );
+    assert_eq!(
+        narrow.evaluate(PermissionAction::Read, "echo ok; restricted file"),
+        Ask
+    );
+}
+
+#[tokio::test]
+async fn custom_agent_statement_denies_respect_specificity_and_the_base_engine() {
+    use opencode_core::permission::engine::{AgentPermissionPolicy, AgentPermissionRequester};
+    use PermissionAction::Shell;
+    use PermissionEffect::{Allow, Deny};
+    use PermissionScope::{Global, Project};
+
+    let base = Arc::new(
+        PermissionEngine::new(
+            EventBus::default(),
+            [
+                rule(Shell, "*", Allow, Global),
+                rule(Shell, "base-blocked", Deny, Global),
+            ],
+            PermissionMode::AutoApprove,
+        )
+        .unwrap(),
+    );
+    for scope in [Global, Project] {
+        let policy = AgentPermissionPolicy::new(
+            scope,
+            [
+                rule(Shell, "restricted safe", Allow, scope),
+                rule(Shell, "restricted 'literal'", Allow, scope),
+                rule(Shell, "restricted *", Deny, scope),
+                rule(Shell, "*", Allow, scope),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            policy.evaluate(Shell, "echo ok && restricted 'literal'"),
+            Some(if scope == Global { Allow } else { Deny }),
+        );
+        let requester = AgentPermissionRequester::new(base.clone(), policy);
+        for target in [
+            "echo ok; restricted file",
+            "echo ok && restricted value\n[workdir: /project]",
+            "echo $(restricted value)",
+            "echo ok || base-blocked",
+        ] {
+            assert_eq!(
+                requester.request(request(Shell, target)).await.unwrap(),
+                PermissionDecision::Deny,
+                "{scope:?} {target}"
+            );
+        }
+        // Project grants are discarded. A global agent's narrower exception
+        // takes priority over its broader deny even for individual statements.
+        assert_eq!(
+            requester
+                .request(request(Shell, "echo ok && restricted safe"))
+                .await
+                .unwrap(),
+            if scope == Global {
+                PermissionDecision::Allow
+            } else {
+                PermissionDecision::Deny
+            }
+        );
+    }
+}

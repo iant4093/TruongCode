@@ -24,7 +24,7 @@ fn unavailable() -> ToolError {
 
 /// Revalidate the stored physical target, not the alias originally used to
 /// reach it. Never silently redirect a relative edit to a different folder.
-pub(super) fn current(
+pub(crate) fn current(
     repo: &SqliteRepository,
     session: Uuid,
     workspace: &Path,

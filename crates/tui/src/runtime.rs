@@ -111,7 +111,7 @@ use opencode_tools::file_tracker::InMemoryFileTracker;
 use opencode_tools::glob::GlobTool;
 use opencode_tools::grep::GrepTool;
 use opencode_tools::list::ListTool;
-mod cd;
+pub(crate) mod cd;
 mod child_models;
 mod history;
 mod outputs;

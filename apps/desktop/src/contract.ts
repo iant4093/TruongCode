@@ -2389,13 +2389,13 @@ export function writeSessionExport(path: string, json: string): Promise<string> 
  * user cancels or outside Tauri (plain browser preview). Dialog/plugin failures
  * reject so the caller can toast them.
  */
-export async function pickSessionImportPath(): Promise<string | null> {
+export async function pickSessionImportPath(fromOpencode = false): Promise<string | null> {
   if (!isTauri()) {
     return null;
   }
   const { open } = await import('@tauri-apps/plugin-dialog');
   const selected = await open({
-    title: 'Import session JSON',
+    title: fromOpencode ? 'Import OpenCode conversation (text only)' : 'Import session JSON',
     multiple: false,
     directory: false,
     filters: [{ name: 'JSON', extensions: ['json'] }],
@@ -2406,12 +2406,12 @@ export async function pickSessionImportPath(): Promise<string | null> {
 /**
  * Import a session export file as a brand-new session in the current workspace
  * (T58). Rust validates the absolute `.json` path / bounded payload, creates
- * fresh ids, imports every part, opens the new thread and resolves with the
+ * fresh ids, imports the selected format, opens the new thread and resolves with the
  * ready `WorkspaceSnapshot` (same shape as `fork_session`). The source file is
  * only read; no generic filesystem plugin is involved.
  */
-export function importSessionFile(path: string): Promise<WorkspaceSnapshot> {
-  return invoke<WorkspaceSnapshot>('import_session_file', { path });
+export function importSessionFile(path: string, fromOpencode = false): Promise<WorkspaceSnapshot> {
+  return invoke<WorkspaceSnapshot>('import_session_file', fromOpencode ? { path, fromOpencode } : { path });
 }
 
 /**

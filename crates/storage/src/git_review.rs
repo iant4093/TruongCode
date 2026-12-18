@@ -28,8 +28,8 @@
 //! `--no-pager`, `GIT_TERMINAL_PROMPT=0`, no external diff/textconv helpers and
 //! no index writes (no `add`, `reset`, `checkout`, `stash`, …). The user's
 //! checkout, index, refs and `.git` directory are never modified and no lock
-//! file is taken. Repository discovery uses `git rev-parse --show-toplevel` and
-//! `--show-prefix`; diffs run with `--relative -- .` so a workspace that is a
+//! file is taken. Repository discovery uses `git rev-parse --show-toplevel`.
+//! Diffs use a literal pathspec and `--relative=<prefix>` so a workspace that is a
 //! subdirectory of a larger repository only ever reports files inside that
 //! workspace, and a linked worktree is reviewed at its own root.
 //!
@@ -57,7 +57,7 @@ use crate::review::{
     ReviewFileStatus, ReviewSource, SessionReview, StatusEntry, MAX_REVIEW_FILES,
     MAX_REVIEW_FILE_DIFF_BYTES, MAX_REVIEW_LINE_CHARS, MAX_REVIEW_TOTAL_DIFF_BYTES,
 };
-use crate::snapshots::{git_process, validate_relative_path};
+use crate::snapshots::{git_process, validate_relative_path, GitWorktreePath};
 
 /// Wall-clock budget for one Git review (list + per-file reads/diffs).
 pub const MAX_REVIEW_GIT_TIME: Duration = Duration::from_secs(10);
@@ -114,11 +114,9 @@ pub struct GitReviewOptions {
 /// Resolved Git checkout a workspace belongs to.
 #[derive(Debug, Clone)]
 struct RepoContext {
-    /// Canonical workspace root (Git's working directory for every command).
+    /// Canonical workspace root for all filesystem reads.
     workspace: PathBuf,
-    /// `--show-prefix`: workspace path relative to the repository root, `/`
-    /// separated with a trailing slash, empty when the workspace is the root.
-    prefix: String,
+    runner: GitRunner,
 }
 
 /// Raw result of one `git` invocation.
@@ -129,15 +127,18 @@ struct GitOutput {
     truncated: bool,
 }
 
-/// Thin read-only Git runner anchored at the workspace root.
+/// Run Git at the checkout root, keeping any short Windows alias alive.
+#[derive(Debug, Clone)]
 struct GitRunner {
-    workspace: PathBuf,
+    checkout: GitWorktreePath,
+    /// Workspace-relative scope from the checkout root, including a trailing slash.
+    prefix: String,
     deadline: Instant,
 }
 
 impl GitRunner {
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = git_process(Some(&self.workspace));
+        let mut command = git_process(Some(self.checkout.as_path()));
         command
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env("LC_ALL", "C")
@@ -152,8 +153,29 @@ impl GitRunner {
                 "-c",
                 "core.fsmonitor=false",
             ])
-            .args(args)
             .stdin(Stdio::null());
+        // Git for Windows cannot chdir into a deep subdirectory even with
+        // core.longpaths. Keep the pathspec rooted at the checkout and make
+        // patch headers, numstat and name-status relative to the workspace.
+        if !self.prefix.is_empty() && matches!(args.first(), Some(&"diff" | &"status")) {
+            let mut paths = false;
+            for &arg in args {
+                if paths {
+                    if arg == "." {
+                        command.arg(&self.prefix);
+                    } else {
+                        command.arg(format!("{}{arg}", self.prefix));
+                    }
+                } else if arg == "--relative" {
+                    command.arg(format!("--relative={}", self.prefix));
+                } else {
+                    paths = arg == "--";
+                    command.arg(arg);
+                }
+            }
+        } else {
+            command.args(args);
+        }
         command
     }
 
@@ -327,8 +349,22 @@ fn detect_repo(
             workspace.display()
         )));
     }
-    let runner = GitRunner {
-        workspace: workspace.clone(),
+    // A junction pointing directly at a deep subdirectory would hide its
+    // ancestors from Git discovery. Walk back to a short directory first,
+    // stopping at the nearest repository or linked-worktree marker.
+    let mut anchor = workspace.as_path();
+    while anchor.as_os_str().len() >= 240 {
+        match std::fs::symlink_metadata(anchor.join(".git")) {
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(SnapshotError::Io(format!("inspect Git root: {error}"))),
+        }
+        let Some(parent) = anchor.parent() else { break };
+        anchor = parent;
+    }
+    let mut runner = GitRunner {
+        checkout: GitWorktreePath::new(anchor)?,
+        prefix: String::new(),
         deadline,
     };
     let top = runner.run_output(&["rev-parse", "--show-toplevel"], 64 * 1024)?;
@@ -339,22 +375,31 @@ fn detect_repo(
     if top_text.is_empty() {
         return Ok(None);
     }
-    let root = PathBuf::from(&top_text);
-    let canonical_root = std::fs::canonicalize(&root).unwrap_or(root);
-    if !workspace.starts_with(&canonical_root) {
+    let Ok(canonical_root) = std::fs::canonicalize(&top_text) else {
         return Ok(None);
-    }
-    let prefix_out = runner.run_output(&["rev-parse", "--show-prefix"], 64 * 1024)?;
-    if !prefix_out.success || prefix_out.truncated {
+    };
+    let Ok(scope) = workspace.strip_prefix(&canonical_root) else {
         return Ok(None);
+    };
+    if !scope.as_os_str().is_empty() {
+        let Some(relative) = scope.to_str() else {
+            return Ok(None);
+        };
+        #[cfg(windows)]
+        let relative = &*relative.replace(std::path::MAIN_SEPARATOR, "/");
+        if validate_relative_path(relative).is_err()
+            || scope
+                .components()
+                .any(|part| part.as_os_str().eq_ignore_ascii_case(".git"))
+        {
+            return Ok(None);
+        }
+        runner.prefix = format!("{relative}/");
     }
-    let prefix = String::from_utf8_lossy(&prefix_out.stdout)
-        .trim_end_matches(['\r', '\n'])
-        .to_owned();
-    if !prefix.is_empty() && !prefix.ends_with('/') {
-        return Ok(None);
+    if canonical_root != anchor {
+        runner.checkout = GitWorktreePath::new(&canonical_root)?;
     }
-    Ok(Some(RepoContext { workspace, prefix }))
+    Ok(Some(RepoContext { workspace, runner }))
 }
 
 /// Metadata-only inspection for any workspace; never fails (a non-repository,
@@ -362,13 +407,7 @@ fn detect_repo(
 pub fn review_git_metadata(workspace_root: &Path) -> ReviewGitInfo {
     let deadline = Instant::now() + MAX_REVIEW_GIT_TIME;
     match detect_repo(workspace_root, deadline) {
-        Ok(Some(repo)) => {
-            let runner = GitRunner {
-                workspace: repo.workspace.clone(),
-                deadline,
-            };
-            inspect_repo(&runner)
-        }
+        Ok(Some(repo)) => inspect_repo(&repo.runner),
         Ok(None) | Err(_) => ReviewGitInfo::default(),
     }
 }
@@ -412,11 +451,8 @@ pub fn review_git_changes_with_options(
     let deadline = Instant::now() + MAX_REVIEW_GIT_TIME;
     let repo = detect_repo(workspace_root, deadline)?
         .ok_or_else(|| SnapshotError::Other("Not a git repository.".to_owned()))?;
-    let runner = GitRunner {
-        workspace: repo.workspace.clone(),
-        deadline,
-    };
-    let info = inspect_repo(&runner);
+    let runner = &repo.runner;
+    let info = inspect_repo(runner);
 
     let mut review = SessionReview::empty(session_id, None);
     review.source = source;
@@ -429,17 +465,17 @@ pub fn review_git_changes_with_options(
     let (pending, truncated, diff_ref) = match source {
         ReviewSource::Uncommitted => {
             review.label = Some("Working tree".to_owned());
-            match head_commit(&runner)? {
+            match head_commit(runner)? {
                 Some(_) => {
-                    let tracked = collect_tracked(&runner, "HEAD", ignore_whitespace)?;
+                    let tracked = collect_tracked(runner, "HEAD", ignore_whitespace)?;
                     let (untracked, untracked_truncated) =
-                        collect_worktree_paths(&runner, &repo, true)?;
+                        collect_worktree_paths(runner, &repo, true)?;
                     let pending = merge_pending(tracked.entries, &tracked.stats, untracked);
                     let truncated = tracked.truncated || untracked_truncated;
                     (pending, truncated, Some("HEAD".to_owned()))
                 }
                 None => {
-                    let (paths, mut truncated) = collect_worktree_paths(&runner, &repo, false)?;
+                    let (paths, mut truncated) = collect_worktree_paths(runner, &repo, false)?;
                     // There is no baseline commit: a file exists "since the
                     // empty tree" only while it is still on disk. A path that
                     // was staged and then removed again has no net change.
@@ -456,21 +492,21 @@ pub fn review_git_changes_with_options(
             }
         }
         ReviewSource::Branch => {
-            if head_commit(&runner)?.is_none() {
+            if head_commit(runner)?.is_none() {
                 return Err(SnapshotError::Other(
                     "No commits yet — nothing to compare against a base branch.".to_owned(),
                 ));
             }
-            let (label, base_sha) = resolve_branch_base(&runner, &info, base)?;
+            let (label, base_sha) = resolve_branch_base(runner, &info, base)?;
             if !review.bases.iter().any(|candidate| candidate == &label) {
                 review.bases.insert(0, label.clone());
                 review.bases.truncate(MAX_REVIEW_BASES);
             }
-            let merge_base = merge_base(&runner, &base_sha, &label)?;
+            let merge_base = merge_base(runner, &base_sha, &label)?;
             review.base = Some(label.clone());
             review.label = Some(format!("vs {label}"));
-            let tracked = collect_tracked(&runner, &merge_base, ignore_whitespace)?;
-            let (untracked, untracked_truncated) = collect_worktree_paths(&runner, &repo, true)?;
+            let tracked = collect_tracked(runner, &merge_base, ignore_whitespace)?;
+            let (untracked, untracked_truncated) = collect_worktree_paths(runner, &repo, true)?;
             let pending = merge_pending(tracked.entries, &tracked.stats, untracked);
             let truncated = tracked.truncated || untracked_truncated;
             (pending, truncated, Some(merge_base))
@@ -483,7 +519,7 @@ pub fn review_git_changes_with_options(
     };
 
     let (files, any_truncated) = assemble_files(
-        &runner,
+        runner,
         &repo,
         diff_ref.as_deref(),
         pending,
@@ -1168,10 +1204,10 @@ fn collect_worktree_paths(
 /// Convert a repository-root-relative status path into a workspace-relative
 /// one; paths outside the workspace are ignored.
 fn strip_workspace_prefix(repo: &RepoContext, raw: &str) -> Option<String> {
-    if repo.prefix.is_empty() {
+    if repo.runner.prefix.is_empty() {
         return Some(raw.to_owned());
     }
-    raw.strip_prefix(&repo.prefix).map(str::to_owned)
+    raw.strip_prefix(&repo.runner.prefix).map(str::to_owned)
 }
 
 /// Gather current branch, candidate base refs and the auto default base.
@@ -2205,6 +2241,24 @@ mod tests {
         .unwrap();
         assert_eq!(paths(&scoped), ["file.txt"]);
         assert!(file(&scoped, "file.txt").diff.contains("+after"));
+        assert!(file(&scoped, "file.txt").diff.contains("--- a/file.txt"));
+        assert_eq!(file(&scoped, "file.txt").additions, 1);
+        assert_eq!(file(&scoped, "file.txt").deletions, 1);
+
+        fixture.write(&format!("{subdir}new [1].txt"), "inside\n");
+        fixture.write(
+            &format!("{} sibling/hidden.txt", subdir.trim_end_matches('/')),
+            "must stay outside scope\n",
+        );
+        let nested = fixture.workspace.join(&subdir);
+        assert_eq!(
+            review_git_metadata(&nested).current_branch.as_deref(),
+            Some("main")
+        );
+        let branch =
+            review_git_changes(&nested, Uuid::new_v4(), ReviewSource::Branch, None).unwrap();
+        assert_eq!(paths(&branch), ["file.txt", "new [1].txt"]);
+        assert!(file(&branch, "new [1].txt").diff.contains("+inside"));
     }
 
     #[test]

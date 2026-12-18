@@ -79,32 +79,9 @@ const MAX_TOOL_IDENTIFIER_CHARS: usize = 200;
 /// Longest model id accepted from the export (longer ids fall back to current).
 const MAX_MODEL_ID_CHARS: usize = 200;
 
-/// A validated, ready-to-write imported message (fresh id, remapped parts).
-#[derive(Debug, Clone, PartialEq)]
-pub struct ImportedMessage {
-    /// Fresh UUID assigned to the imported message.
-    pub id: Uuid,
-    /// Message author.
-    pub role: Role,
-    /// Validated parts with compaction pointers remapped.
-    pub parts: Vec<MessagePart>,
-    /// Preserved export timestamp (or now when the export omitted it).
-    pub created_at: i64,
-}
-
-/// Result of validating an exported session JSON payload.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ParsedSessionImport {
-    /// Sanitized, bounded session title.
-    pub title: String,
-    /// Valid exported mode, or `None` to fall back to the current mode.
-    pub mode: Option<AgentMode>,
-    /// Requested model id (possibly empty / unknown); the host resolves it
-    /// against the current catalog and provider keys.
-    pub model_id: String,
-    /// Messages in export order with fresh ids and remapped parts.
-    pub messages: Vec<ImportedMessage>,
-}
+// Both native formats finish validation before entering the same guarded
+// session creation path. The parsers themselves remain explicit and separate.
+pub use opencode_tui::cli::transfer::{ImportedMessage, ParsedSessionImport};
 
 /// Tolerant wire shape of an export envelope: unknown fields are ignored, ids
 /// and timestamps are optional (validated when present) and only `messages` +

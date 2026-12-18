@@ -1,0 +1,165 @@
+//! Interactive launch argument compatibility and preflight isolation.
+
+use clap::Parser;
+use opencode_core::normalize_path;
+use opencode_integrations::config::ConfigPaths;
+use opencode_storage::repository::{NewSession, SqliteRepository};
+use opencode_tui::cli::{Cli, Command};
+use opencode_tui::runtime::{canonicalize_workspace, database_path};
+use tempfile::tempdir;
+
+#[test]
+fn bare_and_explicit_tui_accept_the_same_launch_arguments() {
+    let base = tempdir().unwrap();
+    let path = base.path().join("folder with spaces");
+    std::fs::create_dir(&path).unwrap();
+    let args = [
+        path.to_str().unwrap(),
+        "-c",
+        "--fork",
+        "-m",
+        "vendor/model#high",
+        "--agent",
+        "coach",
+        "--mode",
+        "plan",
+        "-p",
+        "first\r\nsecond",
+    ];
+    let implicit = Cli::try_parse_from(["opencode-rs"].into_iter().chain(args)).unwrap();
+    let explicit = Cli::try_parse_from(["opencode-rs", "tui"].into_iter().chain(args)).unwrap();
+    assert!(implicit.command.is_none());
+    let Some(Command::Tui(options)) = explicit.command else {
+        panic!("expected TUI")
+    };
+    assert_eq!(implicit.interactive, options);
+    assert_eq!(
+        options.directory,
+        Some(canonicalize_workspace(&path).unwrap())
+    );
+    assert!(options.resume && options.fork);
+    assert_eq!(options.prompt.as_deref(), Some("first\nsecond"));
+    assert_eq!(options.model.as_deref(), Some("vendor/model#high"));
+    assert_eq!(options.agent.as_deref(), Some("coach"));
+    assert_eq!(options.mode, Some(opencode_tui::cli::CliMode::Plan));
+}
+
+#[test]
+fn startup_options_do_not_consume_subcommands_or_enable_approval() {
+    for args in [
+        vec!["--fork"],
+        vec!["tui", "-c", "-s", "11111111-2222-3333-4444-555555555555"],
+        vec!["-p", "   "],
+        vec!["-p", "\x1b[2J"],
+        vec!["tui", "--auto"],
+        vec!["--agent", "coach", "run", "hello"],
+    ] {
+        assert!(
+            Cli::try_parse_from(["opencode-rs"].into_iter().chain(args.clone())).is_err(),
+            "{args:?}"
+        );
+    }
+    let parsed = Cli::try_parse_from(["opencode-rs", "run", "hello", "--auto"]).unwrap();
+    assert!(matches!(parsed.command,Some(Command::Run(options)) if options.yes));
+}
+
+#[test]
+fn interactive_rejects_foreign_and_worker_sessions_before_loading_project_config() {
+    let lab = tempdir().unwrap();
+    let root = lab.path();
+    let dir = root.join("here");
+    std::fs::create_dir(&dir).unwrap();
+    let paths = ConfigPaths::from_roots(
+        root.join("cfg"),
+        root.join("data"),
+        canonicalize_workspace(&dir).unwrap(),
+    );
+    std::fs::write(&paths.project_config, "invalid = [").unwrap();
+    let db = SqliteRepository::open(database_path(&paths)).unwrap();
+    let key = normalize_path(&paths.workspace_root);
+    let parent = db.create_session(&NewSession::new(&key, "model")).unwrap();
+    let worker = db
+        .create_session(&NewSession::new(&key, "model").with_parent_id(parent.id))
+        .unwrap();
+    let foreign = db
+        .create_session(&NewSession::new("elsewhere", "model"))
+        .unwrap();
+    db.set_session_archived(parent.id, true).unwrap();
+    for (selection, reason) in [
+        (
+            vec!["--session".to_string(), foreign.id.to_string()],
+            "different workspace",
+        ),
+        (
+            vec!["-s".to_string(), worker.id.to_string()],
+            "top-level session",
+        ),
+        (vec!["-c".to_string()], "archived"),
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_opencode-rs"))
+            .current_dir(root)
+            .arg(&dir)
+            .args(selection)
+            .arg("--fork")
+            .env("HOME", root)
+            .env("USERPROFILE", root)
+            .env("XDG_CONFIG_HOME", root.join("cfg"))
+            .env("APPDATA", root.join("cfg"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("LOCALAPPDATA", root.join("data"))
+            .env("XDG_STATE_HOME", root.join("state"))
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(reason),
+            "{output:?}"
+        );
+    }
+    assert_eq!(db.list_sessions().unwrap().len(), 3);
+}
+
+#[test]
+fn mini_replay_defaults_and_flags_preserve_interactive_launch_validation() {
+    let parsed = Cli::try_parse_from(["opencode-rs", "mini", "-c", "--fork", "--replay"]).unwrap();
+    let Some(Command::Mini(options)) = parsed.command else {
+        panic!("expected mini")
+    };
+    assert!(options.interactive.resume && options.interactive.fork && options.replay);
+    assert_eq!(options.replay_limit.get(), 200);
+    let parsed = Cli::try_parse_from([
+        "opencode-rs",
+        "mini",
+        "--no-replay",
+        "--replay-limit",
+        "1",
+        "-p",
+        "hello",
+    ])
+    .unwrap();
+    let Some(Command::Mini(options)) = parsed.command else {
+        panic!("expected mini")
+    };
+    assert!(options.no_replay);
+    assert_eq!(options.replay_limit.get(), 1);
+    assert_eq!(options.interactive.prompt.as_deref(), Some("hello"));
+    for invalid in [
+        vec!["--replay", "--no-replay"],
+        vec!["--replay-limit", "0"],
+        vec!["--replay-limit", "-1"],
+        vec!["--replay-limit", "abc"],
+        vec!["--fork"],
+        vec!["--auto"],
+        vec![
+            "--continue",
+            "--session",
+            "11111111-2222-3333-4444-555555555555",
+        ],
+    ] {
+        assert!(
+            Cli::try_parse_from(["opencode-rs", "mini"].into_iter().chain(invalid.clone()))
+                .is_err(),
+            "{invalid:?}"
+        );
+    }
+}

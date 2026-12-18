@@ -50,7 +50,9 @@ use crate::permission::{
     PermissionRequester, PermissionRule, PermissionScope,
 };
 
-use super::{pattern_specificity, shell_allow_needs_confirmation, CompiledRule, PermissionEngine};
+use super::{
+    pattern_specificity, shell, shell_allow_needs_confirmation, CompiledRule, PermissionEngine,
+};
 
 /// Compiled `permission` map of one custom agent.
 ///
@@ -99,6 +101,11 @@ impl AgentPermissionPolicy {
     /// matching rule wins; a shell `allow` prefix glob covering a compound
     /// command is downgraded to `Ask`.
     pub fn evaluate(&self, action: PermissionAction, target: &str) -> Option<PermissionEffect> {
+        if action == PermissionAction::Shell
+            && shell::component_denied(&self.rules, shell::Policy::Agent, target)
+        {
+            return Some(PermissionEffect::Deny);
+        }
         let normalized = super::normalize_target(target);
         let mut last_match: Option<PermissionEffect> = None;
         let mut last_allow_pattern: Option<&str> = None;
@@ -183,6 +190,19 @@ impl PermissionRequester for AgentPermissionRequester {
             // No agent rule matched: unchanged base engine behavior.
             return self.engine.request(request).await;
         };
+        // A trusted global agent can override the whole-command default.
+        // Its broad allow or ask must not hide a specifically denied command
+        // elsewhere in a list or substitution, including under --yes.
+        if !self.policy.is_narrowing_only()
+            && request.action == PermissionAction::Shell
+            && shell::component_denied(
+                &self.engine.state.rules_read(),
+                shell::Policy::Engine,
+                &request.target,
+            )
+        {
+            return Ok(PermissionDecision::Deny);
+        }
         // A custom agent cannot opt a user into sharing older conversations.
         let history =
             request.action == PermissionAction::Read && request.target.starts_with("history://");

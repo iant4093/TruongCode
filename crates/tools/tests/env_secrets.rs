@@ -97,7 +97,18 @@ impl SnapshotManager for NoopSnapshotManager {
 // Discard the libtest banner on stdout. The probes use the captured stderr.
 fn shell_probe(unix: &str, case: &str) -> String {
     if cfg!(windows) {
-        format!(r"set TC_PROBE={case}&&.\probe.exe --exact windows_secret_probe --nocapture >NUL")
+        // For deadline tests, have cmd emit the synthetic secret itself before
+        // it starts the sleeping child. Cold executable loading or antivirus
+        // scans must not race the 250/350ms partial-output assertions.
+        let prefix = match case {
+            "timeout" => "echo before %T107_TIMEOUT_TOKEN% after&&",
+            "bg_timeout" => "echo timeout-prefix %T107_BG_TIMEOUT_TOKEN%&&",
+            "error" => "echo prefix %T107_ERR_TOKEN% suffix&&",
+            _ => "",
+        };
+        format!(
+            r"{prefix}set TC_PROBE={case}&&.\probe.exe --exact windows_secret_probe --nocapture >NUL"
+        )
     } else {
         unix.to_owned()
     }
@@ -135,10 +146,7 @@ fn windows_secret_probe() {
             assert!(std::env::var_os("T107_SCRUB_PROBE_API_KEY").is_none());
             eprintln!("scrubbed-ok");
         }
-        "timeout" => {
-            eprintln!("before {} after", read("T107_TIMEOUT_TOKEN"));
-            pause();
-        }
+        "timeout" | "bg_timeout" | "error" => pause(),
         "background" => {
             length("bg-len", read("T107_BG_TOKEN"));
             eprintln!("tail-ordinary");
@@ -152,14 +160,6 @@ fn windows_secret_probe() {
         }
         "kill" => {
             eprintln!("kill-prefix {}", read("T107_KILL_TOKEN"));
-            pause();
-        }
-        "bg_timeout" => {
-            eprintln!("timeout-prefix {}", read("T107_BG_TIMEOUT_TOKEN"));
-            pause();
-        }
-        "error" => {
-            eprintln!("prefix {} suffix", read("T107_ERR_TOKEN"));
             pause();
         }
         _ => panic!("unknown probe"),

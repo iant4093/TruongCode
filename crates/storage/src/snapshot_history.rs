@@ -858,6 +858,9 @@ mod tests {
         assert_eq!(fixture.history.redo_len(fixture.session_id), 1);
         assert_eq!(fixture.snapshot_rows(), 1);
         // Restore a clean workspace before TempDir cleanup on all platforms.
+        #[cfg(windows)]
+        fs::remove_dir(fixture.workspace.join("dir")).expect("remove directory link");
+        #[cfg(unix)]
         fs::remove_file(fixture.workspace.join("dir")).expect("remove symlink");
         fs::create_dir_all(fixture.workspace.join("dir")).expect("recreate dir");
     }
@@ -891,6 +894,9 @@ mod tests {
         assert_eq!(fixture.history.redo_len(fixture.session_id), 0);
         assert_eq!(fixture.manager.ephemeral_count(), 0);
         assert_eq!(fixture.snapshot_rows(), 1);
+        #[cfg(windows)]
+        fs::remove_dir(fixture.workspace.join("dir")).expect("remove directory link");
+        #[cfg(unix)]
         fs::remove_file(fixture.workspace.join("dir")).expect("remove symlink");
         fs::create_dir_all(fixture.workspace.join("dir")).expect("recreate dir");
     }

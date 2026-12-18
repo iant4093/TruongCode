@@ -299,6 +299,11 @@ fn session_list_filters_before_count_and_keeps_global_inventory_separate() {
     let key = normalize_path(&lab.paths.workspace_root);
     let older = seed(&repo, &key, None);
     let latest = seed(&repo, &key, None);
+    // Give the two matching sessions distinct activity times, even when
+    // both inserts land in one millisecond. Equal timestamps deliberately
+    // use UUID order in ranked search and insertion order in the inventory.
+    let touched = repo.update_session_title(latest, "recent title").unwrap();
+    assert!(touched.updated_at > repo.get_session(older).unwrap().unwrap().updated_at);
     seed(&repo, &key, Some(latest));
     let archived = seed(&repo, &key, None);
     repo.set_session_archived(archived, true).unwrap();
@@ -333,4 +338,67 @@ fn session_list_filters_before_count_and_keeps_global_inventory_separate() {
             Some(2)
         );
     }
+}
+
+#[test]
+fn opencode_import_moves_only_visible_text_into_explicit_directory() {
+    let lab = Lab::new();
+    let target = lab.root.path().join("destination project");
+    std::fs::create_dir_all(&target).unwrap();
+    let src = lab.paths.workspace_root.join("export.json");
+    let payload = json!({
+        "info":{"id":"ses_source","title":" One\n Chat ","location":{"directory":"/elsewhere"},"permissions":[{"action":"edit","effect":"allow"}]},
+        "messages":[
+            {"id":"msg_a","type":"user","text":"Question","skills":[{"text":"private"}],"files":[{"url":"file:///untrusted"}],"time":{"created":100}},
+            {"id":"msg_b","type":"shell","output":"private"},
+            {"id":"msg_c","type":"system","text":"private"},
+            {"id":"msg_d","type":"assistant","content":[
+                {"type":"reasoning","text":"private"},
+                {"type":"tool","name":"bash","input":"private"},
+                {"type":"text","text":"Answer","native":{"details":"private"}}
+            ],"time":{"created":200}}
+        ]
+    });
+    std::fs::write(&src, payload.to_string()).unwrap();
+    let target_path = target.to_str().unwrap();
+    let args = [
+        "session",
+        "import",
+        "export.json",
+        "--directory",
+        target_path,
+        "--from-opencode",
+        "--json",
+    ];
+    let result = lab.run(&args);
+    assert!(result.status.success(), "{result:?}");
+    let summary: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(summary["source"], "opencode_text");
+    assert_eq!(
+        summary["workspace_path"],
+        normalize_path(&canonicalize_workspace(&target).unwrap())
+    );
+    assert_eq!(summary["messages"], 2);
+    assert_eq!(summary["title"], "One Chat");
+    let repo = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let rows = repo.list_sessions().unwrap();
+    assert_eq!(rows.len(), 1);
+    let messages = repo.load_messages(rows[0].id).unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].created_at, 100);
+    assert_eq!(messages[0].role, Role::User);
+    assert_eq!(messages[0].parts, vec![MessagePart::text("Question")]);
+    assert_eq!(messages[1].created_at, 200);
+    assert_eq!(messages[1].role, Role::Assistant);
+    assert_eq!(messages[1].parts, vec![MessagePart::text("Answer")]);
+    assert!(repo.get_session_agent(rows[0].id).unwrap().is_none());
+    std::fs::write(
+        &src,
+        r#"{"info":{"id":"ses_bad"},"messages":[{"type":"system","text":"private"}]}"#,
+    )
+    .unwrap();
+    let bad = lab.run(&args);
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&bad.stderr).contains("private"));
+    assert_eq!(repo.list_sessions().unwrap().len(), 1);
 }

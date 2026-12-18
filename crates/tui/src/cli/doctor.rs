@@ -199,7 +199,7 @@ pub fn build_report(workspace_root: &Path, paths: &ConfigPaths) -> DoctorReport 
     let mut report = DoctorReport {
         ok: true,
         version: env!("CARGO_PKG_VERSION").to_owned(),
-        workspace_root: workspace_root.display().to_string(),
+        workspace_root: workspace_key.clone(),
         workspace_key,
         paths: DoctorPaths {
             global_config: paths.global_config.display().to_string(),

@@ -68,6 +68,9 @@ export interface ShortcutHints {
   rename: string;
   /** mod+f — in-session find (transcript). */
   find: string;
+  jumpMessage: string;
+  previousMessage: string;
+  nextMessage: string;
   /** mod+g / mod+shift+g — next / previous find match while find is open. */
   findNext: string;
   findPrevious: string;
@@ -122,6 +125,9 @@ export function shortcutHints(isMac: boolean, overrides: KeymapOverrides = {}): 
     nextUnseen: label('nextUnseen'),
     rename: label('renameSession'),
     find: label('findInSession'),
+    jumpMessage: label('jumpMessage'),
+    previousMessage: label('previousMessage'),
+    nextMessage: label('nextMessage'),
     findNext: fixedShortcutLabel('findNext', isMac),
     findPrevious: fixedShortcutLabel('findPrevious', isMac),
     quickOpen: label('quickOpen'),

@@ -47,7 +47,8 @@
 //!   dropped and `data:` URLs replaced by `data:[omitted]`. The raw URL is
 //!   never persisted or emitted.
 //! * **Launching** — `Open` uses the OS default handler and `Reveal` selects the
-//!   file in the system file manager. Both spawn an argv vector directly (no
+//!   file in the system file manager. Windows selects the native shell item
+//!   directly and restricts Open to documents and media. Other launches use argv (no
 //!   shell, null stdio, detached reaper) for a path that passed the containment
 //!   guard. Downloaded files are untrusted data: nothing is auto-opened or
 //!   executed, and the UI labels them as untrusted.
@@ -64,6 +65,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
+#[cfg(not(windows))]
 use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
@@ -207,14 +209,21 @@ fn is_forbidden_filename_char(c: char) -> bool {
 fn is_windows_reserved(stem: &str) -> bool {
     let base = stem.split('.').next().unwrap_or(stem).trim_end();
     let upper = base.to_ascii_uppercase();
-    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+    if matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
         return true;
     }
-    let bytes = upper.as_bytes();
-    if bytes.len() == 4 && (upper.starts_with("COM") || upper.starts_with("LPT")) {
-        return bytes[3].is_ascii_digit() && bytes[3] != b'0';
-    }
-    false
+    upper
+        .strip_prefix("COM")
+        .or_else(|| upper.strip_prefix("LPT"))
+        .is_some_and(|port| {
+            matches!(
+                port,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
 }
 
 /// Split a sanitized name into stem + extension (including the dot). Only a
@@ -402,13 +411,15 @@ fn is_safe_filename(filename: &str) -> bool {
     if filename.is_empty()
         || filename == "."
         || filename == ".."
+        || filename.ends_with(['.', ' '])
+        || is_windows_reserved(filename)
         || filename.chars().count() > MAX_FILENAME_CHARS
     {
         return false;
     }
     if filename
         .chars()
-        .any(|c| c == '/' || c == '\\' || c.is_control())
+        .any(|c| is_forbidden_filename_char(c) || is_format_char(c) || c.is_control())
     {
         return false;
     }
@@ -858,6 +869,7 @@ pub fn download_reveal_plan(path: &Path, linux: bool, windows: bool) -> (String,
 
 /// Spawn one launcher argv with null stdio and a detached reaper thread; never
 /// through a shell. `context` is the clean user-facing error prefix.
+#[cfg(not(windows))]
 fn spawn_launcher(program: &str, args: &[OsString], context: &str) -> Result<(), String> {
     let mut command = Command::new(program);
     command
@@ -876,18 +888,79 @@ fn spawn_launcher(program: &str, args: &[OsString], context: &str) -> Result<(),
     Ok(())
 }
 
+/// Explorer can execute the target itself or follow a shortcut. Limit
+/// user-initiated opens to ordinary document and media formats.
+#[cfg(any(windows, test))]
+fn windows_previewable_download(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let Some(ext) = path.extension().and_then(|ext| ext.to_str()) else {
+        return false;
+    };
+    is_safe_filename(name)
+        && matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "txt"
+                | "md"
+                | "json"
+                | "pdf"
+                | "png"
+                | "jpg"
+                | "jpeg"
+                | "gif"
+                | "webp"
+                | "bmp"
+                | "wav"
+                | "mp3"
+                | "m4a"
+                | "mp4"
+                | "mov"
+                | "webm"
+                | "ogg"
+                | "flac"
+        )
+}
+
+#[cfg(windows)]
+fn windows_download_item(path: &Path, reveal: bool) -> Result<(), String> {
+    let path = crate::open_in::verified_windows_path(path)?;
+    let dir = path
+        .parent()
+        .ok_or_else(|| "Invalid download folder.".to_owned())?;
+    if reveal {
+        return crate::open_in::select_windows_item(&path);
+    }
+    if !windows_previewable_download(&path) {
+        return Err("Use Reveal to inspect this file type in Windows Explorer.".to_owned());
+    }
+    crate::open_in::open_windows_item(dir, &path)
+}
+
 /// Open a verified download with the OS default handler (user click only).
 pub fn open_download_path(path: &Path) -> Result<(), String> {
-    let (program, args) =
-        download_open_plan(path, cfg!(target_os = "linux"), cfg!(target_os = "windows"));
-    spawn_launcher(&program, &args, "Could not open the download")
+    #[cfg(windows)]
+    {
+        windows_download_item(path, false)
+    }
+    #[cfg(not(windows))]
+    {
+        let (program, args) = download_open_plan(path, cfg!(target_os = "linux"), false);
+        spawn_launcher(&program, &args, "Could not open the download")
+    }
 }
 
 /// Reveal a verified download in the system file manager (user click only).
 pub fn reveal_download_path(path: &Path) -> Result<(), String> {
-    let (program, args) =
-        download_reveal_plan(path, cfg!(target_os = "linux"), cfg!(target_os = "windows"));
-    spawn_launcher(&program, &args, "Could not reveal the download")
+    #[cfg(windows)]
+    {
+        windows_download_item(path, true)
+    }
+    #[cfg(not(windows))]
+    {
+        let (program, args) = download_reveal_plan(path, cfg!(target_os = "linux"), false);
+        spawn_launcher(&program, &args, "Could not reveal the download")
+    }
 }
 
 #[cfg(test)]
@@ -1828,6 +1901,35 @@ mod tests {
             .openable_path(&completed.id)
             .expect_err("tampered filename");
         assert!(error.contains("not allowed"), "{error}");
+    }
+
+    #[test]
+    fn windows_download_open_restricts_types_without_affecting_reveal() {
+        for name in [
+            "résumé, final.PDF",
+            "notes.txt",
+            "my-photo.JpG",
+            "demo.webm",
+        ] {
+            assert!(windows_previewable_download(Path::new(name)), "{name}");
+        }
+        for name in [
+            "app.exe",
+            "clip.mp4.cmd",
+            "target.lnk",
+            "redir.url",
+            "config.reg",
+            "test.ps1",
+            "index.hta",
+            "unknown",
+            "report.pdf.",
+            "aux.txt",
+            "COM².txt",
+            "conout$.txt",
+            "tool.exe:readme.txt",
+        ] {
+            assert!(!windows_previewable_download(Path::new(name)), "{name}");
+        }
     }
 
     #[test]

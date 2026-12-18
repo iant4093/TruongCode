@@ -1,0 +1,89 @@
+// @vitest-environment jsdom
+import { act, createElement } from 'react';
+import { createRoot } from 'react-dom/client';
+import { describe, expect, it, vi } from 'vitest';
+import { MessageNav } from '../components/MessageNav';
+import { adjacentPrompt, filterPrompts, promptRows, scrollToPrompt } from '../lib/messageNav';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const rows = promptRows([
+  { id: 'intro', request: null },
+  { id: 'pending', request: { id: null, text: 'Still queued', createdAt: null }, steerPending: true },
+  { id: 'one', request: { id: 'user-1', text: ' Fix\n  the imports ', createdAt: 1 } },
+  { id: 'two', request: { id: 'user-2', text: 'Please test', createdAt: 2, steered: true } },
+  { id: 'three', request: { id: null, text: '', createdAt: null, attachments: [{ kind: 'pdf', name: 'Specs.pdf' }] } },
+]);
+
+describe('message navigation', () => {
+  it('lists user prompts only and filters by text or chronological number', () => {
+    expect(rows.map((row) => row.label)).toEqual(['Fix the imports', 'Please test', 'Specs.pdf']);
+    expect(filterPrompts(rows, '').map((row) => row.number)).toEqual([3, 2, 1]);
+    expect(filterPrompts(rows, 'TEST')).toEqual([rows[1]]);
+    expect(filterPrompts(rows, '#1')).toEqual([rows[0]]);
+  });
+
+  it('keeps one cursor per active session and steps back from the end without wrapping', () => {
+    const scroller = document.createElement('div');
+    scroller.innerHTML = '<div class="transcript-content"><div class="turns">' +
+      rows.map(({ turnId }) => `<article data-prompt-turn data-turn-id="${turnId}"><div class="turn-request-row"></div></article>`).join('') +
+      '<article data-turn-id="assistant"></article></div></div>';
+    Object.defineProperties(scroller, { scrollHeight: { value: 600 }, clientHeight: { value: 300 } });
+    scroller.scrollTop = 300;
+    expect(adjacentPrompt(scroller, 'a', null, -1)).toBe('three');
+    expect(adjacentPrompt(scroller, 'a', null, 1)).toBeUndefined();
+    const cursor = scrollToPrompt(scroller, 'a', 'two');
+    expect(cursor?.turnId).toBe('two');
+    expect(adjacentPrompt(scroller, 'a', cursor, -1)).toBe('one');
+    expect(adjacentPrompt(scroller, 'a', cursor, 1)).toBe('three');
+    expect(adjacentPrompt(scroller, 'b', cursor, -1)).toBe('two');
+    expect(adjacentPrompt(scroller, 'a', scrollToPrompt(scroller, 'a', 'three'), 1)).toBeNull();
+    expect(adjacentPrompt(scroller, 'a', scrollToPrompt(scroller, 'a', 'one'), -1)).toBeUndefined();
+    scroller.scrollTop = 300;
+    expect(adjacentPrompt(scroller, 'a', cursor, -1)).toBe('three');
+    expect(scrollToPrompt(scroller, 'a', 'assistant')).toBeNull();
+  });
+
+  it('focuses search, wraps keyboard selection, filters, handles clicks and closes with Escape', () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const onPick = vi.fn();
+    const onDismiss = vi.fn();
+    const key = (key: string) => act(() => {
+      document.activeElement?.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+    });
+    try {
+      act(() => root.render(createElement(MessageNav, { rows, onPick, onDismiss })));
+      const input = container.querySelector<HTMLInputElement>('[role=combobox]')!;
+      expect(document.activeElement).toBe(input);
+      const selected = () => document.getElementById(input.getAttribute('aria-activedescendant') ?? '');
+      expect(selected()?.textContent).toContain('Specs.pdf');
+      key('ArrowUp');
+      expect(selected()?.textContent).toContain('Fix the imports');
+      key('Enter');
+      expect(onPick).toHaveBeenCalledWith('one');
+      const search = (text: string) => act(() => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(input, text);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      search('absent');
+      expect(selected()).toBeNull();
+      key('Enter');
+      expect(onPick).toHaveBeenCalledTimes(1);
+      search('test');
+      expect(container.querySelectorAll('[role=option]')).toHaveLength(1);
+      act(() => selected()?.click());
+      expect(onPick).toHaveBeenLastCalledWith('two');
+      key('Tab');
+      expect(document.activeElement).toBe(container.querySelector('button'));
+      key('Tab');
+      expect(document.activeElement).toBe(input);
+      key('Escape');
+      expect(onDismiss).toHaveBeenCalledOnce();
+    } finally {
+      act(() => root.unmount());
+      container.remove();
+    }
+  });
+});

@@ -3,7 +3,7 @@
 //! Surface (T2.E1):
 //!
 //! ```text
-//! opencode-rs [tui]                               # `tui` is the default with no subcommand
+//! opencode-rs [tui] [directory] [-c | -s <uuid>] [--fork] [-p <prompt>] [-m <model>] [--agent <name>]
 //! opencode-rs run ["<prompt>"] [--stdin] [--context-file <path>]... [--file <path>]...
 //!                 [--continue|-c | --session <uuid>] [--fork] [--worktree[=name]]
 //!                 [--title <text>] [--archived] [--agent <name>] [--model <id>] [--mode <build|plan>] [--yes]
@@ -112,10 +112,14 @@ use crate::tui::{self, TuiError, TuiOptions};
 pub(crate) mod attachments;
 pub mod auth;
 mod context;
+pub mod debug;
 mod display;
+mod interactive;
+pub use interactive::{InteractiveArgs, MiniArgs};
 pub mod doctor;
 pub mod history;
 pub mod inventory;
+pub mod mcp_add;
 pub mod mcp_auth;
 mod model;
 pub mod search;
@@ -135,10 +139,15 @@ pub const BIN_NAME: &str = "opencode-rs";
 #[command(
     name = BIN_NAME,
     version,
+    args_conflicts_with_subcommands = true,
+    subcommand_precedence_over_arg = true,
     about = "Local AI coding agent: headless runner and terminal UI",
     long_about = "opencode-rs is a native local AI coding agent.\n\nRun a single prompt with `opencode-rs run \"<prompt>\"`, inspect sessions, review changes, undo/redo snapshots, export or import session JSON, inspect MCP servers, agents and commands, list models or store provider API keys. With no subcommand the interactive TUI is started."
 )]
 pub struct Cli {
+    /// Options for an implicit interactive launch.
+    #[command(flatten)]
+    pub interactive: InteractiveArgs,
     /// Subcommand to run (defaults to `tui`).
     #[command(subcommand)]
     pub command: Option<Command>,
@@ -148,7 +157,9 @@ pub struct Cli {
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum Command {
     /// Launch the interactive terminal UI (default when no subcommand is given).
-    Tui,
+    Tui(InteractiveArgs),
+    /// Launch a compact terminal session with bounded history replay.
+    Mini(MiniArgs),
     /// Run one prompt headlessly and exit with a status code.
     Run(RunArgs),
     /// Inspect the current Git repository and its worktrees.
@@ -170,12 +181,15 @@ pub enum Command {
     Import(ImportArgs),
     /// Review changed files (session snapshots, uncommitted work or a branch).
     Review(ReviewArgs),
-    /// Inspect configured MCP servers or sign in/out with OAuth.
+    /// Register and inspect MCP servers or sign in/out with OAuth.
     Mcp(McpArgs),
     /// Inspect built-in and custom agents.
     Agents(AgentsArgs),
     /// Inspect built-in and custom slash commands.
     Commands(CommandsArgs),
+    /// Inspect local paths, configuration sources and agents without starting a server.
+    #[command(subcommand)]
+    Debug(debug::DebugCommand),
     /// Check workspace, config, model/provider, storage and MCP configuration (offline).
     Doctor(DoctorArgs),
     /// List models from the model catalog.
@@ -282,7 +296,7 @@ pub struct RunArgs {
     #[arg(long, value_name = "NAME")]
     pub agent: Option<String>,
     /// Auto-approve `ask` permission requests (explicit `deny` rules still win).
-    #[arg(long)]
+    #[arg(long, visible_alias = "auto")]
     pub yes: bool,
     /// Select human-readable output (default) or newline-delimited JSON events.
     #[arg(long, value_enum, conflicts_with = "json")]
@@ -355,6 +369,13 @@ pub struct ExportArgs {
 pub struct ImportArgs {
     /// Path to a `.json` session export (relative to the current directory or absolute).
     pub file: PathBuf,
+    /// Existing workspace to import into. The input file remains relative to the invoking directory.
+    #[arg(long, value_parser = interactive::directory, value_name = "PATH")]
+    pub directory: Option<PathBuf>,
+    /// Import only visible user and assistant text from a local OpenCode session export.
+    /// Files, tools, reasoning, model choice and permissions are excluded.
+    #[arg(long)]
+    pub from_opencode: bool,
     /// Emit the imported session metadata as one JSON object.
     #[arg(long)]
     pub json: bool,
@@ -440,6 +461,8 @@ pub struct McpLogoutArgs {
 /// `opencode-rs mcp <command>`.
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum McpCommand {
+    /// Register a trusted global MCP server without connecting to it.
+    Add(mcp_add::McpAddArgs),
     /// List configured MCP servers, connecting enabled ones for live counts.
     List(ListArgs),
     /// Sign in to a remote HTTP MCP server with OAuth 2.1 (authorization code + PKCE).
@@ -635,7 +658,7 @@ pub enum CliError {
 /// Run the parsed CLI, printing errors to stderr, and return the process exit code.
 pub async fn run(cli: Cli) -> i32 {
     init_logging();
-    let command = cli.command.unwrap_or(Command::Tui);
+    let command = cli.command.unwrap_or(Command::Tui(cli.interactive));
     match dispatch(command).await {
         Ok(code) => code,
         Err(error) => {
@@ -652,7 +675,8 @@ pub async fn run(cli: Cli) -> i32 {
 
 async fn dispatch(command: Command) -> Result<i32, CliError> {
     match command {
-        Command::Tui => tui_command().await,
+        Command::Tui(args) => interactive::launch(args).await,
+        Command::Mini(args) => interactive::launch_mini(args).await,
         Command::Worktree(operation) => worktree::command(operation).await,
         Command::Run(args) => run_command(args).await,
         Command::Sessions(args) => sessions_command(args, false).await,
@@ -666,6 +690,7 @@ async fn dispatch(command: Command) -> Result<i32, CliError> {
         Command::Mcp(args) => mcp_command(args).await,
         Command::Agents(args) => agents_command(args).await,
         Command::Commands(args) => commands_command(args).await,
+        Command::Debug(args) => debug::command(args).await,
         Command::Doctor(args) => doctor_command(args).await,
         Command::Models(args) => models_command(args).await,
         Command::Auth(args) => auth_command(args).await,
@@ -717,17 +742,6 @@ fn print_missing_key_hint(missing: &MissingApiKey) {
 }
 
 // ---------------------------------------------------------------------------
-// `tui`
-// ---------------------------------------------------------------------------
-
-async fn tui_command() -> Result<i32, CliError> {
-    let workspace_root = runtime::current_workspace_root()?;
-    let options = TuiOptions::new(workspace_root);
-    let code = tui::run_tui(options).await?;
-    Ok(code)
-}
-
-// ---------------------------------------------------------------------------
 // `run`
 // ---------------------------------------------------------------------------
 
@@ -776,7 +790,13 @@ async fn run_command(mut args: RunArgs) -> Result<i32, CliError> {
     // Resolve the session to continue before building the runtime so an
     // unknown id, a cross-workspace session or "nothing to continue" fails
     // fast without starting MCP servers or touching the database.
-    let existing = resolve_continued_session(&repository, &workspace_key, &args)?;
+    let existing = resolve_continued_session(
+        &repository,
+        &workspace_key,
+        args.session,
+        args.continue_session,
+        args.fork,
+    )?;
 
     let permission_mode = if args.yes {
         PermissionMode::AutoApprove
@@ -827,9 +847,11 @@ async fn run_command(mut args: RunArgs) -> Result<i32, CliError> {
 fn resolve_continued_session(
     repository: &SqliteRepository,
     workspace_key: &str,
-    args: &RunArgs,
+    session_id: Option<Uuid>,
+    resume: bool,
+    fork: bool,
 ) -> Result<Option<SessionRecord>, CliError> {
-    if let Some(id) = args.session {
+    if let Some(id) = session_id {
         let Some(session) = repository.get_session(id)? else {
             return Err(RuntimeError::SessionNotFound(id).into());
         };
@@ -842,14 +864,14 @@ fn resolve_continued_session(
         // Internal workers must resume through their parent, which supplies
         // the delegated role, tool restrictions and permission context.
         if session.parent_id.is_some() {
-            let option = if args.fork { "--fork" } else { "--session" };
+            let option = if fork { "--fork" } else { "--session" };
             return Err(CliError::Message(format!(
                 "{option} requires a top-level session. Resume this worker from its parent."
             )));
         }
         return Ok(Some(session));
     }
-    if args.continue_session {
+    if resume {
         // Archive status only affects automatic selection. An explicit UUID
         // above can resume an archived conversation without unarchiving it.
         let sessions = repository.list_sessions_for_workspace(workspace_key, None)?;
@@ -869,7 +891,7 @@ fn resolve_continued_session(
             ))),
         };
     }
-    if args.fork {
+    if fork {
         return Err(CliError::Message(
             "--fork requires --continue or --session".into(),
         ));
@@ -953,29 +975,19 @@ pub(crate) fn run_fork_title(source: &str) -> String {
     format!("{}{SUFFIX}", title.trim_end())
 }
 
-/// Apply `--agent` / model / mode handling for the run, print non-fatal
-/// warnings, then drive one turn through [`execute_run`].
-async fn run_with_runtime(
-    runtime: &mut Runtime,
-    args: &RunArgs,
+/// Apply the same agent selection and session changes in both CLI modes.
+/// A new session is left to the caller so its event subscriber is ready.
+fn select_session(
+    runtime: &Runtime,
     existing: Option<SessionRecord>,
     mode: AgentMode,
-    model_note: Option<String>,
-    variant: Option<model::Variant>,
-    attachments: Vec<UserAttachment>,
-) -> Result<i32, CliError> {
-    for outcome in &runtime.mcp_outcomes {
-        if let McpServerOutcome::Failed { name, error } = outcome {
-            eprintln!("warning: MCP server `{name}` was skipped: {error}");
-        }
-    }
-    if let Some(note) = &model_note {
-        eprintln!("warning: {note}");
-    }
-
+    requested_agent: Option<&str>,
+    fork: bool,
+    title: Option<&str>,
+) -> Result<(Option<SessionRecord>, Option<String>), CliError> {
     // Validate `--agent` before any session mutation: an invalid name must
     // never clear or rewrite the persisted sidecar.
-    let explicit_agent: Option<Option<String>> = match args.agent.as_deref() {
+    let explicit_agent: Option<Option<String>> = match requested_agent {
         Some(requested) => Some(resolve_requested_agent(runtime, requested)?),
         None => None,
     };
@@ -999,15 +1011,15 @@ async fn run_with_runtime(
                     None => None,
                 },
             };
-            if args.fork {
+            if fork {
                 let source_id = session.id;
                 let target = opencode_storage::repository::NewSession::new(
                     &session.workspace_path,
                     &runtime.model.id,
                 )
                 .with_title(
-                    args.title
-                        .clone()
+                    title
+                        .map(str::to_owned)
                         .unwrap_or_else(|| run_fork_title(&session.title)),
                 )
                 .with_mode(mode);
@@ -1042,6 +1054,37 @@ async fn run_with_runtime(
         }
         None => (None, explicit_agent.flatten()),
     };
+    Ok((existing, agent))
+}
+
+/// Apply `--agent` / model / mode handling for the run, print non-fatal
+/// warnings, then drive one turn through [`execute_run`].
+async fn run_with_runtime(
+    runtime: &mut Runtime,
+    args: &RunArgs,
+    existing: Option<SessionRecord>,
+    mode: AgentMode,
+    model_note: Option<String>,
+    variant: Option<model::Variant>,
+    attachments: Vec<UserAttachment>,
+) -> Result<i32, CliError> {
+    for outcome in &runtime.mcp_outcomes {
+        if let McpServerOutcome::Failed { name, error } = outcome {
+            eprintln!("warning: MCP server `{name}` was skipped: {error}");
+        }
+    }
+    if let Some(note) = &model_note {
+        eprintln!("warning: {note}");
+    }
+
+    let (existing, agent) = select_session(
+        runtime,
+        existing,
+        mode,
+        args.agent.as_deref(),
+        args.fork,
+        args.title.as_deref(),
+    )?;
     let agent_override = agent
         .as_deref()
         .and_then(|name| runtime.custom_primary_agent(name))
@@ -1910,6 +1953,8 @@ async fn export_command(args: ExportArgs) -> Result<i32, CliError> {
 /// JSON result of `import --json`.
 #[derive(Debug, Serialize)]
 struct ImportJson<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<&'static str>,
     session_id: Uuid,
     title: &'a str,
     mode: &'a str,
@@ -1920,18 +1965,26 @@ struct ImportJson<'a> {
 }
 
 async fn import_command(args: ImportArgs) -> Result<i32, CliError> {
-    let workspace_root = runtime::current_workspace_root()?;
+    let workspace_root = match args.directory {
+        Some(dir) => dir,
+        None => runtime::current_workspace_root()?,
+    };
     let workspace_key = opencode_core::normalize_path(&workspace_root);
     // Validate the file before opening SQLite or loading any other state, so a
     // bad import is a pure read error and never leaves a database row behind.
     let json = transfer::read_import_file(&args.file)?;
-    let parsed = transfer::parse_session_import(&json)?;
+    let parsed = if args.from_opencode {
+        transfer::parse_opencode_text(&json)?
+    } else {
+        transfer::parse_session_import(&json)?
+    };
     let paths = runtime::config_paths(&workspace_root)?;
     let loaded = ConfigLoader::new(paths).load()?;
     let repository = SqliteRepository::open(runtime::database_path(&loaded.paths))?;
     let result = transfer::import_into_workspace(&repository, &workspace_key, &loaded, parsed)?;
     if args.json {
         let payload = ImportJson {
+            source: args.from_opencode.then_some("opencode_text"),
             session_id: result.session.id,
             title: &result.session.title,
             mode: result.session.mode.as_str(),
@@ -1942,6 +1995,9 @@ async fn import_command(args: ImportArgs) -> Result<i32, CliError> {
         };
         println!("{}", serde_json::to_string(&payload)?);
     } else {
+        if args.from_opencode {
+            println!("Imported visible OpenCode conversation text only. Files, tools, reasoning and settings were omitted.");
+        }
         println!("Imported session {}", result.session.id);
         println!("  title: {}", display::label(&result.session.title));
         println!(
@@ -2187,6 +2243,7 @@ fn format_review(
 
 async fn mcp_command(args: McpArgs) -> Result<i32, CliError> {
     match args.command {
+        McpCommand::Add(args) => mcp_add::command(args),
         McpCommand::List(list) => mcp_list_command(list).await,
         McpCommand::Auth(auth) => mcp_auth::auth_command(auth).await,
         McpCommand::Logout(logout) => mcp_auth::logout_command(logout).await,

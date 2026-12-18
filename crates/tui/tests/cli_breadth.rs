@@ -285,7 +285,13 @@ output_cost_per_mtok = 0.0
     }
 
     fn sidecar_path(&self) -> PathBuf {
-        let hash = workspace_hash(&self.workspace);
+        // The snapshot store hashes the native canonical path, including the Windows verbatim prefix.
+        let hash = workspace_hash(
+            &self
+                .workspace
+                .canonicalize()
+                .expect("native workspace path"),
+        );
         self.state_home
             .join("opencode-rs")
             .join("cli-history")
@@ -500,6 +506,8 @@ fn help_and_parse_cover_every_new_subcommand() {
     assert_eq!(
         parsed.command,
         Some(CliCommand::Import(ImportArgs {
+            directory: None,
+            from_opencode: false,
             file: PathBuf::from("in.json"),
             json: true,
         }))

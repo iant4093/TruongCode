@@ -89,6 +89,23 @@ describe('importSessionFile / pickSessionImportPath', () => {
     });
   });
 
+  it('uses a distinct OpenCode text picker and sends an explicit format flag only on request', async () => {
+    const path = '/tmp/exports/opencode.json';
+    vi.mocked(open).mockResolvedValue(path);
+    vi.mocked(invoke).mockResolvedValue(snapshot);
+    await expect(pickSessionImportPath(true)).resolves.toBe(path);
+    expect(open).toHaveBeenCalledWith({
+      title: 'Import OpenCode conversation (text only)',
+      multiple: false,
+      directory: false,
+      filters: [{ name: 'JSON', extensions: ['json'] }],
+    });
+    await expect(importSessionFile(path, true)).resolves.toEqual(snapshot);
+    expect(invoke).toHaveBeenLastCalledWith('import_session_file', { path, fromOpencode: true });
+    await importSessionFile(path);
+    expect(invoke).toHaveBeenLastCalledWith('import_session_file', { path });
+  });
+
   it('opens a native single-select .json picker for import', async () => {
     vi.mocked(open).mockResolvedValue('/tmp/exports/thread.json');
     await expect(pickSessionImportPath()).resolves.toBe('/tmp/exports/thread.json');
