@@ -43,7 +43,7 @@ use opencode_storage::repository::{NewSession, SessionRecord, SqliteRepository};
 use opencode_storage::snapshots::GitSnapshotManager;
 use opencode_tui::cli::{
     AuthArgs, AuthCommand, Cli, CliMode, Command as CliCommand, ListArgs, McpArgs, McpAuthArgs,
-    McpCommand, McpLogoutArgs, ModelsArgs, RunArgs, SessionsArgs, UndoArgs,
+    McpCommand, McpLogoutArgs, ModelsArgs, RunArgs, RunFormat, SessionsArgs, UndoArgs,
 };
 use opencode_tui::model_prompt::{optimize_system_prompt, META_ADDENDUM, MUSE_EMBER_ADDENDUM};
 use opencode_tui::runtime::{
@@ -71,8 +71,9 @@ const FINAL_TEXT: &str =
 const AGENTS_INSTRUCTIONS: &str =
     "CLI end-to-end instruction marker: always confirm before editing.";
 
-const BUILTIN_TOOL_NAMES: [&str; 14] = [
+const BUILTIN_TOOL_NAMES: [&str; 15] = [
     "read",
+    "cd",
     "write",
     "edit",
     "apply_patch",
@@ -501,13 +502,22 @@ fn clap_parses_every_subcommand_and_run_flags() {
     assert_eq!(
         run.command,
         Some(CliCommand::Run(RunArgs {
-            prompt: "hello".to_owned(),
+            prompt: vec!["hello".to_owned()],
+            files: Vec::new(),
+            worktree: None,
+            stdin: false,
+            context_files: Vec::new(),
             continue_session: false,
+            fork: false,
+            archived: false,
+            title: None,
             session: None,
             model: Some("gpt-4.1".to_owned()),
             mode: Some(CliMode::Plan),
             agent: None,
             yes: true,
+            format: None,
+            thinking: false,
             json: true,
         }))
     );
@@ -517,13 +527,22 @@ fn clap_parses_every_subcommand_and_run_flags() {
     assert_eq!(
         default_run.command,
         Some(CliCommand::Run(RunArgs {
-            prompt: "hello".to_owned(),
+            prompt: vec!["hello".to_owned()],
+            files: Vec::new(),
+            worktree: None,
+            stdin: false,
+            context_files: Vec::new(),
             continue_session: false,
+            fork: false,
+            archived: false,
+            title: None,
             session: None,
             model: None,
             mode: None,
             agent: None,
             yes: false,
+            format: None,
+            thinking: false,
             json: true,
         })),
         "run defaults: no mode override (new sessions use Build), no model/agent override, no --yes, no --json"
@@ -542,13 +561,22 @@ fn clap_parses_every_subcommand_and_run_flags() {
     assert_eq!(
         continue_run.command,
         Some(CliCommand::Run(RunArgs {
-            prompt: "follow up".to_owned(),
+            prompt: vec!["follow up".to_owned()],
+            files: Vec::new(),
+            worktree: None,
+            stdin: false,
+            context_files: Vec::new(),
             continue_session: true,
+            fork: false,
+            archived: false,
+            title: None,
             session: None,
             model: None,
             mode: None,
             agent: Some("coach".to_owned()),
             yes: false,
+            format: None,
+            thinking: false,
             json: true,
         }))
     );
@@ -557,13 +585,22 @@ fn clap_parses_every_subcommand_and_run_flags() {
     assert_eq!(
         short_continue.command,
         Some(CliCommand::Run(RunArgs {
-            prompt: "follow up".to_owned(),
+            prompt: vec!["follow up".to_owned()],
+            files: Vec::new(),
+            worktree: None,
+            stdin: false,
+            context_files: Vec::new(),
             continue_session: true,
+            fork: false,
+            archived: false,
+            title: None,
             session: None,
             model: None,
             mode: None,
             agent: None,
             yes: false,
+            format: None,
+            thinking: false,
             json: false,
         }))
     );
@@ -582,13 +619,22 @@ fn clap_parses_every_subcommand_and_run_flags() {
     assert_eq!(
         session_continue.command,
         Some(CliCommand::Run(RunArgs {
-            prompt: "follow up".to_owned(),
+            prompt: vec!["follow up".to_owned()],
+            files: Vec::new(),
+            worktree: None,
+            stdin: false,
+            context_files: Vec::new(),
             continue_session: false,
+            fork: false,
+            archived: false,
+            title: None,
             session: Some(session_id),
             model: Some("test-model".to_owned()),
             mode: Some(CliMode::Build),
             agent: None,
             yes: false,
+            format: None,
+            thinking: false,
             json: false,
         }))
     );
@@ -597,6 +643,8 @@ fn clap_parses_every_subcommand_and_run_flags() {
     assert_eq!(
         sessions.command,
         Some(CliCommand::Sessions(SessionsArgs {
+            archived: false,
+            full: false,
             json: false,
             search: None,
             limit: None,
@@ -607,6 +655,8 @@ fn clap_parses_every_subcommand_and_run_flags() {
     assert_eq!(
         sessions_json.command,
         Some(CliCommand::Sessions(SessionsArgs {
+            archived: false,
+            full: false,
             json: true,
             search: None,
             limit: None,
@@ -740,7 +790,17 @@ fn clap_parses_every_subcommand_and_run_flags() {
         .find_subcommand_mut("run")
         .expect("run subcommand exists");
     let run_help = run_subcommand.render_long_help().to_string();
-    for needle in ["--continue", "--session", "--agent", "--model", "--mode"] {
+    assert!(run_help.contains("--context-file <PATH>"));
+    assert!(run_help.contains("1 MiB of text across all context files"));
+    for needle in [
+        "--continue",
+        "--session",
+        "--agent",
+        "--model",
+        "--mode",
+        "--format",
+        "--thinking",
+    ] {
         assert!(
             run_help.contains(needle),
             "run help must document `{needle}`:\n{run_help}"
@@ -1797,17 +1857,73 @@ async fn runtime_allow_always_persists_approval_and_reloads() {
 }
 
 // ---------------------------------------------------------------------------
-// 9. Cancellation: Ctrl+C maps to exit code 130
+// 9. Cancellation: Ctrl+C maps to exit code 130 and SIGTERM to 143
 // ---------------------------------------------------------------------------
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ctrl_c_cancels_turn_and_exits_130() {
+    assert_signal_cancels_turn("-INT", 130).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sigterm_cancels_turn_and_exits_143() {
+    assert_signal_cancels_turn("-TERM", 143).await;
+}
+
+#[cfg(windows)]
+#[path = "support/windows_shell.rs"]
+mod windows_shell;
+
+#[cfg(windows)]
+#[tokio::test]
+async fn ctrl_break_cancels_turn_and_exits_130() {
+    // Windows services and CI runners may not have a console. Run the test
+    // inside a separate console and signal only the CLI's own process group.
+    const HELPER: &str = "TRUONGCODE_SIGNAL_TEST_CONSOLE";
+    const CREATE_NEW_CONSOLE: u32 = 0x10;
+    if std::env::var_os(HELPER).is_none() {
+        let mut helper = TokioCommand::new(std::env::current_exe().unwrap());
+        helper
+            .creation_flags(CREATE_NEW_CONSOLE)
+            .args([
+                "--exact",
+                "ctrl_break_cancels_turn_and_exits_130",
+                "--nocapture",
+            ])
+            .env(HELPER, "1")
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(50), helper.output())
+            .await
+            .expect("console signal test completed")
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
+    assert_signal_cancels_turn("Ctrl+Break", 130).await;
+}
+
+#[cfg(windows)]
+fn send_ctrl_break(group: u32) {
+    const CTRL_BREAK_EVENT: u32 = 1;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GenerateConsoleCtrlEvent(event: u32, group: u32) -> i32;
+    }
+    assert_ne!(group, 0, "never broadcast to the console");
+    // SAFETY: targets the process group we just created; no raw pointers.
+    let sent = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, group) };
+    assert_ne!(sent, 0, "Ctrl+Break: {}", std::io::Error::last_os_error());
+}
+
+async fn assert_signal_cancels_turn(signal: &str, exit_code: i32) {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
     let env = TestEnv::new();
     env.write_project_config("ask");
-    let cassette = env.root.path().join("sigint_sleep_cassette.jsonl");
+    let cassette = env.root.path().join("signal_sleep_cassette.jsonl");
     write_sleep_tool_cassette(&cassette);
     let server = MockCassetteServer::start(&cassette).await;
     env.write_models(server.base_url());
@@ -1817,7 +1933,9 @@ async fn ctrl_c_cancels_turn_and_exits_130() {
         .env("ANTHROPIC_API_KEY", TEST_API_KEY)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = command.spawn().expect("spawn opencode-rs for SIGINT test");
+    #[cfg(windows)]
+    command.creation_flags(0x200); // CREATE_NEW_PROCESS_GROUP
+    let mut child = command.spawn().expect("spawn opencode-rs for signal test");
     let pid = child.id().expect("child pid");
     let stdout = child.stdout.take().expect("child stdout pipe");
     let mut stderr_pipe = child.stderr.take().expect("child stderr pipe");
@@ -1830,38 +1948,81 @@ async fn ctrl_c_cancels_turn_and_exits_130() {
     let mut lines = BufReader::new(stdout).lines();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     let mut events = Vec::new();
-    let mut sent_sigint = false;
+    let mut shell_pid = None;
     while let Ok(Ok(Some(line))) = tokio::time::timeout_at(deadline, lines.next_line()).await {
         let event: AgentEvent = serde_json::from_str(&line).unwrap_or_else(|error| {
-            panic!("invalid event JSON during SIGINT test: {error}\n{line}")
+            panic!("invalid event JSON during {signal} test: {error}\n{line}")
         });
         let is_bash_start =
             matches!(&event, AgentEvent::ToolCallStarted { name, .. } if name == "bash");
         events.push(event);
-        if is_bash_start && !sent_sigint {
-            let status = std::process::Command::new("kill")
-                .arg("-INT")
-                .arg(pid.to_string())
-                .status()
-                .expect("run kill -INT");
-            assert!(status.success(), "kill -INT failed for child {pid}");
-            sent_sigint = true;
+        if is_bash_start && shell_pid.is_none() {
+            // ToolCallStarted precedes spawn. Wait for the actual child so
+            // cancellation also exercises process cleanup.
+            let pid_file = env.workspace.join("sleep.pid");
+            shell_pid = Some(
+                tokio::time::timeout_at(deadline, async {
+                    loop {
+                        if let Some(pid) = std::fs::read_to_string(&pid_file)
+                            .ok()
+                            .and_then(|value| value.trim().parse::<u32>().ok())
+                        {
+                            break pid;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("test sleep process started"),
+            );
+            #[cfg(windows)]
+            send_ctrl_break(pid);
+            #[cfg(unix)]
+            {
+                let status = std::process::Command::new("kill")
+                    .arg(signal)
+                    .arg(pid.to_string())
+                    .status()
+                    .expect("signal test child");
+                assert!(status.success(), "kill {signal} failed for child {pid}");
+            }
         }
     }
-    assert!(
-        sent_sigint,
-        "expected a ToolCallStarted(bash) event before the deadline; events: {events:?}"
-    );
+    let shell_pid = shell_pid.expect("expected a ToolCallStarted(bash) event before the deadline");
     let status = tokio::time::timeout(Duration::from_secs(15), child.wait())
         .await
-        .expect("the child must exit promptly after SIGINT")
+        .expect("the child must exit promptly after cancellation")
         .expect("wait for opencode-rs child");
     let stderr = stderr_task.await.expect("stderr reader task");
     assert_eq!(
         status.code(),
-        Some(130),
-        "SIGINT must map to exit code 130; stderr: {stderr}"
+        Some(exit_code),
+        "{signal} must map to exit code {exit_code}; stderr: {stderr}"
     );
+    #[cfg(windows)]
+    {
+        let probe = std::process::Command::new("tasklist.exe")
+            .args(["/NH", "/FO", "CSV", "/FI", &format!("PID eq {shell_pid}")])
+            .output()
+            .expect("probe test PowerShell process");
+        assert!(probe.status.success(), "{probe:?}");
+        let rows = String::from_utf8_lossy(&probe.stdout);
+        assert!(
+            !rows.contains(&format!(",\"{shell_pid}\",")),
+            "PowerShell {shell_pid} survived {signal}: {rows}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        let probe = std::process::Command::new("kill")
+            .args(["-0", &shell_pid.to_string()])
+            .output()
+            .expect("probe test sleep process");
+        assert!(
+            !probe.status.success(),
+            "shell {shell_pid} survived {signal}"
+        );
+    }
     assert_eq!(
         server.request_count(),
         1,
@@ -1892,9 +2053,12 @@ async fn ctrl_c_cancels_turn_and_exits_130() {
 }
 
 /// Build a one-turn Anthropic cassette whose single assistant step calls
-/// `bash` with `sleep 30`, so the SIGINT test can interrupt a running tool.
-#[cfg(unix)]
+/// `bash` with `sleep 30`, so signal tests can interrupt a running tool.
 fn write_sleep_tool_cassette(path: &std::path::Path) {
+    #[cfg(unix)]
+    let command = "echo $$ > sleep.pid; exec sleep 30";
+    #[cfg(windows)]
+    let command = windows_shell::powershell("[IO.File]::WriteAllText((Join-Path $PWD 'sleep.pid'), $PID.ToString()); Start-Sleep -Seconds 30");
     let event = |name: &str, data: Value| format!("event: {name}\ndata: {data}\n\n");
     let frames = vec![
         event(
@@ -1933,7 +2097,7 @@ fn write_sleep_tool_cassette(path: &std::path::Path) {
                 "index": 0,
                 "delta": {
                     "type": "input_json_delta",
-                    "partial_json": "{\"command\":\"sleep 30\",\"timeout_ms\":60000}"
+                    "partial_json": serde_json::json!({"command":command,"timeout_ms":60000}).to_string()
                 }
             }),
         ),
@@ -1952,7 +2116,7 @@ fn write_sleep_tool_cassette(path: &std::path::Path) {
         event("message_stop", serde_json::json!({"type": "message_stop"})),
     ];
     let turn = serde_json::json!({"status": 200, "headers": {}, "sse_frames": frames});
-    std::fs::write(path, format!("{turn}\n")).expect("write SIGINT cassette");
+    std::fs::write(path, format!("{turn}\n")).expect("write signal cassette");
 }
 
 // ---------------------------------------------------------------------------
@@ -2038,6 +2202,7 @@ async fn run_plan_mode_with_model_override_is_read_only() {
             tool_arguments(&body),
             vec![
                 "read",
+                "cd",
                 "glob",
                 "grep",
                 "list",
@@ -4056,4 +4221,169 @@ async fn run_json_headless_never_registers_the_request_secret_tool() {
     assert!(!second.contains("User declined to provide the secret"));
     assert_eq!(server.remaining_turns(), 0);
     server.shutdown().await;
+}
+
+#[test]
+fn clap_run_formats_are_explicit_and_exclusive() {
+    for (name, format) in [("default", RunFormat::Default), ("json", RunFormat::Json)] {
+        let cli = Cli::try_parse_from([
+            "opencode-rs",
+            "run",
+            "--format",
+            name,
+            "--thinking",
+            "hello",
+        ])
+        .unwrap();
+        let Some(CliCommand::Run(args)) = cli.command else {
+            panic!("run command")
+        };
+        assert_eq!(args.format, Some(format));
+        assert!(args.thinking);
+        assert!(!args.json && !args.yes);
+        let err = Cli::try_parse_from(["opencode-rs", "run", "hello", "--format", name, "--json"])
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+    }
+    assert_eq!(
+        Cli::try_parse_from(["opencode-rs", "run", "--format", "raw", "hello"])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidValue
+    );
+    for operation in ["export", "import"] {
+        let mut args = vec!["opencode-rs", "session", operation];
+        if operation == "import" {
+            args.push("history.json");
+        }
+        args.push("--json");
+        assert!(matches!(
+            Cli::try_parse_from(args).unwrap().command,
+            Some(CliCommand::Session(_))
+        ));
+    }
+    assert!(Cli::try_parse_from(["opencode-rs", "session", "import"]).is_err());
+    assert!(Cli::try_parse_from(["opencode-rs", "session", "export", "bad-uuid"]).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_format_and_thinking_keep_parent_and_child_output_separate() {
+    use serde_json::json;
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let response = |blocks: Vec<Value>, stop: &str| {
+        let mut frames = Vec::new();
+        for (index, block) in blocks.into_iter().enumerate() {
+            let data = json!({"type":"content_block_start","index":index,"content_block":block});
+            frames.push(format!("event: content_block_start\ndata: {data}\n\n"));
+            let data = json!({"type":"content_block_stop","index":index});
+            frames.push(format!("event: content_block_stop\ndata: {data}\n\n"));
+        }
+        let delta = json!({"type":"message_delta","delta":{"stop_reason":stop},"usage":{"output_tokens":4}});
+        frames.push(format!("event: message_delta\ndata: {delta}\n\n"));
+        frames.push("event: message_stop\ndata: {}\n\n".to_owned());
+        json!({"status":200,"headers":{},"sse_frames":frames}).to_string()
+    };
+    let dialogue = [
+        response(vec![json!({"type":"tool_use","name":"subagent","id":"child","input":{"prompt":"inspect"}})],"tool_use"),
+        response(vec![
+            json!({"type":"thinking","thinking":"worker-reasoning","signature":"opaque-worker-signature"}),
+            json!({"type":"text","text":"worker-answer"}),
+        ],"end_turn"),
+        response(vec![
+            json!({"type":"thinking","thinking":"parent-reasoning","signature":"opaque-parent-signature"}),
+            json!({"type":"text","text":"parent-answer"}),
+        ],"end_turn"),
+    ].join("\n");
+    let path = env.root.path().join("thinking.jsonl");
+    std::fs::write(&path, format!("{dialogue}\n").repeat(3)).unwrap();
+    let server = MockCassetteServer::start(path).await;
+    env.write_models(server.base_url());
+
+    let bad = env
+        .run_cli(
+            &["run", "hello", "--json", "--format", "default"],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&bad, 2, "conflicting output modes");
+    assert!(bad.stdout.is_empty());
+    assert_eq!(server.request_count(), 0);
+
+    for thinking in [false, true] {
+        let mut args = vec!["run", "hello", "--yes", "--format", "default"];
+        if thinking {
+            args.push("--thinking");
+        }
+        let output = env.run_cli(&args, Some(TEST_API_KEY), None).await;
+        assert_exit(&output, 0, "human format");
+        let stdout = stdout_of(&output);
+        let stderr = stderr_of(&output);
+        assert!(stdout.contains("parent-answer") && stdout.contains("| completed |"));
+        assert!(!stdout.contains("worker-answer") && !stdout.contains("reasoning"));
+        assert_eq!(stderr.contains("parent-reasoning"), thinking);
+        assert!(!stderr.contains("worker-reasoning"));
+        assert!(!stdout.contains("opaque-") && !stderr.contains("opaque-"));
+    }
+    let output = env
+        .run_cli(
+            &["run", "hello", "--yes", "--format=json", "--thinking"],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&output, 0, "JSON format");
+    let events = parse_events(&stdout_of(&output));
+    let Some(AgentEvent::SessionCreated {
+        session_id: parent, ..
+    }) = events.first()
+    else {
+        panic!("session must be first")
+    };
+    assert!(
+        matches!(events.last(),Some(AgentEvent::TurnFinished{session_id,reason:TurnStopReason::Completed,..}) if session_id==parent)
+    );
+    for text in ["parent-reasoning", "worker-reasoning"] {
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::ReasoningDelta{delta,..} if delta==text)));
+        assert!(!stderr_of(&output).contains(text));
+    }
+    assert_eq!(server.request_count(), 9);
+    assert_eq!(server.remaining_turns(), 0);
+    server.shutdown().await;
+}
+
+#[test]
+fn run_accepts_unquoted_words_and_reference_short_options() {
+    let id = Uuid::new_v4();
+    let parsed = Cli::try_parse_from([
+        "opencode-rs",
+        "run",
+        "review",
+        "this",
+        "diff",
+        "-m",
+        "vendor/model#low",
+        "-s",
+        &id.to_string(),
+        "--thinking",
+    ])
+    .expect("word sequence");
+    let Some(CliCommand::Run(run)) = parsed.command else {
+        panic!("expected run")
+    };
+    assert_eq!(run.prompt.join(" "), "review this diff");
+    assert_eq!(run.model.as_deref(), Some("vendor/model#low"));
+    assert_eq!(run.session, Some(id));
+    assert!(run.thinking);
+    let parsed =
+        Cli::try_parse_from(["opencode-rs", "run", "-w=fix-1", "--", "check", "--literal"])
+            .expect("end of options");
+    let Some(CliCommand::Run(run)) = parsed.command else {
+        panic!("expected run")
+    };
+    assert_eq!(run.prompt.join(" "), "check --literal");
+    assert_eq!(run.worktree.as_deref(), Some("fix-1"));
 }

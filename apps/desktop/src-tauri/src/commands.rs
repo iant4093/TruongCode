@@ -17,14 +17,16 @@ use tauri::State;
 
 use crate::app::AppRuntime;
 use crate::attachments::{
-    read_image_attachment as read_image_attachment_file, AttachmentInput, ReadImageAttachment,
+    read_image_attachment as read_image_attachment_file,
+    read_pdf_attachment as read_pdf_attachment_file, AttachmentInput, ReadImageAttachment,
+    ReadPdfAttachment,
 };
 use crate::dto::{
     CommandOverridesDto, ComposerMenu, CustomAgentInputDto, CustomCommandInputDto,
     CustomSkillInputDto, EnvSecretInputDto, EnvSecretsOverview, HomeOverview, McpAuthStatusDto,
     McpImportApplyResult, McpImportPreview, McpPromptResultDto, ModelDto, MoveTargets, ProjectDto,
     ReviewPatchExport, SendPromptResult, SessionDetail, SessionDto, SessionReview,
-    SettingsOverview, SteerPromptResult, UndoResult, WorkspaceSnapshot,
+    SettingsOverview, SteerPromptResult, UndoResult, WebsearchTestResultDto, WorkspaceSnapshot,
 };
 use crate::open_in::OpenInEditor;
 use crate::questions::{PendingQuestion, QuestionAnswerInput, QuestionResolved};
@@ -108,6 +110,16 @@ pub async fn send_prompt_to_session(
 #[tauri::command]
 pub async fn read_image_attachment(path: String) -> Result<ReadImageAttachment, String> {
     read_image_attachment_file(&path)
+}
+
+/// Read one dialog-selected PDF file into validated base64 for composer
+/// staging (T115). Local Tauri command only; the remote server never exposes
+/// it. The path must be absolute, point at a regular `.pdf` file within the
+/// 16 MiB cap and carry a `%PDF-` header within the leading 1024 bytes. PDF
+/// bytes are never logged.
+#[tauri::command]
+pub async fn read_pdf_attachment(path: String) -> Result<ReadPdfAttachment, String> {
+    read_pdf_attachment_file(&path)
 }
 
 /// Cancel the displayed turn (idempotent; `true` when a turn was signalled).
@@ -278,6 +290,27 @@ pub async fn list_sessions(state: State<'_, Arc<AppRuntime>>) -> Result<Vec<Sess
     state.inner().list_sessions().await
 }
 
+/// Explicit local archive overrides keyed by session UUID.
+#[tauri::command]
+pub async fn get_session_archives(
+    state: State<'_, Arc<AppRuntime>>,
+) -> Result<std::collections::BTreeMap<uuid::Uuid, bool>, String> {
+    state.inner().get_session_archives().await
+}
+
+/// Save an explicit archive or restore in shared local storage.
+#[tauri::command]
+pub async fn set_session_archived(
+    state: State<'_, Arc<AppRuntime>>,
+    session_id: String,
+    archived: bool,
+) -> Result<(), String> {
+    state
+        .inner()
+        .set_session_archived(&session_id, archived)
+        .await
+}
+
 /// Recent projects derived from session history plus the active workspace.
 #[tauri::command]
 pub async fn list_projects(state: State<'_, Arc<AppRuntime>>) -> Result<Vec<ProjectDto>, String> {
@@ -376,6 +409,37 @@ pub async fn set_auto_resume(
     enabled: bool,
 ) -> Result<SettingsOverview, String> {
     state.inner().set_auto_resume(enabled).await
+}
+
+/// T116: persist the default web-search provider preference (`auto` | `tavily`
+/// | `exa`) in the global config's `[websearch] provider` key. The runtime
+/// `websearch` tool and `test_websearch` read the global config live, so the
+/// change applies to the next search without a rebuild or restart; runs are
+/// not disturbed. Resolves with the refreshed settings overview.
+#[tauri::command]
+pub async fn set_websearch_provider(
+    state: State<'_, Arc<AppRuntime>>,
+    provider: String,
+) -> Result<SettingsOverview, String> {
+    state.inner().set_websearch_provider(&provider).await
+}
+
+/// T116: run an explicit user-triggered Settings **Test search** against the
+/// real fixed Tavily/Exa endpoints: `query` 1–200 characters, optional
+/// `provider` (`auto` | `tavily` | `exa`; omitted = saved preference).
+/// Returns `{provider, fallback, fallback_note, results_count, top, latency_ms}`
+/// with no secrets, snippets or raw bodies. This is not an agent tool and
+/// needs no agent permission.
+#[tauri::command]
+pub async fn test_websearch(
+    state: State<'_, Arc<AppRuntime>>,
+    query: String,
+    provider: Option<String>,
+) -> Result<WebsearchTestResultDto, String> {
+    state
+        .inner()
+        .test_websearch(&query, provider.as_deref())
+        .await
 }
 
 /// Set the Explore subagent model (`null`/blank = Automatic); persists
@@ -635,6 +699,18 @@ pub async fn export_session_json(
     state
         .inner()
         .export_session_json(session_id.as_deref())
+        .await
+}
+
+/// Copy-safe diagnostics for one session in the current workspace.
+#[tauri::command]
+pub async fn export_sanitized_session_json(
+    state: State<'_, Arc<AppRuntime>>,
+    session_id: String,
+) -> Result<String, String> {
+    state
+        .inner()
+        .export_sanitized_session_json(&session_id)
         .await
 }
 

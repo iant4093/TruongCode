@@ -3549,3 +3549,215 @@ fn tool_result_image_payloads_are_additive_and_backward_compatible() {
         rich_event
     );
 }
+
+mod provider_limits {
+    use super::*;
+
+    fn stop(reason: &str) -> StreamChunk {
+        StreamChunk::Done {
+            stop_reason: reason.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn length_and_max_tokens_continue_twice_and_keep_every_usage_report() {
+        let mut h = harness(Options::new(vec![
+            Script::ok(vec![text("alpha "), usage(23, 4), stop("length")]),
+            Script::ok(vec![text("beta "), usage(31, 6), stop("max_tokens")]),
+            Script::ok(vec![text("gamma"), usage(45, 8), done()]),
+        ]));
+        let out = h.run("investigate").await.unwrap();
+        assert_eq!(out.final_text.as_deref(), Some("alpha beta gamma"));
+        assert_eq!(out.steps, 3);
+        assert_single_turn_finished(h.events(), 3, TurnStopReason::Completed);
+        let steps = step_finished(h.events());
+        assert_eq!(
+            steps
+                .iter()
+                .map(|s| s.usage.output_tokens)
+                .collect::<Vec<_>>(),
+            [4, 6, 8]
+        );
+        let messages = h.messages();
+        assert_eq!(messages.len(), 6);
+        assert_eq!(text_of(&messages[1]), "alpha ");
+        assert_eq!(text_of(&messages[3]), "beta ");
+        assert_eq!(text_of(&messages[5]), "gamma");
+        assert!(text_of(&messages[2]).contains("Output token limit"));
+        assert_eq!(h.requests()[2].messages, messages[..5]);
+    }
+
+    #[tokio::test]
+    async fn truncated_tool_batch_pairs_calls_without_any_side_effect_and_can_recover() {
+        let (tool, calls) =
+            mock_tool_with_output("write", false, Vec::new(), ToolOutput::text("ok"));
+        let mut h = harness(
+            Options::new(vec![
+                Script::ok(vec![
+                    call_start("complete", "write"),
+                    call_args("complete", r#"{"value":"a"}"#),
+                    call_start("partial", "write"),
+                    call_args("partial", r#"{"value":"b"#),
+                    stop("max_tokens"),
+                ]),
+                Script::ok(vec![
+                    call_start("fresh", "write"),
+                    call_args("fresh", r#"{"value":"c"}"#),
+                    done(),
+                ]),
+                Script::ok(vec![text("done"), done()]),
+            ])
+            .with_tools(vec![tool]),
+        );
+        let out = h.run("write").await.unwrap();
+        assert_eq!(out.steps, 3);
+        assert_eq!(calls.lock().unwrap().as_slice(), [json!({"value":"c"})]);
+        let messages = h.messages();
+        assert_tool_calls_paired(&messages);
+        assert_eq!(messages[2].role, Role::Tool);
+        assert_eq!(messages[2].parts.len(), 2);
+        for part in &messages[2].parts {
+            assert!(
+                matches!(part,MessagePart::ToolResult{is_error:true,output,..} if output.contains("not executed"))
+            );
+        }
+        assert_eq!(h.requests()[1].messages, messages[..4]);
+        assert_eq!(tool_started(h.events()).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn refusal_and_filtering_never_execute_or_continue_even_with_valid_arguments() {
+        for reason in ["refusal", "content_filter", "safety"] {
+            let (tool, calls) =
+                mock_tool_with_output("write", false, Vec::new(), ToolOutput::text("ok"));
+            let mut h = harness(
+                Options::new(vec![
+                    Script::ok(vec![
+                        call_start("blocked", "write"),
+                        call_args("blocked", "{}"),
+                        usage(42, 3),
+                        stop(reason),
+                    ]),
+                    Script::ok(vec![text("unexpected"), done()]),
+                ])
+                .with_tools(vec![tool]),
+            );
+            let err = h.run("blocked").await.unwrap_err();
+            assert!(matches!(err, AgentError::Provider(ProviderError::Other(_))));
+            assert_single_turn_finished(h.events(), 1, TurnStopReason::Error);
+            assert_eq!(step_finished(h.events())[0].usage.input_tokens, 42);
+            assert!(calls.lock().unwrap().is_empty());
+            assert!(tool_started(h.events()).is_empty());
+            assert_eq!(h.requests().len(), 1);
+            let messages = h.messages();
+            assert_tool_calls_paired(&messages);
+            assert!(tool_result_of(&messages[2]).3);
+            assert_eq!(messages.len(), 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_output_limits_error_without_a_third_continuation_or_extra_prompt() {
+        let mut h = harness(Options::new(
+            (0..4)
+                .map(|_| Script::ok(vec![text("cut"), stop("length")]))
+                .collect(),
+        ));
+        let err = h.run("long").await.unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("two output token limit continuations"));
+        assert_eq!(h.requests().len(), 3);
+        assert_eq!(h.messages().last().unwrap().role, Role::Assistant);
+        assert_single_turn_finished(h.events(), 3, TurnStopReason::Error);
+    }
+
+    #[tokio::test]
+    async fn output_limit_respects_final_step_budget_without_a_dangling_instruction() {
+        let mut h = harness(
+            Options::new(vec![Script::ok(vec![text("cut"), stop("length")])]).with_max_steps(1),
+        );
+        let out = h.run("long").await.unwrap();
+        assert_eq!(out.reason, TurnStopReason::MaxSteps);
+        assert_eq!(h.messages().len(), 2);
+        assert_eq!(h.requests().len(), 1);
+        assert_single_turn_finished(h.events(), 1, TurnStopReason::MaxSteps);
+    }
+
+    #[tokio::test]
+    async fn truncated_or_filtered_compaction_never_replaces_full_history() {
+        for reason in ["max_tokens", "content_filter"] {
+            let h = harness(Options::new(vec![Script::ok(vec![
+                text("partial summary"),
+                stop(reason),
+            ])]));
+            let original = [
+                Message::text(h.session_id, Role::User, "source", 1),
+                Message::text(h.session_id, Role::Assistant, "detail", 2),
+            ];
+            h.seed(&original);
+            assert!(matches!(
+                h.runner.compact_now().await,
+                Err(AgentError::Compaction(_))
+            ));
+            assert_eq!(h.messages(), original);
+            assert_eq!(h.requests().len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn independent_runners_serialize_existing_and_new_files_through_workspace_aliases() {
+    let temp = TempDir::new("process-lock");
+    let root = temp.path();
+    let real = root.join("nested");
+    std::fs::create_dir(&real).unwrap();
+    #[cfg(unix)]
+    let alias = {
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        alias
+    };
+    #[cfg(not(unix))]
+    let alias = real.clone();
+    for exists in [false, true] {
+        if exists {
+            std::fs::write(real.join("file"), "original").unwrap();
+        }
+        let recorder = Arc::new(ConcurrencyRecorder::default());
+        let build = |path: PathBuf| {
+            let tool = Arc::new(SerializedTool {
+                name: "edit",
+                paths: vec![path],
+                hold: Duration::from_millis(35),
+                recorder: recorder.clone(),
+                calls: Arc::default(),
+            });
+            let mut h = harness(
+                Options::new(vec![
+                    Script::ok(vec![
+                        call_start("id", "edit"),
+                        call_args("id", "{}"),
+                        done(),
+                    ]),
+                    Script::ok(vec![text("finished"), done()]),
+                ])
+                .with_tools(vec![tool]),
+            );
+            let config = h
+                .runner
+                .config()
+                .clone()
+                .with_workspace(root.to_owned(), root.to_owned());
+            h.runner = AgentRunner::new(config);
+            h
+        };
+        let mut left = build(alias.join("file"));
+        let mut right = build(real.join("file"));
+        let (a, b) = tokio::join!(left.run("one"), right.run("two"));
+        assert_eq!(a.unwrap().reason, TurnStopReason::Completed);
+        assert_eq!(b.unwrap().reason, TurnStopReason::Completed);
+        assert_eq!(recorder.entries().len(), 2);
+        assert_eq!(recorder.max_active(), 1);
+    }
+}

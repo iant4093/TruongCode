@@ -1,7 +1,8 @@
 //! PTY-backed shell tool (owned by T1.B3).
 //!
-//! [`BashTool`] executes a shell command in an in-process pseudo terminal
-//! created with `portable-pty`. On Unix the spawned shell is a session and
+//! [`BashTool`] normally executes a shell command in an in-process pseudo
+//! terminal created with `portable-pty`. Windows cmd commands whose quoting
+//! the PTY transport would alter use a merged output pipe. On Unix the shell is a session and
 //! process-group leader (`setsid`), so a timeout or cancellation kills the
 //! entire process group. On Windows the child is assigned to a Job Object and
 //! the job is terminated instead.
@@ -14,8 +15,12 @@
 //! sequences are stripped with `strip-ansi-escapes`, and exactly one
 //! `Exit code: <n>` line is appended.
 //!
+//! An explicit `yield_ms` opts into the noninteractive pipe supervisor.
+//! Commands keep the foreground deadline even if the initial wait expires
+//! and the tool hands a running shell ID back to the caller.
+//!
 //! The `workdir` is confined to the workspace, the permission target includes
-//! an explicit workdir, and provider API-key environment variables are
+//! an explicit or session-selected workdir, and provider API-key environment variables are
 //! scrubbed from the child environment so an approved command cannot read keys
 //! that were only exported for the agent process.
 //!
@@ -27,6 +32,11 @@
 //! completion notice; see [`crate::background`] and
 //! [`opencode_core::secret_redaction`].
 
+#[path = "shell.rs"]
+mod shell;
+
+use shell::Shell;
+pub(crate) use shell::ShellCommand;
 use std::collections::BTreeMap;
 use std::io::Read;
 #[cfg(windows)]
@@ -84,14 +94,26 @@ const BASH_TRUNCATION_MARKER: &str = "\n... [bash output truncated at 2 MiB] ...
 /// full logs (existing direct callers/tests keep the T81 behavior);
 /// [`BashTool::with_log_root`] enables private per-shell log files, which the
 /// shared runtime always does with the resolved state root.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct BashTool {
+    shell: Result<Shell, String>,
     log_root: Option<PathBuf>,
     secrets: Option<Arc<dyn EnvSecretProvider>>,
 }
 
+impl Default for BashTool {
+    fn default() -> Self {
+        Self {
+            shell: Shell::from_environment(),
+            log_root: None,
+            secrets: None,
+        }
+    }
+}
+
 impl BashTool {
-    /// Create the `bash` tool.
+    /// Create the `bash` tool. A trusted `TRUONGCODE_SHELL` process preference
+    /// selects an installed system interpreter when the tool is built.
     pub fn new() -> Self {
         Self::default()
     }
@@ -101,7 +123,7 @@ impl BashTool {
     pub fn with_log_root(log_root: impl Into<PathBuf>) -> Self {
         Self {
             log_root: Some(log_root.into()),
-            secrets: None,
+            ..Self::default()
         }
     }
 
@@ -160,6 +182,8 @@ struct BashArgs {
     workdir: Option<String>,
     #[serde(default)]
     background: bool,
+    #[serde(default)]
+    yield_ms: Option<u64>,
 }
 
 #[async_trait]
@@ -169,9 +193,13 @@ impl Tool for BashTool {
     }
 
     fn definition(&self) -> ToolDefinition {
+        let command_description = match &self.shell {
+            Ok(shell) => format!("{} command string to execute.", shell.syntax),
+            Err(error) => format!("Shell unavailable. {error}"),
+        };
         ToolDefinition::new(
             "bash",
-            "Execute a shell command. Foreground (the default) runs in an interactive PTY, returns \
+            "Execute a shell command. Foreground (the default) waits for completion, returns \
              combined stdout/stderr with ANSI escapes stripped followed by the exit code, and is \
              killed together with its process group on timeout or cancellation. Set `background: true` \
              to start a long-running command (dev server, watcher, slow build) and return immediately \
@@ -179,18 +207,26 @@ impl Tool for BashTool {
              timeout unless `timeout_ms` is given, keeps only the last 64 KiB of output in memory, \
              and is managed with `bash_output` (read the output tail), `bash_wait` (block until exit) \
              and `bash_kill` (stop the process group). You are notified automatically when a \
-             background shell exits; do not poll for it.",
+             background shell exits; do not poll for it. Use `yield_ms` for a noninteractive command \
+             that might take a while. It returns its result inline if it finishes within that window, \
+             otherwise you get the running shell ID. The total timeout still applies from launch.",
             json!({
                 "type": "object",
                 "properties": {
                     "command": {
                         "type": "string",
-                        "description": "Shell command string to execute."
+                        "description": command_description
                     },
                     "timeout_ms": {
                         "type": "integer",
                         "minimum": 1,
                         "description": "Timeout in milliseconds before the command's process tree is killed. Foreground default 120000. With background: true there is no timeout unless this is given; an explicit background timeout stops the shell and records status timed_out."
+                    },
+                    "yield_ms": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": crate::background::MAX_WAIT_TIMEOUT_MS,
+                        "description": "Wait this many milliseconds before returning an unfinished job in the background. Uses pipes and closed stdin from launch. Omit background or set it to false. Use a shorter wait than timeout_ms (default total 120000, maximum 86400000)."
                     },
                     "workdir": {
                         "type": "string",
@@ -220,10 +256,24 @@ impl Tool for BashTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        if args.get("shell").is_some() {
+            return Err(ToolError::InvalidArguments(
+                "The shell is selected by the application. Omit shell and use the advertised command syntax.".into(),
+            ));
+        }
         let args: BashArgs = serde_json::from_value(args)
             .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
 
         ctx.ensure_writable()?;
+        let shell = self
+            .shell
+            .as_ref()
+            .map_err(|error| ToolError::InvalidInput(error.clone()))?;
+        if args.command.contains('\0') {
+            return Err(ToolError::InvalidInput(
+                "Shell commands cannot contain NUL.".into(),
+            ));
+        }
 
         if args.timeout_ms == Some(0) {
             return Err(ToolError::InvalidInput(
@@ -231,12 +281,16 @@ impl Tool for BashTool {
             ));
         }
         let timeout_ms = args.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
+        if let Some(window) = args.yield_ms {
+            crate::background::yield_command::validate(window, timeout_ms, args.background)?;
+        }
 
         // Resolve and confine the workdir before asking for permission: the
         // canonical target is what the child will run in, and the permission
         // target includes an explicitly requested workdir so the user can see
         // where an approved command will run.
-        let guarded_workdir = guard_workspace_path(ctx, args.workdir.as_deref().unwrap_or("."))?;
+        let requested_directory = args.workdir.as_deref().unwrap_or(".");
+        let guarded_workdir = guard_workspace_path(ctx, requested_directory)?;
         let workdir = guarded_workdir.canonical;
         if !workdir.is_dir() {
             return Err(ToolError::InvalidInput(format!(
@@ -244,18 +298,28 @@ impl Tool for BashTool {
                 workdir.display()
             )));
         }
-        let permission_target = match args.workdir.as_deref() {
-            Some(_) => format!(
+        let permission_target = if args.workdir.is_some() || ctx.working_dir != ctx.workspace_root {
+            format!(
                 "{}\n[workdir: {}]",
                 args.command,
                 opencode_core::path_util::normalize_path(&guarded_workdir.logical)
-            ),
-            None => args.command.clone(),
+            )
+        } else {
+            args.command.clone()
         };
         ctx.check_permission(PermissionAction::Shell, permission_target)
             .await?;
         if ctx.cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
+        }
+
+        // The working directory may have been replaced while the user
+        // reviewed approval. Never launch a command in a different location.
+        if guard_workspace_path(ctx, requested_directory)?.canonical != workdir || !workdir.is_dir()
+        {
+            return Err(ToolError::InvalidInput(
+                "Shell working directory changed during approval.".into(),
+            ));
         }
 
         // T107: resolve the env secrets for this workspace at spawn time so a
@@ -270,16 +334,18 @@ impl Tool for BashTool {
         redaction_values.extend(self.resolve_redaction_values()?);
         let redactor = redactor_for_values(&redaction_values);
 
-        if args.background {
-            // T81: a background shell has no timeout unless one was requested;
-            // an explicit background timeout stops the shell (`timed_out`).
-            // The foreground default (120 s) is never applied to background
-            // shells.
-            let background_timeout = args
-                .timeout_ms
-                .map(|ms| ms.min(crate::background::MAX_BACKGROUND_TIMEOUT_MS));
-            return crate::background::spawn_background(
-                &args.command,
+        let command = shell.command(&args.command);
+        if args.background || args.yield_ms.is_some() {
+            // Only explicit background launches have no default deadline.
+            // A yield changes who is waiting, never the command's lifetime.
+            let background_timeout = if args.background {
+                args.timeout_ms
+                    .map(|ms| ms.min(crate::background::MAX_BACKGROUND_TIMEOUT_MS))
+            } else {
+                Some(timeout_ms)
+            };
+            let (entry, spawned) = crate::background::spawn_background(
+                &command,
                 &workdir,
                 &ctx.workspace_root,
                 ctx.session_id,
@@ -290,11 +356,17 @@ impl Tool for BashTool {
                     redactor: &redactor,
                 },
             )
-            .await;
+            .await?;
+            return match args.yield_ms {
+                Some(window) => {
+                    crate::background::yield_command::wait(entry, spawned, window, ctx).await
+                }
+                None => Ok(spawned),
+            };
         }
 
         run_command(
-            &args.command,
+            &command,
             &workdir,
             timeout_ms,
             &ctx.cancel,
@@ -305,33 +377,155 @@ impl Tool for BashTool {
     }
 }
 
-/// Open a PTY, spawn the shell, and supervise the child until exit, timeout,
-/// or cancellation.
-async fn run_command(
-    command: &str,
+/// Some PTY backends return an opaque string for resource pressure (e.g.
+/// macOS openpty code -6). Retry only allocation, before there is a child.
+/// Never retry a spawn or a command, even when the failure looks temporary.
+async fn allocate_terminal<T, E: std::fmt::Display>(
+    cancel: &CancellationToken,
+    timeout_ms: u64,
+    mut open: impl FnMut() -> Result<T, E>,
+) -> Result<T, ToolError> {
+    let started = tokio::time::Instant::now();
+    let mut delays = [10, 40].into_iter().map(Duration::from_millis);
+    loop {
+        if cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        let error = match open() {
+            Ok(terminal) => return Ok(terminal),
+            Err(error) => error,
+        };
+        let Some(delay) = delays
+            .next()
+            .filter(|delay| started.elapsed() + *delay < Duration::from_millis(timeout_ms))
+        else {
+            return Err(ToolError::Io(format!("failed to open pty: {error}")));
+        };
+        tokio::select! {
+            _ = cancel.cancelled() => return Err(ToolError::Cancelled),
+            () = tokio::time::sleep(delay) => {}
+        }
+    }
+}
+
+/// cmd.exe reads the literal text after /C. portable-pty quotes arguments for
+/// the CRT, which inserts backslashes before embedded quotes and can double
+/// trailing backslashes. For these commands use raw_arg, merging both streams
+/// into one pipe to preserve write order. Keep the same cap and cancellation.
+#[cfg(windows)]
+async fn run_raw_command(
+    command: &ShellCommand<'_>,
     workdir: &Path,
     timeout_ms: u64,
     cancel: &CancellationToken,
     env: &BTreeMap<String, String>,
     redactor: &Redactor,
 ) -> Result<ToolOutput, ToolError> {
-    let pty_system = native_pty_system();
-    let pair = pty_system
-        .openpty(PtySize {
+    use std::process::Stdio;
+
+    let workdir = windows_shell_directory(workdir)
+        .map_err(|error| ToolError::InvalidInput(error.to_string()))?;
+    let mut builder = crate::background::pipe_command(command, &workdir, env);
+    let io_error = |error: std::io::Error| ToolError::Io(error.to_string());
+    let (reader, writer) = std::io::pipe().map_err(io_error)?;
+    builder.stdout(Stdio::from(writer.try_clone().map_err(io_error)?));
+    builder.stderr(Stdio::from(writer));
+    let mut child = builder.spawn().map_err(io_error)?;
+    drop(builder); // Release our copies of the writers so the reader observes EOF.
+    let job = child.raw_handle().and_then(ProcessTree::from_handle);
+    if job.is_none() && !matches!(child.try_wait(), Ok(Some(_))) {
+        let _ = child.kill().await;
+        return Err(ToolError::Io(
+            "failed to supervise the shell's Windows job".into(),
+        ));
+    }
+
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let sink = Arc::clone(&output);
+    let reader_stop = Arc::clone(&stop);
+    let (done_tx, done) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("opencode-pipe-reader".into())
+        .spawn(move || {
+            read_pty_blocking(Box::new(reader), &sink, &reader_stop);
+            let _ = done_tx.send(());
+        })
+        .map_err(io_error)?;
+    let status = tokio::select! {
+        _ = cancel.cancelled() => None,
+        _ = tokio::time::sleep(Duration::from_millis(timeout_ms)) => None,
+        status = child.wait() => Some(status.map_err(io_error)?),
+    };
+    // KILL_ON_JOB_CLOSE also removes any descendants holding the pipe open.
+    drop(job);
+    if status.is_none() {
+        let _ = tokio::time::timeout(REAP_GRACE, child.kill()).await;
+    }
+    let raw = collect_output(ReaderTask { done }, stop, output).await;
+    match status {
+        Some(status) => Ok(tool_output(
+            &raw,
+            status.code().unwrap_or(1) as u32,
+            redactor,
+        )),
+        None if cancel.is_cancelled() => Err(ToolError::Cancelled),
+        None => Err(ToolError::Timeout(timeout_message(
+            timeout_ms, &raw, redactor,
+        ))),
+    }
+}
+
+/// Open a PTY, spawn the shell, and supervise the child until exit, timeout,
+/// or cancellation.
+async fn run_command(
+    command: &ShellCommand<'_>,
+    workdir: &Path,
+    timeout_ms: u64,
+    cancel: &CancellationToken,
+    env: &BTreeMap<String, String>,
+    redactor: &Redactor,
+) -> Result<ToolOutput, ToolError> {
+    #[cfg(windows)]
+    if command.shell.cmd && (command.original.contains('"') || command.original.ends_with('\\')) {
+        return run_raw_command(command, workdir, timeout_ms, cancel, env, redactor).await;
+    }
+    let pair = allocate_terminal(cancel, timeout_ms, || {
+        native_pty_system().openpty(PtySize {
             rows: PTY_ROWS,
             cols: PTY_COLS,
             pixel_width: 0,
             pixel_height: 0,
         })
-        .map_err(|error| ToolError::Io(format!("failed to open pty: {error}")))?;
-
+    })
+    .await?;
+    // Allocation can yield. A replacement symlink must not redirect the
+    // already approved physical directory while we wait for a terminal.
+    if cancel.is_cancelled() {
+        return Err(ToolError::Cancelled);
+    }
+    if !workdir.is_dir() || workdir.canonicalize().as_deref().ok() != Some(workdir) {
+        return Err(ToolError::InvalidInput(
+            "Shell working directory changed before launch.".into(),
+        ));
+    }
     let PtyPair { slave, master } = pair;
+    #[cfg(windows)]
+    let workdir = &windows_shell_directory(workdir)
+        .map_err(|error| ToolError::InvalidInput(error.to_string()))?;
     let mut child = slave
         .spawn_command(shell_command(command, workdir, env))
         .map_err(|error| ToolError::Io(format!("failed to spawn shell: {error}")))?;
     // Close this process's copy of the slave side so the reader observes EOF
     // once the shell and every process attached to the terminal have exited.
     drop(slave);
+
+    // Arm the tree before any fallible terminal handshake. A failed write
+    // must not leave a process waiting indefinitely for the cursor report.
+    let mut guard = TreeGuard::new(
+        ProcessTree::from_child(child.as_ref()),
+        child.clone_killer(),
+    );
 
     // portable-pty 0.9.0 creates ConPTY with PSEUDOCONSOLE_INHERIT_CURSOR. The
     // console host then sends a Device Status Report cursor-position query
@@ -356,10 +550,6 @@ async fn run_command(
         writer
     };
 
-    let mut guard = TreeGuard::new(
-        ProcessTree::from_child(child.as_ref()),
-        child.clone_killer(),
-    );
     let output = Arc::new(Mutex::new(Vec::new()));
     let stop = Arc::new(AtomicBool::new(false));
     // Keep the PTY master alive while the command runs: on Windows its
@@ -418,29 +608,50 @@ async fn run_command(
 ///
 /// `CommandBuilder::new` inherits the current process environment, minus
 /// provider API-key variables (see [`scrub_provider_env`]).
-#[cfg(unix)]
-fn shell_command(command: &str, workdir: &Path, env: &BTreeMap<String, String>) -> CommandBuilder {
-    let (program, flag, argument) = shell_invocation(command);
-    let mut builder = CommandBuilder::new(program);
-    builder.arg(flag);
-    builder.arg(argument);
+fn shell_command(
+    command: &ShellCommand<'_>,
+    workdir: &Path,
+    env: &BTreeMap<String, String>,
+) -> CommandBuilder {
+    let mut builder = CommandBuilder::new(&command.shell.program);
+    builder.args(command.shell.flags);
+    builder.arg(command.argument.as_ref());
     builder.cwd(workdir);
     scrub_provider_env(&mut builder);
     inject_env(&mut builder, env);
     builder
 }
 
-/// Build the platform shell invocation for `command` in `workdir`.
+/// Convert a canonical Windows drive path to a spelling accepted by cmd.
+/// UNC working directories make cmd silently run in the Windows directory.
+/// Verify the normal spelling still resolves to the identical physical path.
 #[cfg(windows)]
-fn shell_command(command: &str, workdir: &Path, env: &BTreeMap<String, String>) -> CommandBuilder {
-    let (program, flag, argument) = shell_invocation(command);
-    let mut builder = CommandBuilder::new(program);
-    builder.arg(flag);
-    builder.arg(argument);
-    builder.cwd(workdir);
-    scrub_provider_env(&mut builder);
-    inject_env(&mut builder, env);
-    builder
+pub fn windows_shell_directory(workdir: &Path) -> std::io::Result<PathBuf> {
+    use std::path::{Component, Prefix};
+    let mut components = workdir.components();
+    let directory = match components.next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::VerbatimDisk(letter) => {
+                let mut path = PathBuf::from(format!("{}:\\", char::from(letter)));
+                for component in components {
+                    if let Component::Normal(part) = component {
+                        path.push(part);
+                    }
+                }
+                Some(path)
+            }
+            Prefix::Disk(_) if workdir.is_absolute() => Some(workdir.to_owned()),
+            _ => None,
+        },
+        _ => None,
+    }
+    .ok_or_else(|| std::io::Error::other("cmd.exe requires a local drive working directory"))?;
+    if directory != workdir && directory.canonicalize()? != workdir {
+        return Err(std::io::Error::other(
+            "shell working directory changed before launch",
+        ));
+    }
+    Ok(directory)
 }
 
 /// T107: set the resolved env-secret values on a foreground PTY shell after
@@ -452,33 +663,24 @@ fn inject_env(builder: &mut CommandBuilder, env: &BTreeMap<String, String>) {
     }
 }
 
-/// The platform shell invocation shared by the foreground PTY and the
-/// background pipe shells: `/bin/sh -c <command>` on Unix and
-/// `%COMSPEC% /C <command>` (falling back to `cmd.exe`) on Windows.
-#[cfg(unix)]
-pub(crate) fn shell_invocation(command: &str) -> (std::ffi::OsString, &'static str, String) {
-    (
-        std::ffi::OsString::from("/bin/sh"),
-        "-c",
-        command.to_owned(),
-    )
-}
-
-/// The platform shell invocation shared by the foreground PTY and the
-/// background pipe shells.
-#[cfg(windows)]
-pub(crate) fn shell_invocation(command: &str) -> (std::ffi::OsString, &'static str, String) {
-    let shell = std::env::var_os("COMSPEC")
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| std::ffi::OsString::from("cmd.exe"));
-    (shell, "/C", command.to_owned())
-}
-
 /// Remove provider API-key variables from the child shell's inherited
 /// environment so an approved command cannot read keys exported only for the
 /// agent process. Other environment variables (`PATH`, `HOME`, locale, ...)
 /// keep being inherited.
-fn scrub_provider_env(builder: &mut CommandBuilder) {
+pub fn scrub_provider_env(builder: &mut CommandBuilder) {
+    // portable-pty also imports registry variables on Windows, including
+    // variables deliberately absent from our own process environment.
+    #[cfg(windows)]
+    {
+        let keys: Vec<_> = builder
+            .iter_full_env_as_str()
+            .filter(|(name, _)| is_provider_api_key(name))
+            .map(|(name, _)| name.to_owned())
+            .collect();
+        for name in keys {
+            builder.env_remove(name);
+        }
+    }
     for (name, _value) in std::env::vars_os() {
         if is_provider_api_key(&name.to_string_lossy()) {
             builder.env_remove(&name);
@@ -492,11 +694,7 @@ fn scrub_provider_env(builder: &mut CommandBuilder) {
 /// Shared by the foreground PTY builder and the background pipe shell in
 /// `crate::background`; also used by tests.
 pub(crate) fn is_provider_api_key(name: &str) -> bool {
-    name.ends_with("_API_KEY")
-        || matches!(
-            name,
-            "ANTHROPIC_API_KEY" | "OPENAI_API_KEY" | "META_API_KEY"
-        )
+    name.ends_with("_API_KEY") || (cfg!(windows) && name.to_ascii_uppercase().ends_with("_API_KEY"))
 }
 
 /// Format the tool output: decoded command output plus one exit-code line.
@@ -777,85 +975,30 @@ impl ProcessTree {
     }
 }
 
-/// Windows Job Object wrapper shared with its `ProcessTree` handle.
-#[cfg(windows)]
-struct JobHandle(windows_sys::Win32::Foundation::HANDLE);
-
-// SAFETY: a Job Object handle is a kernel handle that may be used from any
-// thread until it is closed.
-#[cfg(windows)]
-unsafe impl Send for JobHandle {}
-#[cfg(windows)]
-unsafe impl Sync for JobHandle {}
-
-#[cfg(windows)]
-impl Drop for JobHandle {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: `self.0` is a live handle owned by this wrapper.
-            unsafe {
-                windows_sys::Win32::Foundation::CloseHandle(self.0);
-            }
-        }
-    }
-}
-
 /// Handle used to terminate the child's whole job tree on Windows.
 #[cfg(windows)]
 #[derive(Clone)]
-struct ProcessTree {
-    job: Arc<JobHandle>,
-}
+pub struct ProcessTree(opencode_core::background_shells::WindowsJob);
 
 #[cfg(windows)]
 impl ProcessTree {
-    /// Create a Job Object with `KILL_ON_JOB_CLOSE`, assign the spawned child
-    /// to it, and return a handle that terminates the whole job.
-    fn from_child(child: &dyn Child) -> Option<Self> {
-        use windows_sys::Win32::Foundation::HANDLE;
-        use windows_sys::Win32::System::JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        };
-
-        let process = child.as_raw_handle()? as HANDLE;
-        // SAFETY: null attributes/name request an unnamed job object; the
-        // returned handle is owned by `JobHandle`.
-        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-        if job.is_null() {
-            return None;
-        }
-        let job = JobHandle(job);
-        let mut information = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        information.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        // SAFETY: `information` is a valid `JOBOBJECT_EXTENDED_LIMIT_INFORMATION`
-        // for the duration of the call and matches the requested info class.
-        let configured = unsafe {
-            SetInformationJobObject(
-                job.0,
-                JobObjectExtendedLimitInformation,
-                (&information as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            )
-        };
-        if configured == 0 {
-            return None;
-        }
-        // SAFETY: both handles are live and owned by `job`/`child`.
-        let assigned = unsafe { AssignProcessToJobObject(job.0, process) };
-        if assigned == 0 {
-            return None;
-        }
-        Some(Self { job: Arc::new(job) })
+    /// Assign a live ConPTY child to a private Windows job.
+    pub fn from_child(child: &dyn Child) -> Option<Self> {
+        Self::from_handle(child.as_raw_handle()?)
     }
 
-    /// Terminate every process assigned to the job.
-    fn kill(&self) {
-        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+    pub(crate) fn from_handle(process: std::os::windows::io::RawHandle) -> Option<Self> {
+        if process.is_null() || process == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+            return None;
+        }
+        // SAFETY: callers keep the child alive until this synchronous
+        // assignment returns. The job takes no ownership of its handle.
+        let handle = unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(process) };
+        opencode_core::background_shells::WindowsJob::attach(handle).map(Self)
+    }
 
-        // SAFETY: `self.job.0` is a live job handle owned by the Arc.
-        let _ = unsafe { TerminateJobObject(self.job.0, 1) };
+    pub(crate) fn kill(&self) {
+        self.0.kill();
     }
 }
 
@@ -897,6 +1040,61 @@ impl Drop for TreeGuard {
     fn drop(&mut self) {
         if self.armed {
             self.kill();
+        }
+    }
+}
+
+#[cfg(test)]
+mod allocation_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn temporary_pty_pressure_is_bounded_and_success_is_returned_once() {
+        let token = CancellationToken::new();
+        let mut attempts = 0;
+        let terminal = allocate_terminal(&token, 5000, || {
+            attempts += 1;
+            if attempts == 1 {
+                Err("busy")
+            } else {
+                Ok("ready")
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(terminal, "ready");
+        assert_eq!(attempts, 2);
+
+        let mut failures = 0;
+        let error = allocate_terminal(&token, 5000, || {
+            failures += 1;
+            Err::<(), _>(format!("failure {failures}"))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(failures, 3);
+        assert!(matches!(error, ToolError::Io(detail) if detail.ends_with("failure 3")));
+    }
+
+    #[tokio::test]
+    async fn cancellation_and_short_deadlines_prevent_another_pty_attempt() {
+        for stop in [false, true] {
+            let token = CancellationToken::new();
+            let mut attempts = 0;
+            let result = allocate_terminal(&token, if stop { 5000 } else { 1 }, || {
+                attempts += 1;
+                if stop {
+                    token.cancel();
+                }
+                Err::<(), _>("busy")
+            })
+            .await;
+            assert_eq!(attempts, 1);
+            if stop {
+                assert!(matches!(result, Err(ToolError::Cancelled)));
+            } else {
+                assert!(matches!(result, Err(ToolError::Io(_))));
+            }
         }
     }
 }

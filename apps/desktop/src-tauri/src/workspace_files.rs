@@ -270,6 +270,9 @@ fn validate_relative_input(raw: &str) -> Result<(), String> {
         return Err("Choose a file to open.".to_owned());
     }
     let input = Path::new(raw);
+    #[cfg(windows)]
+    opencode_tools::path_guard::validate_windows_input(input, Path::new("."))
+        .map_err(|_| outside_error(raw))?;
     if input.is_absolute()
         || raw.starts_with('/')
         || raw.starts_with('\\')
@@ -766,7 +769,6 @@ pub fn stat_file(root: &Path, raw: &str) -> Result<WorkspaceFileStat, String> {
 mod tests {
     use super::*;
     use std::fs;
-    use std::path::PathBuf;
 
     fn fixture() -> tempfile::TempDir {
         let root = tempfile::tempdir().expect("temp root");
@@ -975,7 +977,7 @@ mod tests {
         use std::os::unix::fs::symlink;
         let root = fixture();
         let outside = tempfile::tempdir().expect("outside");
-        let secret: PathBuf = outside.path().join("secret.txt");
+        let secret = outside.path().join("secret.txt");
         fs::write(&secret, "top secret").expect("secret");
         symlink(&secret, root.path().join("src/escape.txt")).expect("symlink");
 

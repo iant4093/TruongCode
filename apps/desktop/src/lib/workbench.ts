@@ -20,7 +20,7 @@ import type {
   AgentEvent,
   AgentMode,
   AgentOption,
-  ImageAttachmentInput,
+  AttachmentInput,
   LspDiagnostic,
   ModelDto,
   PermissionRequest,
@@ -35,6 +35,7 @@ import { rootSessionIdFor } from './accessMode';
 import {
   addUsage,
   buildTurnsFromMessages,
+  requestAttachments,
   collectToolExtras,
   createTurn,
   turnHasTool,
@@ -581,23 +582,11 @@ export function beginOptimisticTurn(
   state: WorkbenchState,
   prompt: string,
   now: number = Date.now(),
-  images: readonly ImageAttachmentInput[] = [],
+  attachments: readonly AttachmentInput[] = [],
 ): WorkbenchState {
   const counter = state.counter + 1;
   const id = `optimistic-${counter}`;
-  const request =
-    images.length > 0
-      ? {
-          id: null,
-          text: prompt,
-          createdAt: now,
-          images: images.map((image) => ({
-            media_type: image.media_type,
-            data: image.data,
-            ...(image.name ? { name: image.name } : {}),
-          })),
-        }
-      : { id: null, text: prompt, createdAt: now };
+  const request = { id: null, text: prompt, createdAt: now, ...requestAttachments(attachments) };
   const turn = createTurn(id, request, now);
   // T70: optimistically include the displayed session in the running set (it
   // may already contain other sessions' turns). A fresh draft has no id yet;

@@ -29,6 +29,10 @@ use uuid::Uuid;
 
 use opencode_tui::runtime::{canonicalize_workspace, Runtime, RuntimeOptions};
 
+#[cfg(windows)]
+#[path = "support/windows_shell.rs"]
+mod windows_shell;
+
 const TEST_MODEL: &str = "test-model";
 const TEST_API_KEY_ENV: &str = "TRUONGCODE_T107_TUI_API_KEY";
 const SECRET_A: &str = "t107-tui-project-secret-AAAA";
@@ -252,11 +256,21 @@ async fn tui_runtime_injects_global_and_project_secrets_and_redacts_results_with
 
     // Foreground bash: both scopes are injected; the project secret overrides
     // the global one; `printenv` output is redacted.
+    #[cfg(windows)]
+    let foreground = &windows_shell::powershell(
+        r#"'p-len=' + $env:T107_PROJECT_TOKEN.Length
+$env:T107_PROJECT_TOKEN
+'g-len=' + $env:T107_GLOBAL_TOKEN.Length
+$env:T107_GLOBAL_TOKEN
+'shared=' + $env:T107_SHARED_TOKEN"#,
+    );
+    #[cfg(not(windows))]
+    let foreground = "printf 'p-len=%s\\n' \"${#T107_PROJECT_TOKEN}\"; printenv T107_PROJECT_TOKEN; printf 'g-len=%s\\n' \"${#T107_GLOBAL_TOKEN}\"; printenv T107_GLOBAL_TOKEN; printf 'shared=%s\\n' \"$T107_SHARED_TOKEN\"";
     let result = execute_live_tool(
         &runtime,
         "bash",
         json!({
-            "command": "printf 'p-len=%s\\n' \"${#T107_PROJECT_TOKEN}\"; printenv T107_PROJECT_TOKEN; printf 'g-len=%s\\n' \"${#T107_GLOBAL_TOKEN}\"; printenv T107_GLOBAL_TOKEN; printf 'shared=%s\\n' \"$T107_SHARED_TOKEN\""
+            "command": foreground
         }),
         &ctx,
     )
@@ -320,11 +334,19 @@ async fn tui_runtime_injects_global_and_project_secrets_and_redacts_results_with
     assert!(read.content.contains("plain line"));
 
     // Background bash uses the same provider snapshot.
+    #[cfg(windows)]
+    let background = &windows_shell::powershell(
+        r#"'bg-len=' + $env:T107_PROJECT_TOKEN.Length
+$env:T107_PROJECT_TOKEN
+'bg-global=' + $env:T107_GLOBAL_TOKEN"#,
+    );
+    #[cfg(not(windows))]
+    let background = "printf 'bg-len=%s\\n' \"${#T107_PROJECT_TOKEN}\"; printenv T107_PROJECT_TOKEN; printf 'bg-global=%s\\n' \"$T107_GLOBAL_TOKEN\"";
     let spawn = execute_live_tool(
         &runtime,
         "bash",
         json!({
-            "command": "printf 'bg-len=%s\\n' \"${#T107_PROJECT_TOKEN}\"; printenv T107_PROJECT_TOKEN; printf 'bg-global=%s\\n' \"$T107_GLOBAL_TOKEN\"",
+            "command": background,
             "background": true
         }),
         &ctx,
@@ -389,14 +411,16 @@ async fn tui_runtime_injects_global_and_project_secrets_and_redacts_results_with
             EnvSecretScope::Project,
         )
         .expect("rotate");
-    let rotated = execute_live_tool(
-        &runtime,
-        "bash",
-        json!({ "command": "printf 'rot-len=%s\\n' \"${#T107_PROJECT_TOKEN}\"; printenv T107_PROJECT_TOKEN" }),
-        &ctx,
-    )
-    .await
-    .expect("bash after rotation");
+    #[cfg(windows)]
+    let rotation = &windows_shell::powershell(
+        r#"'rot-len=' + $env:T107_PROJECT_TOKEN.Length
+$env:T107_PROJECT_TOKEN"#,
+    );
+    #[cfg(not(windows))]
+    let rotation = "printf 'rot-len=%s\\n' \"${#T107_PROJECT_TOKEN}\"; printenv T107_PROJECT_TOKEN";
+    let rotated = execute_live_tool(&runtime, "bash", json!({ "command": rotation }), &ctx)
+        .await
+        .expect("bash after rotation");
     assert!(
         rotated.content.contains("rot-len=28"),
         "content:\n{}",
@@ -438,11 +462,19 @@ async fn tui_runtime_injects_global_and_project_secrets_and_redacts_results_with
     .await
     .expect("build other runtime");
     let other_ctx = tool_context(&other_workspace, Uuid::new_v4());
+    #[cfg(windows)]
+    let isolated = &windows_shell::powershell(
+        r#"if ($env:T107_PROJECT_TOKEN) { 'a=' + $env:T107_PROJECT_TOKEN } else { 'a=unset' }
+if ($env:T107_OTHER_TOKEN) { 'b=' + $env:T107_OTHER_TOKEN } else { 'b=unset' }
+if ($env:T107_GLOBAL_TOKEN) { 'g=' + $env:T107_GLOBAL_TOKEN } else { 'g=unset' }"#,
+    );
+    #[cfg(not(windows))]
+    let isolated = "printf 'a=%s\\n' \"${T107_PROJECT_TOKEN-unset}\"; printf 'b=%s\\n' \"${T107_OTHER_TOKEN-unset}\"; printf 'g=%s\\n' \"${T107_GLOBAL_TOKEN-unset}\"";
     let other = execute_live_tool(
         &other_runtime,
         "bash",
         json!({
-            "command": "printf 'a=%s\\n' \"${T107_PROJECT_TOKEN-unset}\"; printf 'b=%s\\n' \"${T107_OTHER_TOKEN-unset}\"; printf 'g=%s\\n' \"${T107_GLOBAL_TOKEN-unset}\""
+            "command": isolated
         }),
         &other_ctx,
     )
@@ -827,10 +859,14 @@ async fn cli_run_turn_injects_the_stored_secret_and_sends_only_redacted_output_t
         .parent()
         .expect("root")
         .join("secret-bash.jsonl");
-    write_secret_bash_cassette(
-        &cassette,
-        "printf 'len=%s\\n' \"${#T107_CLI_TOKEN}\"; printenv T107_CLI_TOKEN",
+    #[cfg(windows)]
+    let probe = &windows_shell::powershell(
+        r#"'len=' + $env:T107_CLI_TOKEN.Length
+$env:T107_CLI_TOKEN"#,
     );
+    #[cfg(not(windows))]
+    let probe = "printf 'len=%s\\n' \"${#T107_CLI_TOKEN}\"; printenv T107_CLI_TOKEN";
+    write_secret_bash_cassette(&cassette, probe);
     let server = CassetteServer::start(&cassette).await;
 
     // Custom catalog pointing at the loopback cassette server + global

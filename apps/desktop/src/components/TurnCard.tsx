@@ -24,6 +24,7 @@ import {
   Code,
   Copy,
   CornerDownRight,
+  FileText,
   GitFork,
   ImageOff,
   Minimize2,
@@ -277,9 +278,9 @@ function TurnCardImpl({
     turn.blocks.length === 0 &&
     turn.tools.length === 0 &&
     turn.notices.length === 0;
-  // T63: only an in-flight send that actually carries images uses the
-  // `Sending image…` wording; text-only sends keep `Waiting for the first token…`.
-  const sendingImages = sendingImage && (turn.request?.images?.length ?? 0) > 0;
+  const attachments = turn.request?.attachments ?? turn.request?.images ?? [];
+  const hasPdf = attachments.some((file) => 'kind' in file);
+  const sendingImages = sendingImage && attachments.length > 0;
   // Only the trailing text block of a still-streaming turn is in progress;
   // earlier text blocks (before a tool/compaction/another message) are final
   // and keep their MarkdownView while the turn streams on.
@@ -476,7 +477,7 @@ function TurnCardImpl({
         <div className="turn-request-row">
           <div
             className={`turn-bubble${
-              (turn.request.images ?? []).length > 0 ? ' has-images' : ''
+              attachments.length > 0 ? ' has-images' : ''
             }${turn.request.text.length === 0 ? ' is-image-only' : ''}`}
             data-quote-role="user"
             data-quote-message-id={userQuoteMessageId ?? undefined}
@@ -491,13 +492,19 @@ function TurnCardImpl({
                 Steered
               </span>
             )}
-            {(turn.request.images ?? []).length > 0 && (
+            {attachments.length > 0 && (
               <div
                 className="turn-attachments"
                 role="group"
-                aria-label={`Attached images (${(turn.request.images ?? []).length})`}
+                aria-label={`Attached ${hasPdf ? 'files' : 'images'} (${attachments.length})`}
               >
-                {(turn.request.images ?? []).map((image, index) => (
+                {attachments.map((image, index) => 'kind' in image ? (
+                  <span key={index} className="turn-document" data-testid="turn-document" title={image.name}>
+                    <FileText size={16} aria-hidden="true" />
+                    <span>{image.name}</span>
+                    <strong>PDF</strong>
+                  </span>
+                ) : (
                   <AttachmentThumb
                     key={`${index}:${image.name ?? ''}:${image.data.slice(0, 16)}`}
                     image={image}
@@ -533,7 +540,7 @@ function TurnCardImpl({
               <span />
               <span />
             </span>
-            <span className="muted">Sending image…</span>
+            <span className="muted">{hasPdf ? 'Sending attachments…' : 'Sending image…'}</span>
           </div>
         ) : waiting ? (
           <div className="thinking-row" role="status">

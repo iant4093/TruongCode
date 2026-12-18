@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::error::ConfigError;
-use super::fs_util::read_optional_text;
+use super::fs_util::{read_optional_text, read_project_text};
 use super::paths::ConfigPaths;
 
 /// Instruction filename looked up in the global config directory and in the
@@ -109,7 +109,7 @@ pub fn load_instructions_for(
 
     let mut candidates = vec![root.clone()];
     if let Ok(relative) = working.strip_prefix(&root) {
-        let mut current = root;
+        let mut current = root.clone();
         for component in relative.components() {
             current.push(component.as_os_str());
             candidates.push(current.clone());
@@ -122,7 +122,7 @@ pub fn load_instructions_for(
         if !seen.insert(normalized) {
             continue;
         }
-        if let Some(content) = read_optional_text(&path)? {
+        if let Some(content) = read_project_text(&root, &path)? {
             files.push(InstructionFile {
                 path,
                 scope: ConfigScope::Project,

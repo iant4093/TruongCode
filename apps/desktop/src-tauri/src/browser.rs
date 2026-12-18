@@ -58,6 +58,10 @@
 //! (`browser_tools.rs`) label their output accordingly; this module itself
 //! never executes page content.
 
+#[cfg(any(windows, test))]
+#[path = "browser_windows.rs"]
+mod webview2_capture;
+
 use std::fmt;
 use std::net::IpAddr;
 use std::process::{Command, Stdio};
@@ -2824,6 +2828,7 @@ impl BrowserManager {
     /// native webview and measured bounds. A page that is still loading after
     /// the short grace period is refused cleanly instead of captured
     /// half-rendered.
+    #[cfg(any(windows, target_os = "macos"))]
     async fn ready_screenshot_target(
         &self,
         tab_id: Option<&str>,
@@ -2861,8 +2866,25 @@ impl BrowserManager {
         Ok((webview, bounds))
     }
 
+    #[cfg(windows)]
+    async fn webview2_snapshot(
+        &self,
+        tab_id: Option<&str>,
+        clip: Option<crate::browser_snapshot::SnapshotClip>,
+        full: bool,
+        timeout: Duration,
+    ) -> Result<crate::browser_snapshot::BrowserScreenshot, BrowserToolError> {
+        let (view, bounds) = self.ready_screenshot_target(tab_id, timeout).await?;
+        let size = (f64::from(bounds.w), f64::from(bounds.h));
+        tokio::time::timeout(timeout, webview2_capture::capture(&view, size, clip, full))
+            .await
+            .map_err(|_| BrowserToolError::Timeout)?
+            .map_err(BrowserToolError::Unavailable)
+    }
+
     /// Run one native snapshot on `webview` and await the oneshot result with
-    /// `timeout`. macOS-only; other platforms return the honest message.
+    /// `timeout`. macOS WebKit path.
+    #[cfg(target_os = "macos")]
     async fn native_snapshot(
         &self,
         webview: &Webview,
@@ -2870,36 +2892,26 @@ impl BrowserManager {
         clip: Option<crate::browser_snapshot::SnapshotClip>,
         timeout: Duration,
     ) -> Result<crate::browser_snapshot::BrowserScreenshot, BrowserToolError> {
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = (webview, snapshot_width_points, clip, timeout);
-            Err(BrowserToolError::Unavailable(
-                crate::browser_snapshot::MACOS_ONLY_MESSAGE.to_owned(),
-            ))
-        }
-        #[cfg(target_os = "macos")]
-        {
-            use crate::browser_snapshot::{start_snapshot, BrowserScreenshot};
-            let (sender, receiver) =
-                tokio::sync::oneshot::channel::<Result<BrowserScreenshot, String>>();
-            let webview = webview.clone();
-            webview
-                .with_webview(move |platform| {
-                    start_snapshot(platform.inner(), snapshot_width_points, clip, sender);
-                })
-                .map_err(|error| {
-                    BrowserToolError::Unavailable(format!(
-                        "Could not access the browser view for a screenshot: {error}"
-                    ))
-                })?;
-            match tokio::time::timeout(timeout, receiver).await {
-                Ok(Ok(Ok(screenshot))) => Ok(screenshot),
-                Ok(Ok(Err(message))) => Err(BrowserToolError::Unavailable(message)),
-                Ok(Err(_)) => Err(BrowserToolError::Unavailable(
-                    "The browser snapshot was cancelled before it finished.".to_owned(),
-                )),
-                Err(_) => Err(BrowserToolError::Timeout),
-            }
+        use crate::browser_snapshot::{start_snapshot, BrowserScreenshot};
+        let (sender, receiver) =
+            tokio::sync::oneshot::channel::<Result<BrowserScreenshot, String>>();
+        let webview = webview.clone();
+        webview
+            .with_webview(move |platform| {
+                start_snapshot(platform.inner(), snapshot_width_points, clip, sender);
+            })
+            .map_err(|error| {
+                BrowserToolError::Unavailable(format!(
+                    "Could not access the browser view for a screenshot: {error}"
+                ))
+            })?;
+        match tokio::time::timeout(timeout, receiver).await {
+            Ok(Ok(Ok(screenshot))) => Ok(screenshot),
+            Ok(Ok(Err(message))) => Err(BrowserToolError::Unavailable(message)),
+            Ok(Err(_)) => Err(BrowserToolError::Unavailable(
+                "The browser snapshot was cancelled before it finished.".to_owned(),
+            )),
+            Err(_) => Err(BrowserToolError::Timeout),
         }
     }
 
@@ -2915,18 +2927,22 @@ impl BrowserManager {
     ///
     /// Clean errors: unknown/blank tab (`InvalidInput`/`NoPage`), a page that
     /// is still loading after a short settle wait, a native snapshot error or
-    /// timeout, and the honest macOS-only message on other platforms.
+    /// timeout, or unsupported host. Windows uses the bound WebView2 controller.
     pub async fn screenshot_in(
         &self,
         tab_id: Option<&str>,
         timeout: Duration,
     ) -> Result<crate::browser_snapshot::BrowserScreenshot, BrowserToolError> {
         let _guard = self.capture.lock().await;
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        {
+            self.webview2_snapshot(tab_id, None, false, timeout).await
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             let _ = (tab_id, timeout);
             Err(BrowserToolError::Unavailable(
-                crate::browser_snapshot::MACOS_ONLY_MESSAGE.to_owned(),
+                crate::browser_snapshot::UNSUPPORTED_CAPTURE_MESSAGE.to_owned(),
             ))
         }
         #[cfg(target_os = "macos")]
@@ -2956,11 +2972,17 @@ impl BrowserManager {
         timeout: Duration,
     ) -> Result<crate::browser_snapshot::BrowserScreenshot, BrowserToolError> {
         let _guard = self.capture.lock().await;
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        {
+            let _ = snapshot_width_points;
+            self.webview2_snapshot(tab_id, Some(clip), false, timeout)
+                .await
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             let _ = (tab_id, clip, snapshot_width_points, timeout);
             Err(BrowserToolError::Unavailable(
-                crate::browser_snapshot::MACOS_ONLY_MESSAGE.to_owned(),
+                crate::browser_snapshot::UNSUPPORTED_CAPTURE_MESSAGE.to_owned(),
             ))
         }
         #[cfg(target_os = "macos")]
@@ -2992,7 +3014,7 @@ impl BrowserManager {
         restore_scroll: (f64, f64),
         timeout: Duration,
     ) -> Result<crate::browser_snapshot::BrowserScreenshot, BrowserToolError> {
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             let _ = (
                 tab_id,
@@ -3002,10 +3024,10 @@ impl BrowserManager {
                 timeout,
             );
             Err(BrowserToolError::Unavailable(
-                crate::browser_snapshot::MACOS_ONLY_MESSAGE.to_owned(),
+                crate::browser_snapshot::UNSUPPORTED_CAPTURE_MESSAGE.to_owned(),
             ))
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             let _guard = self.capture.lock().await;
             if !height_points.is_finite()
@@ -3016,81 +3038,89 @@ impl BrowserManager {
                     crate::browser_screenshot::FULL_PAGE_TOO_TALL_ERROR.to_owned(),
                 ));
             }
-            let (webview, bounds) = self.ready_screenshot_target(tab_id, timeout).await?;
-            let resolved_tab = self.tab_id_for(tab_id);
-            // Suspend frame sync for the target tab while its native view is
-            // temporarily taller: the frontend keeps measuring/updating the
-            // browser panel (dock animation, resize) and `sync_webviews` must
-            // not shrink the view back before the snapshot. Stored bounds still
-            // update and are applied when the capture ends.
-            if let Some(id) = &resolved_tab {
-                lock_inner(&self.inner).sync_suspended_tab = Some(id.clone());
+            #[cfg(windows)]
+            {
+                let _ = (snapshot_width_points, restore_scroll);
+                self.webview2_snapshot(tab_id, None, true, timeout).await
             }
-            let _suspend_guard = SuspendTabSync {
-                inner: Arc::clone(&self.inner),
-            };
-            let saved_width = f64::from(bounds.w);
-            // Grow the native view downward (same width/position): WebKit reflows
-            // the document at the full content height so one snapshot includes
-            // every offscreen section. Only planned for pages ≤ 6000 CSS px
-            // (taller pages use the tiled path); bounded by the planner.
-            if let Err(error) = webview.set_size(LogicalSize::new(saved_width, height_points)) {
-                return Err(BrowserToolError::Unavailable(format!(
-                    "Could not resize the browser view for a full-page screenshot: {error}"
-                )));
-            }
-            // Give WebKit a frame or two of layout/paint for the taller
-            // viewport; `afterScreenUpdates` in the snapshot config also waits
-            // for recent changes.
-            tokio::time::sleep(Duration::from_millis(120)).await;
-            // Debug probe (T38_BROWSER_DEBUG=1): did the native view actually
-            // grow before the snapshot? Helps diagnose window-clamped layouts.
-            let probe = self
+            #[cfg(target_os = "macos")]
+            {
+                let (webview, bounds) = self.ready_screenshot_target(tab_id, timeout).await?;
+                let resolved_tab = self.tab_id_for(tab_id);
+                // Suspend frame sync for the target tab while its native view is
+                // temporarily taller: the frontend keeps measuring/updating the
+                // browser panel (dock animation, resize) and `sync_webviews` must
+                // not shrink the view back before the snapshot. Stored bounds still
+                // update and are applied when the capture ends.
+                if let Some(id) = &resolved_tab {
+                    lock_inner(&self.inner).sync_suspended_tab = Some(id.clone());
+                }
+                let _suspend_guard = SuspendTabSync {
+                    inner: Arc::clone(&self.inner),
+                };
+                let saved_width = f64::from(bounds.w);
+                // Grow the native view downward (same width/position): WebKit reflows
+                // the document at the full content height so one snapshot includes
+                // every offscreen section. Only planned for pages ≤ 6000 CSS px
+                // (taller pages use the tiled path); bounded by the planner.
+                if let Err(error) = webview.set_size(LogicalSize::new(saved_width, height_points)) {
+                    return Err(BrowserToolError::Unavailable(format!(
+                        "Could not resize the browser view for a full-page screenshot: {error}"
+                    )));
+                }
+                // Give WebKit a frame or two of layout/paint for the taller
+                // viewport; `afterScreenUpdates` in the snapshot config also waits
+                // for recent changes.
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                // Debug probe (T38_BROWSER_DEBUG=1): did the native view actually
+                // grow before the snapshot? Helps diagnose window-clamped layouts.
+                let probe = self
                 .eval_json_in(
                     tab_id,
                     "JSON.stringify({ iw: window.innerWidth, ih: window.innerHeight, sh: document.documentElement.scrollHeight, sy: window.scrollY })",
                 )
                 .await;
-            debug_log(&format!(
-                "full-page resize probe (want height {height_points}): {probe:?}"
-            ));
-            let capture = self
-                .native_snapshot(&webview, snapshot_width_points, None, timeout)
-                .await;
-            // Always restore the latest stored bounds/position (they may have
-            // changed while the capture ran) and the page's original scroll
-            // offset, even if the snapshot failed or timed out.
-            let restore_bounds = {
-                let mut inner = lock_inner(&self.inner);
-                inner.sync_suspended_tab = None;
-                resolved_tab
-                    .as_deref()
-                    .and_then(|id| inner.tab_index(id).map(|_| inner.bounds))
-                    .unwrap_or(bounds)
-            };
-            let restored_size = webview.set_size(LogicalSize::new(
-                f64::from(restore_bounds.w),
-                f64::from(restore_bounds.h),
-            ));
-            let restored_position = webview.set_position(LogicalPosition::new(
-                f64::from(restore_bounds.x),
-                f64::from(restore_bounds.y),
-            ));
-            let _ = self
-                .eval_json_in(
-                    tab_id,
-                    &scroll_restore_script(restore_scroll.0, restore_scroll.1),
-                )
-                .await;
-            // Re-apply the manager's own frame/visibility projection (also
-            // covers a tab switch or close that happened during the capture).
-            self.sync_webviews();
-            debug_log(&format!(
-                "full-page capture height={height_points} restore_size_ok={} restore_pos_ok={}",
-                restored_size.is_ok(),
-                restored_position.is_ok()
-            ));
-            capture
+                debug_log(&format!(
+                    "full-page resize probe (want height {height_points}): {probe:?}"
+                ));
+                let capture = self
+                    .native_snapshot(&webview, snapshot_width_points, None, timeout)
+                    .await;
+                // Always restore the latest stored bounds/position (they may have
+                // changed while the capture ran) and the page's original scroll
+                // offset, even if the snapshot failed or timed out.
+                let restore_bounds = {
+                    let mut inner = lock_inner(&self.inner);
+                    inner.sync_suspended_tab = None;
+                    resolved_tab
+                        .as_deref()
+                        .and_then(|id| inner.tab_index(id).map(|_| inner.bounds))
+                        .unwrap_or(bounds)
+                };
+                let restored_size = webview.set_size(LogicalSize::new(
+                    f64::from(restore_bounds.w),
+                    f64::from(restore_bounds.h),
+                ));
+                let restored_position = webview.set_position(LogicalPosition::new(
+                    f64::from(restore_bounds.x),
+                    f64::from(restore_bounds.y),
+                ));
+                let _ = self
+                    .eval_json_in(
+                        tab_id,
+                        &scroll_restore_script(restore_scroll.0, restore_scroll.1),
+                    )
+                    .await;
+                // Re-apply the manager's own frame/visibility projection (also
+                // covers a tab switch or close that happened during the capture).
+                self.sync_webviews();
+                debug_log(&format!(
+                    "full-page capture height={height_points} restore_size_ok={} restore_pos_ok={}",
+                    restored_size.is_ok(),
+                    restored_position.is_ok()
+                ));
+                capture
+            }
         }
     }
 
@@ -3106,7 +3136,7 @@ impl BrowserManager {
     /// [`crate::browser_snapshot::stitch_full_page_tiles`] using the pure
     /// [`crate::browser_screenshot::plan_stitch`] seam plan.
     ///
-    /// A [`FullPageCaptureGuard`] suspends frame sync for the tab and restores
+    /// A `FullPageCaptureGuard` suspends frame sync for the tab and restores
     /// the latest stored bounds/position, the original scroll offset and
     /// `sync_webviews` on **every** exit path (success, error, timeout,
     /// cancellation). `capture` serializes overlapping screenshot calls.
@@ -3116,18 +3146,20 @@ impl BrowserManager {
         request: crate::browser_screenshot::TiledFullPageRequest,
         timeout: Duration,
     ) -> Result<crate::browser_snapshot::BrowserScreenshot, BrowserToolError> {
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             let _ = (tab_id, request, timeout);
             Err(BrowserToolError::Unavailable(
-                crate::browser_snapshot::MACOS_ONLY_MESSAGE.to_owned(),
+                crate::browser_snapshot::UNSUPPORTED_CAPTURE_MESSAGE.to_owned(),
             ))
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         {
+            #[cfg(target_os = "macos")]
+            use crate::browser_screenshot::format_css;
             use crate::browser_screenshot::{
-                format_css, FULL_PAGE_TOO_TALL_ERROR, MAX_FULL_PAGE_HEIGHT_CSS,
-                MAX_FULL_PAGE_HEIGHT_POINTS, MAX_FULL_PAGE_TILES,
+                FULL_PAGE_TOO_TALL_ERROR, MAX_FULL_PAGE_HEIGHT_CSS, MAX_FULL_PAGE_HEIGHT_POINTS,
+                MAX_FULL_PAGE_TILES,
             };
             let crate::browser_screenshot::TiledFullPageRequest {
                 tiles,
@@ -3162,99 +3194,112 @@ impl BrowserManager {
                     ));
                 }
             }
-            let (webview, bounds) = self.ready_screenshot_target(tab_id, timeout).await?;
-            let resolved_tab = self.tab_id_for(tab_id);
-            // Suspend frame sync before the first resize; the guard restores
-            // the view and clears the suspension on every exit path.
-            if let Some(id) = &resolved_tab {
-                lock_inner(&self.inner).sync_suspended_tab = Some(id.clone());
+            #[cfg(windows)]
+            {
+                let _ = (
+                    tiles,
+                    width_points,
+                    view_scale_y,
+                    snapshot_width_points,
+                    restore_scroll,
+                );
+                self.webview2_snapshot(tab_id, None, true, timeout).await
             }
-            let _restore = FullPageCaptureGuard {
-                manager: self,
-                inner: Arc::clone(&self.inner),
-                webview: webview.clone(),
-                resolved_tab,
-                fallback_bounds: bounds,
-                restore_scroll,
-            };
-            let deadline = tokio::time::Instant::now() + TILED_FULL_PAGE_TIMEOUT;
-            let mut captured = Vec::with_capacity(tiles.len());
-            let mut measured_view_heights: Vec<f64> = Vec::with_capacity(tiles.len());
-            let mut measured_tops: Vec<f64> = Vec::with_capacity(tiles.len());
-            for (index, tile) in tiles.iter().enumerate() {
-                let view_height_points = tile.view_height_css * view_scale_y;
-                if !view_height_points.is_finite()
-                    || view_height_points <= 0.0
-                    || view_height_points > MAX_FULL_PAGE_HEIGHT_POINTS + 0.5
-                {
-                    return Err(BrowserToolError::InvalidInput(
-                        FULL_PAGE_TOO_TALL_ERROR.to_owned(),
-                    ));
+            #[cfg(target_os = "macos")]
+            {
+                let (webview, bounds) = self.ready_screenshot_target(tab_id, timeout).await?;
+                let resolved_tab = self.tab_id_for(tab_id);
+                // Suspend frame sync before the first resize; the guard restores
+                // the view and clears the suspension on every exit path.
+                if let Some(id) = &resolved_tab {
+                    lock_inner(&self.inner).sync_suspended_tab = Some(id.clone());
                 }
-                webview
-                    .set_size(LogicalSize::new(width_points, view_height_points))
-                    .map_err(|error| {
-                        BrowserToolError::Unavailable(format!(
+                let _restore = FullPageCaptureGuard {
+                    manager: self,
+                    inner: Arc::clone(&self.inner),
+                    webview: webview.clone(),
+                    resolved_tab,
+                    fallback_bounds: bounds,
+                    restore_scroll,
+                };
+                let deadline = tokio::time::Instant::now() + TILED_FULL_PAGE_TIMEOUT;
+                let mut captured = Vec::with_capacity(tiles.len());
+                let mut measured_view_heights: Vec<f64> = Vec::with_capacity(tiles.len());
+                let mut measured_tops: Vec<f64> = Vec::with_capacity(tiles.len());
+                for (index, tile) in tiles.iter().enumerate() {
+                    let view_height_points = tile.view_height_css * view_scale_y;
+                    if !view_height_points.is_finite()
+                        || view_height_points <= 0.0
+                        || view_height_points > MAX_FULL_PAGE_HEIGHT_POINTS + 0.5
+                    {
+                        return Err(BrowserToolError::InvalidInput(
+                            FULL_PAGE_TOO_TALL_ERROR.to_owned(),
+                        ));
+                    }
+                    webview
+                        .set_size(LogicalSize::new(width_points, view_height_points))
+                        .map_err(|error| {
+                            BrowserToolError::Unavailable(format!(
                             "Could not resize the browser view for a full-page screenshot: {error}"
                         ))
-                    })?;
-                // Scroll to the tile's document offset and verify the page
-                // really is at the expected scroll position / viewport height
-                // before spending a snapshot on it.
-                let scroll_probe = self
-                    .tiled_probe(tab_id, &tile_scroll_script(tile.top_css), deadline)
-                    .await?;
-                let is_last = index + 1 == tiles.len();
-                verify_tile_probe(&scroll_probe, tile, index, is_last)
-                    .map_err(BrowserToolError::Unavailable)?;
-                let mut last_probe = scroll_probe;
-                tokio::time::sleep(FULL_PAGE_TILE_SETTLE).await;
-                // Lazy images that just entered this tile's viewport started
-                // loading on the scroll: wait briefly (bounded) for them.
-                for attempt in 0..FULL_PAGE_IMAGE_WAIT_POLLS {
-                    let probe = self
-                        .tiled_probe(tab_id, JS_TILE_SETTLE_PROBE, deadline)
+                        })?;
+                    // Scroll to the tile's document offset and verify the page
+                    // really is at the expected scroll position / viewport height
+                    // before spending a snapshot on it.
+                    let scroll_probe = self
+                        .tiled_probe(tab_id, &tile_scroll_script(tile.top_css), deadline)
                         .await?;
-                    verify_tile_probe(&probe, tile, index, is_last)
+                    let is_last = index + 1 == tiles.len();
+                    verify_tile_probe(&scroll_probe, tile, index, is_last)
                         .map_err(BrowserToolError::Unavailable)?;
-                    let pending = probe.get("pending").and_then(Value::as_u64).unwrap_or(0);
-                    last_probe = probe;
-                    if pending == 0 || attempt + 1 >= FULL_PAGE_IMAGE_WAIT_POLLS {
-                        break;
+                    let mut last_probe = scroll_probe;
+                    tokio::time::sleep(FULL_PAGE_TILE_SETTLE).await;
+                    // Lazy images that just entered this tile's viewport started
+                    // loading on the scroll: wait briefly (bounded) for them.
+                    for attempt in 0..FULL_PAGE_IMAGE_WAIT_POLLS {
+                        let probe = self
+                            .tiled_probe(tab_id, JS_TILE_SETTLE_PROBE, deadline)
+                            .await?;
+                        verify_tile_probe(&probe, tile, index, is_last)
+                            .map_err(BrowserToolError::Unavailable)?;
+                        let pending = probe.get("pending").and_then(Value::as_u64).unwrap_or(0);
+                        last_probe = probe;
+                        if pending == 0 || attempt + 1 >= FULL_PAGE_IMAGE_WAIT_POLLS {
+                            break;
+                        }
+                        if tokio::time::Instant::now() >= deadline {
+                            return Err(BrowserToolError::Timeout);
+                        }
+                        tokio::time::sleep(FULL_PAGE_IMAGE_WAIT_STEP).await;
                     }
-                    if tokio::time::Instant::now() >= deadline {
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
                         return Err(BrowserToolError::Timeout);
                     }
-                    tokio::time::sleep(FULL_PAGE_IMAGE_WAIT_STEP).await;
-                }
-                let now = tokio::time::Instant::now();
-                if now >= deadline {
-                    return Err(BrowserToolError::Timeout);
-                }
-                let shot = self
-                    .native_snapshot(
-                        &webview,
-                        snapshot_width_points,
-                        None,
-                        timeout.min(deadline.saturating_duration_since(now)),
-                    )
-                    .await?;
-                // Seam maths use the CSS viewport height that was actually
-                // rendered (sub-pixel visualViewport height when available):
-                // browser zoom rounds `innerHeight`, so the planned 3002 CSS
-                // px may be rendered as 3004 CSS px.
-                let measured_view_height =
-                    probe_view_height_css(&last_probe).unwrap_or(tile.view_height_css);
-                // The last tile may be clamped slightly below its planned top
-                // when browser zoom rounds the temporary viewport taller than
-                // the remaining CSS height; its real top is the measured
-                // scrollY and the stitcher uses it as the seam coordinate.
-                let measured_top = last_probe
-                    .get("sy")
-                    .and_then(Value::as_f64)
-                    .filter(|value| value.is_finite() && *value >= 0.0)
-                    .unwrap_or(tile.top_css);
-                debug_log(&format!(
+                    let shot = self
+                        .native_snapshot(
+                            &webview,
+                            snapshot_width_points,
+                            None,
+                            timeout.min(deadline.saturating_duration_since(now)),
+                        )
+                        .await?;
+                    // Seam maths use the CSS viewport height that was actually
+                    // rendered (sub-pixel visualViewport height when available):
+                    // browser zoom rounds `innerHeight`, so the planned 3002 CSS
+                    // px may be rendered as 3004 CSS px.
+                    let measured_view_height =
+                        probe_view_height_css(&last_probe).unwrap_or(tile.view_height_css);
+                    // The last tile may be clamped slightly below its planned top
+                    // when browser zoom rounds the temporary viewport taller than
+                    // the remaining CSS height; its real top is the measured
+                    // scrollY and the stitcher uses it as the seam coordinate.
+                    let measured_top = last_probe
+                        .get("sy")
+                        .and_then(Value::as_f64)
+                        .filter(|value| value.is_finite() && *value >= 0.0)
+                        .unwrap_or(tile.top_css);
+                    debug_log(&format!(
                     "full-page tile {}/{} top={} measured_top={} view_height={} measured_css_height={} captured={}x{} probe={last_probe}",
                     index + 1,
                     tiles.len(),
@@ -3265,28 +3310,28 @@ impl BrowserManager {
                     shot.width,
                     shot.height
                 ));
-                captured.push(shot);
-                measured_view_heights.push(measured_view_height);
-                measured_tops.push(measured_top);
-            }
-            // Stitch on the main thread (AppKit bitmap/PNG encoding). The
-            // actual tile sizes and measured CSS view heights are re-validated
-            // by `plan_stitch`; a mismatch is a clean error and the guard
-            // still restores the view.
-            let (sender, receiver) = tokio::sync::oneshot::channel::<
-                Result<crate::browser_snapshot::BrowserScreenshot, String>,
-            >();
-            let spans: Vec<crate::browser_screenshot::TileSpan> = tiles
-                .iter()
-                .zip(measured_tops.iter().zip(measured_view_heights.iter()))
-                .map(
-                    |(tile, (top, measured))| crate::browser_screenshot::TileSpan {
-                        top_css: if tile.top_css == 0.0 { 0.0 } else { *top },
-                        view_height_css: *measured,
-                    },
-                )
-                .collect();
-            webview
+                    captured.push(shot);
+                    measured_view_heights.push(measured_view_height);
+                    measured_tops.push(measured_top);
+                }
+                // Stitch on the main thread (AppKit bitmap/PNG encoding). The
+                // actual tile sizes and measured CSS view heights are re-validated
+                // by `plan_stitch`; a mismatch is a clean error and the guard
+                // still restores the view.
+                let (sender, receiver) = tokio::sync::oneshot::channel::<
+                    Result<crate::browser_snapshot::BrowserScreenshot, String>,
+                >();
+                let spans: Vec<crate::browser_screenshot::TileSpan> = tiles
+                    .iter()
+                    .zip(measured_tops.iter().zip(measured_view_heights.iter()))
+                    .map(
+                        |(tile, (top, measured))| crate::browser_screenshot::TileSpan {
+                            top_css: if tile.top_css == 0.0 { 0.0 } else { *top },
+                            view_height_css: *measured,
+                        },
+                    )
+                    .collect();
+                webview
                 .with_webview(move |_platform| {
                     let outcome =
                         crate::browser_snapshot::stitch_full_page_tiles(captured, &spans);
@@ -3297,22 +3342,24 @@ impl BrowserManager {
                         "Could not access the browser view to stitch the full-page screenshot: {error}"
                     ))
                 })?;
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                return Err(BrowserToolError::Timeout);
-            }
-            match tokio::time::timeout(remaining, receiver).await {
-                Ok(Ok(Ok(shot))) => Ok(shot),
-                Ok(Ok(Err(message))) => Err(BrowserToolError::Unavailable(message)),
-                Ok(Err(_)) => Err(BrowserToolError::Unavailable(
-                    "The full-page stitch was cancelled before it finished.".to_owned(),
-                )),
-                Err(_) => Err(BrowserToolError::Timeout),
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(BrowserToolError::Timeout);
+                }
+                match tokio::time::timeout(remaining, receiver).await {
+                    Ok(Ok(Ok(shot))) => Ok(shot),
+                    Ok(Ok(Err(message))) => Err(BrowserToolError::Unavailable(message)),
+                    Ok(Err(_)) => Err(BrowserToolError::Unavailable(
+                        "The full-page stitch was cancelled before it finished.".to_owned(),
+                    )),
+                    Err(_) => Err(BrowserToolError::Timeout),
+                }
             }
         }
     }
 
     /// T106 — run one tile probe script, bounded by the tiled-capture deadline.
+    #[cfg(target_os = "macos")]
     async fn tiled_probe(
         &self,
         tab_id: Option<&str>,
@@ -3333,14 +3380,18 @@ impl BrowserManager {
 /// T106 — how long a tile's temporary webview is allowed to lay out and paint
 /// after the resize + scroll before the snapshot (T80 used 120 ms for its
 /// single full-height resize; each tile is a fresh scroll position).
+#[cfg(target_os = "macos")]
 pub(crate) const FULL_PAGE_TILE_SETTLE: Duration = Duration::from_millis(150);
 /// T106 — extra wait step for images that are still loading inside a tile.
+#[cfg(target_os = "macos")]
 pub(crate) const FULL_PAGE_IMAGE_WAIT_STEP: Duration = Duration::from_millis(100);
 /// T106 — maximum number of settle probes per tile (150 ms + 5×100 ms max).
+#[cfg(target_os = "macos")]
 pub(crate) const FULL_PAGE_IMAGE_WAIT_POLLS: u32 = 5;
 /// T106 — overall budget for a tiled full-page capture (all tile snapshots +
 /// stitching). Each tile's snapshot is additionally capped by the caller's
 /// per-snapshot timeout (`SNAPSHOT_TIMEOUT`, 5 s).
+#[cfg(target_os = "macos")]
 pub(crate) const TILED_FULL_PAGE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// T106 — RAII guard for a tiled full-page capture. Owns the tab's frame from
@@ -3348,6 +3399,7 @@ pub(crate) const TILED_FULL_PAGE_TIMEOUT: Duration = Duration::from_secs(30);
 /// return, error, timeout or a dropped/cancelled future) it clears the
 /// sync suspension, restores the latest stored bounds/position, restores the
 /// original scroll offset and re-applies `sync_webviews`.
+#[cfg(target_os = "macos")]
 struct FullPageCaptureGuard<'a> {
     manager: &'a BrowserManager,
     inner: Arc<Mutex<BrowserInner>>,
@@ -3357,6 +3409,7 @@ struct FullPageCaptureGuard<'a> {
     restore_scroll: (f64, f64),
 }
 
+#[cfg(target_os = "macos")]
 impl Drop for FullPageCaptureGuard<'_> {
     fn drop(&mut self) {
         let restore_bounds = {
@@ -3390,10 +3443,12 @@ impl Drop for FullPageCaptureGuard<'_> {
 
 /// T80 — RAII guard that clears [`BrowserInner::sync_suspended_tab`] on every
 /// exit path of a full-page capture (error, timeout, cancellation or success).
+#[cfg(target_os = "macos")]
 struct SuspendTabSync {
     inner: Arc<Mutex<BrowserInner>>,
 }
 
+#[cfg(target_os = "macos")]
 impl Drop for SuspendTabSync {
     fn drop(&mut self) {
         if let Ok(mut inner) = self.inner.lock() {
@@ -3421,6 +3476,7 @@ pub(crate) fn scroll_restore_script(x: f64, y: f64) -> String {
 /// innerWidth/scrollHeight` (all numbers) and `pending` — how many images that
 /// intersect the new viewport are still loading (lazy images below the fold
 /// start loading when their tile is scrolled into view).
+#[cfg(any(target_os = "macos", test))]
 const TILE_SCROLL_SCRIPT: &str = r#"(() => {
   const top = __TOP__;
   try { window.scrollTo({ left: 0, top: top, behavior: "instant" }); } catch (_) { window.scrollTo(0, top); }
@@ -3447,6 +3503,7 @@ const TILE_SCROLL_SCRIPT: &str = r#"(() => {
 
 /// T106 — settle probe run after the initial tile settle and between image
 /// wait steps: same state shape as [`TILE_SCROLL_SCRIPT`] without scrolling.
+#[cfg(any(target_os = "macos", test))]
 const JS_TILE_SETTLE_PROBE: &str = r#"(() => {
   const d = document.documentElement || {};
   const b = document.body;
@@ -3470,6 +3527,7 @@ const JS_TILE_SETTLE_PROBE: &str = r#"(() => {
 })()"#;
 
 /// T106 — JS that scrolls to one tile's top offset.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn tile_scroll_script(top_css: f64) -> String {
     let top = if top_css.is_finite() {
         top_css.max(0.0)
@@ -3495,6 +3553,7 @@ pub(crate) fn tile_scroll_script(top_css: f64) -> String {
 /// mismatch means the layout changed mid-capture (scroll clamped, `vh`-driven
 /// height, window-clamped view) — fail cleanly instead of stitching misaligned
 /// bands. The guard restores the view.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn verify_tile_probe(
     probe: &Value,
     tile: &crate::browser_screenshot::TileSpan,
@@ -3549,6 +3608,7 @@ pub(crate) fn verify_tile_probe(
 /// back to `innerHeight`). Browser zoom makes the planned CSS height round to
 /// a different integer `innerHeight`; the stitcher must use the measured CSS
 /// height so `h_px / css_height` is the exact pixel scale.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn probe_view_height_css(probe: &Value) -> Option<f64> {
     for key in ["vvh", "ih"] {
         if let Some(value) = probe.get(key).and_then(Value::as_f64) {
@@ -4433,7 +4493,7 @@ mod tests {
         assert!(error.to_string().contains("Unknown browser tab"), "{error}");
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     #[tokio::test]
     async fn full_page_capture_rejects_an_unbounded_height_before_touching_the_view() {
         let manager = BrowserManager::detached();
@@ -4470,7 +4530,7 @@ mod tests {
             .screenshot_clip_in(None, clip, None, Duration::from_secs(5))
             .await
             .expect_err("no page clip");
-        if cfg!(target_os = "macos") {
+        if cfg!(any(windows, target_os = "macos")) {
             assert!(matches!(error, BrowserToolError::NoPage), "{error:?}");
         } else {
             assert!(error.to_string().contains("only available on macOS"));
@@ -4479,7 +4539,7 @@ mod tests {
             .screenshot_full_page_in(None, 500.0, None, (0.0, 0.0), Duration::from_secs(5))
             .await
             .expect_err("no page full");
-        if cfg!(target_os = "macos") {
+        if cfg!(any(windows, target_os = "macos")) {
             assert!(matches!(error, BrowserToolError::NoPage), "{error:?}");
         } else {
             assert!(error.to_string().contains("only available on macOS"));
@@ -4576,7 +4636,7 @@ mod tests {
         .is_err());
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     #[tokio::test]
     async fn tiled_full_page_capture_validates_tiles_before_touching_the_view() {
         use crate::browser_screenshot::{TileSpan, MAX_FULL_PAGE_TILES};

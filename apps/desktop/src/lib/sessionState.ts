@@ -5,9 +5,9 @@
 // `opencode.global.dat` / notification.manual-unread state): Pin/Archive hide
 // or order a thread; Mark unread is a local mark cleared when the thread is
 // viewed; Mute silences notifications and sounds and hides the unread dot;
-// Hide takes a thread out of Recent (search still offers Unhide). The SQLite
-// session schema is frozen, so these are a validated UI overlay persisted in
-// localStorage (`truongcode.sessions.v1`) and never read by the Rust host.
+// Hide takes a thread out of Recent (search still offers Unhide). The UI
+// overlay persists in localStorage (`truongcode.sessions.v1`). Native archive
+// overrides merge into this cache, leaving other presentation choices local.
 //
 // Storage is defensive: a missing/corrupt/partial value falls back per field,
 // only unique non-empty string ids are kept, lists are capped, older payloads

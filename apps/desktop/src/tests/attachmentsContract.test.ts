@@ -12,6 +12,8 @@ import { invoke } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
 import {
   pickImageFiles,
+  pickPdfFiles,
+  readPdfAttachment,
   readImageAttachment,
   sendPrompt,
   type ImageAttachmentInput,
@@ -119,4 +121,19 @@ describe('readImageAttachment / pickImageFiles', () => {
     await expect(pickImageFiles()).resolves.toEqual([]);
     expect(open).not.toHaveBeenCalled();
   });
+});
+
+it('opens a PDF-only native picker and sends validated files in order', async () => {
+  vi.mocked(open).mockResolvedValue(['/tmp/safe.pdf']);
+  expect(await pickPdfFiles()).toEqual(['/tmp/safe.pdf']);
+  expect(open).toHaveBeenCalledWith(expect.objectContaining({
+    multiple: true, directory: false, filters: [{ name: 'PDF documents', extensions: ['pdf'] }],
+  }));
+  const pdf = { media_type: 'application/pdf', name: 'safe.pdf', data: btoa('%PDF-1.4'), size: 8 };
+  vi.mocked(invoke).mockResolvedValueOnce(pdf);
+  expect(await readPdfAttachment('/tmp/safe.pdf')).toEqual(pdf);
+  expect(invoke).toHaveBeenCalledWith('read_pdf_attachment', { path: '/tmp/safe.pdf' });
+  const attachments = [{ media_type: pdf.media_type, name: pdf.name, data: pdf.data }, { media_type: 'image/png', data: PNG_B64 }];
+  await sendPrompt('', attachments);
+  expect(invoke).toHaveBeenLastCalledWith('send_prompt', { prompt: '', attachments });
 });

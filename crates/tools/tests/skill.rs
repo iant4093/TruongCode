@@ -728,3 +728,76 @@ fn available_skills_prompt_collapses_long_descriptions_and_escapes_markup() {
         "bodies are not included"
     );
 }
+
+#[tokio::test]
+async fn global_skill_pages_reconstruct_utf8_with_permission_on_each_page() {
+    let temp = TempDir::new().unwrap();
+    let (ctx, requester) = allow_context(&temp);
+    let outside = TempDir::new().unwrap();
+    let body = format!("{}{}finish", "line\n".repeat(500), "🦀".repeat(9000));
+    let mut info = skill(outside.path(), "large", "Guide", None, &body);
+    info.scope = SkillScope::Global;
+    let tool = SkillTool::new([info]);
+    let mut args = json!({"id":"large"});
+    let mut reconstructed = String::new();
+    for index in 1..=8 {
+        let out = tool.execute(args.clone(), &ctx).await.unwrap();
+        assert!(out.content.len() <= 32 * 1024 && out.content.lines().count() <= 200);
+        let part = out
+            .content
+            .split_once("# Skill: Guide\n\n")
+            .unwrap()
+            .1
+            .split_once("\n\nBase directory")
+            .unwrap()
+            .0;
+        reconstructed.push_str(part);
+        assert_eq!(requester.recorded().len(), index);
+        assert!(requester
+            .recorded()
+            .iter()
+            .all(|r| r.target == "skill:large"));
+        if !out.truncated {
+            assert!(out.metadata["next_cursor"].is_null());
+            break;
+        }
+        let token = out.metadata["next_cursor"].as_str().unwrap();
+        assert!(out.content.contains(token));
+        args["cursor"] = json!(token);
+    }
+    assert_eq!(reconstructed, body);
+}
+
+#[tokio::test]
+async fn skill_pages_reject_denied_stale_foreign_and_malformed_cursors() {
+    let temp = TempDir::new().unwrap();
+    let (ctx, _) = allow_context(&temp);
+    let mut info = skill(temp.path(), "guide", "Guide", None, &"long\n".repeat(220));
+    let tool = SkillTool::new([info.clone()]);
+    let page = tool.execute(json!({"id":"guide"}), &ctx).await.unwrap();
+    let args = json!({"id":"guide","cursor":page.metadata["next_cursor"]});
+    let mut denied = ctx.clone();
+    denied.permission_requester = StubPermissionRequester::deny();
+    assert!(matches!(
+        tool.execute(args.clone(), &denied).await,
+        Err(ToolError::PermissionDenied { .. })
+    ));
+    let mut foreign = ctx.clone();
+    foreign.session_id = Uuid::new_v4();
+    assert!(matches!(
+        tool.execute(args.clone(), &foreign).await,
+        Err(ToolError::InvalidInput(_))
+    ));
+    info.body.push_str("changed");
+    assert!(matches!(
+        SkillTool::new([info]).execute(args, &ctx).await,
+        Err(ToolError::InvalidInput(_))
+    ));
+    for token in ["", "../path", "0-abc", "18446744073709551616-x"] {
+        assert!(matches!(
+            tool.execute(json!({"id":"guide","cursor":token}), &ctx)
+                .await,
+            Err(ToolError::InvalidInput(_))
+        ));
+    }
+}

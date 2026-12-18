@@ -711,7 +711,7 @@ fn escape_html(text: &str) -> String {
 // URL validation
 // ---------------------------------------------------------------------------
 
-fn is_loopback_host(host: &str) -> bool {
+pub(super) fn is_loopback_host(host: &str) -> bool {
     let host = host.trim_matches(['[', ']']).to_ascii_lowercase();
     if host == "localhost" || host == "::1" {
         return true;

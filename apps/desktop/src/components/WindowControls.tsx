@@ -7,7 +7,8 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { isTauri } from '../lib/tauri';
 
 export const isWindowsPlatform = (): boolean =>
-  typeof navigator !== 'undefined' && /Win/.test(navigator.platform);
+  typeof navigator !== 'undefined' &&
+  (/^Win/i.test(navigator.platform) || /Windows NT/i.test(navigator.userAgent));
 
 type AppWindow = ReturnType<typeof getCurrentWindow>;
 const run = (fn: (w: AppWindow) => Promise<unknown>) => () => {
@@ -45,6 +46,23 @@ const Glyph: FC<{ kind: 'minimize' | 'maximize' | 'restore' | 'close' }> = ({ ki
 let sharedMaximized = false;
 const listeners = new Set<(m: boolean) => void>();
 let initialized = false;
+let stateRequest = 0;
+
+async function syncWindowState(): Promise<void> {
+  const request = ++stateRequest;
+  try {
+    const win = getCurrentWindow();
+    const [maximized, fullscreen] = await Promise.all([win.isMaximized(), win.isFullscreen()]);
+    // An earlier resize may resolve after the newest maximize/restore click.
+    if (request !== stateRequest) return;
+    sharedMaximized = maximized;
+    document.documentElement.classList.toggle('is-maximized', maximized);
+    document.documentElement.classList.toggle('is-fullscreen', fullscreen);
+    listeners.forEach((fn) => fn(maximized));
+  } catch {
+    // Keep the last known state when the window is closing.
+  }
+}
 
 /**
  * Keeps `html.is-maximized` and `html.is-fullscreen` in sync with native Tauri
@@ -54,27 +72,13 @@ let initialized = false;
 export function ensureWindowStateWatcher(): void {
   if (initialized || !isTauri()) return;
   initialized = true;
-  const sync = () => {
-    try {
-      const win = getCurrentWindow();
-      void Promise.all([
-        win.isMaximized().catch(() => false),
-        win.isFullscreen().catch(() => false),
-      ]).then(([m, fs]) => {
-        sharedMaximized = m;
-        document.documentElement.classList.toggle('is-maximized', m);
-        document.documentElement.classList.toggle('is-fullscreen', fs);
-        listeners.forEach((fn) => fn(m));
-      });
-    } catch {
-      // ignore
-    }
-  };
-  sync();
+  void syncWindowState();
   try {
-    void getCurrentWindow().onResized(sync).catch(() => {});
+    void getCurrentWindow().onResized(syncWindowState).catch(() => {
+      initialized = false;
+    });
   } catch {
-    // ignore
+    initialized = false;
   }
 }
 
@@ -84,6 +88,7 @@ export const WindowsCaptionButtons: FC = () => {
   useEffect(() => {
     if (!isTauri()) return;
     ensureWindowStateWatcher();
+    setMaximized(sharedMaximized);
     listeners.add(setMaximized);
     return () => {
       listeners.delete(setMaximized);
@@ -94,7 +99,8 @@ export const WindowsCaptionButtons: FC = () => {
       <button
         type="button"
         className="caption-button"
-        aria-label="Minimize"
+        aria-label="Minimize window"
+        title="Minimize"
         onClick={run((w) => w.minimize())}
       >
         <Glyph kind="minimize" />
@@ -102,12 +108,11 @@ export const WindowsCaptionButtons: FC = () => {
       <button
         type="button"
         className="caption-button"
-        aria-label={maximized ? 'Restore' : 'Maximize'}
+        aria-label={maximized ? 'Restore window' : 'Maximize window'}
+        title={maximized ? 'Restore Down' : 'Maximize'}
         onClick={run(async (w) => {
           await w.toggleMaximize();
-          const m = await w.isMaximized();
-          sharedMaximized = m;
-          setMaximized(m);
+          await syncWindowState();
         })}
       >
         <Glyph kind={maximized ? 'restore' : 'maximize'} />
@@ -115,7 +120,8 @@ export const WindowsCaptionButtons: FC = () => {
       <button
         type="button"
         className="caption-button caption-close"
-        aria-label="Close"
+        aria-label="Close window"
+        title="Close"
         onClick={run((w) => w.close())}
       >
         <Glyph kind="close" />

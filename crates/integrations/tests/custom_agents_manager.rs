@@ -38,6 +38,10 @@ impl Fixture {
     }
 
     fn write(&self, path: &Path, content: &str) {
+        assert!(
+            path.starts_with(self.dir.path()),
+            "fixture must stay in tempdir"
+        );
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).expect("create parent directory");
         }

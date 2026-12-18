@@ -93,7 +93,7 @@ impl RemoteBackend for AppRuntime {
             let snapshot = AppRuntime::snapshot(self).await?;
             let mut value = serde_json::to_value(snapshot)
                 .map_err(|error| format!("failed to encode state: {error}"))?;
-            // Image attachments stay on the desktop; the remote web client
+            // Binary attachments stay on the desktop; the remote web client
             // gets a short `[image: name]` placeholder instead of megabytes of
             // base64 on every polled state response (see the helper docs).
             redact_remote_image_parts(&mut value);
@@ -453,17 +453,9 @@ impl IntoResponse for ApiError {
 
 type ApiResult = Result<Json<Value>, ApiError>;
 
-/// Replace image parts in a serialized remote snapshot with short text
-/// placeholders.
-///
-/// The remote control server serializes the same `WorkspaceSnapshot` DTO as
-/// the desktop, including every message part. Image attachments can be several
-/// megabytes each (up to 16 MiB raw per message), and the remote web UI renders
-/// text/tool content only, so forwarding raw base64 would bloat every polled
-/// `/api/state` response and send image payloads to a paired phone that cannot
-/// display them. Images on the desktop are never touched; the remote view sees
-/// `[image: name]` / `[image]` in place of the bytes. Remote prompts stay
-/// text-only (the `/api/prompt` body has no attachment field).
+/// Keep binary attachments on the desktop. The paired remote UI renders
+/// text and tool output only, and polls this serialized snapshot regularly.
+/// Replace user media with labels and keep just the text of tool results.
 pub(crate) fn redact_remote_image_parts(snapshot: &mut Value) {
     let Some(messages) = snapshot.get_mut("messages").and_then(Value::as_array_mut) else {
         return;
@@ -473,18 +465,25 @@ pub(crate) fn redact_remote_image_parts(snapshot: &mut Value) {
             continue;
         };
         for part in parts.iter_mut() {
-            let is_image = part.get("type").and_then(Value::as_str) == Some("image");
-            if !is_image {
-                continue;
-            }
+            let kind = match part.get("type").and_then(Value::as_str) {
+                Some("image") => "image",
+                Some("document") => "PDF",
+                Some("tool_result") => {
+                    if let Some(fields) = part.as_object_mut() {
+                        fields.remove("images");
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
             let name = part
                 .get("name")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|name| !name.is_empty());
             let label = match name {
-                Some(name) => format!("[image: {name}]"),
-                None => "[image]".to_owned(),
+                Some(name) => format!("[{kind}: {name}]"),
+                None => format!("[{kind}]"),
             };
             *part = json!({"type": "text", "text": label});
         }
@@ -1501,11 +1500,17 @@ fn is_usable_lan_ipv4(ip: Ipv4Addr) -> bool {
 /// Apple Wireless Direct Link / AirDrop, bridges, VM/Docker/VPN adapters.
 fn is_excluded_interface(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
-    if lower.is_empty() {
+    // Windows still uses "Local Area Connection" for some physical NICs.
+    // Match only lo/lo0/... rather than every friendly name starting with lo.
+    if lower.is_empty()
+        || lower
+            .strip_prefix("lo")
+            .is_some_and(|tail| tail.bytes().all(|c| c.is_ascii_digit()))
+    {
         return true;
     }
     const PREFIXES: &[&str] = &[
-        "lo",
+        "local area connection*",
         "utun",
         "tun",
         "tap",
@@ -1544,6 +1549,8 @@ fn is_excluded_interface(name: &str) -> bool {
         "tailscale",
         "zerotier",
         "wireguard",
+        "wintun",
+        "wi-fi direct",
         "vpn",
         "loopback",
         "bluetooth",
@@ -1557,7 +1564,11 @@ fn is_excluded_interface(name: &str) -> bool {
 /// wireless (`wlan0`, `wlp…`, Wi-Fi), then other physical adapters.
 fn interface_priority(name: &str) -> u8 {
     let lower = name.trim().to_ascii_lowercase();
-    if lower.starts_with("en") || lower.starts_with("eth") || lower.contains("ethernet") {
+    if lower.starts_with("en")
+        || lower.starts_with("eth")
+        || lower.contains("ethernet")
+        || lower.starts_with("local area connection")
+    {
         0
     } else if lower.starts_with("wl")
         || lower.contains("wi-fi")
@@ -1570,6 +1581,7 @@ fn interface_priority(name: &str) -> u8 {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn push_iface(out: &mut Vec<InterfaceAddr>, name: String, active: bool, ips: Vec<Ipv4Addr>) {
     for ip in ips {
         out.push(InterfaceAddr {
@@ -1581,6 +1593,7 @@ fn push_iface(out: &mut Vec<InterfaceAddr>, name: String, active: bool, ips: Vec
 }
 
 /// Parse macOS/BSD `ifconfig -a` output (also a Linux `ifconfig` fallback).
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn parse_ifconfig(text: &str) -> Vec<InterfaceAddr> {
     let mut out = Vec::new();
     let mut current: Option<(String, bool, Option<bool>, Vec<Ipv4Addr>)> = None;
@@ -1658,6 +1671,7 @@ fn parse_ip_addr(text: &str) -> Vec<InterfaceAddr> {
 }
 
 /// Parse `route -n get default` output (macOS): the `interface:` line.
+#[cfg(any(target_os = "macos", test))]
 fn parse_route_default_interface(text: &str) -> Option<String> {
     text.lines()
         .find_map(|line| line.trim().strip_prefix("interface:"))
@@ -1721,7 +1735,27 @@ fn system_interface_addrs() -> Vec<InterfaceAddr> {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(windows)]
+fn system_interface_addrs() -> Vec<InterfaceAddr> {
+    // GetAdaptersAddresses exposes the friendly name, operational status
+    // and adapter type without parsing localized ipconfig output.
+    if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|adapter| {
+            let IpAddr::V4(ip) = adapter.ip() else {
+                return None;
+            };
+            Some(InterfaceAddr {
+                active: adapter.is_oper_up() && !adapter.is_p2p() && !adapter.is_loopback(),
+                name: adapter.name,
+                ip,
+            })
+        })
+        .collect()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn system_interface_addrs() -> Vec<InterfaceAddr> {
     Vec::new()
 }
@@ -1775,10 +1809,12 @@ fn pick_lan_ipv4(
             Some(name) if !is_excluded_interface(name) => return Some(ip),
             Some(_) => {}
             None => {
-                if addrs.is_empty()
-                    || addrs
-                        .iter()
-                        .any(|addr| addr.ip == ip && !is_excluded_interface(&addr.name))
+                // A source address alone cannot distinguish a private VPN
+                // route from a LAN. Require an active adapter when the OS
+                // doesn't supply a route name, including on Windows.
+                if addrs
+                    .iter()
+                    .any(|addr| addr.ip == ip && addr.active && !is_excluded_interface(&addr.name))
                 {
                     return Some(ip);
                 }
@@ -2345,3 +2381,56 @@ pub async fn remote_tailscale_refresh(
 #[cfg(test)]
 #[path = "remote_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod windows_lan_tests {
+    use super::*;
+
+    fn adapter(name: &str, ip: Ipv4Addr, active: bool) -> InterfaceAddr {
+        InterfaceAddr {
+            name: name.into(),
+            ip,
+            active,
+        }
+    }
+
+    #[test]
+    fn windows_route_requires_an_active_physical_adapter() {
+        let route = Ipv4Addr::new(10, 90, 0, 4);
+        let wired = Ipv4Addr::new(192, 168, 10, 2);
+        let wireless = Ipv4Addr::new(192, 168, 20, 3);
+        let mut addrs = vec![
+            adapter("Local Area Connection", wired, true),
+            adapter("Wi-Fi", wireless, true),
+            adapter("Ethernet 2", route, false),
+        ];
+        assert_eq!(pick_lan_ipv4(Some(route), None, &addrs), Some(wired));
+        assert_eq!(pick_lan_ipv4(Some(wired), None, &addrs), Some(wired));
+        addrs.push(adapter("Ethernet", route, true));
+        assert_eq!(pick_lan_ipv4(Some(route), None, &addrs), Some(route));
+        assert_eq!(pick_lan_ipv4(Some(wireless), None, &addrs), Some(wireless));
+    }
+
+    #[test]
+    fn windows_private_route_without_a_verified_adapter_is_not_advertised() {
+        let ip = Ipv4Addr::new(10, 1, 1, 1);
+        assert_eq!(pick_lan_ipv4(Some(ip), None, &[]), None);
+        for name in [
+            "vEthernet (WSL)",
+            "vEthernet (Default Switch)",
+            "Local Area Connection* 10",
+            "TAP-Windows Adapter V9",
+            "Microsoft Wi-Fi Direct Virtual Adapter",
+            "Wintun Userspace Tunnel",
+            "Corporate VPN",
+            "Loopback Pseudo-Interface 1",
+            "Tailscale",
+        ] {
+            assert_eq!(
+                pick_lan_ipv4(Some(ip), None, &[adapter(name, ip, true)]),
+                None,
+                "{name}"
+            );
+        }
+    }
+}

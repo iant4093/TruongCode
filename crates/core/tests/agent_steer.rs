@@ -1037,3 +1037,36 @@ async fn steer_accepted_before_the_first_step_is_injected_before_the_first_reque
         "steer is persisted before the first answer streams"
     );
 }
+
+#[tokio::test]
+async fn steering_interrupts_passive_shell_wait_and_keeps_the_tool_pair() {
+    let (tool, entered, _release) = gate_tool("bash_wait");
+    let h = harness(Options {
+        scripts: vec![
+            Script::chunks(tool_step("wait-1", "bash_wait", json!({"shell_id":"any"}))),
+            Script::chunks(text_step("new plan")),
+        ],
+        tools: vec![tool],
+        ..Options::new(Vec::new())
+    });
+    let handle = h.spawn_turn("wait");
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .unwrap();
+    let receipt = h.runner.steer("change direction").unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+    let requests = h.provider.requests();
+    assert_eq!(requests.len(), 2);
+    let messages = &requests[1].messages;
+    assert_tool_calls_paired(messages);
+    assert!(
+        matches!(&messages[2].parts[0],MessagePart::ToolResult{output,is_error:false,..} if output.contains("Wait interrupted"))
+    );
+    assert_eq!(messages[3].id, receipt.message_id);
+    assert_eq!(message_text(&messages[3]), "change direction");
+}

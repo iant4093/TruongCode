@@ -1,0 +1,165 @@
+//! Explicit user-supplied `run --file` paths. Only the sanitized basename
+//! enters history. Never interpret prompt text, URLs or stdin as file paths.
+
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+
+use opencode_core::agent::{DocumentAttachment, ImageAttachment, UserAttachment};
+use opencode_core::document::{
+    is_pdf_bytes, sanitize_document_name, MAX_DOCUMENT_BYTES, MAX_MESSAGE_ATTACHMENTS,
+    MAX_MESSAGE_IMAGES, MAX_MESSAGE_IMAGE_BYTES, MAX_MESSAGE_TOTAL_ATTACHMENT_BYTES,
+    MAX_MESSAGE_TOTAL_IMAGE_BYTES, PDF_MEDIA_TYPE,
+};
+use opencode_core::image::{encode_base64, image_mime_for_bytes, sanitize_image_name};
+
+use super::CliError;
+
+pub(super) fn load(paths: &[PathBuf]) -> Result<Vec<UserAttachment>, CliError> {
+    if paths.len() > MAX_MESSAGE_ATTACHMENTS {
+        return Err(too_many());
+    }
+    let mut staged = PendingFiles::default();
+    for path in paths {
+        staged.append(path)?;
+    }
+    Ok(staged.take())
+}
+
+/// Own the validated snapshot of each explicitly selected local file. Paths
+/// are discarded at staging time. No send or removal reopens the other files.
+#[derive(Default)]
+pub(crate) struct PendingFiles(Vec<(UserAttachment, usize)>);
+
+impl std::fmt::Debug for PendingFiles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingFiles")
+            .field("count", &self.0.len())
+            .finish()
+    }
+}
+
+impl PendingFiles {
+    pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = &UserAttachment> {
+        self.0.iter().map(|(file, _)| file)
+    }
+
+    pub(crate) fn remove(&mut self, index: usize) -> bool {
+        if index >= self.0.len() {
+            return false;
+        }
+        self.0.remove(index);
+        true
+    }
+
+    pub(crate) fn take(&mut self) -> Vec<UserAttachment> {
+        self.0.drain(..).map(|(file, _)| file).collect()
+    }
+
+    pub(crate) fn append(&mut self, path: &Path) -> Result<(), CliError> {
+        if self.0.len() >= MAX_MESSAGE_ATTACHMENTS {
+            return Err(too_many());
+        }
+        let mut remaining = MAX_MESSAGE_TOTAL_ATTACHMENT_BYTES;
+        let mut image_remaining = MAX_MESSAGE_TOTAL_IMAGE_BYTES;
+        let mut images = 0;
+        for (file, size) in &self.0 {
+            remaining -= size;
+            if matches!(file, UserAttachment::Image(_)) {
+                image_remaining -= size;
+                images += 1;
+            }
+        }
+        let invalid =
+            |message: &str| CliError::Message(format!("cannot attach {path:?}: {message}"));
+        let extension = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        let mime = match extension.to_ascii_lowercase().as_str() {
+            "pdf" => PDF_MEDIA_TYPE,
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "webp" => "image/webp",
+            "gif" => "image/gif",
+            _ => return Err(invalid("expected a PNG, JPEG, WebP, GIF or PDF file")),
+        };
+        let limit = if mime == PDF_MEDIA_TYPE {
+            MAX_DOCUMENT_BYTES
+        } else {
+            images += 1;
+            if images > MAX_MESSAGE_IMAGES {
+                return Err(invalid(&format!(
+                    "attach at most {MAX_MESSAGE_IMAGES} images per message"
+                )));
+            }
+            MAX_MESSAGE_IMAGE_BYTES.min(image_remaining)
+        };
+        let bytes = read_bounded(path, limit.min(remaining))
+            .map_err(|error| invalid(&error.to_string()))?;
+        let name = path.file_name().and_then(|s| s.to_str());
+        let attachment = if mime == PDF_MEDIA_TYPE {
+            if !is_pdf_bytes(&bytes) {
+                return Err(invalid("missing a valid PDF header"));
+            }
+            UserAttachment::Document(DocumentAttachment {
+                media_type: mime.to_owned(),
+                data: encode_base64(&bytes),
+                name: Some(sanitize_document_name(name)),
+            })
+        } else {
+            if image_mime_for_bytes(&bytes) != Some(mime) {
+                return Err(invalid("image data does not match the file extension"));
+            }
+            UserAttachment::Image(ImageAttachment {
+                media_type: mime.to_owned(),
+                data: encode_base64(&bytes),
+                name: sanitize_image_name(name),
+            })
+        };
+        self.0.push((attachment, bytes.len()));
+        Ok(())
+    }
+}
+
+fn too_many() -> CliError {
+    CliError::Message(format!(
+        "attach at most {MAX_MESSAGE_ATTACHMENTS} files per message"
+    ))
+}
+
+pub(super) fn read_bounded(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    // Check before opening to avoid blocking on a FIFO, then check the
+    // opened file as well. Reject symlinks at the selected filename.
+    let selected = fs::symlink_metadata(path)?;
+    if !selected.is_file() {
+        return Err(io::Error::other("expected a regular file"));
+    }
+    let file = File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::other("expected a regular file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (selected.dev(), selected.ino()) != (metadata.dev(), metadata.ino()) {
+            return Err(io::Error::other("selected file changed while opening"));
+        }
+    }
+    let too_large = || io::Error::other(format!("file too large (up to {limit} bytes available)"));
+    if metadata.len() > limit as u64 {
+        return Err(too_large());
+    }
+    // Enforce the remaining per-file and per-message budget even if the
+    // file grows after stat. The extra byte distinguishes overflow from EOF.
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(too_large());
+    }
+    if bytes.is_empty() {
+        return Err(io::Error::other("file is empty"));
+    }
+    Ok(bytes)
+}

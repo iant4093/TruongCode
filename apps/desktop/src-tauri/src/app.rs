@@ -45,7 +45,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use opencode_core::agent::{AgentRunner, ImageAttachment};
+use opencode_core::agent::{AgentRunner, UserAttachment};
 use opencode_core::background_shells::{
     BackgroundCompletionEvent, BackgroundShells, BACKGROUND_RESUME_DEBOUNCE,
 };
@@ -61,14 +61,14 @@ use opencode_core::permission::{
 use opencode_core::provider::ReasoningEffort;
 use opencode_core::{normalize_path, FileTracker, SnapshotManager};
 use opencode_integrations::config::{
-    catalog_for, delete_custom_agent as delete_custom_agent_file,
+    apply_websearch_provider, catalog_for, delete_custom_agent as delete_custom_agent_file,
     delete_custom_skill as delete_custom_skill_file, load_config, load_custom_agent_manager,
     load_custom_agents, load_custom_commands, load_custom_skill_manager, load_model_catalog,
-    load_opencode_mcp_import, save_custom_agent as save_custom_agent_file,
+    load_opencode_mcp_import, read_websearch_provider, save_custom_agent as save_custom_agent_file,
     save_custom_command as save_custom_command_file, save_custom_skill as save_custom_skill_file,
     validate_command_agent, validate_command_model, ConfigError, ConfigPaths, ConfigScope,
     CustomAgentDefinition, CustomAgentInput, CustomAgentToolPolicy, CustomCommandInput,
-    CustomSkillInput,
+    CustomSkillInput, WebsearchProviderSetting,
 };
 use opencode_integrations::env_secrets::{
     EnvSecretScope, EnvSecretStore, MAX_ENV_SECRETS_PER_SCOPE,
@@ -83,7 +83,9 @@ use opencode_storage::repository::{NewSession, SessionRecord, SqliteRepository};
 use opencode_storage::review::{ReviewSource, SessionReview};
 use opencode_storage::snapshots::GitSnapshotManager;
 use opencode_tui::runtime::{
-    canonicalize_workspace, config_paths, Runtime, RuntimeError, RuntimeOptions,
+    canonicalize_workspace, config_paths, test_websearch as run_websearch_test, Runtime,
+    RuntimeError, RuntimeOptions, WebsearchPreference, WEBSEARCH_EXA_API_KEY_ENV,
+    WEBSEARCH_TAVILY_API_KEY_ENV,
 };
 use opencode_tui::tui::completions::{collect_commands, list_workspace_files, MAX_WORKSPACE_FILES};
 use opencode_tui::tui::{redo_last_snapshot, undo_last_snapshot, UndoError};
@@ -103,7 +105,8 @@ use crate::dto::{
     McpImportApplyResult, McpImportPreview, McpPromptMessageDto, McpPromptResultDto, MessageDto,
     ModelDto, MoveTargetGroup, MoveTargetKind, MoveTargetLocation, MoveTargets, ProjectDto,
     ReasoningVariantDto, ReviewPatchExport, SendPromptResult, SessionDetail, SessionDto,
-    SessionExport, SettingsOverview, SteerPromptResult, UndoResult, WorkspaceSnapshot,
+    SessionExport, SettingsOverview, SteerPromptResult, UndoResult, WebsearchTestHitDto,
+    WebsearchTestResultDto, WorkspaceSnapshot,
 };
 use crate::export_file::write_session_export_file;
 use crate::mcp_auth::{McpAuthChangedEvent, McpAuthEventSink};
@@ -145,7 +148,8 @@ use crate::worktrees::{WorktreeCreateResult, WorktreeList, WorktreeSettings};
 /// Environment variable that overrides the workspace opened at startup.
 ///
 /// When unset the startup workspace is the process current directory (unless
-/// it is a filesystem root, in which case the user's home directory is used).
+/// it is a filesystem root or a Windows shortcut's system or installation
+/// directory, in which case the user's home directory is used).
 /// A workspace can always be changed later with the `open_workspace` command.
 pub const WORKSPACE_ENV_VAR: &str = "TRUONGCODE_WORKSPACE";
 
@@ -499,6 +503,7 @@ const TURN_RETIRE_GRACE: std::time::Duration = std::time::Duration::from_millis(
 /// by session id.
 struct RunningTurn {
     session_id: Uuid,
+    command_parent: Option<Uuid>,
     runner: Arc<AgentRunner>,
     runtime: Arc<Runtime>,
     bridge: Option<BridgeHandle>,
@@ -529,9 +534,11 @@ fn apply_display(
     agent: &str,
 ) -> Result<SessionDetail, String> {
     let mode = session.mode;
-    let runner = build_runner(runtime, &session, agent, mode);
+    state.runner = session
+        .parent_id
+        .is_none()
+        .then(|| Arc::new(build_runner(runtime, &session, agent, mode)));
     state.session = Some(session.clone());
-    state.runner = Some(Arc::new(runner));
     state.mode = mode;
     state.agent = agent.to_owned();
     state.sync_running_summary();
@@ -655,7 +662,34 @@ fn overview_with_custom_agents(runtime: &Runtime, raw: &toml::Table) -> Settings
     attach_custom_commands(runtime, &mut overview);
     attach_custom_skills(runtime, &mut overview);
     attach_mcp_capabilities(&runtime.mcp, &mut overview);
+    attach_websearch_key_status(runtime, &mut overview);
     overview
+}
+
+/// T116: presence-only key status for the two optional websearch keys.
+///
+/// Mirrors the tool's key precedence: a T107 env-secret store value for the
+/// active workspace (project overrides global) wins; when the store has no
+/// entry for the name, the process environment fills in. Blank values are
+/// treated as absent (keyless), exactly as the tool does. Only booleans cross
+/// IPC — values, lengths and sources are never exposed.
+fn websearch_key_presence(name: &str, store_values: &BTreeMap<String, String>) -> bool {
+    match store_values.get(name) {
+        Some(value) => !value.trim().is_empty(),
+        None => std::env::var(name)
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false),
+    }
+}
+
+/// T116: attach `tavily_key_set` / `exa_key_set` (presence only) to the
+/// Settings overview. Store and process env are read fresh so a key saved in
+/// Settings → Secrets or the CLI is reflected on the next overview refresh.
+fn attach_websearch_key_status(runtime: &Runtime, overview: &mut SettingsOverview) {
+    let store = EnvSecretStore::from_paths(&runtime.loaded.paths);
+    let store_values = store.resolve(&runtime.workspace_root).unwrap_or_default();
+    overview.tavily_key_set = websearch_key_presence(WEBSEARCH_TAVILY_API_KEY_ENV, &store_values);
+    overview.exa_key_set = websearch_key_presence(WEBSEARCH_EXA_API_KEY_ENV, &store_values);
 }
 
 /// T82: attach the live custom-agent rows (project + global, read from disk so
@@ -982,11 +1016,24 @@ fn normalize_agent(runtime: &Runtime, agent: &str) -> String {
     }
 }
 
+const WORKER_TRANSCRIPT: &str =
+    "This worker transcript is view-only. Continue in the parent chat or start a new chat.";
+
+fn require_primary(session: Option<&SessionRecord>) -> Result<(), String> {
+    if session.is_some_and(|row| row.parent_id.is_some()) {
+        Err(WORKER_TRANSCRIPT.to_owned())
+    } else {
+        Ok(())
+    }
+}
+
 /// T65: load the persisted primary agent for `session` and fall back to Build
 /// when the definition was removed (clearing the stale row with a warning).
 fn persisted_agent(runtime: &Runtime, session: &SessionRecord) -> String {
     match runtime.repository.get_session_agent(session.id) {
         Ok(Some(agent_id)) if runtime.custom_primary_agent(&agent_id).is_some() => agent_id,
+        // Inspecting a worker must not normalize or erase its agent sidecar.
+        Ok(Some(_)) if session.parent_id.is_some() => DEFAULT_AGENT_ID.to_owned(),
         Ok(Some(stale)) => {
             tracing::warn!(
                 session = %session.id,
@@ -1181,12 +1228,14 @@ fn persist_subtask_result(repository: &SqliteRepository, record: SubtaskResultRe
         "session_id": child_id.to_string(),
         "prompt": prompt,
     });
-    let call = Message::new(
+    let mut call = Message::new(
         parent_id,
         Role::Assistant,
         vec![MessagePart::tool_call(call_id, "subtask", arguments)],
         now,
     );
+    // Match the parent delegation ID used by WorkerSnapshots.
+    call.id = child_id;
     let result = Message::new(
         parent_id,
         Role::Tool,
@@ -1251,11 +1300,11 @@ fn build_turn_runner(
     mode: AgentMode,
     force_runtime_model: bool,
 ) -> AgentRunner {
-    let runner = runtime.runner_for_agent_with_model(session, Some(agent), force_runtime_model);
-    if runner.mode() != mode {
-        runner.set_mode(mode);
-    }
-    runner
+    // A command can temporarily narrow the active mode. Initializing the
+    // runner in that mode avoids persisting a per-invocation override.
+    let mut effective = session.clone();
+    effective.mode = mode;
+    runtime.runner_for_agent_with_model(&effective, Some(agent), force_runtime_model)
 }
 
 /// T65: user-facing warnings for custom agent `model` overrides that could not
@@ -1695,18 +1744,20 @@ impl AppRuntime {
             .await
     }
 
-    /// Start a turn for `prompt` with optional image attachments.
+    /// Start a turn for `prompt` with optional image and PDF attachments.
     ///
     /// `attachments` are re-validated here (never trusting the WebView):
     /// allowed MIME types, strict base64, per-image and total size caps,
     /// signature/MIME agreement and the display-name sanitizer all live in
     /// [`crate::attachments`]. An empty prompt is accepted only when at least
-    /// one valid image is present; a text-only call with an empty prompt keeps
+    /// one valid attachment is present; a text-only call with an empty prompt keeps
     /// the existing `prompt cannot be empty` error.
     ///
     /// T63: takes the parsed `Vec<AttachmentInput>` by value and validates it
     /// with [`crate::attachments::validate_attachments_owned`], so the base64
-    /// payloads are moved (not cloned) into the runner's `ImageAttachment`s.
+    /// payloads are moved (not cloned) into the runner's attachment parts.
+    /// T115: the same list may mix images and PDF documents; order is preserved
+    /// in the persisted user message and on the provider wire.
     ///
     /// T70: starts a turn for the **displayed** session regardless of turns
     /// running in other sessions. The turn gets its own runtime + bridge (built
@@ -1732,13 +1783,13 @@ impl AppRuntime {
         attachments: Vec<AttachmentInput>,
         overrides: Option<CommandOverridesDto>,
     ) -> Result<SendPromptResult, String> {
-        let images: Vec<ImageAttachment> = validate_attachments_owned(attachments)?;
+        let attachments: Vec<UserAttachment> = validate_attachments_owned(attachments)?;
         // T90: `prompt = None` is an automatic background-resume turn: no user
         // prompt is persisted; it only delivers pending shell completion
         // notices. Public send paths always pass `Some`.
         let resume = prompt.is_none();
         if let Some(prompt) = prompt {
-            if prompt.trim().is_empty() && images.is_empty() {
+            if prompt.trim().is_empty() && attachments.is_empty() {
                 return Err("prompt cannot be empty".to_owned());
             }
         }
@@ -1815,6 +1866,9 @@ impl AppRuntime {
                 ),
                 None => state.session.clone(),
             };
+            // Covers displayed sends, explicit session queue drains, custom
+            // commands, attachment-only prompts and shell auto-resume.
+            require_primary(existing.as_ref())?;
             if let Some(session) = &existing {
                 if state.running.contains_key(&session.id)
                     || state.pending_turns.contains(&session.id)
@@ -2013,18 +2067,21 @@ impl AppRuntime {
         // model and mode are never changed and no main assistant turn runs.
         if plan.command.subtask {
             let child_role = agent.clone();
-            let (child_model_id, child_mode) =
-                match turn_runtime.command_subtask_target(&child_role, force_runtime_model) {
-                    Ok(target) => target,
-                    Err(error) => {
-                        if created_new {
-                            let _ = turn_runtime.repository.delete_session(session.id);
-                        }
-                        release_reservation(&self.inner, reserved_id, pending_new).await;
-                        retire_runtime(Some(turn_bridge), Some(turn_runtime)).await;
-                        return Err(error);
+            let (child_model_id, child_mode) = match turn_runtime
+                .command_subtask_target(&child_role, force_runtime_model)
+                .and_then(|target| {
+                    turn_runtime.check_command_subtask(session.id, plan.mode, target)
+                }) {
+                Ok(target) => target,
+                Err(error) => {
+                    if created_new {
+                        let _ = turn_runtime.repository.delete_session(session.id);
                     }
-                };
+                    release_reservation(&self.inner, reserved_id, pending_new).await;
+                    retire_runtime(Some(turn_bridge), Some(turn_runtime)).await;
+                    return Err(error);
+                }
+            };
             let title = plan
                 .command
                 .title
@@ -2080,7 +2137,12 @@ impl AppRuntime {
             if pending_new {
                 state.pending_new_session = false;
             }
-            if state.retired || state.transitioning || state.display_switching {
+            // A mode switch can race runtime construction. Never override
+            // the new selection or start a worker under stale permissions.
+            let parent_visible = state.session.as_ref().map(|row| row.id) == Some(session.id)
+                || (created_new && state.session.is_none());
+            let mode_changed = parent_visible && state.mode != plan.mode;
+            if state.retired || state.transitioning || state.display_switching || mode_changed {
                 state.sync_running_summary();
                 drop(state);
                 let _ = turn_runtime.repository.delete_session(child_session.id);
@@ -2088,6 +2150,12 @@ impl AppRuntime {
                     let _ = turn_runtime.repository.delete_session(session.id);
                 }
                 retire_runtime(Some(turn_bridge), Some(turn_runtime)).await;
+                if mode_changed {
+                    return Err(
+                        "The session mode changed. Retry the subtask in the current mode."
+                            .to_owned(),
+                    );
+                }
                 return Err("the workspace is being updated; try again in a moment".to_owned());
             }
             let display_runtime = match &state.runtime {
@@ -2153,6 +2221,7 @@ impl AppRuntime {
                 child_session.id,
                 RunningTurn {
                     session_id: child_session.id,
+                    command_parent: Some(session.id),
                     runner: Arc::clone(&child_runner),
                     runtime: Arc::clone(&turn_runtime),
                     bridge: Some(turn_bridge),
@@ -2169,7 +2238,7 @@ impl AppRuntime {
             let record_model = child_model_id.clone();
             let handle = tokio::spawn(async move {
                 let outcome = task_runner
-                    .run_turn_with_images(&record_prompt, images)
+                    .run_turn_with_attachments(&record_prompt, attachments)
                     .await;
                 let (output, is_error) = match outcome {
                     Ok(outcome) => match outcome.reason {
@@ -2193,6 +2262,9 @@ impl AppRuntime {
                     },
                     Err(error) => (format!("The subtask failed: {error}"), true),
                 };
+                BackgroundShells::global()
+                    .shutdown_session(child_id, Duration::from_secs(2))
+                    .await;
                 let call_id = format!("subtask-{child_id}");
                 persist_subtask_result(
                     &repository,
@@ -2297,6 +2369,7 @@ impl AppRuntime {
             session.id,
             RunningTurn {
                 session_id: session.id,
+                command_parent: None,
                 runner: Arc::clone(&runner),
                 runtime: Arc::clone(&turn_runtime),
                 bridge: Some(turn_bridge),
@@ -2313,7 +2386,11 @@ impl AppRuntime {
         let handle = tokio::spawn(async move {
             // The runner emits `Error`/`TurnFinished` itself on every path.
             let result = match turn_prompt {
-                Some(prompt) => turn_runner.run_turn_with_images(&prompt, images).await,
+                Some(prompt) => {
+                    turn_runner
+                        .run_turn_with_attachments(&prompt, attachments)
+                        .await
+                }
                 None => turn_runner.run_background_resume_turn().await,
             };
             if let Err(error) = result {
@@ -2345,6 +2422,7 @@ impl AppRuntime {
         if state.transitioning {
             return Err("the workspace is being updated; try again in a moment".to_owned());
         }
+        require_primary(state.session.as_ref())?;
         let displayed = state.session.as_ref().map(|session| session.id);
         let turn = displayed.and_then(|id| state.running.get(&id));
         let Some(turn) = turn else {
@@ -2467,6 +2545,9 @@ impl AppRuntime {
         let Some(turn) = state.running.get(&id) else {
             return Err("No turn is running in this session.".to_owned());
         };
+        if turn.command_parent.is_some() {
+            return Err(WORKER_TRANSCRIPT.to_owned());
+        }
         let receipt = turn
             .runner
             .steer(prompt)
@@ -2550,9 +2631,20 @@ impl AppRuntime {
             Some(runtime) => Arc::clone(runtime),
             None => return Err(state.unavailable_error()),
         };
+        require_primary(state.session.as_ref())?;
         state.mode = mode;
         if let Some(session) = state.session.as_mut() {
             session.mode = mode;
+        }
+        if mode.is_read_only() {
+            if let Some(parent) = state.session.as_ref() {
+                for turn in state.running.values() {
+                    if turn.command_parent == Some(parent.id) && !turn.runner.mode().is_read_only()
+                    {
+                        turn.runner.cancel();
+                    }
+                }
+            }
         }
         // T70: when the displayed session owns a concurrent turn, the mode
         // change must reach that turn's runner too (its own runtime has its
@@ -2581,6 +2673,30 @@ impl AppRuntime {
     pub async fn list_sessions(&self) -> Result<Vec<SessionDto>, String> {
         let runtime = self.require_runtime().await?;
         workspace_sessions(&runtime)
+    }
+
+    /// Explicit archive choices shared with other local clients. Home and
+    /// Search span workspaces, so this returns overrides for all parent chats.
+    pub async fn get_session_archives(&self) -> Result<BTreeMap<Uuid, bool>, String> {
+        self.require_runtime()
+            .await?
+            .repository
+            .session_archives()
+            .map_err(|error| format!("failed to read session archive choices: {error}"))
+    }
+
+    /// Persist a decision without switching projects or interrupting a turn.
+    pub async fn set_session_archived(
+        &self,
+        session_id: &str,
+        archived: bool,
+    ) -> Result<(), String> {
+        let id = parse_session_id(session_id)?;
+        self.require_runtime()
+            .await?
+            .repository
+            .set_session_archived(id, archived)
+            .map_err(|error| format!("failed to save session archive choice: {error}"))
     }
 
     /// Recent projects for the project switcher.
@@ -2618,8 +2734,8 @@ impl AppRuntime {
     /// Candidates use the same project set as `home_overview` (active
     /// workspace plus existing workspace directories from session history), so
     /// every row returned can be opened with `open_session_anywhere`. Subagent
-    /// child sessions are excluded; archived sessions are included (archive
-    /// state is a frontend overlay). Ranking, matching, snippets and the scan
+    /// child sessions are excluded. The frontend filters archive overrides
+    /// from these results. Ranking, matching, snippets and the scan
     /// budgets live in [`crate::session_search`]. Queries shorter than two
     /// characters return no hits; `limit` defaults to 50 and clamps to 100.
     pub async fn search_sessions(
@@ -2757,7 +2873,7 @@ impl AppRuntime {
 
     /// T71: ids of abandoned empty sessions that are safe to hide/prune.
     ///
-    /// Candidates are top-level sessions with no child sessions, a default
+    /// Candidates are unarchived top-level sessions with no children, a default
     /// title (empty host title or the literal `Untitled`) and **zero persisted
     /// messages**. Anything with content, a rename, a child, or a non-default
     /// title is never reported. The WebView additionally exempts the active,
@@ -2766,7 +2882,7 @@ impl AppRuntime {
         let runtime = self.require_runtime().await?;
         Ok(empty_session_candidates(&runtime)?
             .into_iter()
-            .map(|id| id.to_string())
+            .map(|(id, _)| id.to_string())
             .collect())
     }
 
@@ -2814,11 +2930,11 @@ impl AppRuntime {
         };
         let candidates = empty_session_candidates(&runtime)?;
         let mut removed = Vec::new();
-        for id in candidates {
+        for (id, title) in candidates {
             if protected.contains(&id) {
                 continue;
             }
-            match runtime.repository.delete_session(id) {
+            match runtime.repository.prune_empty_session(id, &title) {
                 Ok(true) => removed.push(id.to_string()),
                 Ok(false) => {}
                 Err(error) => {
@@ -3345,6 +3461,34 @@ impl AppRuntime {
             .map_err(|error| format!("failed to serialize session export: {error}"))
     }
 
+    /// Structural diagnostics only. Bind the request to a specific menu row
+    /// and workspace so a change of active thread cannot redirect the copy.
+    pub async fn export_sanitized_session_json(&self, session_id: &str) -> Result<String, String> {
+        const UNAVAILABLE: &str = "Choose a session in the current workspace.";
+        const FAILED: &str = "Could not create a sanitized session summary.";
+        let id = Uuid::parse_str(session_id).map_err(|_| UNAVAILABLE.to_owned())?;
+        let runtime = self
+            .require_runtime()
+            .await
+            .map_err(|_| UNAVAILABLE.to_owned())?;
+        tokio::task::spawn_blocking(move || {
+            let session = runtime
+                .repository
+                .get_session(id)
+                .map_err(|_| FAILED.to_owned())?
+                .filter(|session| session.workspace_path == runtime.workspace_key)
+                .ok_or_else(|| UNAVAILABLE.to_owned())?;
+            opencode_tui::cli::transfer::export_sanitized_session_json(
+                &runtime.repository,
+                &session,
+            )
+            .map(|(summary, _)| summary)
+            .map_err(|_| FAILED.to_owned())
+        })
+        .await
+        .map_err(|_| FAILED.to_owned())?
+    }
+
     /// Write a session export payload to a user-selected file path (T20).
     ///
     /// The frontend passes the JSON string returned by
@@ -3465,20 +3609,24 @@ impl AppRuntime {
         self.begin_transition().await?;
         let result: Result<(), String> = async {
             let runtime = self.require_runtime().await?;
-            let source = match explicit {
-                Some(id) => runtime
-                    .repository
-                    .get_session(id)
-                    .map_err(|error| format!("failed to load session `{id}`: {error}"))?
-                    .ok_or_else(|| format!("session `{id}` was not found"))?,
-                None => {
-                    let state = self.inner.lock().await;
-                    state
-                        .session
-                        .clone()
-                        .ok_or_else(|| "There is no active session to fork.".to_owned())?
-                }
+            let id = match explicit {
+                Some(id) => id,
+                None => self
+                    .inner
+                    .lock()
+                    .await
+                    .session
+                    .as_ref()
+                    .map(|session| session.id)
+                    .ok_or_else(|| "There is no active session to fork.".to_owned())?,
             };
+            // The display may predate the latest turn, rename or workspace
+            // move. Select the source again and verify it in the transaction.
+            let source = runtime
+                .repository
+                .get_session(id)
+                .map_err(|error| format!("failed to load session `{id}`: {error}"))?
+                .ok_or_else(|| format!("session `{id}` was not found"))?;
             if source.workspace_path != runtime.workspace_key {
                 return Err(format!(
                     "session `{}` belongs to a different workspace (`{}`)",
@@ -3493,62 +3641,26 @@ impl AppRuntime {
             if self.inner.lock().await.session_turn_busy(source.id) {
                 return Err("Turn is running in this session. Stop it first, then fork.".to_owned());
             }
-            let messages = runtime
+            // Read the raw sidecar without clearing a stale selection on the
+            // source. Only a currently available primary agent is inherited.
+            let stored = runtime
                 .repository
-                .load_messages(source.id)
-                .map_err(|error| {
-                    format!(
-                        "failed to load messages for session `{}`: {error}",
-                        source.id
-                    )
-                })?;
-            let new_session =
-                NewSession::new(runtime.workspace_key.clone(), source.model_id.clone())
-                    .with_mode(source.mode)
-                    .with_title(fork_title(&source.title));
+                .get_session_agent(source.id)
+                .map_err(|error| format!("failed to load the session agent: {error}"))?;
+            let selected = stored
+                .as_deref()
+                .filter(|name| runtime.custom_primary_agent(name).is_some());
             let fork = runtime
                 .repository
-                .create_session(&new_session)
-                .map_err(|error| format!("failed to create the forked session: {error}"))?;
-            let id_map: HashMap<Uuid, Uuid> = messages
-                .iter()
-                .map(|message| (message.id, Uuid::new_v4()))
-                .collect();
-            for message in &messages {
-                let Some(new_id) = id_map.get(&message.id).copied() else {
-                    continue;
-                };
-                let mut parts = message.parts.clone();
-                for part in &mut parts {
-                    if let MessagePart::Compaction {
-                        compacted_up_to_message_id,
-                        ..
-                    } = part
-                    {
-                        if let Some(mapped) = id_map.get(compacted_up_to_message_id) {
-                            *compacted_up_to_message_id = *mapped;
-                        }
-                    }
-                }
-                if let Err(error) = runtime.repository.append_message(&Message {
-                    id: new_id,
-                    session_id: fork.id,
-                    role: message.role,
-                    parts,
-                    created_at: message.created_at,
-                }) {
-                    let _ = runtime.repository.delete_session(fork.id);
-                    return Err(format!("failed to copy the session history: {error}"));
-                }
-            }
-            // T65: a fork inherits the source chat's selected primary agent.
-            let agent = persisted_agent(&runtime, &source);
-            if agent != DEFAULT_AGENT_ID {
-                if let Err(error) = runtime.repository.set_session_agent(fork.id, Some(&agent)) {
-                    let _ = runtime.repository.delete_session(fork.id);
-                    return Err(format!("failed to copy the session agent: {error}"));
-                }
-            }
+                .fork_session_copy(
+                    &source,
+                    fork_title(&source.title),
+                    stored.as_deref(),
+                    selected.is_some(),
+                )
+                .map_err(|error| format!("failed to fork the session: {error}"))?
+                .session;
+            let agent = selected.unwrap_or(DEFAULT_AGENT_ID).to_owned();
             runtime.announce_session(&fork);
             let runner = build_runner(&runtime, &fork, &agent, fork.mode);
             {
@@ -3580,7 +3692,7 @@ impl AppRuntime {
     /// malformed and cross-workspace ids are clean errors); `message_id` must
     /// belong to that session's transcript or the call fails cleanly without
     /// creating anything. The selected message is resolved to its turn (a user
-    /// text message starts a turn; everything up to the next user text message
+    /// request with text or attachments starts a turn; everything up to the next request
     /// belongs to it), and the copy includes the whole turn, so picking the
     /// user bubble or the assistant reply of the same turn yields the same
     /// prefix. Messages get fresh UUIDs; parts, tool call/result pairs, stop
@@ -3624,9 +3736,22 @@ impl AppRuntime {
                     source.id, source.workspace_path
                 ));
             }
+            let stored = runtime
+                .repository
+                .get_session_agent(source.id)
+                .map_err(|error| format!("failed to load the session agent: {error}"))?;
+            let selected = stored
+                .as_deref()
+                .filter(|name| runtime.custom_primary_agent(name).is_some());
             let fork = runtime
                 .repository
-                .fork_session_from_message(source.id, target_message_id, fork_title(&source.title))
+                .fork_session_copy_through(
+                    &source,
+                    target_message_id,
+                    fork_title(&source.title),
+                    stored.as_deref(),
+                    selected.is_some(),
+                )
                 .map_err(|error| match error {
                     HistoryError::MessageNotInSession { .. } => format!(
                         "message `{target_message_id}` was not found in session `{}`",
@@ -3634,17 +3759,7 @@ impl AppRuntime {
                     ),
                     other => format!("failed to fork the session: {other}"),
                 })?;
-            // T65: a fork inherits the source chat's selected primary agent.
-            let agent = persisted_agent(&runtime, &source);
-            if agent != DEFAULT_AGENT_ID {
-                if let Err(error) = runtime
-                    .repository
-                    .set_session_agent(fork.session.id, Some(&agent))
-                {
-                    let _ = runtime.repository.delete_session(fork.session.id);
-                    return Err(format!("failed to copy the session agent: {error}"));
-                }
-            }
+            let agent = selected.unwrap_or(DEFAULT_AGENT_ID).to_owned();
             runtime.announce_session(&fork.session);
             let runner = build_runner(&runtime, &fork.session, &agent, fork.session.mode);
             {
@@ -5513,6 +5628,7 @@ impl AppRuntime {
                     "another workspace operation is in progress; try again in a moment".to_owned(),
                 );
             }
+            require_primary(state.session.as_ref())?;
             if state.busy {
                 return Err(AGENT_BUSY_ERROR.to_owned());
             }
@@ -5595,6 +5711,7 @@ impl AppRuntime {
         }
         {
             let state = self.inner.lock().await;
+            require_primary(state.session.as_ref())?;
             if let Some(runtime) = &state.runtime {
                 // T65: picking the model that is already shown is a no-op only
                 // for Build; with a custom agent active a model pick resets to
@@ -6353,8 +6470,8 @@ impl AppRuntime {
     /// T82: delete one project or global custom agent file.
     ///
     /// `scope` is `project` or `global`; the other scope, the `agent/` alias
-    /// folder and every other agent file are untouched. A missing agent is a
-    /// clean `agent \`name\` was not found in the <scope> scope` error.
+    /// folder and every other agent file are untouched. If the agent is missing,
+    /// the error names the agent and its scope.
     /// Symlinked directories/targets, non-regular files and path-like names are
     /// refused. Allowed while a turn runs with the same refresh policy as
     /// [`Self::save_custom_agent`]; deleting the selected primary falls back to
@@ -6448,8 +6565,8 @@ impl AppRuntime {
     /// in the skill folder (for example `scripts/` or `references/`) are
     /// untouched. Only `SKILL.md` is removed; the skill folder (and an empty
     /// `skills/` directory) is removed only when empty, never recursively. A
-    /// missing skill is a clean `skill \`id\` was not found in the <scope>
-    /// scope` error. Symlinked directories/folders/targets, non-regular
+    /// missing skill produces an error naming the skill and its scope.
+    /// Symlinked directories/folders/targets, non-regular
     /// targets and path-like ids are refused. Allowed while a turn runs with the
     /// same refresh policy as [`Self::save_custom_skill`]. Returns the refreshed
     /// [`SettingsOverview`].
@@ -6555,6 +6672,7 @@ impl AppRuntime {
                     "another workspace operation is in progress; try again in a moment".to_owned(),
                 );
             }
+            require_primary(state.session.as_ref())?;
             if state.busy {
                 return Err(
                     "Cannot compact while a turn is running; wait for it to finish or cancel it."
@@ -7654,6 +7772,97 @@ impl AppRuntime {
         self.settings_overview().await
     }
 
+    /// T116: persist the default web-search provider preference and return
+    /// the refreshed settings overview.
+    ///
+    /// `provider` must be `auto` (Tavily first, then Exa fallback; the
+    /// default), `tavily` (Tavily only) or `exa` (Exa only). Only the global
+    /// `[websearch] provider` key is written; every other config key (and
+    /// other `[websearch]` keys) is preserved and project `opencode.toml` is
+    /// never touched. The runtime `websearch` tool reads the global config
+    /// live on every call and `test_websearch` resolves it per call, so no
+    /// runtime rebuild, restart, or busy-turn refusal is needed; running
+    /// turns are undisturbed. Refused only after shutdown. Unknown values are
+    /// rejected before anything is written.
+    pub async fn set_websearch_provider(&self, provider: &str) -> Result<SettingsOverview, String> {
+        let runtime = self.require_runtime().await?;
+        let Some(parsed) = WebsearchProviderSetting::parse(provider) else {
+            return Err(format!(
+                "unknown web search provider `{}`; expected `auto`, `tavily` or `exa`",
+                provider.trim()
+            ));
+        };
+        {
+            let state = self.inner.lock().await;
+            if state.retired {
+                return Err("the TruongCode runtime has been shut down".to_owned());
+            }
+        }
+        let paths = runtime.loaded.paths.clone();
+        let mut raw = read_global_config(&paths.global_config)?;
+        apply_websearch_provider(&mut raw, parsed);
+        let serialized = serialize_global_config(&raw)?;
+        write_global_config(&paths.global_config, &serialized)?;
+        self.settings_overview().await
+    }
+
+    /// T116: run an explicit user-triggered Settings **Test search**.
+    ///
+    /// `query` is trimmed and validated (1–200 characters, no control
+    /// characters); `provider` optionally forces `auto`, `tavily` or `exa`
+    /// (the UI passes the currently selected value); `None`/blank uses the
+    /// saved `[websearch] provider` preference read fresh from the global
+    /// config. The probe uses the production fixed Tavily/Exa endpoints (or
+    /// the documented QA endpoint overrides), the T107 env-secret store then
+    /// process env for optional keys, the same 15 s timeout / no-redirect /
+    /// 2 MiB body bounds as the tool, and the shared sanitizer. It is a
+    /// Settings check, **not** an agent tool: no agent permission is checked,
+    /// no session/message/snapshot/config side effect happens, and no key,
+    /// secret, snippet, raw body or request URL is returned. Failures are
+    /// clean body-free messages (`Web search rate limited (HTTP 429). Try
+    /// again shortly.`, timeouts, etc.). The result carries the provider that
+    /// answered, fallback flag/note, result count, top 3 title/URL pairs and
+    /// the measured latency in ms.
+    pub async fn test_websearch(
+        &self,
+        query: &str,
+        provider: Option<&str>,
+    ) -> Result<WebsearchTestResultDto, String> {
+        let runtime = self.require_runtime().await?;
+        let requested = match provider.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(raw) => WebsearchPreference::parse(raw).ok_or_else(|| {
+                format!("unknown web search provider `{raw}`; expected `auto`, `tavily` or `exa`")
+            })?,
+            None => match read_websearch_provider(&runtime.loaded.paths) {
+                WebsearchProviderSetting::Auto => WebsearchPreference::Auto,
+                WebsearchProviderSetting::Tavily => WebsearchPreference::Tavily,
+                WebsearchProviderSetting::Exa => WebsearchPreference::Exa,
+            },
+        };
+        let result = run_websearch_test(
+            &runtime.loaded.paths,
+            &runtime.workspace_root,
+            query,
+            requested,
+        )
+        .await?;
+        Ok(WebsearchTestResultDto {
+            provider: result.provider,
+            fallback: result.fallback,
+            fallback_note: result.fallback_note,
+            results_count: result.results_count,
+            top: result
+                .top
+                .into_iter()
+                .map(|hit| WebsearchTestHitDto {
+                    title: hit.title,
+                    url: hit.url,
+                })
+                .collect(),
+            latency_ms: result.latency_ms,
+        })
+    }
+
     /// Test-only: `(running auto-resumed session ids, scheduled session ids)`.
     #[cfg(test)]
     pub(crate) async fn auto_resume_debug(&self) -> (Vec<Uuid>, Vec<Uuid>) {
@@ -7817,7 +8026,15 @@ fn startup_workspace(options: &DesktopOptions) -> PathBuf {
         }
     }
     if let Ok(current) = std::env::current_dir() {
-        if current.parent().is_some() {
+        #[cfg(windows)]
+        let launcher_dir = windows_launcher_directory(
+            &current,
+            std::env::current_exe().ok().as_deref(),
+            std::env::var_os("SystemRoot").map(PathBuf::from).as_deref(),
+        );
+        #[cfg(not(windows))]
+        let launcher_dir = false;
+        if current.parent().is_some() && !launcher_dir {
             return current;
         }
     }
@@ -7827,6 +8044,15 @@ fn startup_workspace(options: &DesktopOptions) -> PathBuf {
         }
     }
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+/// Explorer shortcuts and updater restarts can inherit the installation
+/// folder or System32. Neither should become the agent's implicit project.
+#[cfg(any(windows, test))]
+fn windows_launcher_directory(current: &Path, exe: Option<&Path>, system: Option<&Path>) -> bool {
+    let matches = |path: &Path| current.as_os_str().eq_ignore_ascii_case(path.as_os_str());
+    exe.and_then(Path::parent).is_some_and(matches)
+        || system.is_some_and(|root| matches(root) || matches(&root.join("System32")))
 }
 
 /// Build the shared runtime for one workspace with the interactive permission
@@ -7902,6 +8128,8 @@ fn relocated_paths(base: &ConfigPaths, workspace_root: &Path) -> ConfigPaths {
     paths.project_opencode_dir = project_dir.clone();
     paths.project_commands_dir = project_dir.join("commands");
     paths.project_skills_dir = project_dir.join("skills");
+    paths.project_agents_dir = project_dir.join("agents");
+    paths.project_agent_alias_dir = project_dir.join("agent");
     paths.project_system_prompt = project_dir.join("system_prompt.md");
     paths
 }
@@ -7924,49 +8152,13 @@ fn workspace_sessions(runtime: &Runtime) -> Result<Vec<SessionDto>, String> {
     Ok(sessions.iter().map(SessionDto::from).collect())
 }
 
-/// T71: the default/untitled title an abandoned empty session carries.
-///
-/// The host leaves `title` empty until the titler lands; the UI shows
-/// `Untitled`. Both spellings (and surrounding whitespace/case) count as the
-/// default title. Any real rename is user intent and is never treated as
-/// empty, even when the session has no messages.
-fn is_default_session_title(title: &str) -> bool {
-    let trimmed = title.trim();
-    trimmed.is_empty() || trimmed.eq_ignore_ascii_case("untitled")
-}
-
-/// T71: ids of abandoned empty sessions that are safe to hide/prune.
-///
-/// A candidate is a top-level session with no children, a default title and
-/// **zero persisted messages**. Message counts are only loaded for the
-/// candidate rows (default title + top-level + childless), so a database full
-/// of titled threads never loads their transcripts here.
-fn empty_session_candidates(runtime: &Runtime) -> Result<Vec<Uuid>, String> {
-    let sessions = runtime
+/// Native archive protection also applies before the webview has loaded
+/// preferences. The storage write rechecks eligibility before deleting.
+fn empty_session_candidates(runtime: &Runtime) -> Result<Vec<(Uuid, String)>, String> {
+    runtime
         .repository
-        .list_sessions()
-        .map_err(|error| format!("failed to list sessions: {error}"))?;
-    let parents: BTreeSet<Uuid> = sessions
-        .iter()
-        .filter_map(|session| session.parent_id)
-        .collect();
-    let mut ids = Vec::new();
-    for session in &sessions {
-        if session.parent_id.is_some() || parents.contains(&session.id) {
-            continue;
-        }
-        if !is_default_session_title(&session.title) {
-            continue;
-        }
-        let messages = runtime
-            .repository
-            .load_messages(session.id)
-            .map_err(|error| format!("failed to inspect session `{}`: {error}", session.id))?;
-        if messages.is_empty() {
-            ids.push(session.id);
-        }
-    }
-    Ok(ids)
+        .empty_session_candidates()
+        .map_err(|error| format!("failed to identify empty sessions: {error}"))
 }
 
 /// Parse a session id argument or return the clean, user-facing error.
@@ -8230,7 +8422,9 @@ fn build_move_target_catalog(
     session_workspace: &str,
     data_dir: &Path,
 ) -> MoveTargetCatalog {
-    let current_key = std::fs::canonicalize(session_workspace)
+    // Use the same physical path spelling as Runtime and validate_move_target.
+    // Raw Windows canonical paths have a verbatim prefix absent from SQLite.
+    let current_key = canonicalize_workspace(Path::new(session_workspace))
         .map(|path| normalize_path(&path))
         .unwrap_or_else(|_| session_workspace.to_owned());
     let projects = projects_from_sessions(sessions, active_key);
@@ -8238,7 +8432,7 @@ fn build_move_target_catalog(
     let mut builders: BTreeMap<String, MoveGroupBuilder> = BTreeMap::new();
 
     for project in &projects {
-        let project_key = match std::fs::canonicalize(&project.path) {
+        let project_key = match canonicalize_workspace(Path::new(&project.path)) {
             Ok(canonical) if canonical.is_dir() => normalize_path(&canonical),
             // Stale/missing directory: unusable as a target (the active
             // workspace is still reported by `list_projects` when missing).
@@ -8246,14 +8440,14 @@ fn build_move_target_catalog(
         };
         match crate::worktrees::list_worktrees(Path::new(&project.path), data_dir) {
             Ok(list) => {
-                let group_key = std::fs::canonicalize(&list.repo_root)
+                let group_key = canonicalize_workspace(Path::new(&list.repo_root))
                     .map(|path| normalize_path(&path))
                     .unwrap_or_else(|_| project_key.clone());
                 let collected: Vec<CollectedMoveLocation> = list
                     .worktrees
                     .iter()
                     .filter_map(|worktree| {
-                        let canonical = std::fs::canonicalize(&worktree.path).ok()?;
+                        let canonical = canonicalize_workspace(Path::new(&worktree.path)).ok()?;
                         if !canonical.is_dir() {
                             return None;
                         }
@@ -8623,5 +8817,35 @@ async fn join_turn_task(task: JoinHandle<()>) {
     {
         task.abort();
         let _ = task.await;
+    }
+}
+
+#[cfg(test)]
+mod relocation_tests {
+    use super::{relocated_paths, windows_launcher_directory, ConfigPaths, Path};
+
+    #[test]
+    fn windows_shortcut_directories_are_not_implicit_workspaces() {
+        let install = Path::new("C:/Apps/TruongCode");
+        let exe = install.join("TruongCode.exe");
+        let windows = Path::new("C:/Windows");
+        let is_launcher = |path: &Path| windows_launcher_directory(path, Some(&exe), Some(windows));
+        assert!(is_launcher(install));
+        assert!(is_launcher(windows));
+        assert!(is_launcher(&windows.join("system32")));
+        assert!(!is_launcher(Path::new("C:/Projects/TruongCode")));
+        assert!(!is_launcher(Path::new("C:/Projects/System32")));
+    }
+
+    #[test]
+    fn switching_workspace_relocates_both_agent_roots_and_keeps_injected_globals() {
+        let mut original = ConfigPaths::from_roots("cfg", "state", "workspace-a");
+        original.model_catalog = Some("custom-models.toml".into());
+        let mut expected = ConfigPaths::from_roots("cfg", "state", "workspace-b");
+        expected.model_catalog = original.model_catalog.clone();
+        assert_eq!(
+            relocated_paths(&original, Path::new("workspace-b")),
+            expected
+        );
     }
 }

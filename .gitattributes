@@ -2,3 +2,7 @@
 # platform so model-aware prompt composition and its tests are byte-identical.
 *.md text eol=lf
 *.toml text eol=lf
+*.jsonl text eol=lf
+*.sql text eol=lf
+*.nsh text eol=lf
+*.bmp binary

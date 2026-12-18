@@ -1,0 +1,412 @@
+//! User-approved recall of visible text from the current workspace only.
+mod anchors;
+mod query;
+
+use opencode_core::secret_redaction::Redactor;
+use opencode_core::{normalize_path, PermissionAction, ToolContext, ToolError, ToolOutput};
+use opencode_storage::repository::{SqliteRepository, StorageError};
+use opencode_tools::env_secrets::EnvSecretProvider;
+use query::{Frequencies, Query};
+use serde::Deserialize;
+use serde_json::Value;
+use std::cmp::Reverse;
+use uuid::Uuid;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Args {
+    path: String,
+    #[serde(default)]
+    subagents: bool,
+    query: Option<String>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    column: Option<usize>,
+    anchor: Option<Uuid>,
+    direction: Option<anchors::Direction>,
+}
+
+fn unavailable() -> ToolError {
+    ToolError::InvalidInput("History is unavailable for this session or workspace.".into())
+}
+
+pub(super) async fn execute(
+    ctx: &ToolContext,
+    value: Value,
+    repo: &SqliteRepository,
+    secrets: &dyn EnvSecretProvider,
+) -> Result<ToolOutput, ToolError> {
+    let args: Args = serde_json::from_value(value)
+        .map_err(|e| ToolError::InvalidArguments(format!("Invalid arguments: {e}")))?;
+    let path = args
+        .path
+        .strip_prefix("history://")
+        .ok_or_else(unavailable)?;
+    let id = if path == "search" {
+        None
+    } else {
+        Some(Uuid::parse_str(path).map_err(|_| {
+            ToolError::InvalidInput("Use history://search or history://<session UUID>.".into())
+        })?)
+    };
+    let offset = args.offset.unwrap_or(1);
+    let limit = args.limit.unwrap_or(7);
+    let column = args.column.unwrap_or(1);
+    let query = args.query.as_deref().unwrap_or_default().trim();
+    if column == 0
+        || (id.is_none() && args.column.is_some())
+        || offset == 0
+        || offset > 100_000
+        || limit == 0
+        || limit > 20
+        || (id.is_some() && args.query.is_some())
+        || (!query.is_empty() && !(2..=160).contains(&query.chars().count()))
+    {
+        return Err(ToolError::InvalidInput("Use offset 1–100000, limit 1–20, positive column for entries and a 2–160 character query only for history://search.".into()));
+    }
+    if id.is_none() && (args.anchor.is_some() || args.direction.is_some()) {
+        return Err(ToolError::InvalidInput(
+            "anchor and direction are only for history://<session UUID>.".into(),
+        ));
+    }
+    let start = args.start()?;
+    let query = Query::parse(query)?;
+    let workspace = normalize_path(&ctx.workspace_root);
+    let caller = ctx.session_id;
+    let session = repo
+        .get_session(caller)
+        .map_err(|_| unavailable())?
+        .ok_or_else(unavailable)?;
+    if session.parent_id.is_some() || session.workspace_path != workspace || id == Some(caller) {
+        return Err(unavailable());
+    }
+    let target = id.map_or_else(
+        || "history://search".to_owned(),
+        |id| format!("history://{id}"),
+    );
+    ctx.check_permission(PermissionAction::Read, target).await?;
+    if args.subagents {
+        let scope = id.map_or_else(|| "search".to_owned(), |id| id.to_string());
+        ctx.check_permission(
+            PermissionAction::Read,
+            format!("history://subagents/{scope}"),
+        )
+        .await?;
+    }
+    if ctx.cancel.is_cancelled() {
+        return Err(ToolError::Cancelled);
+    }
+    let redactor = Redactor::new(
+        secrets
+            .redaction_values()
+            .map_err(|_| ToolError::Other("Cannot safely redact workspace history.".into()))?,
+    );
+    let repo = repo.clone();
+    let cancel = ctx.cancel.clone();
+    tokio::task::spawn_blocking(move || {
+        let recall = Recall {
+            subagents: args.subagents,
+            repo: &repo,
+            workspace: &workspace,
+            caller,
+            redactor: &redactor,
+        };
+        let result = match id {
+            Some(id) => recall.read(id, start, column, limit),
+            None => recall.search(&query, offset, limit, || cancel.is_cancelled()),
+        };
+        if cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        result
+    })
+    .await
+    .map_err(|_| unavailable())?
+}
+
+struct Recall<'a> {
+    subagents: bool,
+    repo: &'a SqliteRepository,
+    workspace: &'a str,
+    caller: Uuid,
+    redactor: &'a Redactor,
+}
+
+fn storage_error(_: StorageError) -> ToolError {
+    unavailable()
+}
+
+fn excerpt(text: &str, max: usize) -> String {
+    let mut chars = text.chars();
+    let mut result: String = chars.by_ref().take(max).collect();
+    if chars.next().is_some() {
+        result.push('…')
+    }
+    result.replace(char::is_control, " ")
+}
+
+impl Recall<'_> {
+    fn search(
+        &self,
+        query: &Query,
+        offset: usize,
+        limit: usize,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<ToolOutput, ToolError> {
+        let sessions = self
+            .repo
+            .recall_catalog(self.workspace, self.caller, self.subagents)
+            .map_err(storage_error)?;
+        let mut budget = 4 * 1024 * 1024;
+        let mut hits = Vec::new();
+        let mut frequencies = Frequencies::default();
+        for (session_id, title, child) in sessions {
+            if cancelled() {
+                return Err(ToolError::Cancelled);
+            }
+            let title = self.redactor.redact(&title);
+            let title_match = query.find(&title);
+            let mut terms = title_match.map_or(0, |hit| hit.terms);
+            let mut snippets = Vec::new();
+            if !query.is_empty() && budget > 0 {
+                let rows = self
+                    .repo
+                    .recall_page(
+                        self.workspace,
+                        self.caller,
+                        session_id,
+                        (0, 150),
+                        budget,
+                        self.subagents,
+                    )
+                    .map_err(storage_error)?;
+                for (index, row) in rows.into_iter().enumerate() {
+                    if cancelled() {
+                        return Err(ToolError::Cancelled);
+                    }
+                    budget = budget.saturating_sub(row.text.len());
+                    let text = self.redactor.redact(&row.text);
+                    let Some(hit) = query.find(&text) else {
+                        continue;
+                    };
+                    terms |= hit.terms;
+                    let skip = hit.position.saturating_sub(50);
+                    let preview: String = text.chars().skip(skip).take(231).collect();
+                    let location = if skip > 0 {
+                        format!(" column={}", skip + 1)
+                    } else {
+                        String::new()
+                    };
+                    let snippet = format!(
+                        "  anchor={}{location} (offset={}) {}: {}\n",
+                        row.anchor,
+                        index + 1,
+                        row.role,
+                        excerpt(&preview, 230)
+                    );
+                    snippets.push((hit.terms, snippet));
+                }
+            }
+            if title_match.is_some() || !snippets.is_empty() {
+                frequencies.record(terms);
+                let badge = if child {
+                    " · subagent (use subagents=true)"
+                } else {
+                    ""
+                };
+                let header = format!("history://{session_id}{badge} · {}\n", excerpt(&title, 120));
+                hits.push((terms, title_match.is_some(), header, snippets));
+            }
+        }
+        hits.sort_by_key(|(terms, title, _, _)| Reverse((frequencies.score(*terms), *title)));
+        let mut out = format!(
+            "{} matches in recent workspace history. Read a history:// ID with the matching anchor and optional column, or use offset alone. Historical text may be outdated.\n",
+            hits.len()
+        );
+        let mut next = offset;
+        let total = hits.len();
+        for (_, _, mut line, mut snippets) in hits.into_iter().skip(offset - 1).take(limit) {
+            snippets.sort_by_key(|(terms, _)| Reverse(frequencies.score(*terms)));
+            for (_, snippet) in snippets.into_iter().take(3) {
+                line.push_str(&snippet);
+            }
+            if out.len() + line.len() > 30 * 1024 {
+                break;
+            }
+            out.push_str(&line);
+            next += 1;
+        }
+        if next <= total {
+            out.push_str(&format!("More matches: offset={next}.\n"));
+        }
+        if !query.is_empty() {
+            out.push_str("Search covers recent visible text only (up to 256 sessions, 150 entries each, 4 MiB total).");
+        }
+        Ok(ToolOutput::text(out))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opencode_core::{Message, Role};
+    use opencode_storage::repository::NewSession;
+
+    #[tokio::test]
+    async fn worker_recall_requires_both_permissions_and_preserves_redaction() {
+        use opencode_core::agent::{NoopFileTracker, NoopSnapshotManager};
+        use opencode_core::{
+            AgentMode, EventBus, PermissionDecision, PermissionError, PermissionRequest,
+            PermissionRequester,
+        };
+        use opencode_tools::env_secrets::StaticEnvSecrets;
+        use std::sync::{Arc, Mutex};
+
+        struct Gate {
+            seen: Mutex<Vec<String>>,
+            children: bool,
+        }
+        #[async_trait::async_trait]
+        impl PermissionRequester for Gate {
+            async fn request(
+                &self,
+                r: PermissionRequest,
+            ) -> Result<PermissionDecision, PermissionError> {
+                assert_eq!(r.action, PermissionAction::Read);
+                let denied = !self.children && r.target.starts_with("history://subagents/");
+                self.seen.lock().unwrap().push(r.target);
+                Ok(if denied {
+                    PermissionDecision::Deny
+                } else {
+                    PermissionDecision::Allow
+                })
+            }
+        }
+        let repo = SqliteRepository::open_in_memory().unwrap();
+        let caller = repo.create_session(&NewSession::new("w", "m")).unwrap().id;
+        let child = repo
+            .create_session(&NewSession::new("w", "m").with_parent_id(caller))
+            .unwrap()
+            .id;
+        repo.save_message(&Message::text(
+            child,
+            Role::Assistant,
+            "artichoke confidential-value",
+            1,
+        ))
+        .unwrap();
+        let secrets = StaticEnvSecrets::from_pairs([("SECRET", "confidential-value")]);
+        let target = format!("history://{child}");
+        for allowed in [false, true] {
+            let gate = Arc::new(Gate {
+                seen: Mutex::new(vec![]),
+                children: allowed,
+            });
+            let ctx = ToolContext {
+                session_id: caller,
+                message_id: Uuid::new_v4(),
+                call_id: "request".into(),
+                workspace_root: "w".into(),
+                working_dir: "w".into(),
+                agent_mode: AgentMode::Plan,
+                cancel: Default::default(),
+                file_tracker: Arc::new(NoopFileTracker),
+                snapshots: Arc::new(NoopSnapshotManager),
+                lsp_client: None,
+                permission_requester: gate.clone(),
+                events: EventBus::default(),
+            };
+            let search = execute(
+                &ctx,
+                serde_json::json!({"path":"history://search","query":"artichoke","subagents":true}),
+                &repo,
+                &secrets,
+            )
+            .await;
+            let read = execute(
+                &ctx,
+                serde_json::json!({"path":target,"subagents":true}),
+                &repo,
+                &secrets,
+            )
+            .await;
+            assert_eq!(
+                *gate.seen.lock().unwrap(),
+                vec![
+                    "history://search".to_string(),
+                    "history://subagents/search".into(),
+                    target.clone(),
+                    format!("history://subagents/{child}")
+                ]
+            );
+            if allowed {
+                let found = search.unwrap().content;
+                assert!(found.contains("subagents=true") && found.contains("artichoke"));
+                assert!(!found.contains("confidential-value"));
+                let page = read.unwrap().content;
+                assert!(page.contains("artichoke") && !page.contains("confidential-value"));
+            } else {
+                assert!(matches!(search, Err(ToolError::PermissionDenied { .. })));
+                assert!(matches!(read, Err(ToolError::PermissionDenied { .. })));
+            }
+            let default = execute(
+                &ctx,
+                serde_json::json!({"path":"history://search","query":"artichoke"}),
+                &repo,
+                &secrets,
+            )
+            .await
+            .unwrap();
+            assert!(!default.content.contains(&child.to_string()));
+        }
+    }
+
+    #[test]
+    fn ranked_recall_orders_by_coverage_then_rarity_and_pages_redacted_snippets() {
+        let repo = SqliteRepository::open_in_memory().unwrap();
+        let create = |title: &str| {
+            repo.create_session(&NewSession::new("w", "model").with_title(title))
+                .unwrap()
+                .id
+        };
+        let caller = create("current");
+        let both = create("Archive");
+        let rare = create("Lexicon");
+        create("common recent");
+        create("common newest");
+        let save = |id, text: &str| {
+            repo.save_message(&Message::text(id, Role::User, text, 1))
+                .unwrap()
+        };
+        for _ in 0..4 {
+            save(both, "rare common");
+        }
+        save(rare, "rare confidential-value");
+        let redactor = Redactor::new(["confidential-value"]);
+        let recall = Recall {
+            subagents: false,
+            repo: &repo,
+            workspace: "w",
+            caller,
+            redactor: &redactor,
+        };
+        let search = |text: &str, offset| {
+            recall
+                .search(&Query::parse(text).unwrap(), offset, 1, || false)
+                .unwrap()
+                .content
+        };
+        let first = search("common rare", 1);
+        assert!(first.contains(&both.to_string()));
+        assert_eq!(first.matches("user:").count(), 3);
+        assert!(first.contains("More matches: offset=2"));
+        assert!(search("common rare", 2).contains(&rare.to_string()));
+        assert!(search("common AND rare", 1).starts_with("1 matches"));
+        assert!(search("confidential*", 1).starts_with("0 matches"));
+        assert!(!search("rare NOT common", 1).contains("confidential-value"));
+        assert!(matches!(
+            recall.search(&Query::default(), 1, 10, || true),
+            Err(ToolError::Cancelled)
+        ));
+    }
+}

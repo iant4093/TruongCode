@@ -4,9 +4,19 @@
 //!
 //! ```text
 //! opencode-rs [tui]                               # `tui` is the default with no subcommand
-//! opencode-rs run "<prompt>" [--continue|-c | --session <uuid>]
-//!                 [--agent <name>] [--model <id>] [--mode <build|plan>] [--yes] [--json]
-//! opencode-rs sessions [--json] [--search <query>] [--limit <n>]
+//! opencode-rs run ["<prompt>"] [--stdin] [--context-file <path>]... [--file <path>]...
+//!                 [--continue|-c | --session <uuid>] [--fork] [--worktree[=name]]
+//!                 [--title <text>] [--archived] [--agent <name>] [--model <id>] [--mode <build|plan>] [--yes]
+//!                 [--json | --format <default|json>] [--thinking]
+//! opencode-rs sessions [--json] [--full] [--archived] [--search <query>] [--limit <n>]
+//! opencode-rs session list [--json] [--full] [--archived] [--search <query>] [--limit <n>]
+//! opencode-rs session archive <uuid> [--json]
+//! opencode-rs session unarchive <uuid> [--json]
+//! opencode-rs session delete <uuid> --yes [--json]
+//! opencode-rs session export [session] [-o <file>] [--json]
+//! opencode-rs session import <file> [--json]
+//! opencode-rs worktree list [--json]
+//! opencode-rs stats [--days <n> | --year <yyyy> | --all] [--all-projects] [--full] [--json]
 //! opencode-rs undo [--session <uuid>] [--json]
 //! opencode-rs redo [--session <uuid>] [--json]
 //! opencode-rs export [session] [-o <file>] [--json]
@@ -25,15 +35,16 @@
 //! ```
 //!
 //! `run` drives the shared [`crate::runtime::Runtime`] and prints the
-//! turn's [`AgentEvent`] stream: with `--json` exactly one compact JSON object
-//! per line on stdout (and nothing else), otherwise streamed text deltas,
-//! concise tool progress on stderr and a final summary on stdout. Errors are
+//! turn's [`AgentEvent`] stream. With `--json` or `--format json` it emits one
+//! compact JSON object per line on stdout. Human-readable output streams the
+//! parent answer and a summary to stdout. Tool progress and optional parent
+//! reasoning (`--thinking`) go to stderr. Errors are
 //! always written to stderr. Tracing logs go to
 //! `${XDG_STATE_HOME:-~/.local/state}/opencode-rs/debug.log`, never stdout.
 //!
 //! T93 adds terminal continuation and credential management: `run --continue`
-//! (most recently updated top-level session in the current workspace) or
-//! `run --session <uuid>` (a specific persisted session of this workspace)
+//! (most recently updated unarchived top-level session in the current workspace) or
+//! `run --session <uuid>` (a specific top-level session of this workspace)
 //! loads the stored history through the same runtime/runner path as a fresh
 //! run, appends the new user prompt, runs the turn, and touches the session's
 //! `updated_at`; `--agent <name>` selects a loaded custom primary agent for
@@ -47,7 +58,7 @@
 //!
 //! Exit codes for `run`: `0` success (`Completed` / `MaxSteps`), `1` runtime /
 //! provider / config / auth errors, `2` any permission denial, `130`
-//! cancelled by Ctrl+C.
+//! cancelled by Ctrl+C, `143` cancelled by SIGTERM on Unix.
 //!
 //! The read-only/inspection and session-maintenance subcommands (`sessions`,
 //! `export`, `import`, `review`, `mcp list`, `agents list`, `commands list`,
@@ -77,7 +88,7 @@ use tokio::sync::broadcast;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
-use opencode_core::agent::TurnOutcome;
+use opencode_core::agent::{TurnOutcome, UserAttachment};
 use opencode_core::event::{AgentEvent, TurnStopReason};
 use opencode_core::mode::AgentMode;
 use opencode_core::model::{ModelCatalog, ModelSpec, ProviderSpec};
@@ -98,14 +109,22 @@ use crate::runtime::{
 };
 use crate::tui::{self, TuiError, TuiOptions};
 
+pub(crate) mod attachments;
 pub mod auth;
+mod context;
+mod display;
 pub mod doctor;
 pub mod history;
 pub mod inventory;
 pub mod mcp_auth;
+mod model;
 pub mod search;
 pub mod secrets;
+pub mod session;
+pub mod stats;
+mod stdin;
 pub mod transfer;
+pub mod worktree;
 
 /// Binary name used by Clap help/version output.
 pub const BIN_NAME: &str = "opencode-rs";
@@ -132,8 +151,15 @@ pub enum Command {
     Tui,
     /// Run one prompt headlessly and exit with a status code.
     Run(RunArgs),
+    /// Inspect the current Git repository and its worktrees.
+    #[command(subcommand)]
+    Worktree(worktree::WorktreeCommand),
     /// List persisted sessions, most recently updated first (or search transcripts).
     Sessions(SessionsArgs),
+    /// List, archive, restore, export, import or delete local conversations.
+    Session(session::SessionArgs),
+    /// Summarize locally recorded usage and costs (current workspace, UTC year by default).
+    Stats(stats::StatsArgs),
     /// Undo the latest still-undoable workspace snapshot of a session.
     Undo(UndoArgs),
     /// Redo the most recently undone workspace snapshot of a session.
@@ -160,24 +186,86 @@ pub enum Command {
     Secrets(SecretsArgs),
 }
 
-/// `opencode-rs run "<prompt>" [--continue|-c | --session <uuid>] [--agent <name>] [--model <id>] [--mode <build|plan>] [--yes] [--json]`.
+/// Output selection for a headless turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum RunFormat {
+    /// Stream the answer and final summary to stdout and tool progress to stderr.
+    Default,
+    /// Emit one JSON event per line on stdout.
+    Json,
+}
+
+/// One headless turn with a prompt, attachments or both.
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
+#[command(group(clap::ArgGroup::new("run_source").args(["continue_session","session"])))]
 pub struct RunArgs {
-    /// Prompt to send to the agent (a new user message when continuing a session).
-    pub prompt: String,
-    /// Continue the most recently updated top-level session in this workspace.
+    /// Prompt to send to the agent. Optional with --stdin, --context-file or --file.
+    #[arg(required_unless_present_any = ["files", "stdin", "context_files"])]
+    pub prompt: Vec<String>,
+    /// Start a new Build chat in a fresh Git worktree based on HEAD.
+    /// Use --worktree=name or let the CLI generate a name. Files supplied as
+    /// arguments are read from the invoking directory. The new branch and
+    /// checkout are retained. Project startup scripts are skipped.
+    #[arg(short = 'w', long, value_name = "NAME", num_args = 0..=1, require_equals = true,
+          default_missing_value = "", conflicts_with_all = ["run_source","fork"])]
+    pub worktree: Option<String>,
+    /// Read up to 1 MiB of UTF-8 text from a pipe or redirected file.
+    ///
+    /// Appends the input after the prompt on a new line. The combined text
+    /// is sent to the provider and stored in session history.
+    #[arg(long)]
+    pub stdin: bool,
+    /// Include a local UTF-8 text file as reference material. Repeat for multiple files.
+    ///
+    /// Up to 1 MiB of text across all context files, with at most 8 files
+    /// including --file attachments. The provider receives each basename and
+    /// contents after the prompt and stdin. Session history stores this text.
+    #[arg(long = "context-file", value_name = "PATH")]
+    pub context_files: Vec<PathBuf>,
+    /// Attach a local PNG, JPEG, WebP, GIF or PDF. Repeat in the desired order.
+    ///
+    /// Files are sent to the provider and stored in session history. Up to 8
+    /// files (20 MiB total), including up to 4 images (8 MiB each, 16 MiB
+    /// combined). Each PDF may be up to 16 MiB.
+    #[arg(short = 'f', long = "file", value_name = "PATH")]
+    pub files: Vec<PathBuf>,
+    /// Continue the most recently updated unarchived top-level session in this workspace.
     #[arg(short = 'c', long = "continue", conflicts_with = "session")]
     pub continue_session: bool,
-    /// Continue a specific persisted session UUID (must belong to this workspace).
-    #[arg(long, value_name = "UUID", conflicts_with = "continue_session")]
+    /// Copy the selected parent conversation before continuing it.
+    ///
+    /// Requires --continue or --session. Model, agent and mode changes
+    /// affect only the copy. The workspace itself is shared.
+    #[arg(long, requires = "run_source")]
+    pub fork: bool,
+    /// Give a new or forked session a title (one line, up to 120 characters).
+    #[arg(long, value_name = "TEXT")]
+    pub title: Option<String>,
+    /// Archive the new session or fork before sending the prompt.
+    ///
+    /// Archived sessions are skipped by --continue. Use --session to
+    /// explicitly resume one without changing its archive status.
+    #[arg(long)]
+    pub archived: bool,
+    /// Continue a top-level session UUID belonging to this workspace.
+    #[arg(
+        short = 's',
+        long,
+        value_name = "UUID",
+        conflicts_with = "continue_session"
+    )]
     pub session: Option<Uuid>,
-    /// Model catalog id to use instead of the configured mode model.
+    /// Catalog ID or provider/ID, optionally followed by #variant.
+    ///
+    /// Exact catalog IDs take priority. Select #low, #medium, #high,
+    /// #xhigh or #max on supported models, or #default for the provider
+    /// default. The variant applies to this turn only.
     ///
     /// For a continued session, omitting `--model` keeps the model recorded on
     /// the session (falling back to the configured mode model when it is no
     /// longer in the catalog). An explicit `--model` is persisted to the
     /// session for later continuations.
-    #[arg(long, value_name = "ID")]
+    #[arg(short = 'm', long, value_name = "ID")]
     pub model: Option<String>,
     /// Agent mode: `build` (default for new sessions) or `plan` (read-only).
     ///
@@ -196,17 +284,29 @@ pub struct RunArgs {
     /// Auto-approve `ask` permission requests (explicit `deny` rules still win).
     #[arg(long)]
     pub yes: bool,
-    /// Emit exactly one `AgentEvent` JSON object per line on stdout.
+    /// Select human-readable output (default) or newline-delimited JSON events.
+    #[arg(long, value_enum, conflicts_with = "json")]
+    pub format: Option<RunFormat>,
+    /// Show the parent model's streamed reasoning on stderr in human-readable mode.
+    #[arg(long)]
+    pub thinking: bool,
+    /// Emit exactly one `AgentEvent` JSON object per line on stdout (same as --format json).
     #[arg(long)]
     pub json: bool,
 }
 
-/// `opencode-rs sessions [--json] [--search <query>] [--limit <n>]`.
+/// `opencode-rs sessions [--json] [--full] [--archived] [--search <query>] [--limit <n>]`.
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub struct SessionsArgs {
     /// Emit the session list as a JSON array.
     #[arg(long)]
     pub json: bool,
+    /// Print complete UUIDs for use with --session or session delete.
+    #[arg(long)]
+    pub full: bool,
+    /// Only list or search archived top-level sessions in the current workspace.
+    #[arg(long)]
+    pub archived: bool,
     /// Search session titles and transcripts (case-insensitive, at least 2 characters).
     #[arg(long, value_name = "QUERY")]
     pub search: Option<String>,
@@ -232,7 +332,15 @@ pub struct UndoArgs {
 pub struct ExportArgs {
     /// Session UUID to export (default: the most recently updated session in
     /// the current workspace).
+    #[arg(conflicts_with = "session_flag")]
     pub session: Option<Uuid>,
+    /// Explicit alternative to a positional session UUID.
+    #[arg(long = "session", short = 's', value_name = "UUID")]
+    pub session_flag: Option<Uuid>,
+    /// Export a structural summary without transcript text, files or identifying metadata.
+    /// This summary cannot be imported as a conversation.
+    #[arg(long)]
+    pub sanitize: bool,
     /// Write the export atomically to this file instead of stdout.
     #[arg(short = 'o', long = "output", value_name = "FILE")]
     pub output: Option<PathBuf>,
@@ -531,7 +639,7 @@ pub async fn run(cli: Cli) -> i32 {
     match dispatch(command).await {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("error: {error}");
+            eprintln!("error: {}", display::prose(&error.to_string()));
             if let CliError::Runtime(RuntimeError::Config(ConfigError::MissingApiKey(missing))) =
                 &error
             {
@@ -545,8 +653,11 @@ pub async fn run(cli: Cli) -> i32 {
 async fn dispatch(command: Command) -> Result<i32, CliError> {
     match command {
         Command::Tui => tui_command().await,
+        Command::Worktree(operation) => worktree::command(operation).await,
         Command::Run(args) => run_command(args).await,
-        Command::Sessions(args) => sessions_command(args).await,
+        Command::Sessions(args) => sessions_command(args, false).await,
+        Command::Session(args) => session::command(args).await,
+        Command::Stats(args) => stats::command(args),
         Command::Undo(args) => undo_command(args).await,
         Command::Redo(args) => redo_command(args).await,
         Command::Export(args) => export_command(args).await,
@@ -620,8 +731,44 @@ async fn tui_command() -> Result<i32, CliError> {
 // `run`
 // ---------------------------------------------------------------------------
 
-async fn run_command(args: RunArgs) -> Result<i32, CliError> {
-    let workspace_root = runtime::current_workspace_root()?;
+async fn run_command(mut args: RunArgs) -> Result<i32, CliError> {
+    if args.archived && !args.fork && (args.continue_session || args.session.is_some()) {
+        return Err(CliError::Message(
+            "--archived only applies to new sessions and forks. Use session archive <UUID> for an existing session.".into(),
+        ));
+    }
+    if let Some(title) = args.title.as_deref() {
+        if !args.fork && (args.continue_session || args.session.is_some()) {
+            return Err(CliError::Message(
+                "--title only applies to new sessions. Use --fork to name a copy.".into(),
+            ));
+        }
+        if title.chars().any(char::is_control) {
+            return Err(CliError::Message(
+                "--title must be a single line without control characters.".into(),
+            ));
+        }
+        args.title = Some(
+            tui::sessions::validate_session_title(title)
+                .map_err(|error| CliError::Message(format!("invalid --title: {error}")))?,
+        );
+    }
+    if args.stdin || !args.context_files.is_empty() {
+        let mut text = (!args.prompt.is_empty()).then(|| args.prompt.join(" "));
+        if args.stdin {
+            text = Some(stdin::read_prompt(text)?);
+        }
+        if !args.context_files.is_empty() {
+            text = Some(context::append(
+                text,
+                &args.context_files,
+                args.files.len(),
+            )?);
+        }
+        args.prompt = text.into_iter().collect();
+    }
+    let attachments = attachments::load(&args.files)?;
+    let workspace_root = worktree::resolve(runtime::current_workspace_root()?, &args).await?;
     let workspace_key = normalize_path(&workspace_root);
     let paths = runtime::config_paths(&workspace_root)?;
     let repository = SqliteRepository::open(runtime::database_path(&paths))?;
@@ -646,11 +793,28 @@ async fn run_command(args: RunArgs) -> Result<i32, CliError> {
     let options = RuntimeOptions::new(workspace_root)
         .with_mode(mode)
         .with_permission_mode(permission_mode)
-        .with_paths(paths)
         .with_repository(repository);
-    let (runtime, model_note) = build_run_runtime(options, &args, existing.as_ref()).await?;
+    let (mut runtime, model_note, variant) = if let Some(requested) = &args.model {
+        let loaded = ConfigLoader::new(paths).load()?;
+        let (id, variant) = model::resolve(&loaded.catalog, requested)?;
+        let runtime = Runtime::build_loaded(options.with_model(id), loaded).await?;
+        (runtime, None, variant)
+    } else {
+        let (runtime, note) =
+            build_run_runtime(options.with_paths(paths), existing.as_ref()).await?;
+        (runtime, note, None)
+    };
 
-    let result = run_with_runtime(&runtime, &args, existing, mode, model_note).await;
+    let result = run_with_runtime(
+        &mut runtime,
+        &args,
+        existing,
+        mode,
+        model_note,
+        variant,
+        attachments,
+    )
+    .await;
     // T81: a one-shot `run` exits after its turn; stop any background shell the
     // turn left running so no process group outlives the CLI invocation.
     runtime.shutdown_background_shells().await;
@@ -675,39 +839,51 @@ fn resolve_continued_session(
                 session.workspace_path
             )));
         }
+        // Internal workers must resume through their parent, which supplies
+        // the delegated role, tool restrictions and permission context.
+        if session.parent_id.is_some() {
+            let option = if args.fork { "--fork" } else { "--session" };
+            return Err(CliError::Message(format!(
+                "{option} requires a top-level session. Resume this worker from its parent."
+            )));
+        }
         return Ok(Some(session));
     }
     if args.continue_session {
-        // Child sessions created by the `subagent` tool are internal: `--continue`
-        // picks the most recently updated *top-level* session of this workspace.
+        // Archive status only affects automatic selection. An explicit UUID
+        // above can resume an archived conversation without unarchiving it.
         let sessions = repository.list_sessions_for_workspace(workspace_key, None)?;
+        let archives = repository.session_archives()?;
         return match sessions
-            .into_iter()
-            .find(|session| session.parent_id.is_none())
+            .iter()
+            .find(|session| session.parent_id.is_none() && archives.get(&session.id) != Some(&true))
         {
-            Some(session) => Ok(Some(session)),
+            Some(session) => Ok(Some(session.clone())),
+            None if sessions.iter().any(|session| session.parent_id.is_none()) => Err(
+                CliError::Message(
+                    "no sessions to continue in this workspace. All conversations are archived. Use `opencode-rs sessions --archived --full` to find one and resume it with --session.".into()
+                ),
+            ),
             None => Err(CliError::Message(format!(
                 "no sessions to continue in this workspace (`{workspace_key}`); run `opencode-rs run \"<prompt>\"` to start a new session"
             ))),
         };
     }
+    if args.fork {
+        return Err(CliError::Message(
+            "--fork requires --continue or --session".into(),
+        ));
+    }
     Ok(None)
 }
 
-/// Build the runtime for a `run`: an explicit `--model` wins; for a continued
+/// Build the runtime without an explicit `--model`. For a continued
 /// session the recorded model is preferred and an unknown/removed model falls
 /// back (with a warning) to the configured mode model, like the desktop.
 async fn build_run_runtime(
     options: RuntimeOptions,
-    args: &RunArgs,
     existing: Option<&SessionRecord>,
 ) -> Result<(Runtime, Option<String>), CliError> {
-    if let Some(model) = &args.model {
-        return Ok((
-            Runtime::build(options.with_model(model.clone())).await?,
-            None,
-        ));
-    }
     let Some(session) = existing else {
         return Ok((Runtime::build(options).await?, None));
     };
@@ -763,14 +939,30 @@ fn resolve_requested_agent(runtime: &Runtime, requested: &str) -> Result<Option<
     )))
 }
 
+/// Match the desktop fork title convention, including the 120-character limit.
+pub(crate) fn run_fork_title(source: &str) -> String {
+    const SUFFIX: &str = " (fork)";
+    let base = match source.trim() {
+        "" => "Untitled session",
+        title => title,
+    };
+    let title = base
+        .chars()
+        .take(tui::sessions::MAX_SESSION_TITLE_CHARS - SUFFIX.len())
+        .collect::<String>();
+    format!("{}{SUFFIX}", title.trim_end())
+}
+
 /// Apply `--agent` / model / mode handling for the run, print non-fatal
 /// warnings, then drive one turn through [`execute_run`].
 async fn run_with_runtime(
-    runtime: &Runtime,
+    runtime: &mut Runtime,
     args: &RunArgs,
     existing: Option<SessionRecord>,
     mode: AgentMode,
     model_note: Option<String>,
+    variant: Option<model::Variant>,
+    attachments: Vec<UserAttachment>,
 ) -> Result<i32, CliError> {
     for outcome in &runtime.mcp_outcomes {
         if let McpServerOutcome::Failed { name, error } = outcome {
@@ -790,59 +982,79 @@ async fn run_with_runtime(
 
     let (existing, agent) = match existing {
         Some(mut session) => {
-            // --- agent selection: explicit wins, otherwise reuse the sidecar ---
+            let stored = runtime.repository.get_session_agent(session.id)?;
             let agent = match &explicit_agent {
-                Some(selected) => {
-                    runtime
-                        .repository
-                        .set_session_agent(session.id, selected.as_deref())?;
-                    selected.clone()
-                }
-                None => match runtime.repository.get_session_agent(session.id)? {
-                    Some(stored) if runtime.custom_primary_agent(&stored).is_some() => Some(stored),
+                Some(selected) => selected.clone(),
+                None => match &stored {
+                    Some(name) if runtime.custom_primary_agent(name).is_some() => {
+                        Some(name.clone())
+                    }
                     Some(stale) => {
                         eprintln!(
                             "warning: session `{}` was using agent `{stale}`, which is no longer loaded; continuing with the build agent",
                             session.id
                         );
-                        if let Err(error) = runtime.repository.set_session_agent(session.id, None) {
-                            tracing::warn!(%error, "failed to clear the stale session agent");
-                        }
                         None
                     }
                     None => None,
                 },
             };
-            // --- model / mode overrides are persisted on the session row ---
-            if session.model_id != runtime.model.id {
+            if args.fork {
+                let source_id = session.id;
+                let target = opencode_storage::repository::NewSession::new(
+                    &session.workspace_path,
+                    &runtime.model.id,
+                )
+                .with_title(
+                    args.title
+                        .clone()
+                        .unwrap_or_else(|| run_fork_title(&session.title)),
+                )
+                .with_mode(mode);
                 session = runtime
                     .repository
-                    .update_session_model(session.id, runtime.model.id.clone())?;
-            }
-            if session.mode != mode {
-                session = runtime.repository.update_session_mode(session.id, mode)?;
+                    .fork_session_for_run(&session, target, stored.as_deref(), agent.as_deref())
+                    .map_err(|error| {
+                        CliError::Message(format!("cannot fork session `{source_id}`: {error}"))
+                    })?
+                    .session;
+                eprintln!("Forked session {source_id} into {}", session.id);
+            } else {
+                if explicit_agent.is_some() {
+                    runtime
+                        .repository
+                        .set_session_agent(session.id, agent.as_deref())?;
+                } else if stored.is_some() && agent.is_none() {
+                    if let Err(error) = runtime.repository.set_session_agent(session.id, None) {
+                        tracing::warn!(%error, "failed to clear the stale session agent");
+                    }
+                }
+                if session.model_id != runtime.model.id {
+                    session = runtime
+                        .repository
+                        .update_session_model(session.id, runtime.model.id.clone())?;
+                }
+                if session.mode != mode {
+                    session = runtime.repository.update_session_mode(session.id, mode)?;
+                }
             }
             (Some(session), agent)
         }
         None => (None, explicit_agent.flatten()),
     };
-    if let (Some(explicit_model), Some(agent_name)) = (args.model.as_deref(), agent.as_deref()) {
-        if let Some(custom) = runtime.custom_primary_agent(agent_name) {
-            if custom
-                .definition
-                .model
-                .as_deref()
-                .is_some_and(|configured| configured != explicit_model)
-                && custom.model.id != runtime.model.id
-            {
-                eprintln!(
-                    "warning: agent `{agent_name}` defines model `{}`; it takes precedence over --model `{explicit_model}` for this turn",
-                    custom.model.id
-                );
-            }
-        }
+    let agent_override = agent
+        .as_deref()
+        .and_then(|name| runtime.custom_primary_agent(name))
+        .filter(|custom| custom.model.id != runtime.model.id);
+    if let (Some(explicit_model), Some(custom)) = (args.model.as_deref(), agent_override) {
+        eprintln!(
+            "warning: agent `{}` defines model `{}`; it takes precedence over --model `{explicit_model}` for this turn",
+            custom.definition.name, custom.model.id
+        );
+    } else if let Some(variant) = variant {
+        variant.apply(runtime);
     }
-    execute_run(runtime, existing, agent, &args.prompt, args.json, args.yes).await
+    execute_run(runtime, existing, agent, args, attachments).await
 }
 
 /// Run one turn, render its events, and return the exit code.
@@ -855,10 +1067,13 @@ async fn execute_run(
     runtime: &Runtime,
     existing: Option<SessionRecord>,
     agent: Option<String>,
-    prompt: &str,
-    json: bool,
-    auto_approve: bool,
+    args: &RunArgs,
+    attachments: Vec<UserAttachment>,
 ) -> Result<i32, CliError> {
+    let json = args.json || args.format == Some(RunFormat::Json);
+    let auto_approve = args.yes;
+    #[cfg(unix)]
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut receiver = runtime.events.subscribe();
     let resumed = existing.is_some();
     let session = match existing {
@@ -872,7 +1087,8 @@ async fn execute_run(
             session
         }
         None => {
-            let session = runtime.create_session()?;
+            let session =
+                runtime.create_session_with_title(args.title.as_deref().unwrap_or_default())?;
             if let Some(agent) = &agent {
                 if let Err(error) = runtime
                     .repository
@@ -887,6 +1103,16 @@ async fn execute_run(
             session
         }
     };
+    if args.archived {
+        // Only fresh rows reach this branch. No user prompt or tool call
+        // should run until the newly created chat is marked archived.
+        session::set_archived(
+            &runtime.repository,
+            session.id,
+            &runtime.workspace_key,
+            true,
+        )?;
+    }
     let effective_mode = session.mode;
     if resumed {
         eprintln!(
@@ -897,11 +1123,14 @@ async fn execute_run(
             agent.as_deref().unwrap_or("build")
         );
     }
-    let runner = runtime.runner_for_agent(&session, agent.as_deref());
+    let runner = runtime
+        .runner_for_agent(&session, agent.as_deref())
+        .with_one_shot_titles();
     let ctrl_c = runtime::spawn_ctrl_c_canceller(&runner);
 
     let turn_done = Arc::new(Notify::new());
     let mut renderer = EventRenderer::new(json);
+    renderer.thinking = args.thinking;
     let printer = render_events(
         &mut receiver,
         &mut renderer,
@@ -909,11 +1138,28 @@ async fn execute_run(
         session.id,
     );
     let turn = async {
-        let result = runner.run_turn(prompt).await;
+        let result = runner
+            .run_turn_with_attachments(&args.prompt.join(" "), attachments)
+            .await;
         turn_done.notify_one();
         result
     };
-    let (turn_result, print_result) = tokio::join!(turn, printer);
+    let execution = async { tokio::join!(turn, printer) };
+    #[cfg(unix)]
+    let ((turn_result, print_result), terminated) = {
+        tokio::pin!(execution);
+        tokio::select! {
+            result = &mut execution => (result, false),
+            Some(()) = terminate.recv() => {
+                // Drain the same turn and its events before the normal runtime
+                // shutdown, including process-group and MCP cleanup.
+                runner.cancel();
+                (execution.await, true)
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let ((turn_result, print_result), terminated) = (execution.await, false);
     ctrl_c.abort();
 
     // T93: touch `sessions.updated_at` after every attempted turn so a later
@@ -936,6 +1182,9 @@ async fn execute_run(
     let denied = runtime.permission_tracker.is_denied();
     let code = runtime::exit_code_for(&outcome, denied);
     renderer.finish(&outcome, denied)?;
+    if terminated && code == runtime::EXIT_CANCELLED {
+        return Ok(143);
+    }
     if code == EXIT_PERMISSION_DENIED {
         if auto_approve {
             eprintln!("error: permission denied: an explicit \"deny\" rule blocked a tool action");
@@ -966,15 +1215,7 @@ async fn render_events(
             received = receiver.recv() => {
                 match received {
                     Ok(event) => {
-                        renderer.handle(&event)?;
-                        // A General/Explore subagent emits its own TurnFinished
-                        // on the shared event bus. Only the parent session's
-                        // finish ends the headless render loop — child finishes
-                        // must not truncate the parent's tool result/final text.
-                        if matches!(
-                            event,
-                            AgentEvent::TurnFinished { session_id, .. } if session_id == parent_session_id
-                        ) {
+                        if renderer.handle_for_turn(&event, parent_session_id)? {
                             break 'events;
                         }
                     }
@@ -985,32 +1226,39 @@ async fn render_events(
                 }
             }
             _ = notified.as_mut() => {
-                // The turn future finished: drain whatever is still buffered.
-                loop {
-                    match receiver.try_recv() {
-                        Ok(event) => {
-                            renderer.handle(&event)?;
-                            if matches!(event, AgentEvent::TurnFinished { .. }) {
-                                break 'events;
-                            }
-                        }
-                        Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
-                            eprintln!("warning: event stream lagged; {skipped} events were dropped");
-                        }
-                        Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed) => {
-                            break 'events;
-                        }
-                    }
-                }
+                return drain_turn_events(receiver, renderer, parent_session_id);
             }
         }
     }
     Ok(())
 }
 
+fn drain_turn_events(
+    receiver: &mut broadcast::Receiver<AgentEvent>,
+    renderer: &mut EventRenderer,
+    parent_session_id: Uuid,
+) -> io::Result<()> {
+    loop {
+        match receiver.try_recv() {
+            Ok(event) => {
+                if renderer.handle_for_turn(&event, parent_session_id)? {
+                    return Ok(());
+                }
+            }
+            Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                eprintln!("warning: event stream lagged; {skipped} events were dropped");
+            }
+            Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed) => {
+                return Ok(())
+            }
+        }
+    }
+}
+
 /// Renders `AgentEvent`s as either NDJSON (`--json`) or a human-readable stream.
 struct EventRenderer {
     json: bool,
+    thinking: bool,
     streamed_text: bool,
     text_ends_with_newline: bool,
     input_tokens: u32,
@@ -1022,12 +1270,27 @@ impl EventRenderer {
     fn new(json: bool) -> Self {
         Self {
             json,
+            thinking: false,
             streamed_text: false,
             text_ends_with_newline: false,
             input_tokens: 0,
             output_tokens: 0,
             cost_usd: 0.0,
         }
+    }
+
+    /// Subagents finish on the shared bus before their parent has emitted
+    /// its tool result. Both the live stream and final drain use this boundary.
+    fn handle_for_turn(&mut self, event: &AgentEvent, parent: Uuid) -> io::Result<bool> {
+        // The shared bus also carries worker output. Keep the complete
+        // machine stream, but never splice a worker's prose into an answer.
+        if !self.json
+            && matches!(event, AgentEvent::TextDelta {session_id,..} | AgentEvent::ReasoningDelta {session_id,..} if *session_id != parent)
+        {
+            return Ok(false);
+        }
+        self.handle(event)?;
+        Ok(matches!(event, AgentEvent::TurnFinished { session_id, .. } if *session_id == parent))
     }
 
     fn handle(&mut self, event: &AgentEvent) -> io::Result<()> {
@@ -1052,9 +1315,21 @@ impl EventRenderer {
                 model_id,
                 ..
             } => {
-                eprintln!("session {session_id} ({mode}, {model_id})");
+                eprintln!(
+                    "session {session_id} ({mode}, {})",
+                    display::label(model_id)
+                );
+            }
+            AgentEvent::ReasoningDelta { delta, .. } if self.thinking => {
+                let mut stderr = io::stderr().lock();
+                stderr.write_all(display::prose(delta).as_bytes())?;
+                stderr.flush()?;
             }
             AgentEvent::TextDelta { delta, .. } => {
+                let delta = display::prose(delta);
+                if delta.is_empty() {
+                    return Ok(());
+                }
                 let mut stdout = io::stdout().lock();
                 stdout.write_all(delta.as_bytes())?;
                 stdout.flush()?;
@@ -1064,7 +1339,11 @@ impl EventRenderer {
             AgentEvent::ToolCallStarted {
                 name, arguments, ..
             } => {
-                eprintln!("tool {name} {arguments}");
+                eprintln!(
+                    "tool {} {}",
+                    display::label(name),
+                    display::label(&arguments.to_string())
+                );
             }
             AgentEvent::ToolCallCompleted {
                 name,
@@ -1074,9 +1353,13 @@ impl EventRenderer {
             } => {
                 if *is_error {
                     let first = output.lines().next().unwrap_or_default();
-                    eprintln!("tool {name} failed: {}", truncate_chars(first.trim(), 200));
+                    eprintln!(
+                        "tool {} failed: {}",
+                        display::label(name),
+                        display::label(&truncate_chars(first.trim(), 200))
+                    );
                 } else {
-                    eprintln!("tool {name} ok");
+                    eprintln!("tool {} ok", display::label(name));
                 }
             }
             AgentEvent::StepFinished {
@@ -1093,7 +1376,7 @@ impl EventRenderer {
                 fatal: false,
                 ..
             } => {
-                eprintln!("warning: {message}");
+                eprintln!("warning: {}", display::prose(message));
             }
             _ => {}
         }
@@ -1145,11 +1428,22 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 // `sessions`
 // ---------------------------------------------------------------------------
 
-async fn sessions_command(args: SessionsArgs) -> Result<i32, CliError> {
+async fn sessions_command(args: SessionsArgs, workspace_only: bool) -> Result<i32, CliError> {
     let workspace_root = runtime::current_workspace_root()?;
     let paths = runtime::config_paths(&workspace_root)?;
     let repository = SqliteRepository::open(runtime::database_path(&paths))?;
-    let sessions = repository.list_sessions()?;
+    let sessions = if args.archived || workspace_only {
+        let archives = repository.session_archives()?;
+        let mut local =
+            repository.list_sessions_for_workspace(&normalize_path(&workspace_root), None)?;
+        local.retain(|session| {
+            session.parent_id.is_none()
+                && archives.get(&session.id).copied().unwrap_or(false) == args.archived
+        });
+        local
+    } else {
+        repository.list_sessions()?
+    };
 
     if let Some(query) = args.search.as_deref() {
         let normalized = search::normalize_query(query);
@@ -1164,10 +1458,10 @@ async fn sessions_command(args: SessionsArgs) -> Result<i32, CliError> {
             return Ok(EXIT_SUCCESS);
         }
         if hits.is_empty() {
-            println!("No sessions matched `{normalized}`.");
+            println!("No sessions matched `{}`.", display::label(&normalized));
             return Ok(EXIT_SUCCESS);
         }
-        print!("{}", format_search_hits(&hits));
+        print!("{}", format_search_hits(&hits, args.full));
         io::stdout().flush()?;
         return Ok(EXIT_SUCCESS);
     }
@@ -1190,23 +1484,33 @@ async fn sessions_command(args: SessionsArgs) -> Result<i32, CliError> {
                 "No sessions shown (--limit {}).",
                 args.limit.unwrap_or_default()
             );
+        } else if args.archived {
+            println!("No archived sessions in this workspace.");
         } else {
             println!("No sessions yet. Run `opencode-rs run \"<prompt>\"` to create one.");
         }
         return Ok(EXIT_SUCCESS);
     }
-    print!("{}", format_sessions_table(&sessions));
+    print!("{}", format_sessions_table(&sessions, args.full));
     io::stdout().flush()?;
     Ok(EXIT_SUCCESS)
 }
 
-fn format_sessions_table(sessions: &[SessionRecord]) -> String {
+fn display_session_id(id: Uuid, full: bool) -> String {
+    if full {
+        id.to_string()
+    } else {
+        short_id(id)
+    }
+}
+
+fn format_sessions_table(sessions: &[SessionRecord], full: bool) -> String {
     let headers = ["ID", "MODE", "MODEL", "UPDATED", "TITLE"];
     let rows: Vec<Vec<String>> = sessions
         .iter()
         .map(|session| {
             vec![
-                short_id(session.id),
+                display_session_id(session.id, full),
                 session.mode.as_str().to_owned(),
                 session.model_id.clone(),
                 format_utc_millis(session.updated_at),
@@ -1223,7 +1527,7 @@ fn format_sessions_table(sessions: &[SessionRecord]) -> String {
 
 /// Human-readable search result blocks: one header line, a metadata line and
 /// up to two indented snippets per hit.
-fn format_search_hits(hits: &[search::SessionSearchHit]) -> String {
+fn format_search_hits(hits: &[search::SessionSearchHit], full: bool) -> String {
     let mut output = String::new();
     for (index, hit) in hits.iter().enumerate() {
         if index > 0 {
@@ -1232,9 +1536,13 @@ fn format_search_hits(hits: &[search::SessionSearchHit]) -> String {
         let title = if hit.session.title.trim().is_empty() {
             "(untitled)".to_owned()
         } else {
-            hit.session.title.clone()
+            display::label(&hit.session.title).into_owned()
         };
-        output.push_str(&format!("{}  {}\n", short_id(hit.session.id), title));
+        output.push_str(&format!(
+            "{}  {}\n",
+            display_session_id(hit.session.id, full),
+            title
+        ));
         output.push_str(&format!(
             "  {} · {} · {} match{} ({} title, {} message, {} tool) · {}\n",
             hit.session.mode.as_str(),
@@ -1244,13 +1552,13 @@ fn format_search_hits(hits: &[search::SessionSearchHit]) -> String {
             hit.title_matches,
             hit.message_matches,
             hit.tool_matches,
-            hit.session.workspace_path,
+            display::label(&hit.session.workspace_path),
         ));
         for snippet in &hit.snippets {
             output.push_str(&format!(
                 "  [{}] {}\n",
                 snippet.source.as_str(),
-                snippet.text
+                display::label(&snippet.text)
             ));
         }
     }
@@ -1348,7 +1656,7 @@ fn print_history_outcome(
         println!("  (the snapshot recorded no files)");
     } else {
         for file in &outcome.restored_files {
-            println!("  {file}");
+            println!("  {}", display::label(file));
         }
     }
     Ok(())
@@ -1488,7 +1796,7 @@ fn format_row(cells: &[&str], widths: &[usize]) -> String {
     let mut line = String::new();
     let last = cells.len().saturating_sub(1);
     for (index, cell) in cells.iter().enumerate() {
-        line.push_str(cell);
+        line.push_str(&display::label(cell));
         if index != last {
             let padding = widths
                 .get(index)
@@ -1523,7 +1831,7 @@ async fn export_command(args: ExportArgs) -> Result<i32, CliError> {
     let workspace_key = opencode_core::normalize_path(&workspace_root);
     let paths = runtime::config_paths(&workspace_root)?;
     let repository = SqliteRepository::open(runtime::database_path(&paths))?;
-    let session = match args.session {
+    let session = match args.session.or(args.session_flag) {
         Some(id) => repository
             .get_session(id)?
             .ok_or_else(|| CliError::Message(format!("session `{id}` was not found")))?,
@@ -1543,7 +1851,12 @@ async fn export_command(args: ExportArgs) -> Result<i32, CliError> {
             })?
         }
     };
-    let payload = transfer::export_session_json(&repository, &session)?;
+    let (payload, sanitized_count) = if args.sanitize {
+        let (summary, count) = transfer::export_sanitized_session_json(&repository, &session)?;
+        (summary, Some(count))
+    } else {
+        (transfer::export_session_json(&repository, &session)?, None)
+    };
     match &args.output {
         None => {
             // stdout exports are always the T20 JSON payload, with or without --json.
@@ -1552,6 +1865,17 @@ async fn export_command(args: ExportArgs) -> Result<i32, CliError> {
         }
         Some(path) => {
             transfer::write_export_atomic(path, &payload)?;
+            if let Some(message_count) = sanitized_count {
+                if args.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({"sanitized":true, "messages":message_count, "bytes":payload.len()})
+                    );
+                } else {
+                    println!("Exported sanitized summary ({message_count} messages).");
+                }
+                return Ok(EXIT_SUCCESS);
+            }
             let message_count = repository.load_messages(session.id)?.len();
             if args.json {
                 let summary = ExportJson {
@@ -1619,7 +1943,7 @@ async fn import_command(args: ImportArgs) -> Result<i32, CliError> {
         println!("{}", serde_json::to_string(&payload)?);
     } else {
         println!("Imported session {}", result.session.id);
-        println!("  title: {}", result.session.title);
+        println!("  title: {}", display::label(&result.session.title));
         println!(
             "  messages: {} ({} parts)",
             result.message_count, result.part_count
@@ -1725,7 +2049,10 @@ async fn review_command(args: ReviewArgs) -> Result<i32, CliError> {
     if args.json {
         println!("{}", serde_json::to_string(&review)?);
     } else {
-        print!("{}", format_review(&review, args.source, args.session));
+        print!(
+            "{}",
+            display::prose(&format_review(&review, args.source, args.session))
+        );
         io::stdout().flush()?;
     }
     Ok(EXIT_SUCCESS)
@@ -2184,4 +2511,60 @@ pub(crate) fn read_secret_line() -> io::Result<String> {
         }
     }
     Ok(value)
+}
+
+#[cfg(test)]
+mod event_tests {
+    use super::*;
+
+    #[test]
+    fn human_cli_does_not_stream_worker_text_or_injected_table_rows() {
+        let mut renderer = EventRenderer::new(false);
+        let worker = AgentEvent::TextDelta {
+            session_id: Uuid::new_v4(),
+            message_id: Uuid::new_v4(),
+            delta: "worker answer".into(),
+        };
+        assert!(!renderer.handle_for_turn(&worker, Uuid::new_v4()).unwrap());
+        assert!(!renderer.streamed_text);
+        let table = render_table(&["TITLE"], &[vec!["one\nrow\u{1b}".into()]]);
+        assert_eq!(table.lines().count(), 2);
+        assert!(!table.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn draining_buffered_child_finish_keeps_parent_usage_and_stops_at_parent_finish() {
+        let parent = Uuid::new_v4();
+        let (tx, mut rx) = broadcast::channel(8);
+        let finished = |session_id| AgentEvent::TurnFinished {
+            session_id,
+            steps: 1,
+            reason: TurnStopReason::Completed,
+        };
+        let step = AgentEvent::StepFinished {
+            session_id: parent,
+            message_id: Uuid::new_v4(),
+            step: 2,
+            model_id: "mock".into(),
+            usage: opencode_core::TokenUsage {
+                input_tokens: 12,
+                output_tokens: 4,
+                ..Default::default()
+            },
+            cost_usd: 0.25,
+        };
+        for event in [
+            finished(Uuid::new_v4()),
+            step.clone(),
+            finished(parent),
+            step.clone(),
+        ] {
+            tx.send(event).unwrap();
+        }
+        let mut renderer = EventRenderer::new(false);
+        drain_turn_events(&mut rx, &mut renderer, parent).unwrap();
+        assert_eq!((renderer.input_tokens, renderer.output_tokens), (12, 4));
+        assert_eq!(renderer.cost_usd, 0.25);
+        assert_eq!(rx.try_recv().unwrap(), step);
+    }
 }

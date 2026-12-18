@@ -7,15 +7,14 @@
 //! [`LspManager::with_transport`](crate::lsp::LspManager::with_transport).
 
 use std::io;
-use std::process::Stdio;
 use std::sync::Mutex as StdMutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
-use tokio::process::{Child, Command};
 
 use super::{lock_unpoisoned, Language, LspServerConfig};
+use crate::child_command::ServerChild;
 
 /// A live byte-stream connection to one language server.
 pub struct LspConnection {
@@ -70,27 +69,22 @@ impl LspTransport for CommandTransport {
         tracing::debug!(
             language = %language,
             command = %server.command,
-            args = ?server.args,
+            argument_count = server.args.len(),
             "spawning language server"
         );
-        let mut command = Command::new(&server.command);
-        command.args(&server.args);
-        command.envs(&server.env);
-        command.stdin(Stdio::piped());
-        command.stdout(Stdio::piped());
-        command.stderr(Stdio::piped());
-        command.kill_on_drop(true);
-
-        let mut child = command.spawn()?;
+        let mut child =
+            crate::child_command::spawn(&server.command, &server.args, &server.env, None)?;
         let stdin = child
+            .process
             .stdin
             .take()
             .ok_or_else(|| io::Error::other("language server stdin was not captured"))?;
         let stdout = child
+            .process
             .stdout
             .take()
             .ok_or_else(|| io::Error::other("language server stdout was not captured"))?;
-        if let Some(stderr) = child.stderr.take() {
+        if let Some(stderr) = child.process.stderr.take() {
             tokio::spawn(drain_stderr(stderr));
         }
         let process = CommandProcess {
@@ -105,7 +99,7 @@ impl LspTransport for CommandTransport {
 }
 
 struct CommandProcess {
-    child: StdMutex<Option<Child>>,
+    child: StdMutex<Option<ServerChild>>,
 }
 
 impl CommandProcess {
@@ -114,7 +108,7 @@ impl CommandProcess {
     fn poll_exit(&self) -> io::Result<bool> {
         let mut guard = lock_unpoisoned(&self.child);
         let status = match guard.as_mut() {
-            Some(child) => child.try_wait()?,
+            Some(child) => child.process.try_wait()?,
             None => return Ok(true),
         };
         if status.is_some() {

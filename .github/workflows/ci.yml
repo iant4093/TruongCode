@@ -20,62 +20,42 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Many Windows test executables link the whole desktop or CLI runtime.
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
 
 jobs:
-  rust:
-    name: Rust (${{ matrix.name }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: macOS
-            os: macos-latest
-          - name: Windows
-            os: windows-latest
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+  checks:
+    name: Frontend and release checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    defaults:
+      run:
+        working-directory: apps/desktop
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: ". -> target"
-          cache-on-failure: true
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: apps/desktop/package-lock.json
-
-      - name: Desktop frontend build
-        # clippy/test compile the `truongcode-desktop` workspace member, whose
-        # Tauri context embeds `apps/desktop/dist` at compile time.
-        shell: bash
+      - id: version
         run: |
-          cd apps/desktop
-          npm ci
-          npm run build
+          base=$(node -p "require('./src-tauri/tauri.conf.json').version.split('.').slice(0,2).join('.')")
+          echo "version=${base}.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+      - run: node --test scripts/artifacts.test.mjs
+      - run: npm ci
+      - run: npm run check
+      - run: npm test
+      - run: npm run build
 
-      - name: Rust format and lint
-        # Runs on both OSes so platform-specific cfg(windows) / cfg(unix) code is linted.
-        # Pinned so a new stable release cannot add lints that fail unrelated changes.
-        shell: bash
-        run: |
-          rustup toolchain install 1.94.0 --profile minimal -c clippy,rustfmt
-          cargo +1.94.0 fmt --all -- --check
-          cargo +1.94.0 clippy --workspace --all-targets --locked -- -D warnings
-
-      - name: Rust tests
-        shell: bash
-        run: cargo +1.94.0 test --workspace --locked
-
-  installers:
-    name: Installers (${{ matrix.name }})
-    needs: rust
+  build:
+    name: Build (${{ matrix.name }})
+    needs: checks
     strategy:
       fail-fast: false
       matrix:
@@ -87,76 +67,102 @@ jobs:
             os: windows-latest
             bundles: nsis
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 90
+    env:
+      VERSION: ${{ needs.checks.outputs.version }}
+      SIGNED: ${{ github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: apps/desktop/package-lock.json
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
         with:
+          toolchain: 1.94.0
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: ". -> target"
-          cache-on-failure: true
 
-      - name: Version
-        id: version
-        shell: bash
-        run: |
-          base=$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version.split('.').slice(0,2).join('.')")
-          echo "version=${base}.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
-
-      - name: Install desktop dependencies and build frontend
+      - name: Build frontend for the embedded Tauri context
         working-directory: apps/desktop
+        shell: bash
         run: |
           npm ci
           npm run build
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
 
-      - name: Build installers
+      - name: Build and exercise standalone CLI
+        shell: bash
+        run: |
+          cargo build --release --locked -p opencode-tui --bin opencode-rs
+          mkdir -p release-assets
+          cli="$PWD/target/release/opencode-rs"
+          cd "$RUNNER_TEMP"
+          "$cli" --version
+          "$cli" run --help
+          "$cli" models --json > bundled-models.json
+          node -e "if (!require('./bundled-models.json').models?.length) throw new Error('Empty built-in model catalog')"
+      - name: Archive Windows CLI
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path target/release/opencode-rs.exe -DestinationPath release-assets/TruongCode-CLI-Windows-x64.zip
+      - name: Archive macOS CLI
+        if: runner.os == 'macOS'
+        run: tar -czf release-assets/TruongCode-CLI-macOS-arm64.tar.gz -C target/release opencode-rs
+
+      - name: Build desktop executable
+        working-directory: apps/desktop
+        shell: bash
+        run: |
+          node node_modules/@tauri-apps/cli/tauri.js build --ci --no-bundle \
+            --config "{\"version\":\"$VERSION\",\"build\":{\"beforeBuildCommand\":null}}" -- --locked
+
+      - name: Package native installers
         working-directory: apps/desktop
         shell: bash
         env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
-          VERSION: ${{ steps.version.outputs.version }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ env.SIGNED == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ env.SIGNED == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
           BUNDLES: ${{ matrix.bundles }}
         run: |
-          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then updater=true; else updater=false; fi
-          npx tauri build --bundles "$BUNDLES" \
-            --config "{\"version\":\"$VERSION\",\"bundle\":{\"createUpdaterArtifacts\":$updater}}"
-
-      - name: Collect installers
-        shell: bash
-        run: |
-          mkdir -p release-assets
-          b=""
-          for candidate in target/release/bundle apps/desktop/src-tauri/target/release/bundle apps/desktop/target/release/bundle; do
-            if [ -d "$candidate" ]; then b="$candidate"; break; fi
-          done
-          if [ -z "$b" ]; then
-            echo "No Tauri bundle output found" >&2
+          if [[ "$SIGNED" == true && -z "$TAURI_SIGNING_PRIVATE_KEY" ]]; then
+            echo "::error::Publishing requires a Tauri signing key"
             exit 1
           fi
-          echo "Using bundle directory: $b"
-          if [ "$RUNNER_OS" = "macOS" ]; then
-            cp "$b"/dmg/*.dmg release-assets/TruongCode-macOS.dmg
-            if [ -f "$b/macos/TruongCode.app.tar.gz.sig" ]; then
-              cp "$b/macos/TruongCode.app.tar.gz" release-assets/TruongCode-macOS.app.tar.gz
-              cp "$b/macos/TruongCode.app.tar.gz.sig" release-assets/TruongCode-macOS.app.tar.gz.sig
-            fi
-          else
-            installers=("$b"/nsis/*-setup.exe)
-            setup="${installers[0]}"
-            cp "$setup" release-assets/TruongCode-Windows-Setup.exe
-            if [ -f "$setup.sig" ]; then cp "$setup.sig" release-assets/TruongCode-Windows-Setup.exe.sig; fi
-          fi
-          ls -la release-assets
+          node node_modules/@tauri-apps/cli/tauri.js bundle --ci --bundles "$BUNDLES" \
+            --config "{\"version\":\"$VERSION\",\"bundle\":{\"createUpdaterArtifacts\":$SIGNED}}"
+
+      - name: Collect versioned installers
+        shell: bash
+        run: |
+          node --input-type=module <<'NODE'
+          import { stage, platformKey } from './apps/desktop/scripts/artifacts.mjs';
+          stage('target/release/bundle', 'release-assets', platformKey(), process.env.VERSION, process.env.SIGNED === 'true');
+          NODE
+
+      - name: Smoke test Windows installation
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'TruongCode smoke'
+          $setup = Start-Process -FilePath ".\release-assets\TruongCode-Windows-Setup.exe" -ArgumentList "/S /D=$dir" -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw "NSIS exited with $($setup.ExitCode)" }
+          $installed = Join-Path $dir 'truongcode-desktop.exe'
+          node --input-type=module -e "import {verifyWindowsInstall} from './apps/desktop/scripts/artifacts.mjs'; verifyWindowsInstall('target/release/truongcode-desktop.exe', process.argv[1]);" "$installed"
+          if ($LASTEXITCODE -ne 0) { throw 'Installer verification failed' }
+          $loader = 'target/release/WebView2Loader.dll'
+          if (Test-Path -LiteralPath $loader) {
+            $installedLoader = Get-FileHash -LiteralPath (Join-Path $dir 'WebView2Loader.dll')
+            if ($installedLoader.Hash -ne (Get-FileHash -LiteralPath $loader).Hash) { throw 'WebView2 loader mismatch' }
+          }
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -167,7 +173,9 @@ jobs:
 
   release:
     name: Publish release
-    needs: installers
+    needs: [checks, build]
+    env:
+      VERSION: ${{ needs.checks.outputs.version }}
     # Ordinary pushes produce test artifacts. Publishing is explicit after desktop acceptance testing.
     if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
@@ -209,40 +217,19 @@ jobs:
       - name: Compose updater manifest and checksums
         shell: bash
         run: |
-          base=$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version.split('.').slice(0,2).join('.')")
-          version="${base}.${GITHUB_RUN_NUMBER}"
-          echo "VERSION=$version" >> "$GITHUB_ENV"
-          VERSION="$version" node <<'NODE'
-            const fs = require("fs");
-            const v = process.env.VERSION;
-            const url = (f) => `https://github.com/${process.env.GITHUB_REPOSITORY}/releases/download/v${v}/${f}`;
-            const entries = [
-              ["darwin-aarch64", "TruongCode-macOS.app.tar.gz"],
-              ["windows-x86_64", "TruongCode-Windows-Setup.exe"],
-            ];
-            const missing = entries.filter(([, file]) =>
-              !fs.existsSync(`release-assets/${file}`) || !fs.existsSync(`release-assets/${file}.sig`)
-            );
-            if (missing.length > 0) {
-              console.error(
-                "Refusing to publish release with missing updater artifacts/signatures:",
-                missing.map(([p, f]) => `${p} (${f})`).join(", ")
-              );
-              process.exit(1);
-            }
-            const platforms = Object.fromEntries(
-              entries.map(([platform, file]) => {
-                const signature = fs.readFileSync(`release-assets/${file}.sig`, "utf8").trim();
-                if (!signature) throw new Error(`Empty updater signature for ${platform}`);
-                return [platform, { signature, url: url(file) }];
-              })
-            );
-            const notes = fs.readFileSync("release-notes.txt", "utf8").trim() || `TruongCode ${v}`;
-            const manifest = { version: v, notes, pub_date: new Date().toISOString(), platforms };
-            fs.writeFileSync("release-assets/latest.json", JSON.stringify(manifest, null, 2));
+          node --input-type=module <<'NODE'
+          import { readFileSync, writeFileSync } from 'node:fs';
+          import { manifest, verifyUpdater } from './apps/desktop/scripts/artifacts.mjs';
+          const key = JSON.parse(readFileSync('apps/desktop/src-tauri/tauri.conf.json', 'utf8')).plugins.updater.pubkey;
+          const notes = readFileSync('release-notes.txt', 'utf8').trim();
+          const data = manifest('release-assets', process.env.GITHUB_REPOSITORY, process.env.VERSION, notes);
+          for (const { signature, url } of Object.values(data.platforms)) {
+            verifyUpdater('release-assets/' + url.split('/').at(-1), signature, key, data.version);
+          }
+          writeFileSync('release-assets/latest.json', JSON.stringify(data, null, 2));
           NODE
           rm -f release-assets/*.sig
-          (cd release-assets && sha256sum -- * > SHA256SUMS)
+          (cd release-assets && sha256sum -- * > SHA256SUMS && sha256sum --check SHA256SUMS)
           ls -la release-assets
 
       - name: Publish GitHub release

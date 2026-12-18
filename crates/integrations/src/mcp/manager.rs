@@ -690,11 +690,18 @@ impl McpManager {
                 errors: Vec::new(),
             });
         }
-        let mut targets = self.catalog_targets();
+        self.aggregate_catalog(&self.catalog_targets()).await
+    }
+
+    /// Use exactly the connections that the caller authorized, even if more
+    /// servers connected while a permission prompt was pending.
+    pub(super) async fn aggregate_catalog(
+        &self,
+        targets: &[CatalogTarget],
+    ) -> Result<McpResourceCatalog, McpError> {
         if targets.is_empty() {
             return Err(McpError::NoServersConnected);
         }
-        targets.sort_by(|left, right| left.server.cmp(&right.server));
         let fetches = targets.iter().map(|target| self.fetch_catalog(target));
         let results = futures::future::join_all(fetches).await;
         let mut catalog = McpResourceCatalog::default();
@@ -722,21 +729,26 @@ impl McpManager {
         server: &str,
         uri: &str,
     ) -> Result<McpResourceRead, McpError> {
-        let server = server.trim();
-        let Some(uri) = super::limits::valid_identifier(uri, MAX_RESOURCE_URI_CHARS) else {
-            return Err(McpError::InvalidResourceUri {
-                message: format!(
-                    "resource URI is empty, longer than {MAX_RESOURCE_URI_CHARS} characters or contains control characters"
-                ),
-            });
-        };
-        let target = self.catalog_target(server)?;
-        if !target.capabilities.resources {
-            return Err(McpError::ResourceNotAvailable {
-                uri: uri.to_owned(),
-                message: format!("server `{server}` does not expose resources"),
-            });
-        }
+        self.read_resource_auto(uri, Some(server)).await
+    }
+
+    /// Resolve to one connection before issuing a read. Never send a URI to
+    /// another server just because the first server rejected it.
+    pub async fn read_resource_auto(
+        &self,
+        uri: &str,
+        server: Option<&str>,
+    ) -> Result<McpResourceRead, McpError> {
+        let (uri, target) = self.resource_target(server, uri)?;
+        self.read_from_target(&target, &uri).await
+    }
+
+    pub(super) async fn read_from_target(
+        &self,
+        target: &CatalogTarget,
+        uri: &str,
+    ) -> Result<McpResourceRead, McpError> {
+        let server = target.server.as_str();
         let timeout = self.inner.request_timeout;
         call_with_timeout(
             timeout,
@@ -760,77 +772,6 @@ impl McpManager {
         })
     }
 
-    /// Read a resource with an optional server, resolving the server automatically when it is
-    /// omitted: startup-cached resource lists are checked first (in server-name order), then
-    /// every connected resource-capable server is tried in order. The first successful read
-    /// wins; when all fail, a single clean [`McpError::ResourceNotAvailable`] names the URI and
-    /// the aggregated reasons.
-    pub async fn read_resource_auto(
-        &self,
-        uri: &str,
-        server: Option<&str>,
-    ) -> Result<McpResourceRead, McpError> {
-        if let Some(server) = server {
-            return self.read_resource(server, uri).await;
-        }
-        let Some(uri) = super::limits::valid_identifier(uri, MAX_RESOURCE_URI_CHARS) else {
-            return Err(McpError::InvalidResourceUri {
-                message: format!(
-                    "resource URI is empty, longer than {MAX_RESOURCE_URI_CHARS} characters or contains control characters"
-                ),
-            });
-        };
-        let mut candidates: Vec<String> = {
-            let state = self.lock_state();
-            let mut matching: Vec<String> = state
-                .entries
-                .iter()
-                .filter(|entry| {
-                    entry.info.resource_count > 0
-                        && entry.resources.iter().any(|resource| resource.uri == uri)
-                })
-                .map(|entry| entry.info.name.clone())
-                .collect();
-            matching.sort();
-            matching
-        };
-        let targets = self.catalog_targets();
-        if targets.is_empty() {
-            return Err(McpError::NoServersConnected);
-        }
-        for target in &targets {
-            if target.capabilities.resources
-                && !candidates.iter().any(|name| name == &target.server)
-            {
-                candidates.push(target.server.clone());
-            }
-        }
-        let mut failures: Vec<String> = Vec::new();
-        let mut resource_servers = 0usize;
-        for candidate in candidates {
-            let Some(target) = targets.iter().find(|target| target.server == candidate) else {
-                continue;
-            };
-            if !target.capabilities.resources {
-                continue;
-            }
-            resource_servers += 1;
-            match self.read_resource(&candidate, uri).await {
-                Ok(read) => return Ok(read),
-                Err(error) => failures.push(format!("{candidate}: {}", short_error(&error))),
-            }
-        }
-        let message = if resource_servers == 0 {
-            "no connected server exposes resources".to_owned()
-        } else {
-            failures.join("; ")
-        };
-        Err(McpError::ResourceNotAvailable {
-            uri: uri.to_owned(),
-            message,
-        })
-    }
-
     /// Subscribe to `notifications/resources/updated` for one resource URI (T87
     /// `resources/subscribe`).
     ///
@@ -841,7 +782,8 @@ impl McpManager {
     /// servers yield [`McpError::ServerNotConnected`]; a server without the capability, a
     /// `-32601` answer or a rejected URI yields a clean [`McpError::ResourceNotAvailable`].
     pub async fn subscribe_resource(&self, server: &str, uri: &str) -> Result<(), McpError> {
-        let (server, uri, target) = self.subscription_target(server, uri)?;
+        let (uri, target) = self.resource_target(Some(server), uri)?;
+        let server = target.server.clone();
         let timeout = self.inner.request_timeout;
         call_with_timeout(
             timeout,
@@ -876,7 +818,8 @@ impl McpManager {
     /// is removed from [`McpManager::subscriptions`] and a
     /// [`McpCatalogChangeKind::Subscriptions`] change is published.
     pub async fn unsubscribe_resource(&self, server: &str, uri: &str) -> Result<(), McpError> {
-        let (server, uri, target) = self.subscription_target(server, uri)?;
+        let (uri, target) = self.resource_target(Some(server), uri)?;
+        let server = target.server.clone();
         let timeout = self.inner.request_timeout;
         call_with_timeout(
             timeout,
@@ -905,13 +848,14 @@ impl McpManager {
         Ok(())
     }
 
-    /// Validate `(server, uri)` for a subscription request and return the connected target.
-    fn subscription_target(
+    /// Validate a resource identifier and pin its destination without network
+    /// I/O. If omitted, only an exact unique catalog match or a sole capable
+    /// connection can identify the server. A template is not an exact match.
+    pub(super) fn resource_target(
         &self,
-        server: &str,
+        server: Option<&str>,
         uri: &str,
-    ) -> Result<(String, String, CatalogTarget), McpError> {
-        let server = server.trim();
+    ) -> Result<(String, CatalogTarget), McpError> {
         let Some(uri) =
             super::limits::valid_identifier(uri, MAX_RESOURCE_URI_CHARS).map(str::to_owned)
         else {
@@ -921,27 +865,57 @@ impl McpManager {
                 ),
             });
         };
-        let target = self.catalog_target(server)?;
-        if !target.capabilities.resources {
-            return Err(McpError::ResourceNotAvailable {
-                uri,
-                message: format!("server `{server}` does not expose resources"),
-            });
+        if let Some(server) = server {
+            let target = self.catalog_target(server.trim())?;
+            if !target.capabilities.resources {
+                return Err(McpError::ResourceNotAvailable {
+                    uri,
+                    message: format!("server `{}` does not expose resources", target.server),
+                });
+            }
+            return Ok((uri, target));
         }
-        Ok((server.to_owned(), uri, target))
-    }
 
-    fn catalog_targets(&self) -> Vec<CatalogTarget> {
         let state = self.lock_state();
-        state
+        if state.entries.is_empty() {
+            return Err(McpError::NoServersConnected);
+        }
+        let capable: Vec<_> = state
             .entries
             .iter()
-            .map(|entry| CatalogTarget {
-                server: entry.info.name.clone(),
-                client: Arc::clone(&entry.client),
-                capabilities: entry.capabilities,
-            })
-            .collect()
+            .filter(|entry| entry.capabilities.resources)
+            .collect();
+        match capable.as_slice() {
+            [] => {
+                return Err(McpError::ResourceNotAvailable {
+                    uri,
+                    message: "no connected server exposes resources".to_owned(),
+                })
+            }
+            [only] => return Ok((uri, CatalogTarget::from(*only))),
+            _ => {}
+        }
+        let mut matches = capable
+            .into_iter()
+            .filter(|entry| entry.resources.iter().any(|resource| resource.uri == uri));
+        match (matches.next(), matches.next()) {
+            (Some(entry), None) => Ok((uri, CatalogTarget::from(entry))),
+            _ => Err(McpError::ResourceNotAvailable {
+                uri,
+                message: "Specify server explicitly. Multiple servers are connected and the URI has no unique catalog match.".to_owned(),
+            }),
+        }
+    }
+
+    pub(super) fn catalog_targets(&self) -> Vec<CatalogTarget> {
+        let mut targets: Vec<_> = self
+            .lock_state()
+            .entries
+            .iter()
+            .map(CatalogTarget::from)
+            .collect();
+        targets.sort_by(|left, right| left.server.cmp(&right.server));
+        targets
     }
 
     fn catalog_target(&self, server: &str) -> Result<CatalogTarget, McpError> {
@@ -950,11 +924,7 @@ impl McpManager {
             .entries
             .iter()
             .find(|entry| entry.info.name == server)
-            .map(|entry| CatalogTarget {
-                server: entry.info.name.clone(),
-                client: Arc::clone(&entry.client),
-                capabilities: entry.capabilities,
-            })
+            .map(CatalogTarget::from)
             .ok_or_else(|| McpError::ServerNotConnected {
                 server: server.to_owned(),
             })
@@ -1299,10 +1269,20 @@ struct Extras {
     templates: Vec<McpResourceTemplateInfo>,
 }
 
-struct CatalogTarget {
-    server: String,
+pub(super) struct CatalogTarget {
+    pub(super) server: String,
     client: Arc<McpClient>,
     capabilities: ServerCapabilities,
+}
+
+impl From<&ServerEntry> for CatalogTarget {
+    fn from(entry: &ServerEntry) -> Self {
+        Self {
+            server: entry.info.name.clone(),
+            client: Arc::clone(&entry.client),
+            capabilities: entry.capabilities,
+        }
+    }
 }
 
 /// Run one request with a per-call timeout, mapping expiry onto [`McpError::RequestTimeout`].

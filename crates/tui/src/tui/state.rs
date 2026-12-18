@@ -34,6 +34,11 @@ use crate::tui::completions::{
     filter_files, filter_slash_commands, tui_builtin_commands, BuiltinCommand, FileMatch,
     SlashCommand, SlashCommandKind, MAX_COMPLETION_ITEMS,
 };
+use crate::tui::sessions::{
+    filter_session_indices, session_subtree_ids, sort_sessions_newest_first,
+    validate_session_title, SessionAction, SessionTitleEditor, MAX_SESSION_FILTER_CHARS,
+    SESSION_DELETE_BUSY_MESSAGE,
+};
 
 /// How long the second Esc / Ctrl+C press may follow the first to quit.
 pub const INTERRUPT_WINDOW: Duration = Duration::from_millis(900);
@@ -107,6 +112,13 @@ pub enum CustomCommandSubmit {
 pub enum Effect {
     /// Run a turn with the given prompt on the current runner/session.
     SendPrompt(String),
+    /// Request admission of the displayed draft to the active parent turn.
+    /// The host clears the draft only after the runner accepts it.
+    Steer { session: Uuid },
+    /// Stage a plain-text follow-up for the next successful turn boundary.
+    Queue { session: Uuid },
+    /// Stage a local image or PDF without starting a turn.
+    AttachFile { session: Uuid, path: PathBuf },
     /// T98: run a typed custom command's expanded prompt with its
     /// per-invocation agent/model/plan/subtask overrides.
     SendCommand(CommandInvocation),
@@ -121,10 +133,43 @@ pub enum Effect {
     SetMode(AgentMode),
     /// Create a fresh session and clear the transcript.
     NewSession,
-    /// Load the session list and open the switcher overlay.
+    /// Copy the displayed chat through an optional one-based user turn.
+    Fork {
+        session: Uuid,
+        through: Option<std::num::NonZeroUsize>,
+    },
+    /// Load the session list and open the manager overlay.
     OpenSessions,
     /// Switch to an existing session and load its messages.
     LoadSession(Uuid),
+    /// Persist a session manager F3 choice for the highlighted parent.
+    SetSessionArchived {
+        /// Top-level session shown in the picker.
+        id: Uuid,
+        /// Desired status, based on the marker shown to the user.
+        archived: bool,
+    },
+    /// T117: persist the inline rename from the `/sessions` manager. The host
+    /// calls `SqliteRepository::update_session_title` (title-only; no runtime
+    /// rebuild) and reports the result through `AppState::session_renamed` /
+    /// `AppState::session_rename_failed`.
+    RenameSession {
+        /// Session being renamed.
+        id: Uuid,
+        /// Trimmed, non-empty title (at most 120 characters).
+        title: String,
+    },
+    /// T117: delete the session and (through `ON DELETE CASCADE`) its child
+    /// sessions, messages, snapshot rows and saved agent choice. The host
+    /// refuses to delete the active session while a turn runs and stops the
+    /// deleted subtree's background shells after a successful delete.
+    DeleteSession {
+        /// Session to delete (root of the cascade).
+        id: Uuid,
+    },
+    /// T117: re-read the session list from SQLite for the open `/sessions`
+    /// overlay (F5 / Ctrl+R). Keeps the filter query and highlighted session.
+    RefreshSessions,
     /// Restore the latest snapshot for the current session.
     Undo,
     /// Redo the most recently undone snapshot for the current session.
@@ -515,11 +560,15 @@ impl Composer {
         if prompt.is_empty() {
             return None;
         }
-        if self.history.last().map(String::as_str) != Some(prompt.as_str()) {
-            self.history.push(prompt.clone());
-        }
+        self.record_prompt(&prompt);
         self.clear();
         Some(prompt)
+    }
+
+    pub(super) fn record_prompt(&mut self, prompt: &str) {
+        if self.history.last().map(String::as_str) != Some(prompt) {
+            self.history.push(prompt.to_owned());
+        }
     }
 
     /// Previous history entry, preserving the in-progress draft.
@@ -900,12 +949,26 @@ pub enum Overlay {
         /// Selected index into `catalog_models`.
         selected: usize,
     },
-    /// Session switcher listing persisted sessions, newest first.
+    /// T117: session manager listing persisted sessions, newest first.
     Sessions {
         /// Sessions loaded from the repository.
         sessions: Vec<SessionRecord>,
-        /// Selected index into `sessions`.
+        /// Archived top-level chats remain visible and selectable.
+        archived: HashSet<Uuid>,
+        /// Case-insensitive filter typed by the user (empty = all sessions).
+        /// Matches title, mode, model id and short id; see
+        /// [`filter_session_indices`].
+        query: String,
+        /// Selected index into the *filtered* rows (see
+        /// [`AppState::session_overlay_indices`]).
         selected: usize,
+        /// Inline sub-mode: browse/filter, rename or delete confirmation.
+        action: SessionAction,
+        /// Ranked indices, recomputed only when the query or source rows change.
+        matches: Vec<usize>,
+        /// Overlay-level error (list refresh / vanished session), shown above
+        /// the rows and cleared by the next successful refresh or edit.
+        error: Option<String>,
     },
     /// T98: primary-agent picker listing Build plus loaded custom primary
     /// agents (`mode: primary` / `mode: all`). `selected` indexes the filtered
@@ -951,6 +1014,8 @@ pub struct AppState {
     pub workspace_name: String,
     /// Active session id (`None` only before the host attaches a session).
     pub session_id: Option<Uuid>,
+    /// A worker transcript may be inspected but cannot act as a primary chat.
+    pub(super) worker_parent: Option<Uuid>,
     /// Session title (empty until the runner names it).
     pub session_title: String,
     /// Live agent mode for the active runner.
@@ -1014,6 +1079,10 @@ pub struct AppState {
     pub diagnostics: BTreeMap<String, usize>,
     /// Multi-line prompt composer.
     pub composer: Composer,
+    /// Each fork has its own recall list. None stores ordinary chat history.
+    pub(super) fork_histories: HashMap<Option<Uuid>, Vec<String>>,
+    pub(super) followups: super::followups::Followups,
+    pub(super) pending_files: crate::cli::attachments::PendingFiles,
     /// First press time of an idle Esc / Ctrl+C double-tap.
     pub last_interrupt_at: Option<Instant>,
     /// Whether the next Esc / Ctrl+C press quits.
@@ -1025,6 +1094,13 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub(super) fn worker_notice(&mut self) {
+        self.push_notice(
+            NoticeKind::Warning,
+            "Worker transcript is view-only. Use Ctrl+L to open the parent chat or Ctrl+N for a new chat.",
+        );
+    }
+
     /// Create empty state for a workspace with the built-in slash palette.
     pub fn new(workspace_root: impl Into<PathBuf>) -> Self {
         let workspace_root = workspace_root.into();
@@ -1038,6 +1114,7 @@ impl AppState {
             workspace_root,
             workspace_name,
             session_id: None,
+            worker_parent: None,
             session_title: String::new(),
             mode: AgentMode::Build,
             model_id: String::new(),
@@ -1068,6 +1145,9 @@ impl AppState {
             todos: Vec::new(),
             diagnostics: BTreeMap::new(),
             composer: Composer::default(),
+            fork_histories: HashMap::new(),
+            followups: Default::default(),
+            pending_files: Default::default(),
             last_interrupt_at: None,
             quit_armed: false,
             stream_assistant: None,
@@ -1131,6 +1211,10 @@ impl AppState {
 
     /// Set the active mode and return the effect the host must apply.
     pub fn set_mode(&mut self, mode: AgentMode) -> Vec<Effect> {
+        if self.worker_parent.is_some() {
+            self.worker_notice();
+            return Vec::new();
+        }
         if self.mode == mode {
             return Vec::new();
         }
@@ -1158,7 +1242,17 @@ impl AppState {
     /// Used for startup, `/clear`, Ctrl+N and Ctrl+L session switches. The
     /// prompt history survives session switches; the composer draft does not.
     pub fn begin_session(&mut self, session: &SessionRecord, messages: &[Message]) {
+        self.followups.pause();
+        let bucket = |id| self.fork_histories.contains_key(&Some(id)).then_some(id);
+        let previous = self.session_id.and_then(bucket);
+        let next = bucket(session.id);
+        if previous != next {
+            self.fork_histories
+                .insert(previous, std::mem::take(&mut self.composer.history));
+            self.composer.history = std::mem::take(self.fork_histories.entry(next).or_default());
+        }
         self.session_id = Some(session.id);
+        self.worker_parent = session.parent_id;
         self.session_title = session.title.clone();
         self.mode = session.mode;
         // T98: sessions start on the default Build agent; the host re-applies
@@ -1189,6 +1283,7 @@ impl AppState {
         self.last_interrupt_at = None;
         self.quit_armed = false;
         self.composer.clear();
+        self.pending_files = Default::default();
         self.load_messages(messages);
     }
 
@@ -1250,6 +1345,19 @@ impl AppState {
                                 {
                                     Some(name) => format!("[image: {name}]"),
                                     None => "[image]".to_owned(),
+                                };
+                                self.transcript.push(TranscriptEntry::User { text: label });
+                            }
+                            // T115: PDFs are rendered as a compact marker too
+                            // without printing the bytes.
+                            MessagePart::Document { name, .. } => {
+                                let label = match name
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|candidate| !candidate.is_empty())
+                                {
+                                    Some(name) => format!("[PDF: {name}]"),
+                                    None => "[PDF]".to_owned(),
                                 };
                                 self.transcript.push(TranscriptEntry::User { text: label });
                             }
@@ -1323,6 +1431,8 @@ impl AppState {
                             // Images are user attachments; an unexpected assistant
                             // image part renders nothing in the transcript.
                             MessagePart::Image { .. } => {}
+                            // T115: same for an unexpected assistant document.
+                            MessagePart::Document { .. } => {}
                         }
                     }
                 }
@@ -1358,6 +1468,7 @@ impl AppState {
         match event {
             AgentEvent::SessionCreated {
                 session_id,
+                parent_id,
                 title,
                 mode,
                 model_id,
@@ -1365,6 +1476,7 @@ impl AppState {
             } => {
                 if self.session_id.is_none() {
                     self.session_id = Some(*session_id);
+                    self.worker_parent = *parent_id;
                     if !title.is_empty() {
                         self.session_title = title.clone();
                     }
@@ -1374,12 +1486,20 @@ impl AppState {
                     }
                 }
             }
-            AgentEvent::SessionUpdated { title, .. } => {
+            AgentEvent::SessionUpdated {
+                session_id,
+                title,
+                updated_at,
+            } => {
                 if let Some(title) = title {
                     if !title.trim().is_empty() {
                         self.session_title = title.clone();
                     }
                 }
+                // T117: keep an open `/sessions` manager (or an inline rename
+                // / delete prompt targeting this session) in sync with a
+                // title update that arrived from the runner.
+                self.update_overlay_session_metadata(*session_id, title.as_deref(), *updated_at);
             }
             AgentEvent::TextDelta {
                 message_id, delta, ..
@@ -1564,10 +1684,8 @@ impl AppState {
                 };
                 self.push_notice(kind, text);
             }
-            // T55: a mid-turn steer injected at a step boundary. The CLI/TUI
-            // does not expose a steering control yet; if an embedder steers a
-            // running turn, show the steered prompt in transcript order like
-            // any other user input.
+            // Accepted steers are displayed only when actually persisted
+            // at the next step boundary, including those sent with Ctrl+S.
             AgentEvent::SteerInjected { text, .. } => {
                 self.transcript
                     .push(TranscriptEntry::User { text: text.clone() });
@@ -1629,6 +1747,10 @@ impl AppState {
 
     /// Enter the busy state for an explicit `/compact` run.
     pub fn begin_compaction(&mut self) -> bool {
+        if self.worker_parent.is_some() {
+            self.worker_notice();
+            return false;
+        }
         if self.busy {
             self.push_notice(
                 NoticeKind::Warning,
@@ -1808,13 +1930,411 @@ impl AppState {
         self.overlay = Overlay::Model { selected };
     }
 
-    /// Open the session switcher with sessions already loaded (newest first).
+    /// Open the T117 session manager with sessions already loaded (newest
+    /// first). Starts in browse mode with an empty filter; typing any
+    /// printable character begins filtering immediately.
     pub fn open_sessions(&mut self, sessions: Vec<SessionRecord>) {
         self.reset_interrupt();
         self.overlay = Overlay::Sessions {
+            matches: (0..sessions.len()).collect(),
             sessions,
+            archived: HashSet::new(),
+            query: String::new(),
             selected: 0,
+            action: SessionAction::Browse,
+            error: None,
         };
+    }
+
+    // -----------------------------------------------------------------------
+    // T117: `/sessions` manager — filtering, inline rename, delete confirm
+    // -----------------------------------------------------------------------
+
+    /// Indices into the overlay's `sessions` in ranked display order for the
+    /// current filter query. Empty when the overlay is not open.
+    pub fn session_overlay_indices(&self) -> &[usize] {
+        match &self.overlay {
+            Overlay::Sessions { matches, .. } => matches,
+            _ => &[],
+        }
+    }
+
+    /// The currently highlighted session, if the filter has matches.
+    pub fn selected_session_record(&self) -> Option<&SessionRecord> {
+        let Overlay::Sessions {
+            sessions,
+            matches,
+            selected,
+            ..
+        } = &self.overlay
+        else {
+            return None;
+        };
+        sessions.get(*matches.get(*selected)?)
+    }
+
+    /// Archive markers only describe sessions in the open picker.
+    pub fn session_is_archived(&self, id: Uuid) -> bool {
+        matches!(&self.overlay, Overlay::Sessions { archived, .. } if archived.contains(&id))
+    }
+
+    pub(crate) fn set_session_archives(&mut self, ids: HashSet<Uuid>) {
+        if let Overlay::Sessions { archived, .. } = &mut self.overlay {
+            *archived = ids;
+        }
+    }
+
+    /// Append one character to the session filter. The selection resets to the
+    /// best-ranked result; the query is capped at [`MAX_SESSION_FILTER_CHARS`]
+    /// characters and never accepts control characters.
+    pub fn push_session_filter_char(&mut self, ch: char) -> bool {
+        if ch.is_control() {
+            return false;
+        }
+        let Overlay::Sessions {
+            query,
+            selected,
+            action,
+            sessions,
+            matches,
+            error,
+            ..
+        } = &mut self.overlay
+        else {
+            return false;
+        };
+        if *action != SessionAction::Browse || query.chars().count() >= MAX_SESSION_FILTER_CHARS {
+            return false;
+        }
+        query.push(ch);
+        *selected = 0;
+        *matches = filter_session_indices(sessions, query);
+        *error = None;
+        true
+    }
+
+    /// Remove the last filter character.
+    pub fn backspace_session_filter(&mut self) -> bool {
+        let Overlay::Sessions {
+            query,
+            selected,
+            action,
+            sessions,
+            matches,
+            error,
+            ..
+        } = &mut self.overlay
+        else {
+            return false;
+        };
+        if *action != SessionAction::Browse || query.is_empty() {
+            return false;
+        }
+        query.pop();
+        *selected = 0;
+        *matches = filter_session_indices(sessions, query);
+        *error = None;
+        true
+    }
+
+    /// F2: open the inline rename editor for the highlighted session,
+    /// prefilled with its current title and the cursor at the end.
+    pub fn begin_session_rename(&mut self) -> bool {
+        let Some(session) = self.selected_session_record().cloned() else {
+            return false;
+        };
+        let Overlay::Sessions { action, error, .. } = &mut self.overlay else {
+            return false;
+        };
+        *error = None;
+        *action = SessionAction::Rename {
+            session_id: session.id,
+            editor: SessionTitleEditor::prefilled(&session.title),
+            error: None,
+        };
+        true
+    }
+
+    /// Delete: open the inline delete confirmation for the highlighted
+    /// session.
+    pub fn begin_session_delete(&mut self) -> bool {
+        let Some(session) = self.selected_session_record().cloned() else {
+            return false;
+        };
+        let Overlay::Sessions { action, error, .. } = &mut self.overlay else {
+            return false;
+        };
+        *error = None;
+        *action = SessionAction::ConfirmDelete {
+            session_id: session.id,
+            error: None,
+        };
+        true
+    }
+
+    /// `Esc`: leave the inline rename/delete sub-mode, returning to browse
+    /// with the filter and highlighted session intact. Returns `false` when
+    /// the overlay is already browsing (the caller then closes it).
+    pub fn cancel_session_action(&mut self) -> bool {
+        let Overlay::Sessions { action, .. } = &mut self.overlay else {
+            return false;
+        };
+        if action.is_browse() {
+            return false;
+        }
+        *action = SessionAction::Browse;
+        true
+    }
+
+    /// Enter in rename mode: validate the draft and, when valid, emit
+    /// [`Effect::RenameSession`] with the trimmed title. Invalid drafts set an
+    /// inline error and return no effect (the editor stays open for editing).
+    pub fn confirm_session_rename(&mut self) -> Vec<Effect> {
+        let Overlay::Sessions {
+            action:
+                SessionAction::Rename {
+                    session_id,
+                    editor,
+                    error,
+                },
+            ..
+        } = &mut self.overlay
+        else {
+            return Vec::new();
+        };
+        match validate_session_title(&editor.text()) {
+            Ok(title) => {
+                *error = None;
+                vec![Effect::RenameSession {
+                    id: *session_id,
+                    title,
+                }]
+            }
+            Err(validation) => {
+                *error = Some(validation.message().to_owned());
+                Vec::new()
+            }
+        }
+    }
+
+    /// Enter / `y` in delete-confirm mode: emit [`Effect::DeleteSession`].
+    ///
+    /// Deleting the active session (or an ancestor whose cascade contains the
+    /// active session) is refused inline while a turn is running; the host
+    /// re-checks the same condition before touching SQLite. Deleting any
+    /// other session is allowed, even while the displayed session runs a turn.
+    pub fn confirm_session_delete(&mut self) -> Vec<Effect> {
+        let Overlay::Sessions {
+            sessions,
+            action: SessionAction::ConfirmDelete { session_id, .. },
+            ..
+        } = &self.overlay
+        else {
+            return Vec::new();
+        };
+        let id = *session_id;
+        let removes_active = self
+            .session_id
+            .is_some_and(|active| session_subtree_ids(sessions, id).contains(&active));
+        if removes_active && self.busy {
+            if let Overlay::Sessions {
+                action: SessionAction::ConfirmDelete { error, .. },
+                ..
+            } = &mut self.overlay
+            {
+                *error = Some(SESSION_DELETE_BUSY_MESSAGE.to_owned());
+            }
+            return Vec::new();
+        }
+        if let Overlay::Sessions {
+            action: SessionAction::ConfirmDelete { error, .. },
+            ..
+        } = &mut self.overlay
+        {
+            *error = None;
+        }
+        vec![Effect::DeleteSession { id }]
+    }
+
+    /// Apply a fresh session list to the open `/sessions` manager (F5 refresh
+    /// or after a successful delete). Preserves the filter query, keeps the
+    /// highlighted session by id when it still exists (otherwise clamps to the
+    /// row now at the same position), and leaves an inline rename/delete open
+    /// only while its target still exists. Returns `false` when the overlay is
+    /// not open.
+    pub fn apply_sessions_refresh(&mut self, mut sessions: Vec<SessionRecord>) -> bool {
+        let Overlay::Sessions {
+            sessions: current,
+            matches,
+            query,
+            selected,
+            action,
+            error,
+            ..
+        } = &mut self.overlay
+        else {
+            return false;
+        };
+        sort_sessions_newest_first(&mut sessions);
+        let selected_id = matches
+            .get((*selected).min(matches.len().saturating_sub(1)))
+            .and_then(|&index| current.get(index))
+            .map(|session| session.id);
+        let action_target = action.target();
+        *current = sessions;
+        if let Some(active) = current.iter().find(|row| Some(row.id) == self.session_id) {
+            self.session_title = active.title.clone();
+        }
+        *matches = filter_session_indices(current, query);
+        let indices = &*matches;
+        *selected = selected_id
+            .and_then(|id| {
+                indices
+                    .iter()
+                    .position(|&index| current.get(index).is_some_and(|row| row.id == id))
+            })
+            .unwrap_or_else(|| (*selected).min(indices.len().saturating_sub(1)));
+        *error = None;
+        if let Some(target) = action_target {
+            if !current.iter().any(|session| session.id == target) {
+                *action = SessionAction::Browse;
+                *error = Some("That session no longer exists — the list was refreshed.".to_owned());
+            }
+        }
+        true
+    }
+
+    /// Record a successful host rename: update the active session title (and
+    /// therefore the status rail), refresh/re-sort the overlay row and keep the
+    /// renamed row selected, leave rename mode, and push a success notice.
+    /// Works whether or not the overlay is still open.
+    pub fn session_renamed(&mut self, updated: &SessionRecord) {
+        if self.session_id == Some(updated.id) {
+            self.session_title = updated.title.clone();
+        }
+        if let Overlay::Sessions {
+            sessions,
+            query,
+            selected,
+            action,
+            matches,
+            error,
+            ..
+        } = &mut self.overlay
+        {
+            if let Some(existing) = sessions.iter_mut().find(|row| row.id == updated.id) {
+                *existing = updated.clone();
+            } else {
+                sessions.push(updated.clone());
+            }
+            sort_sessions_newest_first(sessions);
+            *matches = filter_session_indices(sessions, query);
+            let indices = &*matches;
+            *selected = indices
+                .iter()
+                .position(|&index| sessions.get(index).is_some_and(|row| row.id == updated.id))
+                .unwrap_or_else(|| (*selected).min(indices.len().saturating_sub(1)));
+            *action = SessionAction::Browse;
+            *error = None;
+        }
+        self.push_notice(
+            NoticeKind::Success,
+            format!("Renamed session to “{}”", updated.title),
+        );
+    }
+
+    /// Report a failed host rename (storage error / vanished session). The
+    /// inline editor keeps its draft and error so Enter retries; when the
+    /// overlay is no longer in rename mode the error becomes a transcript
+    /// notice instead.
+    pub fn session_rename_failed(&mut self, id: Uuid, message: String) {
+        if let Overlay::Sessions {
+            action: SessionAction::Rename {
+                session_id, error, ..
+            },
+            ..
+        } = &mut self.overlay
+        {
+            if *session_id == id {
+                *error = Some(message);
+                return;
+            }
+        }
+        self.push_notice(NoticeKind::Error, message);
+    }
+
+    /// Report a failed/refused host delete. The confirmation prompt stays open
+    /// with the inline error so Enter/`y` can retry; outside the prompt the
+    /// error becomes a transcript notice.
+    pub fn session_delete_failed(&mut self, id: Uuid, message: String) {
+        if let Overlay::Sessions {
+            action: SessionAction::ConfirmDelete { session_id, error },
+            ..
+        } = &mut self.overlay
+        {
+            if *session_id == id {
+                *error = Some(message);
+                return;
+            }
+        }
+        self.push_notice(NoticeKind::Error, message);
+    }
+
+    /// Report a failed list refresh (F5 / Ctrl+R). Shown inline in the open
+    /// manager so F5 can simply be pressed again; becomes a notice otherwise.
+    pub fn sessions_refresh_failed(&mut self, message: String) {
+        if let Overlay::Sessions { error, .. } = &mut self.overlay {
+            *error = Some(message);
+            return;
+        }
+        self.push_notice(NoticeKind::Error, message);
+    }
+
+    /// Update the overlay's copy of a session's metadata (for example the
+    /// runner's automatic first-turn title arriving while `/sessions` is open),
+    /// re-sorting newest-first and keeping the highlighted row selected. An
+    /// in-progress rename draft is never overwritten.
+    fn update_overlay_session_metadata(
+        &mut self,
+        session_id: Uuid,
+        title: Option<&str>,
+        updated_at: i64,
+    ) {
+        let Overlay::Sessions {
+            sessions,
+            query,
+            selected,
+            matches,
+            ..
+        } = &mut self.overlay
+        else {
+            return;
+        };
+        let selected_id = matches
+            .get(*selected)
+            .and_then(|&index| sessions.get(index))
+            .map(|session| session.id);
+        let Some(record) = sessions.iter_mut().find(|row| row.id == session_id) else {
+            return;
+        };
+        if let Some(title) = title {
+            if !title.trim().is_empty() {
+                record.title = title.to_owned();
+            }
+        }
+        record.updated_at = record.updated_at.max(updated_at);
+        sort_sessions_newest_first(sessions);
+        *matches = filter_session_indices(sessions, query);
+        let indices = &*matches;
+        if let Some(id) = selected_id {
+            if let Some(position) = indices
+                .iter()
+                .position(|&index| sessions.get(index).is_some_and(|row| row.id == id))
+            {
+                *selected = position;
+            }
+        }
+        *selected = (*selected).min(indices.len().saturating_sub(1));
     }
 
     /// Open the help overlay.
@@ -1882,6 +2402,10 @@ impl AppState {
     /// when the draft was accepted (selection changed or already current) and
     /// the composer may be cleared.
     fn select_agent_by_name(&mut self, name: &str) -> (Vec<Effect>, bool) {
+        if self.worker_parent.is_some() {
+            self.worker_notice();
+            return (Vec::new(), false);
+        }
         if self.busy {
             self.push_notice(
                 NoticeKind::Warning,
@@ -2018,6 +2542,10 @@ impl AppState {
         else {
             return CustomCommandSubmit::NotCommand;
         };
+        if self.worker_parent.is_some() {
+            self.worker_notice();
+            return CustomCommandSubmit::Rejected;
+        }
         let Some(template) = command.template.clone() else {
             return CustomCommandSubmit::NotCommand;
         };
@@ -2429,10 +2957,9 @@ impl AppState {
                 *selected = wrap_index(*selected, len, delta);
             }
             Overlay::Sessions {
-                selected, sessions, ..
+                selected, matches, ..
             } => {
-                let len = sessions.len();
-                *selected = wrap_index(*selected, len, delta);
+                *selected = wrap_index(*selected, matches.len(), delta);
             }
             Overlay::Agent { selected } => {
                 *selected = wrap_index(*selected, agent_rows, delta);
@@ -2445,6 +2972,16 @@ impl AppState {
     /// it triggers (running a command, switching model/session, inserting a
     /// completed file path).
     pub fn accept_overlay_selection(&mut self) -> Vec<Effect> {
+        if let Overlay::Sessions { action, .. } = &self.overlay {
+            if !action.is_browse() {
+                return Vec::new();
+            }
+            let Some(id) = self.selected_session_record().map(|row| row.id) else {
+                return Vec::new();
+            };
+            self.overlay = Overlay::None;
+            return vec![Effect::LoadSession(id)];
+        }
         let overlay = self.overlay.clone();
         match overlay {
             Overlay::Slash {
@@ -2477,16 +3014,7 @@ impl AppState {
                     .into_iter()
                     .collect()
             }
-            Overlay::Sessions {
-                sessions, selected, ..
-            } => {
-                self.overlay = Overlay::None;
-                sessions
-                    .get(selected)
-                    .map(|session| Effect::LoadSession(session.id))
-                    .into_iter()
-                    .collect()
-            }
+            Overlay::Sessions { .. } => Vec::new(),
             Overlay::Agent { selected } => {
                 self.overlay = Overlay::None;
                 let Some(index) = self.primary_agent_indices().get(selected).copied() else {
@@ -2507,10 +3035,28 @@ impl AppState {
             return Vec::new();
         };
         self.overlay = Overlay::None;
+        if self.worker_parent.is_some()
+            && !matches!(
+                command.kind,
+                SlashCommandKind::Builtin(BuiltinCommand::Clear | BuiltinCommand::Sessions)
+            )
+        {
+            self.worker_notice();
+            return Vec::new();
+        }
         match command.kind {
             SlashCommandKind::Builtin(builtin) => {
-                self.composer.clear();
+                if builtin != BuiltinCommand::Fork {
+                    self.composer.clear();
+                }
                 match builtin {
+                    BuiltinCommand::Fork => {
+                        self.typed_fork().unwrap_or_else(|| self.submit_fork(None))
+                    }
+                    BuiltinCommand::Attach | BuiltinCommand::Detach => {
+                        self.composer.set_text(&format!("/{} ", builtin.name()));
+                        Vec::new()
+                    }
                     BuiltinCommand::Plan => self.set_mode(AgentMode::Plan),
                     BuiltinCommand::Build => self.set_mode(AgentMode::Build),
                     BuiltinCommand::Compact => {
@@ -2559,6 +3105,10 @@ impl AppState {
                 }
             }
             SlashCommandKind::Custom => {
+                if self.has_files() {
+                    self.warn_files_with_command();
+                    return Vec::new();
+                }
                 if let Some(template) = command.template {
                     self.composer.set_text(&template);
                     self.refresh_completion_overlay();
@@ -2607,7 +3157,11 @@ impl AppState {
             return None;
         }
         let query: String = prefix[1..].iter().collect();
-        let matches = filter_slash_commands(&self.commands, &query);
+        let matches = if query.eq_ignore_ascii_case("new") && self.new_is_alias() {
+            filter_slash_commands(&self.commands, "clear")
+        } else {
+            filter_slash_commands(&self.commands, &query)
+        };
         Some((query, matches))
     }
 

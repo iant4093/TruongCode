@@ -1,0 +1,182 @@
+//! Both adapters must release stalled requests without replaying a partial response.
+use std::time::Duration;
+
+use futures::StreamExt;
+use opencode_core::{CompletionRequest, Message, Provider, ProviderError, Role, StreamChunk};
+use opencode_providers::{
+    anthropic::{AnthropicConfig, AnthropicProvider},
+    openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider},
+    ProviderTimeouts,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use uuid::Uuid;
+
+const KEY: &str = "private-key-test";
+const SHORT: Duration = Duration::from_millis(80);
+const LONG: Duration = Duration::from_secs(4);
+
+#[derive(Clone, Copy, Debug)]
+enum Adapter {
+    Anthropic,
+    Chat,
+}
+
+impl Adapter {
+    fn provider(self, endpoint: String, timeouts: ProviderTimeouts) -> Box<dyn Provider> {
+        match self {
+            Self::Anthropic => Box::new(
+                AnthropicProvider::new(AnthropicConfig::new(endpoint, KEY)).with_timeouts(timeouts),
+            ),
+            Self::Chat => Box::new(
+                OpenAiCompatProvider::new(OpenAiCompatConfig {
+                    base_url: endpoint,
+                    api_key: KEY.into(),
+                })
+                .with_timeouts(timeouts),
+            ),
+        }
+    }
+
+    fn tool_start(self) -> &'static str {
+        match self {
+            Self::Anthropic => concat!(
+                "event: content_block_start\n",
+                r#"data: {"index":0,"content_block":{"type":"tool_use","id":"t1","name":"edit","input":{}}}"#,
+                "\n\n",
+            ),
+            Self::Chat => concat!(
+                r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"t1","function":{"name":"edit"}}]}}]}"#,
+                "\n\n",
+            ),
+        }
+    }
+}
+
+fn request() -> CompletionRequest {
+    CompletionRequest {
+        model_id: "test".into(),
+        system_prompt: "test".into(),
+        messages: vec![Message::text(Uuid::nil(), Role::User, "update", 1)],
+        tools: Vec::new(),
+        max_tokens: 100,
+        temperature: None,
+        reasoning_effort: None,
+        prompt_cache_breakpoints: Vec::new(),
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Stall {
+    Headers,
+    ErrorBody,
+    ToolStart,
+    ExcessiveRetry(&'static str),
+}
+
+async fn exercise(adapter: Adapter, stall: Stall) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let provider = adapter.provider(
+        endpoint,
+        ProviderTimeouts {
+            headers: if matches!(stall, Stall::Headers) {
+                SHORT
+            } else {
+                LONG
+            },
+            stream_idle: SHORT,
+            error_body: SHORT,
+        },
+    );
+    let server = async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = [0; 4096];
+        let mut request = Vec::new();
+        while !request.windows(4).any(|chunk| chunk == b"\r\n\r\n") {
+            let n = socket.read(&mut buf).await.unwrap();
+            assert_ne!(n, 0);
+            request.extend_from_slice(&buf[..n]);
+        }
+        let response = match stall {
+            Stall::Headers => String::new(),
+            Stall::ErrorBody => "HTTP/1.1 400 Bad Request\r\nContent-Length: 128\r\n\r\npartial".to_string(),
+            Stall::ToolStart => format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{}",
+                adapter.tool_start()
+            ),
+            Stall::ExcessiveRetry(value) => format!(
+                "HTTP/1.1 429 Too Many Requests\r\nRetry-After: {value}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+            ),
+        };
+        socket.write_all(response.as_bytes()).await.unwrap();
+        // Don't close a stalled response on behalf of the client. Wait until
+        // the receiving adapter actually releases its connection.
+        while let Ok(n) = socket.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+        }
+    };
+    let client = async {
+        let reply = provider.stream(request()).await;
+        if matches!(stall, Stall::ToolStart) {
+            let mut stream = reply.unwrap();
+            assert!(
+                matches!(stream.next().await, Some(Ok(StreamChunk::ToolCallStart { call_id, name })) if call_id == "t1" && name == "edit")
+            );
+            let error = stream.next().await.unwrap().unwrap_err();
+            assert!(
+                matches!(&error, ProviderError::Stream { message } if message.contains("Timed out"))
+            );
+            assert!(!error.to_string().contains(KEY));
+            assert!(stream.next().await.is_none());
+            return;
+        }
+        let error = reply.err().expect("request must fail");
+        assert!(!error.to_string().contains(KEY));
+        assert!(!error.to_string().contains("127.0.0.1"));
+        match stall {
+            Stall::Headers => assert!(
+                matches!(error, ProviderError::Transport { message } if message.contains("headers"))
+            ),
+            Stall::ErrorBody => assert!(
+                matches!(error, ProviderError::Http { status: 400, message, .. } if message.contains("Timed out"))
+            ),
+            Stall::ExcessiveRetry(_) => {
+                assert_eq!(error.status(), Some(429));
+                assert_eq!(error.retry_after(), Some(Duration::from_secs(900)));
+            }
+            Stall::ToolStart => unreachable!(),
+        }
+    };
+    tokio::time::timeout(LONG, async {
+        tokio::join!(server, client);
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{adapter:?} hung or retried on {stall:?}"));
+}
+
+#[tokio::test]
+async fn stalled_headers_and_error_bodies_release_the_connection() {
+    for adapter in [Adapter::Anthropic, Adapter::Chat] {
+        exercise(adapter, Stall::Headers).await;
+        exercise(adapter, Stall::ErrorBody).await;
+    }
+}
+
+#[tokio::test]
+async fn stalled_tool_stream_has_one_terminal_error_and_no_replay() {
+    for adapter in [Adapter::Anthropic, Adapter::Chat] {
+        exercise(adapter, Stall::ToolStart).await;
+    }
+}
+
+#[tokio::test]
+async fn excessive_retry_after_is_bounded_and_fails_without_sleeping_or_retrying() {
+    for adapter in [Adapter::Anthropic, Adapter::Chat] {
+        for value in ["900", "18446744073709551615", "1e300"] {
+            exercise(adapter, Stall::ExcessiveRetry(value)).await;
+        }
+    }
+}

@@ -296,6 +296,7 @@ async fn runtime_without_skills_keeps_prompt_and_tools_unchanged() {
         tool_names(&runtime),
         vec![
             "read",
+            "cd",
             "write",
             "edit",
             "apply_patch",
@@ -444,6 +445,7 @@ async fn runtime_lists_skills_in_prompt_without_bodies_and_registers_the_skill_t
         tool_names(&runtime),
         vec![
             "read",
+            "cd",
             "write",
             "edit",
             "apply_patch",

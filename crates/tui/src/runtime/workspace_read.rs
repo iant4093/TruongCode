@@ -1,0 +1,102 @@
+//! Read dispatch shared by the CLI, TUI, desktop and delegated agents.
+
+use opencode_tools::env_secrets::EnvSecretProvider;
+use std::collections::{HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use opencode_core::{PermissionAction, Tool, ToolContext, ToolDefinition, ToolError, ToolOutput};
+use opencode_storage::repository::SqliteRepository;
+use opencode_tools::read::{instructions, ReadTool};
+use serde_json::Value;
+use uuid::Uuid;
+
+pub(super) struct WorkspaceRead {
+    repository: SqliteRepository,
+    secrets: Arc<dyn EnvSecretProvider>,
+    // Same-step reads finish before their combined result is persisted.
+    claims: Mutex<VecDeque<(Uuid, Uuid, String)>>,
+}
+
+impl WorkspaceRead {
+    pub(super) fn new(repository: SqliteRepository, secrets: Arc<dyn EnvSecretProvider>) -> Self {
+        Self {
+            repository,
+            secrets,
+            claims: Mutex::default(),
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for WorkspaceRead {
+    fn name(&self) -> &str {
+        "read"
+    }
+    fn definition(&self) -> ToolDefinition {
+        let mut def = ReadTool::for_agent().definition();
+        def.description.push_str(" When the user asks about previous work, history://search lists recent workspace sessions or ranks matches from recent visible text. Read history://<UUID> for visible entries, newest first. Both require approval. Use 1-based offset and limit 1–20. Prefer an anchor instead of offset to keep a stable position when the session changes.");
+        def.description.push_str(" Read output://<UUID> to page a long tool result in this session using the suggested 1-based offset and column.");
+        def.parameters["properties"]["subagents"] = serde_json::json!({"type":"boolean","description":"Only for history:// search or reads. Set true when the user requests prior worker conversations. Requires separate approval."});
+        def.parameters["properties"]["anchor"] = serde_json::json!({"type":"string","description":"history://<UUID> only. Visible part UUID printed by history search or read. Use without offset."});
+        def.parameters["properties"]["direction"] = serde_json::json!({"type":"string","enum":["around","before","after"],"description":"history://<UUID> only. Around includes the anchor (default). Before reads older entries and after reads newer entries, excluding the anchor. After without an anchor starts at the oldest. Omit offset."});
+        def.parameters["properties"]["column"] = serde_json::json!({"type":"integer","minimum":1,"description":"1-based character of first output line, selected history anchor (around), or first returned entry"});
+        def.parameters["properties"]["query"] = serde_json::json!({"type":"string","description":"Optional history://search only (2–160 characters, up to 16 terms). Words match any. Use double quotes for phrases, prefix* for word starts, uppercase AND, OR, NOT between terms."});
+        def
+    }
+    fn permission_action(&self) -> Option<PermissionAction> {
+        Some(PermissionAction::Read)
+    }
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        if args["path"]
+            .as_str()
+            .is_some_and(|p| p.starts_with("output://"))
+        {
+            return super::outputs::read(ctx, args, &self.repository, self.secrets.as_ref()).await;
+        }
+        if args["path"]
+            .as_str()
+            .is_some_and(|p| p.starts_with("history://"))
+        {
+            return super::history::execute(ctx, args, &self.repository, self.secrets.as_ref())
+                .await;
+        }
+        let mut output = ReadTool::for_agent().execute(args, ctx).await?;
+        let mut prior: Option<HashSet<String>> = None;
+        // Startup instructions end at the workspace root. A later cd must
+        // not hide changed or freshly compacted guidance above the file.
+        // The guarded read has already resolved its metadata path absolutely.
+        let mut root_ctx = ctx.clone();
+        root_ctx.working_dir = ctx.workspace_root.clone();
+        instructions::attach(&root_ctx, &mut output, |tag| {
+            let seen = prior.get_or_insert_with(|| {
+                self.repository
+                    .read_guidance_headers(ctx.session_id, instructions::HEADER)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|line| line.strip_prefix(instructions::HEADER)?.strip_suffix(']'))
+                    .flat_map(|tags| tags.split(',').map(str::to_owned))
+                    .collect()
+            });
+            if seen.contains(tag) {
+                return false;
+            }
+            let mut claims = self.claims.lock().unwrap_or_else(|e| e.into_inner());
+            let key = (ctx.session_id, ctx.message_id, tag.to_owned());
+            if claims.contains(&key) {
+                return false;
+            }
+            if claims.len() >= 1024 {
+                claims.pop_front();
+            }
+            claims.push_back(key);
+            true
+        })
+        .await?;
+        Ok(output)
+    }
+}

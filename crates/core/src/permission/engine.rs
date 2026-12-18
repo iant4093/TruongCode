@@ -20,6 +20,8 @@
 //!    appended after global rules, project rules override global defaults
 //!    (except for rule 1).
 //! 3. **No matching rule means `Ask`.**
+//! 4. Reading conversation history requires an exact allow for the requested
+//!    virtual path. A generic file read grant still prompts for consent.
 //!
 //! [`PermissionRule::pattern`] is compiled with `globset` (default options, so
 //! `*` and `?` also match `/`; use `**` for recursive path patterns) and is
@@ -653,6 +655,13 @@ fn evaluate_rules(
         if compiled.rule.effect == PermissionEffect::Allow {
             last_allow_pattern = Some(&compiled.rule.pattern);
         }
+    }
+    if action == PermissionAction::Read
+        && normalized_target.starts_with("history://")
+        && last_match == Some(PermissionEffect::Allow)
+        && last_allow_pattern != Some(normalized_target)
+    {
+        return PermissionEffect::Ask;
     }
     if action == PermissionAction::Shell && last_match == Some(PermissionEffect::Allow) {
         if let Some(pattern) = last_allow_pattern {

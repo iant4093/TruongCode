@@ -9,9 +9,7 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
-#[cfg(unix)]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 
@@ -25,7 +23,6 @@ use crate::terminal::{ShellLaunch, TerminalOptions, READ_CHUNK_BYTES};
 #[cfg(unix)]
 use crate::{TERMINAL_EXIT_EVENT, TERMINAL_OUTPUT_EVENT};
 
-#[cfg(unix)]
 const WAIT: Duration = Duration::from_secs(15);
 
 // ---------------------------------------------------------------------------
@@ -54,7 +51,6 @@ impl TerminalEventSink for RecordingSink {
     }
 }
 
-#[cfg(unix)]
 impl RecordingSink {
     fn output_events(&self) -> Vec<TerminalOutputEvent> {
         match self.outputs.lock() {
@@ -309,6 +305,44 @@ fn unknown_terminals_return_clean_errors() {
     let large = "x".repeat(1024 * 1024 + 1);
     let large_error = manager.write("missing", &large).expect_err("large write");
     assert!(large_error.contains("too large"), "{large_error}");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_cmd_conpty_starts_resizes_exits_and_drains_without_a_webview() {
+    let sink = Arc::new(RecordingSink::default());
+    let manager = TerminalManager::new(sink.clone());
+    let (_root, workspace) = temp_workspace();
+    let cwd = workspace.join("shell with spaces");
+    std::fs::create_dir(&cwd).unwrap();
+    let env = ShellEnvironment::from_process();
+    let shells = discover_terminal_shells(&env);
+    assert!(shells
+        .iter()
+        .any(|shell| shell.id == "cmd" && shell.available));
+    let info = manager
+        .open_with_shell_in(&cwd, 100, 24, Some("cmd"), &env)
+        .unwrap();
+    assert_eq!(info.shell, "cmd");
+    manager.resize(&info.id, 90, 24).unwrap();
+    // Only the computed result demonstrates that cmd processed the input;
+    // echoing the literal keystrokes cannot satisfy this assertion.
+    manager.write(&info.id, "set /a 7123+17\r").unwrap();
+    sink.wait_for_output("7140", WAIT);
+    manager
+        .write(&info.id, "echo ready>proof.txt\rexit 7\r")
+        .unwrap();
+    let exit = sink.wait_for_exit(&info.id, WAIT);
+    assert_eq!(exit.code, Some(7));
+    assert_eq!(
+        std::fs::read_to_string(cwd.join("proof.txt"))
+            .unwrap()
+            .trim(),
+        "ready"
+    );
+    assert!(manager.wait_until_idle(WAIT));
+    assert!(manager.list().is_empty());
+    assert_eq!(sink.exit_events().len(), 1);
 }
 
 // ---------------------------------------------------------------------------

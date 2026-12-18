@@ -1,17 +1,17 @@
-// OpenCode-style composer "+" menu (T6.2, T34): a compact upward portal popover
-// anchored to the quiet + button, offering Commands (/), Context (@),
-// Attach file… (native picker → workspace-relative @mention) and Attach
-// image… (native multi-select image picker → staged thumbnails). Only real
-// actions are listed. Focus moves to the first item, arrows/Home/End move,
-// Enter/Space activate, Esc/click-away/Tab close and return focus to the +
-// button.
+// OpenCode-style composer "+" menu (T6.2, T34, T115): a compact upward portal
+// popover anchored to the quiet + button, offering Commands (/), Context (@),
+// Attach file… (native picker → workspace-relative @mention), Attach image…
+// (native multi-select image picker → staged thumbnails) and Attach PDF…
+// (native multi-select PDF picker → staged PDF chips, T115). Only real actions
+// are listed. Focus moves to the first item, arrows/Home/End move, Enter/Space
+// activate, Esc/click-away/Tab close and return focus to the + button.
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
-import { AtSign, ImagePlus, Paperclip, Terminal } from 'lucide-react';
+import { AtSign, FileText, ImagePlus, Paperclip, Terminal } from 'lucide-react';
 import { placePopover } from '../lib/popover';
 
-export type PlusMenuAction = 'commands' | 'context' | 'attach' | 'attach-image';
+export type PlusMenuAction = 'commands' | 'context' | 'attach' | 'attach-image' | 'attach-pdf';
 
 export const PLUS_MENU_ID = 'composer-plus-menu';
 
@@ -49,6 +49,13 @@ const ITEMS: ReadonlyArray<{
     hint: null,
     description: 'Add an image',
     icon: ImagePlus,
+  },
+  {
+    id: 'attach-pdf',
+    label: 'Attach PDF…',
+    hint: null,
+    description: 'Add a PDF document',
+    icon: FileText,
   },
 ];
 
@@ -174,7 +181,12 @@ export function PlusMenu({
       {ITEMS.map((item, index) => {
         const Icon = item.icon;
         const busyItem = item.id === attaching;
-        const busyLabel = item.id === 'attach-image' ? 'Choosing image…' : 'Choosing file…';
+        const busyLabel =
+          item.id === 'attach-image'
+            ? 'Choosing image…'
+            : item.id === 'attach-pdf'
+              ? 'Choosing PDF…'
+              : 'Choosing file…';
         return (
           <button
             key={item.id}

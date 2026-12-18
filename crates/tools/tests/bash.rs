@@ -173,6 +173,95 @@ async fn windows_echo_smoke() {
 }
 
 #[test]
+#[cfg(windows)]
+fn windows_provider_scrubbing_covers_mixed_case_and_registry_only_entries() {
+    let mut command = portable_pty::CommandBuilder::new("cmd.exe");
+    command.env("TRUONGCODE_TEST_Api_Key", "dummy-provider-credential");
+    command.env("TRUONGCODE_TEST_KEEP", "other");
+    opencode_tools::bash::scrub_provider_env(&mut command);
+    assert!(command.get_env("TRUONGCODE_TEST_API_KEY").is_none());
+    assert_eq!(
+        command.get_env("TRUONGCODE_TEST_KEEP"),
+        Some(std::ffi::OsStr::new("other"))
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn windows_conpty_checks_workdir_and_reports_exit_code() {
+    let temp = TempDir::new().unwrap();
+    let nested = temp.path().join("directory with spaces");
+    std::fs::create_dir(&nested).unwrap();
+    let (ctx, requester) = allow_context(&temp);
+    let result = BashTool::new().execute(
+        json!({"command":"echo marker>proof.txt & exit /b 7", "workdir":"directory with spaces", "timeout_ms":5000}),
+        &ctx,
+    ).await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(nested.join("proof.txt"))
+            .unwrap()
+            .trim(),
+        "marker"
+    );
+    assert!(
+        result.content.contains("Exit code: 7"),
+        "{}",
+        result.content
+    );
+    let requests = requester.recorded();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].target.contains("/directory with spaces]"));
+    assert!(BashTool::new()
+        .execute(json!({"command":"echo denied", "workdir":".."}), &ctx)
+        .await
+        .is_err());
+    assert_eq!(requester.recorded().len(), 1);
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn windows_cmd_preserves_nested_quotes_and_paths_with_spaces() {
+    let temp = TempDir::new().unwrap();
+    let (ctx, requester) = allow_context(&temp);
+    let command = r#"cmd.exe /D /S /C "echo "quoted value">"proof with spaces.txt"" & echo "stdout" & echo "stderr" 1>&2 & exit /b 7"#;
+    let output = BashTool::new()
+        .execute(json!({"command":command, "timeout_ms":5000}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(requester.recorded()[0].target, command);
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("proof with spaces.txt"))
+            .unwrap()
+            .trim(),
+        r#""quoted value""#
+    );
+    assert!(output.content.contains(r#""stdout""#), "{}", output.content);
+    assert!(output.content.contains(r#""stderr""#), "{}", output.content);
+    assert!(
+        output.content.contains("Exit code: 7"),
+        "{}",
+        output.content
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn windows_conpty_timeout_stops_a_blocked_builtin() {
+    let temp = TempDir::new().unwrap();
+    let (ctx, _) = allow_context(&temp);
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        BashTool::new().execute(
+            json!({"command":"set /p input=waiting", "timeout_ms":800}),
+            &ctx,
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(ToolError::Timeout(_))), "{result:?}");
+}
+
+#[test]
 fn definition_and_contract_metadata() {
     let tool = BashTool::new();
     assert_eq!(tool.name(), "bash");
@@ -208,6 +297,8 @@ async fn invalid_arguments_return_invalid_arguments_without_side_effects(
         json!({ "command": "echo hi", "timeout_ms": -5 }),
         json!({ "command": "echo hi", "timeout_ms": "soon" }),
         json!({ "command": "echo hi", "workdir": 7 }),
+        json!({ "command": "echo hi", "shell": "bash" }),
+        json!({ "command": "echo hi", "shell": "./workspace-shell", "background": true }),
     ];
     for case in cases {
         let error = tool
@@ -737,6 +828,55 @@ mod unix_shell {
             );
         }
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn shell_rechecks_inherited_directory_after_permission() {
+        struct SwapDirectory(PathBuf, PathBuf);
+        #[async_trait]
+        impl PermissionRequester for SwapDirectory {
+            async fn request(
+                &self,
+                _request: PermissionRequest,
+            ) -> Result<PermissionDecision, PermissionError> {
+                std::fs::remove_dir(&self.0).unwrap();
+                std::os::unix::fs::symlink(&self.1, &self.0).unwrap();
+                Ok(PermissionDecision::Allow)
+            }
+        }
+        let temp = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let nested = temp.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let (mut ctx, _) = allow_context(&temp);
+        ctx.working_dir = nested.clone();
+        ctx.permission_requester = Arc::new(SwapDirectory(nested, outside.path().to_owned()));
+        let error = BashTool::new()
+            .execute(json!({"command":"echo test > sentinel"}), &ctx)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ToolError::InvalidInput(_)));
+        assert!(!outside.path().join("sentinel").exists());
+    }
+
+    #[tokio::test]
+    async fn inherited_session_directory_is_visible_in_shell_permission() {
+        let temp = TempDir::new().unwrap();
+        let nested = temp.path().join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let (mut ctx, requester) = allow_context(&temp);
+        ctx.working_dir = nested.clone();
+        let output = BashTool::new()
+            .execute(json!({"command":"pwd"}), &ctx)
+            .await
+            .unwrap();
+        assert!(output.content.contains("nested"));
+        let requests = requester.recorded();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].target,
+            format!("pwd\n[workdir: {}]", opencode_core::normalize_path(&nested))
+        );
     }
 
     #[tokio::test]

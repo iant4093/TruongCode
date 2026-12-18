@@ -18,6 +18,9 @@
 //! * [`completions`] — slash-command registry, `@file` fuzzy matcher and
 //!   `.gitignore`-aware workspace file listing;
 //! * [`theme`] — the original "copper tide" palette;
+//! * [`sessions`] — T117 helpers behind the `/sessions` manager overlay:
+//!   filter/ranking, inline title validation and editing, cascade subtree
+//!   calculation and relative updated-at labels;
 //! * `app` — the async event loop executing effects against the shared
 //!   [`crate::runtime::Runtime`].
 //!
@@ -63,11 +66,16 @@ pub mod completions;
 pub mod input;
 pub mod markdown;
 pub mod render;
+pub mod sessions;
 pub mod state;
 pub mod terminal;
 pub mod theme;
 
 mod app;
+mod attachments;
+mod followups;
+mod fork;
+mod paste;
 
 /// Launch parameters for the interactive TUI.
 #[derive(Debug, Clone)]

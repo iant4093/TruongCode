@@ -31,8 +31,8 @@ use opencode_core::permission::{
     PermissionAction, PermissionEffect, PermissionRule, PermissionScope,
 };
 use opencode_integrations::config::{
-    sanitize_url_for_display, CommandFileEntry, CustomAgentDefinition, CustomAgentFileEntry,
-    CustomAgentToolPolicy, SkillFileEntry,
+    sanitize_url_for_display, websearch_provider_setting, CommandFileEntry, CustomAgentDefinition,
+    CustomAgentFileEntry, CustomAgentToolPolicy, SkillFileEntry,
 };
 
 use crate::dto::{
@@ -1479,6 +1479,11 @@ pub fn build_settings_overview(config_path: &Path, table: &toml::Table) -> Setti
         custom_command_notices: Vec::new(),
         custom_skill_rows: Vec::new(),
         custom_skill_notices: Vec::new(),
+        websearch_provider: websearch_provider_setting(table).id().to_owned(),
+        // Filled from the T107 env-secret store + process env by the
+        // AppRuntime overview attachment; presence-only defaults here.
+        tavily_key_set: false,
+        exa_key_set: false,
     }
 }
 

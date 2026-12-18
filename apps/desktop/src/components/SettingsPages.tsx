@@ -14,7 +14,9 @@ import type {
   ModelDto,
   SetupInfo,
   SetupProvider,
+  WebsearchProviderId,
 } from '../contract';
+import { WebSearchSettings } from './WebSearchSettings';
 import type { ContextMenuPoint } from '../lib/contextMenu';
 import { pointFromElement } from '../lib/fieldEdit';
 import type { WorkbenchState } from '../lib/workbench';
@@ -607,6 +609,13 @@ export function PreferencesPanel({
   autoResumePending,
   autoResumeError,
   onSetAutoResume,
+  websearchProvider = 'auto',
+  websearchProviderReady = true,
+  websearchProviderPending = false,
+  websearchProviderError = null,
+  tavilyKeySet = false,
+  exaKeySet = false,
+  onSetWebsearchProvider = () => undefined,
 }: {
   phase: ShellPhase;
   board: WorkbenchState;
@@ -626,6 +635,17 @@ export function PreferencesPanel({
   autoResumePending: boolean;
   autoResumeError: string | null;
   onSetAutoResume: (enabled: boolean) => void;
+  /** T116: saved/optimistic default web-search provider preference. */
+  websearchProvider?: WebsearchProviderId;
+  /** False until the settings overview has loaded provider/key presence. */
+  websearchProviderReady?: boolean;
+  /** True while `set_websearch_provider` is in flight. */
+  websearchProviderPending?: boolean;
+  websearchProviderError?: string | null;
+  /** Presence-only key statuses from the host (values never reach the UI). */
+  tavilyKeySet?: boolean;
+  exaKeySet?: boolean;
+  onSetWebsearchProvider?: (provider: WebsearchProviderId) => void;
 }) {
   const activeModel = board.models.find((model) => model.id === board.modelId) ?? null;
   const provider = activeModel === null ? null : providerLabel(activeModel.provider);
@@ -752,6 +772,17 @@ export function PreferencesPanel({
           </div>
         )}
       </div>
+
+      <WebSearchSettings
+        provider={websearchProvider}
+        ready={websearchProviderReady}
+        pending={websearchProviderPending}
+        providerError={websearchProviderError}
+        tavilyKeySet={tavilyKeySet}
+        exaKeySet={exaKeySet}
+        locked={locked}
+        onSetProvider={onSetWebsearchProvider}
+      />
 
       <SectionTitle>Terminal</SectionTitle>
       <TerminalPreferencesCard

@@ -46,16 +46,18 @@ use opencode_core::message::{Message, MessagePart, Role};
 use opencode_core::mode::AgentMode;
 use opencode_core::permission::PermissionDecision;
 use opencode_integrations::env_secrets::EnvSecretStore;
-use opencode_storage::repository::{NewSession, SessionRecord, SqliteRepository};
+use opencode_storage::repository::{NewSession, SessionRecord, SqliteRepository, StorageError};
 
-use crate::questions::{ChannelQuestionSink, PendingQuestion, QuestionBroker, QuestionEvent};
+use crate::questions::{ChannelQuestionSink, QuestionBroker, QuestionEvent};
 use crate::runtime::{exit_code_for, Runtime, EXIT_ERROR};
 use crate::secrets::{
-    ChannelSecretRequestSink, PendingSecretRequest, SecretRequestBroker, SecretRequestEvent,
-    SecretRequestResponder,
+    ChannelSecretRequestSink, SecretRequestBroker, SecretRequestEvent, SecretRequestResponder,
 };
 use crate::tui::completions::{collect_tui_commands, list_workspace_files, MAX_WORKSPACE_FILES};
 use crate::tui::render;
+use crate::tui::sessions::{
+    session_display_title, session_subtree_ids, SESSION_DELETE_BUSY_MESSAGE,
+};
 use crate::tui::state::{
     AgentChoice, AppState, CommandInvocation, Effect, NoticeKind, Overlay, TranscriptEntry,
 };
@@ -274,12 +276,14 @@ fn persist_subtask_result(repository: &SqliteRepository, record: SubtaskRecord<'
         "session_id": record.child_id.to_string(),
         "prompt": record.prompt,
     });
-    let call = Message::new(
+    let mut call = Message::new(
         record.parent_id,
         Role::Assistant,
         vec![MessagePart::tool_call(record.call_id, "subtask", arguments)],
         now,
     );
+    // Match the parent delegation ID used by WorkerSnapshots.
+    call.id = record.child_id;
     let result = Message::new(
         record.parent_id,
         Role::Tool,
@@ -493,6 +497,7 @@ impl Host {
                     self.execute_effect(effect).await;
                 }
             }
+            Event::Paste(text) => self.state.handle_paste(&text),
             Event::Mouse(mouse) => self.state.handle_mouse(mouse.kind),
             Event::Resize(_, _) => {
                 // Ratatui autoresizes on the next draw; nothing else to do.
@@ -502,11 +507,73 @@ impl Host {
     }
 
     async fn execute_effect(&mut self, effect: Effect) {
+        // Guard host effects too, including commands coming from a picker.
+        if self.state.worker_parent.is_some()
+            && matches!(
+                effect,
+                Effect::SendPrompt(_)
+                    | Effect::Fork { .. }
+                    | Effect::SendCommand(_)
+                    | Effect::AttachFile { .. }
+                    | Effect::Queue { .. }
+                    | Effect::Steer { .. }
+                    | Effect::SetMode(_)
+                    | Effect::SetAgent(_)
+                    | Effect::SwitchModel(_)
+                    | Effect::Compact
+                    | Effect::Undo
+                    | Effect::Redo
+            )
+        {
+            self.state.worker_notice();
+            return;
+        }
         match effect {
-            Effect::SendPrompt(prompt) => self.start_turn(prompt),
+            Effect::SendPrompt(prompt) => self.start_turn(prompt, false),
+            Effect::Queue { session } => {
+                if let Some(job) = self
+                    .active_job
+                    .filter(|_| self.active_parent(session).is_some())
+                {
+                    self.state.queue_draft(session, job);
+                } else {
+                    self.state.push_notice(
+                        NoticeKind::Warning,
+                        "Only an active parent turn can queue follow-ups. Your draft was kept.",
+                    );
+                }
+            }
+            Effect::Steer { session } => self.steer_turn(session),
+            Effect::AttachFile { session, path } => {
+                if self.session_id != session || self.state.busy {
+                    return;
+                }
+                let mut files = std::mem::take(&mut self.state.pending_files);
+                // This effect is awaited in the input loop. No subsequent
+                // Enter can overtake staging or send only part of a batch.
+                match tokio::task::spawn_blocking(move || {
+                    let result = files.append(&path);
+                    (files, result)
+                })
+                .await
+                {
+                    Ok((files, result)) => {
+                        self.state.pending_files = files;
+                        match result {
+                            Ok(()) => self.state.composer.clear(),
+                            Err(e) => self.state.push_notice(NoticeKind::Error, e.to_string()),
+                        }
+                    }
+                    Err(_) => self.state.push_notice(
+                        NoticeKind::Error,
+                        "File loading stopped. Please reattach files.",
+                    ),
+                }
+            }
             Effect::SendCommand(invocation) => self.start_command_turn(invocation),
             Effect::SetAgent(agent) => self.switch_agent(agent),
             Effect::CancelTurn => {
+                self.state.followups.pause();
                 // T98: command/subtask turns run on their own runner; cancel
                 // whichever runner is actually active.
                 if let Some(runner) = &self.turn_runner {
@@ -534,10 +601,56 @@ impl Host {
                 // `AgentRunner::set_mode` persists the mode through the SQLite
                 // message store (best-effort) and the next step sees it.
                 self.runner.set_mode(mode);
+                if let Some(runner) = self
+                    .turn_runner
+                    .as_ref()
+                    .filter(|runner| mode.is_read_only() && !runner.mode().is_read_only())
+                {
+                    if self.subtask.is_some() {
+                        runner.cancel();
+                    } else {
+                        // A command may have its own main-turn runner.
+                        runner.set_mode(mode);
+                    }
+                }
             }
             Effect::NewSession => self.new_session(),
+            Effect::Fork { session, through } => {
+                if self.active_job.is_some()
+                    || self.state.busy
+                    || self.state.cancelling
+                    || self.session_id != session
+                    || self.state.has_files()
+                    || self.state.queued().is_some()
+                {
+                    self.state.push_notice(
+                        NoticeKind::Warning,
+                        "Wait for the current chat to be idle before forking.",
+                    );
+                    return;
+                }
+                let Some(source) = self.current_session_record() else {
+                    return;
+                };
+                match self.state.copy_session(&self.runtime, &source, through) {
+                    Ok((fork, messages)) => {
+                        self.state.remember_fork(fork.id, &messages);
+                        self.runtime.announce_session(&fork);
+                        self.activate_session(fork, &messages).await;
+                        self.state.push_notice(
+                            NoticeKind::Success,
+                            "Fork opened. The original chat is unchanged.",
+                        );
+                    }
+                    Err(error) => self.state.push_notice(NoticeKind::Warning, error),
+                }
+            }
             Effect::OpenSessions => self.open_sessions(),
             Effect::LoadSession(id) => self.load_session(id).await,
+            Effect::SetSessionArchived { id, archived } => self.set_session_archived(id, archived),
+            Effect::RenameSession { id, title } => self.rename_session(id, title),
+            Effect::DeleteSession { id } => self.delete_session(id).await,
+            Effect::RefreshSessions => self.refresh_sessions(),
             Effect::Undo => self.undo().await,
             Effect::Redo => self.redo().await,
             Effect::Compact => self.start_compaction(),
@@ -546,6 +659,9 @@ impl Host {
                 request_id,
                 decision,
             } => {
+                if decision == PermissionDecision::Deny {
+                    self.state.followups.pause();
+                }
                 let accepted = self
                     .runtime
                     .permission_engine
@@ -625,7 +741,49 @@ impl Host {
         }
     }
 
-    fn start_turn(&mut self, prompt: String) {
+    fn active_parent(&self, session: Uuid) -> Option<&AgentRunner> {
+        // An active job may also be a child subtask or compaction, and the
+        // host can outlive the turn's queue while draining its final events.
+        self.turn_runner.as_ref().filter(|runner| {
+            self.session_id == session
+                && self.state.session_id == Some(session)
+                && runner.config().session_id == session
+                && self.active_job.is_some()
+                && self.subtask.is_none()
+                && self.state.busy
+                && !self.state.cancelling
+                && matches!(
+                    self.runtime.repository.get_session(session),
+                    Ok(Some(row)) if row.parent_id.is_none() && row.workspace_path == self.runtime.workspace_key
+                )
+        })
+    }
+
+    fn steer_turn(&mut self, session: Uuid) {
+        let Some(runner) = self.active_parent(session) else {
+            self.state.push_notice(
+                NoticeKind::Warning,
+                "Only an active parent turn can be steered. Your draft was kept.",
+            );
+            return;
+        };
+        let draft = self.state.composer.text();
+        match runner.steer(&draft) {
+            Ok(_) => {
+                let _ = self.state.composer.take_prompt();
+                self.state.follow_latest = true;
+                self.state.scroll_back = 0;
+                self.state
+                    .push_notice(NoticeKind::Info, "Steer accepted for the next step.");
+            }
+            Err(error) => self.state.push_notice(
+                NoticeKind::Warning,
+                format!("Could not steer. {error} Your draft was kept."),
+            ),
+        }
+    }
+
+    fn start_turn(&mut self, prompt: String, from_queue: bool) {
         self.turn_children.clear();
         // A cancelled runner has a spent cancellation token; rebuild it before
         // starting the next turn so it can actually run.
@@ -645,12 +803,16 @@ impl Host {
         self.job_seq = self.job_seq.wrapping_add(1);
         let job_id = self.job_seq;
         self.active_job = Some(job_id);
+        self.state
+            .followups
+            .begin(self.session_id, job_id, from_queue);
         self.denied_at_turn_start = self.runtime.permission_tracker.is_denied();
         let runner = self.runner.clone();
         self.turn_runner = Some(runner.clone());
         let sender = self.bg_tx.clone();
+        let files = self.state.pending_files.take();
         tokio::spawn(async move {
-            let result = runner.run_turn(&prompt).await;
+            let result = runner.run_turn_with_attachments(&prompt, files).await;
             let _ = sender.send(Background::Turn { job_id, result });
         });
     }
@@ -682,7 +844,7 @@ impl Host {
     /// notices at its first step boundary (and finishes with zero steps and no
     /// provider call if they disappeared in the meantime).
     fn start_auto_resume_turn(&mut self) {
-        if self.state.busy || self.quitting {
+        if self.state.worker_parent.is_some() || self.state.busy || self.quitting {
             return;
         }
         self.turn_children.clear();
@@ -737,17 +899,61 @@ impl Host {
         }
     }
 
+    /// T117: open the `/sessions` manager with a fresh repository list. An
+    /// empty database still opens the manager so the empty state (with its
+    /// Ctrl+N hint) is visible; a list failure becomes an error notice.
     fn open_sessions(&mut self) {
-        match self.runtime.repository.list_sessions() {
-            Ok(sessions) if sessions.is_empty() => self.state.push_notice(
-                NoticeKind::Info,
-                "No saved sessions yet — press Ctrl+N to create one",
-            ),
-            Ok(sessions) => self.state.open_sessions(sessions),
+        match self.session_rows() {
+            Ok((sessions, archived)) => {
+                self.state.open_sessions(sessions);
+                self.state.set_session_archives(archived);
+            }
             Err(error) => self.state.push_notice(
                 NoticeKind::Error,
                 format!("Failed to list sessions: {error}"),
             ),
+        }
+    }
+
+    fn session_rows(&self) -> Result<(Vec<SessionRecord>, HashSet<Uuid>), StorageError> {
+        let repo = &self.runtime.repository;
+        let rows = repo.list_sessions_for_workspace(&self.runtime.workspace_key, None)?;
+        let flags = repo.session_archives()?;
+        let archived = rows
+            .iter()
+            .filter(|row| row.parent_id.is_none() && flags.get(&row.id) == Some(&true))
+            .map(|row| row.id)
+            .collect();
+        Ok((rows, archived))
+    }
+
+    fn set_session_archived(&mut self, id: Uuid, archived: bool) {
+        let Some(expected) = self.state.selected_session_record() else {
+            return;
+        };
+        if expected.id != id
+            || expected.parent_id.is_some()
+            || self.state.session_is_archived(id) == archived
+        {
+            return;
+        }
+        let repo = &self.runtime.repository;
+        // Refuse a stale selection (including renames). Storage also checks
+        // workspace and parent in the write statement in case of a move.
+        let result = repo.get_session(id).and_then(|current| {
+            if current.as_ref() != Some(expected) {
+                return Ok(false);
+            }
+            repo.set_workspace_session_archived(id, &self.runtime.workspace_key, archived)
+        });
+        match result {
+            Ok(true) => self.refresh_sessions(),
+            Ok(false) => self.state.sessions_refresh_failed(
+                "That session changed or was removed. Press F5 to refresh.".into(),
+            ),
+            Err(error) => self
+                .state
+                .sessions_refresh_failed(format!("Could not update archive status. {error}")),
         }
     }
 
@@ -767,6 +973,13 @@ impl Host {
                 return;
             }
         };
+        if session.workspace_path != self.runtime.workspace_key {
+            self.state.push_notice(
+                NoticeKind::Error,
+                "This session belongs to another workspace.",
+            );
+            return;
+        }
         let messages = match self.runtime.repository.load_messages(id) {
             Ok(messages) => messages,
             Err(error) => {
@@ -777,10 +990,22 @@ impl Host {
                 return;
             }
         };
-        if self.state.busy {
-            self.cancel_active_work();
-        }
+        self.activate_session(session, &messages).await;
+    }
+
+    async fn activate_session(&mut self, session: SessionRecord, messages: &[Message]) {
+        self.cancel_active_work();
         self.active_job = None;
+
+        if session.parent_id.is_some() {
+            // Inspect stored messages without changing models, normalizing
+            // the worker's agent sidecar or reviving any pending shell.
+            self.active_agent = None;
+            self.session_id = session.id;
+            self.state.begin_session(&session, messages);
+            self.state.model_id = session.model_id;
+            return;
+        }
 
         // Restore the model recorded on the session when the catalog still has
         // it; otherwise keep the current runtime model.
@@ -835,13 +1060,198 @@ impl Host {
         self.runner = runner;
         self.active_agent = active_agent.clone();
         self.session_id = session.id;
-        self.state.begin_session(&session, &messages);
+        self.state.begin_session(&session, messages);
         self.state.model_id = self.runtime.model.id.clone();
         self.state.set_active_agent(active_agent);
         self.refresh_agent_choices();
         for warning in agent_warnings {
             self.state.push_notice(NoticeKind::Warning, warning);
         }
+    }
+
+    /// T117: persist an inline rename from the `/sessions` manager.
+    ///
+    /// Title-only: `update_session_title` writes the title and bumps
+    /// `updated_at`; the runner, the transcript and a running turn are never
+    /// touched or rebuilt. On success `session_renamed` updates the active
+    /// status-rail title (when the renamed session is displayed), re-sorts the
+    /// manager list and closes rename mode; on failure the inline editor keeps
+    /// its draft and shows the error so Enter retries.
+    fn rename_session(&mut self, id: Uuid, title: String) {
+        let repo = &self.runtime.repository;
+        let result = repo.get_session(id).and_then(|session| {
+            session
+                .filter(|row| row.workspace_path == self.runtime.workspace_key)
+                .ok_or(StorageError::SessionNotFound(id))?;
+            repo.update_session_title(id, title)
+        });
+        match result {
+            Ok(updated) => self.state.session_renamed(&updated),
+            Err(error) => {
+                let message = match error {
+                    StorageError::SessionNotFound(_) => {
+                        "That session no longer exists — press F5 to refresh the list.".to_owned()
+                    }
+                    other => format!("Could not rename the session: {other}"),
+                };
+                self.state.session_rename_failed(id, message);
+            }
+        }
+    }
+
+    /// T117: F5 / Ctrl+R — re-read the session list for the open manager,
+    /// keeping the filter query and highlighted session. A list failure stays
+    /// inline in the manager so F5 can simply be pressed again.
+    fn refresh_sessions(&mut self) {
+        match self.session_rows() {
+            Ok((sessions, archived)) => {
+                self.state.apply_sessions_refresh(sessions);
+                self.state.set_session_archives(archived);
+            }
+            Err(error) => self.state.sessions_refresh_failed(format!(
+                "Could not refresh sessions: {error} — press F5 to retry"
+            )),
+        }
+    }
+
+    /// Stage a usable replacement before deleting the displayed transcript.
+    /// In particular, a corrupt next transcript must not leave the runner
+    /// pointing at a deleted row.
+    fn replacement_session(
+        &self,
+        remaining: &[SessionRecord],
+    ) -> Result<(SessionRecord, Vec<Message>), StorageError> {
+        let repo = &self.runtime.repository;
+        if let Some(next) = remaining.iter().find(|row| row.parent_id.is_none()) {
+            return Ok((next.clone(), repo.load_messages(next.id)?));
+        }
+        let new = NewSession::new(
+            self.runtime.workspace_key.clone(),
+            self.runtime.model.id.clone(),
+        )
+        .with_mode(self.state.mode);
+        Ok((repo.create_session(&new)?, Vec::new()))
+    }
+
+    async fn delete_session(&mut self, id: Uuid) {
+        // A session can move projects, or acquire children, while the
+        // confirmation is on screen. Compare with the entire SQLite tree,
+        // including descendants outside the picker's workspace.
+        let all = match self.runtime.repository.list_sessions() {
+            Ok(rows) => rows,
+            Err(error) => {
+                self.state
+                    .session_delete_failed(id, format!("Could not check sessions: {error}"));
+                return;
+            }
+        };
+        let subtree = session_subtree_ids(&all, id);
+        let doomed: HashSet<_> = subtree.iter().copied().collect();
+        let Some(target) = all.iter().find(|row| row.id == id) else {
+            self.refresh_sessions();
+            self.state
+                .sessions_refresh_failed("Session already removed. List refreshed.".to_owned());
+            return;
+        };
+        if all
+            .iter()
+            .any(|row| doomed.contains(&row.id) && row.workspace_path != self.runtime.workspace_key)
+        {
+            self.state.session_delete_failed(
+                id,
+                "Deletion would affect another workspace. Refresh with F5.".to_owned(),
+            );
+            return;
+        }
+        let Overlay::Sessions {
+            sessions, action, ..
+        } = &self.state.overlay
+        else {
+            return;
+        };
+        if action.target() != Some(id)
+            || !matches!(
+                action,
+                crate::tui::sessions::SessionAction::ConfirmDelete { .. }
+            )
+        {
+            return;
+        }
+        let expected: HashSet<_> = session_subtree_ids(sessions, id).into_iter().collect();
+        if expected != doomed
+            || !sessions
+                .iter()
+                .any(|row| row.id == id && row.title == target.title)
+        {
+            self.state.session_delete_failed(
+                id,
+                "The session changed. Press F5 and review the deletion.".to_owned(),
+            );
+            return;
+        }
+        let removes_active = doomed.contains(&self.session_id);
+        if (self.state.busy || self.active_job.is_some())
+            && (removes_active
+                || !self.turn_children.is_disjoint(&doomed)
+                || self
+                    .subtask
+                    .as_ref()
+                    .is_some_and(|child| doomed.contains(&child.child_session_id))
+                || session_subtree_ids(&all, self.session_id).contains(&id))
+        {
+            self.state
+                .session_delete_failed(id, SESSION_DELETE_BUSY_MESSAGE.to_owned());
+            return;
+        }
+        let title = session_display_title(&target.title).to_owned();
+        let remaining: Vec<_> = all
+            .into_iter()
+            .filter(|row| {
+                row.workspace_path == self.runtime.workspace_key && !doomed.contains(&row.id)
+            })
+            .collect();
+        let replacement = if removes_active {
+            match self.replacement_session(&remaining) {
+                Ok(next) => Some(next),
+                Err(error) => {
+                    self.state.session_delete_failed(
+                        id,
+                        format!("Could not prepare the next session: {error}"),
+                    );
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        if let Err(error) = self.runtime.repository.delete_session(id) {
+            self.state
+                .session_delete_failed(id, format!("Could not delete the session: {error}"));
+            return;
+        }
+        BackgroundShells::global()
+            .shutdown_sessions(&subtree, Duration::from_secs(3))
+            .await;
+        for removed in subtree {
+            self.state.followups.forget(removed);
+            self.runtime
+                .snapshot_history
+                .clear_session(&self.runtime.snapshot_manager, removed);
+        }
+        if let Some((next, messages)) = replacement {
+            if !remaining.iter().any(|row| row.id == next.id) {
+                self.runtime.announce_session(&next);
+            }
+            self.activate_session(next, &messages).await;
+        } else {
+            self.state.cancel_session_action();
+            self.state.apply_sessions_refresh(remaining);
+        }
+        for removed in doomed {
+            self.state.fork_histories.remove(&Some(removed));
+        }
+        self.state
+            .push_notice(NoticeKind::Success, format!("Deleted session “{title}”"));
     }
 
     async fn undo(&mut self) {
@@ -1359,7 +1769,10 @@ impl Host {
         let (child_model_id, child_mode) = match self
             .runtime
             .command_subtask_target_for_model(&role, invocation.model.as_deref())
-        {
+            .and_then(|target| {
+                self.runtime
+                    .check_command_subtask(parent_id, self.state.mode, target)
+            }) {
             Ok(target) => target,
             Err(error) => {
                 self.fail_command(&invocation, &error);
@@ -1448,6 +1861,9 @@ impl Host {
         let call_for_child = call_id.clone();
         tokio::spawn(async move {
             let result = runner.run_turn(&prompt_for_child).await;
+            BackgroundShells::global()
+                .shutdown_session(child_id, Duration::from_secs(2))
+                .await;
             let _ = sender.send(Background::Subtask(Box::new(SubtaskOutcome {
                 job_id,
                 parent_id,
@@ -1471,21 +1887,27 @@ impl Host {
             ..
         } = &event
         {
-            if self.state.session_id == Some(*parent) || self.turn_children.contains(parent) {
+            if self.active_job.is_some() && self.is_current_session_or_child(*parent) {
                 self.turn_children.insert(*session_id);
             }
         }
-        // A permission prompt from an abandoned session must never open a modal
-        // on the new session; deny it so the old turn can wind down. T98: a
-        // prompt from the active subtask child is presented on the parent's
-        // modal (the child session id differs from the displayed session).
+        // A queued automatic title event can arrive after a manual rename.
+        if let AgentEvent::SessionUpdated {
+            session_id,
+            title: Some(title),
+            ..
+        } = &event
+        {
+            if self.state.session_id == Some(*session_id)
+                && matches!(self.runtime.repository.get_session(*session_id), Ok(Some(row)) if row.title != *title)
+            {
+                return;
+            }
+        }
+        // Child asks must reach the same FIFO responder as parent asks.
+        // Abandoned jobs must never solicit approval in the next session.
         if let AgentEvent::PermissionRequested { request } = &event {
-            let is_parent = self.state.session_id == Some(request.session_id);
-            let is_subtask_child = self
-                .subtask
-                .as_ref()
-                .is_some_and(|subtask| subtask.child_session_id == request.session_id);
-            if !is_parent && !is_subtask_child {
+            if !self.is_current_session_or_child(request.session_id) {
                 let engine = self.runtime.permission_engine.clone();
                 let request_id = request.id;
                 tokio::spawn(async move {
@@ -1493,9 +1915,23 @@ impl Host {
                 });
                 return;
             }
-            if is_subtask_child {
+            if self.state.session_id != Some(request.session_id) {
                 self.state.present_permission(request.clone());
                 return;
+            }
+        }
+        if let AgentEvent::PermissionResolved {
+            request_id,
+            decision: PermissionDecision::Deny,
+        } = &event
+        {
+            if self
+                .state
+                .pending_permission
+                .as_ref()
+                .is_some_and(|modal| modal.request.id == *request_id)
+            {
+                self.state.followups.pause();
             }
         }
         self.state.apply_event(&event);
@@ -1509,7 +1945,7 @@ impl Host {
     fn handle_question_event(&mut self, event: QuestionEvent) {
         match event {
             QuestionEvent::Asked(pending) => {
-                if !self.question_is_for_active_turn(&pending) {
+                if !self.is_current_session_or_child(pending.session_id) {
                     if self.questions.abandon(pending.id) {
                         tracing::debug!(
                             question = %pending.id,
@@ -1525,16 +1961,19 @@ impl Host {
         }
     }
 
-    /// T101: whether a pending question belongs to the displayed session, the
-    /// active foreground subtask child or one of this turn's `subagent`
-    /// children.
-    fn question_is_for_active_turn(&self, pending: &PendingQuestion) -> bool {
-        let is_parent = self.state.session_id == Some(pending.session_id);
-        let is_subtask_child = self
-            .subtask
-            .as_ref()
-            .is_some_and(|subtask| subtask.child_session_id == pending.session_id);
-        is_parent || is_subtask_child || self.turn_children.contains(&pending.session_id)
+    /// Shared routing for permission, question and masked secret prompts.
+    fn is_current_session_or_child(&self, id: Uuid) -> bool {
+        self.state.session_id == Some(id)
+            || self
+                .subtask
+                .as_ref()
+                .is_some_and(|child| child.child_session_id == id)
+            || (self.active_job.is_some()
+                && (self.turn_children.contains(&id)
+                    || self
+                        .turn_runner
+                        .as_ref()
+                        .is_some_and(|runner| runner.is_active_child(id))))
     }
 
     /// T111: fold a broker secret-request lifecycle event into the masked
@@ -1545,7 +1984,7 @@ impl Host {
     fn handle_secret_event(&mut self, event: SecretRequestEvent) {
         match event {
             SecretRequestEvent::Requested(pending) => {
-                if !self.secret_is_for_active_turn(&pending) {
+                if !self.is_current_session_or_child(pending.session_id) {
                     if self.secrets.abandon(pending.id) {
                         tracing::debug!(
                             request = %pending.id,
@@ -1561,18 +2000,6 @@ impl Host {
                 self.state.resolve_secret_request(&resolved);
             }
         }
-    }
-
-    /// T111: whether a pending secret request belongs to the displayed session,
-    /// the active foreground subtask child or one of this turn's `subagent`
-    /// children (same routing as T101 questions).
-    fn secret_is_for_active_turn(&self, pending: &PendingSecretRequest) -> bool {
-        let is_parent = self.state.session_id == Some(pending.session_id);
-        let is_subtask_child = self
-            .subtask
-            .as_ref()
-            .is_some_and(|subtask| subtask.child_session_id == pending.session_id);
-        is_parent || is_subtask_child || self.turn_children.contains(&pending.session_id)
     }
 
     fn drain_events(&mut self) {
@@ -1611,6 +2038,16 @@ impl Host {
                 if self.active_job != Some(job_id) {
                     return;
                 }
+                let can_continue = !self.quitting
+                    && !self.state.cancelling
+                    && self.state.pending_permission.is_none()
+                    && self.state.pending_secret.is_none()
+                    && self.state.pending_question.is_none()
+                    && self.subtask.is_none()
+                    && self.turn_runner.as_ref().is_some_and(|runner| {
+                        runner.config().session_id == self.session_id && !runner.is_cancelled()
+                    })
+                    && matches!(&result, Ok(outcome) if outcome.reason == TurnStopReason::Completed && outcome.session_id == self.session_id);
                 self.active_job = None;
                 self.turn_runner = None;
                 self.subtask = None;
@@ -1647,6 +2084,19 @@ impl Host {
                         }
                         self.rebuild_runner();
                     }
+                }
+                // Recheck the source after the turn, before dispatching any
+                // queued prompt. Other clients can delete this session.
+                let eligible = can_continue
+                    && !denied
+                    && self.state.queued().is_some()
+                    && matches!(self.runtime.repository.get_session(self.session_id),
+                        Ok(Some(row)) if row.parent_id.is_none() && row.workspace_path == self.runtime.workspace_key);
+                if let Some(prompt) = self
+                    .state
+                    .finish_followups(self.session_id, job_id, eligible)
+                {
+                    self.start_turn(prompt, true);
                 }
             }
             Background::Compact { job_id, result } => {
@@ -1699,21 +2149,8 @@ impl Host {
                     prompt,
                     result,
                 } = *outcome;
-                if self.active_job != Some(job_id) {
-                    return;
-                }
-                self.active_job = None;
-                self.turn_runner = None;
-                self.subtask = None;
-                self.turn_children.clear();
-                self.state.clear_questions();
-                self.questions.cancel_all();
-                self.state.clear_secret_requests();
-                self.secrets.cancel_all();
-                // Pull any queued events first: this clears a child permission
-                // modal that was resolved as the turn wound down and lets the
-                // parent session events settle before the card completes.
-                self.drain_events();
+                // Persist the outcome even when the user switched sessions
+                // during cancellation. Snapshots already point to this call.
                 let (output, is_error, stop) = match result {
                     Ok(outcome) => match outcome.reason {
                         TurnStopReason::Completed => match outcome.final_text {
@@ -1763,6 +2200,21 @@ impl Host {
                         truncated,
                     },
                 );
+                if self.active_job != Some(job_id) {
+                    return;
+                }
+                self.active_job = None;
+                self.turn_runner = None;
+                self.subtask = None;
+                self.turn_children.clear();
+                self.state.clear_questions();
+                self.questions.cancel_all();
+                self.state.clear_secret_requests();
+                self.secrets.cancel_all();
+                // Pull any queued events first: this clears a child permission
+                // modal that was resolved as the turn wound down and lets the
+                // parent session events settle before the card completes.
+                self.drain_events();
                 self.state
                     .finish_subtask(&call_id, &output, is_error, truncated, stop);
             }
@@ -1804,7 +2256,8 @@ mod tests {
 
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-    use crate::questions::QuestionAnswerInput;
+    use crate::questions::{PendingQuestion, QuestionAnswerInput};
+    use crate::secrets::PendingSecretRequest;
     use crate::tui::state::{ToolStatus, TranscriptEntry};
 
     fn sse(event: &str, data: Value) -> String {
@@ -2126,6 +2579,957 @@ mod tests {
             .await
             .expect("build TUI runtime");
         Host::new(runtime, fixture.options()).expect("build TUI host")
+    }
+
+    fn rendered_screen(state: &AppState) -> String {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|frame| render::draw(frame, state)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn terminal_files_stage_detach_send_in_order_and_restore_markers() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        let pdf = "%PDF-1.7\npayload\n%%EOF";
+        fixture.write_workspace_file("docs/report one.pdf", pdf);
+        fixture.write_workspace_file("remove.pdf", pdf);
+        let png = b"\x89PNG\r\n\x1a\n";
+        std::fs::write(fixture.workspace.join("image.png"), png).unwrap();
+        submit_draft(&mut host, "/attach docs/report one.pdf").await;
+        submit_draft(&mut host, "/attach remove.pdf").await;
+        submit_draft(&mut host, "/attach image.png").await;
+        submit_draft(&mut host, "/detach 2").await;
+        assert_eq!(host.state.pending_files.iter().len(), 2);
+        assert!(provider.turn_requests().is_empty());
+        let screen = rendered_screen(&host.state);
+        assert!(
+            screen.contains("2 staged")
+                && screen.contains("1 report one.pdf")
+                && screen.contains("2 image.png"),
+            "{screen}"
+        );
+        assert!(!screen.contains("JVBER") && !screen.contains("iVBOR"));
+        assert!(!format!("{:?}", host.state).contains("JVBER"));
+        // Sending consumes exactly the staged bytes, even if a file changed.
+        fixture.write_workspace_file("docs/report one.pdf", "changed");
+        submit_draft(&mut host, "compare these").await;
+        assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+        let requests = provider.turn_requests();
+        assert_eq!(requests.len(), 1);
+        let body = request_json(&requests[0]);
+        let blocks = &body["messages"][0]["content"];
+        assert_eq!(blocks[0]["text"], "compare these");
+        assert_eq!(blocks[1]["type"], "document");
+        assert_eq!(
+            blocks[1]["source"]["data"],
+            opencode_core::encode_base64(pdf.as_bytes())
+        );
+        assert_eq!(blocks[2]["type"], "image");
+        assert_eq!(
+            blocks[2]["source"]["data"],
+            opencode_core::encode_base64(png)
+        );
+        assert_eq!(blocks.as_array().unwrap().len(), 3);
+        assert_eq!(host.state.composer.history(), ["compare these"]);
+        assert!(!host.state.has_files());
+        let id = host.session_id;
+        host.new_session();
+        host.load_session(id).await;
+        let screen = rendered_screen(&host.state);
+        assert!(
+            screen.contains("[PDF: report one.pdf]") && screen.contains("[image: image.png]"),
+            "{screen}"
+        );
+        assert!(!screen.contains("JVBER") && !screen.contains("iVBOR"));
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn terminal_files_allow_pdf_only_prompt_and_forget_files_on_switch() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        fixture.write_workspace_file("a b.pdf", "%PDF-1.7");
+        submit_draft(&mut host, "/attach \"a b.pdf\"").await;
+        assert!(host.state.has_files());
+        host.new_session();
+        assert!(!host.state.has_files());
+        submit_draft(&mut host, "").await;
+        assert!(provider.turn_requests().is_empty() && !host.state.busy);
+        submit_draft(&mut host, "/attach a b.pdf").await;
+        submit_draft(&mut host, "").await;
+        assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+        let requests = provider.turn_requests();
+        assert_eq!(requests.len(), 1);
+        let body = request_json(&requests[0]);
+        let blocks = &body["messages"][0]["content"];
+        assert_eq!(blocks.as_array().unwrap().len(), 1);
+        assert_eq!(blocks[0]["type"], "document");
+        assert!(host.state.composer.history().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn terminal_files_show_each_index_and_reuse_space_after_removal() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        for index in 1..=8 {
+            let name = format!("file-{index}.pdf");
+            fixture.write_workspace_file(&name, "%PDF-1.4");
+            submit_draft(&mut host, &format!("/attach {name}")).await;
+        }
+        let screen = rendered_screen(&host.state);
+        for index in 1..=8 {
+            assert!(
+                screen.contains(&format!("{index} file-{index}.pdf")),
+                "{screen}"
+            );
+        }
+        submit_draft(&mut host, "/attach file-1.pdf").await;
+        assert_eq!(host.state.pending_files.iter().len(), 8);
+        assert_eq!(host.state.composer.text(), "/attach file-1.pdf");
+        host.state.composer.clear();
+        submit_draft(&mut host, "/detach 1").await;
+        submit_draft(&mut host, "/attach file-1.pdf").await;
+        let screen = rendered_screen(&host.state);
+        assert!(screen.contains("1 file-2.pdf") && screen.contains("8 file-1.pdf"));
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn terminal_files_reject_invalid_busy_and_custom_commands_without_sending() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_command(
+            "review",
+            "---\ndescription: Review\n---\nReview $ARGUMENTS.",
+        );
+        let mut host = test_host(&fixture).await;
+        fixture.write_workspace_file("report.pdf", "%PDF-1.7");
+        fixture.write_workspace_file("bad.pdf", "danger");
+        submit_draft(&mut host, "/attach report.pdf").await;
+        for draft in ["/attach bad.pdf", "/detach 2", "/review docs"] {
+            submit_draft(&mut host, draft).await;
+            assert_eq!(host.state.pending_files.iter().len(), 1);
+            assert_eq!(host.state.composer.text(), draft);
+            assert!(!host.state.busy);
+            host.state.composer.clear();
+        }
+        host.state.busy = true;
+        submit_draft(&mut host, "/attach report.pdf").await;
+        assert_eq!(host.state.pending_files.iter().len(), 1);
+        host.state.composer.clear();
+        host.state.busy = false;
+        submit_draft(&mut host, "/detach all").await;
+        assert!(!host.state.has_files());
+        assert!(provider.turn_requests().is_empty());
+        assert!(host.state.composer.history().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn delegated_read_asks_the_user_and_obeys_both_decisions() {
+        for choice in ['y', 'n'] {
+            let provider = MockAnthropic::start_scripted(vec![
+                tool_use_sse(
+                    "delegate",
+                    "subagent",
+                    &json!({"agent":"explore","prompt":"inspect the notes"}),
+                ),
+                tool_use_sse("inspect", "read", &json!({"path":"notes.txt"})),
+                text_sse("investigation complete"),
+                text_sse("done"),
+            ])
+            .await;
+            let fixture = TuiFixture::new(&provider.base_url);
+            fixture.write_global_config("[permissions]\nsubagent = \"allow\"\nread = \"ask\"\n");
+            fixture.write_workspace_file("notes.txt", "delegated-content-marker");
+            let mut host = test_host(&fixture).await;
+            submit_draft(&mut host, "delegate this").await;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while host.state.pending_permission.is_none() {
+                    let event = host.events.recv().await.unwrap();
+                    host.handle_agent_event(event);
+                }
+            })
+            .await
+            .expect("child read reaches approval dialog");
+            let request = &host.state.pending_permission.as_ref().unwrap().request;
+            assert!(host.turn_children.contains(&request.session_id));
+            assert_ne!(request.session_id, host.session_id);
+            assert!(request.target.ends_with("notes.txt"));
+            assert_eq!(provider.turn_requests().len(), 2);
+            host_key_plain(&mut host, KeyCode::Char(choice)).await;
+            assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+            assert!(host.state.pending_permission.is_none());
+            let requests = provider.turn_requests();
+            assert_eq!(requests.len(), 4);
+            assert_eq!(
+                requests[2].contains("delegated-content-marker"),
+                choice == 'y'
+            );
+            assert_eq!(requests[2].contains("permission denied"), choice == 'n');
+            assert!(!requests[3].contains("delegated-content-marker"));
+            provider.shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn named_child_survives_reopening_and_still_asks_before_reading() {
+        let provider = MockAnthropic::start_scripted(vec![
+            tool_use_sse(
+                "start",
+                "subagent",
+                &json!({"thread":"notes","prompt":"first investigation"}),
+            ),
+            text_sse("child-context-marker"),
+            text_sse("first parent reply"),
+            tool_use_sse(
+                "follow",
+                "subagent",
+                &json!({"thread":"notes","resume":true,"prompt":"check the notes"}),
+            ),
+            tool_use_sse("read_notes", "read", &json!({"path":"notes.txt"})),
+            text_sse("second child reply"),
+            text_sse("done"),
+        ])
+        .await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_global_config("[permissions]\nsubagent = \"allow\"\nread = \"ask\"\n");
+        fixture.write_workspace_file("notes.txt", "private-note-marker");
+        let mut host = test_host(&fixture).await;
+        let id = host.session_id;
+        host.rename_session(id, "named".into());
+        submit_draft(&mut host, "investigate").await;
+        assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+        let children = |host: &Host| {
+            host.runtime
+                .repository
+                .list_sessions()
+                .unwrap()
+                .into_iter()
+                .filter(|s| s.parent_id == Some(id))
+                .map(|s| s.id)
+                .collect::<Vec<_>>()
+        };
+        let initial = children(&host);
+        assert_eq!(initial.len(), 1);
+        drop(host);
+
+        let mut host = test_host(&fixture).await;
+        host.load_session(id).await;
+        assert_eq!(host.session_id, id);
+        submit_draft(&mut host, "follow up").await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while host.state.pending_permission.is_none() {
+                let event = host.events.recv().await.unwrap();
+                host.handle_agent_event(event);
+            }
+        })
+        .await
+        .expect("resumed child should reach permission prompt");
+        assert_eq!(
+            host.state
+                .pending_permission
+                .as_ref()
+                .unwrap()
+                .request
+                .session_id,
+            initial[0]
+        );
+        assert!(!host.turn_children.contains(&initial[0]));
+        assert!(host.is_current_session_or_child(initial[0]));
+        host_key_plain(&mut host, KeyCode::Char('y')).await;
+        assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+        assert!(!host.is_current_session_or_child(initial[0]));
+        assert_eq!(children(&host), initial);
+        let requests = provider.turn_requests();
+        assert_eq!(requests.len(), 7);
+        assert!(requests[4].contains("child-context-marker"));
+        assert!(requests[4].contains("first investigation"));
+        assert!(requests[5].contains("private-note-marker"));
+        assert!(requests[6].contains("second child reply"));
+        assert!(!requests[6].contains("private-note-marker"));
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn abandoned_child_permission_is_denied_without_a_modal() {
+        use opencode_core::permission::{PermissionAction, PermissionRequest, PermissionRequester};
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_global_config("[permissions]\nread = \"ask\"\n");
+        let mut host = test_host(&fixture).await;
+        let child = Uuid::new_v4();
+        host.turn_children.insert(child);
+        host.new_session();
+        let request = PermissionRequest {
+            id: Uuid::new_v4(),
+            session_id: child,
+            action: PermissionAction::Read,
+            target: "notes.txt".into(),
+            description: None,
+        };
+        let engine = host.runtime.permission_engine.clone();
+        let answer = tokio::spawn(async move { engine.request(request).await });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let event = host.events.recv().await.unwrap();
+                let asked = matches!(event, AgentEvent::PermissionRequested { .. });
+                host.handle_agent_event(event);
+                if asked {
+                    break;
+                }
+            }
+            assert!(host.state.pending_permission.is_none());
+            assert_eq!(answer.await.unwrap().unwrap(), PermissionDecision::Deny);
+        })
+        .await
+        .expect("abandoned ask resolved");
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn runner_sends_contiguous_read_pages_and_can_edit_the_second_page() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_global_config("[permissions]\nread = \"allow\"\nedit = \"allow\"\n");
+        let mut host = test_host(&fixture).await;
+        fixture.write_workspace_file(
+            "source.txt",
+            &format!("{}target line\n", "ordinary\n".repeat(225)),
+        );
+        provider.queue(tool_use_sse("first", "read", &json!({"path":"source.txt"})));
+        provider.queue(tool_use_sse(
+            "second",
+            "read",
+            &json!({"path":"source.txt", "offset":200}),
+        ));
+        provider.queue(tool_use_sse(
+            "change",
+            "edit",
+            &json!({"path":"source.txt", "old_string":"target line", "new_string":"updated line"}),
+        ));
+        provider.queue(text_sse("done"));
+        submit_draft(&mut host, "Locate the target and edit it.").await;
+        assert_eq!(
+            next_turn(&mut host).await.final_text.as_deref(),
+            Some("done")
+        );
+        let bodies = provider.turn_requests();
+        assert_eq!(bodies.len(), 4);
+        assert!(bodies[1].contains("199: ordinary"));
+        assert!(bodies[1].contains("Continue with offset=200"));
+        assert!(!bodies[1].contains("226: target line"));
+        assert!(bodies[2].contains("200: ordinary"));
+        assert!(bodies[2].contains("226: target line"));
+        assert!(!bodies[2].contains("full output saved to"));
+        assert_eq!(
+            fixture.read_workspace_file("source.txt"),
+            format!("{}updated line\n", "ordinary\n".repeat(225))
+        );
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn workspace_reads_inject_guidance_once_and_rediscover_after_compaction() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_global_config("[permissions]\nread = \"allow\"\n");
+        fixture.write_workspace_file("pkg/AGENTS.md", "NESTED_GUIDANCE_MARKER");
+        fixture.write_workspace_file("pkg/lib.rs", "source");
+        let mut host = test_host(&fixture).await;
+        host.rename_session(host.session_id, "named".into());
+        for step in 0..3 {
+            if step == 1 {
+                host.rebuild_runner();
+            }
+            if step == 2 {
+                provider.queue(text_sse("earlier work"));
+                host.runner.compact_now().await.unwrap().unwrap();
+            }
+            provider.queue(tool_use_sse(
+                &format!("read-{step}"),
+                "read",
+                &json!({"path":"pkg/lib.rs"}),
+            ));
+            provider.queue(text_sse("done"));
+            submit_draft(&mut host, "Inspect the file.").await;
+            next_turn(&mut host).await;
+            let calls = provider.turn_requests();
+            assert_eq!(
+                calls
+                    .last()
+                    .unwrap()
+                    .matches("NESTED_GUIDANCE_MARKER")
+                    .count(),
+                1
+            );
+        }
+        let messages = host
+            .runtime
+            .repository
+            .load_messages(host.session_id)
+            .unwrap();
+        assert_eq!(messages.iter().flat_map(|m|&m.parts).filter(|p|
+            matches!(p, MessagePart::ToolResult{output,..} if output.contains("NESTED_GUIDANCE_MARKER"))).count(),2);
+        provider.shutdown();
+    }
+
+    async fn answer_read_prompt(host: &mut Host, target: &str, decision: char) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while host.state.pending_permission.is_none() {
+                let event = host.events.recv().await.unwrap();
+                host.handle_agent_event(event);
+            }
+        })
+        .await
+        .expect("history read must wait for a decision");
+        assert_eq!(
+            host.state
+                .pending_permission
+                .as_ref()
+                .unwrap()
+                .request
+                .target,
+            target
+        );
+        host_key_plain(host, KeyCode::Char(decision)).await;
+        host.drain_events();
+    }
+
+    #[tokio::test]
+    async fn history_recall_requires_consent_and_filters_before_provider_replay() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_global_config("[permissions]\nread = \"allow\"\n");
+        let mut host = test_host(&fixture).await;
+        let secret = "stored-history-secret-123456";
+        secret_store_for(&host)
+            .set(
+                &host.runtime.workspace_root,
+                "HISTORY_TOKEN",
+                secret,
+                EnvSecretScope::Project,
+            )
+            .unwrap();
+        let saved = saved_session(&host, "Earlier research", None);
+        saved_session(&host, "alien-child-marker", Some(saved.id));
+        let repo = host.runtime.repository.clone();
+        let foreign = repo
+            .create_session(
+                &NewSession::new("/elsewhere", "test-model").with_title("alien-project-marker"),
+            )
+            .unwrap();
+        for (role, part) in [
+            (Role::User, MessagePart::text("Identify the parser.")),
+            (
+                Role::Assistant,
+                MessagePart::text(format!("Use NeedleParser. {secret}")),
+            ),
+            (
+                Role::Assistant,
+                MessagePart::reasoning("HIDDEN_MARKER", None),
+            ),
+            (
+                Role::Tool,
+                MessagePart::tool_result("c", "bash", "RAW_TOOL_MARKER", false, false),
+            ),
+            (
+                Role::User,
+                MessagePart::text("<background-result shell_id=abc>RAW_BG_MARKER"),
+            ),
+            (Role::System, MessagePart::text("SYSTEM_MARKER")),
+        ] {
+            repo.save_message(&Message::new(saved.id, role, vec![part], 1))
+                .unwrap();
+        }
+        let saved_path = format!("history://{}", saved.id);
+        let foreign_path = format!("history://{}", foreign.id);
+        provider.queue(tool_use_sse(
+            "lookup",
+            "read",
+            &json!({"path":"history://search","query":"needleparser"}),
+        ));
+        provider.queue(tool_use_sse(
+            "look",
+            "read",
+            &json!({"path":saved_path,"offset":2,"limit":2}),
+        ));
+        provider.queue(tool_use_sse(
+            "outside",
+            "read",
+            &json!({"path":foreign_path}),
+        ));
+        provider.queue(tool_use_sse(
+            "list",
+            "read",
+            &json!({"path":"history://search"}),
+        ));
+        provider.queue(text_sse("done"));
+        submit_draft(&mut host, "Find our earlier research").await;
+        for path in [
+            "history://search",
+            &saved_path,
+            &foreign_path,
+            "history://search",
+        ] {
+            answer_read_prompt(&mut host, path, 'y').await;
+        }
+        next_turn(&mut host).await;
+        let requests = provider.turn_requests();
+        assert_eq!(requests.len(), 5);
+        assert!(requests[1].contains("Use NeedleParser") && requests[1].contains("offset=2"));
+        assert!(requests[2].contains("Identify the parser."));
+        assert!(requests[3].contains("History is unavailable"));
+        for forbidden in [
+            secret,
+            "HIDDEN_MARKER",
+            "SYSTEM_MARKER",
+            "RAW_TOOL_MARKER",
+            "RAW_BG_MARKER",
+            "alien-project-marker",
+            "alien-child-marker",
+        ] {
+            assert!(
+                !requests[4].contains(forbidden),
+                "history exposed {forbidden}"
+            );
+        }
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn history_resume_uses_unicode_columns_and_stops_at_the_last_entry() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_global_config("[permissions]\nread = \"allow\"\n");
+        let mut host = test_host(&fixture).await;
+        let saved = saved_session(&host, "Long reply", None);
+        let body = format!("{}END_OF_REPLY", "🦀".repeat(8500));
+        host.runtime
+            .repository
+            .save_message(&Message::new(
+                saved.id,
+                Role::Assistant,
+                vec![MessagePart::text(body)],
+                1,
+            ))
+            .unwrap();
+        let path = format!("history://{}", saved.id);
+        provider.queue(tool_use_sse(
+            "first",
+            "read",
+            &json!({"path":path,"limit":1}),
+        ));
+        provider.queue(text_sse("first page"));
+        submit_draft(&mut host, "Recall the long reply").await;
+        answer_read_prompt(&mut host, &path, 'y').await;
+        next_turn(&mut host).await;
+        let requests = provider.turn_requests();
+        let page = &requests[1];
+        assert!(!page.contains("END_OF_REPLY"));
+        let column: usize = page
+            .split_once("offset=1 column=")
+            .unwrap()
+            .1
+            .split('.')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(column, page.matches('🦀').count() + 1);
+        provider.queue(tool_use_sse(
+            "second",
+            "read",
+            &json!({"path":path,"limit":1,"column":column}),
+        ));
+        provider.queue(text_sse("finished"));
+        submit_draft(&mut host, "Finish reading").await;
+        answer_read_prompt(&mut host, &path, 'y').await;
+        next_turn(&mut host).await;
+        let requests = provider.turn_requests();
+        let result = requests.last().unwrap();
+        assert!(result.contains("END_OF_REPLY"));
+        assert_eq!(result.matches('🦀').count(), 8500);
+        assert!(!result.contains("Continue with offset=2"));
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn history_recall_denial_never_returns_prior_titles() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_global_config("[permissions]\nread = \"allow\"\n");
+        let mut host = test_host(&fixture).await;
+        saved_session(&host, "do-not-return-marker", None);
+        provider.queue(tool_use_sse(
+            "lookup",
+            "read",
+            &json!({"path":"history://search"}),
+        ));
+        provider.queue(text_sse("done"));
+        submit_draft(&mut host, "Find previous work").await;
+        answer_read_prompt(&mut host, "history://search", 'n').await;
+        next_turn(&mut host).await;
+        let result = &provider.turn_requests()[1];
+        assert!(result.contains("permission denied"));
+        assert!(!result.contains("do-not-return-marker"));
+        assert!(host.runtime.permission_tracker.is_denied());
+        provider.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn long_shell_output_reopens_on_restart_only_in_the_originating_session() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_global_config("[permissions]\nread = \"allow\"\nshell = \"allow\"\n");
+        let mut host = test_host(&fixture).await;
+        let id = host.session_id;
+        host.rename_session(id, "named".into());
+        let secret = "hidden-tool-value-123456";
+        secret_store_for(&host)
+            .set(
+                &host.runtime.workspace_root,
+                "CACHE_TOKEN",
+                secret,
+                EnvSecretScope::Project,
+            )
+            .unwrap();
+        let body = (1..=500)
+            .map(|i| format!("row-{i} {secret}\n"))
+            .collect::<String>();
+        fixture.write_workspace_file("logs.txt", &body);
+        provider.queue(tool_use_sse(
+            "same-call",
+            "bash",
+            &json!({"command":"cat logs.txt"}),
+        ));
+        provider.queue(text_sse("done"));
+        submit_draft(&mut host, "Read the logs").await;
+        next_turn(&mut host).await;
+        let (preview, error) = persisted_tool_result(&host, "bash");
+        assert!(!error, "{preview}");
+        assert!(preview.contains("row-1 ") && preview.contains("row-500 "));
+        assert!(!preview.contains("row-260 ") && !preview.contains(secret));
+        let handle = preview
+            .split_once("output://")
+            .unwrap()
+            .1
+            .split_whitespace()
+            .next()
+            .unwrap();
+        let uuid = Uuid::parse_str(handle).unwrap();
+        let cached = host
+            .runtime
+            .repository
+            .cached_output(&host.runtime.workspace_key, id, uuid)
+            .unwrap()
+            .unwrap();
+        assert!(!cached.contains(secret));
+        assert!(cached.contains("row-260 "));
+        let request = json!({"path":format!("output://{uuid}"),"offset":259,"limit":5});
+        drop(host);
+        let mut host = test_host(&fixture).await;
+        provider.queue(tool_use_sse("other", "read", &request));
+        provider.queue(text_sse("done"));
+        submit_draft(&mut host, "Inspect the handle").await;
+        next_turn(&mut host).await;
+        assert!(persisted_tool_result(&host, "read").1);
+        host.load_session(id).await;
+        provider.queue(tool_use_sse("more", "read", &request));
+        provider.queue(text_sse("done"));
+        submit_draft(&mut host, "Read the next page").await;
+        next_turn(&mut host).await;
+        let (page, error) = persisted_tool_result(&host, "read");
+        assert!(!error, "{page}");
+        assert!(page.contains("row-260 ") && !page.contains(secret));
+        assert!(!page.contains("row-270 "));
+        assert!(provider
+            .turn_requests()
+            .last()
+            .unwrap()
+            .contains("row-260 "));
+        provider.shutdown();
+    }
+
+    fn saved_session(host: &Host, title: &str, parent: Option<Uuid>) -> SessionRecord {
+        let mut new =
+            NewSession::new(host.runtime.workspace_key.clone(), "test-model").with_title(title);
+        new.parent_id = parent;
+        host.runtime
+            .repository
+            .create_session(&new)
+            .expect("create session")
+    }
+
+    #[tokio::test]
+    async fn session_manager_archive_persists_across_restart_and_refresh_preserves_drafts() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        let original = host.session_id;
+        let first = saved_session(&host, "archive fixture one", None);
+        saved_session(&host, "archive fixture two", None);
+        let repo = host.runtime.repository.clone();
+        host.state.composer.set_text("unsent draft");
+        host.open_sessions();
+        host_type(&mut host, "fixture").await;
+        if host.state.selected_session_record().unwrap().id != first.id {
+            host_key_plain(&mut host, KeyCode::Down).await;
+        }
+        assert_eq!(host.state.selected_session_record(), Some(&first));
+        let screen = rendered_screen(&host.state);
+        assert!(
+            screen.contains("F3") && screen.contains("archive"),
+            "{screen}"
+        );
+        host_key_plain(&mut host, KeyCode::F(3)).await;
+        assert_eq!(host.state.selected_session_record(), Some(&first));
+        assert_eq!(host.state.session_overlay_indices().len(), 2);
+        assert_eq!(repo.get_session(first.id).unwrap().as_ref(), Some(&first));
+        assert_eq!(host.session_id, original);
+        assert_eq!(host.state.composer.text(), "unsent draft");
+        let screen = rendered_screen(&host.state);
+        assert!(
+            screen.contains("[archived]") && screen.contains("restore"),
+            "{screen}"
+        );
+        drop(host);
+
+        let mut host = test_host(&fixture).await;
+        host.open_sessions();
+        host_type(&mut host, "fixture one").await;
+        assert_eq!(host.state.selected_session_record(), Some(&first));
+        assert!(host.state.session_is_archived(first.id));
+        host_key_plain(&mut host, KeyCode::F(3)).await;
+        assert_eq!(
+            repo.session_archives().unwrap().get(&first.id),
+            Some(&false)
+        );
+        assert!(!rendered_screen(&host.state).contains("[archived]"));
+        // An external change should be visible on F5 even while renaming.
+        host_key_plain(&mut host, KeyCode::F(2)).await;
+        host_type(&mut host, " EDITING").await;
+        host_key_plain(&mut host, KeyCode::F(3)).await;
+        assert_eq!(
+            repo.session_archives().unwrap().get(&first.id),
+            Some(&false)
+        );
+        repo.set_session_archived(first.id, true).unwrap();
+        host_key_plain(&mut host, KeyCode::F(5)).await;
+        assert!(host.state.session_is_archived(first.id));
+        assert!(rendered_screen(&host.state).contains("EDITING"));
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn session_manager_archive_rejects_children_and_outdated_rows() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        let parent = saved_session(&host, "parent", None);
+        let child = saved_session(&host, "worker", Some(parent.id));
+        let repo = host.runtime.repository.clone();
+        host.open_sessions();
+        host_type(&mut host, "worker").await;
+        assert_eq!(host.state.selected_session_record(), Some(&child));
+        host_key_plain(&mut host, KeyCode::F(3)).await;
+        assert!(rendered_screen(&host.state).contains("Only top-level chats"));
+        host.open_sessions();
+        host_type(&mut host, "parent").await;
+        repo.update_session_title(parent.id, "parent changed")
+            .unwrap();
+        host_key_plain(&mut host, KeyCode::F(3)).await;
+        assert!(rendered_screen(&host.state).contains("Press F5"));
+        assert!(repo.session_archives().unwrap().is_empty());
+        host_key_plain(&mut host, KeyCode::F(5)).await;
+        assert_eq!(
+            host.state.selected_session_record().unwrap().title,
+            "parent changed"
+        );
+        repo.move_session_to_workspace(parent.id, "elsewhere")
+            .unwrap();
+        host_key_plain(&mut host, KeyCode::F(3)).await;
+        assert!(rendered_screen(&host.state).contains("Press F5"));
+        host_key_plain(&mut host, KeyCode::F(5)).await;
+        assert!(host.state.selected_session_record().is_none());
+        host_key_plain(&mut host, KeyCode::F(3)).await;
+        assert!(repo.session_archives().unwrap().is_empty());
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn session_manager_rename_survives_restart_and_refresh_handles_stale_rows() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        let id = host.session_id;
+        host_key(&mut host, KeyCode::Char('l'), KeyModifiers::CONTROL).await;
+        host_key_plain(&mut host, KeyCode::F(2)).await;
+        host_type(&mut host, "  Résumé 界  ").await;
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        host.handle_agent_event(AgentEvent::SessionUpdated {
+            session_id: id,
+            title: Some("Late automatic title".into()),
+            updated_at: opencode_core::now_millis(),
+        });
+        assert_eq!(host.state.session_title, "Résumé 界");
+        drop(host);
+        let mut host = test_host(&fixture).await;
+        host.load_session(id).await;
+        assert_eq!(host.state.session_title, "Résumé 界");
+        let stale = saved_session(&host, "temporary", None);
+        host.open_sessions();
+        host_type(&mut host, "temporary").await;
+        host_key_plain(&mut host, KeyCode::F(2)).await;
+        host.runtime.repository.delete_session(stale.id).unwrap();
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert!(matches!(
+            &host.state.overlay,
+            Overlay::Sessions {
+                action: crate::tui::sessions::SessionAction::Rename { error: Some(_), .. },
+                ..
+            }
+        ));
+        host_key_plain(&mut host, KeyCode::F(5)).await;
+        assert!(host.state.selected_session_record().is_none());
+        assert_eq!(host.session_id, id);
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn session_manager_rechecks_tree_and_cascades_only_confirmed_idle_history() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_workspace_file("keep.txt", "safe");
+        let mut host = test_host(&fixture).await;
+        let active = host.session_id;
+        let parent = saved_session(&host, "parent", None);
+        let child = saved_session(&host, "child", Some(parent.id));
+        let repo = host.runtime.repository.clone();
+        repo.set_session_agent(child.id, Some("coach")).unwrap();
+        repo.save_message(&Message::text(child.id, Role::User, "saved", 1))
+            .unwrap();
+        host.open_sessions();
+        host_type(&mut host, "parent").await;
+        host_key_plain(&mut host, KeyCode::Delete).await;
+        let grandchild = saved_session(&host, "grandchild", Some(child.id));
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert!(repo.get_session(parent.id).unwrap().is_some());
+        host_key_plain(&mut host, KeyCode::F(5)).await;
+        host.state.busy = true;
+        host.turn_children.insert(child.id);
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert!(repo.get_session(child.id).unwrap().is_some());
+        host.turn_children.clear();
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.session_id, active);
+        assert!(host.state.busy);
+        for removed in [parent.id, child.id, grandchild.id] {
+            assert!(repo.get_session(removed).unwrap().is_none());
+        }
+        assert!(repo.load_messages(child.id).unwrap().is_empty());
+        assert!(repo.get_session_agent(child.id).unwrap().is_none());
+        assert_eq!(fixture.read_workspace_file("keep.txt"), "safe");
+        assert!(host.state.selected_session_record().is_none());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn session_manager_active_delete_restores_workspace_runner_or_starts_fresh() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        let first = host.session_id;
+        host.rename_session(first, "keep".to_owned());
+        host.new_session();
+        let second = host.session_id;
+        host.rename_session(second, "discard".to_owned());
+        let other = host
+            .runtime
+            .repository
+            .create_session(&NewSession::new("/other", "test-model"))
+            .unwrap();
+        host.load_session(other.id).await;
+        assert_eq!(host.session_id, second);
+        host.open_sessions();
+        assert_eq!(host.state.session_overlay_indices().len(), 2);
+        host_type(&mut host, "discard").await;
+        let _shell = finish_shell(&host, "finished", false);
+        host_key_plain(&mut host, KeyCode::Delete).await;
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.session_id, first);
+        assert_eq!(host.state.session_title, "keep");
+        assert_eq!(BackgroundShells::global().pending_notice_count(second), 0);
+        host.open_sessions();
+        host_key_plain(&mut host, KeyCode::Delete).await;
+        host_key_plain(&mut host, KeyCode::Char('y')).await;
+        let fresh = host.session_id;
+        assert!(![first, second, other.id].contains(&fresh));
+        assert!(host
+            .runtime
+            .repository
+            .get_session(other.id)
+            .unwrap()
+            .is_some());
+        assert_eq!(host.state.session_id, Some(fresh));
+        provider.queue(text_sse("still working"));
+        submit_draft(&mut host, "after delete").await;
+        assert_eq!(
+            next_turn(&mut host).await.final_text.as_deref(),
+            Some("still working")
+        );
+        assert!(!host
+            .runtime
+            .repository
+            .load_messages(fresh)
+            .unwrap()
+            .is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn session_manager_rejects_cross_workspace_cascade_and_rename() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        let id = host.session_id;
+        let child = host
+            .runtime
+            .repository
+            .create_session(
+                &NewSession::new("/other", "test-model")
+                    .with_parent_id(id)
+                    .with_title("outside"),
+            )
+            .unwrap();
+        host.open_sessions();
+        host.rename_session(child.id, "bad".into());
+        host_key_plain(&mut host, KeyCode::Delete).await;
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        let repo = &host.runtime.repository;
+        assert_eq!(host.session_id, id);
+        assert!(repo.get_session(id).unwrap().is_some());
+        assert_eq!(
+            repo.get_session(child.id).unwrap().unwrap().title,
+            "outside"
+        );
+        provider.shutdown();
     }
 
     // --- T98 test helpers --------------------------------------------------
@@ -2452,6 +3856,315 @@ mod tests {
             host.drain_events();
             host.handle_question_event(event);
         }
+    }
+
+    async fn queue_text(host: &mut Host, text: &str) {
+        host.state.composer.set_text(text);
+        host_key(host, KeyCode::Char('q'), KeyModifiers::CONTROL).await;
+    }
+
+    #[tokio::test]
+    async fn terminal_queue_drains_in_order_without_consuming_the_current_draft() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        host.rename_session(host.session_id, "named".into());
+        submit_draft(&mut host, "one").await;
+        queue_text(&mut host, "next-request-two").await;
+        host_key(&mut host, KeyCode::Char('k'), KeyModifiers::CONTROL).await;
+        assert_eq!(host.state.composer.text(), "next-request-two");
+        assert!(host.state.queued().is_none());
+        host_key(&mut host, KeyCode::Char('q'), KeyModifiers::CONTROL).await;
+        host_type(&mut host, "next-request-three").await;
+        host_key_plain(&mut host, KeyCode::F(8)).await;
+        assert!(host.state.composer.is_empty());
+        let screen = rendered_screen(&host.state);
+        for label in [
+            "2 queued",
+            "Ctrl+K",
+            "next-request-two",
+            "next-request-three",
+            "Ctrl+Q",
+        ] {
+            assert!(screen.contains(label), "{screen}");
+        }
+        host_type(&mut host, "unsent draft").await;
+        for expected_busy in [true, true, false] {
+            assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+            assert_eq!(host.state.busy, expected_busy);
+            assert_eq!(host.state.composer.text(), "unsent draft");
+        }
+        assert!(host.state.queued().is_none());
+        let requests = provider.turn_requests();
+        assert_eq!(requests.len(), 3);
+        for (i, body) in requests.iter().enumerate() {
+            assert_eq!(body.contains("next-request-two"), i >= 1);
+            assert_eq!(body.contains("next-request-three"), i >= 2);
+            assert!(!body.contains("unsent draft"));
+        }
+        provider.shutdown();
+    }
+
+    // Keep the job controlled without spawning a provider task. This lets us
+    // force all the edge cases at exactly the boundary before dispatch.
+    fn prepare_queue_job(host: &mut Host) {
+        host.job_seq += 1;
+        host.active_job = Some(host.job_seq);
+        host.turn_runner = Some(host.runner.clone());
+        host.state.busy = true;
+        host.state.turn_finished_seen = false;
+        host.state
+            .followups
+            .begin(host.session_id, host.job_seq, false);
+    }
+
+    fn synthetic_turn(host: &Host, reason: TurnStopReason) -> Background {
+        Background::Turn {
+            job_id: host.job_seq,
+            result: Ok(TurnOutcome {
+                session_id: host.session_id,
+                reason,
+                steps: 1,
+                final_message_id: None,
+                final_text: None,
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_queue_pauses_at_cancellation_failure_denial_and_blocking_modals() {
+        use opencode_core::permission::{PermissionAction, PermissionRequest};
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        for case in [
+            "cancel",
+            "error",
+            "max_steps",
+            "denial",
+            "modal",
+            "approval",
+            "staged",
+        ] {
+            let mut host = test_host(&fixture).await;
+            prepare_queue_job(&mut host);
+            queue_text(&mut host, "recover me").await;
+            let mut event = synthetic_turn(&host, TurnStopReason::Completed);
+            match case {
+                "cancel" => {
+                    host_key_plain(&mut host, KeyCode::Esc).await;
+                    event = synthetic_turn(&host, TurnStopReason::Cancelled);
+                }
+                "error" => {
+                    event = Background::Turn {
+                        job_id: host.job_seq,
+                        result: Err(AgentError::Storage("fixture error".into())),
+                    }
+                }
+                "max_steps" => event = synthetic_turn(&host, TurnStopReason::MaxSteps),
+                "denial" => host.runtime.permission_tracker.record_denial(),
+                "modal" => host.state.open_help(),
+                "approval" => host.state.present_permission(PermissionRequest {
+                    id: Uuid::new_v4(),
+                    session_id: host.session_id,
+                    action: PermissionAction::Read,
+                    target: "notes.txt".into(),
+                    description: None,
+                }),
+                "staged" => {
+                    fixture.write_workspace_file("report.pdf", "%PDF-1.7");
+                    host.state
+                        .pending_files
+                        .append(&fixture.workspace.join("report.pdf"))
+                        .unwrap();
+                }
+                _ => unreachable!(),
+            }
+            host.handle_background(event).await;
+            assert!(host.active_job.is_none(), "{case}");
+            assert!(!host.state.followups.running(host.session_id), "{case}");
+            assert_eq!(host.state.queued().unwrap()[0], "recover me");
+            host_key(&mut host, KeyCode::Char('k'), KeyModifiers::CONTROL).await;
+            if matches!(case, "approval" | "modal" | "staged") {
+                assert!(host.state.composer.is_empty());
+                host.state.pending_permission = None;
+                host.state.overlay = Overlay::None;
+                host.state.pending_files = Default::default();
+                host_key(&mut host, KeyCode::Char('k'), KeyModifiers::CONTROL).await;
+            }
+            assert_eq!(host.state.composer.text(), "recover me", "{case}");
+            assert!(host.state.queued().is_none());
+        }
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn terminal_queue_is_bounded_and_session_scoped_and_never_rearms_implicitly() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        prepare_queue_job(&mut host);
+        for draft in [
+            "/clear",
+            " /attach report.pdf",
+            " ",
+            &"x".repeat(16 * 1024 + 1),
+        ] {
+            queue_text(&mut host, draft).await;
+            assert_eq!(host.state.composer.text(), draft);
+            assert!(host.state.queued().is_none());
+        }
+        for i in 1..=5 {
+            queue_text(&mut host, &format!("pending {i}")).await;
+        }
+        queue_text(&mut host, "keep me").await;
+        host_key(&mut host, KeyCode::Char('k'), KeyModifiers::CONTROL).await;
+        assert_eq!(host.state.composer.text(), "keep me");
+        assert_eq!(host.state.queued().unwrap().len(), 5);
+
+        let source = host.session_id;
+        let stale = synthetic_turn(&host, TurnStopReason::Completed);
+        host.new_session();
+        assert_ne!(source, host.session_id);
+        host.handle_background(stale).await;
+        assert!(host.state.queued().is_none());
+        assert!(!rendered_screen(&host.state).contains("pending 1"));
+        host.load_session(source).await;
+        assert!(rendered_screen(&host.state).contains("5 paused"));
+        submit_draft(&mut host, "manual request").await;
+        next_turn(&mut host).await;
+        assert_eq!(provider.turn_requests().len(), 1);
+        assert!(!provider.turn_requests()[0].contains("pending 1"));
+        assert!(!host.state.busy);
+        host_key(&mut host, KeyCode::Char('k'), KeyModifiers::CONTROL).await;
+        assert_eq!(host.state.composer.text(), "pending 1");
+        assert_eq!(host.state.queued().unwrap().len(), 4);
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn terminal_steer_interrupts_a_wait_and_displays_the_injected_text_once() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_global_config("[permissions]\nshell = \"allow\"\n");
+        let mut host = test_host(&fixture).await;
+        host.rename_session(host.session_id, "named".into());
+        let entry = Arc::new(ShellEntry::new(
+            host.session_id,
+            host.runtime.workspace_root.clone(),
+            "wait for steer",
+            None,
+        ));
+        BackgroundShells::global()
+            .register(Arc::clone(&entry))
+            .unwrap();
+        provider.queue(tool_use_sse(
+            "await-job",
+            "bash_wait",
+            &json!({"shell_id":entry.id(),"timeout_ms":30000}),
+        ));
+        provider.queue(text_sse("after steer"));
+        submit_draft(&mut host, "wait").await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let event = host.events.recv().await.unwrap();
+                let waiting =
+                    matches!(&event, AgentEvent::ToolCallStarted { name, .. } if name == "bash_wait");
+                host.handle_agent_event(event);
+                if waiting {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        let revision = "test revised task";
+        host_type(&mut host, revision).await;
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.state.composer.text(), revision);
+        assert!(rendered_screen(&host.state).contains("Ctrl+S"));
+        host_key(&mut host, KeyCode::Char('s'), KeyModifiers::CONTROL).await;
+        assert!(host.state.composer.is_empty());
+        next_turn(&mut host).await;
+        host.drain_events();
+        let requests = provider.turn_requests();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].contains("Wait interrupted by a new user message"));
+        assert_eq!(requests[1].matches(revision).count(), 1);
+        assert_eq!(
+            host.state
+                .transcript
+                .iter()
+                .filter(|line| matches!(line, TranscriptEntry::User { text } if text == revision))
+                .count(),
+            1
+        );
+        assert!(entry.completion().is_none());
+        assert!(entry.claim_notice());
+        entry.finish(ShellCompletion {
+            status: ShellStatus::Exited,
+            exit_code: Some(0),
+            signal: None,
+            completed_at: opencode_core::now_millis().max(entry.started_at() + 1),
+        });
+        BackgroundShells::global().remove_finished(host.session_id);
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn terminal_steer_preserves_drafts_on_races_and_blocks_commands_children_and_files() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        host_type(&mut host, "Test this").await;
+        assert_eq!(host.state.composer.text(), "Test this");
+        host_key(&mut host, KeyCode::Char('s'), KeyModifiers::CONTROL).await;
+        assert_eq!(host.state.composer.text(), "Test this");
+        // The host is busy but the runner hasn't opened (or has already
+        // closed) this turn's steering queue.
+        host.active_job = Some(1);
+        host.turn_runner = Some(host.runner.clone());
+        host.state.busy = true;
+        host_key(&mut host, KeyCode::Char('s'), KeyModifiers::CONTROL).await;
+        assert!(
+            matches!(host.state.transcript.last(), Some(TranscriptEntry::Notice { kind: NoticeKind::Warning, text }) if text.contains("No turn is running."))
+        );
+        assert_eq!(host.state.composer.text(), "Test this");
+        host.subtask = Some(ActiveSubtask {
+            child_session_id: Uuid::new_v4(),
+        });
+        host_key(&mut host, KeyCode::Char('s'), KeyModifiers::CONTROL).await;
+        assert!(
+            matches!(host.state.transcript.last(), Some(TranscriptEntry::Notice { text, .. }) if text.contains("parent turn"))
+        );
+        assert_eq!(host.state.composer.text(), "Test this");
+        host.subtask = None;
+        for draft in ["/review private", "  /attach notes.pdf", "  "] {
+            host.state.composer.set_text(draft);
+            host_key(&mut host, KeyCode::Char('s'), KeyModifiers::CONTROL).await;
+            assert_eq!(host.state.composer.text(), draft);
+            assert!(
+                matches!(host.state.transcript.last(), Some(TranscriptEntry::Notice { text, .. }) if text.contains("Enter plain text"))
+            );
+        }
+        host.state.composer.clear();
+        host.state.busy = false;
+        host.active_job = None;
+        host.turn_runner = None;
+        fixture.write_workspace_file("report.pdf", "%PDF-1.7");
+        submit_draft(&mut host, "/attach report.pdf").await;
+        host_type(&mut host, "test report").await;
+        host.state.busy = true;
+        host_key(&mut host, KeyCode::Char('s'), KeyModifiers::CONTROL).await;
+        assert_eq!(host.state.composer.text(), "test report");
+        assert!(host.state.has_files());
+        assert!(
+            matches!(host.state.transcript.last(), Some(TranscriptEntry::Notice { text, .. }) if text.contains("Detach staged files"))
+        );
+        assert!(host.state.composer.history().is_empty());
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
     }
 
     fn finish_shell(host: &Host, output: &str, claim_first: bool) -> Arc<ShellEntry> {
@@ -2907,6 +4620,340 @@ mod tests {
             "typed command `{draft}` must make exactly one provider request"
         );
         (outcome, request_json(&requests[before]))
+    }
+
+    #[tokio::test]
+    async fn terminal_fork_copies_turns_settings_and_directories_with_separate_recall() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_global_config("[permissions]\nread = \"allow\"\n");
+        fixture.write_project_agent(
+            "guide",
+            "---\ndescription: Guide\nmode: primary\ntools: read, cd\n---\nExplain",
+        );
+        fixture.write_workspace_file("project/nested/test.txt", "example");
+        let mut host = test_host(&fixture).await;
+        let repo = host.runtime.repository.clone();
+        let workspace = host.runtime.workspace_key.clone();
+        let source = host.session_id;
+        host.rename_session(source, "Investigate".into());
+        submit_draft(&mut host, "/agent guide").await;
+        host_key_plain(&mut host, KeyCode::Tab).await;
+        for (prompt, path) in [("first request", "project"), ("second request", "nested")] {
+            provider.queue(tool_use_sse(path, "cd", &json!({"path":path})));
+            provider.queue(text_sse(&format!("entered {path}")));
+            submit_draft(&mut host, prompt).await;
+            next_turn(&mut host).await;
+        }
+        let before = repo.load_messages(source).unwrap();
+        assert_eq!(
+            repo.session_directory(source, &workspace)
+                .unwrap()
+                .as_deref(),
+            Some("project/nested")
+        );
+        let sent = provider.turn_requests().len();
+        submit_draft(&mut host, "/fork 1").await;
+        let prefix = host.session_id;
+        assert_ne!(prefix, source, "{:?}", host.state.transcript.last());
+        let first = repo.load_messages(prefix).unwrap();
+        assert_eq!(first.len() * 2, before.len());
+        assert!(first
+            .iter()
+            .zip(&before)
+            .all(|(copy, orig)| copy.parts == orig.parts
+                && copy.id != orig.id
+                && copy.session_id == prefix));
+        assert_eq!(host.state.composer.history(), ["first request"]);
+        assert!(host.state.composer.is_empty());
+        assert_eq!(
+            repo.session_directory(prefix, &workspace)
+                .unwrap()
+                .as_deref(),
+            Some("project")
+        );
+        assert_eq!(host.state.mode, AgentMode::Plan);
+        assert_eq!(host.active_agent.as_deref(), Some("guide"));
+        assert_eq!(host.state.session_title, "Investigate (fork)");
+        host.load_session(source).await;
+        assert_eq!(
+            host.state.composer.history(),
+            ["first request", "second request"]
+        );
+        submit_draft(&mut host, "/fork").await;
+        let full = host.session_id;
+        assert_ne!(full, source);
+        assert_ne!(full, prefix);
+        assert_eq!(repo.load_messages(full).unwrap().len(), before.len());
+        assert_eq!(
+            repo.session_directory(full, &workspace).unwrap().as_deref(),
+            Some("project/nested")
+        );
+        assert_eq!(
+            repo.get_session_agent(full).unwrap().as_deref(),
+            Some("guide")
+        );
+        assert_eq!(repo.load_messages(source).unwrap(), before);
+        assert_eq!(provider.turn_requests().len(), sent);
+        host.load_session(prefix).await;
+        assert_eq!(host.state.composer.history(), ["first request"]);
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn terminal_fork_rejects_bad_turns_and_active_jobs_and_keeps_staged_files() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_workspace_file("report.pdf", "%PDF-1.7");
+        let mut host = test_host(&fixture).await;
+        let source = host.session_id;
+        for draft in ["/fork 0", "/fork 1", "/fork bad", "/fork 1 2", "/fork -1"] {
+            submit_draft(&mut host, draft).await;
+            assert_eq!(host.session_id, source);
+            assert_eq!(host.state.composer.text(), draft);
+            assert!(!host.state.busy);
+            host.state.composer.clear();
+        }
+        submit_draft(&mut host, "/attach report.pdf").await;
+        submit_draft(&mut host, "/fork").await;
+        assert!(host.state.has_files());
+        assert_eq!(host.state.composer.text(), "/fork");
+        host.state.composer.clear();
+        submit_draft(&mut host, "/detach all").await;
+        submit_draft(&mut host, "active request").await;
+        let active = host.active_job;
+        submit_draft(&mut host, "/fork").await;
+        assert_eq!(host.active_job, active);
+        assert_eq!(host.session_id, source);
+        next_turn(&mut host).await;
+        assert_eq!(host.state.composer.text(), "/fork");
+        assert_eq!(host.runtime.repository.list_sessions().unwrap().len(), 1);
+        assert_eq!(provider.turn_requests().len(), 1);
+        host.state.composer.clear();
+        submit_draft(&mut host, "/new").await;
+        assert_ne!(host.session_id, source);
+        assert_eq!(provider.turn_requests().len(), 1);
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn worker_transcript_is_inspectable_without_prompt_shortcuts_or_shell_resume() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_command("review", "---\ndescription: Review\n---\nReview $ARGUMENTS");
+        let mut host = test_host(&fixture).await;
+        let parent = host.session_id;
+        let repo = host.runtime.repository.clone();
+        let child = repo
+            .create_session(
+                &NewSession::new(&host.runtime.workspace_key, host.runtime.model.id.clone())
+                    .with_parent_id(parent)
+                    .with_mode(AgentMode::Explore)
+                    .with_title("Inspect worker"),
+            )
+            .unwrap();
+        repo.set_session_agent(child.id, Some("worker-only"))
+            .unwrap();
+        repo.append_message(&Message::text(
+            child.id,
+            Role::Assistant,
+            "worker transcript content",
+            opencode_core::now_millis(),
+        ))
+        .unwrap();
+        let before = repo.get_session(child.id).unwrap();
+        host.load_session(child.id).await;
+        let screen = rendered_screen(&host.state);
+        assert!(
+            screen.contains("worker transcript content") && screen.contains("view-only"),
+            "{screen}"
+        );
+        host_key_plain(&mut host, KeyCode::Tab).await;
+        assert_eq!(host.state.mode, AgentMode::Explore);
+        for draft in [
+            "normal prompt",
+            "/review private",
+            "/agent build",
+            "/build",
+            "/compact",
+            "/attach file.pdf",
+        ] {
+            host.state.composer.clear();
+            submit_draft(&mut host, draft).await;
+            assert_eq!(host.state.composer.text(), draft);
+            for key in ['q', 's', 'u'] {
+                host_key(&mut host, KeyCode::Char(key), KeyModifiers::CONTROL).await;
+            }
+            host_key_plain(&mut host, KeyCode::F(8)).await;
+            assert!(host.state.queued().is_none());
+            assert!(!host.state.busy);
+            assert!(host.active_job.is_none());
+        }
+        host.execute_effect(Effect::SendPrompt("do not send".to_owned()))
+            .await;
+        host.execute_effect(Effect::SetMode(AgentMode::Build)).await;
+        host.start_auto_resume_turn();
+        assert!(host.active_job.is_none());
+        assert_eq!(repo.get_session(child.id).unwrap(), before);
+        assert_eq!(repo.load_messages(child.id).unwrap().len(), 1);
+        assert_eq!(
+            repo.get_session_agent(child.id).unwrap().as_deref(),
+            Some("worker-only")
+        );
+        assert!(provider.turn_requests().is_empty());
+        host.load_session(parent).await;
+        submit_draft(&mut host, "ordinary parent request").await;
+        next_turn(&mut host).await;
+        let requests = provider.turn_requests();
+        assert_eq!(requests.len(), 1);
+        assert!(!requests[0].contains("worker transcript content"));
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn command_worker_blocks_writers_in_plan_before_creating_a_child() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_command(
+            "worker",
+            "---\ndescription: Run a task\nsubtask: true\n---\nTask $ARGUMENTS",
+        );
+        fixture.write_command(
+            "look",
+            "---\ndescription: Explore\nagent: explore\nsubtask: true\n---\nLook $ARGUMENTS",
+        );
+        let mut host = test_host(&fixture).await;
+        host_key_plain(&mut host, KeyCode::Tab).await;
+        assert_eq!(host.state.mode, AgentMode::Plan);
+        submit_draft(&mut host, "/worker edit").await;
+        assert_eq!(host.state.composer.text(), "/worker edit");
+        assert!(!host.state.busy);
+        assert!(host
+            .state
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("read-only")));
+        assert!(provider.turn_requests().is_empty());
+        assert_eq!(host.runtime.repository.list_sessions().unwrap().len(), 1);
+        host.state.composer.clear();
+        submit_draft(&mut host, "/look here").await;
+        let child = next_subtask(&mut host).await;
+        assert_eq!(
+            host.runtime
+                .repository
+                .get_session(child)
+                .unwrap()
+                .unwrap()
+                .mode,
+            AgentMode::Explore
+        );
+        assert_eq!(host.state.mode, AgentMode::Plan);
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn command_worker_switching_to_plan_stops_a_pending_writer() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_command(
+            "worker",
+            "---\ndescription: Run a task\nsubtask: true\n---\nTask $ARGUMENTS",
+        );
+        let mut host = test_host(&fixture).await;
+        submit_draft(&mut host, "/worker change").await;
+        assert!(host.subtask.is_some());
+        host_key_plain(&mut host, KeyCode::Tab).await;
+        assert_eq!(host.state.mode, AgentMode::Plan);
+        assert!(host.turn_runner.as_ref().unwrap().is_cancelled());
+        next_subtask(&mut host).await;
+        assert_eq!(host.state.last_stop, Some(TurnStopReason::Cancelled));
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn command_worker_inherits_cwd_isolates_reads_and_preserves_parent_undo_on_step_limit() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_global_config(
+            "max_steps_per_turn = 4\n[permissions]\nread = \"allow\"\nedit = \"allow\"\n",
+        );
+        fixture.write_workspace_file("project/nested/notes.txt", "original\n");
+        fixture.write_command(
+            "worker",
+            "---\ndescription: Run a task\nsubtask: true\n---\nTask $ARGUMENTS",
+        );
+        let mut host = test_host(&fixture).await;
+        host.rename_session(host.session_id, "named".into());
+        provider.queue(tool_use_sse("parent-cd", "cd", &json!({"path":"project"})));
+        provider.queue(tool_use_sse(
+            "parent-read",
+            "read",
+            &json!({"path":"nested/notes.txt"}),
+        ));
+        provider.queue(text_sse("read complete"));
+        submit_draft(&mut host, "inspect").await;
+        next_turn(&mut host).await;
+        assert!(provider.turn_requests()[2].contains("original"));
+        provider.queue(tool_use_sse(
+            "unread",
+            "edit",
+            &json!({"path":"nested/notes.txt","old_string":"original","new_string":"blocked"}),
+        ));
+        provider.queue(tool_use_sse("worker-cd", "cd", &json!({"path":"nested"})));
+        provider.queue(tool_use_sse(
+            "worker-read",
+            "read",
+            &json!({"path":"notes.txt"}),
+        ));
+        provider.queue(tool_use_sse(
+            "worker-edit",
+            "edit",
+            &json!({"path":"notes.txt","old_string":"original","new_string":"changed"}),
+        ));
+        submit_draft(&mut host, "/worker modify").await;
+        let child = next_subtask(&mut host).await;
+        let repo = &host.runtime.repository;
+        let parent = host.session_id;
+        let workspace = &host.runtime.workspace_key;
+        assert_eq!(
+            repo.session_directory(parent, workspace)
+                .unwrap()
+                .as_deref(),
+            Some("project")
+        );
+        assert_eq!(
+            repo.session_directory(child, workspace).unwrap().as_deref(),
+            Some("project/nested")
+        );
+        assert!(repo
+            .load_messages(child)
+            .unwrap()
+            .iter()
+            .flat_map(|m| &m.parts)
+            .any(|part| matches!(
+                part, MessagePart::ToolResult { call_id, output, is_error: true, .. }
+                    if call_id == "unread" && output.contains("must be read")
+            )));
+        assert_eq!(
+            fixture.read_workspace_file("project/nested/notes.txt"),
+            "changed\n"
+        );
+        let history = repo.load_messages(parent).unwrap();
+        let snapshots = repo.list_snapshots(parent).unwrap();
+        assert_eq!(snapshots.len(), 1);
+        assert!(repo.list_snapshots(child).unwrap().is_empty());
+        assert_eq!(snapshots[0].message_id, history[history.len() - 2].id);
+        assert!(matches!(&history.last().unwrap().parts[0],
+            MessagePart::ToolResult { name, is_error: true, output, .. }
+                if name=="subtask" && output.contains("step budget")
+        ));
+        undo_last_snapshot(&host.runtime, parent).await.unwrap();
+        assert_eq!(
+            fixture.read_workspace_file("project/nested/notes.txt"),
+            "original\n"
+        );
+        provider.shutdown();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4452,6 +6499,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn tui_request_secret_saves_masked_value_write_only_and_resumes_the_same_turn() {
         let value = "tui-live-secret-value-1234567890";
+        #[cfg(windows)]
+        let probe = crate::runtime::windows_shell::powershell(
+            "'len=' + $env:T111_TUI_TOKEN.Length; $env:T111_TUI_TOKEN",
+        );
+        #[cfg(not(windows))]
+        let probe = "printf 'len=%s\\n' \"${#T111_TUI_TOKEN}\"; printenv T111_TUI_TOKEN";
         let provider = MockAnthropic::start_scripted(vec![
             tool_use_sse(
                 "call-secret-save",
@@ -4466,7 +6519,7 @@ mod tests {
                 "call-secret-bash",
                 "bash",
                 &json!({
-                    "command": "printf 'len=%s\\n' \"${#T111_TUI_TOKEN}\"; printenv T111_TUI_TOKEN"
+                    "command": probe
                 }),
             ),
             text_sse("Saved and injected."),
@@ -4538,6 +6591,10 @@ mod tests {
         // Type the value: it lives only in the modal state, masked; nothing
         // leaks into the composer, the store or the provider while typing.
         host_secret_type(&mut host, value).await;
+        host_secret_key(&mut host, KeyCode::Char('s'), KeyModifiers::CONTROL).await;
+        host_secret_key(&mut host, KeyCode::Char('q'), KeyModifiers::CONTROL).await;
+        host_secret_key(&mut host, KeyCode::F(8), KeyModifiers::NONE).await;
+        assert!(host.state.queued().is_none());
         let modal = host.state.pending_secret.as_ref().expect("secret modal");
         assert_eq!(modal.value, value);
         assert_eq!(modal.masked_len(), value.chars().count());

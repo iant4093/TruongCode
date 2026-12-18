@@ -1,0 +1,170 @@
+//! Local session navigation. The runner captures one directory per step, so
+//! even concurrent calls made alongside cd retain their original location.
+
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use opencode_core::{
+    normalize_path, PermissionAction, Tool, ToolContext, ToolDefinition, ToolError, ToolOutput,
+};
+use opencode_storage::repository::SqliteRepository;
+use opencode_tools::{path_guard::guard_workspace_path, read::instructions};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+pub(super) fn tool(repo: SqliteRepository) -> Arc<dyn Tool> {
+    Arc::new(ChangeDirectory(repo))
+}
+
+fn unavailable() -> ToolError {
+    ToolError::InvalidInput("Session directory is unavailable or has changed. Use cd with path null to reset to the workspace root.".into())
+}
+
+/// Revalidate the stored physical target, not the alias originally used to
+/// reach it. Never silently redirect a relative edit to a different folder.
+pub(super) fn current(
+    repo: &SqliteRepository,
+    session: Uuid,
+    workspace: &Path,
+    default: &Path,
+) -> Result<PathBuf, ToolError> {
+    let stored = repo
+        .session_directory(session, &normalize_path(workspace))
+        .map_err(|_| ToolError::Other("Could not load session directory.".into()))?;
+    let directory = match stored {
+        None if default == workspace => return Ok(workspace.to_owned()),
+        None => default.to_owned(),
+        Some(s) if s == "." => return Ok(workspace.to_owned()),
+        Some(s)
+            if !s.is_empty()
+                && Path::new(&s)
+                    .components()
+                    .all(|c| matches!(c, Component::Normal(_))) =>
+        {
+            workspace.join(s)
+        }
+        Some(_) => return Err(unavailable()),
+    };
+    let actual = super::canonicalize_workspace(&directory).map_err(|_| unavailable())?;
+    if !actual.starts_with(workspace) || directory != actual || !actual.is_dir() {
+        return Err(unavailable());
+    }
+    Ok(actual)
+}
+
+struct ChangeDirectory(SqliteRepository);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Args {
+    // Missing is an error; explicit null resets the session to its root.
+    path: Value,
+}
+
+#[async_trait]
+impl Tool for ChangeDirectory {
+    fn name(&self) -> &str {
+        "cd"
+    }
+
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition::new(self.name(),
+            "Change this session's working directory inside the workspace from the next step. Paths in the same step still use the previous directory. Directory instructions are included when permitted. Pass null to reset to the workspace root.",
+            json!({
+                "type":"object",
+                "properties":{"path":{"type":["string","null"],"description":"Absolute or relative directory inside the workspace, or null to reset."}},
+                "required":["path"],
+                "additionalProperties":false
+            }))
+    }
+
+    fn permission_action(&self) -> Option<PermissionAction> {
+        Some(PermissionAction::Read)
+    }
+
+    // Only the session's navigation state changes. No workspace writes,
+    // shell invocation or process-wide current directory changes.
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        if !args.is_object() {
+            return Err(ToolError::InvalidArguments(
+                "Expected an object containing path".into(),
+            ));
+        }
+        let args: Args =
+            serde_json::from_value(args).map_err(|e| ToolError::InvalidArguments(e.to_string()))?;
+        let input = match &args.path {
+            Value::Null => ctx.workspace_root.to_str().ok_or_else(unavailable)?,
+            Value::String(path) if !path.trim().is_empty() && !path.contains(char::is_control) => {
+                path
+            }
+            _ => {
+                return Err(ToolError::InvalidArguments(
+                    "path must be a non-empty directory string or null".into(),
+                ))
+            }
+        };
+        let guarded = guard_workspace_path(ctx, input)?;
+        let target = super::strip_verbatim_prefix(guarded.canonical);
+        let workspace = normalize_path(&ctx.workspace_root);
+        let relative = target
+            .strip_prefix(&ctx.workspace_root)
+            .map_err(|_| unavailable())?;
+        let relative = if relative.as_os_str().is_empty() {
+            ".".to_owned()
+        } else {
+            let raw = relative.to_str().ok_or_else(unavailable)?;
+            if raw.contains(char::is_control) || (cfg!(unix) && raw.contains('\\')) {
+                return Err(unavailable());
+            }
+            normalize_path(relative)
+        };
+        let destination = normalize_path(&target);
+        let logical = normalize_path(&guarded.logical);
+        ctx.check_permission(PermissionAction::Read, logical.clone())
+            .await?;
+        if destination != logical {
+            ctx.check_permission(PermissionAction::Read, destination.clone())
+                .await?;
+        }
+        if !target.is_dir() {
+            return Err(ToolError::InvalidInput(
+                "cd requires an existing directory.".into(),
+            ));
+        }
+        let mut output = ToolOutput::text(format!(
+            "Working directory from the next step: {destination}"
+        ));
+        // The current directory may have gone away. Start from the known
+        // workspace boundary so absolute recovery still includes guidance.
+        let mut root_ctx = ctx.clone();
+        root_ctx.working_dir = ctx.workspace_root.clone();
+        output.metadata = json!({"path":destination,"total_entries":0});
+        instructions::attach(&root_ctx, &mut output, |_| true).await?;
+        output.metadata = json!({"cwd":destination});
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        // Recheck the granted path after all permission prompts.
+        if super::strip_verbatim_prefix(guard_workspace_path(ctx, input)?.canonical) != target
+            || !target.is_dir()
+        {
+            return Err(unavailable());
+        }
+        if !self
+            .0
+            .set_session_directory(ctx.session_id, ctx.message_id, &workspace, &relative)
+            .map_err(|_| ToolError::Other("Could not save session directory.".into()))?
+        {
+            return Err(ToolError::InvalidInput(
+                "Only one cd per current session step is allowed.".into(),
+            ));
+        }
+        Ok(output)
+    }
+}

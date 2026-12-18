@@ -1,9 +1,7 @@
 //! Integration tests for the lazy LSP diagnostics client (T2.F1).
 //!
-//! Every test drives an in-process fake language server over a
-//! `tokio::io::duplex` pipe (the only real child process is spawned by the
-//! `#[cfg(unix)]` cleanup test), so the suite is deterministic and never
-//! requires a real language server to be installed.
+//! Tests use in-process fake servers and local subprocess fixtures for
+//! transport checks. No installed language server is required.
 
 use std::future::Future;
 use std::io;
@@ -16,11 +14,142 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use opencode_core::lsp::{DiagnosticSeverity, LspClient};
 use opencode_integrations::lsp::{
-    Language, LspConfig, LspConnection, LspManager, LspServerConfig, LspServerProcess,
-    LspTransport, DEFAULT_INITIALIZE_TIMEOUT, DEFAULT_WAIT_TIMEOUT,
+    CommandTransport, Language, LspConfig, LspConnection, LspManager, LspServerConfig,
+    LspServerProcess, LspTransport, DEFAULT_INITIALIZE_TIMEOUT, DEFAULT_WAIT_TIMEOUT,
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_transport_kill_terminates_the_server_behind_a_cmd_shim() {
+    const PROBE: &str = "TRUONGCODE_TEST_SHIM_PROBE";
+    if std::env::var_os(PROBE).is_some() {
+        // Holding inherited stdout open lets the parent distinguish the
+        // server's exit from the batch launcher's exit.
+        use std::io::Write;
+        println!("server-running");
+        std::io::stdout().flush().unwrap();
+        std::thread::sleep(Duration::from_secs(15));
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let launcher = temp.path().join("server.cmd");
+    std::fs::write(
+        &launcher,
+        concat!(
+            "@echo off\r\n",
+            "set /p start=\r\n",
+            "\"%TRUONGCODE_TEST_SHIM_PROBE%\" --exact ",
+            "windows_transport_kill_terminates_the_server_behind_a_cmd_shim --nocapture\r\n"
+        ),
+    )
+    .unwrap();
+    let server = LspServerConfig::new(launcher.to_str().unwrap())
+        .with_env(PROBE, std::env::current_exe().unwrap().to_str().unwrap());
+    let mut child = CommandTransport.connect(Language::Rust, &server).unwrap();
+    child.writer.write_all(b"start\r\n").await.unwrap();
+    child.writer.flush().await.unwrap();
+    let mut lines = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(child.reader));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let line = lines
+                .next_line()
+                .await
+                .unwrap()
+                .expect("server exited early");
+            if line.contains("server-running") {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let process = child.process.unwrap();
+    process.kill();
+    assert!(process.wait_for_exit(Duration::from_secs(3)).await);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while lines.next_line().await.unwrap().is_some() {}
+    })
+    .await
+    .expect("the child server still holds stdout after the launcher exited");
+}
+
+#[tokio::test]
+async fn command_transport_scrubs_provider_keys_and_keeps_explicit_environment() {
+    const STAGE: &str = "TRUONGCODE_TEST_LSP_TRANSPORT_STAGE";
+    const SECRET: &str = "TRUONGCODE_TEST_LSP_INHERITED_Api_Key";
+    const EXPLICIT: &str = "TRUONGCODE_TEST_LSP_EXPLICIT_API_KEY";
+    // Run twice through the transport. The intermediate child supplies
+    // the inherited dummy key without mutating the parallel test runner.
+    let stage = std::env::var(STAGE).unwrap_or_default();
+    if stage == "probe" {
+        assert!(std::env::var_os(SECRET).is_none());
+        assert_eq!(std::env::var(EXPLICIT).unwrap(), "configured");
+        println!("transport-probe-passed");
+        return;
+    }
+    let executable = std::env::current_exe().unwrap();
+    let server = LspServerConfig::new(executable.to_str().unwrap()).with_args([
+        "--exact",
+        "command_transport_scrubs_provider_keys_and_keeps_explicit_environment",
+        "--nocapture",
+    ]);
+    let server = if stage == "intermediate" {
+        assert_eq!(std::env::var(SECRET).unwrap(), "dummy");
+        server
+            .with_env(STAGE, "probe")
+            .with_env(EXPLICIT, "configured")
+    } else {
+        server
+            .with_env(STAGE, "intermediate")
+            .with_env(SECRET, "dummy")
+    };
+    let stdout = command_output(server).await;
+    assert!(
+        stdout.lines().any(|line| line == "transport-probe-passed"),
+        "{stdout}"
+    );
+    println!("transport-probe-passed");
+}
+
+async fn command_output(server: LspServerConfig) -> String {
+    let mut child = CommandTransport
+        .connect(Language::TypeScript, &server)
+        .unwrap();
+    let mut stdout = String::new();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        child.reader.read_to_string(&mut stdout),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        child
+            .process
+            .unwrap()
+            .wait_for_exit(Duration::from_secs(2))
+            .await
+    );
+    stdout
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn command_transport_resolves_npm_shim_and_preserves_quoted_arguments() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("tools with spaces");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("test-server.cmd"), "@echo off\r\necho ARG=%~1\r\n").unwrap();
+    let server = LspServerConfig::new("test-server").with_env("Path", dir.to_str().unwrap());
+    let output = command_output(server.clone().with_args(["hello world"])).await;
+    assert_eq!(output.trim(), "ARG=hello world");
+    assert!(matches!(
+        CommandTransport.connect(Language::TypeScript, &server.with_args(["unsafe|arg"])),
+        Err(error) if error.kind() == io::ErrorKind::InvalidInput
+    ));
+}
 
 // ---------------------------------------------------------------------------
 // Independent JSON-RPC framing used by the fake server side

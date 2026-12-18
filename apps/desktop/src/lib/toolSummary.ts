@@ -37,10 +37,14 @@ export interface ToolSummary {
 
 const TOOL_LABELS: Record<string, string> = {
   read: 'Read',
+  cd: 'Change directory',
   edit: 'Edit',
   write: 'Write',
   apply_patch: 'Patch',
   bash: 'Bash',
+  bash_wait: 'Shell wait',
+  bash_output: 'Shell output',
+  bash_kill: 'Stop shell',
   shell: 'Bash',
   glob: 'Glob',
   grep: 'Grep',
@@ -57,11 +61,65 @@ export function friendlyToolName(name: string): string {
   if (normalized.length === 0) {
     return 'Tool';
   }
-  const mapped = TOOL_LABELS[normalized];
+  const mapped = Object.hasOwn(TOOL_LABELS, normalized) ? TOOL_LABELS[normalized] : undefined;
   if (mapped !== undefined) {
     return mapped;
   }
   return `${normalized.charAt(0).toUpperCase()}${normalized.slice(1)}`;
+}
+
+/** Use only the action and validated thread label, never the delegated
+ * prompt or a command, in the compact summary. */
+function actionLabel(tool: ToolStepView): string {
+  const args = tool.arguments;
+  if (typeof args !== 'object' || args === null) return friendlyToolName(tool.name);
+  const params = args as Record<string, unknown>;
+  if (tool.name === 'bash_output' && params.shell_id === 'list') return 'Shell jobs';
+  if (tool.name === 'bash_output' && params.offset !== undefined) return 'Shell log';
+  if (tool.name === 'bash' && params.yield_ms !== undefined) return 'Shell with yield';
+  if (tool.name !== 'subagent') return friendlyToolName(tool.name);
+  switch (params.action) {
+    case 'wait': return params.include_shells === true ? 'Job wait' : 'Agent wait';
+    case 'steer': return 'Agent steering';
+    case 'cancel': return 'Stop agent';
+    case 'list': return 'Agent list';
+    case 'models': return 'Agent models';
+    default:
+      if (params.resume === true) return 'Agent follow-up';
+      if (params.background === true) {
+        if (params.agent === 'general') return 'Background General';
+        if (params.agent && params.agent !== 'explore') return 'Background agent';
+        return 'Background Explore';
+      }
+      return 'Subagent';
+  }
+}
+
+function progressLabel(tool: ToolStepView, name: string): string {
+  if (tool.name === 'cd') return 'Changing directory…';
+  if (tool.name === 'bash' && name === 'Shell with yield') return 'Running command…';
+  if (tool.name === 'bash_wait') return 'Waiting for shell output…';
+  if (tool.name === 'bash_kill') return 'Stopping shell…';
+  if (tool.name === 'bash_output') {
+    return name === 'Shell jobs' ? 'Listing shells…' : 'Reading shell output…';
+  }
+  if (tool.name === 'subagent' && typeof tool.arguments === 'object' && tool.arguments !== null) {
+    const { action, thread, background, resume, include_shells } = tool.arguments as Record<string, unknown>;
+    const label = typeof thread === 'string' && /^[a-zA-Z0-9_-]{1,48}$/.test(thread)
+      ? thread : null;
+    switch (action) {
+      case 'wait': return include_shells === true ? 'Waiting for a job…' : `Waiting for ${label ?? 'an agent'}…`;
+      case 'steer': return `Steering ${label ?? 'agent'}…`;
+      case 'cancel': return `Stopping ${label ?? 'agent'}…`;
+      case 'list': return 'Listing agents…';
+      case 'models': return 'Listing agent models…';
+      default:
+        if (resume === true) return `Resuming ${label ?? 'agent'}…`;
+        if (background === true) return `Starting ${label ?? 'background agent'}…`;
+        if (label) return `Running ${label}…`;
+    }
+  }
+  return `Using ${name}…`;
 }
 
 /** Newest call in the group that produced a diff, or null when none did. */
@@ -86,7 +144,7 @@ export function summarizeTools(tools: readonly ToolStepView[]): ToolSummary {
   const rows = visibleToolRows(tools);
   const counts = new Map<string, number>();
   for (const tool of rows) {
-    const label = friendlyToolName(tool.name);
+    const label = actionLabel(tool);
     counts.set(label, (counts.get(label) ?? 0) + 1);
   }
   const parts: ToolSummaryPart[] = [...counts.entries()].map(([label, count]) => ({
@@ -96,15 +154,15 @@ export function summarizeTools(tools: readonly ToolStepView[]): ToolSummary {
   const runningRows = rows.filter((tool) => tool.status === 'running');
   const running = runningRows.length > 0;
   const latestRunning = running ? runningRows[runningRows.length - 1] : undefined;
-  const runningTool = latestRunning ? friendlyToolName(latestRunning.name) : null;
+  const runningTool = latestRunning ? actionLabel(latestRunning) : null;
   const errorCount = rows.filter((tool) => tool.status === 'error').length;
   const diffCallId = newestDiffCallId(rows);
 
   let label: string;
   if (rows.length === 0) {
     label = '';
-  } else if (running && runningTool !== null) {
-    label = `Using ${runningTool}…`;
+  } else if (latestRunning && runningTool !== null) {
+    label = progressLabel(latestRunning, runningTool);
   } else {
     const breakdown = parts
       .map((part) => (part.count > 1 ? `${part.label} ×${part.count}` : part.label))

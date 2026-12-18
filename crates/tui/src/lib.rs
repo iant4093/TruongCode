@@ -32,3 +32,4 @@ pub mod runtime;
 pub mod secrets;
 pub mod skills;
 pub mod tui;
+pub mod worktrees;

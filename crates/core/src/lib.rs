@@ -22,6 +22,7 @@
 
 pub mod agent;
 pub mod background_shells;
+pub mod document;
 pub mod event;
 pub mod file_tracker;
 pub mod image;

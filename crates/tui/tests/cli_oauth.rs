@@ -13,7 +13,7 @@
 //! endpoint so `mcp list` can prove the stored token connects.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{ExitStatus, Output, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -209,16 +209,9 @@ fn assert_no_tokens(output: &str, tokens: &[&str], context: &str) {
     }
 }
 
-#[cfg(unix)]
-fn assert_mode_0600(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let mode = std::fs::metadata(path)
-        .expect("token store metadata")
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(mode, 0o600, "{} must be mode 0600", path.display());
-}
+#[path = "support/private_store.rs"]
+mod private_store;
+use private_store::assert_regular_store;
 
 fn read_token_store(env: &TestEnv) -> Value {
     let bytes = std::fs::read(env.auth_store_path()).expect("read mcp-oauth.json");
@@ -1286,8 +1279,7 @@ async fn mcp_auth_no_browser_runs_pkce_dcr_stores_0600_connects_and_logout_revok
     // --- Token store: 0600, bound to the server URL, discovery + refresh ----
     let store_path = env.auth_store_path();
     assert!(store_path.is_file(), "mcp auth writes the token store");
-    #[cfg(unix)]
-    assert_mode_0600(&store_path);
+    assert_regular_store(&store_path);
     let stored = read_token_store(&env);
     let entry = &stored["servers"]["protected"];
     assert_eq!(entry["server_url"], json!(mcp_url));
@@ -1478,8 +1470,7 @@ async fn mcp_auth_re_authentication_replaces_the_stored_tokens_and_keeps_0600() 
         1,
         "re-authentication keeps one entry for the server"
     );
-    #[cfg(unix)]
-    assert_mode_0600(&env.auth_store_path());
+    assert_regular_store(&env.auth_store_path());
     assert_no_tokens(
         &format!("{stdout}\n{stderr}"),
         &[
@@ -1676,8 +1667,7 @@ async fn mcp_list_refreshes_an_expiring_token_and_persists_rotation() {
         rotated["servers"]["protected"]["tokens"]["refresh_token"],
         json!("cli-refresh-token-4")
     );
-    #[cfg(unix)]
-    assert_mode_0600(&store_path);
+    assert_regular_store(&store_path);
     assert_no_tokens(
         &format!("{list_text}\n{list_err}"),
         &[

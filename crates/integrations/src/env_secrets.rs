@@ -218,13 +218,17 @@ pub struct EnvSecretMeta {
 #[derive(Debug, thiserror::Error)]
 pub enum EnvSecretError {
     /// The variable name is not a valid uppercase POSIX identifier.
-    #[error("invalid secret name `{name}`: expected 1-64 characters matching [A-Z][A-Z0-9_]* (uppercase letters, digits and underscores, starting with a letter)")]
+    #[error(
+        "invalid secret name `{name}`: expected 1-64 characters matching [A-Z][A-Z0-9_]* (uppercase letters, digits and underscores, starting with a letter)"
+    )]
     InvalidName {
         /// The rejected name.
         name: String,
     },
     /// The name is reserved for the process/runtime environment.
-    #[error("`{name}` is reserved and cannot be stored as an env secret; choose a dedicated name such as {suggestion}")]
+    #[error(
+        "`{name}` is reserved and cannot be stored as an env secret; choose a dedicated name such as {suggestion}"
+    )]
     ReservedName {
         /// The rejected name.
         name: String,
@@ -240,7 +244,9 @@ pub enum EnvSecretError {
         reason: String,
     },
     /// The scope already holds the maximum number of secrets.
-    #[error("the {scope} secret scope already holds the maximum of {limit} secrets; remove one before adding another")]
+    #[error(
+        "the {scope} secret scope already holds the maximum of {limit} secrets; remove one before adding another"
+    )]
     TooMany {
         /// The full scope (global / project).
         scope: String,
@@ -275,7 +281,9 @@ pub enum EnvSecretError {
     },
     /// The store is corrupt or from an unsupported version. Never silently
     /// wiped; value bytes are never included in the reason.
-    #[error("env secret store `{path}` is unreadable or corrupt ({reason}); fix or remove the file — it was not modified")]
+    #[error(
+        "env secret store `{path}` is unreadable or corrupt ({reason}); fix or remove the file — it was not modified"
+    )]
     Corrupt {
         /// Store file path.
         path: String,
@@ -591,7 +599,7 @@ impl EnvSecretStore {
         let metadata = match fs::symlink_metadata(&self.path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(SecretsFile::empty())
+                return Ok(SecretsFile::empty());
             }
             Err(source) => return Err(self.io_error(source)),
         };
@@ -860,7 +868,7 @@ fn ensure_private_dir(dir: &Path) -> Result<(), EnvSecretError> {
             return Err(EnvSecretError::Io {
                 path: display(),
                 source,
-            })
+            });
         }
     }
     #[cfg(unix)]
@@ -1102,7 +1110,7 @@ mod tests {
 
     #[test]
     fn symlinked_or_dotted_workspace_spellings_share_one_bucket() {
-        let (temp, workspace, store) = setup();
+        let (_temp, workspace, store) = setup();
         store
             .set(
                 &workspace,
@@ -1115,7 +1123,7 @@ mod tests {
         fs::create_dir_all(workspace.join("sub")).expect("sub");
         #[cfg(unix)]
         {
-            let link = temp.path().join("workspace-link");
+            let link = _temp.path().join("workspace-link");
             std::os::unix::fs::symlink(&workspace, &link).expect("symlink");
             let via_link = store.resolve(&link).expect("resolve via link");
             assert_eq!(

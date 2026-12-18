@@ -2,7 +2,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, RwLock};
+use uuid::Uuid;
 
 use opencode_core::file_tracker::{FileRecord, FileTracker};
 use opencode_core::path_util::{normalize_lexical, normalize_path};
@@ -15,6 +16,8 @@ pub(crate) fn blake3_hex(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
 }
 
+type Records = HashMap<Option<Uuid>, HashMap<String, FileRecord>>;
+
 /// Thread-safe in-memory [`FileTracker`].
 ///
 /// Records are keyed by normalized absolute paths: the key is lexically
@@ -24,7 +27,8 @@ pub(crate) fn blake3_hex(bytes: &[u8]) -> String {
 /// [`FileRecord::path`] is that normalized key.
 #[derive(Debug, Default)]
 pub struct InMemoryFileTracker {
-    records: RwLock<HashMap<String, FileRecord>>,
+    records: Arc<RwLock<Records>>,
+    session: Option<Uuid>,
 }
 
 impl InMemoryFileTracker {
@@ -38,17 +42,12 @@ impl InMemoryFileTracker {
         normalize_path(&normalized)
     }
 
-    fn read_records(&self) -> RwLockReadGuard<'_, HashMap<String, FileRecord>> {
-        match self.records.read() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        }
-    }
-
-    fn write_records(&self) -> RwLockWriteGuard<'_, HashMap<String, FileRecord>> {
-        match self.records.write() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
+    /// Rebuilding a runner for the same chat keeps its reads. Clearing the
+    /// root tracker on undo invalidates all views, including live runners.
+    pub fn for_session(&self, session: Uuid) -> Self {
+        Self {
+            records: Arc::clone(&self.records),
+            session: Some(session),
         }
     }
 }
@@ -56,7 +55,8 @@ impl InMemoryFileTracker {
 impl FileTracker for InMemoryFileTracker {
     fn record(&self, path: &Path, hash: &str) {
         let key = Self::key(path);
-        self.write_records().insert(
+        let mut records = self.records.write().unwrap_or_else(|p| p.into_inner());
+        records.entry(self.session).or_default().insert(
             key.clone(),
             FileRecord {
                 path: PathBuf::from(key),
@@ -66,14 +66,30 @@ impl FileTracker for InMemoryFileTracker {
     }
 
     fn get(&self, path: &Path) -> Option<FileRecord> {
-        self.read_records().get(&Self::key(path)).cloned()
+        let records = self.records.read().unwrap_or_else(|p| p.into_inner());
+        records.get(&self.session)?.get(&Self::key(path)).cloned()
     }
 
     fn invalidate(&self, path: &Path) {
-        self.write_records().remove(&Self::key(path));
+        let mut records = self.records.write().unwrap_or_else(|p| p.into_inner());
+        let key = Self::key(path);
+        if let Some(session) = self.session {
+            if let Some(view) = records.get_mut(&Some(session)) {
+                view.remove(&key);
+            }
+        } else {
+            for view in records.values_mut() {
+                view.remove(&key);
+            }
+        }
     }
 
     fn clear(&self) {
-        self.write_records().clear();
+        let mut records = self.records.write().unwrap_or_else(|p| p.into_inner());
+        if self.session.is_some() {
+            records.remove(&self.session);
+        } else {
+            records.clear();
+        }
     }
 }

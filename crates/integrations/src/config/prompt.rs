@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use super::error::ConfigError;
-use super::fs_util::read_optional_text;
+use super::fs_util::{read_optional_text, read_project_text};
 use super::paths::ConfigPaths;
 
 /// The compiled-in bundled default system prompt (`config/system_prompt.md`).
@@ -50,7 +50,7 @@ pub fn bundled_system_prompt() -> SystemPrompt {
 /// Missing override files are skipped; an unreadable override returns
 /// [`ConfigError::Read`] with its path.
 pub fn load_system_prompt(paths: &ConfigPaths) -> Result<SystemPrompt, ConfigError> {
-    if let Some(content) = read_optional_text(&paths.project_system_prompt)? {
+    if let Some(content) = read_project_text(&paths.workspace_root, &paths.project_system_prompt)? {
         return Ok(SystemPrompt {
             content,
             source: SystemPromptSource::Project,

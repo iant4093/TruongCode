@@ -1,12 +1,12 @@
 //! T81: real background shells — spawn/supervision plus the `bash_output`,
 //! `bash_wait` and `bash_kill` tools.
 //!
-//! `bash { background: true }` calls the crate-private `spawn_background` from [`crate::bash`].
-//! The command runs through the same platform shell invocation
-//! (`/bin/sh -c` / `%COMSPEC% /C`) in the same confined `workdir` with the same
-//! provider API-key environment scrubbing as the foreground PTY shell, but
-//! with **pipes** instead of a pseudo terminal and stdin connected to
-//! `/dev/null`. On Unix the child is placed in its own process group
+//! Both `bash { background: true }` and `bash { yield_ms: … }` use
+//! `spawn_background`. The latter waits briefly for an inline result.
+//! The command uses the same trusted shell selection, invocation flags,
+//! confined `workdir` and provider API-key scrubbing as foreground commands.
+//! Background commands use pipes for output and have closed stdin.
+//! On Unix the child is placed in its own process group
 //! (`process_group(0)`), so termination signals reach the shell and every
 //! descendant it did not detach.
 //!
@@ -70,6 +70,10 @@
 //! without a user prompt; inline `bash_wait`/`bash_kill` still suppress it
 //! because they claim the notice before the resume turn starts.
 
+mod jobs;
+mod log_pages;
+pub(crate) mod yield_command;
+
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -93,7 +97,7 @@ use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 use uuid::Uuid;
 
-use crate::bash::{decode_output, is_provider_api_key, shell_invocation};
+use crate::bash::{decode_output, is_provider_api_key, ShellCommand};
 
 /// Default trailing bytes returned by `bash_output` (16 KiB).
 pub const DEFAULT_OUTPUT_MAX_BYTES: usize = 16 * 1024;
@@ -142,41 +146,32 @@ pub(crate) struct ShellSecrets<'a> {
     pub redactor: &'a Redactor,
 }
 
-/// Spawn `command` as a detached background shell and return immediately.
-///
-/// Called by [`crate::bash::BashTool`] after the workdir guard, permission
-/// check and cancellation check. `timeout_ms` is the optional background
-/// timeout (already clamped by the caller); `None` means no timeout.
-/// `log_root` is the optional full-log root directory (T90); `None` disables
-/// log files (direct tool callers and tests without an explicit state root).
-/// T107: the resolved env secrets and the matching redactor travel together in
-/// [`ShellSecrets`].
-pub(crate) async fn spawn_background(
-    command: &str,
+/// Configure an isolated shell with literal command text and scrubbed environment.
+pub(crate) fn pipe_command(
+    command: &ShellCommand<'_>,
     workdir: &Path,
-    workspace_root: &Path,
-    session_id: Uuid,
-    timeout_ms: Option<u64>,
-    log_root: Option<&Path>,
-    secrets: ShellSecrets<'_>,
-) -> Result<ToolOutput, ToolError> {
-    let ShellSecrets { env, redactor } = secrets;
-    let registry = BackgroundShells::global();
-    registry
-        .ensure_capacity(session_id)
-        .map_err(|error| ToolError::Other(error.to_string()))?;
-
-    let (program, flag, argument) = shell_invocation(command);
-    let mut command_builder = Command::new(&program);
-    command_builder.arg(flag).arg(argument);
+    env: &BTreeMap<String, String>,
+) -> Command {
+    let mut command_builder = Command::new(&command.shell.program);
+    command_builder.args(command.shell.flags);
+    #[cfg(unix)]
+    command_builder.arg(command.argument.as_ref());
+    #[cfg(windows)]
+    if command.shell.cmd {
+        // cmd parses its command text differently from CommandLineToArgvW.
+        // Preserve user quotes; /S removes the single outer pair we supply.
+        command_builder.raw_arg(format!("\"{}\"", command.argument));
+    } else {
+        command_builder.arg(command.argument.as_ref());
+    }
     command_builder.current_dir(workdir);
     command_builder.stdin(Stdio::null());
     command_builder.stdout(Stdio::piped());
     command_builder.stderr(Stdio::piped());
-    command_builder.kill_on_drop(false);
+    command_builder.kill_on_drop(true);
     scrub_command_env(&mut command_builder);
     // T107: inject the resolved env secrets after provider API-key scrubbing
-    // so a user-defined `*_API_KEY`/token is available to the background shell.
+    // so a user-defined `*_API_KEY`/token is available to the shell.
     for (name, value) in env {
         command_builder.env(name, value);
     }
@@ -186,19 +181,67 @@ pub(crate) async fn spawn_background(
     command_builder.process_group(0);
     #[cfg(windows)]
     {
-        // CREATE_NEW_PROCESS_GROUP: a console Ctrl+C in the host does not reach
-        // the background shell; tree termination uses `taskkill /T /F` by PID.
-        command_builder.creation_flags(0x0000_0200);
+        use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
+        command_builder.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
     }
 
+    command_builder
+}
+
+/// Start one supervised, noninteractive process. The caller either yields
+/// immediately or holds this exact entry until its initial wait expires.
+///
+/// Called by [`crate::bash::BashTool`] after the workdir guard, permission
+/// check and cancellation check. `timeout_ms` is the optional background
+/// timeout (already clamped by the caller); `None` means no timeout.
+/// `log_root` is the optional full-log root directory (T90); `None` disables
+/// log files (direct tool callers and tests without an explicit state root).
+/// T107: the resolved env secrets and the matching redactor travel together in
+/// [`ShellSecrets`].
+pub(crate) async fn spawn_background(
+    command: &ShellCommand<'_>,
+    workdir: &Path,
+    workspace_root: &Path,
+    session_id: Uuid,
+    timeout_ms: Option<u64>,
+    log_root: Option<&Path>,
+    secrets: ShellSecrets<'_>,
+) -> Result<(Arc<ShellEntry>, ToolOutput), ToolError> {
+    let ShellSecrets { env, redactor } = secrets;
+    let registry = BackgroundShells::global();
+    registry
+        .ensure_capacity(session_id)
+        .map_err(|error| ToolError::Other(error.to_string()))?;
+
+    #[cfg(windows)]
+    let workdir = &crate::bash::windows_shell_directory(workdir)
+        .map_err(|error| ToolError::InvalidInput(error.to_string()))?;
+    let mut command_builder = pipe_command(command, workdir, env);
     let mut child = command_builder
         .spawn()
         .map_err(|error| ToolError::Io(format!("failed to spawn background shell: {error}")))?;
     let pid = child.id();
+    #[cfg(unix)]
+    let group = ShellGroup(pid);
+    #[cfg(windows)]
+    let group = {
+        let job = child
+            .raw_handle()
+            .and_then(crate::bash::ProcessTree::from_handle);
+        if job.is_none() && !matches!(child.try_wait(), Ok(Some(_))) {
+            stop_unregistered_child(&mut child, &ShellGroup(None)).await;
+            return Err(ToolError::Io(
+                "failed to supervise the background shell's Windows job".into(),
+            ));
+        }
+        ShellGroup(job)
+    };
     let entry = Arc::new(ShellEntry::new(
         session_id,
         workspace_root.to_path_buf(),
-        command.to_owned(),
+        // Store only the safe display form. Clipping a raw command first
+        // could expose part of a token in previews or completion notices.
+        redactor.redact(command.original),
         pid,
     ));
     // T107: snapshot the redactor on the entry (tail, notices) before any
@@ -222,7 +265,7 @@ pub(crate) async fn spawn_background(
         // The slot was taken between the capacity check and registration:
         // stop the just-spawned child so no unregistered process leaks, and
         // remove the log file created for the failed registration.
-        stop_unregistered_child(&mut child).await;
+        stop_unregistered_child(&mut child, &group).await;
         if let Some(path) = entry.log_path() {
             let _ = std::fs::remove_file(path);
             if let Some(parent) = path.parent() {
@@ -232,27 +275,53 @@ pub(crate) async fn spawn_background(
         return Err(ToolError::Other(error.to_string()));
     }
 
-    tokio::spawn(supervise(child, Arc::clone(&entry), log, timeout_ms));
-    Ok(render_spawn(&entry, workdir, timeout_ms))
+    tokio::spawn(supervise(child, Arc::clone(&entry), log, timeout_ms, group));
+    let output = render_spawn(&entry, workdir, timeout_ms);
+    Ok((entry, output))
 }
 
 // ---------------------------------------------------------------------------
 // T90: full log file
 // ---------------------------------------------------------------------------
 
-/// State of one shell's full log writer. `file` becomes `None` once the cap is
-/// reached (after the one-time truncation marker) or after a write failure, so
-/// further output is discarded without repeated syscalls.
+/// The writer hashes exactly the redacted bytes it successfully writes.
+/// A write failure disables paging without disturbing shell execution.
 #[derive(Debug)]
 struct ShellLogState {
     file: Option<File>,
-    written: u64,
+    written: usize,
     truncated: bool,
-    /// T107: streaming redactor over the env-secret values injected into this
-    /// shell. Output is redacted **before** it is written, so the on-disk full
-    /// log never contains an injected secret value (it is no longer a
-    /// byte-exact raw capture; `Full log (redacted):` labels it in tool text).
+    digest: blake3::Hasher,
     redactor: StreamingRedactor,
+}
+
+impl ShellLogState {
+    fn write_redacted(&mut self, bytes: &[u8]) {
+        let Some(file) = self.file.as_mut() else {
+            return;
+        };
+        if self.truncated || bytes.is_empty() {
+            return;
+        }
+        let take = bytes
+            .len()
+            .min(BACKGROUND_LOG_CAP_BYTES.saturating_sub(self.written));
+        if file.write_all(&bytes[..take]).is_err() {
+            self.file = None;
+            return;
+        }
+        self.digest.update(&bytes[..take]);
+        self.written += take;
+        if take < bytes.len() {
+            let marker = BACKGROUND_LOG_TRUNCATION_MARKER.as_bytes();
+            if file.write_all(marker).is_err() {
+                self.file = None;
+                return;
+            }
+            self.digest.update(marker);
+            self.truncated = true;
+        }
+    }
 }
 
 /// Shared full-log writer used by both pipe readers (stdout and stderr append
@@ -263,83 +332,25 @@ struct ShellLog {
 }
 
 impl ShellLog {
-    /// Append one captured chunk, enforcing the 8 MiB cap. Once the cap is
-    /// reached the truncation marker is written once and the file handle is
-    /// dropped; later chunks are ignored. Write errors are logged and disable
-    /// further logging without ever disturbing the shell.
     fn append(&self, bytes: &[u8]) {
-        if bytes.is_empty() {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if bytes.is_empty() || state.truncated || state.file.is_none() {
             return;
         }
-        let mut state = match self.state.lock() {
-            Ok(state) => state,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        if state.file.is_none() {
-            return;
-        }
-        // T107: redact across chunk boundaries first; the cap applies to the
-        // bytes written to the log.
         let redacted = state.redactor.push_bytes(bytes);
-        let bytes: &[u8] = &redacted;
-        if bytes.is_empty() {
-            return;
-        }
-        let remaining = BACKGROUND_LOG_CAP_BYTES.saturating_sub(state.written as usize);
-        let take = remaining.min(bytes.len());
-        if take > 0 {
-            let Some(file) = state.file.as_mut() else {
-                return;
-            };
-            if file.write_all(&bytes[..take]).is_err() {
-                state.file = None;
-                return;
-            }
-            state.written = state.written.saturating_add(take as u64);
-        }
-        if take < bytes.len() && !state.truncated {
-            state.truncated = true;
-            if let Some(file) = state.file.as_mut() {
-                let _ = file.write_all(BACKGROUND_LOG_TRUNCATION_MARKER.as_bytes());
-                let _ = file.flush();
-            }
-            state.file = None;
-        }
+        state.write_redacted(&redacted);
     }
 
-    /// T107: flush the streaming redactor's held-back suffix at shell exit.
-    /// A held-back suffix that never completed a secret is emitted unchanged
-    /// (still subject to the log cap). Missing file/cap-reached is a no-op.
-    fn finish(&self) {
-        let mut state = match self.state.lock() {
-            Ok(state) => state,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let redactor = std::mem::take(&mut state.redactor);
-        let flushed = redactor.finish();
-        if flushed.is_empty() || state.file.is_none() {
-            return;
-        }
-        let remaining = BACKGROUND_LOG_CAP_BYTES.saturating_sub(state.written as usize);
-        let take = remaining.min(flushed.len());
-        if take > 0 {
-            if let Some(file) = state.file.as_mut() {
-                if file.write_all(&flushed[..take]).is_err() {
-                    state.file = None;
-                    return;
-                }
-                state.written = state.written.saturating_add(take as u64);
+    /// Flush the streaming redactor, seal the log and keep the original
+    /// file descriptor for paging. No second pathname lookup is required.
+    fn finish(&self, entry: &ShellEntry) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let flushed = std::mem::take(&mut state.redactor).finish();
+        state.write_redacted(&flushed);
+        if let Some(mut file) = state.file.take() {
+            if file.flush().is_ok() {
+                entry.retain_completed_log(file, *state.digest.finalize().as_bytes());
             }
-        }
-        if take < flushed.len() && !state.truncated {
-            state.truncated = true;
-            if let Some(file) = state.file.as_mut() {
-                let _ = file.write_all(BACKGROUND_LOG_TRUNCATION_MARKER.as_bytes());
-                let _ = file.flush();
-            }
-            state.file = None;
-        } else if let Some(file) = state.file.as_mut() {
-            let _ = file.flush();
         }
     }
 }
@@ -427,7 +438,7 @@ fn create_shell_log(
         .ok_or_else(|| "background log path has no session directory".to_owned())?;
     ensure_private_dir(session_dir)?;
     let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
+    options.read(true).write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -444,7 +455,7 @@ fn create_shell_log(
         use std::os::unix::fs::PermissionsExt;
         // `mode` is subject to the process umask; set it explicitly so the log
         // is always owner-only.
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
     }
     Ok((
         path,
@@ -453,6 +464,7 @@ fn create_shell_log(
                 file: Some(file),
                 written: 0,
                 truncated: false,
+                digest: blake3::Hasher::new(),
                 redactor: redactor.streaming(),
             }),
         }),
@@ -470,8 +482,8 @@ fn scrub_command_env(command: &mut Command) {
 }
 
 /// Best-effort termination of a child whose entry could not be registered.
-async fn stop_unregistered_child(child: &mut Child) {
-    signal_group(child.id(), Signal::Kill);
+async fn stop_unregistered_child(child: &mut Child, group: &ShellGroup) {
+    signal_group(group, Signal::Kill);
     let _ = child.start_kill();
     let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
 }
@@ -482,13 +494,14 @@ async fn supervise(
     entry: Arc<ShellEntry>,
     log: Option<Arc<ShellLog>>,
     timeout_ms: Option<u64>,
+    group: ShellGroup,
 ) {
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let mut stdout_reader = tokio::spawn(read_pipe(stdout, Arc::clone(&entry), log.clone()));
-    let mut stderr_reader = tokio::spawn(read_pipe(stderr, Arc::clone(&entry), log.clone()));
+    let stdout_reader = tokio::spawn(read_pipe(stdout, Arc::clone(&entry), log.clone()));
+    let stderr_reader = tokio::spawn(read_pipe(stderr, Arc::clone(&entry), log.clone()));
 
-    let kill_task = tokio::spawn(handle_kill_requests(Arc::clone(&entry)));
+    let kill_task = tokio::spawn(handle_kill_requests(Arc::clone(&entry), group.clone()));
     let timeout_task = timeout_ms.map(|timeout_ms| {
         let entry = Arc::clone(&entry);
         tokio::spawn(async move {
@@ -507,29 +520,36 @@ async fn supervise(
     if let Some(task) = timeout_task {
         task.abort();
     }
-    signal_group(entry.pid(), Signal::Kill);
+    signal_group(&group, Signal::Kill);
 
     // Drain what the readers already buffered. A process that escaped the
     // group could hold a pipe open; never wait on it forever.
-    let drained = tokio::time::timeout(READER_GRACE, async {
-        let _ = (&mut stdout_reader).await;
-        let _ = (&mut stderr_reader).await;
-    })
-    .await;
-    if drained.is_err() {
-        stdout_reader.abort();
-        stderr_reader.abort();
-        let _ = stdout_reader.await;
-        let _ = stderr_reader.await;
-    }
+    drain_readers(stdout_reader, stderr_reader, READER_GRACE).await;
     // T107: readers are done; flush any bytes the log's streaming redactor
     // held back for a possible secret split across the final chunks.
     if let Some(log) = &log {
-        log.finish();
+        log.finish(&entry);
     }
 
     let completion = classify_completion(wait_result, entry.kill_reason(), entry.started_at());
     entry.finish(completion);
+}
+
+/// Join both readers concurrently within the same grace window. Timeout
+/// each handle independently, so a handle already joined on EOF can never
+/// be polled again just because its sibling is still waiting for data.
+async fn drain_readers(
+    stdout: tokio::task::JoinHandle<()>,
+    stderr: tokio::task::JoinHandle<()>,
+    grace: Duration,
+) {
+    async fn drain(mut reader: tokio::task::JoinHandle<()>, grace: Duration) {
+        if tokio::time::timeout(grace, &mut reader).await.is_err() {
+            reader.abort();
+            let _ = reader.await;
+        }
+    }
+    tokio::join!(drain(stdout, grace), drain(stderr, grace));
 }
 
 /// Read one pipe until EOF or error, appending every chunk to the bounded tail.
@@ -559,7 +579,7 @@ where
 }
 
 /// Watch for a kill request and execute the SIGTERM → grace → SIGKILL sequence.
-async fn handle_kill_requests(entry: Arc<ShellEntry>) {
+async fn handle_kill_requests(entry: Arc<ShellEntry>, group: ShellGroup) {
     let mut kill = entry.subscribe_kill();
     loop {
         if kill.borrow_and_update().is_some() {
@@ -569,12 +589,12 @@ async fn handle_kill_requests(entry: Arc<ShellEntry>) {
             return;
         }
     }
-    signal_group(entry.pid(), Signal::Term);
+    signal_group(&group, Signal::Term);
     tokio::time::sleep(KILL_GRACE).await;
     // Only escalate if the shell is still running: an exited shell's PID/PGID
     // must not be signalled again (avoid PID-reuse races).
     if entry.completion().is_none() {
-        signal_group(entry.pid(), Signal::Kill);
+        signal_group(&group, Signal::Kill);
     }
 }
 
@@ -584,10 +604,18 @@ enum Signal {
     Kill,
 }
 
+#[cfg(unix)]
+#[derive(Clone)]
+struct ShellGroup(Option<u32>);
+
+#[cfg(windows)]
+#[derive(Clone)]
+struct ShellGroup(Option<crate::bash::ProcessTree>);
+
 /// Send `signal` to the background shell's process group.
 #[cfg(unix)]
-fn signal_group(pid: Option<u32>, signal: Signal) {
-    let Some(pid) = pid else {
+fn signal_group(group: &ShellGroup, signal: Signal) {
+    let Some(pid) = group.0 else {
         return;
     };
     let Ok(pgid) = libc::pid_t::try_from(pid) else {
@@ -605,18 +633,13 @@ fn signal_group(pid: Option<u32>, signal: Signal) {
     let _ = unsafe { libc::killpg(pgid, signal) };
 }
 
-/// Windows fallback: terminate the process tree by PID with `taskkill /T /F`.
+/// A retained job handle also covers descendants whose parent has exited.
+/// Never run taskkill on a PID that the OS may already have reused.
 #[cfg(windows)]
-fn signal_group(pid: Option<u32>, _signal: Signal) {
-    let Some(pid) = pid else {
-        return;
-    };
-    let _ = std::process::Command::new("taskkill")
-        .args(["/PID", &pid.to_string(), "/T", "/F"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+fn signal_group(group: &ShellGroup, _signal: Signal) {
+    if let Some(job) = &group.0 {
+        job.kill();
+    }
 }
 
 /// Classify the child's wait status together with the recorded kill reason.
@@ -799,6 +822,11 @@ fn render_shell(
         entry,
         log_redacted,
     );
+    if completion.is_some() && entry.log_path().is_some() && output.truncated {
+        content.push_str(
+            "Use bash_output with this shell ID and offset=1 to page the retained log.\n",
+        );
+    }
     if !footer.is_empty() {
         content.push('\n');
         content.push_str(footer);
@@ -880,6 +908,10 @@ fn push_output_tail(
 }
 
 fn add_metadata(mut output: ToolOutput, extra: Value) -> ToolOutput {
+    if output.metadata.is_null() {
+        output.metadata = extra;
+        return output;
+    }
     if let (Some(base), Value::Object(extra)) = (output.metadata.as_object_mut(), extra) {
         for (key, value) in extra {
             base.insert(key, value);
@@ -912,8 +944,12 @@ fn lookup_shell(ctx: &ToolContext, shell_id: &str) -> Result<Arc<ShellEntry>, To
 
 /// Arguments for `bash_output`.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BashOutputArgs {
     shell_id: String,
+    offset: Option<usize>,
+    column: Option<usize>,
+    limit: Option<usize>,
     #[serde(default)]
     wait_ms: Option<u64>,
     #[serde(default)]
@@ -921,7 +957,7 @@ struct BashOutputArgs {
 }
 
 /// `bash_output { shell_id, wait_ms?, max_bytes? }` — read a background shell's
-/// status and current output tail.
+/// status and current output tail. Use `shell_id: "list"` for the session inventory.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct BashOutputTool;
 
@@ -951,13 +987,32 @@ impl Tool for BashOutputTool {
              `Full log (redacted): <path>`). \
              Repeated calls return the current tail, not only new output \
              since the previous call. Use `bash_wait` to block until the shell exits; do not poll \
-             in a loop. Reading output does not suppress the automatic completion notice.",
+             in a loop. Reading output does not suppress the automatic completion notice. \
+             Use shell_id `list` alone to discover running shells and unreported completions \
+             in this session and workspace, with elapsed time and a short command preview. \
+             For a completed shell with a retained full log, set offset=1 to read earlier output. \
+             Follow the returned offset and column for more. Omit wait_ms and max_bytes when paging.",
             json!({
                 "type": "object",
                 "properties": {
                     "shell_id": {
                         "type": "string",
-                        "description": "Shell id returned by `bash { background: true }` (sh_ followed by 8 hex characters)."
+                        "description": "Shell id returned by `bash { background: true }` (sh_ followed by 8 hex characters), or `list` for the inventory."
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Read a completed shell's retained log from this 1-based line instead of the tail."
+                    },
+                    "column": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "1-based character on the first requested log line. Requires offset."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Maximum log lines (default and cap 199). Requires offset."
                     },
                     "wait_ms": {
                         "type": "integer",
@@ -970,6 +1025,7 @@ impl Tool for BashOutputTool {
                         "description": "Maximum trailing bytes of output to return (default 16384, max 65536 = the whole retained tail)."
                     }
                 },
+                "additionalProperties": false,
                 "required": ["shell_id"]
             }),
         )
@@ -991,9 +1047,18 @@ impl Tool for BashOutputTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        let args: BashOutputArgs = serde_json::from_value(args)
-            .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
         ctx.ensure_writable()?;
+        let args: BashOutputArgs = serde_json::from_value(args)
+            .map_err(|error| ToolError::InvalidArguments(format!("Invalid arguments: {error}")))?;
+        let page = log_pages::Page::parse(&args)?;
+        if args.shell_id == "list" {
+            if args.wait_ms.is_some() || args.max_bytes.is_some() {
+                return Err(ToolError::InvalidInput(
+                    "Use shell_id list without wait_ms or max_bytes".into(),
+                ));
+            }
+            return jobs::inventory(ctx).await;
+        }
         validate_shell_id(&args.shell_id)?;
         let wait_ms = args.wait_ms.unwrap_or(0).min(MAX_OUTPUT_WAIT_MS);
         let max_bytes = match args.max_bytes {
@@ -1015,6 +1080,9 @@ impl Tool for BashOutputTool {
         }
         let entry = lookup_shell(ctx, &args.shell_id)?;
 
+        if let Some(page) = page {
+            return page.read(entry, ctx).await;
+        }
         if wait_ms > 0 && entry.status().is_running() {
             tokio::select! {
                 _ = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
@@ -1111,7 +1179,7 @@ impl Tool for BashWaitTool {
                 "properties": {
                     "shell_id": {
                         "type": "string",
-                        "description": "Shell id returned by `bash { background: true }`."
+                        "description": "Shell id returned by `bash { background: true }`, or `any` to return the next unreported completion in this session. A user message interrupts the wait without stopping the shell."
                     },
                     "timeout_ms": {
                         "type": "integer",
@@ -1137,10 +1205,12 @@ impl Tool for BashWaitTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        let args: BashWaitArgs = serde_json::from_value(args)
-            .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
         ctx.ensure_writable()?;
-        validate_shell_id(&args.shell_id)?;
+        let args: BashWaitArgs = serde_json::from_value(args)
+            .map_err(|error| ToolError::InvalidArguments(format!("Invalid arguments: {error}")))?;
+        if args.shell_id != "any" {
+            validate_shell_id(&args.shell_id)?;
+        }
         let requested_timeout = args.timeout_ms.unwrap_or(DEFAULT_WAIT_TIMEOUT_MS);
         if requested_timeout == 0 {
             return Err(ToolError::InvalidInput(
@@ -1148,6 +1218,12 @@ impl Tool for BashWaitTool {
             ));
         }
         let timeout_ms = requested_timeout.min(MAX_WAIT_TIMEOUT_MS);
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        if args.shell_id == "any" {
+            return wait_any(ctx, timeout_ms).await;
+        }
         ctx.check_permission(
             PermissionAction::Shell,
             format!("bash_wait {}", args.shell_id),
@@ -1158,6 +1234,7 @@ impl Tool for BashWaitTool {
         }
         let entry = lookup_shell(ctx, &args.shell_id)?;
 
+        let started = Instant::now();
         // `None` means the wait timed out with the shell still running.
         let completion = if entry.status().is_running() {
             let wait = entry.wait_for_completion();
@@ -1196,10 +1273,88 @@ impl Tool for BashWaitTool {
             json!({
                 "timed_out": completion.is_none(),
                 "timeout_ms": timeout_ms,
-                "waited_ms": timeout_ms,
+                "waited_ms": started.elapsed().as_millis() as u64,
             }),
         );
         Ok(output)
+    }
+}
+
+/// Take a fixed snapshot before asking for access. An approval is always
+/// for a concrete shell ID, so an "any" call cannot bypass per-shell rules.
+async fn wait_any(ctx: &ToolContext, timeout_ms: u64) -> Result<ToolOutput, ToolError> {
+    let registry = BackgroundShells::global();
+    let mut events = registry.subscribe_completions();
+    let mut entries: Vec<_> = registry
+        .list(ctx.session_id)
+        .into_iter()
+        .filter(|entry| entry.workspace_root() == ctx.workspace_root && !entry.notice_claimed())
+        .collect();
+    for entry in &entries {
+        ctx.check_permission(PermissionAction::Shell, format!("bash_wait {}", entry.id()))
+            .await?;
+    }
+    let started = Instant::now();
+    let deadline = tokio::time::sleep(Duration::from_millis(timeout_ms));
+    tokio::pin!(deadline);
+    loop {
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        entries.retain(|entry| !entry.notice_claimed());
+        if entries.is_empty() {
+            return Ok(add_metadata(
+                ToolOutput::text("No unreported background shells in this session."),
+                json!({"status":"idle","timed_out":false,"waited_ms":started.elapsed().as_millis() as u64}),
+            ));
+        }
+        if let Some((entry, _)) = entries
+            .iter()
+            .filter_map(|entry| entry.completion().map(|done| (entry, done.completed_at)))
+            .min_by_key(|(_, time)| *time)
+        {
+            if !entry.claim_notice() {
+                continue;
+            }
+            let output = render_shell(
+                entry,
+                DEFAULT_OUTPUT_MAX_BYTES,
+                Some("Wait result: the shell finished."),
+                "This completion was returned inline. Other shells keep their notices.",
+            );
+            return Ok(add_metadata(
+                output,
+                json!({"timeout_ms":timeout_ms,"timed_out":false,"waited_ms":started.elapsed().as_millis() as u64}),
+            ));
+        }
+        // Completion events are only wakeups. Always consult the scoped
+        // entries above, including after lag or unrelated workspace activity.
+        tokio::select! {
+            biased;
+            _ = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
+            _ = &mut deadline => {
+                let ids: Vec<_> = entries.iter().map(|entry| entry.id()).collect();
+                let now = opencode_core::now_millis();
+                let status = entries.iter().map(|entry| {
+                    format!("{} ({} ms)", entry.id(), elapsed_ms(entry.started_at(), now))
+                }).collect::<Vec<_>>().join(", ");
+                return Ok(add_metadata(
+                    ToolOutput::text(format!("Still running: {status}. No notice was claimed.")),
+                    json!({
+                        "status": "running",
+                        "shell_ids": ids,
+                        "timed_out": true,
+                        "timeout_ms": timeout_ms,
+                        "waited_ms": started.elapsed().as_millis() as u64
+                    }),
+                ));
+            }
+            result = events.recv() => {
+                if matches!(result, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
+                    return Err(ToolError::Other("Shell registry closed".into()));
+                }
+            }
+        }
     }
 }
 
@@ -1209,12 +1364,16 @@ impl Tool for BashWaitTool {
 
 /// Arguments for `bash_kill`.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BashKillArgs {
     shell_id: String,
+    #[serde(default)]
+    additional_shell_ids: Vec<String>,
 }
 
-/// `bash_kill { shell_id }` — terminate a background shell's process group and
-/// return its final status and output tail.
+/// `bash_kill { shell_id, additional_shell_ids? }` — terminate explicitly
+/// selected process groups. A single shell returns its full output tail and
+/// a batch returns a short status for each shell.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct BashKillTool;
 
@@ -1239,15 +1398,24 @@ impl Tool for BashKillTool {
              it to exit and returns the final status, output tail and full-log path when available. \
              Killing an already-finished \
              shell returns its final result. This claims the completion notice (no duplicate \
-             notice follows).",
+             notice follows). For a batch, supply additional_shell_ids alongside shell_id. \
+             All selected shells must be authorized and available before any are stopped. \
+             Batch results summarize each shell. Use bash_output with an individual ID for its tail.",
             json!({
                 "type": "object",
                 "properties": {
                     "shell_id": {
                         "type": "string",
                         "description": "Shell id returned by `bash { background: true }`."
+                    },
+                    "additional_shell_ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "maxItems": opencode_core::background_shells::MAX_SHELLS_PER_SESSION - 1,
+                        "description": "Other explicit shell IDs to stop with shell_id. Duplicates are ignored."
                     }
                 },
+                "additionalProperties": false,
                 "required": ["shell_id"]
             }),
         )
@@ -1266,15 +1434,21 @@ impl Tool for BashKillTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        let args: BashKillArgs = serde_json::from_value(args)
-            .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
         ctx.ensure_writable()?;
+        let args: BashKillArgs = serde_json::from_value(args)
+            .map_err(|error| ToolError::InvalidArguments(format!("Invalid arguments: {error}")))?;
+        if !args.additional_shell_ids.is_empty() {
+            return jobs::kill_batch(ctx, args).await;
+        }
         validate_shell_id(&args.shell_id)?;
         ctx.check_permission(
             PermissionAction::Shell,
             format!("bash_kill {}", args.shell_id),
         )
         .await?;
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
         let entry = lookup_shell(ctx, &args.shell_id)?;
 
         let was_running = entry.status().is_running();
@@ -1330,6 +1504,25 @@ impl Tool for BashKillTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn reader_grace_never_repolls_a_completed_sibling_or_leaves_a_reader_running() {
+        for stdout_ready in [true, false] {
+            let ready = tokio::spawn(async {});
+            while !ready.is_finished() {
+                tokio::task::yield_now().await;
+            }
+            let blocked = tokio::spawn(std::future::pending::<()>());
+            let monitor = blocked.abort_handle();
+            let (stdout, stderr) = if stdout_ready {
+                (ready, blocked)
+            } else {
+                (blocked, ready)
+            };
+            drain_readers(stdout, stderr, Duration::from_millis(1)).await;
+            assert!(monitor.is_finished());
+        }
+    }
 
     #[test]
     fn background_shell_tools_expose_shell_permission_and_mutating_metadata() {

@@ -120,6 +120,8 @@ where
     Redactor::new(values)
 }
 
+type OutputHandler = dyn Fn(&ToolContext, &mut ToolOutput) + Send + Sync;
+
 /// Transparent [`Tool`] decorator that scrubs configured env-secret values from
 /// everything the wrapped tool returns to the model.
 ///
@@ -132,6 +134,7 @@ where
 pub struct RedactingTool {
     inner: Arc<dyn Tool>,
     provider: Arc<dyn EnvSecretProvider>,
+    output_handler: Option<Arc<OutputHandler>>,
 }
 
 impl fmt::Debug for RedactingTool {
@@ -147,7 +150,17 @@ impl RedactingTool {
     /// Wrap `inner` so its model-facing output is redacted with the values
     /// resolved by `provider`.
     pub fn new(inner: Arc<dyn Tool>, provider: Arc<dyn EnvSecretProvider>) -> Self {
-        Self { inner, provider }
+        Self {
+            inner,
+            provider,
+            output_handler: None,
+        }
+    }
+
+    /// Process successful results only after secret resolution and redaction.
+    pub fn with_output_handler(mut self, handler: Arc<OutputHandler>) -> Self {
+        self.output_handler = Some(handler);
+        self
     }
 
     /// The wrapped tool.
@@ -181,16 +194,27 @@ impl Tool for RedactingTool {
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let result = self.inner.execute(args, ctx).await;
         let Ok(values) = self.provider.redaction_values() else {
+            if self.output_handler.is_some()
+                && result.as_ref().is_ok_and(|output| {
+                    output.content.len() > crate::truncate::MAX_TOOL_OUTPUT_BYTES
+                        || output.content.lines().count() > crate::truncate::MAX_TOOL_OUTPUT_LINES
+                })
+            {
+                return Err(ToolError::Other(
+                    "Tool ran but its large result could not be safely redacted.".into(),
+                ));
+            }
             return result;
         };
         let redactor = Redactor::new(values);
-        if !redactor.is_active() {
-            return result;
+        let mut output = match result {
+            Ok(output) => redact_tool_output(output, &redactor),
+            Err(error) => return Err(redact_tool_error(error, &redactor)),
+        };
+        if let Some(handler) = &self.output_handler {
+            handler(ctx, &mut output);
         }
-        match result {
-            Ok(output) => Ok(redact_tool_output(output, &redactor)),
-            Err(error) => Err(redact_tool_error(error, &redactor)),
-        }
+        Ok(output)
     }
 }
 

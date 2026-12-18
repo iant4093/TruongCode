@@ -14,6 +14,7 @@ pub mod grep;
 pub mod list;
 pub mod path_guard;
 pub mod read;
+mod search;
 pub mod skill;
 pub mod todowrite;
 pub mod truncate;

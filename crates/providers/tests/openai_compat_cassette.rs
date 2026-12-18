@@ -1474,3 +1474,47 @@ async fn loopback_request_carries_tool_result_image_as_tool_text_plus_user_image
         format!("data:image/png;base64,{png}")
     );
 }
+
+#[tokio::test]
+async fn openai_compat_refuses_redirects_even_after_a_retryable_response() {
+    let target = MockServer::start(Vec::new()).await;
+    for status in [307, 308] {
+        let origin = MockServer::start(vec![
+            CassetteTurn {
+                status: 503,
+                headers: HashMap::new(),
+                sse_frames: Vec::new(),
+            },
+            CassetteTurn {
+                status,
+                headers: HashMap::from([(
+                    "Location".to_owned(),
+                    format!("{}/private?secret=location-key", target.base_url),
+                )]),
+                sse_frames: vec!["private response body".to_owned()],
+            },
+        ])
+        .await;
+        let error = match provider(&origin.base_url).stream(base_request()).await {
+            Err(error) => error,
+            Ok(_) => panic!("redirect must fail before opening the stream"),
+        };
+        assert!(matches!(error,ProviderError::Http{status:s,..} if s==status));
+        assert!(!error.is_retryable());
+        assert!(!error.to_string().contains("location-key"));
+        assert!(!error.to_string().contains("private"));
+        assert_eq!(origin.requests().len(), 2);
+        assert!(target.requests().is_empty());
+    }
+}
+
+#[test]
+fn provider_debug_output_omits_api_key_and_endpoint_secrets() {
+    let config = OpenAiCompatConfig {
+        base_url: "https://example.invalid/?secret=endpoint-value".into(),
+        api_key: "key-value".into(),
+    };
+    let rendered = format!("{config:?}");
+    assert!(!rendered.contains("key-value"));
+    assert!(!rendered.contains("endpoint-value"));
+}

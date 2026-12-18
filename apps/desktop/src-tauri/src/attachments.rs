@@ -1,42 +1,63 @@
-//! Image attachment validation and native file reading (T34).
+//! Chat attachment validation and native file reading (T34 images, T115 PDFs).
 //!
 //! The desktop host never trusts the WebView: every attachment is re-validated
 //! here before it becomes a [`MessagePart::Image`](opencode_core::message::MessagePart::Image)
+//! or [`MessagePart::Document`](opencode_core::message::MessagePart::Document)
 //! on the persisted user message. The rules are deliberately small and
 //! explicit:
 //!
-//! * at most [`MAX_ATTACHMENTS`] images per message;
-//! * only [`ALLOWED_IMAGE_TYPES`] (`image/png`, `image/jpeg`, `image/webp`,
-//!   `image/gif`);
-//! * raw base64 data (no `data:` URL prefix), decoding to at most
+//! * at most [`MAX_ATTACHMENTS`] files per message (images + PDFs combined);
+//! * at most [`MAX_IMAGE_COUNT`] images, only [`ALLOWED_IMAGE_TYPES`]
+//!   (`image/png`, `image/jpeg`, `image/webp`, `image/gif`);
+//! * image data is raw base64 (no `data:` URL prefix), decoding to at most
 //!   [`MAX_IMAGE_BYTES`] bytes per image and [`MAX_TOTAL_IMAGE_BYTES`] total;
-//! * the decoded bytes must actually start with the magic signature of the
-//!   declared MIME type;
+//!   the decoded bytes must start with the magic signature of the declared
+//!   MIME type (T34 rules, unchanged);
+//! * PDFs are `application/pdf` only: strict padded base64, `%PDF-` magic in
+//!   the leading 1024 bytes, at most [`MAX_PDF_BYTES`] per PDF (T115; rules
+//!   live in [`opencode_core::document`]);
+//! * images + PDFs together are capped at [`MAX_TOTAL_ATTACHMENT_BYTES`]
+//!   (20 MiB raw, so a maximum-size message still fits the 32 MiB session
+//!   export/import cap);
 //! * `name` is a display hint only — path components, control characters and
-//!   over-long names are stripped before persistence.
+//!   over-long names are stripped before persistence (PDF names fall back to
+//!   `document.pdf`).
 //!
-//! `read_image_attachment` is a local Tauri command only (the remote HTTP
-//! server does not expose it): it reads a single dialog-picked absolute path
-//! with an image extension, verifies it is a regular file within the size cap
-//! and returns base64 for staging. Nothing here logs image data or paths.
+//! `read_image_attachment` and `read_pdf_attachment` are local Tauri commands
+//! only (the remote HTTP server does not expose them): each reads one
+//! dialog-picked absolute path with the matching extension, verifies it is a
+//! regular file within the size cap and returns base64 for staging. Nothing
+//! here logs attachment data or paths.
 //!
 //! No external base64 crate is used (the workspace does not pin one), so the
-//! codec below is a self-contained standard-alphabet padded implementation
-//! with round-trip and rejection tests.
+//! image codec below is a self-contained standard-alphabet padded
+//! implementation; PDF payloads reuse the strict decoder in
+//! [`opencode_core::image`] via [`opencode_core::document`].
 
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-use opencode_core::agent::ImageAttachment;
+use opencode_core::agent::{DocumentAttachment, ImageAttachment, UserAttachment};
+use opencode_core::document::{
+    sanitize_document_name, validate_document_payload, DocumentError, MAX_DOCUMENT_BYTES,
+    MAX_MESSAGE_ATTACHMENTS, MAX_MESSAGE_IMAGES, MAX_MESSAGE_IMAGE_BYTES,
+    MAX_MESSAGE_TOTAL_ATTACHMENT_BYTES, MAX_MESSAGE_TOTAL_IMAGE_BYTES, PDF_MEDIA_TYPE,
+};
 use serde::{Deserialize, Serialize};
 
-/// Maximum number of images accepted on one user message.
-pub const MAX_ATTACHMENTS: usize = 4;
+/// Maximum number of attachments (images + PDFs) accepted on one user message.
+pub const MAX_ATTACHMENTS: usize = MAX_MESSAGE_ATTACHMENTS;
+/// Maximum number of images accepted on one user message (T34, unchanged).
+pub const MAX_IMAGE_COUNT: usize = MAX_MESSAGE_IMAGES;
 /// Maximum raw (decoded) bytes for one image: 8 MiB.
-pub const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_IMAGE_BYTES: usize = MAX_MESSAGE_IMAGE_BYTES;
 /// Maximum raw (decoded) bytes for all images on one message: 16 MiB.
-pub const MAX_TOTAL_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_TOTAL_IMAGE_BYTES: usize = MAX_MESSAGE_TOTAL_IMAGE_BYTES;
+/// Maximum raw (decoded) bytes for one PDF document: 16 MiB (T115).
+pub const MAX_PDF_BYTES: usize = MAX_DOCUMENT_BYTES;
+/// Maximum raw (decoded) bytes for images + PDFs on one message: 20 MiB (T115).
+pub const MAX_TOTAL_ATTACHMENT_BYTES: usize = MAX_MESSAGE_TOTAL_ATTACHMENT_BYTES;
 /// Allowed MIME types, in display order.
 pub const ALLOWED_IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
 /// Maximum characters kept from a display filename hint.
@@ -47,11 +68,16 @@ const MAX_ENCODED_IMAGE_LEN: usize = MAX_IMAGE_BYTES.div_ceil(3) * 4;
 
 /// Short user-facing validation messages (shared with the composer toasts).
 pub const ERR_IMAGE_TYPE: &str = "Only PNG, JPEG, WebP or GIF images.";
+/// Unsupported non-image attachment type (T115 adds PDFs to the accepted set).
+pub const ERR_ATTACHMENT_TYPE: &str = "Only PNG, JPEG, WebP, GIF images or PDF documents.";
 pub const ERR_IMAGE_TOO_LARGE: &str = "Image is too large (max 8 MB).";
+pub const ERR_PDF_TOO_LARGE: &str = "PDF is too large (max 16 MB).";
 pub const ERR_TOO_MANY_IMAGES: &str = "You can attach up to 4 images.";
+pub const ERR_TOO_MANY_ATTACHMENTS: &str = "You can attach up to 8 files.";
 pub const ERR_TOTAL_TOO_LARGE: &str = "Attached images are too large together (max 16 MB).";
+pub const ERR_ATTACHMENTS_TOO_LARGE: &str = "Attached files are too large together (max 20 MB).";
 
-/// One image attachment sent with `send_prompt` from the WebView.
+/// One image or PDF attachment sent with `send_prompt` from the WebView.
 ///
 /// `data` is raw standard base64 (no `data:<mime>;base64,` prefix); `name` is
 /// an optional display filename hint, never a path. Wire field names are
@@ -74,33 +100,77 @@ pub struct ReadImageAttachment {
     pub size: u64,
 }
 
-/// Validate raw attachment inputs and convert them to core image attachments.
+/// Result of `read_pdf_attachment` (T115): a validated PDF ready to stage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadPdfAttachment {
+    pub media_type: String,
+    pub name: String,
+    pub data: String,
+    /// Raw decoded byte count (for the composer's size label and total cap).
+    pub size: u64,
+}
+
+/// Map a [`DocumentError`] to the short user-facing IPC error copy.
+fn pdf_error(error: DocumentError) -> String {
+    match error {
+        DocumentError::UnsupportedMediaType => ERR_ATTACHMENT_TYPE.to_owned(),
+        other => other.user_message().to_owned(),
+    }
+}
+
+/// Validate raw attachment inputs and convert them to ordered user attachments.
 ///
 /// An empty slice is valid and returns an empty vector (text-only sends are
 /// unchanged). Every error is a short, clean user-facing string. Borrowed
 /// callers clone the inputs first; the `send_prompt` hot path uses
 /// [`validate_attachments_owned`] to move the (potentially multi-megabyte)
 /// base64 strings instead of cloning them.
-pub fn validate_attachments(inputs: &[AttachmentInput]) -> Result<Vec<ImageAttachment>, String> {
+pub fn validate_attachments(inputs: &[AttachmentInput]) -> Result<Vec<UserAttachment>, String> {
     validate_attachments_owned(inputs.to_vec())
 }
 
 /// T63: owned variant of [`validate_attachments`] — identical validation,
-/// but the base64 payloads are moved into the resulting [`ImageAttachment`]s
+/// but the base64 payloads are moved into the resulting [`UserAttachment`]s
 /// instead of being cloned (one fewer multi-MiB allocation/copy per image on
 /// the `send_prompt` path).
 pub fn validate_attachments_owned(
     inputs: Vec<AttachmentInput>,
-) -> Result<Vec<ImageAttachment>, String> {
+) -> Result<Vec<UserAttachment>, String> {
     if inputs.len() > MAX_ATTACHMENTS {
-        return Err(ERR_TOO_MANY_IMAGES.to_owned());
+        return Err(ERR_TOO_MANY_ATTACHMENTS.to_owned());
     }
-    let mut images = Vec::with_capacity(inputs.len());
+    let mut attachments = Vec::with_capacity(inputs.len());
+    let mut image_count: usize = 0;
+    let mut image_bytes: usize = 0;
     let mut total_bytes: usize = 0;
     for input in inputs {
         let media_type = input.media_type.trim().to_ascii_lowercase();
+        if media_type == PDF_MEDIA_TYPE {
+            let decoded_len =
+                validate_document_payload(&media_type, &input.data).map_err(pdf_error)?;
+            total_bytes = total_bytes.saturating_add(decoded_len);
+            if total_bytes > MAX_TOTAL_ATTACHMENT_BYTES {
+                return Err(ERR_ATTACHMENTS_TOO_LARGE.to_owned());
+            }
+            let name = sanitize_document_name(input.name.as_deref());
+            attachments.push(UserAttachment::Document(DocumentAttachment {
+                media_type: PDF_MEDIA_TYPE.to_owned(),
+                data: input.data,
+                name: Some(name),
+            }));
+            continue;
+        }
         if !ALLOWED_IMAGE_TYPES.contains(&media_type.as_str()) {
-            return Err(ERR_IMAGE_TYPE.to_owned());
+            return Err(if media_type.starts_with("image/") {
+                ERR_IMAGE_TYPE
+            } else {
+                ERR_ATTACHMENT_TYPE
+            }
+            .to_owned());
+        }
+        image_count += 1;
+        if image_count > MAX_IMAGE_COUNT {
+            return Err(ERR_TOO_MANY_IMAGES.to_owned());
         }
         if input.data.trim().is_empty() {
             return Err("Image data is empty.".to_owned());
@@ -120,17 +190,37 @@ pub fn validate_attachments_owned(
         if image_mime_for_bytes(&decoded) != Some(media_type.as_str()) {
             return Err("Image data does not match its declared type.".to_owned());
         }
-        total_bytes = total_bytes.saturating_add(decoded.len());
-        if total_bytes > MAX_TOTAL_IMAGE_BYTES {
+        image_bytes = image_bytes.saturating_add(decoded.len());
+        if image_bytes > MAX_TOTAL_IMAGE_BYTES {
             return Err(ERR_TOTAL_TOO_LARGE.to_owned());
         }
-        images.push(ImageAttachment {
+        total_bytes = total_bytes.saturating_add(decoded.len());
+        if total_bytes > MAX_TOTAL_ATTACHMENT_BYTES {
+            return Err(ERR_ATTACHMENTS_TOO_LARGE.to_owned());
+        }
+        attachments.push(UserAttachment::Image(ImageAttachment {
             media_type,
             data: input.data,
             name: sanitize_display_name(input.name.as_deref()),
-        });
+        }));
     }
-    Ok(images)
+    Ok(attachments)
+}
+
+/// Opening a named pipe for reading can block before we get to the size
+/// check. Reject special files first, then verify the opened handle as well.
+fn open_attachment(path: &Path, kind: &str) -> Result<(File, u64), String> {
+    let read_error = |error| format!("Could not read the selected {kind}: {error}");
+    let not_regular = || format!("The selected {kind} is not a regular file.");
+    if !path.symlink_metadata().map_err(read_error)?.is_file() {
+        return Err(not_regular());
+    }
+    let file = File::open(path).map_err(read_error)?;
+    let metadata = file.metadata().map_err(read_error)?;
+    if !metadata.is_file() {
+        return Err(not_regular());
+    }
+    Ok((file, metadata.len()))
 }
 
 /// Read one dialog-selected image file into a validated attachment.
@@ -157,15 +247,7 @@ pub fn read_image_attachment(path: &str) -> Result<ReadImageAttachment, String> 
         return Err(ERR_IMAGE_TYPE.to_owned());
     };
 
-    let file =
-        File::open(path).map_err(|error| format!("Could not read the selected image: {error}"))?;
-    let metadata = file
-        .metadata()
-        .map_err(|error| format!("Could not read the selected image: {error}"))?;
-    if !metadata.is_file() {
-        return Err("The selected image is not a regular file.".to_owned());
-    }
-    let declared_size = metadata.len();
+    let (file, declared_size) = open_attachment(path, "image")?;
     if declared_size == 0 {
         return Err("Image file is empty.".to_owned());
     }
@@ -193,6 +275,62 @@ pub fn read_image_attachment(path: &str) -> Result<ReadImageAttachment, String> 
     let size = bytes.len() as u64;
     Ok(ReadImageAttachment {
         media_type: media_type.to_owned(),
+        name,
+        data: encode_base64(&bytes),
+        size,
+    })
+}
+
+/// Read one dialog-selected PDF file into a validated attachment (T115).
+///
+/// Only absolute paths with a `.pdf` extension are accepted; the target must
+/// be a regular file within [`MAX_PDF_BYTES`] and its bytes must carry a
+/// `%PDF-` header (`1.x` / `2.0`) within the leading 1024 bytes. This command
+/// is intentionally local-only: it is registered in the Tauri invoke handler
+/// and is not exposed by the remote HTTP server. PDF bytes are never logged.
+pub fn read_pdf_attachment(path: &str) -> Result<ReadPdfAttachment, String> {
+    if path.trim().is_empty() {
+        return Err("PDF path is required.".to_owned());
+    }
+    let path = Path::new(path);
+    if !path.is_absolute() {
+        return Err("PDF path must be absolute.".to_owned());
+    }
+    let has_pdf_extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"));
+    if !has_pdf_extension {
+        return Err(ERR_ATTACHMENT_TYPE.to_owned());
+    }
+
+    let (file, declared_size) = open_attachment(path, "PDF")?;
+    if declared_size == 0 {
+        return Err("PDF file is empty.".to_owned());
+    }
+    if declared_size > MAX_PDF_BYTES as u64 {
+        return Err(ERR_PDF_TOO_LARGE.to_owned());
+    }
+
+    // Cap the read itself (the file could grow between stat and read).
+    let mut bytes = Vec::with_capacity(declared_size as usize);
+    file.take(MAX_PDF_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("Could not read the selected PDF: {error}"))?;
+    if bytes.len() > MAX_PDF_BYTES {
+        return Err(ERR_PDF_TOO_LARGE.to_owned());
+    }
+    if bytes.is_empty() {
+        return Err("PDF file is empty.".to_owned());
+    }
+    if !opencode_core::document::is_pdf_bytes(&bytes) {
+        return Err("PDF data is not a valid PDF document.".to_owned());
+    }
+
+    let name = sanitize_document_name(path.file_name().and_then(|name| name.to_str()));
+    let size = bytes.len() as u64;
+    Ok(ReadPdfAttachment {
+        media_type: PDF_MEDIA_TYPE.to_owned(),
         name,
         data: encode_base64(&bytes),
         size,
@@ -390,6 +528,26 @@ mod tests {
         }
     }
 
+    fn image_attachments(attachments: &[UserAttachment]) -> Vec<&ImageAttachment> {
+        attachments
+            .iter()
+            .filter_map(|attachment| match attachment {
+                UserAttachment::Image(image) => Some(image),
+                UserAttachment::Document(_) => None,
+            })
+            .collect()
+    }
+
+    fn document_attachments(attachments: &[UserAttachment]) -> Vec<&DocumentAttachment> {
+        attachments
+            .iter()
+            .filter_map(|attachment| match attachment {
+                UserAttachment::Document(document) => Some(document),
+                UserAttachment::Image(_) => None,
+            })
+            .collect()
+    }
+
     #[test]
     fn base64_matches_rfc4648_vectors_and_round_trips_binary() {
         for (raw, expected) in [
@@ -484,7 +642,7 @@ mod tests {
     #[test]
     fn valid_attachments_round_trip_to_core_image_attachments() {
         let data = encode_base64(&png_bytes(16));
-        let images = validate_attachments(&[
+        let validated = validate_attachments(&[
             input("image/png", Some("red.png"), data.clone()),
             input(
                 "IMAGE/JPEG",
@@ -493,6 +651,10 @@ mod tests {
             ),
         ])
         .expect("valid attachments");
+        assert!(validated
+            .iter()
+            .all(|attachment| matches!(attachment, UserAttachment::Image(_))));
+        let images = image_attachments(&validated);
         assert_eq!(images.len(), 2);
         assert_eq!(images[0].media_type, "image/png");
         assert_eq!(images[0].data, data);
@@ -607,8 +769,9 @@ mod tests {
         let borrowed = validate_attachments(&inputs).expect("borrowed valid");
         let owned = validate_attachments_owned(inputs.clone()).expect("owned valid");
         assert_eq!(borrowed, owned);
-        assert_eq!(owned[0].data, png);
-        assert_eq!(owned[0].name.as_deref(), Some("red.png"));
+        let owned_images = image_attachments(&owned);
+        assert_eq!(owned_images[0].data, png);
+        assert_eq!(owned_images[0].name.as_deref(), Some("red.png"));
 
         // Every error path produces the same clean message.
         let bad_cases = vec![
@@ -763,5 +926,351 @@ mod tests {
             assert_eq!(read.name, name);
             assert_eq!(decode_base64(&read.data).expect("decode"), bytes);
         }
+    }
+
+    // ------------------------------------------------------------------
+    // T115 — PDF document attachments
+    // ------------------------------------------------------------------
+
+    const MINIMAL_PDF: &[u8] = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n";
+
+    fn pdf_bytes(extra: usize) -> Vec<u8> {
+        let mut bytes = MINIMAL_PDF.to_vec();
+        bytes.resize(bytes.len() + extra, b' ');
+        bytes
+    }
+
+    #[test]
+    fn pdf_attachments_validate_and_stage_alongside_images_in_order() {
+        let pdf = encode_base64(MINIMAL_PDF);
+        let validated = validate_attachments(&[
+            input("image/png", Some("red.png"), encode_base64(&png_bytes(8))),
+            input(
+                " APPLICATION/PDF ",
+                Some("../../escaped/Quarterly Report.pdf"),
+                pdf.clone(),
+            ),
+            input("application/pdf", None, pdf.clone()),
+        ])
+        .expect("valid mixed attachments");
+        assert_eq!(validated.len(), 3);
+        assert!(matches!(&validated[0], UserAttachment::Image(_)));
+        let documents = document_attachments(&validated);
+        assert_eq!(documents.len(), 2);
+        assert_eq!(documents[0].media_type, "application/pdf");
+        assert_eq!(documents[0].data, pdf);
+        // Path components are stripped from the display name.
+        assert_eq!(documents[0].name.as_deref(), Some("Quarterly Report.pdf"));
+        // Missing names fall back to document.pdf.
+        assert_eq!(documents[1].name.as_deref(), Some("document.pdf"));
+
+        // Long PDF names are capped at 120 chars; control chars are stripped.
+        let long = format!("{}.pdf", "p".repeat(400));
+        let validated = validate_attachments(&[
+            input("application/pdf", Some(&long), pdf.clone()),
+            input(
+                "application/pdf",
+                Some("bad\u{0000}\nname.pdf"),
+                pdf.clone(),
+            ),
+        ])
+        .expect("name sanitization");
+        let documents = document_attachments(&validated);
+        assert_eq!(documents[0].name.as_deref().map(str::len), Some(120));
+        assert_eq!(documents[1].name.as_deref(), Some("badname.pdf"));
+
+        // Mixed cap: 4 images + 4 PDFs = 8 attachments allowed.
+        let png = encode_base64(&png_bytes(8));
+        let mut eight = Vec::new();
+        for _ in 0..4 {
+            eight.push(input("image/png", Some("a.png"), png.clone()));
+            eight.push(input("application/pdf", Some("a.pdf"), pdf.clone()));
+        }
+        let validated = validate_attachments(&eight).expect("8 mixed attachments allowed");
+        assert_eq!(image_attachments(&validated).len(), 4);
+        assert_eq!(document_attachments(&validated).len(), 4);
+
+        // 9 attachments exceed the combined cap.
+        let mut nine = eight.clone();
+        nine.push(input("application/pdf", Some("i.pdf"), pdf.clone()));
+        assert_eq!(
+            validate_attachments(&nine).unwrap_err(),
+            ERR_TOO_MANY_ATTACHMENTS
+        );
+
+        // Five images still hit the unchanged T34 image cap.
+        let five_images = vec![input("image/png", Some("a.png"), png.clone()); 5];
+        assert_eq!(
+            validate_attachments(&five_images).unwrap_err(),
+            ERR_TOO_MANY_IMAGES
+        );
+    }
+
+    #[test]
+    fn pdf_validation_enforces_type_strict_base64_magic_and_caps() {
+        let pdf = encode_base64(MINIMAL_PDF);
+        // Only exact application/pdf is routed to the PDF validator.
+        assert_eq!(
+            validate_attachments(&[input("application/x-pdf", None, pdf.clone())]).unwrap_err(),
+            ERR_ATTACHMENT_TYPE
+        );
+        assert_eq!(
+            validate_attachments(&[input("text/plain", None, pdf.clone())]).unwrap_err(),
+            ERR_ATTACHMENT_TYPE
+        );
+        assert_eq!(
+            validate_attachments(&[input("application/pdf", None, String::new())]).unwrap_err(),
+            "PDF data is empty."
+        );
+        assert_eq!(
+            validate_attachments(&[input("application/pdf", None, "not-base64!!".to_owned())])
+                .unwrap_err(),
+            "PDF data is not valid base64."
+        );
+        // Whitespace / unpadded base64 is rejected strictly.
+        assert_eq!(
+            validate_attachments(&[input("application/pdf", None, "JVBERi0xLjQ".to_owned())])
+                .unwrap_err(),
+            "PDF data is not valid base64."
+        );
+        // Extension is irrelevant: a PNG or plain text declared as PDF is
+        // rejected by the `%PDF-` magic check.
+        assert_eq!(
+            validate_attachments(&[input(
+                "application/pdf",
+                Some("fake.pdf"),
+                encode_base64(b"this is not a PDF")
+            )])
+            .unwrap_err(),
+            "PDF data is not a valid PDF document."
+        );
+        assert_eq!(
+            validate_attachments(&[input(
+                "application/pdf",
+                Some("fake.pdf"),
+                encode_base64(&png_bytes(8))
+            )])
+            .unwrap_err(),
+            "PDF data is not a valid PDF document."
+        );
+
+        // Exactly 16 MiB is accepted; 16 MiB + 1 is rejected.
+        let exact = encode_base64(&pdf_bytes(MAX_PDF_BYTES - MINIMAL_PDF.len()));
+        let validated = validate_attachments(&[input("application/pdf", None, exact)])
+            .expect("exact PDF cap allowed");
+        assert_eq!(validated.len(), 1);
+        let over = encode_base64(&pdf_bytes(MAX_PDF_BYTES - MINIMAL_PDF.len() + 1));
+        assert_eq!(
+            validate_attachments(&[input("application/pdf", None, over)]).unwrap_err(),
+            ERR_PDF_TOO_LARGE
+        );
+        // Over-long base64 is rejected before decoding.
+        let huge = "A".repeat(MAX_PDF_BYTES.div_ceil(3) * 4 + 4);
+        assert_eq!(
+            validate_attachments(&[input("application/pdf", None, huge)]).unwrap_err(),
+            ERR_PDF_TOO_LARGE
+        );
+    }
+
+    #[test]
+    fn combined_attachment_cap_limits_images_plus_pdfs_to_twenty_mebibytes() {
+        // 8 MiB image + 12 MiB PDF = exactly 20 MiB → allowed.
+        let max_image = encode_base64(&png_bytes(MAX_IMAGE_BYTES - PNG_HEADER.len()));
+        let twelve_mib_pdf = encode_base64(&pdf_bytes(12 * 1024 * 1024 - MINIMAL_PDF.len()));
+        let at_cap = [
+            input("image/png", Some("a.png"), max_image.clone()),
+            input("application/pdf", Some("b.pdf"), twelve_mib_pdf.clone()),
+        ];
+        assert_eq!(
+            validate_attachments(&at_cap)
+                .expect("20 MiB combined allowed")
+                .len(),
+            2
+        );
+        // One extra byte of PDF pushes the combined total over 20 MiB.
+        let mut over = at_cap.to_vec();
+        let mut one_more = MINIMAL_PDF.to_vec();
+        one_more.push(b' ');
+        over.push(input(
+            "application/pdf",
+            Some("c.pdf"),
+            encode_base64(&one_more),
+        ));
+        assert_eq!(
+            validate_attachments(&over).unwrap_err(),
+            ERR_ATTACHMENTS_TOO_LARGE
+        );
+        // A 16 MiB PDF plus an 8 MiB image exceeds the combined bound even
+        // though each is individually within its per-file cap.
+        let sixteen_mib_pdf = encode_base64(&pdf_bytes(MAX_PDF_BYTES - MINIMAL_PDF.len()));
+        assert_eq!(
+            validate_attachments(&[
+                input("application/pdf", Some("big.pdf"), sixteen_mib_pdf),
+                input("image/png", Some("big.png"), max_image),
+            ])
+            .unwrap_err(),
+            ERR_ATTACHMENTS_TOO_LARGE
+        );
+        // The T34 image-only total cap (16 MiB) is unchanged: two max images
+        // fit.
+        let two_max = [
+            input(
+                "image/png",
+                Some("a.png"),
+                encode_base64(&png_bytes(MAX_IMAGE_BYTES - PNG_HEADER.len())),
+            ),
+            input(
+                "image/png",
+                Some("b.png"),
+                encode_base64(&png_bytes(MAX_IMAGE_BYTES - PNG_HEADER.len())),
+            ),
+        ];
+        assert_eq!(
+            validate_attachments(&two_max).expect("16 MiB images").len(),
+            2
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pickers_reject_symlinks_even_with_valid_target_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("other");
+        let pdf = dir.path().join("link.pdf");
+        let png = dir.path().join("link.png");
+        std::fs::write(&target, MINIMAL_PDF).unwrap();
+        std::os::unix::fs::symlink(&target, &pdf).unwrap();
+        assert_eq!(
+            read_pdf_attachment(pdf.to_str().unwrap()).unwrap_err(),
+            "The selected PDF is not a regular file."
+        );
+        std::fs::write(&target, png_bytes(8)).unwrap();
+        std::os::unix::fs::symlink(&target, &png).unwrap();
+        assert_eq!(
+            read_image_attachment(png.to_str().unwrap()).unwrap_err(),
+            "The selected image is not a regular file."
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn pdf_file_picker_rejects_special_files_before_opening_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("socket.pdf");
+        let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        assert_eq!(
+            read_pdf_attachment(path.to_str().unwrap()).unwrap_err(),
+            "The selected PDF is not a regular file."
+        );
+    }
+
+    #[test]
+    fn read_pdf_attachment_validates_extension_regular_file_size_and_magic() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let pdf_path = dir.path().join("report.pdf");
+        std::fs::write(&pdf_path, MINIMAL_PDF).expect("write pdf");
+        let read = read_pdf_attachment(pdf_path.to_str().expect("utf8 path")).expect("read pdf");
+        assert_eq!(read.media_type, "application/pdf");
+        assert_eq!(read.name, "report.pdf");
+        assert_eq!(read.size, MINIMAL_PDF.len() as u64);
+        assert_eq!(
+            decode_base64(&read.data).expect("decode returned data"),
+            MINIMAL_PDF
+        );
+
+        // Upper-case extension is accepted.
+        let upper = dir.path().join("UPPER.PDF");
+        std::fs::write(&upper, MINIMAL_PDF).expect("write upper pdf");
+        assert_eq!(
+            read_pdf_attachment(upper.to_str().expect("path"))
+                .expect("read upper")
+                .name,
+            "UPPER.PDF"
+        );
+
+        // Non-PDF extension, relative path, blank path and missing file errors.
+        let text_path = dir.path().join("notes.txt");
+        std::fs::write(&text_path, b"hello").expect("write text");
+        assert_eq!(
+            read_pdf_attachment(text_path.to_str().expect("path")).unwrap_err(),
+            ERR_ATTACHMENT_TYPE
+        );
+        assert_eq!(
+            read_pdf_attachment("relative/report.pdf").unwrap_err(),
+            "PDF path must be absolute."
+        );
+        assert_eq!(
+            read_pdf_attachment("  ").unwrap_err(),
+            "PDF path is required."
+        );
+        let missing = dir.path().join("missing.pdf");
+        assert!(read_pdf_attachment(missing.to_str().expect("path"))
+            .unwrap_err()
+            .starts_with("Could not read the selected PDF:"));
+
+        // A directory named like a PDF is not a regular file.
+        let folder = dir.path().join("folder.pdf");
+        std::fs::create_dir(&folder).expect("create dir");
+        assert_eq!(
+            read_pdf_attachment(folder.to_str().expect("path")).unwrap_err(),
+            "The selected PDF is not a regular file."
+        );
+
+        // Empty files, fake PDFs and oversized files are rejected.
+        let empty = dir.path().join("empty.pdf");
+        std::fs::write(&empty, b"").expect("write empty");
+        assert_eq!(
+            read_pdf_attachment(empty.to_str().expect("path")).unwrap_err(),
+            "PDF file is empty."
+        );
+        let fake = dir.path().join("fake.pdf");
+        std::fs::write(&fake, b"this is not a pdf").expect("write fake");
+        assert_eq!(
+            read_pdf_attachment(fake.to_str().expect("path")).unwrap_err(),
+            "PDF data is not a valid PDF document."
+        );
+        let large = dir.path().join("large.pdf");
+        let mut large_bytes = MINIMAL_PDF.to_vec();
+        large_bytes.resize(MAX_PDF_BYTES + 1, b' ');
+        std::fs::write(&large, &large_bytes).expect("write large");
+        assert_eq!(
+            read_pdf_attachment(large.to_str().expect("path")).unwrap_err(),
+            ERR_PDF_TOO_LARGE
+        );
+    }
+
+    #[test]
+    fn pdf_magic_may_follow_leading_junk_within_the_first_1024_bytes() {
+        let mut valid = vec![b' '; 500];
+        valid.extend_from_slice(MINIMAL_PDF);
+        let encoded = encode_base64(&valid);
+        let validated = validate_attachments(&[input("application/pdf", None, encoded)])
+            .expect("header within 1024 bytes accepted");
+        assert_eq!(validated.len(), 1);
+
+        // A `%PDF-` header beyond the 1024-byte window is not a PDF.
+        let mut late = vec![b' '; 1024];
+        late.extend_from_slice(MINIMAL_PDF);
+        assert_eq!(
+            validate_attachments(&[input("application/pdf", None, encode_base64(&late))])
+                .unwrap_err(),
+            "PDF data is not a valid PDF document."
+        );
+        // PDF 2.0 is accepted; a fake version suffix is not.
+        assert!(validate_attachments(&[input(
+            "application/pdf",
+            None,
+            encode_base64(b"%PDF-2.0\n%%EOF\n")
+        )])
+        .is_ok());
+        assert_eq!(
+            validate_attachments(&[input(
+                "application/pdf",
+                None,
+                encode_base64(b"%PDF-3.0\n%%EOF\n")
+            )])
+            .unwrap_err(),
+            "PDF data is not a valid PDF document."
+        );
     }
 }

@@ -1,6 +1,7 @@
-//! Multi-file unified-diff patch tool (owned by T1.B1).
+//! Multi-file unified diffs and context-based Begin Patch operations.
 //!
-//! The accepted input is a standard unified diff:
+//! Context patches use Add, Update, Delete and optional Move to headers.
+//! The other accepted input is a standard unified diff:
 //!
 //! * `---` / `+++` file headers, optionally preceded by `diff --git` / `index`
 //!   / mode preamble lines;
@@ -11,8 +12,7 @@
 //!
 //! File modification uses matching `---`/`+++` names, creation uses
 //! `--- /dev/null`, deletion uses `+++ /dev/null`, and optional `a/` / `b/`
-//! prefixes are stripped. Renames are rejected (not part of the tool
-//! contract). Malformed patch syntax is rejected with
+//! prefixes are stripped. Renames require an explicit context patch move. Malformed patch syntax is rejected with
 //! [`ToolError::InvalidArguments`]; patches whose hunks do not apply to the
 //! current file contents (or that try to create an existing file, delete a
 //! missing file, or delete only part of a file) are rejected with
@@ -27,6 +27,8 @@
 //! unified diff covering every change is returned, and LSP diagnostics are
 //! fetched and published for every touched path.
 
+mod context;
+
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -34,6 +36,7 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio::io::AsyncWriteExt;
 
 use opencode_core::path_util::normalize_path;
 use opencode_core::permission::PermissionAction;
@@ -47,6 +50,7 @@ use crate::write::{display_path, render_unified_diff, resolve_without_context, D
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ApplyPatchArgs {
+    #[serde(alias = "patchText")]
     patch: String,
 }
 
@@ -85,7 +89,28 @@ struct FilePatch {
     action: FileAction,
     /// Target path with optional `a/` / `b/` prefixes removed.
     path: String,
-    hunks: Vec<Hunk>,
+    body: Body,
+    move_to: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+enum Body {
+    Unified(Vec<Hunk>),
+    Context(Vec<context::Chunk>),
+}
+
+impl FilePatch {
+    fn paths(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.path.as_str()).chain(self.move_to.as_deref())
+    }
+
+    fn apply(&self, display: &str, original: &str) -> Result<String, ToolError> {
+        match &self.body {
+            Body::Unified(hunks) => apply_hunks(display, original, hunks),
+            Body::Context(_) if self.action == FileAction::Delete => Ok(String::new()),
+            Body::Context(chunks) => context::apply(display, original, chunks),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,13 +150,13 @@ impl Tool for ApplyPatchTool {
              file headers and `@@ -l,s +l,s @@` hunks; create a file with `--- /dev/null` and \
              delete one with `+++ /dev/null`. Optional `a/` and `b/` prefixes are stripped. Every \
              hunk is validated in memory first and either the whole patch is applied or nothing \
-             changes. Returns a unified diff of the applied changes.",
+             changes. Alternatively use *** Begin Patch / *** End Patch with *** Add File: path, *** Delete File: path or *** Update File: path, optional *** Move to: new_path immediately after Update, @@ context anchors and lines prefixed by space, - or +. Use *** End of File to anchor a final change. Include enough context for a unique match. Returns a unified diff of the applied changes.",
             json!({
                 "type": "object",
                 "properties": {
                     "patch": {
                         "type": "string",
-                        "description": "Standard unified diff text: `---`/`+++` headers and `@@ -l,s +l,s @@` hunks, optionally with `a/`/`b/` prefixes; `--- /dev/null` creates and `+++ /dev/null` deletes."
+                        "description": "Begin Patch text or standard unified diff text: `---`/`+++` headers and `@@ -l,s +l,s @@` hunks, optionally with `a/`/`b/` prefixes; `--- /dev/null` creates and `+++ /dev/null` deletes."
                     }
                 },
                 "required": ["patch"],
@@ -156,8 +181,8 @@ impl Tool for ApplyPatchTool {
             return Vec::new();
         };
         let mut paths = Vec::new();
-        for file in &files {
-            let resolved = resolve_without_context(&file.path);
+        for path in files.iter().flat_map(FilePatch::paths) {
+            let resolved = resolve_without_context(path);
             if !paths.contains(&resolved) {
                 paths.push(resolved);
             }
@@ -166,9 +191,9 @@ impl Tool for ApplyPatchTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        let args: ApplyPatchArgs = serde_json::from_value(args)
-            .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
         ctx.ensure_writable()?;
+        let args: ApplyPatchArgs = serde_json::from_value(args)
+            .map_err(|error| ToolError::InvalidArguments(format!("Invalid arguments: {error}")))?;
 
         let files = parse_patch(&args.patch)?;
 
@@ -179,9 +204,16 @@ impl Tool for ApplyPatchTool {
         let mut paths: Vec<PathBuf> = Vec::new();
         let mut io_paths: Vec<PathBuf> = Vec::new();
         let mut snapshot_paths: Vec<PathBuf> = Vec::new();
-        for file in &files {
-            let guarded = guard_workspace_path(ctx, &file.path)?;
+        let mut targets = HashMap::new();
+        for input in files.iter().flat_map(FilePatch::paths) {
+            let guarded = guard_workspace_path(ctx, input)?;
+            targets.insert(input, guarded.clone());
             if !paths.contains(&guarded.logical) {
+                if io_paths.contains(&guarded.canonical) {
+                    return Err(ToolError::InvalidInput(
+                        "two patch paths refer to the same file".into(),
+                    ));
+                }
                 snapshot_paths.push(guarded.snapshot_path());
                 paths.push(guarded.logical);
                 io_paths.push(guarded.canonical);
@@ -200,6 +232,7 @@ impl Tool for ApplyPatchTool {
         // symlink out of the workspace.
         let mut originals: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::with_capacity(paths.len());
         for (index, path) in io_paths.iter().enumerate() {
+            verify_target(ctx, &paths[index], path)?;
             let original = read_optional(path).await.map_err(|error| {
                 ToolError::Io(format!(
                     "failed to read {}: {error}",
@@ -211,8 +244,9 @@ impl Tool for ApplyPatchTool {
 
         // Validate every hunk and compute every final body in memory.
         let mut states: HashMap<PathBuf, Option<String>> = HashMap::new();
+        let mut moves = HashMap::new();
         for file in &files {
-            let guarded = guard_workspace_path(ctx, &file.path)?;
+            let guarded = targets[file.path.as_str()].clone();
             let resolved = guarded.logical;
             let io_path = guarded.canonical;
             let display = display_path(ctx, &resolved);
@@ -231,6 +265,25 @@ impl Tool for ApplyPatchTool {
                     None => None,
                 },
             };
+            if matches!(file.body, Body::Context(_)) && !states.contains_key(&io_path) {
+                if let Some(record) = ctx.file_tracker.get(&resolved) {
+                    if current
+                        .as_ref()
+                        .is_none_or(|text| blake3_hex(text.as_bytes()) != record.hash)
+                    {
+                        return Err(ToolError::StaleFile(format!(
+                            "{display} changed since last read; read it again before patching"
+                        )));
+                    }
+                }
+                if (file.move_to.is_some() || file.action == FileAction::Delete)
+                    && resolved.is_symlink()
+                {
+                    return Err(ToolError::InvalidInput(format!(
+                        "cannot move or delete a symlink: {display}"
+                    )));
+                }
+            }
             let next = match file.action {
                 FileAction::Create => {
                     if current.is_some() {
@@ -238,13 +291,13 @@ impl Tool for ApplyPatchTool {
                             "cannot create {display}: file already exists"
                         )));
                     }
-                    Some(apply_hunks(&display, "", &file.hunks)?)
+                    Some(file.apply(&display, "")?)
                 }
                 FileAction::Delete => {
                     let Some(original) = current.as_deref() else {
                         return Err(ToolError::NotFound(display));
                     };
-                    let content = apply_hunks(&display, original, &file.hunks)?;
+                    let content = file.apply(&display, original)?;
                     if !content.is_empty() {
                         return Err(ToolError::InvalidInput(format!(
                             "deletion patch for {display} does not remove the whole file"
@@ -256,10 +309,38 @@ impl Tool for ApplyPatchTool {
                     let Some(original) = current.as_deref() else {
                         return Err(ToolError::NotFound(display));
                     };
-                    Some(apply_hunks(&display, original, &file.hunks)?)
+                    Some(file.apply(&display, original)?)
                 }
             };
-            states.insert(io_path, next);
+            if let Some(destination) = &file.move_to {
+                let target = targets[destination.as_str()].canonical.clone();
+                if target == io_path
+                    || states.contains_key(&target)
+                    || originals
+                        .iter()
+                        .any(|(path, content)| path == &target && content.is_some())
+                {
+                    return Err(ToolError::InvalidInput(format!(
+                        "move destination already exists or is used in this patch: {destination}"
+                    )));
+                }
+                let permissions = tokio::fs::metadata(&io_path)
+                    .await
+                    .map_err(|error| {
+                        ToolError::Io(format!("could not read permissions for {display}: {error}"))
+                    })?
+                    .permissions();
+                #[cfg(unix)]
+                let permissions = {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::Permissions::from_mode(permissions.mode() & 0o777)
+                };
+                moves.insert(target.clone(), permissions);
+                states.insert(target, next);
+                states.insert(io_path, None);
+            } else {
+                states.insert(io_path, next);
+            }
         }
         let final_states: Vec<(PathBuf, Option<String>)> = io_paths
             .iter()
@@ -301,27 +382,75 @@ impl Tool for ApplyPatchTool {
             }
         }
 
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
         // One snapshot covering every touched path, taken before any write or delete.
         ctx.snapshots
             .snapshot(ctx.session_id, ctx.message_id, &snapshot_paths)
             .await
             .map_err(|error| ToolError::Snapshot(error.to_string()))?;
 
-        // Apply writes and deletes; on the first failure restore every touched path.
-        for (index, (path, next)) in final_states.iter().enumerate() {
+        // The snapshot or a pending permission may have taken time. Recheck
+        // all original bytes before writing, including absent move destinations.
+        for (index, (path, bytes)) in originals.iter().enumerate() {
+            verify_target(ctx, &paths[index], path)?;
+            if read_optional(path)
+                .await
+                .map_err(|e| ToolError::Io(e.to_string()))?
+                != *bytes
+            {
+                return Err(ToolError::StaleFile(format!(
+                    "{} changed while preparing patch",
+                    display_path(ctx, path)
+                )));
+            }
+        }
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        // Finish writes (including move destinations) before deleting sources.
+        let mut order: Vec<_> = (0..final_states.len()).collect();
+        order.sort_by_key(|&index| final_states[index].1.is_none());
+        let mut attempted = Vec::new();
+        for index in order {
+            let (path, next) = &final_states[index];
+            if next.as_ref().map(|s| s.as_bytes()) == originals[index].1.as_deref() {
+                continue;
+            }
             let display = display_path(ctx, path);
-            let outcome: Result<(), String> = match next {
-                Some(content) => write_file_with_parents(path, &display, content.as_bytes()).await,
-                None => tokio::fs::remove_file(path)
-                    .await
-                    .map_err(|error| format!("failed to delete {display}: {error}")),
-            };
+            let outcome: Result<(), String> = async {
+                verify_target(ctx, &paths[index], path).map_err(|e| e.to_string())?;
+                if let Some(content) = next {
+                    let create = originals[index].1.is_none();
+                    let mut file =
+                        open_target(path, &display, create, moves.contains_key(path)).await?;
+                    attempted.push(index);
+                    file.write_all(content.as_bytes())
+                        .await
+                        .map_err(|e| format!("failed to write {display}: {e}"))?;
+                    file.flush()
+                        .await
+                        .map_err(|e| format!("failed to flush {display}: {e}"))?;
+                    if let Some(permissions) = moves.get(path) {
+                        file.set_permissions(permissions.clone())
+                            .await
+                            .map_err(|e| format!("failed to set permissions for {display}: {e}"))?;
+                    }
+                } else {
+                    tokio::fs::remove_file(path)
+                        .await
+                        .map_err(|error| format!("failed to delete {display}: {error}"))?;
+                    attempted.push(index);
+                }
+                Ok(())
+            }
+            .await;
             if let Err(message) = outcome {
-                let rollback_failures = restore_originals(&originals).await;
+                let rollback_failures = restore_originals(ctx, &originals, &attempted).await;
                 let mut detail = format!(
-                    "patch application failed after writing {index} file(s): {message}; \
-                     restored {} touched path(s) from memory",
-                    originals.len()
+                    "patch application failed: {message}; restored {} touched path(s) from memory",
+                    attempted.len().saturating_sub(rollback_failures.len())
                 );
                 if !rollback_failures.is_empty() {
                     detail.push_str(&format!(
@@ -434,6 +563,9 @@ fn classify_headers(old_name: &str, new_name: &str) -> Result<(FileAction, Strin
 }
 
 fn parse_patch(patch: &str) -> Result<Vec<FilePatch>, ToolError> {
+    if patch.trim_start().starts_with("*** Begin Patch") {
+        return context::parse(patch);
+    }
     let lines: Vec<&str> = patch.split('\n').collect();
     let mut files: Vec<FilePatch> = Vec::new();
     let mut index = 0usize;
@@ -477,7 +609,8 @@ fn parse_patch(patch: &str) -> Result<Vec<FilePatch>, ToolError> {
         files.push(FilePatch {
             action,
             path,
-            hunks,
+            body: Body::Unified(hunks),
+            move_to: None,
         });
     }
     if files.is_empty() {
@@ -719,7 +852,9 @@ fn apply_hunks(display: &str, original: &str, hunks: &[Hunk]) -> Result<String, 
                 )));
             }
         }
-        let end = start + hunk.old_count;
+        let end = start
+            .checked_add(hunk.old_count)
+            .ok_or_else(|| hunk_failed(display, hunk, "range overflow"))?;
         if end > source_lines.len() {
             return Err(hunk_failed(
                 display,
@@ -766,6 +901,18 @@ fn apply_hunks(display: &str, original: &str, hunks: &[Hunk]) -> Result<String, 
     Ok(join_text_lines(&output_lines))
 }
 
+fn verify_target(ctx: &ToolContext, logical: &Path, expected: &Path) -> Result<(), ToolError> {
+    let path = logical
+        .to_str()
+        .ok_or_else(|| ToolError::InvalidInput("invalid patch path".into()))?;
+    if guard_workspace_path(ctx, path)?.canonical != expected {
+        return Err(ToolError::InvalidInput(format!(
+            "patch target changed: {path}"
+        )));
+    }
+    Ok(())
+}
+
 async fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, std::io::Error> {
     match tokio::fs::read(path).await {
         Ok(bytes) => Ok(Some(bytes)),
@@ -777,7 +924,12 @@ async fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, std::io::Error> {
     }
 }
 
-async fn write_file_with_parents(path: &Path, display: &str, bytes: &[u8]) -> Result<(), String> {
+async fn open_target(
+    path: &Path,
+    display: &str,
+    create: bool,
+    moving: bool,
+) -> Result<tokio::fs::File, String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             tokio::fs::create_dir_all(parent).await.map_err(|error| {
@@ -785,16 +937,35 @@ async fn write_file_with_parents(path: &Path, display: &str, bytes: &[u8]) -> Re
             })?;
         }
     }
-    tokio::fs::write(path, bytes)
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).truncate(!create).create_new(create);
+    // New move targets start private until the source mode is applied.
+    #[cfg(unix)]
+    if moving {
+        options.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = moving;
+    options
+        .open(path)
         .await
-        .map_err(|error| format!("failed to write {display}: {error}"))
+        .map_err(|error| format!("failed to open {display}: {error}"))
 }
 
 /// Restore every touched path to its in-memory original. Returns one message
 /// per path that could not be restored.
-async fn restore_originals(originals: &[(PathBuf, Option<Vec<u8>>)]) -> Vec<String> {
+async fn restore_originals(
+    ctx: &ToolContext,
+    originals: &[(PathBuf, Option<Vec<u8>>)],
+    attempted: &[usize],
+) -> Vec<String> {
     let mut failures = Vec::new();
-    for (path, original) in originals {
+    for &index in attempted.iter().rev() {
+        let (path, original) = &originals[index];
+        if let Err(error) = verify_target(ctx, path, path) {
+            failures.push(error.to_string());
+            continue;
+        }
         match original {
             Some(bytes) => {
                 if let Some(parent) = path.parent() {

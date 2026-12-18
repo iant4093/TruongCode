@@ -4305,6 +4305,43 @@ async fn titling_runs_once_and_later_turns_do_not_retitle() {
 }
 
 #[tokio::test]
+async fn detached_title_skips_renamed_and_deleted_sessions() {
+    // On this current-thread runtime the detached task cannot run until
+    // the test yields. Its final provider event and persistence are synchronous.
+    for manual in [Some("My title"), None] {
+        let provider = Arc::new(DelayedTitleProvider::new(Duration::ZERO));
+        let store = Arc::new(TestStore::new());
+        let id = Uuid::new_v4();
+        store.seed_session(id, "", AgentMode::Build);
+        let mut h = harness(
+            Options::new(vec![Script::ok(vec![text("answer"), done()])])
+                .with_store(store.clone())
+                .with_session_id(id)
+                .with_title_model(provider.clone(), cheap_model()),
+        );
+        h.run("title this").await.unwrap();
+        assert!(!provider.delivered());
+        if let Some(title) = manual {
+            store.seed_session(id, title, AgentMode::Build);
+        } else {
+            store.state.lock().unwrap().sessions.remove(&id);
+        }
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !provider.delivered() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("title provider finishes");
+        h.drain_events();
+        assert_eq!(store.title(id).as_deref(), manual);
+        assert_eq!(store.title_update_count(), 0);
+        assert!(session_updated(h.events()).is_empty());
+        assert!(errors(h.events()).is_empty());
+    }
+}
+
+#[tokio::test]
 async fn run_turn_returns_before_a_delayed_title_provider_completes() {
     let delay = Duration::from_millis(500);
     let delayed = Arc::new(DelayedTitleProvider::new(delay));
@@ -4484,4 +4521,1529 @@ async fn compaction_summarizer_strips_tool_result_images_to_text_markers() {
         .collect();
     assert_eq!(persisted_images.len(), 1);
     assert_eq!(persisted_images[0].data, TOOL_SHOT_PNG_B64);
+}
+
+fn overflow_error() -> ProviderError {
+    ProviderError::Http {
+        status: 400,
+        message: "prompt is too long: 204000 tokens > 200000 maximum".into(),
+        retry_after: None,
+    }
+}
+
+#[tokio::test]
+async fn auto_compaction_keeps_latest_exchange_and_replaces_prior_summaries() {
+    let mut h = harness(Options::new(vec![
+        Script::ok(vec![text("first answer"), usage(20, 1), done()]),
+        Script::ok(vec![text("second answer"), usage(165000, 1), done()]),
+        Script::ok(vec![text("summary A"), done()]),
+        Script::ok(vec![text("third answer"), usage(165000, 1), done()]),
+        Script::ok(vec![text("summary B"), done()]),
+        Script::ok(vec![text("fourth answer"), done()]),
+    ]));
+    for prompt in ["first", "second", "third", "fourth"] {
+        h.run(prompt).await.expect("turn completes");
+    }
+    let requests = h.requests();
+    assert_eq!(requests.len(), 6);
+    assert_eq!(context_compacted(h.events()).len(), 2);
+    assert!(errors(h.events()).is_empty());
+    for (summary_index, summary, kept, answer, next) in [
+        (2, "summary A", "second", "second answer", "third"),
+        (4, "summary B", "third", "third answer", "fourth"),
+    ] {
+        let summary_request = &requests[summary_index];
+        assert!(summary_request.tools.is_empty());
+        assert!(!summary_request.messages.iter().any(|m| text_of(m) == kept));
+        let resumed = &requests[summary_index + 1].messages;
+        assert_eq!(resumed.len(), 4);
+        assert!(
+            matches!(&resumed[0].parts[..], [MessagePart::Compaction {summary: seen, ..}] if seen==summary)
+        );
+        assert_eq!(text_of(&resumed[1]), kept);
+        assert_eq!(text_of(&resumed[2]), answer);
+        assert_eq!(text_of(&resumed[3]), next);
+    }
+    assert_eq!(h.messages(h.session_id).len(), 10);
+}
+
+#[tokio::test]
+async fn explicit_compaction_folds_retained_tail_without_replaying_old_summary() {
+    let mut h = harness(Options::new(vec![
+        Script::ok(vec![text("old"), done()]),
+        Script::ok(vec![text("recent"), usage(180000, 1), done()]),
+        Script::ok(vec![text("initial summary"), done()]),
+        Script::ok(vec![text("full summary"), done()]),
+        Script::ok(vec![text("done"), done()]),
+    ]));
+    h.run("old prompt").await.unwrap();
+    h.run("recent prompt").await.unwrap();
+    let summary = h.runner.compact_now().await.unwrap().unwrap();
+    assert_eq!(summary.summary, "full summary");
+    assert!(h.runner.compact_now().await.unwrap().is_none());
+    h.run("next").await.unwrap();
+    let requests = h.requests();
+    assert!(requests[3].messages.iter().any(|m| text_of(m) == "recent"));
+    assert_eq!(requests[4].messages.len(), 2);
+    assert_eq!(text_of(&requests[4].messages[1]), "next");
+}
+
+#[tokio::test]
+async fn context_overflow_retries_once_without_reexecuting_completed_tools() {
+    let probe = ProbeTool::new("probe");
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![text("old answer"), done()]),
+            Script::ok(vec![
+                call_start("only-call", "probe"),
+                call_args("only-call", "{}"),
+                usage(10, 1),
+                done(),
+            ]),
+            Script::launch_error(overflow_error()),
+            Script::ok(vec![text("summary"), done()]),
+            Script::ok(vec![text("recovered"), done()]),
+        ])
+        .with_tools(vec![probe.tool()]),
+    );
+    h.run("old question").await.unwrap();
+    let outcome = h.run("keep exact prompt").await.unwrap();
+    assert_eq!(outcome.final_text.as_deref(), Some("recovered"));
+    assert_eq!(outcome.steps, 3);
+    assert_eq!(probe.calls().len(), 1);
+    let requests = h.requests();
+    assert_eq!(requests.len(), 5);
+    assert!(requests[3].tools.is_empty());
+    assert_eq!(requests[4].messages[1..], requests[2].messages[2..]);
+    assert_eq!(requests[4].messages[3].role, Role::Tool);
+    assert_eq!(text_of(&requests[4].messages[1]), "keep exact prompt");
+    assert!(errors(h.events()).is_empty());
+    assert_eq!(context_compacted(h.events()).len(), 1);
+}
+
+#[tokio::test]
+async fn context_overflow_skips_unrelated_errors_absent_prefix_and_exhausted_budget() {
+    for (prior, steps, error) in [
+        (false, 4, overflow_error()),
+        (true, 1, overflow_error()),
+        (
+            true,
+            4,
+            ProviderError::Http {
+                status: 400,
+                message: "invalid tool schema".into(),
+                retry_after: None,
+            },
+        ),
+        (
+            true,
+            4,
+            ProviderError::Http {
+                status: 500,
+                message: "context_length_exceeded".into(),
+                retry_after: None,
+            },
+        ),
+    ] {
+        let mut scripts = Vec::new();
+        if prior {
+            scripts.push(Script::ok(vec![text("old answer"), done()]));
+        }
+        scripts.push(Script::launch_error(error.clone()));
+        let mut h = harness(Options::new(scripts).with_max_steps(steps));
+        if prior {
+            h.run("earlier").await.unwrap();
+        }
+        let failure = h.run("pending").await.unwrap_err();
+        assert!(matches!(failure, AgentError::Provider(e) if e.to_string()==error.to_string()));
+        assert_eq!(h.requests().len(), usize::from(prior) + 1);
+        assert!(context_compacted(h.events()).is_empty());
+        assert_eq!(text_of(h.messages(h.session_id).last().unwrap()), "pending");
+    }
+}
+
+#[tokio::test]
+async fn context_overflow_stops_after_one_retry_and_preserves_errors_on_summary_failure() {
+    for success in [true, false] {
+        let mut scripts = vec![
+            Script::ok(vec![text("first answer"), done()]),
+            Script::launch_error(overflow_error()),
+        ];
+        if success {
+            scripts.push(Script::ok(vec![text("shorter"), done()]));
+            scripts.push(Script::launch_error(overflow_error()));
+        } else {
+            scripts.push(Script::launch_error(ProviderError::Other(
+                "summary failed".into(),
+            )));
+        }
+        let mut h = harness(Options::new(scripts));
+        h.run("first prompt").await.unwrap();
+        let failure = h.run("exact second prompt").await.unwrap_err();
+        assert!(
+            matches!(failure,AgentError::Provider(e) if e.to_string()==overflow_error().to_string())
+        );
+        assert_eq!(h.requests().len(), if success { 4 } else { 3 });
+        assert_eq!(context_compacted(h.events()).len(), usize::from(success));
+        assert_eq!(
+            errors(h.events())
+                .iter()
+                .filter(|(_, _, fatal)| *fatal)
+                .count(),
+            1
+        );
+        assert_eq!(
+            h.messages(h.session_id)
+                .iter()
+                .filter(|m| text_of(m) == "exact second prompt")
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn auto_compaction_summarizes_oversized_recent_exchanges_in_full() {
+    let mut h = harness(Options::new(vec![
+        Script::ok(vec![text("old"), done()]),
+        Script::ok(vec![text("recent"), usage(180000, 1), done()]),
+        Script::ok(vec![text("bounded summary"), done()]),
+        Script::ok(vec![text("done"), done()]),
+    ]));
+    let large = "界".repeat(20000);
+    h.run("first prompt").await.unwrap();
+    h.run(&large).await.unwrap();
+    h.run("last prompt").await.unwrap();
+    let requests = h.requests();
+    assert!(requests[2].messages.iter().any(|m| text_of(m) == large));
+    assert_eq!(requests[3].messages.len(), 2);
+    assert_eq!(text_of(&requests[3].messages[1]), "last prompt");
+    assert_eq!(text_of(&h.messages(h.session_id)[2]), large);
+}
+
+#[tokio::test]
+async fn cancelling_overflow_recovery_never_retries_or_persists_a_summary() {
+    let stalled = Arc::new(GatedStallProvider::new());
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![text("old"), done()]),
+            Script::launch_error(overflow_error()),
+        ])
+        .with_subagent(SubagentConfig::new(stalled.clone(), cheap_model())),
+    );
+    h.run("first prompt").await.unwrap();
+    let runner = h.runner.clone();
+    let cancel = async {
+        stalled.started.notified().await;
+        runner.cancel();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(h.run("pending"), cancel)
+    })
+    .await
+    .expect("recovery must observe cancellation");
+    assert_eq!(result.unwrap().reason, TurnStopReason::Cancelled);
+    assert_eq!(h.requests().len(), 2);
+    assert_eq!(stalled.requests().len(), 1);
+    assert!(context_compacted(h.events()).is_empty());
+    assert!(errors(h.events()).is_empty());
+    assert_eq!(h.messages(h.session_id).len(), 3);
+}
+
+// The tool and the tool-less summary must both reach this rendezvous. A
+// sequential implementation will time out, independent of machine speed.
+struct CompactionRendezvous {
+    started: tokio::sync::Barrier,
+    requests: Mutex<Vec<CompletionRequest>>,
+    oversized: bool,
+}
+
+#[async_trait]
+impl Provider for CompactionRendezvous {
+    fn name(&self) -> &str {
+        "summarizer"
+    }
+    async fn stream(&self, request: CompletionRequest) -> Result<ProviderStream, ProviderError> {
+        let first = {
+            let mut requests = self.requests.lock().unwrap();
+            requests.push(request);
+            requests.len() == 1
+        };
+        if first {
+            self.started.wait().await;
+        }
+        let result = if first {
+            "prefix summary"
+        } else {
+            "full summary"
+        };
+        Ok(Box::pin(futures::stream::iter(vec![
+            Ok(text(result)),
+            Ok(done()),
+        ])))
+    }
+}
+
+#[async_trait]
+impl Tool for CompactionRendezvous {
+    fn name(&self) -> &str {
+        "slow_probe"
+    }
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition::new("slow_probe", "synchronize test", json!({"type":"object"}))
+    }
+    fn permission_action(&self) -> Option<PermissionAction> {
+        None
+    }
+    fn is_read_only(&self) -> bool {
+        true
+    }
+    async fn execute(&self, _args: Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        self.started.wait().await;
+        Ok(ToolOutput::text(if self.oversized {
+            "x".repeat(30_000)
+        } else {
+            "fresh output".to_owned()
+        }))
+    }
+}
+
+#[tokio::test]
+async fn concurrent_summary_overlaps_tool_and_commits_only_after_results() {
+    for oversized in [false, true] {
+        let gate = Arc::new(CompactionRendezvous {
+            started: tokio::sync::Barrier::new(2),
+            requests: Mutex::default(),
+            oversized,
+        });
+        let mut h = harness(
+            Options::new(vec![
+                Script::ok(vec![text("old answer"), usage(10, 1), done()]),
+                Script::ok(vec![
+                    call_start("pending", "slow_probe"),
+                    call_args("pending", "{}"),
+                    usage(170_000, 1),
+                    done(),
+                ]),
+                Script::ok(vec![text("finished"), usage(10, 1), done()]),
+            ])
+            .with_subagent(SubagentConfig::new(gate.clone(), cheap_model()))
+            .with_tools(vec![gate.clone()]),
+        );
+        h.run("old prompt").await.unwrap();
+        assert!(gate.requests.lock().unwrap().is_empty());
+        let outcome = tokio::time::timeout(Duration::from_secs(3), h.run("new prompt"))
+            .await
+            .expect("summary and tool should run concurrently")
+            .unwrap();
+        assert_eq!(outcome.reason, TurnStopReason::Completed);
+        let events = h.events();
+        let completed = event_index(events, |e| {
+            matches!(e, AgentEvent::ToolCallCompleted { .. })
+        })
+        .unwrap();
+        let compacted =
+            event_index(events, |e| matches!(e, AgentEvent::ContextCompacted { .. })).unwrap();
+        assert!(completed < compacted);
+        let requests = gate.requests.lock().unwrap();
+        assert!(!requests[0]
+            .messages
+            .iter()
+            .any(|m| text_of(m) == "new prompt"));
+        assert!(requests[0]
+            .messages
+            .iter()
+            .any(|m| text_of(m) == "old prompt"));
+        let resumed = &h.requests()[2].messages;
+        if oversized {
+            assert_eq!(
+                requests.len(),
+                2,
+                "new payload exceeded the retention budget"
+            );
+            assert_eq!(resumed.len(), 1);
+            assert!(
+                matches!(&resumed[0].parts[0], MessagePart::Compaction {summary,..} if summary=="full summary")
+            );
+        } else {
+            assert_eq!(requests.len(), 1, "only the required summary was billed");
+            assert_eq!(resumed.len(), 4);
+            assert_eq!(text_of(&resumed[1]), "new prompt");
+            assert!(
+                matches!(&resumed[3].parts[0],MessagePart::ToolResult{output,..} if output=="fresh output")
+            );
+        }
+        assert_eq!(context_compacted(events).len(), 1);
+        assert!(errors(events).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn cancelled_summary_cannot_install_a_late_checkpoint() {
+    let stalled = Arc::new(GatedStallProvider::new());
+    let probe = ProbeTool::new("probe");
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![text("earlier"), done()]),
+            Script::ok(vec![
+                call_start("probe1", "probe"),
+                call_args("probe1", "{}"),
+                usage(175000, 1),
+                done(),
+            ]),
+        ])
+        .with_tools(vec![probe.tool()])
+        .with_subagent(SubagentConfig::new(stalled.clone(), cheap_model())),
+    );
+    h.run("first").await.unwrap();
+    let runner = h.runner.clone();
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(h.run("second"), async {
+            stalled.started.notified().await;
+            runner.cancel();
+        })
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap().reason, TurnStopReason::Cancelled);
+    assert_eq!(probe.calls().len(), 1);
+    assert!(context_compacted(h.events()).is_empty());
+    assert_eq!(h.messages(h.session_id).last().unwrap().role, Role::Tool);
+}
+
+#[tokio::test]
+async fn named_subagent_follow_up_reuses_one_child_and_keeps_parent_results_concise() {
+    let cheap = Arc::new(ScriptedProvider::new(vec![
+        Script::ok(vec![text("first answer"), done()]),
+        Script::ok(vec![text("follow-up answer"), done()]),
+    ]));
+    let requester = Arc::new(RecordingRequester::new(PermissionDecision::Allow));
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![
+                call_start("one", "subagent"),
+                call_args("one", r#"{"thread":"parser","prompt":"inspect parser"}"#),
+                done(),
+            ]),
+            Script::ok(vec![
+                call_start("two", "subagent"),
+                call_args(
+                    "two",
+                    r#"{"thread":"parser","resume":true,"prompt":"what about Unicode?"}"#,
+                ),
+                done(),
+            ]),
+            Script::ok(vec![text("parent answer"), done()]),
+        ])
+        .with_subagent(SubagentConfig::new(cheap.clone(), cheap_model()))
+        .with_permission_requester(requester.clone()),
+    );
+    let outcome = h.run("research").await.unwrap();
+    assert_eq!(outcome.final_text.as_deref(), Some("parent answer"));
+    assert_eq!(h.store.created_sessions().len(), 1);
+    assert_eq!(session_created(h.events()).len(), 1);
+    let requests = cheap.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[1].messages.iter().map(text_of).collect::<Vec<_>>(),
+        ["inspect parser", "first answer", "what about Unicode?"]
+    );
+    assert_eq!(requester.requests().len(), 2);
+    let results = collect_tool_results(&h.messages(h.session_id));
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].output, "first answer");
+    assert_eq!(results[1].output, "follow-up answer");
+}
+
+#[tokio::test]
+async fn named_subagent_refuses_unknown_foreign_wrong_role_and_denied_follow_ups() {
+    let cheap = Arc::new(ScriptedProvider::new(vec![Script::ok(vec![
+        text("saved"),
+        done(),
+    ])]));
+    let h = harness(
+        Options::new(vec![])
+            .with_subagent(SubagentConfig::new(cheap.clone(), cheap_model()))
+            .with_general_subagent(SubagentConfig::new(cheap.clone(), cheap_model())),
+    );
+    let tool = h
+        .runner
+        .config()
+        .tools
+        .iter()
+        .find(|tool| tool.name() == SUBAGENT_TOOL_NAME)
+        .unwrap();
+    let ctx = direct_context(
+        h.session_id,
+        h.workspace.clone(),
+        AgentMode::Build,
+        CancellationToken::new(),
+        Arc::new(AllowAllPermissionRequester),
+    );
+    let fresh = json!({"thread":"parser","prompt":"start"});
+    let next = json!({"thread":"parser","prompt":"follow","resume":true});
+    for bad in [
+        json!({"prompt":"test","resume":true}),
+        json!({"prompt":"test","thread":"../x"}),
+        next.clone(),
+    ] {
+        assert!(tool.execute(bad, &ctx).await.is_err());
+    }
+    let first = tool.execute(fresh.clone(), &ctx).await.unwrap();
+    assert_eq!(first.metadata["resumed"], false);
+    assert!(tool.execute(fresh, &ctx).await.is_err());
+    let mut wrong = ctx.clone();
+    wrong.session_id = Uuid::new_v4();
+    assert!(tool.execute(next.clone(), &wrong).await.is_err());
+    let mut moved = ctx.clone();
+    moved.workspace_root.push("other");
+    assert!(tool.execute(next.clone(), &moved).await.is_err());
+    let mut other = next.clone();
+    other["agent"] = json!("general");
+    assert!(tool.execute(other, &ctx).await.is_err());
+    let mut denied = ctx.clone();
+    denied.permission_requester = Arc::new(RecordingRequester::new(PermissionDecision::Deny));
+    assert!(matches!(
+        tool.execute(next, &denied).await,
+        Err(ToolError::PermissionDenied { .. })
+    ));
+    assert_eq!(cheap.requests().len(), 1);
+    assert_eq!(h.store.created_sessions().len(), 1);
+}
+
+#[tokio::test]
+async fn named_subagent_never_runs_two_calls_on_one_child_or_resumes_cancelled_work() {
+    let cheap = Arc::new(GatedStallProvider::new());
+    let h = harness(
+        Options::new(vec![]).with_subagent(SubagentConfig::new(cheap.clone(), cheap_model())),
+    );
+    let tool = h
+        .runner
+        .config()
+        .tools
+        .iter()
+        .find(|tool| tool.name() == SUBAGENT_TOOL_NAME)
+        .unwrap()
+        .clone();
+    let ctx = direct_context(
+        h.session_id,
+        h.workspace.clone(),
+        AgentMode::Build,
+        CancellationToken::new(),
+        Arc::new(AllowAllPermissionRequester),
+    );
+    let first = tool.execute(json!({"thread":"active","prompt":"start"}), &ctx);
+    tokio::pin!(first);
+    tokio::select! {
+        _=cheap.started.notified()=>{},
+        result=&mut first=>panic!("unexpected early child completion: {result:?}"),
+        _=tokio::time::sleep(Duration::from_secs(5))=>panic!("child did not start"),
+    }
+    let follow = json!({"thread":"active","prompt":"resume","resume":true});
+    assert!(
+        matches!(tool.execute(follow.clone(),&ctx).await,Err(ToolError::InvalidInput(message)) if message.contains("already running"))
+    );
+    ctx.cancel.cancel();
+    assert!(matches!(first.await, Err(ToolError::Cancelled)));
+    let mut next = ctx.clone();
+    next.cancel = CancellationToken::new();
+    assert!(matches!(
+        tool.execute(follow, &next).await,
+        Err(ToolError::InvalidInput(_))
+    ));
+    assert_eq!(h.store.created_sessions().len(), 1);
+}
+
+#[tokio::test]
+async fn pdf_compaction_keeps_original_bytes_only_in_canonical_history() {
+    use opencode_core::agent::{DocumentAttachment, UserAttachment};
+    let data = opencode_core::image::encode_base64(b"%PDF-1.4\nprivate content\n%%EOF\n");
+    let cheap = Arc::new(ScriptedProvider::new(vec![Script::ok(vec![
+        text("PDF SUMMARY"),
+        done(),
+    ])]));
+    let h = harness(
+        Options::new(vec![
+            Script::ok(vec![text("first"), done()]),
+            Script::ok(vec![text("second"), done()]),
+        ])
+        .with_subagent(SubagentConfig::new(cheap.clone(), cheap_model())),
+    );
+    let attachment = UserAttachment::Document(DocumentAttachment {
+        media_type: "application/pdf".into(),
+        data: data.clone(),
+        name: Some("report.pdf".into()),
+    });
+    h.runner
+        .run_turn_with_attachments("summarize", vec![attachment])
+        .await
+        .expect("PDF turn");
+    h.runner
+        .compact_now()
+        .await
+        .expect("compaction")
+        .expect("summary");
+    h.runner.run_turn("recall").await.expect("next turn");
+
+    let summaries = cheap.requests();
+    assert_eq!(summaries.len(), 1);
+    assert!(summaries[0]
+        .messages
+        .iter()
+        .any(|msg| text_of(msg).contains("[PDF attachment: report.pdf]")));
+    let requests = h.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].messages.iter().flat_map(|msg| &msg.parts).any(
+        |part| matches!(part, MessagePart::Compaction {summary, ..} if summary == "PDF SUMMARY")
+    ));
+    for request in [&summaries[0], &requests[1]] {
+        assert!(!serde_json::to_string(&request.messages)
+            .unwrap()
+            .contains(&data));
+        assert!(!request
+            .messages
+            .iter()
+            .flat_map(|msg| &msg.parts)
+            .any(|part| matches!(part, MessagePart::Document { .. })));
+    }
+    assert!(h.messages(h.session_id)[0].parts.iter().any(
+        |part| matches!(part, MessagePart::Document { data: original, .. } if original == &data)
+    ));
+}
+
+mod background_explore {
+    use super::*;
+
+    fn call(id: &str, tool: &str, args: Value) -> Script {
+        Script::ok(vec![
+            call_start(id, tool),
+            call_args(id, &args.to_string()),
+            done(),
+        ])
+    }
+
+    fn start(thread: &str) -> Script {
+        call(
+            thread,
+            "subagent",
+            json!({"thread":thread, "prompt":"inspect", "background":true}),
+        )
+    }
+
+    fn action(id: &str, thread: &str, action: &str) -> Script {
+        call(id, "subagent", json!({"thread":thread, "action":action}))
+    }
+
+    fn answer(body: &str) -> Script {
+        Script::ok(vec![text(body), done()])
+    }
+
+    /// A child stops inside a read-only tool until its parent does independent
+    /// work. No sleeps or ordering assumptions about spawned tasks.
+    #[derive(Default)]
+    struct Gate {
+        started: Notify,
+        release: Notify,
+        children: Mutex<Vec<CancellationToken>>,
+    }
+
+    #[async_trait]
+    impl Tool for Gate {
+        fn name(&self) -> &str {
+            "gate"
+        }
+
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition::new(self.name(), "Synchronize workers", json!({"type":"object"}))
+        }
+
+        fn permission_action(&self) -> Option<PermissionAction> {
+            None
+        }
+
+        fn is_read_only(&self) -> bool {
+            true
+        }
+
+        async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+            if ctx.agent_mode == AgentMode::Explore {
+                self.children.lock().unwrap().push(ctx.cancel.clone());
+                self.started.notify_one();
+                tokio::select! {
+                    _ = self.release.notified() => {}
+                    _ = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
+                }
+            } else if args["release"] == true {
+                self.release.notify_waiters();
+            } else {
+                self.started.notified().await;
+            }
+            Ok(ToolOutput::text("synchronized"))
+        }
+    }
+
+    #[derive(Default)]
+    struct Permissions(Mutex<Vec<PermissionRequest>>);
+
+    #[async_trait]
+    impl PermissionRequester for Permissions {
+        async fn request(
+            &self,
+            request: PermissionRequest,
+        ) -> Result<PermissionDecision, PermissionError> {
+            let deny = request.target == "explore: forbidden";
+            self.0.lock().unwrap().push(request);
+            Ok(if deny {
+                PermissionDecision::Deny
+            } else {
+                PermissionDecision::Allow
+            })
+        }
+    }
+
+    async fn finish(h: &mut Harness) -> Vec<ToolResultView> {
+        let outcome = tokio::time::timeout(Duration::from_secs(5), h.run("coordinate"))
+            .await
+            .expect("workers must finish")
+            .unwrap();
+        assert_eq!(outcome.reason, TurnStopReason::Completed);
+        assert_eq!(outcome.final_text.as_deref(), Some("parent answer"));
+        collect_tool_results(&h.messages(h.session_id))
+    }
+
+    #[tokio::test]
+    async fn write_workers_obey_role_permissions_and_reuse_named_history() {
+        for role in ["general", "writer"] {
+            let write = FileWriteTool::new();
+            let child = Arc::new(ScriptedProvider::new(vec![
+                call(
+                    "change",
+                    "write",
+                    json!({"path":"work.txt","content":"worker data"}),
+                ),
+                answer("finished edits"),
+                answer("confirmed"),
+            ]));
+            let permissions = Arc::new(RecordingRequester::new(PermissionDecision::Allow));
+            let child_permissions = Arc::new(RecordingRequester::new(PermissionDecision::Allow));
+            let mut h=harness(Options::new(vec![
+                call("start","subagent",json!({"agent":role,"thread":"code","prompt":"implement","description":"Add parser","background":true,"allow_writes":true})),
+                action("collect","code","wait"),
+                call("resume","subagent",json!({"agent":role,"thread":"code","prompt":"verify","resume":true,"background":true,"allow_writes":true})),
+                call("next","subagent",json!({"action":"wait","include_shells":true})),
+                answer("parent answer")
+            ]).with_tools(vec![write.tool(),ProbeTool::new("bash_wait").tool()])
+              .with_permission_requester(permissions.clone())
+              .with_general_subagent(SubagentConfig::new(child.clone(),general_model()))
+              .with_custom_subagents(vec![CustomSubagentConfig::new("writer","Edits",child.clone(),custom_model(),"WRITER")
+                  .with_permission_requester(child_permissions.clone())
+                  .with_tools(CustomSubagentTools::Allow(vec!["write".into()]))]));
+            let results = finish(&mut h).await;
+            assert!(results.iter().all(|r| !r.is_error), "{results:?}");
+            assert_eq!(results[1].output, "finished edits");
+            assert!(results[3].output.contains("thread code\nconfirmed"));
+            assert_eq!(h.store.created_sessions().len(), 1);
+            assert_eq!(h.store.created_sessions()[0].title, "Add parser");
+            assert_eq!(write.records().len(), 1);
+            assert_eq!(
+                std::fs::read_to_string(h.workspace.join("work.txt")).unwrap(),
+                "worker data"
+            );
+            assert!(child.requests()[2]
+                .messages
+                .iter()
+                .any(|m| text_of(m) == "finished edits"));
+            assert!(child
+                .requests()
+                .iter()
+                .all(|req| tool_names(req).iter().all(|name| name != "subagent")));
+            assert!(permissions
+                .requests()
+                .iter()
+                .any(|p| p.target == format!("background write: {role}: implement")));
+            let edits = if role == "writer" {
+                child_permissions.requests()
+            } else {
+                permissions.requests()
+            };
+            assert!(edits.iter().any(|p| p.action == PermissionAction::Edit));
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_background_writes_are_refused_in_plan_and_mixed_wait_needs_bash_wait() {
+        let child = Arc::new(ScriptedProvider::new(vec![]));
+        let permissions = Arc::new(RecordingRequester::new(PermissionDecision::Allow));
+        let mut h=harness(Options::new(vec![
+            call("write","subagent",json!({"agent":"general","thread":"code","prompt":"write","background":true,"allow_writes":true})),
+            call("mix","subagent",json!({"action":"wait","include_shells":true})),
+            answer("parent answer")
+        ]).with_mode(AgentMode::Plan).with_permission_requester(permissions.clone()).with_general_subagent(SubagentConfig::new(child.clone(),general_model())));
+        let results = finish(&mut h).await;
+        assert!(results.iter().all(|r| r.is_error));
+        assert!(results[0].output.contains("plan mode"));
+        assert!(results[1].output.contains("bash_wait"));
+        assert!(permissions.requests().is_empty());
+        assert!(child.requests().is_empty());
+        assert!(h.store.created_sessions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn timed_worker_wait_keeps_its_claim_and_thread_for_the_next_call() {
+        let gate = Arc::new(Gate::default());
+        let child = Arc::new(ScriptedProvider::new(vec![
+            call("hold", "gate", json!({})),
+            answer("later"),
+        ]));
+        let mut h = harness(
+            Options::new(vec![
+                start("reader"),
+                call("ready", "gate", json!({})),
+                call(
+                    "timeout",
+                    "subagent",
+                    json!({"action":"wait","thread":"reader","timeout_ms":1}),
+                ),
+                call("release", "gate", json!({"release":true})),
+                action("collect", "reader", "wait"),
+                answer("parent answer"),
+            ])
+            .with_tools(vec![gate])
+            .with_subagent(SubagentConfig::new(child, cheap_model())),
+        );
+        let results = finish(&mut h).await;
+        assert!(results[2].output.contains("timed out"));
+        assert_eq!(results[4].output, "later");
+    }
+
+    #[tokio::test]
+    async fn steer_rechecks_permission_and_wait_claims_the_only_result() {
+        let gate = Arc::new(Gate::default());
+        let permissions = Arc::new(Permissions::default());
+        let child = Arc::new(ScriptedProvider::new(vec![
+            call("hold", "gate", json!({})),
+            answer("worker summary"),
+        ]));
+        let mut h = harness(
+            Options::new(vec![
+                start("notes"),
+                call("independent", "gate", json!({})),
+                call(
+                    "deny",
+                    "subagent",
+                    json!({"thread":"notes","action":"steer","prompt":"forbidden"}),
+                ),
+                call(
+                    "redirect",
+                    "subagent",
+                    json!({"thread":"notes","action":"steer","prompt":"focus on tests"}),
+                ),
+                call("release", "gate", json!({"release":true})),
+                action("claim", "notes", "wait"),
+                answer("parent answer"),
+            ])
+            .with_tools(vec![gate, WriteTool::new("write").tool()])
+            .with_subagent(SubagentConfig::new(child.clone(), cheap_model()))
+            .with_permission_requester(permissions.clone()),
+        );
+        let results = finish(&mut h).await;
+        assert_eq!(results.len(), 6);
+        assert!(
+            results[0].output.contains("notes")
+                && results[0].output.to_lowercase().contains("background")
+        );
+        assert!(results[2].is_error && results[2].output.contains("permission denied"));
+        assert!(
+            results
+                .iter()
+                .filter(|r| r.call_id != "deny")
+                .all(|r| !r.is_error),
+            "{results:?}"
+        );
+        assert!(results[5].output.contains("worker summary"));
+        let approvals = permissions.0.lock().unwrap();
+        assert!(approvals
+            .iter()
+            .all(|p| p.action == PermissionAction::Subagent && p.session_id == h.session_id));
+        assert_eq!(
+            approvals
+                .iter()
+                .map(|p| p.target.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "explore: inspect",
+                "explore: forbidden",
+                "explore: focus on tests"
+            ]
+        );
+        let requests = child.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(tool_names(&requests[0]), ["gate"]);
+        let prompts: Vec<_> = requests[1]
+            .messages
+            .iter()
+            .filter(|msg| msg.role == Role::User)
+            .map(text_of)
+            .collect();
+        assert_eq!(prompts, ["inspect", "focus on tests"]);
+        assert_eq!(h.requests().len(), 7);
+        assert_eq!(
+            h.messages(h.session_id)
+                .iter()
+                .filter(|m| m.role == Role::User)
+                .count(),
+            1,
+            "claimed worker summaries must not also arrive as notices"
+        );
+    }
+
+    #[tokio::test]
+    async fn unclaimed_summary_reaches_the_parent_once_before_final_answer() {
+        let child = Arc::new(ScriptedProvider::new(vec![answer("worker finding")]));
+        let mut h = harness(
+            Options::new(vec![
+                start("notes"),
+                answer("draft"),
+                answer("parent answer"),
+            ])
+            .with_max_steps(3)
+            .with_subagent(SubagentConfig::new(child, cheap_model())),
+        );
+        let results = finish(&mut h).await;
+        assert_eq!(results.len(), 1);
+        assert!(!results[0].is_error);
+        let requests = h.requests();
+        assert_eq!(requests.len(), 3);
+        let notice = requests[2].messages.last().unwrap();
+        assert_eq!(notice.role, Role::User);
+        assert!(text_of(notice).contains("notes") && text_of(notice).contains("worker finding"));
+        let stored = h.messages(h.session_id);
+        assert_eq!(
+            stored
+                .iter()
+                .filter(|msg| text_of(msg).contains("worker finding"))
+                .count(),
+            1
+        );
+        assert!(stored.iter().any(|msg| msg.id == notice.id));
+    }
+
+    #[tokio::test]
+    async fn rejects_inactive_launch_unsafe_roles_invalid_actions_and_denied_prompts() {
+        let child = Arc::new(ScriptedProvider::new(vec![]));
+        let permissions = Arc::new(Permissions::default());
+        let mut h = harness(
+            Options::new(vec![
+                call(
+                    "denied",
+                    "subagent",
+                    json!({"thread":"notes","background":true,"prompt":"forbidden"}),
+                ),
+                call(
+                    "write",
+                    "subagent",
+                    json!({"thread":"writes","agent":"general","background":true,"prompt":"write"}),
+                ),
+                call(
+                    "nameless",
+                    "subagent",
+                    json!({"background":true,"prompt":"inspect"}),
+                ),
+                action("unknown", "notes", "wait"),
+                action("empty", "notes", "steer"),
+                action("invalid", "notes", "erase"),
+                answer("parent answer"),
+            ])
+            .with_subagent(SubagentConfig::new(child.clone(), cheap_model()))
+            .with_general_subagent(SubagentConfig::new(child.clone(), cheap_model()))
+            .with_permission_requester(permissions.clone()),
+        );
+        let tool = h
+            .runner
+            .config()
+            .tools
+            .iter()
+            .find(|tool| tool.name() == SUBAGENT_TOOL_NAME)
+            .unwrap();
+        let ctx = direct_context(
+            h.session_id,
+            h.workspace.clone(),
+            AgentMode::Build,
+            CancellationToken::new(),
+            Arc::new(AllowAllPermissionRequester),
+        );
+        assert!(tool
+            .execute(
+                json!({"background":true,"thread":"orphan","prompt":"inspect"}),
+                &ctx
+            )
+            .await
+            .is_err());
+        let results = finish(&mut h).await;
+        assert_eq!(results.len(), 6);
+        assert!(results.iter().all(|r| r.is_error), "{results:?}");
+        assert!(results[0].output.contains("permission denied"));
+        assert!(permissions
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.target == "explore: forbidden"));
+        assert!(child.requests().is_empty());
+        assert!(h.store.created_sessions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_tracks_jobs_without_claiming_or_revealing_their_prompts() {
+        let gate = Arc::new(Gate::default());
+        let child = Arc::new(ScriptedProvider::new(vec![
+            call("hold", "gate", json!({})),
+            answer("private summary"),
+        ]));
+        let mut h = harness(
+            Options::new(vec![
+                start("alpha"),
+                call("ready", "gate", json!({})),
+                call("active", "subagent", json!({"action":"list"})),
+                call("release", "gate", json!({"release":true})),
+                action("result", "alpha", "wait"),
+                call("completed", "subagent", json!({"action":"list"})),
+                answer("parent answer"),
+            ])
+            .with_tools(vec![gate])
+            .with_subagent(SubagentConfig::new(child, cheap_model())),
+        );
+        let results = finish(&mut h).await;
+        assert_eq!(results[2].output, "alpha · explore · running");
+        assert_eq!(results[4].output, "private summary");
+        assert_eq!(results[5].output, "alpha · explore · resumable");
+    }
+
+    #[tokio::test]
+    async fn wait_any_returns_ready_thread_while_earlier_worker_is_blocked() {
+        let gate = Arc::new(Gate::default());
+        let child = Arc::new(ScriptedProvider::new(vec![
+            call("hold", "gate", json!({})),
+            answer("ready summary"),
+            answer("later summary"),
+        ]));
+        let mut h = harness(
+            Options::new(vec![
+                start("alpha"),
+                call("ready", "gate", json!({})),
+                start("beta"),
+                call("first", "subagent", json!({"action":"wait"})),
+                call("release", "gate", json!({"release":true})),
+                call("second", "subagent", json!({"action":"wait"})),
+                call("empty", "subagent", json!({"action":"wait"})),
+                answer("parent answer"),
+            ])
+            .with_tools(vec![gate])
+            .with_subagent(SubagentConfig::new(child, cheap_model())),
+        );
+        let results = finish(&mut h).await;
+        assert_eq!(results[3].output, "Explore thread beta\nready summary");
+        assert_eq!(results[5].output, "Explore thread alpha\nlater summary");
+        assert!(results[6].is_error);
+        assert!(results[..6].iter().all(|r| !r.is_error));
+    }
+
+    #[tokio::test]
+    async fn four_pending_workers_are_bounded_and_cancellation_is_scoped() {
+        let gate = Arc::new(Gate::default());
+        let mut parent_scripts = Vec::new();
+        let mut child_scripts = Vec::new();
+        for name in ["alpha", "beta", "gamma", "delta"] {
+            parent_scripts.push(start(name));
+            parent_scripts.push(call(&format!("ready-{name}"), "gate", json!({})));
+            child_scripts.push(call(&format!("hold-{name}"), "gate", json!({})));
+        }
+        parent_scripts.extend([
+            start("fifth"),
+            action("stop", "alpha", "cancel"),
+            call("release", "gate", json!({"release":true})),
+            action("second", "beta", "wait"),
+            action("third", "gamma", "wait"),
+            action("fourth", "delta", "wait"),
+            answer("parent answer"),
+        ]);
+        child_scripts.extend((0..3).map(|_| answer("sibling summary")));
+        let child = Arc::new(ScriptedProvider::new(child_scripts));
+        let mut h = harness(
+            Options::new(parent_scripts)
+                .with_tools(vec![gate.clone()])
+                .with_subagent(SubagentConfig::new(child.clone(), cheap_model())),
+        );
+        let results = finish(&mut h).await;
+        assert_eq!(results.len(), 14);
+        assert!(results[8].is_error, "{results:?}");
+        assert!(
+            results
+                .iter()
+                .filter(|r| r.call_id != "fifth")
+                .all(|r| !r.is_error),
+            "{results:?}"
+        );
+        assert_eq!(results[9].call_id, "stop");
+        assert!(results[9].output.to_lowercase().contains("cancel"));
+        assert!(results[11..]
+            .iter()
+            .all(|r| r.output.contains("sibling summary")));
+        assert_eq!(h.store.created_sessions().len(), 4);
+        assert_eq!(child.requests().len(), 7);
+        let tokens = gate.children.lock().unwrap();
+        assert_eq!(tokens.len(), 4);
+        assert!(tokens[0].is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn parent_step_limit_closes_pending_children_without_extra_requests() {
+        let gate = Arc::new(Gate::default());
+        let child = Arc::new(ScriptedProvider::new(vec![call("hold", "gate", json!({}))]));
+        let mut h = harness(
+            Options::new(vec![start("notes"), call("independent", "gate", json!({}))])
+                .with_tools(vec![gate.clone()])
+                .with_subagent(SubagentConfig::new(child, cheap_model()))
+                .with_max_steps(2),
+        );
+        let outcome = tokio::time::timeout(Duration::from_secs(5), h.run("coordinate"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome.reason, TurnStopReason::MaxSteps);
+        assert_eq!(h.requests().len(), 2);
+        let token = gate.children.lock().unwrap()[0].clone();
+        tokio::time::timeout(Duration::from_secs(5), token.cancelled())
+            .await
+            .expect("orphaned worker after parent exit");
+    }
+
+    async fn wait_for_claim(gate: &Gate, events: &mut broadcast::Receiver<AgentEvent>) {
+        gate.started.notified().await;
+        while !matches!(events.recv().await.unwrap(),
+            AgentEvent::ToolCallStarted { call_id, .. } if call_id == "claim"
+        ) {}
+    }
+
+    #[tokio::test]
+    async fn parent_input_interrupts_wait_without_losing_the_job_or_leaking_control() {
+        let gate = Arc::new(Gate::default());
+        let child = Arc::new(ScriptedProvider::new(vec![
+            call("hold", "gate", json!({})),
+            answer("worker summary"),
+        ]));
+        let mut h = harness(
+            Options::new(vec![
+                start("notes"),
+                action("claim", "notes", "wait"),
+                call("release", "gate", json!({"release":true})),
+                action("retry", "notes", "wait"),
+                action("duplicate", "notes", "wait"),
+                answer("parent answer"),
+            ])
+            .with_tools(vec![gate.clone()])
+            .with_subagent(SubagentConfig::new(child, cheap_model())),
+        );
+        let mut events = h.receiver.resubscribe();
+        let runner = h.runner.clone();
+        let mut foreign = direct_context(
+            Uuid::new_v4(),
+            h.workspace.clone(),
+            AgentMode::Build,
+            CancellationToken::new(),
+            Arc::new(AllowAllPermissionRequester),
+        );
+        let parent = h.session_id;
+        let (results, ()) = tokio::join!(finish(&mut h), async {
+            wait_for_claim(&gate, &mut events).await;
+            let tool = runner
+                .config()
+                .tools
+                .iter()
+                .find(|tool| tool.name() == SUBAGENT_TOOL_NAME)
+                .unwrap();
+            let cancel = json!({"thread":"notes", "action":"cancel"});
+            assert!(tool.execute(cancel.clone(), &foreign).await.is_err());
+            foreign.session_id = parent;
+            foreign.workspace_root.push("elsewhere");
+            assert!(tool.execute(cancel, &foreign).await.is_err());
+            runner.steer("continue the investigation").unwrap();
+        });
+        assert_eq!(results.len(), 5);
+        assert!(!results[1].is_error && results[1].output.contains("interrupted"));
+        assert!(!results[3].is_error && results[3].output.contains("worker summary"));
+        assert!(results[4].is_error);
+        let requests = h.requests();
+        assert_eq!(
+            text_of(requests[2].messages.last().unwrap()),
+            "continue the investigation"
+        );
+        assert_eq!(requests.len(), 6);
+    }
+
+    #[tokio::test]
+    async fn parent_stop_interrupts_a_pending_wait_and_its_worker() {
+        let gate = Arc::new(Gate::default());
+        let child = Arc::new(ScriptedProvider::new(vec![call("hold", "gate", json!({}))]));
+        let mut h = harness(
+            Options::new(vec![start("notes"), action("claim", "notes", "wait")])
+                .with_tools(vec![gate.clone()])
+                .with_subagent(SubagentConfig::new(child, cheap_model())),
+        );
+        let runner = h.runner.clone();
+        let mut events = h.receiver.resubscribe();
+        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(h.run("coordinate"), async {
+                wait_for_claim(&gate, &mut events).await;
+                runner.cancel();
+                let token = gate.children.lock().unwrap()[0].clone();
+                token.cancelled().await;
+            })
+        })
+        .await
+        .expect("cancellation should stop both parent and child");
+        assert_eq!(outcome.unwrap().reason, TurnStopReason::Cancelled);
+        assert_eq!(h.store.created_sessions().len(), 1);
+        assert_eq!(h.requests().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn media_recovery_keeps_current_uploads_and_original_tool_images_without_replaying_tools() {
+    use opencode_core::agent::{DocumentAttachment, UserAttachment};
+    let pdf = opencode_core::image::encode_base64(b"%PDF-1.7\nold content");
+    let reject = ProviderError::Http {
+        status: 413,
+        message: "request entity too large".into(),
+        retry_after: None,
+    };
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![text("initial"), done()]),
+            Script::launch_error(reject),
+            Script::ok(vec![
+                call_start("one", "probe"),
+                call_args("one", "{}"),
+                done(),
+            ]),
+            Script::ok(vec![text("complete"), done()]),
+        ])
+        .with_tools(vec![ProbeTool::new("probe").tool()]),
+    );
+    h.runner
+        .run_turn_with_attachments(
+            "old",
+            vec![
+                UserAttachment::Document(DocumentAttachment {
+                    media_type: "application/pdf".into(),
+                    data: pdf.clone(),
+                    name: None,
+                }),
+                UserAttachment::Image(ImageAttachment {
+                    media_type: "image/png".into(),
+                    data: TOOL_SHOT_PNG_B64.into(),
+                    name: None,
+                }),
+            ],
+        )
+        .await
+        .unwrap();
+    let old_call = Message::new(
+        h.session_id,
+        Role::Assistant,
+        vec![MessagePart::ToolCall {
+            call_id: "shot".into(),
+            name: "screenshot".into(),
+            arguments: json!({}),
+        }],
+        1,
+    );
+    let old_result = Message::new(
+        h.session_id,
+        Role::Tool,
+        vec![MessagePart::tool_result_with_images(
+            "shot",
+            "screenshot",
+            "existing explanation",
+            false,
+            false,
+            vec![ToolResultImage::new("image/png", TOOL_SHOT_PNG_B64, None)],
+        )],
+        2,
+    );
+    h.store.save_message(&old_call).unwrap();
+    h.store.save_message(&old_result).unwrap();
+    let outcome = h
+        .run_with_images(
+            "current",
+            vec![ImageAttachment {
+                media_type: "image/png".into(),
+                data: TOOL_SHOT_PNG_B64.into(),
+                name: Some("new.png".into()),
+            }],
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.steps, 3);
+    let requests = h.requests();
+    assert_eq!(requests.len(), 4);
+    assert!(requests[1].messages[0]
+        .parts
+        .iter()
+        .any(|p| matches!(p, MessagePart::Document { .. })));
+    for request in &requests[2..] {
+        assert!(text_of(&request.messages[0]).contains("Earlier PDF"));
+        assert!(text_of(&request.messages[0]).contains("Earlier image"));
+        assert!(
+            matches!(&request.messages[3].parts[0],MessagePart::ToolResult{call_id,output,images,..} if call_id=="shot" && output.contains("existing explanation") && images.is_empty())
+        );
+        assert!(request.messages[4]
+            .parts
+            .iter()
+            .any(|p| matches!(p,MessagePart::Image{name:Some(n),..} if n=="new.png")));
+    }
+    let saved = h.messages(h.session_id);
+    assert_eq!(saved[3], old_result);
+    assert!(saved[0]
+        .parts
+        .iter()
+        .any(|p| matches!(p,MessagePart::Document{data,..} if data==&pdf)));
+    assert_eq!(
+        collect_tool_results(&saved)
+            .iter()
+            .filter(|r| r.call_id == "one")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn media_recovery_skips_current_only_requests_and_never_loops() {
+    let failure = || {
+        Script::launch_error(ProviderError::Http {
+            status: 400,
+            message: "Too many images".into(),
+            retry_after: None,
+        })
+    };
+    let image = || ImageAttachment {
+        media_type: "image/png".into(),
+        data: TOOL_SHOT_PNG_B64.into(),
+        name: None,
+    };
+    let mut current = harness(Options::new(vec![failure()]));
+    assert!(current
+        .run_with_images("first", vec![image()])
+        .await
+        .is_err());
+    assert_eq!(current.requests().len(), 1);
+    for max in [1, 4] {
+        let mut h = harness(
+            Options::new(vec![
+                Script::ok(vec![text("previous"), done()]),
+                failure(),
+                failure(),
+            ])
+            .with_max_steps(max),
+        );
+        h.run_with_images("old", vec![image()]).await.unwrap();
+        assert!(h.run("follow up").await.is_err());
+        assert_eq!(h.requests().len(), if max == 1 { 2 } else { 3 });
+    }
+}
+
+#[tokio::test]
+async fn interrupted_prior_tool_batch_is_paired_on_wire_without_redoing_or_rewriting_it() {
+    let probe = ProbeTool::new("probe");
+    let mut h = harness(
+        Options::new(vec![Script::ok(vec![text("verified"), done()])])
+            .with_tools(vec![probe.tool()]),
+    );
+    let seed = vec![
+        Message::text(h.session_id, Role::User, "do these", 1),
+        Message::new(
+            h.session_id,
+            Role::Assistant,
+            vec![
+                MessagePart::tool_call("one", "probe", json!({"n":1})),
+                MessagePart::tool_call("two", "probe", json!({"n":2})),
+            ],
+            2,
+        ),
+        Message::new(
+            h.session_id,
+            Role::Tool,
+            vec![MessagePart::tool_result(
+                "one", "probe", "original", false, false,
+            )],
+            3,
+        ),
+        Message::text(h.session_id, Role::User, "another", 4),
+        Message::new(
+            h.session_id,
+            Role::Assistant,
+            vec![MessagePart::tool_call("one", "probe", json!({"n":3}))],
+            5,
+        ),
+    ];
+    for row in &seed {
+        h.store.save_message(row).unwrap();
+    }
+    h.run("check state").await.unwrap();
+    let req = h.requests();
+    let results = collect_tool_results(&req[0].messages);
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0].output, "original");
+    assert_eq!(results[1].call_id, "two");
+    assert_eq!(results[2].call_id, "one");
+    assert!(results[1..]
+        .iter()
+        .all(|part| part.is_error && part.output.contains("status unknown")));
+    assert!(probe.calls().is_empty());
+    let canonical = h.messages(h.session_id);
+    assert_eq!(&canonical[..seed.len()], &seed);
+    assert_eq!(canonical.len(), seed.len() + 2);
+}
+
+#[tokio::test]
+async fn identical_failures_stop_reprompting_until_the_request_or_turn_changes() {
+    let denied = Arc::new(RecordingRequester::new(PermissionDecision::Deny));
+    let write = FileWriteTool::new();
+    let attempt = |id: &str, path: &str| {
+        Script::ok(vec![
+            call_start(id, "write"),
+            call_args(id, &json!({"path":path,"content":"x"}).to_string()),
+            done(),
+        ])
+    };
+    let mut h = harness(
+        Options::new(vec![
+            attempt("a", "blocked"),
+            attempt("b", "blocked"),
+            attempt("c", "blocked"),
+            attempt("d", "blocked"),
+            attempt("e", "different"),
+            Script::ok(vec![text("ask"), done()]),
+            attempt("f", "different"),
+            Script::ok(vec![text("done"), done()]),
+        ])
+        .with_tools(vec![write.tool()])
+        .with_permission_requester(denied.clone()),
+    );
+    h.run("attempt").await.unwrap();
+    let results = collect_tool_results(&h.messages(h.session_id));
+    assert_eq!(results.len(), 5);
+    assert!(results.iter().all(|r| r.is_error));
+    assert!(results[3].output.contains("three consecutive"));
+    assert_eq!(denied.requests().len(), 4);
+    h.run("again").await.unwrap();
+    assert_eq!(denied.requests().len(), 5);
+    assert!(write.records().is_empty());
+}
+
+#[tokio::test]
+async fn delegated_shell_cleanup_is_owned_by_the_child_even_if_the_parent_future_drops() {
+    use opencode_core::background_shells::{
+        BackgroundShells, ShellCompletion, ShellEntry, ShellStatus,
+    };
+    struct StartJob(Arc<Notify>);
+    #[async_trait]
+    impl Tool for StartJob {
+        fn name(&self) -> &str {
+            "launch"
+        }
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition::new(self.name(), "test job", json!({"type":"object"}))
+        }
+        fn permission_action(&self) -> Option<PermissionAction> {
+            None
+        }
+        fn is_read_only(&self) -> bool {
+            false
+        }
+        async fn execute(&self, _: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+            let entry = Arc::new(ShellEntry::new(
+                ctx.session_id,
+                &ctx.workspace_root,
+                "test-child-shell",
+                None,
+            ));
+            BackgroundShells::global().register(entry.clone()).unwrap();
+            let mut kill = entry.subscribe_kill();
+            tokio::spawn(async move {
+                kill.changed().await.unwrap();
+                entry.finish(ShellCompletion {
+                    status: ShellStatus::Killed,
+                    exit_code: None,
+                    signal: None,
+                    completed_at: opencode_core::now_millis(),
+                });
+            });
+            self.0.notify_one();
+            ctx.cancel.cancelled().await;
+            Err(ToolError::Cancelled)
+        }
+    }
+    let ready = Arc::new(Notify::new());
+    let child = Arc::new(ScriptedProvider::new(vec![Script::ok(vec![
+        call_start("shell", "launch"),
+        call_args("shell", "{}"),
+        done(),
+    ])]));
+    let h = harness(
+        Options::new(vec![Script::ok(vec![
+            call_start("worker", "subagent"),
+            call_args("worker", r#"{"prompt":"start","agent":"general"}"#),
+            done(),
+        ])])
+        .with_tools(vec![Arc::new(StartJob(ready.clone()))])
+        .with_general_subagent(SubagentConfig::new(child, general_model())),
+    );
+    let mut turn = Box::pin(h.runner.run_turn("delegate"));
+    tokio::select! {
+        _=ready.notified()=>{},
+        result=&mut turn=>panic!("unexpected finish: {result:?}"),
+        _=tokio::time::sleep(Duration::from_secs(5))=>panic!("child did not launch"),
+    }
+    let id = h.store.created_sessions()[0].id;
+    assert_eq!(BackgroundShells::global().len(id), 1);
+    drop(turn);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !BackgroundShells::global().is_empty(id) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("abandoned worker cleanup");
+}
+
+#[tokio::test]
+async fn switching_to_plan_cancels_inflight_background_writers() {
+    let stalled = Arc::new(GatedStallProvider::new());
+    let write = FileWriteTool::new();
+    let mut h=harness(Options::new(vec![
+        Script::ok(vec![call_start("worker","subagent"),call_args("worker",r#"{"thread":"change","prompt":"edit","agent":"general","background":true,"allow_writes":true}"#),done()]),
+        Script::ok(vec![call_start("collect","subagent"),call_args("collect",r#"{"action":"wait","thread":"change"}"#),done()]),
+        Script::ok(vec![text("now read-only"),done()])
+    ]).with_tools(vec![write.tool()]).with_general_subagent(SubagentConfig::new(stalled.clone(),general_model())));
+    let runner = h.runner.clone();
+    let (outcome, _) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(h.run("delegate"), async {
+            stalled.started.notified().await;
+            runner.set_mode(AgentMode::Plan);
+        })
+    })
+    .await
+    .expect("a mode switch stops the writer immediately");
+    assert_eq!(
+        outcome.unwrap().final_text.as_deref(),
+        Some("now read-only")
+    );
+    assert!(write.records().is_empty());
+    let results = collect_tool_results(&h.messages(h.session_id));
+    assert_eq!(results.len(), 2);
+    assert!(results[1].is_error && results[1].output.to_ascii_lowercase().contains("cancel"));
+    assert!(!tool_names(h.requests().last().unwrap())
+        .iter()
+        .any(|tool| tool == "write"));
 }

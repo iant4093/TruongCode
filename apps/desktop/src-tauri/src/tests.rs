@@ -197,6 +197,38 @@ fn openai_text_turn(text: &str) -> Vec<String> {
     ]
 }
 
+/// Use the same cmd.exe entrypoint as real Windows turns. UTF-16 avoids
+/// cmd.exe reinterpreting PowerShell quotes and redirections in the fixtures.
+#[cfg(windows)]
+pub(crate) fn test_powershell(script: &str) -> String {
+    let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    format!(
+        "powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand {}",
+        opencode_core::image::encode_base64(&utf16)
+    )
+}
+
+/// Native delay with optional output. Keep the exact LF in the shell log on
+/// both platforms so completion, notification and persistence assertions agree.
+fn delayed_shell(ms: u64, marker: Option<&str>) -> String {
+    #[cfg(windows)]
+    {
+        let mut script = format!("Start-Sleep -Milliseconds {ms}");
+        if let Some(marker) = marker {
+            script.push_str(&format!("; [Console]::Write('{marker}'+[char]10)"));
+        }
+        test_powershell(&script)
+    }
+    #[cfg(not(windows))]
+    {
+        let mut script = format!("sleep {}.{:03}", ms / 1000, ms % 1000);
+        if let Some(marker) = marker {
+            script.push_str(&format!("; printf '{marker}\\n'"));
+        }
+        script
+    }
+}
+
 /// One assistant tool-use turn calling the built-in `bash` tool (T19 shell
 /// pattern-rule live-apply test).
 fn bash_tool_turn(command: &str) -> Vec<String> {
@@ -3517,6 +3549,23 @@ async fn export_session_json_is_pretty_deterministic_and_round_trips_messages() 
         .expect("append assistant message");
     drop(repository);
 
+    let summary = runtime
+        .export_sanitized_session_json(&id.to_string())
+        .await
+        .expect("summary");
+    assert_eq!(
+        serde_json::from_str::<Value>(&summary).expect("summary JSON"),
+        json!({
+            "sanitized": true,
+            "format": "sanitized_session_summary_v1",
+            "mode": created.session.mode,
+            "message_count": 2,
+            "messages": [
+                {"role": "user", "parts": [{"type": "text"}]},
+                {"role": "assistant", "parts": [{"type": "text"}, {"type": "tool_call"}]}
+            ]
+        })
+    );
     let first = runtime.export_session_json(None).await.expect("export #1");
     let second = runtime.export_session_json(None).await.expect("export #2");
     assert_eq!(first, second, "export is deterministic (no exported_at)");
@@ -4699,6 +4748,31 @@ async fn export_session_json_can_target_a_workspace_session_and_rejects_foreign_
         )
         .expect("foreign session");
     drop(repository);
+    for invalid in [
+        foreign.id.to_string(),
+        Uuid::new_v4().to_string(),
+        "private input".to_owned(),
+    ] {
+        let error = runtime
+            .export_sanitized_session_json(&invalid)
+            .await
+            .expect_err("unavailable");
+        assert_eq!(error, "Choose a session in the current workspace.");
+    }
+    let summary = runtime
+        .export_sanitized_session_json(&first.session.id.to_string())
+        .await
+        .expect("inactive summary");
+    assert!(!summary.contains("First thread"));
+    assert_eq!(
+        runtime
+            .bootstrap()
+            .await
+            .expect("unchanged active session")
+            .session
+            .map(|s| s.id),
+        Some(second.session.id)
+    );
     let rejected = runtime
         .export_session_json(Some(&foreign.id.to_string()))
         .await
@@ -5126,6 +5200,123 @@ async fn set_reasoning_effort_persists_globally_and_reaches_runner_requests() {
 // ---------------------------------------------------------------------------
 // Session actions: fork, delete, workspace-relative path (T6.2)
 // ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn desktop_full_fork_refreshes_the_source_and_remaps_its_working_directory() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    let original = runtime.new_session().await.unwrap().session.id;
+    let repo = opencode_storage::repository::SqliteRepository::open(
+        opencode_tui::runtime::database_path(&fixture.paths),
+    )
+    .unwrap();
+    // Another client made changes after the desktop cached its session row.
+    let source = repo
+        .update_session_title(original, "Renamed elsewhere")
+        .unwrap();
+    let key = source.workspace_path.as_str();
+    std::fs::create_dir(fixture.workspace.join("frontend")).unwrap();
+    let user = Message::text(original, Role::User, "Change directory", 1);
+    let answer = Message::new(
+        original,
+        Role::Assistant,
+        vec![MessagePart::tool_call(
+            "change",
+            "cd",
+            json!({"path": "frontend"}),
+        )],
+        2,
+    );
+    repo.append_message(&user).unwrap();
+    repo.append_message(&answer).unwrap();
+    assert!(repo
+        .set_session_directory(original, answer.id, key, "frontend")
+        .unwrap());
+    repo.set_session_agent(original, Some("removed-agent"))
+        .unwrap();
+    let before = repo.get_session(original).unwrap();
+
+    let fork = runtime.fork_session(None).await.unwrap();
+    let session = fork.session.unwrap();
+    assert_eq!(session.title, "Renamed elsewhere (fork)");
+    assert_eq!(session.parent_id, None);
+    assert_eq!(fork.agent, "build");
+    assert_eq!(repo.get_session_agent(session.id).unwrap(), None);
+    assert_eq!(
+        repo.get_session_agent(original).unwrap().as_deref(),
+        Some("removed-agent")
+    );
+    let mut copied = repo.load_messages(session.id).unwrap();
+    assert_eq!(copied.len(), 2);
+    assert_ne!(copied[1].id, answer.id);
+    assert_eq!(
+        repo.session_directory(session.id, key).unwrap().as_deref(),
+        Some("frontend")
+    );
+    // Rewriting the copied assistant must revoke only its own directory.
+    copied[1].parts = vec![MessagePart::text("edited")];
+    repo.save_message(&copied[1]).unwrap();
+    assert_eq!(repo.session_directory(session.id, key).unwrap(), None);
+    assert_eq!(
+        repo.session_directory(original, key).unwrap().as_deref(),
+        Some("frontend")
+    );
+    assert_eq!(repo.get_session(original).unwrap(), before);
+    assert_eq!(repo.load_messages(original).unwrap(), [user, answer]);
+
+    // A stale display must not copy a chat another client already moved.
+    repo.move_session_to_workspace(session.id, "elsewhere")
+        .unwrap();
+    let rows = repo.list_sessions().unwrap();
+    let error = runtime.fork_session(None).await.unwrap_err();
+    assert!(
+        error.contains("belongs to a different workspace"),
+        "{error}"
+    );
+    assert_eq!(repo.list_sessions().unwrap(), rows);
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn desktop_explicit_child_copy_preserves_mode_and_leaves_the_child_attached() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    let original = runtime.new_session().await.unwrap().session.id;
+    let repo = opencode_storage::repository::SqliteRepository::open(
+        opencode_tui::runtime::database_path(&fixture.paths),
+    )
+    .unwrap();
+    let source = repo.get_session(original).unwrap().unwrap();
+    let child = repo
+        .create_session(
+            &opencode_storage::repository::NewSession::new(&source.workspace_path, TEST_MODEL)
+                .with_parent_id(original)
+                .with_title("Read only")
+                .with_mode(AgentMode::Plan),
+        )
+        .unwrap();
+    let message = Message::text(child.id, Role::User, "Inspect this", 1);
+    repo.append_message(&message).unwrap();
+    let before = repo.get_session(child.id).unwrap();
+    let fork = runtime
+        .fork_session(Some(&child.id.to_string()))
+        .await
+        .unwrap();
+    let copy = fork.session.unwrap();
+    assert_ne!(copy.id, child.id);
+    assert_eq!(copy.parent_id, None);
+    assert_eq!(fork.mode, AgentMode::Plan);
+    assert_eq!(copy.title, "Read only (fork)");
+    assert_eq!(fork.messages.len(), 1);
+    assert_ne!(fork.messages[0].id, message.id);
+    assert_eq!(repo.get_session(child.id).unwrap(), before);
+    assert_eq!(repo.load_messages(child.id).unwrap(), [message]);
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fork_session_copies_history_with_fresh_message_ids_and_leaves_the_source_untouched() {
@@ -8194,7 +8385,8 @@ async fn review_changes_reviews_git_sources_and_guards_them() {
         .paths
         .data_dir
         .join(opencode_tui::runtime::DB_FILENAME);
-    let other_canonical = std::fs::canonicalize(&other).expect("canonical other workspace");
+    let other_canonical =
+        opencode_tui::runtime::canonicalize_workspace(&other).expect("canonical other workspace");
     let other_key = opencode_core::normalize_path(&other_canonical);
     let other_session = opencode_storage::repository::SqliteRepository::open(&db_path)
         .expect("open repository")
@@ -11176,6 +11368,19 @@ async fn rename_and_export_ipc_commands_are_registered_with_the_documented_wire_
     let still = invoke_ipc(&webview, "bootstrap", json!({})).expect("bootstrap after rejects");
     assert_eq!(still["session"]["title"], "Renamed over IPC");
 
+    let summary = invoke_ipc(
+        &webview,
+        "export_sanitized_session_json",
+        json!({"sessionId": session_id}),
+    )
+    .expect("summary IPC");
+    let summary = summary.as_str().expect("JSON string");
+    assert!(!summary.contains("Renamed over IPC"));
+    assert!(!summary.contains(&session_id));
+    assert!(serde_json::from_str::<Value>(summary).expect("summary JSON")["sanitized"] == true);
+    invoke_ipc(&webview, "export_sanitized_session_json", json!({}))
+        .expect_err("summary requires explicit session");
+
     // `export_session_json` returns a pretty JSON *string* with the exact shape.
     let exported = invoke_ipc(&webview, "export_session_json", json!({})).expect("export over IPC");
     let json_text = exported
@@ -11764,7 +11969,10 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
     let overview = invoke_ipc(&webview, "get_settings_overview", json!({}))
         .expect("get_settings_overview IPC ok");
     let object = overview.as_object().expect("overview object");
-    assert_eq!(object.len(), 14, "exact overview keys: {object:?}");
+    assert_eq!(object.len(), 17, "exact overview keys: {object:?}");
+    assert_eq!(overview["websearch_provider"], "auto");
+    assert!(overview["tavily_key_set"].is_boolean());
+    assert!(overview["exa_key_set"].is_boolean());
     assert!(object.contains_key("config_path"));
     assert_eq!(object.get("auto_resume"), Some(&json!(true)));
     assert!(object.contains_key("title_model"));
@@ -11940,6 +12148,37 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
             "IPC overview leaked `{secret}`: {raw_overview}"
         );
     }
+
+    let original = std::fs::read(&fixture.paths.global_config).unwrap();
+    let invalid = invoke_ipc(
+        &webview,
+        "set_websearch_provider",
+        json!({"provider":"bogus"}),
+    )
+    .unwrap_err();
+    assert!(invalid.to_string().contains("unknown web search provider"));
+    let empty = invoke_ipc(
+        &webview,
+        "test_websearch",
+        json!({"query":"  ","provider":"auto"}),
+    )
+    .unwrap_err();
+    assert!(empty.to_string().contains("Enter a search query"));
+    assert_eq!(
+        std::fs::read(&fixture.paths.global_config).unwrap(),
+        original
+    );
+    let changed = invoke_ipc(
+        &webview,
+        "set_websearch_provider",
+        json!({"provider":"exa"}),
+    )
+    .unwrap();
+    assert_eq!(changed["websearch_provider"], "exa");
+    assert_eq!(changed["permissions"], overview["permissions"]);
+    let saved = invoke_ipc(&webview, "get_settings_overview", json!({})).unwrap();
+    assert_eq!(saved["websearch_provider"], "exa");
+    assert_eq!(saved["mcp_servers"], overview["mcp_servers"]);
 
     // `set_permission` takes `{ action, effect }`, persists globally, applies live
     // and resolves with the refreshed overview.
@@ -17795,7 +18034,7 @@ async fn worktrees_runtime_lists_creates_opens_and_removes_real_git_worktrees() 
     assert!(listed.worktrees[0].is_current);
     assert_eq!(listed.worktrees[0].branch.as_deref(), Some("main"));
     assert_eq!(listed.branches, vec!["main".to_owned()]);
-    let canonical_data_dir = std::fs::canonicalize(&fixture.paths.data_dir)
+    let canonical_data_dir = opencode_tui::runtime::canonicalize_workspace(&fixture.paths.data_dir)
         .unwrap_or_else(|_| fixture.paths.data_dir.clone());
     assert!(listed
         .worktrees_dir
@@ -18134,6 +18373,20 @@ async fn worktree_startup_settings_and_create_run_through_ipc() {
         .is_some_and(|path| path.ends_with("/opencode.toml")));
 
     // Save a real startup script that records the env paths it received.
+    #[cfg(windows)]
+    let script = test_powershell(
+        r#"
+$ErrorActionPreference = 'Stop'
+'ipc-start'
+$path = $env:TRUONGCODE_WORKTREE_PATH
+[IO.File]::WriteAllText("$path/ipc-env.txt", $path.Replace('\', '/'))
+[IO.File]::WriteAllText("$path/ipc-base.txt", $env:TRUONGCODE_WORKTREE_BASE.Replace('\', '/'))
+[IO.File]::WriteAllText("$path/ipc-open-env.txt", $env:OPENCODE_WORKTREE_PATH.Replace('\', '/'))
+"#,
+    );
+    #[cfg(windows)]
+    let script = script.as_str();
+    #[cfg(not(windows))]
     let script = "echo ipc-start\nprintf '%s' \"$TRUONGCODE_WORKTREE_PATH\" > \"$TRUONGCODE_WORKTREE_PATH/ipc-env.txt\"\nprintf '%s' \"$TRUONGCODE_WORKTREE_BASE\" > \"$TRUONGCODE_WORKTREE_PATH/ipc-base.txt\"\nprintf '%s' \"$OPENCODE_WORKTREE_PATH\" > \"$TRUONGCODE_WORKTREE_PATH/ipc-open-env.txt\"";
     let saved = invoke_ipc(&webview, "set_worktree_startup", json!({"script": script}))
         .expect("set_worktree_startup IPC ok");
@@ -18232,6 +18485,9 @@ async fn worktree_startup_settings_and_create_run_through_ipc() {
 
     // A failing startup script is a normal result: exit code + stderr tail, and
     // the worktree stays created and opens through the existing flow.
+    #[cfg(windows)]
+    let failing_script = "echo ipc-boom 1>&2 & exit /b 3";
+    #[cfg(not(windows))]
     let failing_script = "echo ipc-boom >&2\nexit 3";
     invoke_ipc(
         &webview,
@@ -18636,6 +18892,60 @@ fn test_message(session_id: Uuid, role: Role, parts: Vec<MessagePart>, created_a
         parts,
         created_at,
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn desktop_prefix_fork_inherits_only_the_selected_directory_and_available_agent() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    write_custom_agent(
+        &fixture,
+        "coach",
+        "---\ndescription: Coach\nmode: primary\ntools: read\n---\nCoach prompt\n",
+    );
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    let id = runtime.new_session().await.unwrap().session.id;
+    let db = opencode_storage::repository::SqliteRepository::open(
+        opencode_tui::runtime::database_path(&fixture.paths),
+    )
+    .unwrap();
+    let key = db.get_session(id).unwrap().unwrap().workspace_path;
+    db.set_session_agent(id, Some("coach")).unwrap();
+    let mut requests = Vec::new();
+    for dir in ["first", "second"] {
+        std::fs::create_dir(fixture.workspace.join(dir)).unwrap();
+        let request = Message::text(id, Role::User, dir, 1);
+        let answer = Message::text(id, Role::Assistant, "Done", 2);
+        db.append_message(&request).unwrap();
+        db.append_message(&answer).unwrap();
+        assert!(db.set_session_directory(id, answer.id, &key, dir).unwrap());
+        requests.push(request.id);
+    }
+    let before = db.get_session(id).unwrap();
+    for (stored, selected) in [("coach", Some("coach")), ("retired", None)] {
+        db.set_session_agent(id, Some(stored)).unwrap();
+        let result = runtime
+            .fork_session_from_message(&id.to_string(), &requests[0].to_string())
+            .await
+            .unwrap();
+        let fork = result.session.unwrap().id;
+        assert_eq!(result.messages.len(), 2);
+        assert_ne!(result.messages[0].id, requests[0]);
+        assert_eq!(result.agent, selected.unwrap_or("build"));
+        assert_eq!(db.get_session_agent(fork).unwrap().as_deref(), selected);
+        assert_eq!(
+            db.session_directory(fork, &key).unwrap().as_deref(),
+            Some("first")
+        );
+        assert_eq!(
+            db.session_directory(id, &key).unwrap().as_deref(),
+            Some("second")
+        );
+        assert_eq!(db.get_session_agent(id).unwrap().as_deref(), Some(stored));
+        assert_eq!(db.get_session(id).unwrap(), before);
+    }
+    runtime.shutdown().await;
+    provider.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -21095,7 +21405,7 @@ async fn wait_for_ipc_idle(webview: &WebviewWindow<MockRuntime>) -> Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn viewing_another_session_while_busy_keeps_the_turn_running_and_finishes_in_background() {
     let provider = MockProvider::start(vec![
-        ScriptedTurn::new(bash_tool_turn("sleep 0.7")),
+        ScriptedTurn::new(bash_tool_turn(&delayed_shell(700, None))),
         ScriptedTurn::new(text_turn("A final answer")),
         ScriptedTurn::new(text_turn("B follow-up answer")),
     ])
@@ -21272,7 +21582,7 @@ async fn viewing_another_session_while_busy_keeps_the_turn_running_and_finishes_
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn returning_to_the_running_session_mid_turn_keeps_busy_and_allows_steer() {
     let provider = MockProvider::start(vec![
-        ScriptedTurn::new(bash_tool_turn("sleep 0.7")),
+        ScriptedTurn::new(bash_tool_turn(&delayed_shell(700, None))),
         ScriptedTurn::new(text_turn("A answer after steer")),
     ])
     .await;
@@ -21393,9 +21703,9 @@ async fn returning_to_the_running_session_mid_turn_keeps_busy_and_allows_steer()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_while_viewing_the_running_session_cancels_then_the_next_prompt_runs() {
     let provider = MockProvider::start(vec![
-        ScriptedTurn::new(bash_tool_turn("sleep 2")),
+        ScriptedTurn::new(bash_tool_turn(&delayed_shell(2000, None))),
         ScriptedTurn::new(text_turn("after stop")),
-        ScriptedTurn::new(bash_tool_turn("sleep 2")),
+        ScriptedTurn::new(bash_tool_turn(&delayed_shell(2000, None))),
         ScriptedTurn::new(text_turn("B after hidden cancel")),
     ])
     .await;
@@ -21551,7 +21861,7 @@ async fn another_model_session_is_viewable_while_busy_and_usable_after_hidden_fi
     // T70: while A sleeps in bash, a concurrent send in B takes the second
     // scripted turn, so the script order is A-bash, B-answer, A-answer, A-again.
     let provider = MockProvider::start(vec![
-        ScriptedTurn::new(bash_tool_turn("sleep 1.2")),
+        ScriptedTurn::new(bash_tool_turn(&delayed_shell(1200, None))),
         ScriptedTurn::new(text_turn("B cheap-model answer")),
         ScriptedTurn::new(text_turn("A model-one answer")),
         ScriptedTurn::new(text_turn("A resumed on test model")),
@@ -21780,7 +22090,7 @@ async fn another_model_session_is_viewable_while_busy_and_usable_after_hidden_fi
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cross_workspace_viewing_while_busy_keeps_the_turn_running_and_returns() {
     let provider = MockProvider::start(vec![
-        ScriptedTurn::new(bash_tool_turn("sleep 1.8")),
+        ScriptedTurn::new(bash_tool_turn(&delayed_shell(1800, None))),
         ScriptedTurn::new(text_turn("A finished across workspaces")),
         ScriptedTurn::new(text_turn("New workspace-two thread answer")),
     ])
@@ -22475,7 +22785,7 @@ async fn background_session_viewing_round_trips_through_mock_tauri_ipc() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn new_session_while_running_creates_and_displays_without_cancelling() {
     let provider = MockProvider::start(vec![
-        ScriptedTurn::new(bash_tool_turn("sleep 0.9")),
+        ScriptedTurn::new(bash_tool_turn(&delayed_shell(900, None))),
         ScriptedTurn::new(text_turn("A final answer")),
         ScriptedTurn::new(text_turn("N follow-up answer")),
     ])
@@ -22600,7 +22910,7 @@ async fn new_session_while_running_creates_and_displays_without_cancelling() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cross_workspace_permission_and_question_stay_answerable_while_viewing_another_workspace() {
     let provider = MockProvider::start(vec![
-        ScriptedTurn::new(bash_tool_turn("sleep 0.6")),
+        ScriptedTurn::new(bash_tool_turn(&delayed_shell(600, None))),
         ScriptedTurn::new(write_tool_turn("cross-perm.txt", "cross ok\n")),
         ScriptedTurn::new(question_tool_turn("toolu_q_cross", &two_question_args())),
         ScriptedTurn::new(text_turn("Cross-workspace permission and question done")),
@@ -22764,7 +23074,7 @@ async fn cross_workspace_permission_and_question_stay_answerable_while_viewing_a
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancel_turn_while_viewing_another_workspace_stops_the_background_turn() {
     let provider = MockProvider::start(vec![
-        ScriptedTurn::new(bash_tool_turn("sleep 2")),
+        ScriptedTurn::new(bash_tool_turn(&delayed_shell(2000, None))),
         ScriptedTurn::new(text_turn("C after hidden cancel")),
     ])
     .await;
@@ -23589,7 +23899,7 @@ async fn stop_displayed_turn_leaves_concurrent_turn_running() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn steer_targets_only_the_displayed_turn_while_another_turn_runs() {
     let provider = MockProvider::start(vec![
-        ScriptedTurn::new(bash_tool_turn("sleep 0.7")),
+        ScriptedTurn::new(bash_tool_turn(&delayed_shell(700, None))),
         ScriptedTurn::new(text_turn("B unaffected answer")),
         ScriptedTurn::new(text_turn("A steered answer")),
     ])
@@ -24662,7 +24972,7 @@ async fn custom_primary_agent_steps_and_temperature_limit_the_main_turn() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn set_agent_is_idle_only_validates_ids_and_leaves_state_unchanged_on_refusal() {
     let provider = MockProvider::start(vec![
-        ScriptedTurn::new(bash_tool_turn("sleep 1.2")),
+        ScriptedTurn::new(bash_tool_turn(&delayed_shell(1200, None))),
         ScriptedTurn::new(text_turn("DONE_AFTER_BUSY")),
     ])
     .await;
@@ -25137,7 +25447,7 @@ async fn custom_primary_agent_ipc_commands_round_trip_with_the_documented_wire_s
 
     // `set_agent` is idle-only: refused while a turn runs (the turn stays alive).
     let slow = MockProvider::start(vec![
-        ScriptedTurn::new(bash_tool_turn("sleep 1.2")),
+        ScriptedTurn::new(bash_tool_turn(&delayed_shell(1200, None))),
         ScriptedTurn::new(text_turn("IPC_BUSY_DONE")),
     ])
     .await;
@@ -25522,7 +25832,7 @@ async fn begin_new_thread_is_ephemeral_and_first_send_creates_session_with_pendi
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn begin_new_thread_while_running_keeps_turn_and_creates_on_next_send() {
     let provider = MockProvider::start(vec![
-        ScriptedTurn::new(bash_tool_turn("sleep 0.9")),
+        ScriptedTurn::new(bash_tool_turn(&delayed_shell(900, None))),
         ScriptedTurn::new(text_turn("A final answer")),
         ScriptedTurn::new(text_turn("N follow-up answer")),
     ])
@@ -28705,7 +29015,7 @@ async fn wait_until_test_process_dead(pid: u32) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn background_shell_survives_turn_end_and_runtime_shutdown_kills_it() {
     let provider = MockProvider::start(vec![
-        ScriptedTurn::new(bash_background_tool_turn("sleep 30")),
+        ScriptedTurn::new(bash_background_tool_turn(&delayed_shell(30000, None))),
         ScriptedTurn::new(text_turn("started the background shell")),
     ])
     .await;
@@ -28766,9 +29076,7 @@ async fn background_shell_survives_turn_end_and_runtime_shutdown_kills_it() {
     assert!(shell_id.starts_with("sh_"), "shell id: {shell_id}");
 
     // The shell survives the end of the turn: it is still registered and alive.
-    let workspace = fixture
-        .workspace
-        .canonicalize()
+    let workspace = opencode_tui::runtime::canonicalize_workspace(&fixture.workspace)
         .expect("canonicalize fixture workspace");
     let entry = opencode_core::background_shells::BackgroundShells::global()
         .find(accepted.session_id, &workspace, &shell_id)
@@ -28830,9 +29138,10 @@ fn background_shell_from_events(events: &[AgentEvent], session_id: Uuid) -> (Str
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn background_notice_is_delivered_on_the_next_desktop_turn() {
     let provider = MockProvider::start(vec![
-        ScriptedTurn::new(bash_background_tool_turn(
-            "sleep 1.5; printf 'BG_NOTICE_MARKER\\n'",
-        )),
+        ScriptedTurn::new(bash_background_tool_turn(&delayed_shell(
+            1500,
+            Some("BG_NOTICE_MARKER"),
+        ))),
         ScriptedTurn::new(text_turn("started the background shell")),
         ScriptedTurn::new(text_turn("the shell finished and printed BG_NOTICE_MARKER")),
     ])
@@ -28865,11 +29174,9 @@ async fn background_notice_is_delivered_on_the_next_desktop_turn() {
         ),
         "turn 1 is bash-background + final answer: {finished:?}"
     );
-    let workspace = fixture
-        .workspace
-        .canonicalize()
+    let workspace = opencode_tui::runtime::canonicalize_workspace(&fixture.workspace)
         .expect("canonicalize fixture workspace");
-    let (shell_id, pid) = background_shell_from_events(&sink.events(), accepted.session_id);
+    let (shell_id, _) = background_shell_from_events(&sink.events(), accepted.session_id);
     let entry = opencode_core::background_shells::BackgroundShells::global()
         .find(accepted.session_id, &workspace, &shell_id)
         .expect("shell registered after turn 1");
@@ -28964,8 +29271,6 @@ async fn background_notice_is_delivered_on_the_next_desktop_turn() {
         0,
         "the pending notice was claimed exactly once"
     );
-    #[cfg(unix)]
-    let _ = pid;
     runtime.shutdown().await;
     provider.shutdown().await;
 }
@@ -28973,7 +29278,7 @@ async fn background_notice_is_delivered_on_the_next_desktop_turn() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deleting_a_session_kills_its_background_shells() {
     let provider = MockProvider::start(vec![
-        ScriptedTurn::new(bash_background_tool_turn("sleep 30")),
+        ScriptedTurn::new(bash_background_tool_turn(&delayed_shell(30000, None))),
         ScriptedTurn::new(text_turn("started the background shell")),
     ])
     .await;
@@ -28993,9 +29298,7 @@ async fn deleting_a_session_kills_its_background_shells() {
         }
     ));
     wait_until_idle(&runtime, EVENT_TIMEOUT).await;
-    let workspace = fixture
-        .workspace
-        .canonicalize()
+    let workspace = opencode_tui::runtime::canonicalize_workspace(&fixture.workspace)
         .expect("canonicalize fixture workspace");
     let (shell_id, pid) = background_shell_from_events(&sink.events(), accepted.session_id);
     assert!(opencode_core::background_shells::BackgroundShells::global()
@@ -29197,9 +29500,7 @@ impl T90SnapshotManager for T90StubSnapshots {
 }
 
 fn t90_inline_tool_context(fixture: &WorkspaceFixture, session_id: Uuid) -> T90ToolContext {
-    let workspace = fixture
-        .workspace
-        .canonicalize()
+    let workspace = opencode_tui::runtime::canonicalize_workspace(&fixture.workspace)
         .expect("canonicalize fixture workspace");
     T90ToolContext {
         session_id,
@@ -29220,9 +29521,10 @@ fn t90_inline_tool_context(fixture: &WorkspaceFixture, session_id: Uuid) -> T90T
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn background_shell_completion_auto_resumes_idle_session_with_notice_and_full_log() {
     let provider = MockProvider::start(vec![
-        ScriptedTurn::new(bash_background_tool_turn(
-            "sleep 0.6; printf 'AUTO_DONE\\n'",
-        )),
+        ScriptedTurn::new(bash_background_tool_turn(&delayed_shell(
+            600,
+            Some("AUTO_DONE"),
+        ))),
         ScriptedTurn::new(text_turn("started the background shell")),
         ScriptedTurn::new(text_turn("the background shell printed AUTO_DONE")),
     ])
@@ -29406,9 +29708,7 @@ async fn background_shell_completion_auto_resumes_idle_session_with_notice_and_f
             & 0o777;
         assert_eq!(mode, 0o600, "full log is owner-only");
     }
-    let workspace = fixture
-        .workspace
-        .canonicalize()
+    let workspace = opencode_tui::runtime::canonicalize_workspace(&fixture.workspace)
         .expect("canonical workspace");
     let entry = BackgroundShells::global()
         .find(accepted.session_id, &workspace, &shell_id)
@@ -29425,9 +29725,10 @@ async fn background_shell_completion_auto_resumes_idle_session_with_notice_and_f
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hidden_session_auto_resume_runs_without_switching_display_and_finishes_hidden() {
     let provider = MockProvider::start(vec![
-        ScriptedTurn::new(bash_background_tool_turn(
-            "sleep 0.6; printf 'HIDDEN_AUTO_DONE\\n'",
-        )),
+        ScriptedTurn::new(bash_background_tool_turn(&delayed_shell(
+            600,
+            Some("HIDDEN_AUTO_DONE"),
+        ))),
         ScriptedTurn::new(text_turn("A started the shell")),
         // Hold the auto turn open so the test can observe it running hidden.
         ScriptedTurn::delayed(
@@ -29563,14 +29864,20 @@ async fn hidden_session_auto_resume_runs_without_switching_display_and_finishes_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn multiple_shells_finishing_together_auto_resume_once_with_all_notices_oldest_first() {
+    #[cfg(windows)]
+    let (first, second) = (
+        &test_powershell("while (-not (Test-Path -LiteralPath 't90_gate.txt')) { Start-Sleep -Milliseconds 10 }; [Console]::Write('BATCH_ONE'+[char]10)"),
+        &test_powershell("Start-Sleep -Milliseconds 1200; [IO.File]::WriteAllText('t90_gate.txt',''); Start-Sleep -Milliseconds 50; [Console]::Write('BATCH_TWO'+[char]10)"),
+    );
+    #[cfg(not(windows))]
+    let (first, second) = (
+        "while [ ! -f t90_gate.txt ]; do sleep 0.01; done; printf 'BATCH_ONE\\n'",
+        "sleep 1.2; touch t90_gate.txt; sleep 0.05; printf 'BATCH_TWO\\n'",
+    );
     let provider = MockProvider::start(vec![
-        ScriptedTurn::new(bash_background_tool_turn(
-            "while [ ! -f t90_gate.txt ]; do sleep 0.01; done; printf 'BATCH_ONE\\n'",
-        )),
+        ScriptedTurn::new(bash_background_tool_turn(first)),
         ScriptedTurn::new(text_turn("started the awaiting shell")),
-        ScriptedTurn::new(bash_background_tool_turn(
-            "sleep 1.2; touch t90_gate.txt; sleep 0.05; printf 'BATCH_TWO\\n'",
-        )),
+        ScriptedTurn::new(bash_background_tool_turn(second)),
         ScriptedTurn::new(text_turn("started the gate shell")),
         ScriptedTurn::new(text_turn("both shells finished: BATCH_ONE and BATCH_TWO")),
     ])
@@ -29714,20 +30021,19 @@ async fn multiple_shells_finishing_together_auto_resume_once_with_all_notices_ol
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn inline_bash_wait_and_bash_kill_claim_suppress_auto_resume() {
     let provider = MockProvider::start(vec![
-        ScriptedTurn::new(bash_background_tool_turn(
-            "sleep 0.4; printf 'WAIT_INLINE_DONE\\n'",
-        )),
+        ScriptedTurn::new(bash_background_tool_turn(&delayed_shell(
+            400,
+            Some("WAIT_INLINE_DONE"),
+        ))),
         ScriptedTurn::new(text_turn("started the wait shell")),
-        ScriptedTurn::new(bash_background_tool_turn("sleep 30")),
+        ScriptedTurn::new(bash_background_tool_turn(&delayed_shell(30000, None))),
         ScriptedTurn::new(text_turn("started the kill shell")),
     ])
     .await;
     let fixture = WorkspaceFixture::new(&provider.base_url);
     allow_shell_permissions(&fixture);
     let (runtime, sink) = start_runtime(&fixture).await;
-    let workspace = fixture
-        .workspace
-        .canonicalize()
+    let workspace = opencode_tui::runtime::canonicalize_workspace(&fixture.workspace)
         .expect("canonical workspace");
 
     // 1. Inline `bash_wait` from idle: it waits for exit and claims the notice.
@@ -29849,9 +30155,10 @@ async fn inline_bash_wait_and_bash_kill_claim_suppress_auto_resume() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn user_prompt_racing_the_auto_resume_delivers_the_notice_in_that_turn_only() {
     let provider = MockProvider::start(vec![
-        ScriptedTurn::new(bash_background_tool_turn(
-            "sleep 0.7; printf 'RACE_DONE\\n'",
-        )),
+        ScriptedTurn::new(bash_background_tool_turn(&delayed_shell(
+            700,
+            Some("RACE_DONE"),
+        ))),
         ScriptedTurn::new(text_turn("started the race shell")),
         ScriptedTurn::new(text_turn("the user turn saw RACE_DONE")),
     ])
@@ -29927,7 +30234,10 @@ async fn user_prompt_racing_the_auto_resume_delivers_the_notice_in_that_turn_onl
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn auto_resume_at_the_concurrency_cap_leaves_notices_pending_for_the_next_user_turn() {
     let mut scripts = vec![
-        ScriptedTurn::new(bash_background_tool_turn("sleep 1.4; printf 'CAP_DONE\\n'")),
+        ScriptedTurn::new(bash_background_tool_turn(&delayed_shell(
+            1400,
+            Some("CAP_DONE"),
+        ))),
         ScriptedTurn::new(text_turn("started the cap shell")),
     ];
     // Four slow turns that hold all MAX_CONCURRENT_TURNS (4) slots when the
@@ -30065,9 +30375,10 @@ async fn auto_resume_at_the_concurrency_cap_leaves_notices_pending_for_the_next_
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_before_shell_exit_does_not_auto_resume() {
     let provider = MockProvider::start(vec![
-        ScriptedTurn::new(bash_background_tool_turn(
-            "sleep 0.5; printf 'SHUTDOWN_DONE\\n'",
-        )),
+        ScriptedTurn::new(bash_background_tool_turn(&delayed_shell(
+            500,
+            Some("SHUTDOWN_DONE"),
+        ))),
         ScriptedTurn::new(text_turn("started the shutdown shell")),
     ])
     .await;
@@ -30107,9 +30418,10 @@ async fn shutdown_before_shell_exit_does_not_auto_resume() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deleting_the_session_before_the_shell_exits_does_not_auto_resume_and_removes_logs() {
     let provider = MockProvider::start(vec![
-        ScriptedTurn::new(bash_background_tool_turn(
-            "sleep 0.5; printf 'DELETE_DONE\\n'",
-        )),
+        ScriptedTurn::new(bash_background_tool_turn(&delayed_shell(
+            500,
+            Some("DELETE_DONE"),
+        ))),
         ScriptedTurn::new(text_turn("started the delete shell")),
     ])
     .await;
@@ -30165,9 +30477,10 @@ async fn deleting_the_session_before_the_shell_exits_does_not_auto_resume_and_re
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn switching_workspace_before_the_shell_exits_does_not_auto_resume_and_removes_logs() {
     let provider = MockProvider::start(vec![
-        ScriptedTurn::new(bash_background_tool_turn(
-            "sleep 0.6; printf 'WS_SWITCH_DONE\\n'",
-        )),
+        ScriptedTurn::new(bash_background_tool_turn(&delayed_shell(
+            600,
+            Some("WS_SWITCH_DONE"),
+        ))),
         ScriptedTurn::new(text_turn("started the workspace shell")),
     ])
     .await;
@@ -30221,10 +30534,16 @@ async fn switching_workspace_before_the_shell_exits_does_not_auto_resume_and_rem
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn auto_resume_toggle_persists_applies_immediately_and_is_honored_after_restart() {
     let provider = MockProvider::start(vec![
-        ScriptedTurn::new(bash_background_tool_turn("sleep 0.5; printf 'OFF_DONE\\n'")),
+        ScriptedTurn::new(bash_background_tool_turn(&delayed_shell(
+            500,
+            Some("OFF_DONE"),
+        ))),
         ScriptedTurn::new(text_turn("started the disabled-mode shell")),
         ScriptedTurn::new(text_turn("user turn saw OFF_DONE")),
-        ScriptedTurn::new(bash_background_tool_turn("sleep 0.5; printf 'ON_DONE\\n'")),
+        ScriptedTurn::new(bash_background_tool_turn(&delayed_shell(
+            500,
+            Some("ON_DONE"),
+        ))),
         ScriptedTurn::new(text_turn("started the enabled-mode shell")),
         ScriptedTurn::new(text_turn("auto turn saw ON_DONE")),
     ])
@@ -31673,7 +31992,8 @@ async fn custom_subagent_applies_its_own_permission_map_not_the_parents() {
 /// Canonical normalized workspace key, matching `Runtime::workspace_key`.
 fn workspace_key(path: &Path) -> String {
     opencode_core::normalize_path(
-        &std::fs::canonicalize(path).expect("canonicalize test workspace directory"),
+        &opencode_tui::runtime::canonicalize_workspace(path)
+            .expect("canonicalize test workspace directory"),
     )
 }
 
@@ -31757,6 +32077,44 @@ fn session_row_title(fixture: &WorkspaceFixture, session_id: Uuid) -> Option<Str
         .get_session(session_id)
         .expect("read session row")
         .map(|session| session.title)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn move_catalog_and_watcher_use_the_runtime_key_for_native_canonical_paths() {
+    let fixture = WorkspaceFixture::new("http://127.0.0.1:9");
+    let other = fixture.add_workspace("another project");
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    let session = runtime.new_session().await.expect("new session").session;
+    let other_key = workspace_key(&other);
+    create_history_session(&fixture, &other_key, "Known project");
+
+    // Windows canonicalize returns a verbatim path. The UI and session store
+    // need the same normalized key even when the OS supplied that spelling.
+    let native = std::fs::canonicalize(&other).expect("native folder path");
+    let watcher = crate::workspace_watch::workspace_watch_key(&native).expect("watch key");
+    let targets = runtime
+        .move_session_targets(&session.id.to_string())
+        .await
+        .expect("catalog");
+    assert_eq!(watcher, other_key);
+    assert!(targets
+        .groups
+        .iter()
+        .flat_map(|group| &group.locations)
+        .any(|target| target.path == watcher && !target.is_active));
+    let moved = runtime
+        .move_session(
+            &session.id.to_string(),
+            native.to_str().expect("native path"),
+        )
+        .await
+        .expect("move to canonical folder");
+    assert_eq!(moved.workspace_path, watcher);
+    assert_eq!(
+        session_row_workspace(&fixture, session.id).as_deref(),
+        Some(watcher.as_str())
+    );
+    runtime.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -33253,6 +33611,19 @@ async fn t91_command_plan_is_read_only_invalid_overrides_never_send_and_save_val
         snapshot.session.as_ref().map(|session| session.mode),
         Some(AgentMode::Build)
     );
+    let repository = opencode_storage::repository::SqliteRepository::open(
+        opencode_tui::runtime::database_path(&fixture.paths),
+    )
+    .unwrap();
+    assert_eq!(
+        repository
+            .get_session(created.session.id)
+            .unwrap()
+            .unwrap()
+            .mode,
+        AgentMode::Build,
+        "a one-shot Plan override must not leave persisted mode blocking later workers"
+    );
     let results = t85_tool_results(&snapshot);
     assert_eq!(results.len(), 1, "one tool result: {results:?}");
     assert!(results[0].1, "write is denied in Plan mode: {results:?}");
@@ -33443,6 +33814,163 @@ async fn t91_command_plan_is_read_only_invalid_overrides_never_send_and_save_val
         );
     }
 
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_transcript_allows_inspection_but_blocks_primary_and_queued_prompts() {
+    let provider = MockProvider::start(vec![ScriptedTurn::new(text_turn("parent response"))]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    let parent = runtime.new_session().await.unwrap().session.id;
+    let child = create_history_child(
+        &fixture,
+        &workspace_key(&fixture.workspace),
+        "Review worker",
+        parent,
+    );
+    let repo =
+        opencode_storage::repository::SqliteRepository::open(import_file_path(&fixture)).unwrap();
+    repo.set_session_agent(child, Some("worker-only")).unwrap();
+    repo.append_message(&opencode_core::Message::text(
+        child,
+        Role::Assistant,
+        "worker transcript content",
+        opencode_core::now_millis(),
+    ))
+    .unwrap();
+    let before = repo.get_session(child).unwrap();
+    let id = child.to_string();
+    let command = Some(t91_overrides(Some("build"), None, true));
+    for result in [
+        runtime.send_prompt_to_session(&id, "queued prompt").await,
+        runtime
+            .send_prompt_to_session_command(&id, "queued command", command.clone())
+            .await,
+    ] {
+        assert!(result.unwrap_err().contains("view-only"));
+    }
+    let view = runtime.load_session(&id).await.unwrap();
+    assert_eq!(view.session.parent_id, Some(parent));
+    assert!(t91_has_text(&view.messages, "worker transcript content"));
+    assert!(runtime
+        .send_prompt("do not send")
+        .await
+        .unwrap_err()
+        .contains("view-only"));
+    assert!(runtime
+        .send_prompt_command("blocked", Vec::new(), command)
+        .await
+        .unwrap_err()
+        .contains("view-only"));
+    assert!(runtime
+        .switch_mode(AgentMode::Plan)
+        .await
+        .unwrap_err()
+        .contains("view-only"));
+    assert!(runtime
+        .set_agent("build")
+        .await
+        .unwrap_err()
+        .contains("view-only"));
+    assert!(runtime
+        .set_model(CHEAP_MODEL)
+        .await
+        .unwrap_err()
+        .contains("view-only"));
+    assert!(runtime
+        .compact_now()
+        .await
+        .unwrap_err()
+        .contains("view-only"));
+    assert!(runtime
+        .steer_prompt("blocked")
+        .await
+        .unwrap_err()
+        .contains("view-only"));
+    assert!(provider.requests().is_empty());
+    assert_eq!(repo.get_session(child).unwrap(), before);
+    assert_eq!(repo.load_messages(child).unwrap().len(), 1);
+    assert_eq!(
+        repo.get_session_agent(child).unwrap().as_deref(),
+        Some("worker-only")
+    );
+    assert_eq!(repo.list_sessions().unwrap().len(), 2);
+    runtime.load_session(&parent.to_string()).await.unwrap();
+    runtime.send_prompt("parent request").await.unwrap();
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    let requests = non_title_requests(&provider);
+    assert_eq!(requests.len(), 1);
+    assert!(!requests[0].contains("worker transcript content"));
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn command_worker_checks_plan_before_creation_and_undo_targets_parent_call() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(tool_use_turn("child-cd", "cd", &json!({"path":"nested"}))),
+        ScriptedTurn::new(write_tool_turn("created.txt", "worker output\n")),
+        ScriptedTurn::new(text_turn("done")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    std::fs::create_dir_all(fixture.workspace.join("nested")).unwrap();
+    std::fs::create_dir_all(fixture.paths.global_config.parent().unwrap()).unwrap();
+    std::fs::write(
+        &fixture.paths.global_config,
+        "[permissions]\nread = \"allow\"\nedit = \"allow\"\n",
+    )
+    .unwrap();
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    let parent = runtime.new_session().await.unwrap().session.id;
+    let repo = opencode_storage::repository::SqliteRepository::open(
+        opencode_tui::runtime::database_path(&fixture.paths),
+    )
+    .unwrap();
+    runtime.switch_mode(AgentMode::Plan).await.unwrap();
+    let before = repo.list_sessions().unwrap();
+    for role in [None, Some("general"), Some("build")] {
+        let error = runtime
+            .send_prompt_command("blocked", Vec::new(), Some(t91_overrides(role, None, true)))
+            .await
+            .unwrap_err();
+        assert!(error.contains("read-only"), "{error}");
+        assert_eq!(repo.list_sessions().unwrap(), before);
+    }
+    assert!(provider.requests().is_empty());
+    runtime.switch_mode(AgentMode::Build).await.unwrap();
+    runtime
+        .send_prompt_command(
+            "create a file",
+            Vec::new(),
+            Some(t91_overrides(Some("general"), None, true)),
+        )
+        .await
+        .unwrap();
+    let snapshot = t91_wait_for_parent_messages(&runtime, 2, EVENT_TIMEOUT).await;
+    assert_eq!(snapshot.messages.len(), 2);
+    let child = repo
+        .list_sessions()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.parent_id == Some(parent))
+        .unwrap();
+    assert_eq!(
+        fixture.read_workspace_file("nested/created.txt"),
+        "worker output\n"
+    );
+    assert!(!fixture.workspace.join("created.txt").exists());
+    let snapshots = repo.list_snapshots(parent).unwrap();
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(
+        snapshots[0].message_id,
+        repo.load_messages(parent).unwrap()[0].id
+    );
+    assert!(repo.list_snapshots(child.id).unwrap().is_empty());
+    runtime.undo_snapshot(None).await.unwrap();
+    assert!(!fixture.workspace.join("nested/created.txt").exists());
     runtime.shutdown().await;
     provider.shutdown().await;
 }
@@ -33802,4 +34330,217 @@ async fn t91_command_subtask_runs_a_real_child_task_and_appends_a_subtask_entry(
     main_provider.shutdown().await;
     coach_provider.shutdown().await;
     title_provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pdf_attachment_ipc_delivers_mixed_turn_and_round_trips_through_sqlite() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(text_turn("answer")),
+        ScriptedTurn::new(text_turn("Report")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
+    app.manage(Arc::clone(&runtime));
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+
+    let path = fixture.workspace.join("report.pdf");
+    let bytes = b"%PDF-1.4\nprivate contents\n%%EOF\n";
+    std::fs::write(&path, bytes).unwrap();
+    let data = opencode_core::image::encode_base64(bytes);
+    let read = invoke_ipc(&webview, "read_pdf_attachment", json!({"path":path})).unwrap();
+    assert_eq!(
+        read,
+        json!({"name":"report.pdf","media_type":"application/pdf","size":bytes.len(),"data":data})
+    );
+    let mut bad = read.clone();
+    bad["data"] = json!(TEST_PNG_BASE64);
+    let error = invoke_ipc(
+        &webview,
+        "send_prompt",
+        json!({"prompt":"","attachments":[bad]}),
+    )
+    .unwrap_err();
+    assert_eq!(error, "PDF data is not a valid PDF document.");
+    assert!(runtime.bootstrap().await.unwrap().messages.is_empty());
+    assert!(provider.requests().is_empty());
+
+    let image = json!({"media_type":"image/png","name":"red.png","data":TEST_PNG_BASE64});
+    let sent = invoke_ipc(
+        &webview,
+        "send_prompt",
+        json!({"prompt":"","attachments":[read,image]}),
+    )
+    .unwrap();
+    let session_id = sent["session_id"].as_str().unwrap();
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    let requests: Vec<Value> = provider
+        .requests()
+        .into_iter()
+        .filter(|body| !body.contains("You create short titles"))
+        .map(|body| serde_json::from_str(&body).unwrap())
+        .collect();
+    assert_eq!(requests.len(), 1);
+    let user = requests[0]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|msg| msg["role"] == "user")
+        .unwrap();
+    assert_eq!(
+        user["content"],
+        json!([
+            {"type":"document","source":{"type":"base64","media_type":"application/pdf","data":data}},
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":TEST_PNG_BASE64}}
+        ])
+    );
+
+    let expected = json!([
+        {"type":"document","media_type":"application/pdf","name":"report.pdf","data":data},
+        {"type":"image","media_type":"image/png","name":"red.png","data":TEST_PNG_BASE64}
+    ]);
+    let loaded = invoke_ipc(&webview, "load_session", json!({"sessionId":session_id})).unwrap();
+    assert_eq!(loaded["messages"][0]["parts"], expected);
+    let exported = invoke_ipc(&webview, "export_session_json", json!({})).unwrap();
+    let parsed: Value = serde_json::from_str(exported.as_str().unwrap()).unwrap();
+    assert_eq!(parsed["messages"][0]["parts"], expected);
+
+    let file = fixture.workspace.join("transfer.json");
+    std::fs::write(&file, exported.as_str().unwrap()).unwrap();
+    let imported = invoke_ipc(&webview, "import_session_file", json!({"path":file})).unwrap();
+    let new_id = imported["session"]["id"].as_str().unwrap();
+    assert_ne!(session_id, new_id);
+    assert_eq!(imported["messages"][0]["parts"], expected);
+    let repo =
+        opencode_storage::repository::SqliteRepository::open(import_file_path(&fixture)).unwrap();
+    for id in [session_id, new_id] {
+        let messages = repo.load_messages(Uuid::parse_str(id).unwrap()).unwrap();
+        assert_eq!(json!(messages[0].parts), expected);
+    }
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_archives_ipc_shares_explicit_restores_and_protects_archived_empty_chats() {
+    use opencode_storage::repository::{NewSession, SqliteRepository};
+
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .expect("build mock Tauri application");
+    let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
+    app.manage(Arc::clone(&runtime));
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("create mock webview");
+    let read = || invoke_ipc(&webview, "get_session_archives", json!({})).unwrap();
+    let set = |id: &str, archived: bool| {
+        invoke_ipc(
+            &webview,
+            "set_session_archived",
+            json!({"sessionId":id, "archived":archived}),
+        )
+    };
+    assert_eq!(read(), json!({}));
+    let session = runtime.new_session().await.unwrap().session;
+    let id = session.id.to_string();
+    runtime.begin_new_thread().await.unwrap();
+    let external =
+        SqliteRepository::open(opencode_tui::runtime::database_path(&fixture.paths)).unwrap();
+    let before = external.get_session(session.id).unwrap();
+    assert_eq!(
+        runtime.list_empty_sessions().await.unwrap(),
+        std::slice::from_ref(&id)
+    );
+    assert_eq!(set(&id, true).unwrap(), Value::Null);
+    assert_eq!(read(), json!({(id.clone()):true}));
+    assert_eq!(
+        external.session_archives().unwrap().get(&session.id),
+        Some(&true)
+    );
+    assert!(runtime.list_empty_sessions().await.unwrap().is_empty());
+    assert!(runtime.prune_empty_sessions(&[]).await.unwrap().is_empty());
+    assert_eq!(external.get_session(session.id).unwrap(), before);
+    external.set_session_archived(session.id, false).unwrap();
+    assert_eq!(read(), json!({(id.clone()):false}));
+    assert_eq!(
+        runtime.list_empty_sessions().await.unwrap(),
+        std::slice::from_ref(&id)
+    );
+    assert_eq!(
+        runtime.prune_empty_sessions(&[]).await.unwrap(),
+        std::slice::from_ref(&id)
+    );
+    assert_eq!(read(), json!({}));
+    assert!(set(&id, true).is_err());
+    assert!(set("not-a-session", false).is_err());
+
+    // A Home / Search restore in a second project must not activate it or
+    // expose its transcript, and a child can never be archived separately.
+    let project = NewSession::new("/another/project", TEST_MODEL).with_title("Private title");
+    let other = external.create_session(&project).unwrap();
+    let child = external
+        .create_session(&project.with_parent_id(other.id))
+        .unwrap();
+    external.set_session_archived(other.id, true).unwrap();
+    assert!(set(&child.id.to_string(), true).is_err());
+    assert_eq!(read(), json!({(other.id.to_string()):true}));
+    assert_eq!(set(&other.id.to_string(), false).unwrap(), Value::Null);
+    assert_eq!(read(), json!({(other.id.to_string()):false}));
+    assert!(runtime.bootstrap().await.unwrap().session.is_none());
+    assert_eq!(provider.request_count(), 0);
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[test]
+fn windows_installer_uses_native_webview_bootstrap_and_non_destructive_hooks() {
+    let config: Value =
+        serde_json::from_str(include_str!("../tauri.conf.json")).expect("Tauri config");
+    let windows = &config["bundle"]["windows"];
+    assert_eq!(
+        windows["webviewInstallMode"],
+        json!({"type":"embedBootstrapper", "silent":true})
+    );
+    let nsis = &windows["nsis"];
+    assert_eq!(nsis["installerIcon"], "icons/icon.ico");
+    assert_eq!(nsis["headerImage"], "installer/header.bmp");
+    assert_eq!(nsis["uninstallerHeaderImage"], nsis["headerImage"]);
+    assert_eq!(nsis["sidebarImage"], "installer/sidebar.bmp");
+    assert_eq!(nsis["installerHooks"], "installer/installer.nsh");
+    let hooks = include_str!("../installer/installer.nsh");
+    assert!(hooks.lines().all(|line| {
+        let line = line.trim();
+        line.is_empty() || line.starts_with(';') || line.starts_with("!define MUI_")
+    }));
+    for (bytes, width, height) in [
+        (
+            include_bytes!("../installer/header.bmp").as_slice(),
+            150_u32,
+            57_u32,
+        ),
+        (
+            include_bytes!("../installer/sidebar.bmp").as_slice(),
+            164,
+            314,
+        ),
+    ] {
+        assert_eq!(&bytes[..2], b"BM");
+        assert_eq!(bytes[18..22], width.to_le_bytes());
+        assert_eq!(bytes[22..26], height.to_le_bytes());
+        assert_eq!(bytes[28..30], 24_u16.to_le_bytes());
+    }
+    assert_eq!(
+        config["plugins"]["updater"]["windows"]["installMode"],
+        "passive"
+    );
+    assert_eq!(config["plugins"]["updater"]["requireSignedVersion"], true);
 }

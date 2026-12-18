@@ -140,11 +140,17 @@ pub enum BuiltinCommand {
     Sessions,
     /// Open the primary-agent picker or select a primary agent (T98).
     Agent,
+    /// Stage an explicit local file for the next prompt.
+    Attach,
+    /// Remove a staged file by index or clear all staged files.
+    Detach,
+    /// Fork the entire chat or a selected turn prefix.
+    Fork,
 }
 
 impl BuiltinCommand {
     /// Every built-in command in palette order.
-    pub const ALL: [BuiltinCommand; 9] = [
+    pub const ALL: [BuiltinCommand; 12] = [
         BuiltinCommand::Plan,
         BuiltinCommand::Build,
         BuiltinCommand::Compact,
@@ -154,6 +160,9 @@ impl BuiltinCommand {
         BuiltinCommand::Model,
         BuiltinCommand::Sessions,
         BuiltinCommand::Agent,
+        BuiltinCommand::Attach,
+        BuiltinCommand::Detach,
+        BuiltinCommand::Fork,
     ];
 
     /// Command name without the leading slash.
@@ -168,6 +177,9 @@ impl BuiltinCommand {
             BuiltinCommand::Model => "model",
             BuiltinCommand::Sessions => "sessions",
             BuiltinCommand::Agent => "agent",
+            BuiltinCommand::Attach => "attach",
+            BuiltinCommand::Detach => "detach",
+            BuiltinCommand::Fork => "fork",
         }
     }
 
@@ -181,8 +193,11 @@ impl BuiltinCommand {
             BuiltinCommand::Redo => "Redo the most recently undone snapshot",
             BuiltinCommand::Clear => "Start a fresh session and clear the transcript",
             BuiltinCommand::Model => "Switch the active model",
-            BuiltinCommand::Sessions => "Browse and load saved sessions",
+            BuiltinCommand::Sessions => "Filter, open, rename or delete workspace sessions",
             BuiltinCommand::Agent => "Switch the active primary agent (T98)",
+            BuiltinCommand::Attach => "Stage an image or PDF by path",
+            BuiltinCommand::Detach => "Remove a staged file by number or all",
+            BuiltinCommand::Fork => "Copy this chat or use /fork N through turn N (starts at 1)",
         }
     }
 }
@@ -306,20 +321,27 @@ impl SlashCommand {
 /// The eight config-level built-in slash commands, in palette order.
 ///
 /// Shared by the desktop composer menu, CLI `commands list` and the TUI: the
-/// TUI-only `/agent` role picker (T98) is deliberately **not** included here so
+/// TUI-only role picker, file staging and fork commands are excluded here so
 /// the desktop menu and the published CLI inventory stay unchanged. The TUI
 /// palette uses [`tui_builtin_commands`] / [`collect_tui_commands`] instead.
 pub fn builtin_commands() -> Vec<SlashCommand> {
     BuiltinCommand::ALL
         .iter()
-        .filter(|command| !matches!(command, BuiltinCommand::Agent))
+        .filter(|command| {
+            !matches!(
+                command,
+                BuiltinCommand::Agent
+                    | BuiltinCommand::Attach
+                    | BuiltinCommand::Detach
+                    | BuiltinCommand::Fork
+            )
+        })
         .copied()
         .map(SlashCommand::builtin)
         .collect()
 }
 
-/// The TUI slash palette built-ins: the shared eight plus the TUI-only `/agent`
-/// primary-agent picker (T98), appended last in palette order.
+/// The shared eight plus the terminal role picker, attachments and forks.
 pub fn tui_builtin_commands() -> Vec<SlashCommand> {
     BuiltinCommand::ALL
         .iter()
@@ -338,7 +360,7 @@ pub fn collect_commands(commands: &BTreeMap<String, CommandDefinition>) -> Vec<S
     palette
 }
 
-/// Build the TUI slash palette (T98): the nine TUI built-ins first, then
+/// Build the TUI slash palette (T98): the TUI built-ins first, then
 /// custom commands sorted by name. A hand-written custom command whose
 /// filename collides with a TUI built-in (for example a legacy `agent.md`
 /// shadowed by the new `/agent` picker) is skipped so the TUI popup has one
@@ -978,10 +1000,13 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            vec!["plan", "build", "compact", "undo", "redo", "clear", "model", "sessions", "agent"]
+            vec![
+                "plan", "build", "compact", "undo", "redo", "clear", "model", "sessions", "agent",
+                "attach", "detach", "fork"
+            ]
         );
         assert!(palette.iter().all(SlashCommand::is_builtin));
-        let agent = palette.last().expect("agent row");
+        let agent = &palette[8];
         assert_eq!(agent.kind, SlashCommandKind::Builtin(BuiltinCommand::Agent));
         assert_eq!(agent.description, "Switch the active primary agent (T98)");
         assert_eq!(agent.overrides_summary(), None);
@@ -1001,7 +1026,7 @@ mod tests {
         assert!(redo.contains(&4));
         let agent = filter_slash_commands(&palette, "agent");
         assert_eq!(agent, vec![8]);
-        assert_eq!(filter_slash_commands(&palette, "").len(), 9);
+        assert_eq!(filter_slash_commands(&palette, "").len(), 12);
         assert!(
             filter_slash_commands(&builtin_commands(), "agent").is_empty(),
             "the shared menu has no /agent row"
@@ -1024,7 +1049,11 @@ mod tests {
         let mut map = BTreeMap::new();
         map.insert(definition.name.clone(), definition);
         let palette = collect_tui_commands(&map);
-        assert_eq!(palette.len(), 10);
+        assert_eq!(palette.len(), 13);
+        assert_eq!(
+            palette[11].kind,
+            SlashCommandKind::Builtin(BuiltinCommand::Fork)
+        );
         let custom = palette.last().expect("custom command");
         assert_eq!(custom.name, "review");
         assert_eq!(custom.description, "Review the pending diff");

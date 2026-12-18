@@ -9,14 +9,21 @@
 //! * `history` — message-boundary fork prefix + rewind planning (T36)
 //! * `session_agents` — per-chat custom primary-agent selection sidecar (T65)
 
+mod archive;
+mod child_threads;
 pub mod git_review;
 pub mod history;
 pub mod migrations;
+mod output_cache;
+pub mod recall;
 pub mod repository;
 pub mod review;
 pub mod session_agents;
 pub mod snapshot_history;
 pub mod snapshots;
+pub mod stats;
+mod worker_edits;
+mod working_directory;
 
 #[cfg(test)]
 mod session_move_tests;

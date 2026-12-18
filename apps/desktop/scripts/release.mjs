@@ -15,10 +15,12 @@
 // is the repository root, so bundles land in <repo-root>/target/release/bundle.
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+import { platformKey, signatureFor, updaterFile, verifyUpdater } from './artifacts.mjs';
 
 const APP_SLUG = 'truongcode';
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -71,6 +73,7 @@ const version = override.version ?? conf.version;
 const endpoint = override.plugins?.updater?.endpoints?.[0] ?? conf.plugins?.updater?.endpoints?.[0] ?? '';
 const targetTriple = extractFlag(args, '--target', '-t', false);
 
+const platKey = platformKey(targetTriple);
 const env = { ...process.env };
 if (!env.TAURI_SIGNING_PRIVATE_KEY && !env.TAURI_SIGNING_PRIVATE_KEY_PATH) {
   const keyFile = join(homedir(), '.tauri', `${APP_SLUG}.key`);
@@ -100,52 +103,12 @@ if (build.error) {
 }
 if (build.status !== 0) process.exit(build.status ?? 1);
 
-const bundleCandidates = targetTriple
-  ? [
-      join(workspaceRoot, 'target', targetTriple, 'release', 'bundle'),
-      join(root, 'target', targetTriple, 'release', 'bundle'),
-      join(root, 'src-tauri', 'target', targetTriple, 'release', 'bundle'),
-    ]
-  : [
-      join(workspaceRoot, 'target', 'release', 'bundle'),
-      join(root, 'target', 'release', 'bundle'),
-      join(root, 'src-tauri', 'target', 'release', 'bundle'),
-    ];
-const bundleDir = bundleCandidates.find((dir) => existsSync(dir)) ?? bundleCandidates[0];
-
-const isMac = process.platform === 'darwin';
-const platKey = isMac
-  ? `darwin-${process.arch === 'arm64' ? 'aarch64' : 'x86_64'}`
-  : `windows-${process.arch === 'arm64' ? 'aarch64' : 'x86_64'}`;
-const artifactDir = join(bundleDir, isMac ? 'macos' : 'nsis');
-const suffix = isMac ? '.app.tar.gz' : '-setup.exe';
-const file = existsSync(artifactDir)
-  ? readdirSync(artifactDir)
-      .filter((f) => f.endsWith(suffix))
-      .sort((a, b) => statSync(join(artifactDir, b)).mtimeMs - statSync(join(artifactDir, a)).mtimeMs)[0]
-  : null;
-
-if (!file) {
-  console.error(
-    `[release] No signed updater artifact (*${suffix}) found in ${artifactDir}. ` +
-      'Make sure the bundle target produces updater artifacts (createUpdaterArtifacts: true).',
-  );
-  process.exit(1);
-}
-const signaturePath = join(artifactDir, `${file}.sig`);
-if (!existsSync(signaturePath)) {
-  console.error(
-    `[release] Missing updater signature: ${signaturePath}. ` +
-      'Set TAURI_SIGNING_PRIVATE_KEY or place the key at ~/.tauri/truongcode.key.',
-  );
-  process.exit(1);
-}
-
-const signature = readFileSync(signaturePath, 'utf8').trim();
-if (!signature) {
-  console.error(`[release] Empty updater signature: ${signaturePath}`);
-  process.exit(1);
-}
+const targetDir = env.CARGO_TARGET_DIR ? resolve(root, env.CARGO_TARGET_DIR) : join(workspaceRoot, 'target');
+const bundleDir = join(targetDir, targetTriple ?? '', 'release', 'bundle');
+const artifact = updaterFile(bundleDir, platKey, version);
+const file = basename(artifact);
+const signature = signatureFor(artifact);
+verifyUpdater(artifact, signature, override.plugins?.updater?.pubkey ?? conf.plugins.updater.pubkey, version);
 if (!endpoint) {
   console.error('[release] No updater endpoint configured in src-tauri/tauri.conf.json.');
   process.exit(1);
@@ -160,6 +123,6 @@ const manifest = {
 };
 const manifestPath = join(bundleDir, 'latest.json');
 writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
-console.log(`\n[release] Updater artifact: ${join(artifactDir, file)}`);
-console.log(`[release] Signature:       ${signaturePath}`);
+console.log(`\n[release] Updater artifact: ${artifact}`);
+console.log(`[release] Signature:       ${artifact}.sig`);
 console.log(`[release] Wrote ${manifestPath} for v${version} (${platKey})`);

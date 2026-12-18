@@ -73,7 +73,7 @@ mod tests;
 mod workspace_watch_tests;
 
 pub use app::{AppRuntime, DesktopOptions, WORKSPACE_ENV_VAR};
-pub use attachments::{AttachmentInput, ReadImageAttachment};
+pub use attachments::{AttachmentInput, ReadImageAttachment, ReadPdfAttachment};
 pub use bridge::{EventSink, TauriEventSink, AGENT_EVENT_NAME};
 pub use browser::{
     BrowserBounds, BrowserFindResult, BrowserManager, BrowserSelection, BrowserState,
@@ -87,24 +87,26 @@ pub use commands::{
     add_permission_rule, answer_question, answer_secret_request, apply_opencode_mcp_import,
     begin_new_thread, bootstrap, cancel_turn, compact_now, complete_setup, create_worktree,
     delete_custom_agent, delete_custom_command, delete_custom_skill, delete_mcp_server,
-    delete_session, export_review_patch, export_session_json, fork_session,
-    fork_session_from_message, get_composer_menu, get_home_overview, get_settings_overview,
-    get_setup_info, get_worktree_settings, import_session_file, invoke_mcp_prompt,
-    list_empty_sessions, list_env_secrets, list_models, list_projects, list_sessions,
-    list_workspace_tree, list_worktrees, load_session, mcp_auth_status, move_session,
-    move_session_targets, new_session, open_in_editor, open_in_editors, open_session_anywhere,
-    open_workspace, pending_questions, pending_secret_requests, preview_opencode_mcp_import,
-    prune_empty_sessions, read_clipboard_text, read_image_attachment, read_workspace_file,
+    delete_session, export_review_patch, export_sanitized_session_json, export_session_json,
+    fork_session, fork_session_from_message, get_composer_menu, get_home_overview,
+    get_session_archives, get_settings_overview, get_setup_info, get_worktree_settings,
+    import_session_file, invoke_mcp_prompt, list_empty_sessions, list_env_secrets, list_models,
+    list_projects, list_sessions, list_workspace_tree, list_worktrees, load_session,
+    mcp_auth_status, move_session, move_session_targets, new_session, open_in_editor,
+    open_in_editors, open_session_anywhere, open_workspace, pending_questions,
+    pending_secret_requests, preview_opencode_mcp_import, prune_empty_sessions,
+    read_clipboard_text, read_image_attachment, read_pdf_attachment, read_workspace_file,
     read_workspace_media, redo_snapshot, remove_env_secret, remove_permission_rule,
     remove_worktree, rename_session, reply_permission, retry_mcp_auth, reveal_in_file_manager,
     review_changes, review_session, rewind_session_to_message, save_custom_agent,
     save_custom_command, save_custom_skill, search_sessions, search_workspace_files, send_prompt,
     send_prompt_to_session, set_agent, set_auto_resume, set_env_secret, set_general_model,
-    set_mcp_server_enabled, set_model, set_permission, set_reasoning_effort, set_subagent_model,
-    set_title_model, set_worktree_startup, sign_out_mcp, skip_question, skip_secret_request,
-    start_mcp_oauth, steer_prompt, steer_session_prompt, stop_session_turn, switch_mode,
-    undo_snapshot, upsert_mcp_server, workspace_file_stat, workspace_relative_path,
-    workspace_watch_status, write_session_export,
+    set_mcp_server_enabled, set_model, set_permission, set_reasoning_effort, set_session_archived,
+    set_subagent_model, set_title_model, set_websearch_provider, set_worktree_startup,
+    sign_out_mcp, skip_question, skip_secret_request, start_mcp_oauth, steer_prompt,
+    steer_session_prompt, stop_session_turn, switch_mode, test_websearch, undo_snapshot,
+    upsert_mcp_server, workspace_file_stat, workspace_relative_path, workspace_watch_status,
+    write_session_export,
 };
 pub use dto::{
     ComposerCommand, ComposerMcpPrompt, ComposerMcpPromptArgument, ComposerMenu,
@@ -115,7 +117,7 @@ pub use dto::{
     MoveTargetGroup, MoveTargetKind, MoveTargetLocation, MoveTargets, PermissionPatternDto,
     PermissionSettingDto, ProjectDto, ReasoningVariantDto, ReviewPatchExport, SendPromptResult,
     SessionDetail, SessionDto, SessionExport, SettingsOverview, SteerPromptResult, UndoResult,
-    WorkspaceSnapshot,
+    WebsearchTestHitDto, WebsearchTestResultDto, WorkspaceSnapshot,
 };
 pub use mcp_auth::{
     McpAuthChangedEvent, McpAuthEventSink, McpCatalogChangedEvent, McpCatalogEventKind,
@@ -237,26 +239,29 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     application.run(|handle, event| {
         if let tauri::RunEvent::Exit = event {
-            // Stop the opt-in remote server first (revokes sessions, removes the
-            // mDNS service and turns off any Tailscale Serve rule we enabled),
-            // then shut the runtime down.
-            let remote = handle.state::<Arc<RemoteControl>>().inner().clone();
-            tauri::async_runtime::block_on(remote.shutdown());
-            // Hang up every shell and wait briefly for the reader threads to
-            // reap them before the app process exits (no orphan shells).
-            let terminals = handle.state::<Arc<TerminalManager>>().inner().clone();
-            terminals.close_all();
-            terminals.wait_until_idle(std::time::Duration::from_millis(1200));
-            // T38: tear down the in-app browser child webview explicitly so no
-            // native view outlives the webview that owns it.
-            if let Some(browser) = handle.try_state::<Arc<BrowserManager>>() {
-                browser.shutdown();
+            if let Some(runtime) = handle.try_state::<Arc<AppRuntime>>() {
+                tauri::async_runtime::block_on(shutdown_desktop(handle, runtime.inner()));
             }
-            let runtime = handle.state::<Arc<AppRuntime>>().inner().clone();
-            tauri::async_runtime::block_on(runtime.shutdown());
         }
     });
     Ok(())
+}
+
+/// The Windows updater can exit directly after launching the installer,
+/// bypassing RunEvent::Exit. Both paths need to revoke remote access and
+/// reap shells and child webviews before the process disappears.
+async fn shutdown_desktop<R: tauri::Runtime>(handle: &tauri::AppHandle<R>, runtime: &AppRuntime) {
+    if let Some(remote) = handle.try_state::<Arc<RemoteControl>>() {
+        remote.shutdown().await;
+    }
+    if let Some(terminals) = handle.try_state::<Arc<TerminalManager>>() {
+        terminals.close_all();
+        terminals.wait_until_idle(std::time::Duration::from_millis(1200));
+    }
+    if let Some(browser) = handle.try_state::<Arc<BrowserManager>>() {
+        browser.shutdown();
+    }
+    runtime.shutdown().await;
 }
 
 /// Create the single `main` window with the TruongTemplate Codex Dark chrome.
@@ -316,6 +321,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             send_prompt,
             send_prompt_to_session,
             read_image_attachment,
+            read_pdf_attachment,
             cancel_turn,
             stop_session_turn,
             steer_prompt,
@@ -329,6 +335,8 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             skip_secret_request,
             switch_mode,
             list_sessions,
+            get_session_archives,
+            set_session_archived,
             list_empty_sessions,
             list_projects,
             get_home_overview,
@@ -337,6 +345,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             move_session,
             rename_session,
             export_session_json,
+            export_sanitized_session_json,
             write_session_export,
             import_session_file,
             set_reasoning_effort,
@@ -358,6 +367,8 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             set_permission,
             set_title_model,
             set_auto_resume,
+            set_websearch_provider,
+            test_websearch,
             set_subagent_model,
             set_general_model,
             add_permission_rule,

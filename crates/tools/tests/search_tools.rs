@@ -842,3 +842,166 @@ async fn search_tools_expose_contract_metadata() {
     assert!(list_schema.get("required").is_none());
     assert_eq!(list_schema["properties"]["depth"]["minimum"], json!(1));
 }
+
+#[tokio::test]
+async fn grep_literal_case_and_mode_paging_are_consistent_across_files() {
+    let temp = TempDir::new().unwrap();
+    let ctx = context(temp.path(), Permissions::allowing());
+    write_file(temp.path(), "a.txt", "F[oo\nF[OO\nnot a match\n");
+    write_file(temp.path(), "b.txt", "f[oo\n");
+    write_file(temp.path(), "c.txt", "f[Oo\nf[oo\n");
+    let grep = GrepTool::new();
+    let mut args = json!({"pattern":"f[oo","literal":true,"limit":2});
+    let exact = grep.execute(args.clone(), &ctx).await.unwrap();
+    assert_eq!(exact.content, "b.txt:1: f[oo\nc.txt:2: f[oo");
+    assert!(!exact.truncated);
+    args["caseSensitive"] = json!(false);
+    let mut results = Vec::new();
+    for offset in [1, 3, 5] {
+        args["offset"] = json!(offset);
+        let page = grep.execute(args.clone(), &ctx).await.unwrap();
+        let count = page.metadata["count"].as_u64().unwrap() as usize;
+        results.extend(page.content.lines().take(count).map(str::to_owned));
+        if offset < 5 {
+            assert_eq!(page.metadata["next_offset"], offset + 2);
+            assert!(page.content.contains(&format!("offset={}", offset + 2)));
+        } else {
+            assert!(!page.truncated);
+        }
+    }
+    assert_eq!(
+        results,
+        [
+            "a.txt:1: F[oo",
+            "a.txt:2: F[OO",
+            "b.txt:1: f[oo",
+            "c.txt:1: f[Oo",
+            "c.txt:2: f[oo"
+        ]
+    );
+    args["output_mode"] = json!("count");
+    args["offset"] = json!(2);
+    assert_eq!(
+        grep.execute(args.clone(), &ctx).await.unwrap().content,
+        "b.txt: 1\nc.txt: 2"
+    );
+    args["output_mode"] = json!("files");
+    assert_eq!(
+        grep.execute(args, &ctx).await.unwrap().content,
+        "b.txt\nc.txt"
+    );
+}
+
+#[tokio::test]
+async fn search_hidden_entries_still_respect_gitignore_and_skip_git_metadata() {
+    let temp = TempDir::new().unwrap();
+    let ctx = context(temp.path(), Permissions::allowing());
+    write_file(temp.path(), ".gitignore", ".private/ignored.txt\n");
+    write_file(temp.path(), ".private/ignored.txt", "secret");
+    write_file(temp.path(), ".git/config", "secret");
+    write_file(temp.path(), ".private/ok.txt", "visible");
+    let tools: [&dyn Tool; 3] = [&GrepTool, &GlobTool, &ListTool];
+    for tool in tools {
+        let mut args = match tool.name() {
+            "grep" => json!({"pattern":"visible|secret"}),
+            "glob" => json!({"pattern":"**/*"}),
+            _ => json!({"depth":3}),
+        };
+        let initial = tool.execute(args.clone(), &ctx).await.unwrap();
+        assert!(!initial.content.contains("ok.txt"));
+        args["hidden"] = json!(true);
+        let hidden = tool.execute(args, &ctx).await.unwrap();
+        assert!(
+            hidden.content.contains(".private/ok.txt"),
+            "{}: {}",
+            tool.name(),
+            hidden.content
+        );
+        assert!(!hidden.content.contains("ignored.txt") && !hidden.content.contains(".git/config"));
+    }
+}
+
+#[tokio::test]
+async fn list_and_glob_resume_without_repeating_equal_mtime_rows() {
+    let temp = TempDir::new().unwrap();
+    let ctx = context(temp.path(), Permissions::allowing());
+    for name in ["c", "a", "d", "b"] {
+        set_mtime(&write_file(temp.path(), name, ""), 1_700_000_001);
+    }
+    let tools: [&dyn Tool; 2] = [&GlobTool, &ListTool];
+    for tool in tools {
+        let mut args = if tool.name() == "glob" {
+            json!({"pattern":"*"})
+        } else {
+            json!({})
+        };
+        args["limit"] = json!(2);
+        let first = tool.execute(args.clone(), &ctx).await.unwrap();
+        assert!(first.content.starts_with("a\nb\n"));
+        assert_eq!(first.metadata["next_offset"], 3);
+        args["offset"] = first.metadata["next_offset"].clone();
+        let last = tool.execute(args.clone(), &ctx).await.unwrap();
+        assert_eq!(last.content, "c\nd");
+        assert!(!last.truncated);
+        args["offset"] = json!(usize::MAX);
+        assert_eq!(tool.execute(args, &ctx).await.unwrap().metadata["count"], 0);
+    }
+}
+
+#[tokio::test]
+async fn search_rejects_bad_pages_and_cancellation_before_permissions() {
+    let temp = TempDir::new().unwrap();
+    let permissions = Permissions::allowing();
+    let ctx = context(temp.path(), permissions.clone());
+    let tools: [&dyn Tool; 3] = [&GrepTool, &GlobTool, &ListTool];
+    for tool in tools {
+        for field in ["offset", "limit"] {
+            let mut args = json!({"pattern":"x"});
+            args[field] = json!(0);
+            assert!(matches!(
+                tool.execute(args, &ctx).await,
+                Err(ToolError::InvalidInput(_))
+            ));
+        }
+    }
+    assert!(matches!(
+        GrepTool.execute(json!({"pattern":""}), &ctx).await,
+        Err(ToolError::InvalidInput(_))
+    ));
+    ctx.cancel.cancel();
+    for tool in tools {
+        assert!(matches!(
+            tool.execute(json!({"pattern":"x"}), &ctx).await,
+            Err(ToolError::Cancelled)
+        ));
+    }
+    assert!(permissions.requests().is_empty());
+}
+
+#[tokio::test]
+async fn grep_centers_long_unicode_lines_on_the_first_real_match() {
+    let temp = TempDir::new().unwrap();
+    let ctx = context(temp.path(), Permissions::allowing());
+    let left = "🦀".repeat(800);
+    let right = "λ".repeat(600);
+    write_file(
+        temp.path(),
+        "large.txt",
+        format!("{left}F[x]42{right}\n{left}f[x]99\n"),
+    );
+    for pattern in [
+        json!({"pattern":"f[x]","literal":true,"case_sensitive":false}),
+        json!({"pattern":r"[Ff]\[x\]\d+"}),
+    ] {
+        let output = GrepTool::new().execute(pattern, &ctx).await.unwrap();
+        let lines: Vec<_> = output.content.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("🦀F[x]42λ") && lines[0].ends_with('…'));
+        assert!(lines[1].ends_with("🦀f[x]99"));
+        for line in lines {
+            let (_, preview) = line.split_once(": ").unwrap();
+            assert!(preview.starts_with('…'));
+            assert_eq!(preview.trim_matches('…').chars().count(), 500);
+        }
+    }
+}

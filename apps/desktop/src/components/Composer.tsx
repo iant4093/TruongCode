@@ -61,8 +61,10 @@ import {
 } from 'lucide-react';
 import {
   pickImageFiles,
+  pickPdfFiles,
   pickWorkspaceFile,
   readImageAttachment,
+  readPdfAttachment,
   workspaceRelativePath,
   type AgentMode,
   type AgentOption,
@@ -70,27 +72,31 @@ import {
   type ComposerSkill,
   type HomeSession,
   type ModelDto,
-  type ReadImageAttachment,
   type ReasoningEffort,
   type ReasoningVariant,
 } from '../contract';
 import {
+  ATTACHMENT_ERRORS,
   IMAGE_ACCEPT,
   IMAGE_ERRORS,
-  MAX_IMAGE_COUNT,
-  clipboardImageFiles,
+  MAX_ATTACHMENT_COUNT,
+  PDF_ACCEPT,
+  clipboardAttachmentFiles,
   droppedFiles,
   formatImageSize,
   imageOptimizationNote,
   imageOptimizationSummary,
-  removePendingImage,
+  isPendingDocument,
+  isPdfFile,
+  removePendingAttachment,
   resolveImageQueueAction,
-  stageImageFiles,
-  stageReadAttachmentFiles,
+  stageAttachmentFiles,
+  stageReadDocuments,
+  stageReadImageAttachments,
   transferHasFiles,
   uniqueErrors,
-  type PendingImage,
-  type StageResult,
+  type AttachmentStageResult,
+  type PendingAttachment,
 } from '../lib/attachments';
 import {
   COMPOSER_PLACEHOLDER,
@@ -215,8 +221,8 @@ function ComposerImpl({
   showProjectRow = false,
   spellcheck = true,
   hiddenModelIds = [],
-  images,
-  onImagesChange,
+  attachments,
+  onAttachmentsChange,
   quotes,
   onRemoveQuote,
   onClearQuotes,
@@ -344,10 +350,10 @@ function ComposerImpl({
   spellcheck?: boolean;
   /** Model ids hidden in Settings → Models; filtered from the dropdown only. */
   hiddenModelIds?: readonly string[];
-  /** Staged image attachments for this session (in-memory only, T34). */
-  images: readonly PendingImage[];
-  /** Replace the staged image list (remove, picker, paste, drop, send-clear). */
-  onImagesChange: (next: PendingImage[]) => void;
+  /** Staged images + PDFs for this session (in-memory only, T34/T115). */
+  attachments: readonly PendingAttachment[];
+  /** Replace the staged attachment list (remove, picker, paste, drop, send-clear). */
+  onAttachmentsChange: (next: PendingAttachment[]) => void;
   /** T46: quote cards attached to this composer (in-memory, per session). */
   quotes: readonly MessageQuote[];
   /** Remove one quote card by id. */
@@ -370,17 +376,27 @@ function ComposerImpl({
   const plusRef = useRef<HTMLButtonElement>(null);
   const [plusOpen, setPlusOpen] = useState(false);
   const [plusBusy, setPlusBusy] = useState<PlusMenuAction | null>(null);
-  // T63: true while pasted/dropped/picked images are being read and
-  // downscaled/re-encoded before they enter the staged strip.
-  const [imageBusy, setImageBusy] = useState(false);
+  // T63/T115: which kind is being read before it enters the staged strip:
+  // `'image'` while images are read/downscaled/re-encoded, `'document'` while
+  // PDFs are read; null when idle.
+  const [attachmentBusy, setAttachmentBusy] = useState<'image' | 'document' | null>(null);
   const [dragActive, setDragActive] = useState(false);
   const dragDepthRef = useRef(0);
-  const imageIdRef = useRef(0);
+  const attachmentIdRef = useRef(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  // Latest staged images for async picker/reader callbacks (avoids stale
+  const pdfInputRef = useRef<HTMLInputElement>(null);
+  // Latest staged attachments for async picker/reader callbacks (avoids stale
   // closures when the user stages while a read is in flight).
-  const imagesRef = useRef(images);
-  imagesRef.current = images;
+  const attachmentsRef = useRef(attachments);
+  attachmentsRef.current = attachments;
+  const imageCount = attachments.filter(
+    (attachment) => !isPendingDocument(attachment),
+  ).length;
+  const documentCount = attachments.length - imageCount;
+  // T55/T23: attachment prompts are never silently steered/queued. Keep the
+  // exact T34 image copy when only images are staged; say "attachments" once a
+  // PDF is in the mix.
+  const queueErrors = documentCount > 0 ? ATTACHMENT_ERRORS : IMAGE_ERRORS;
   const [accessOpen, setAccessOpen] = useState(false);
   const accessRef = useRef<HTMLDivElement>(null);
   // T65: custom primary agent picker (shown only when `agents` is non-empty).
@@ -413,7 +429,7 @@ function ComposerImpl({
   // text-or-image rule (shared pure helper, unit-tested) still decides Send,
   // Enter and Queue. With quotes and no prompt text the placeholder asks for a
   // question instead.
-  const hasText = hasSendablePrompt(value, images.length);
+  const hasText = hasSendablePrompt(value, attachments.length);
   const hasQuotes = quotes.length > 0;
   const quoteWaitingForPrompt = hasQuotes && value.trim().length === 0;
   // T55: the busy Enter behavior follows the Follow-up behavior preference.
@@ -422,8 +438,8 @@ function ComposerImpl({
     locked && lockedPlaceholder !== undefined
       ? lockedPlaceholder
       : busy
-        ? images.length > 0
-          ? (steerBehavior ? IMAGE_ERRORS.steer : IMAGE_ERRORS.busy).replace(/\.$/, '…')
+        ? attachments.length > 0
+          ? (steerBehavior ? queueErrors.steer : queueErrors.busy).replace(/\.$/, '…')
           : quoteWaitingForPrompt
             ? steerBehavior
               ? COMPOSER_QUOTE_STEER_PLACEHOLDER
@@ -831,6 +847,10 @@ function ComposerImpl({
       void attachImage();
       return;
     }
+    if (action === 'attach-pdf') {
+      void attachPdf();
+      return;
+    }
     void attachFile();
   }
 
@@ -857,99 +877,97 @@ function ComposerImpl({
     }
   }
 
-  // --- T34: image staging (picker / paste / drop) ---------------------------
-  function nextImageId(): string {
-    imageIdRef.current += 1;
-    return `img-${Date.now().toString(36)}-${imageIdRef.current}`;
+  // --- T34/T115: attachment staging (picker / paste / drop) ----------------
+  function nextAttachmentId(): string {
+    attachmentIdRef.current += 1;
+    return `att-${Date.now().toString(36)}-${attachmentIdRef.current}`;
   }
 
-  function applyImageResult(result: StageResult): void {
-    onImagesChange(result.images);
+  function applyAttachmentResult(result: AttachmentStageResult): void {
+    onAttachmentsChange(result.attachments);
     for (const error of result.errors) {
       onAttachError(error);
     }
   }
 
   /** Read browser `File`s (drop, paste, browser-preview picker) and stage them. */
-  async function addImageFiles(files: readonly File[]): Promise<void> {
-    if (files.length === 0 || locked) return;
-    setImageBusy(true);
+  async function addAttachmentFiles(files: readonly File[]): Promise<void> {
+    if (files.length === 0 || locked || attachmentBusy) return;
+    setAttachmentBusy(files.some(isPdfFile) ? 'document' : 'image');
     try {
-      const result = await stageImageFiles(imagesRef.current, files, nextImageId);
-      applyImageResult(result);
+      const result = await stageAttachmentFiles(attachmentsRef.current, files, nextAttachmentId);
+      applyAttachmentResult(result);
     } catch (reason) {
-      onAttachError(`Could not attach the image: ${describeError(reason)}`);
+      onAttachError(`Could not attach the file: ${describeError(reason)}`);
     } finally {
-      setImageBusy(false);
+      setAttachmentBusy(null);
     }
   }
 
-  /** Native multi-select picker → `read_image_attachment` per path → stage. */
-  async function attachImage(): Promise<void> {
-    if (plusBusy !== null) return;
+  async function attachImage() { await pickAttachments('image'); }
+  async function attachPdf() { await pickAttachments('document'); }
+
+  // Stage one file at a time to avoid buffering an entire multi-selection.
+  async function pickAttachments(kind: 'image' | 'document') {
+    if (plusBusy !== null || attachmentBusy || locked) return;
     setPlusOpen(false);
+    const pdf = kind === 'document';
     if (!isTauri()) {
-      // Plain browser preview: use the hidden file input instead of the
-      // native dialog (works in Chrome/Firefox/Safari without Tauri).
-      fileInputRef.current?.click();
+      (pdf ? pdfInputRef : fileInputRef).current?.click();
       return;
     }
-    setPlusBusy('attach-image');
-    setImageBusy(true);
+    setPlusBusy(pdf ? 'attach-pdf' : 'attach-image');
+    setAttachmentBusy(kind);
     try {
-      const paths = await pickImageFiles();
-      if (paths.length === 0) return; // cancelled: no-op
-      const read: ReadImageAttachment[] = [];
-      const readErrors: string[] = [];
+      const paths = await (pdf ? pickPdfFiles() : pickImageFiles());
+      if (!paths.length) return;
+      let staged = attachmentsRef.current.slice();
+      const errors: string[] = [];
       for (const path of paths) {
+        if (staged.length >= MAX_ATTACHMENT_COUNT) {
+          errors.push(ATTACHMENT_ERRORS.tooMany);
+          break;
+        }
         try {
-          read.push(await readImageAttachment(path));
+          const result = pdf
+            ? stageReadDocuments(staged, [await readPdfAttachment(path)], nextAttachmentId)
+            : await stageReadImageAttachments(staged, [await readImageAttachment(path)], nextAttachmentId);
+          staged = result.attachments;
+          errors.push(...result.errors);
         } catch (reason) {
-          readErrors.push(describeError(reason));
+          errors.push(describeError(reason));
         }
       }
-      if (read.length > 0) {
-        // T63: downscale/re-encode large picker reads before staging so the
-        // send payload, SQLite row and provider upload all shrink.
-        const result = await stageReadAttachmentFiles(imagesRef.current, read, nextImageId);
-        onImagesChange(result.images);
-        for (const error of uniqueErrors([...readErrors, ...result.errors])) {
-          onAttachError(error);
-        }
-      } else {
-        for (const error of uniqueErrors(readErrors)) {
-          onAttachError(error);
-        }
-      }
+      applyAttachmentResult({ attachments: staged, errors: uniqueErrors(errors) });
     } catch (reason) {
-      onAttachError(`Could not attach the image: ${describeError(reason)}`);
+      onAttachError(describeError(reason));
     } finally {
-      setImageBusy(false);
+      setAttachmentBusy(null);
       setPlusBusy(null);
     }
   }
 
-  function removeImage(id: string): void {
+  function removeAttachment(id: string): void {
     if (locked) return;
-    const next = removePendingImage(imagesRef.current, id);
-    if (next !== imagesRef.current) onImagesChange(next);
+    const next = removePendingAttachment(attachmentsRef.current, id);
+    if (next !== attachmentsRef.current) onAttachmentsChange(next);
   }
 
   function handleBrowserFilePick(event: ChangeEvent<HTMLInputElement>): void {
     const files = Array.from(event.currentTarget.files ?? []);
     event.currentTarget.value = '';
-    void addImageFiles(files);
+    void addAttachmentFiles(files);
   }
 
-  // Paste: only hijack the clipboard when it actually carries image files.
+  // Paste: only hijack the clipboard when it actually carries image/PDF files.
   // Plain-text paste keeps its native behavior; a clipboard with both text and
-  // an image attaches the image (and suppresses the text paste).
+  // an image/PDF attaches the file(s) (and suppresses the text paste).
   function handleComposerPaste(event: ReactClipboardEvent<HTMLFormElement>): void {
     if (locked) return;
-    const files = clipboardImageFiles(event.clipboardData);
+    const files = clipboardAttachmentFiles(event.clipboardData);
     if (files.length === 0) return;
     event.preventDefault();
-    void addImageFiles(files);
+    void addAttachmentFiles(files);
   }
 
   // Drag/drop: only file drags are intercepted; text/URL drags keep native
@@ -979,7 +997,7 @@ function ComposerImpl({
     event.preventDefault();
     dragDepthRef.current = 0;
     setDragActive(false);
-    void addImageFiles(droppedFiles(event.dataTransfer));
+    void addAttachmentFiles(droppedFiles(event.dataTransfer));
   }
 
   // A drop outside the composer must never leave the highlight stuck on.
@@ -1254,13 +1272,18 @@ function ComposerImpl({
       followUpBehavior,
     });
     if (action === 'newline' || action === 'ignore') return;
+    if (attachmentBusy) {
+      event.preventDefault();
+      return;
+    }
     if (action === 'steer') {
       event.preventDefault();
-      // T55: steering is text-only in v1. Staged images are never silently
-      // dropped: block the steer with a short toast; the images and the draft
-      // stay in the composer until the turn finishes (Enter then sends them).
-      if (images.length > 0) {
-        onAttachError(IMAGE_ERRORS.steer);
+      // T55: steering is text-only in v1. Staged attachments are never silently
+      // dropped: block the steer with a short toast; the attachments and the
+      // draft stay in the composer until the turn finishes (Enter then sends
+      // them).
+      if (attachments.length > 0) {
+        onAttachError(queueErrors.steer);
         return;
       }
       onSteer();
@@ -1268,15 +1291,15 @@ function ComposerImpl({
     }
     if (action === 'queue') {
       event.preventDefault();
-      // T23's queue is text-only. With images staged we never silently drop
+      // T23's queue is text-only. With attachments staged we never silently drop
       // them into a text queue: while a turn is running, Enter/Alt+Enter/Queue
       // are blocked with a short toast; Alt+Enter while idle sends directly
       // (the queue drains immediately anyway, so this is the same outcome
-      // without losing the images).
-      if (images.length > 0) {
+      // without losing the attachments).
+      if (attachments.length > 0) {
         const mode = resolveImageQueueAction({ busy, locked, canSend });
         if (mode === 'block') {
-          onAttachError(IMAGE_ERRORS.busy);
+          onAttachError(queueErrors.busy);
         } else if (mode === 'send') {
           onSend();
         }
@@ -1294,7 +1317,7 @@ function ComposerImpl({
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!busy && !locked && canSend) {
+    if (!busy && !locked && canSend && !attachmentBusy) {
       onSend();
     }
   }
@@ -1485,9 +1508,20 @@ function ComposerImpl({
           aria-hidden="true"
           onChange={handleBrowserFilePick}
         />
+        <input
+          ref={pdfInputRef}
+          className="sr-only"
+          type="file"
+          accept={PDF_ACCEPT}
+          multiple
+          tabIndex={-1}
+          aria-hidden="true"
+          data-testid="composer-pdf-input"
+          onChange={handleBrowserFilePick}
+        />
         {dragActive && (
           <div className="composer-drop-hint" aria-hidden="true">
-            Drop images to attach
+            Drop images or PDFs to attach
           </div>
         )}
         {quotes.length > 0 && (
@@ -1559,7 +1593,7 @@ function ComposerImpl({
             ))}
           </div>
         )}
-        {imageBusy && (
+        {attachmentBusy !== null && (
           <div
             className="composer-image-busy"
             role="status"
@@ -1570,61 +1604,99 @@ function ComposerImpl({
               <span />
               <span />
             </span>
-            <span>Optimizing image…</span>
+            <span>{attachmentBusy === 'document' ? 'Reading PDF…' : 'Optimizing image…'}</span>
           </div>
         )}
-        {images.length > 0 && (
+        {attachments.length > 0 && (
           <div
             className="composer-attachments"
             role="group"
-            aria-label={`Attached images (${images.length} of ${MAX_IMAGE_COUNT})`}
+            aria-label={`Attached files (${attachments.length} of ${MAX_ATTACHMENT_COUNT})`}
             data-testid="composer-attachments"
           >
-            {images.map((image) => (
-              <div className="composer-attachment" key={image.id} data-testid="composer-attachment">
-                <img
-                  className="composer-attachment-thumb"
-                  src={image.previewUrl}
-                  alt={image.name}
-                  draggable={false}
-                />
-                <span className="composer-attachment-meta">
-                  <span className="composer-attachment-name" title={image.name}>
-                    {image.name}
-                  </span>
-                  <span className="composer-attachment-size">{formatImageSize(image.size)}</span>
-                  {image.optimization && (
-                    <span
-                      className="composer-attachment-note"
-                      data-testid="composer-attachment-note"
-                      title={imageOptimizationSummary(
-                        image.optimization,
-                        image.size,
-                        image.media_type,
-                      )}
-                    >
-                      {imageOptimizationNote(image.optimization, image.size)}
-                    </span>
-                  )}
-                </span>
-                <button
-                  type="button"
-                  className="composer-attachment-remove"
-                  aria-label={`Remove ${image.name}`}
-                  title="Remove image"
-                  disabled={locked}
-                  onClick={() => removeImage(image.id)}
+            {attachments.map((attachment) =>
+              isPendingDocument(attachment) ? (
+                <div
+                  className="composer-attachment composer-attachment-document"
+                  key={attachment.id}
+                  data-testid="composer-document"
+                  data-kind="document"
                 >
-                  <X size={12} strokeWidth={2} aria-hidden="true" />
-                </button>
-              </div>
-            ))}
+                  <span className="composer-document-icon" aria-hidden="true">
+                    <FileText size={18} strokeWidth={1.7} />
+                  </span>
+                  <span className="composer-attachment-meta">
+                    <span className="composer-attachment-name" title={attachment.name}>
+                      {attachment.name}
+                    </span>
+                    <span className="composer-attachment-size">
+                      PDF · {formatImageSize(attachment.size)}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    className="composer-attachment-remove"
+                    aria-label={`Remove ${attachment.name}`}
+                    title="Remove PDF"
+                    disabled={locked || attachmentBusy !== null}
+                    onClick={() => removeAttachment(attachment.id)}
+                  >
+                    <X size={12} strokeWidth={2} aria-hidden="true" />
+                  </button>
+                </div>
+              ) : (
+                <div
+                  className="composer-attachment"
+                  key={attachment.id}
+                  data-testid="composer-attachment"
+                  data-kind="image"
+                >
+                  <img
+                    className="composer-attachment-thumb"
+                    src={attachment.previewUrl}
+                    alt={attachment.name}
+                    draggable={false}
+                  />
+                  <span className="composer-attachment-meta">
+                    <span className="composer-attachment-name" title={attachment.name}>
+                      {attachment.name}
+                    </span>
+                    <span className="composer-attachment-size">
+                      {formatImageSize(attachment.size)}
+                    </span>
+                    {attachment.optimization && (
+                      <span
+                        className="composer-attachment-note"
+                        data-testid="composer-attachment-note"
+                        title={imageOptimizationSummary(
+                          attachment.optimization,
+                          attachment.size,
+                          attachment.media_type,
+                        )}
+                      >
+                        {imageOptimizationNote(attachment.optimization, attachment.size)}
+                      </span>
+                    )}
+                  </span>
+                  <button
+                    type="button"
+                    className="composer-attachment-remove"
+                    aria-label={`Remove ${attachment.name}`}
+                    title="Remove image"
+                    disabled={locked || attachmentBusy !== null}
+                    onClick={() => removeAttachment(attachment.id)}
+                  >
+                    <X size={12} strokeWidth={2} aria-hidden="true" />
+                  </button>
+                </div>
+              ),
+            )}
             <span
               className="composer-attachments-count"
               aria-hidden="true"
               data-testid="composer-attachments-count"
             >
-              {images.length}/{MAX_IMAGE_COUNT}
+              {attachments.length}/{MAX_ATTACHMENT_COUNT}
             </span>
           </div>
         )}
@@ -1688,8 +1760,8 @@ function ComposerImpl({
               aria-haspopup="menu"
               aria-expanded={plusOpen}
               aria-controls={plusOpen ? PLUS_MENU_ID : undefined}
-              title="Add commands, context, a file or images"
-              disabled={locked || plusBusy !== null}
+              title="Add commands, context, a file, images or a PDF"
+              disabled={locked || plusBusy !== null || attachmentBusy !== null}
               onClick={() => {
                 if (plusOpen) {
                   closePlus();
@@ -1893,8 +1965,8 @@ function ComposerImpl({
                     disabled={locked || !hasText}
                     aria-label="Steer the running turn"
                     title={
-                      images.length > 0
-                        ? IMAGE_ERRORS.steer
+                      attachments.length > 0
+                        ? queueErrors.steer
                         : 'Steer the running turn · Enter · Alt+Enter queues'
                     }
                   >
@@ -1911,8 +1983,8 @@ function ComposerImpl({
                     title={
                       queueFull
                         ? `Queue is full (${MAX_QUEUE_ITEMS})`
-                        : images.length > 0
-                          ? IMAGE_ERRORS.busy
+                        : attachments.length > 0
+                          ? queueErrors.busy
                           : 'Queue follow-up · Enter · Alt+Enter steers'
                     }
                   >
@@ -1939,7 +2011,7 @@ function ComposerImpl({
               <button
                 type="submit"
                 className="button button-primary composer-send"
-                disabled={!canSend || locked}
+                disabled={!canSend || locked || attachmentBusy !== null}
                 aria-label="Send prompt"
                 title="Send · Enter"
               >

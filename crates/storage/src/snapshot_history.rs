@@ -143,6 +143,8 @@ impl SnapshotHistory {
         session_id: Uuid,
     ) -> Result<SnapshotStepOutcome, SnapshotHistoryError> {
         let _operation = self.op_lock.lock().await;
+        let scope = crate::worker_edits::scope(repository, session_id)?;
+        let session_id = scope.owner;
         let snapshots = load_snapshots_oldest_first(repository, session_id)?;
 
         // Sync and choose the target without holding the state lock across I/O.
@@ -162,6 +164,11 @@ impl SnapshotHistory {
             }
         };
 
+        if let Some(next) = target.as_ref().or(idempotent.as_ref()) {
+            if !scope.allows(next.id) {
+                return Err(SnapshotHistoryError::NothingToUndo);
+            }
+        }
         if let Some(last) = idempotent {
             // Bottom of the stack: re-restore the snapshot that produced the
             // current oldest state (pre-T58 idempotent repeat-undo behavior).
@@ -238,12 +245,21 @@ impl SnapshotHistory {
         session_id: Uuid,
     ) -> Result<SnapshotStepOutcome, SnapshotHistoryError> {
         let _operation = self.op_lock.lock().await;
+        let scope = crate::worker_edits::scope(repository, session_id)?;
+        let session_id = scope.owner;
         let snapshots = load_snapshots_oldest_first(repository, session_id)?;
 
         let point = {
             let mut guard = self.lock_history();
             let state = guard.entry(session_id).or_default();
             sync_history(state, &snapshots, manager);
+            if state
+                .redo
+                .last()
+                .is_some_and(|next| !scope.allows(next.undo.id))
+            {
+                return Err(SnapshotHistoryError::NothingToRedo);
+            }
             let Some(point) = state.redo.pop() else {
                 return Err(SnapshotHistoryError::NothingToRedo);
             };

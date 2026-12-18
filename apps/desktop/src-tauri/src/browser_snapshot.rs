@@ -27,8 +27,8 @@
 //! context, no scaling/resampling, so every copied pixel is byte-identical to
 //! the tile snapshot.
 //!
-//! Non-macOS targets have no snapshot implementation in this build and return
-//! a clean [`MACOS_ONLY_MESSAGE`] error (never a fake placeholder image).
+//! Windows captures the bound WebView2 via the native compositor. Other
+//! platforms without a native capture path return an explicit error.
 
 use std::time::Duration;
 
@@ -105,8 +105,8 @@ pub const MAX_SNAPSHOT_WIDTH_POINTS: f64 = 1024.0;
 pub const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Clean error returned on platforms without the native snapshot path.
-pub const MACOS_ONLY_MESSAGE: &str =
-    "Browser screenshots are only available on macOS in this build.";
+pub const UNSUPPORTED_CAPTURE_MESSAGE: &str =
+    "Browser screenshots are only available on macOS and Windows in this build.";
 
 /// Error for a capture that produced more bytes than the tool-result image cap.
 pub const TOO_LARGE_MESSAGE: &str =
@@ -434,11 +434,9 @@ mod tests {
     }
 
     #[test]
-    fn non_macos_platforms_report_an_honest_error() {
-        #[cfg(not(target_os = "macos"))]
-        assert!(MACOS_ONLY_MESSAGE.contains("only available on macOS"));
-        #[cfg(target_os = "macos")]
-        assert!(MACOS_ONLY_MESSAGE.contains("only available on macOS"));
+    fn unsupported_platforms_report_available_native_backends() {
+        assert!(UNSUPPORTED_CAPTURE_MESSAGE.contains("Windows"));
+        assert!(UNSUPPORTED_CAPTURE_MESSAGE.contains("only available on macOS"));
         assert!(TOO_LARGE_MESSAGE.contains("4 MiB"));
         assert!(STITCH_MEMORY_ERROR.contains("Not enough memory"));
     }

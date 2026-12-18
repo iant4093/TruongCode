@@ -192,7 +192,7 @@ pub async fn install_native_update<R: Runtime>(
 
     // Cancel + await any active turn and shut down LSP/MCP children; shutdown
     // retires the runtime so `send_prompt` can no longer start work.
-    state.inner().shutdown().await;
+    crate::shutdown_desktop(&app, state.inner()).await;
 
     update.install(bytes).map_err(|error| {
         format!("Failed to install update: {error}. Restart TruongCode to continue.")

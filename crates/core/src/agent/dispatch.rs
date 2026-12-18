@@ -5,7 +5,7 @@
 //! mutating call (`Tool::is_read_only() == false`) first acquires:
 //!
 //! * one lock per path returned by [`Tool::affected_paths`] — the lock keys are
-//!   resolved (relative paths against `working_dir`), lexically normalized,
+//!   resolved (relative paths against `working_dir`), canonicalized where possible,
 //!   sorted and deduplicated, and acquired in sorted order so two calls can
 //!   never deadlock on overlapping path sets;
 //! * or, when the tool reports no affected paths (for example `bash`), the
@@ -14,8 +14,8 @@
 //! Different paths therefore proceed concurrently, while calls touching the
 //! same path are serialized. The global lock serializes no-path mutating calls
 //! with each other; per-path calls deliberately do not take it, which is what
-//! lets edits to different paths overlap. Lock ownership is shared across
-//! turns of one [`super::AgentRunner`]. Cancellation races the whole batch:
+//! lets edits to different paths overlap. Path lock ownership spans all
+//! runners, including workers of [`super::AgentRunner`]. Cancellation races the whole batch:
 //! when the turn
 //! token fires, unfinished calls are dropped and receive synthetic
 //! `"Cancelled by user"` results so history stays coherent.
@@ -25,7 +25,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Weak};
 
 use futures::future;
 use serde_json::Value;
@@ -49,28 +49,57 @@ use super::CANCELLED_BY_USER_OUTPUT;
 pub(crate) struct MutationLocks {
     /// Serializes mutating calls that report no affected paths (`bash`, ...).
     global: Mutex<()>,
-    /// One async mutex per normalized path, created on first use.
-    paths: Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
 }
+
+type PathRegistry = HashMap<PathBuf, Weak<Mutex<()>>>;
 
 impl MutationLocks {
     pub(crate) fn new() -> Self {
         Self::default()
     }
 
-    /// Look up (or create) the lock for each sorted, deduplicated path key.
-    async fn locks_for(&self, keys: &[PathBuf]) -> Vec<Arc<Mutex<()>>> {
-        let mut registry = self.paths.lock().await;
+    /// Share file locks across all runners. The no-path lock stays local to
+    /// the runner family so a waiting shell cannot block unrelated chats.
+    async fn locks_for(keys: &[PathBuf]) -> Vec<Arc<Mutex<()>>> {
+        static PATHS: LazyLock<Mutex<PathRegistry>> = LazyLock::new(Mutex::default);
+        let mut registry = PATHS.lock().await;
+        if registry.len() >= 512 {
+            registry.retain(|_, lock| lock.strong_count() > 0);
+        }
         keys.iter()
             .map(|key| {
-                Arc::clone(
-                    registry
-                        .entry(key.clone())
-                        .or_insert_with(|| Arc::new(Mutex::new(()))),
-                )
+                let slot = registry.entry(key.clone()).or_default();
+                if let Some(lock) = slot.upgrade() {
+                    return lock;
+                }
+                let lock = Arc::new(Mutex::new(()));
+                *slot = Arc::downgrade(&lock);
+                lock
             })
             .collect()
     }
+}
+
+/// Resolve aliases even for new files beneath linked directories. This only
+/// chooses a lock identity. Tools still check containment and permissions on
+/// their original arguments immediately before filesystem I/O.
+fn physical_key(root: &std::path::Path, path: &std::path::Path) -> Option<PathBuf> {
+    for ancestor in path.ancestors().take_while(|p| p.starts_with(root)) {
+        match std::fs::canonicalize(ancestor) {
+            Ok(mut resolved) => {
+                let tail = path.strip_prefix(ancestor).ok()?;
+                if !tail.as_os_str().is_empty() {
+                    resolved.push(tail);
+                }
+                #[cfg(any(windows, target_os = "macos"))]
+                resolved.as_mut_os_string().make_ascii_lowercase();
+                return Some(resolved);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => break,
+        }
+    }
+    None
 }
 
 /// Final, LLM-bound outcome of one tool call.
@@ -122,13 +151,22 @@ impl AgentRunner {
     /// returned outcomes are in call order regardless of completion order; a
     /// call that did not finish before cancellation is returned as a synthetic
     /// `"Cancelled by user"` outcome.
-    pub(crate) async fn execute_tool_calls(
+    pub(super) async fn execute_tool_calls(
         &self,
         assistant_id: Uuid,
         calls: &[ParsedCall],
         active_tools: &[Arc<dyn Tool>],
         mode: AgentMode,
+        mut directory: super::cwd::StepDirectory,
+        history: &[crate::Message],
     ) -> Vec<CallOutcome> {
+        directory.multiple_changes = calls
+            .iter()
+            .filter(|call| call.name == "cd")
+            .take(2)
+            .count()
+            > 1;
+        let directory = &directory;
         let session_id = self.config.session_id;
         for call in calls {
             self.emit(AgentEvent::ToolCallStarted {
@@ -149,9 +187,11 @@ impl AgentRunner {
         let futures = calls.iter().enumerate().map(|(index, call)| {
             let slots = Arc::clone(&slots);
             async move {
-                let outcome = self
-                    .execute_one_call(assistant_id, call, active_tools, mode)
-                    .await;
+                let outcome = if repeated_failure(history,call) {
+                    self.error_outcome(call, "Skipped a call that failed three consecutive times with the same arguments. Inspect the previous errors, change the approach or report the blocker.".into())
+                } else {
+                    self.execute_one_call(assistant_id, call, active_tools, mode, directory).await
+                };
                 slots.lock().await[index] = Some(outcome);
             }
         });
@@ -180,6 +220,7 @@ impl AgentRunner {
         call: &ParsedCall,
         active_tools: &[Arc<dyn Tool>],
         mode: AgentMode,
+        directory: &super::cwd::StepDirectory,
     ) -> CallOutcome {
         if let Some(error) = call.invalid_arguments_error() {
             let message = ToolError::InvalidArguments(error.to_owned()).to_string();
@@ -207,12 +248,34 @@ impl AgentRunner {
         };
 
         let args = call.argument_value();
+        if call.name == "cd" && directory.multiple_changes {
+            return self.error_outcome(
+                call,
+                "Choose one directory change per step. No directory change applied.".into(),
+            );
+        }
+        if directory.unavailable {
+            let reset = call.name == "cd"
+                && args.get("path").is_some_and(|v| {
+                    v.is_null()
+                        || v.as_str()
+                            .is_some_and(|p| std::path::Path::new(p).is_absolute())
+                });
+            if !reset
+                && !matches!(
+                    call.name.as_str(),
+                    "bash_output" | "bash_wait" | "bash_kill"
+                )
+            {
+                return self.error_outcome(call,"Saved working directory unavailable. Use cd with path=null or an absolute workspace directory.".into());
+            }
+        }
         let context = ToolContext {
             session_id: self.config.session_id,
             message_id: assistant_id,
             call_id: call.call_id.clone(),
             workspace_root: self.config.workspace_root.clone(),
-            working_dir: self.config.working_dir.clone(),
+            working_dir: directory.path.clone(),
             agent_mode: mode,
             cancel: self.config.cancel.clone(),
             file_tracker: Arc::clone(&self.config.file_tracker),
@@ -222,24 +285,39 @@ impl AgentRunner {
             events: self.config.events.clone(),
         };
 
-        let result = if tool.is_read_only() {
-            tool.execute(args, &context).await
-        } else {
-            let keys = self.lock_keys(tool.as_ref(), &args);
-            if keys.is_empty() {
-                let _guard = self.locks.global.lock().await;
+        let execute = async {
+            if tool.is_read_only() {
                 tool.execute(args, &context).await
             } else {
-                let mut guards = Vec::with_capacity(keys.len());
-                for lock in self.locks.locks_for(&keys).await {
-                    guards.push(lock.lock_owned().await);
+                let keys = self.lock_keys(tool.as_ref(), &args, &context.working_dir);
+                if keys.is_empty() {
+                    let _guard = self.locks.global.lock().await;
+                    tool.execute(args, &context).await
+                } else {
+                    let mut guards = Vec::with_capacity(keys.len());
+                    for lock in MutationLocks::locks_for(&keys).await {
+                        guards.push(lock.lock_owned().await);
+                    }
+                    let result = tool.execute(args, &context).await;
+                    // Explicit drop keeps the lock ordering obvious: every path
+                    // lock is held until the tool future has completed.
+                    drop(guards);
+                    result
                 }
-                let result = tool.execute(args, &context).await;
-                // Explicit drop keeps the lock ordering obvious: every path
-                // lock is held until the tool future has completed.
-                drop(guards);
-                result
             }
+        };
+        // Only the passive wait is interruptible. A steer never interrupts a
+        // command or edit and the assistant call still gets a paired result.
+        let result = if call.name == "bash_wait" {
+            tokio::select! {
+                biased;
+                _ = self.steer.wait_for_input() => Ok(crate::ToolOutput::text(
+                    "Wait interrupted by a new user message. No shell was stopped. Check the message before waiting again."
+                )),
+                outcome = execute => outcome,
+            }
+        } else {
+            execute.await
         };
 
         match result {
@@ -321,20 +399,82 @@ impl AgentRunner {
     /// `Tool::affected_paths` normally returns absolute resolved paths; a
     /// relative path is resolved against `working_dir` so custom tools that
     /// return raw relative paths still share locks with absolute ones.
-    fn lock_keys(&self, tool: &dyn Tool, args: &Value) -> Vec<PathBuf> {
-        let mut keys: Vec<PathBuf> = tool
-            .affected_paths(args)
+    fn lock_keys(
+        &self,
+        tool: &dyn Tool,
+        args: &Value,
+        working_dir: &std::path::Path,
+    ) -> Vec<PathBuf> {
+        let mut keys: Vec<PathBuf> = super::cwd::MUTATION_BASE
+            .sync_scope(working_dir.to_owned(), || tool.affected_paths(args))
             .into_iter()
             .map(|path| {
                 if path.is_absolute() {
                     normalize_lexical(&path)
                 } else {
-                    resolve_path(&self.config.working_dir, &path)
+                    resolve_path(working_dir, &path)
                 }
             })
             .collect();
+        let aliases: Vec<_> = keys
+            .iter()
+            .filter_map(|path| physical_key(&self.config.workspace_root, path))
+            .collect();
+        keys.extend(aliases);
         keys.sort();
         keys.dedup();
         keys
     }
+}
+
+/// Look only at the previous three complete request/result pairs in this
+/// turn. A steer, another request, any successful sibling or a compaction
+/// breaks the streak. A user may always explicitly ask to try again.
+fn repeated_failure(history: &[crate::Message], call: &ParsedCall) -> bool {
+    use super::call::CallArguments;
+    use crate::{MessagePart, Role};
+    let CallArguments::Parsed(args) = &call.arguments else {
+        return false;
+    };
+    if matches!(call.name.as_str(), "bash_wait" | "bash_output")
+        || (call.name == "subagent"
+            && matches!(
+                args.get("action").and_then(|v| v.as_str()),
+                Some("wait" | "list")
+            ))
+    {
+        return false;
+    }
+    let mut previous = history.iter().rev().skip(1); // current assistant is already stored
+    for _ in 0..3 {
+        let (Some(results), Some(request)) = (previous.next(), previous.next()) else {
+            return false;
+        };
+        if results.role != Role::Tool || request.role != Role::Assistant || results.parts.len() != 1
+        {
+            return false;
+        }
+        let MessagePart::ToolResult {
+            call_id,
+            is_error: true,
+            name,
+            ..
+        } = &results.parts[0]
+        else {
+            return false;
+        };
+        if name != &call.name {
+            return false;
+        }
+        let mut attempts = request
+            .parts
+            .iter()
+            .filter(|p| matches!(p, MessagePart::ToolCall { .. }));
+        if !matches!(attempts.next(),Some(MessagePart::ToolCall{call_id:id,name:tool,arguments}) if id==call_id && tool==name && arguments==args)
+            || attempts.next().is_some()
+        {
+            return false;
+        }
+    }
+    true
 }

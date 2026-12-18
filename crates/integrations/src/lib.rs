@@ -7,6 +7,7 @@
 //! * `lsp` — lazy LSP diagnostics client over stdio (T2.F1)
 //! * `mcp` — MCP stdio + Streamable HTTP client and tool bridge (T2.F2)
 
+mod child_command;
 pub mod config;
 pub mod env_secrets;
 pub mod lsp;

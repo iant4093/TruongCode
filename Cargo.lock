@@ -3869,6 +3869,7 @@ dependencies = [
  "tokio-util",
  "toml",
  "uuid",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -3969,6 +3970,7 @@ dependencies = [
  "directories",
  "futures",
  "ignore",
+ "libc",
  "opencode-core",
  "opencode-integrations",
  "opencode-providers",
@@ -3981,6 +3983,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "toml",
  "tracing",
  "tracing-subscriber",
  "uuid",
@@ -6666,6 +6669,7 @@ dependencies = [
  "axum",
  "block2",
  "directories",
+ "if-addrs",
  "libc",
  "mdns-sd",
  "notify",
@@ -6697,6 +6701,8 @@ dependencies = [
  "tower",
  "tracing",
  "uuid",
+ "webview2-com",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

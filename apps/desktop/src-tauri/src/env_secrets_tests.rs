@@ -114,16 +114,52 @@ impl SecretFixture {
     }
 
     fn canonical_a(&self) -> PathBuf {
-        std::fs::canonicalize(&self.workspace_a).expect("canonical workspace a")
+        opencode_tui::runtime::canonicalize_workspace(&self.workspace_a)
+            .expect("canonical workspace a")
     }
 
     fn canonical_b(&self) -> PathBuf {
-        std::fs::canonicalize(&self.workspace_b).expect("canonical workspace b")
+        opencode_tui::runtime::canonicalize_workspace(&self.workspace_b)
+            .expect("canonical workspace b")
     }
 }
 
 async fn start(fixture: &SecretFixture) -> Arc<AppRuntime> {
     AppRuntime::start(fixture.options(), Arc::new(NullSink)).await
+}
+
+/// Produce output in the child, including the actual injected value. The
+/// redactor must mask it in captured output and every downstream consumer.
+/// Only fixed test labels and variable names appear in the command itself.
+pub(crate) fn secret_length_command(label: &str, name: &str) -> String {
+    #[cfg(windows)]
+    {
+        crate::tests::test_powershell(&format!(
+            "[Console]::WriteLine('{label}=' + $env:{name}.Length); [Console]::WriteLine($env:{name})"
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        format!(r#"printf '{label}=%s\n' "${{#{name}}}"; printenv {name}"#)
+    }
+}
+
+fn secret_values_command(fields: &[(&str, &str)]) -> String {
+    let script = fields.iter().map(|(label, name)| {
+        #[cfg(windows)]
+        {
+            format!(
+                "$value = $env:{name}; if ($null -eq $value) {{ $value = 'unset' }}; [Console]::WriteLine('{label}=' + $value)"
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            format!(r#"printf '{label}=%s\n' "${{{name}-unset}}""#)
+        }
+    }).collect::<Vec<_>>().join("; ");
+    #[cfg(windows)]
+    let script = crate::tests::test_powershell(&script);
+    script
 }
 
 fn tool_context(workspace: &Path, session: Uuid) -> ToolContext {
@@ -427,7 +463,7 @@ async fn next_bash_spawn_and_read_results_use_and_redact_new_secrets_without_res
     // Before any secret exists the variable is simply not set.
     let before = bash
         .execute(
-            json!({ "command": "printf 'pre=%s\\n' \"${T107_LIVE_TOKEN-unset}\"" }),
+            json!({ "command": secret_values_command(&[("pre", "T107_LIVE_TOKEN")]) }),
             &ctx,
         )
         .await
@@ -447,7 +483,7 @@ async fn next_bash_spawn_and_read_results_use_and_redact_new_secrets_without_res
     let first = bash
         .execute(
             json!({
-                "command": "printf 'len=%s\\n' \"${#T107_LIVE_TOKEN}\"; printenv T107_LIVE_TOKEN"
+                "command": secret_length_command("len", "T107_LIVE_TOKEN")
             }),
             &ctx,
         )
@@ -473,7 +509,7 @@ async fn next_bash_spawn_and_read_results_use_and_redact_new_secrets_without_res
     let second = bash
         .execute(
             json!({
-                "command": "printf 'len=%s\\n' \"${#T107_LIVE_TOKEN}\"; printenv T107_LIVE_TOKEN"
+                "command": secret_length_command("len", "T107_LIVE_TOKEN")
             }),
             &ctx,
         )
@@ -530,7 +566,7 @@ async fn next_bash_spawn_and_read_results_use_and_redact_new_secrets_without_res
     let spawn = bash
         .execute(
             json!({
-                "command": "printf 'bg=%s\\n' \"${#T107_LIVE_TOKEN}\"; printenv T107_LIVE_TOKEN",
+                "command": secret_length_command("bg", "T107_LIVE_TOKEN"),
                 "background": true
             }),
             &ctx,
@@ -579,7 +615,7 @@ async fn next_bash_spawn_and_read_results_use_and_redact_new_secrets_without_res
         .expect("remove secret");
     let after = bash
         .execute(
-            json!({ "command": "printf 'after=%s\\n' \"${T107_LIVE_TOKEN-unset}\"" }),
+            json!({ "command": secret_values_command(&[("after", "T107_LIVE_TOKEN")]) }),
             &ctx,
         )
         .await
@@ -622,7 +658,7 @@ async fn project_secrets_are_isolated_per_workspace_while_global_applies_everywh
     let in_a = bash_a
         .execute(
             json!({
-                "command": "printf 'a=%s\\n' \"${A_ONLY_TOKEN-unset}\"; printf 'b=%s\\n' \"${B_ONLY_TOKEN-unset}\"; printf 'g=%s\\n' \"${GLOBAL_TOKEN-unset}\""
+                "command": secret_values_command(&[("a", "A_ONLY_TOKEN"), ("b", "B_ONLY_TOKEN"), ("g", "GLOBAL_TOKEN")])
             }),
             &ctx_a,
         )
@@ -689,7 +725,7 @@ async fn project_secrets_are_isolated_per_workspace_while_global_applies_everywh
     let in_b = bash_b
         .execute(
             json!({
-                "command": "printf 'a=%s\\n' \"${A_ONLY_TOKEN-unset}\"; printf 'g=%s\\n' \"${GLOBAL_TOKEN-unset}\""
+                "command": secret_values_command(&[("a", "A_ONLY_TOKEN"), ("g", "GLOBAL_TOKEN")])
             }),
             &ctx_b,
         )
@@ -713,7 +749,7 @@ async fn project_secrets_are_isolated_per_workspace_while_global_applies_everywh
     assert_eq!(row_names(&overview_b.global), vec!["GLOBAL_TOKEN"]);
     let in_b2 = bash_b
         .execute(
-            json!({ "command": "printf 'b=%s\\n' \"${B_ONLY_TOKEN-unset}\"" }),
+            json!({ "command": secret_values_command(&[("b", "B_ONLY_TOKEN")]) }),
             &ctx_b,
         )
         .await
@@ -740,7 +776,7 @@ async fn project_secrets_are_isolated_per_workspace_while_global_applies_everywh
     let in_a_again = bash_a_again
         .execute(
             json!({
-                "command": "printf 'a=%s\\n' \"${A_ONLY_TOKEN-unset}\"; printf 'b=%s\\n' \"${B_ONLY_TOKEN-unset}\""
+                "command": secret_values_command(&[("a", "A_ONLY_TOKEN"), ("b", "B_ONLY_TOKEN")])
             }),
             &tool_context(&workspace_a_again, Uuid::new_v4()),
         )
@@ -846,7 +882,7 @@ async fn corrupt_store_is_a_clean_error_never_overwritten_and_blocks_shell_injec
         .expect("set after repair");
     let ok = bash
         .execute(
-            json!({ "command": "printf 'len=%s\\n' \"${#GOOD_NAME}\"; printenv GOOD_NAME" }),
+            json!({ "command": secret_length_command("len", "GOOD_NAME") }),
             &ctx,
         )
         .await

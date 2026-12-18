@@ -61,6 +61,7 @@ use std::time::{Duration, Instant};
 
 use notify::event::ModifyKind;
 use notify::{Config, Event, EventKind, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
+use opencode_tui::runtime::canonicalize_workspace;
 use serde::{Deserialize, Serialize};
 
 /// Tauri event carrying one debounced batch of workspace filesystem changes.
@@ -220,7 +221,7 @@ pub struct WorkspaceWatchStatus {
 /// Normalized (`/`-separated) canonical workspace root used as the event's
 /// `workspace` value. `None` when the directory cannot be canonicalized.
 pub fn workspace_watch_key(workspace_root: &Path) -> Option<String> {
-    let root = std::fs::canonicalize(workspace_root).ok()?;
+    let root = canonicalize_workspace(workspace_root).ok()?;
     Some(opencode_core::normalize_path(&root))
 }
 
@@ -569,7 +570,7 @@ impl WorkspaceWatcher {
         workspace_root: &Path,
         sink: Arc<dyn WorkspaceFilesEventSink>,
     ) -> Result<Self, String> {
-        let root = std::fs::canonicalize(workspace_root).map_err(|error| {
+        let root = canonicalize_workspace(workspace_root).map_err(|error| {
             format!(
                 "cannot watch workspace `{}`: {error}",
                 workspace_root.display()
@@ -727,7 +728,7 @@ mod tests {
 
     fn scratch_root() -> (TempDir, PathBuf) {
         let temp = TempDir::new().expect("temp workspace");
-        let root = std::fs::canonicalize(temp.path()).expect("canonical temp workspace");
+        let root = canonicalize_workspace(temp.path()).expect("canonical temp workspace");
         (temp, root)
     }
 

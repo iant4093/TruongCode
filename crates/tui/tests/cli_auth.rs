@@ -252,16 +252,9 @@ fn auth_row<'a>(payload: &'a Value, provider: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("provider `{provider}` missing from auth list: {payload}"))
 }
 
-#[cfg(unix)]
-fn assert_mode_0600(path: &std::path::Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let mode = std::fs::metadata(path)
-        .expect("auth file metadata")
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(mode, 0o600, "{} must stay mode 0600", path.display());
-}
+#[path = "support/private_store.rs"]
+mod private_store;
+use private_store::assert_regular_store;
 
 // ---------------------------------------------------------------------------
 // 1. `auth list`: presence/source/aliases only, never key material
@@ -479,7 +472,7 @@ async fn auth_remove_deletes_only_the_stored_key_atomically_and_reports_cleanly(
         )
         .await;
     assert_exit(&saved, 0, "auth set openai");
-    assert_mode_0600(&env.auth_path());
+    assert_regular_store(&env.auth_path());
 
     // --- Remove anthropic while its env var is set: stored key gone, env note.
     let removed = env
@@ -525,7 +518,7 @@ async fn auth_remove_deletes_only_the_stored_key_atomically_and_reports_cleanly(
         Some(OPENAI_SECRET),
         "the other stored entry is preserved"
     );
-    assert_mode_0600(&env.auth_path());
+    assert_regular_store(&env.auth_path());
 
     // --- Remove the last stored entry: file stays valid, mode 0600 preserved.
     let removed = env.run_cli(&["auth", "remove", "openai"], None, &[]).await;
@@ -542,7 +535,7 @@ async fn auth_remove_deletes_only_the_stored_key_atomically_and_reports_cleanly(
     );
     let auth = load_auth_file(&env.auth_path()).expect("load auth.toml");
     assert!(auth.providers.is_empty(), "all stored keys removed");
-    assert_mode_0600(&env.auth_path());
+    assert_regular_store(&env.auth_path());
 
     // --- Not-found: clean error (exit 1), env var called out when set. ------
     std::fs::remove_file(env.auth_path()).expect("remove the empty auth.toml");
@@ -630,7 +623,7 @@ async fn auth_remove_deletes_only_the_stored_key_atomically_and_reports_cleanly(
     AuthStore::new(env.auth_path())
         .save_api_key("legacy", LEGACY_SECRET)
         .expect("seed legacy stored entry");
-    assert_mode_0600(&env.auth_path());
+    assert_regular_store(&env.auth_path());
     let removed = env.run_cli(&["auth", "remove", "legacy"], None, &[]).await;
     assert_exit(&removed, 0, "auth remove stored-only provider");
     assert_no_secret(&removed, &[LEGACY_SECRET], "auth remove stored-only");

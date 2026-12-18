@@ -21,8 +21,8 @@ use opencode_core::permission::{
 use opencode_core::tool::{Tool, ToolContext, ToolError};
 use opencode_tools::env_secrets::{FailingEnvSecrets, StaticEnvSecrets};
 use opencode_tools::websearch::{
-    WebsearchClient, WebsearchProvider, WebsearchTool, EXA_API_KEY_ENV, NO_RESULTS_MESSAGE,
-    TAVILY_API_KEY_ENV,
+    WebsearchClient, WebsearchPreference, WebsearchProvider, WebsearchTool, EXA_API_KEY_ENV,
+    NO_RESULTS_MESSAGE, TAVILY_API_KEY_ENV, TEST_MAX_QUERY_CHARS,
 };
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -1835,6 +1835,246 @@ async fn output_is_capped_at_twelve_thousand_chars_and_marks_truncation() {
         );
     }
     assert_eq!(exa.request_count(), 0);
+    tavily.shutdown();
+    exa.shutdown();
+}
+
+#[tokio::test]
+async fn saved_preference_is_live_and_explicit_provider_takes_priority() {
+    let tavily = MockServer::start(vec![
+        tavily_ok(sample_tavily_hits()),
+        tavily_ok(sample_tavily_hits()),
+    ])
+    .await;
+    let exa = MockServer::start(vec![exa_json(exa_blocks())]).await;
+    let preference = Arc::new(Mutex::new(WebsearchPreference::Exa));
+    let saved = Arc::clone(&preference);
+    let tool =
+        tool_for(&tavily, &exa).with_preference_resolver(Arc::new(move || *saved.lock().unwrap()));
+    let (_temp, ctx, _) = allowing_context(AgentMode::Build);
+    tool.execute(json!({"query":"first"}), &ctx).await.unwrap();
+    assert_eq!((tavily.request_count(), exa.request_count()), (0, 1));
+    tool.execute(json!({"query":"second","provider":"tavily"}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!((tavily.request_count(), exa.request_count()), (1, 1));
+    *preference.lock().unwrap() = WebsearchPreference::Tavily;
+    tool.execute(json!({"query":"third"}), &ctx).await.unwrap();
+    assert_eq!((tavily.request_count(), exa.request_count()), (2, 1));
+    tavily.shutdown();
+    exa.shutdown();
+}
+
+#[tokio::test]
+async fn settings_probe_checks_inputs_and_reports_fallback_without_bodies() {
+    let tavily = MockServer::start(vec![MockResponse::json(429, "private-body")]).await;
+    let exa = MockServer::start(vec![exa_json(exa_blocks())]).await;
+    let tool = tool_for(&tavily, &exa);
+    for query in ["  ", "no\nnewlines", &"a".repeat(TEST_MAX_QUERY_CHARS + 1)] {
+        assert!(tool
+            .test_search(query, WebsearchPreference::Auto)
+            .await
+            .is_err());
+    }
+    assert_eq!(tavily.request_count() + exa.request_count(), 0);
+    let result = tool
+        .test_search("query", WebsearchPreference::Auto)
+        .await
+        .unwrap();
+    assert!(result.fallback && result.fallback_note.is_some());
+    assert_eq!(result.provider, "exa");
+    assert_eq!(result.results_count, 2);
+    assert_eq!(result.top[1].title, "Guide");
+    let detail = format!("{result:?}");
+    assert!(!detail.contains("private-body") && !detail.contains("First line of the guide"));
+    tavily.shutdown();
+    exa.shutdown();
+}
+
+#[tokio::test]
+async fn settings_probe_caps_titles_and_discards_urls_with_credentials() {
+    let mut hits: Vec<_> = (0..5)
+        .map(|i| json!({"url":format!("https://example.org/{i}"),"title":format!("Item {i}")}))
+        .collect();
+    let key = "tvly-test-secret-abcdef";
+    hits.insert(0, json!({"url":"https://example.org/","title":key}));
+    hits.insert(
+        0,
+        json!({"url":"https://user:password@example.org/","title":"Credential URL"}),
+    );
+    let tavily = MockServer::start(vec![tavily_ok(json!(hits))]).await;
+    let exa = MockServer::start(vec![]).await;
+    let tool = tool_for(&tavily, &exa).with_keys(Some(key), None);
+    let result = tool
+        .test_search("query", WebsearchPreference::Tavily)
+        .await
+        .unwrap();
+    assert_eq!(result.top.len(), 3);
+    assert_eq!(result.results_count, 5);
+    assert_eq!(result.top[0].title, "Item 0");
+    assert!(!format!("{result:?}").contains(key));
+    tavily.shutdown();
+    exa.shutdown();
+}
+
+#[tokio::test]
+async fn auto_cooldown_skips_recent_429_only_on_shared_tool_and_expires() {
+    let tavily = MockServer::start(vec![
+        MockResponse::json(429, "PRIVATE_BODY").with_header("Retry-After", "120"),
+        tavily_ok(sample_tavily_hits()),
+        tavily_ok(sample_tavily_hits()),
+    ])
+    .await;
+    let exa = MockServer::start(vec![exa_json(exa_blocks()), exa_json(exa_blocks())]).await;
+    let (_temp, ctx, permissions) = allowing_context(AgentMode::Plan);
+    let tool = tool_for(&tavily, &exa);
+    let first = tool.execute(json!({"query":"first"}), &ctx).await.unwrap();
+    assert!(first.content.contains("Tavily: rate limited (HTTP 429)"));
+    assert_eq!(first.metadata["attempts"].as_array().unwrap().len(), 2);
+
+    // Only the shared tool should skip the provider, and the note must not
+    // misrepresent a historical 429 as another failed network request.
+    let independent = tool_for(&tavily, &exa);
+    let fresh = independent
+        .execute(json!({"query":"fresh"}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(fresh.metadata["provider"], "tavily");
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(70)).await;
+    tokio::time::resume();
+    let second = tool
+        .clone()
+        .execute(json!({"query":"second"}), &ctx)
+        .await
+        .unwrap();
+    assert!(second
+        .content
+        .contains("Tavily skipped after a recent rate limit (HTTP 429)"));
+    assert!(!second.content.contains("PRIVATE_BODY"));
+    assert_eq!(second.metadata["provider"], "exa");
+    assert_eq!(second.metadata["cooldown_skipped"], "tavily");
+    assert_eq!(second.metadata["fallback"], true);
+    assert_eq!(second.metadata["attempts"].as_array().unwrap().len(), 1);
+    assert_eq!(second.metadata["attempts"][0]["provider"], "exa");
+    assert_eq!((tavily.request_count(), exa.request_count()), (2, 2));
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(51)).await;
+    tokio::time::resume();
+    let recovered = tool
+        .execute(json!({"query":"recovered"}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(recovered.metadata["provider"], "tavily");
+    assert_eq!(recovered.metadata["fallback"], false);
+    assert!(recovered.metadata["cooldown_skipped"].is_null());
+    assert_eq!((tavily.request_count(), exa.request_count()), (3, 2));
+    assert_eq!(permissions.requests().len(), 4);
+    tavily.shutdown();
+    exa.shutdown();
+}
+
+#[tokio::test]
+async fn explicit_saved_and_settings_requests_bypass_auto_cooldown() {
+    let tavily = MockServer::start(vec![
+        MockResponse::json(429, "PRIVATE_BODY"),
+        tavily_ok(sample_tavily_hits()),
+        tavily_ok(sample_tavily_hits()),
+        tavily_ok(sample_tavily_hits()),
+    ])
+    .await;
+    let exa = MockServer::start(vec![exa_json(exa_blocks()), exa_json(exa_blocks())]).await;
+    let (_temp, ctx, permissions) = allowing_context(AgentMode::Build);
+    let tool = tool_for(&tavily, &exa);
+    tool.execute(json!({"query":"first"}), &ctx).await.unwrap();
+    let forced = tool
+        .execute(json!({"query":"forced","provider":"tavily"}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(forced.metadata["provider"], "tavily");
+    let saved = tool
+        .clone()
+        .with_preference(WebsearchPreference::Tavily)
+        .execute(json!({"query":"saved"}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(saved.metadata["provider"], "tavily");
+    let probe = tool
+        .test_search("probe", WebsearchPreference::Auto)
+        .await
+        .unwrap();
+    assert_eq!(probe.provider, "tavily");
+    assert!(!probe.fallback);
+    let next = tool
+        .execute(json!({"query":"still cooling"}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(next.metadata["provider"], "exa");
+    assert_eq!(next.metadata["cooldown_skipped"], "tavily");
+    assert_eq!((tavily.request_count(), exa.request_count()), (4, 2));
+    assert_eq!(permissions.requests().len(), 4);
+    tavily.shutdown();
+    exa.shutdown();
+}
+
+#[tokio::test]
+async fn both_rate_limited_pauses_requests_and_recovers_on_first_deadline() {
+    let tavily = MockServer::start(vec![MockResponse::json(429, "PRIVATE_TAVILY")]).await;
+    let exa = MockServer::start(vec![
+        MockResponse::json(429, "PRIVATE_EXA").with_header("Retry-After", "10"),
+        exa_json(exa_blocks()),
+    ])
+    .await;
+    let (_temp, ctx, permissions) = allowing_context(AgentMode::Explore);
+    let tool = tool_for(&tavily, &exa);
+    let args = json!({"query":"both"});
+    let failed = tool
+        .execute(args.clone(), &ctx)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(failed.contains("by Tavily and Exa"));
+    let paused = tool
+        .execute(args.clone(), &ctx)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(paused.contains("paused") && paused.contains("Try again in"));
+    assert!(!paused.contains("PRIVATE"));
+    assert_eq!((tavily.request_count(), exa.request_count()), (1, 1));
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(11)).await;
+    tokio::time::resume();
+    let resumed = tool.execute(args, &ctx).await.unwrap();
+    assert_eq!(resumed.metadata["provider"], "exa");
+    assert_eq!((tavily.request_count(), exa.request_count()), (1, 2));
+    assert_eq!(permissions.requests().len(), 3);
+    tavily.shutdown();
+    exa.shutdown();
+}
+
+#[tokio::test]
+async fn exa_cooldown_reports_skipped_fallback_only_if_needed() {
+    let tavily = MockServer::start(vec![
+        MockResponse::json(500, "PRIVATE_BODY"),
+        tavily_ok(sample_tavily_hits()),
+        MockResponse::json(500, "PRIVATE_BODY"),
+    ])
+    .await;
+    let exa = MockServer::start(vec![MockResponse::json(429, "PRIVATE_EXA")]).await;
+    let (_temp, ctx, _) = allowing_context(AgentMode::Build);
+    let tool = tool_for(&tavily, &exa);
+    let args = json!({"query":"secondary"});
+    assert!(tool.execute(args.clone(), &ctx).await.is_err());
+    let primary = tool.execute(args.clone(), &ctx).await.unwrap();
+    assert_eq!(primary.metadata["provider"], "tavily");
+    assert_eq!(primary.metadata["fallback"], false);
+    assert!(!primary.content.contains("skipped"));
+    let failed = tool.execute(args, &ctx).await.unwrap_err().to_string();
+    assert!(failed.contains("HTTP 500") && failed.contains("Exa skipped"));
+    assert!(!failed.contains("PRIVATE"));
+    assert_eq!((tavily.request_count(), exa.request_count()), (3, 1));
     tavily.shutdown();
     exa.shutdown();
 }

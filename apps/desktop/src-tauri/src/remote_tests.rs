@@ -20,6 +20,23 @@ use super::*;
 // ---------------------------------------------------------------------------
 
 #[test]
+fn remote_snapshot_omits_pdf_and_tool_image_bytes_but_preserves_tool_output() {
+    let mut snapshot = json!({"messages":[
+        {"parts":[{"type":"document","name":"report.pdf","media_type":"application/pdf","data":"PDF_PAYLOAD"},
+                  {"type":"document","data":"OTHER_PAYLOAD"}]},
+        {"parts":[{"type":"tool_result","call_id":"call","output":"image inspected","images":[{"data":"IMAGE_PAYLOAD"}]}]}
+    ]});
+    super::redact_remote_image_parts(&mut snapshot);
+    assert_eq!(
+        snapshot,
+        json!({"messages":[
+            {"parts":[{"type":"text","text":"[PDF: report.pdf]"},{"type":"text","text":"[PDF]"}]},
+            {"parts":[{"type":"tool_result","call_id":"call","output":"image inspected"}]}
+        ]})
+    );
+}
+
+#[test]
 fn remote_snapshot_replaces_image_bytes_with_short_text_placeholders() {
     let mut snapshot = json!({
         "messages": [

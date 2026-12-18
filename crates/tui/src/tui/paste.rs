@@ -1,0 +1,90 @@
+//! Consume bracketed paste as one editing operation. Never synthesize keys.
+
+use opencode_integrations::env_secrets::MAX_ENV_SECRET_VALUE_BYTES;
+
+use super::state::{AppState, NoticeKind};
+use crate::questions::MAX_CUSTOM_ANSWER_CHARS;
+
+const MAX_PASTE_BYTES: usize = 64 * 1024;
+const MAX_PASTE_LINES: usize = 1000;
+
+impl AppState {
+    /// Insert pasted text into the focused editor. A paste cannot confirm a
+    /// request, invoke a shortcut, or submit a turn.
+    pub fn handle_paste(&mut self, text: &str) {
+        self.reset_interrupt();
+        if text.is_empty() || self.pending_secret.is_some() && self.pending_question.is_some() {
+            return;
+        }
+        if let Some(secret) = self.pending_secret.as_mut() {
+            if secret.submitting {
+                return;
+            }
+            if text.len() > MAX_ENV_SECRET_VALUE_BYTES.saturating_sub(secret.value.len())
+                || text.chars().any(char::is_control)
+            {
+                secret.error =
+                    Some("Paste a single line of up to 16 KiB without control characters.".into());
+                return;
+            }
+            secret.value.push_str(text);
+            secret.error = None;
+            return;
+        }
+        if let Some(form) = self.pending_question.as_mut() {
+            if form.submitting
+                || (!form.editing_custom && form.other_row() != Some(form.highlighted))
+            {
+                return;
+            }
+            let multiple = form.question().is_some_and(|q| q.multiple);
+            let Some(draft) = form.drafts.get_mut(form.index) else {
+                return;
+            };
+            if text.len() > 4 * MAX_CUSTOM_ANSWER_CHARS
+                || text.chars().any(char::is_control)
+                || draft.custom.len() + text.chars().count() > MAX_CUSTOM_ANSWER_CHARS
+            {
+                form.error = Some(format!(
+                    "Paste a single line of up to {MAX_CUSTOM_ANSWER_CHARS} characters."
+                ));
+                return;
+            }
+            if !form.editing_custom {
+                if !multiple {
+                    draft.selected.clear();
+                }
+                draft.cursor = draft.custom.len();
+                form.editing_custom = true;
+            }
+            for ch in text.chars() {
+                draft.insert_char(ch, MAX_CUSTOM_ANSWER_CHARS);
+            }
+            form.error = None;
+            return;
+        }
+        if self.pending_permission.is_some() || self.overlay.is_modal() {
+            return;
+        }
+        // Bound both the raw event and the result after expanding tabs.
+        let normalized = (text.len() <= MAX_PASTE_BYTES).then(|| {
+            text.replace("\r\n", "\n")
+                .replace('\r', "\n")
+                .replace('\t', "    ")
+                .chars()
+                .filter(|ch| *ch == '\n' || !ch.is_control())
+                .collect::<String>()
+        });
+        let Some(text) = normalized
+            .filter(|s| s.len() <= MAX_PASTE_BYTES && s.split('\n').count() <= MAX_PASTE_LINES)
+        else {
+            self.push_notice(
+                NoticeKind::Error,
+                "Paste exceeds 64 KiB or 1,000 lines. Paste a smaller selection.",
+            );
+            return;
+        };
+        self.close_overlay();
+        self.composer.insert_str(&text);
+    }
+}

@@ -1,0 +1,110 @@
+import { SETTINGS_TABS, type SettingsTabId } from './settings';
+
+// Only static labels are searchable. Never include the DOM contents, user
+// configuration, project names or values from the Secrets panel in the index.
+type Section = readonly [label: string, keywords: string];
+const sections: Record<SettingsTabId, readonly Section[]> = {
+  preferences: [
+    ['Interface layout', 'side tabs top tabs inbox navigation'],
+    ['Sidebar', 'visible toggle navigation'],
+    ['Follow-up behavior', 'composer steer queue follow up messages'],
+    ['Submit question answers with', 'enter keyboard return shortcut'],
+    ['Spellcheck', 'spelling editor'],
+    ['Auto-accept permissions by default', 'approval access allow edits'],
+    ['Background shells', 'auto resume when command finishes bash'],
+    ['Web search', 'tavily exa api key default provider keyless'],
+    ['Test search', 'query check latency fallback web'],
+    ['Terminal shell', 'zsh bash executable path'],
+    ['Terminal font size', 'text zoom'],
+    ['Font family', 'terminal typography typeface'],
+    ['Line height', 'terminal spacing'],
+    ['Cursor style', 'terminal block bar underline'],
+    ['Cursor blink', 'terminal blinking'],
+    ['Color palette', 'terminal colours theme contrast'],
+    ['Workspace', 'folder directory change setup open workspace'],
+  ],
+  appearance: [
+    ['Color scheme', 'dark light system colour'],
+    ['Theme preset', 'contrast colors colours dark light'],
+    ['UI Font', 'interface typeface family'],
+    ['Code Font', 'editor monospace typeface family'],
+    ['Zoom', 'size scale interface'],
+    ['Reduce motion', 'animation accessibility'],
+  ],
+  notifications: [
+    ['Desktop notifications', 'agent questions permissions errors system alerts'],
+    ['Sound pack', 'chime audio interface preview'],
+    ['Volume', 'chime audio mute sound'],
+  ],
+  shortcuts: [['Shortcuts', 'keyboard keybindings chords remap reset hotkeys']],
+  providers: [['Providers', 'connect credentials api key setup anthropic openai']],
+  models: [
+    ['Models', 'visibility hide show all model picker'],
+    ['Title generation model', 'automatic rename sessions'],
+    ['Explore subagent model', 'read only research'],
+    ['General subagent model', 'build edit delegation'],
+    ['Custom agents', 'definitions roles'],
+  ],
+  commands: [['Commands', 'custom slash prompt templates markdown']],
+  agents: [['Agents', 'custom definitions tools temperature steps primary subagent roles']],
+  skills: [['Skills', 'custom instructions markdown skill.md']],
+  projects: [['Projects', 'folder recent workspace open remove directory']],
+  worktrees: [
+    ['Worktrees', 'git branches checkout remove'],
+    ['New worktree', 'create git branch'],
+    ['Startup script', 'setup commands worktree initialization'],
+  ],
+  about: [['About', 'version release license github'], ['Updates', 'check install upgrade updater']],
+  server: [['Server', 'connection local runtime status']],
+  permissions: [['Permissions', 'allow deny ask approval rules glob read edit bash shell webfetch browser mcp']],
+  mcp: [['MCP servers', 'model context protocol remote local stdio oauth resources tools import']],
+  secrets: [['Secrets', 'api keys environment variables tokens global project workspace']],
+};
+
+function normalize(value: string) {
+  return value.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+}
+
+export interface SettingHit {
+  tab: SettingsTabId;
+  group: string;
+  label: string;
+}
+
+const catalog = SETTINGS_TABS.flatMap(({ id, label: group }) =>
+  sections[id].map(([label, keywords]) => ({
+    hit: { tab: id, group, label },
+    fields: normalize([group, label, keywords].join(' ')),
+    name: normalize(label),
+  })),
+);
+
+/** Keep each tab together and put exact label hits ahead of keyword hits. */
+export function searchSettings(raw: string): SettingHit[][] {
+  const query = normalize(raw);
+  if (!query) return [];
+  const words = query.split(' ');
+  const matches = catalog.filter(({ fields }) => words.every((word) => fields.includes(word)));
+  const rank = (name: string) => name === query ? 0 : name.startsWith(query) ? 1 : name.includes(query) ? 2 : 3;
+  matches.sort((a, b) => rank(a.name) - rank(b.name));
+  const groups = new Map<SettingsTabId, SettingHit[]>();
+  for (const { hit } of matches) {
+    const group = groups.get(hit.tab) ?? [];
+    group.push(hit);
+    groups.set(hit.tab, group);
+  }
+  return Array.from(groups.values());
+}
+
+export function settingsTarget(panel: HTMLElement, label: string): HTMLElement {
+  const nodes = panel.querySelectorAll<HTMLElement>(
+    '.section-title, .settings-pref-title, .settings-card-title, .settings-page-title, [role="group"][aria-label]',
+  );
+  for (const node of nodes) {
+    if ((node.getAttribute('aria-label') ?? node.textContent)?.trim() === label) {
+      return node.closest<HTMLElement>('.settings-pref-row') ?? node;
+    }
+  }
+  // Some controls depend on runtime availability, e.g. a Git workspace.
+  return panel.querySelector<HTMLElement>('.settings-page-title, .section-title') ?? panel;
+}

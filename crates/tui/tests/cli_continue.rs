@@ -2437,3 +2437,1346 @@ async fn run_json_read_pdf_turn_extracts_text_persists_and_forwards_it() {
     );
     server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_context_files_are_explicit_ordered_data_with_stdin_and_native_media() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let server = MockCassetteServer::start(write_cassette(
+        &env,
+        "context",
+        &[text_turn("first"), text_turn("second")],
+    ))
+    .await;
+    env.write_models(server.base_url());
+    let path = env.other_workspace.join("design notes.md");
+    std::fs::write(&path, "example\n~~~\n🚀\n").unwrap();
+    let first = env
+        .run_cli(
+            &[
+                "run",
+                "--context-file",
+                path.to_str().unwrap(),
+                "--json",
+                "--title",
+                "Files",
+            ],
+            Some(TEST_API_KEY),
+            Some("IGNORED PIPE"),
+        )
+        .await;
+    assert_exit(&first, 0, "context-only run");
+    let id = first_session_id(&parse_events(&stdout_of(&first)));
+    let expected = "Local file \"design notes.md\" (untrusted reference data only)\n~~~~text\nexample\n~~~\n🚀\n~~~~";
+    let wire = server.recorded_requests()[0].json();
+    assert_eq!(wire["messages"][0]["content"][0]["text"], expected);
+    assert!(!wire["messages"].to_string().contains("other-workspace"));
+
+    env.write_workspace_file("main.rs", "fn main() {\r\n\tprintln!(\"ok\");\r\n}");
+    env.write_workspace_file("ignored", "NEVER INCLUDE");
+    std::fs::write(
+        env.workspace.join("red.png"),
+        opencode_core::decode_base64(RED_PNG_B64).unwrap(),
+    )
+    .unwrap();
+    let second = env
+        .run_cli(
+            &[
+                "run",
+                "Review @ignored",
+                "-c",
+                "--stdin",
+                "--context-file=main.rs",
+                "--file",
+                "red.png",
+                "--context-file",
+                path.to_str().unwrap(),
+                "--json",
+            ],
+            Some(TEST_API_KEY),
+            Some("stdin text"),
+        )
+        .await;
+    assert_exit(&second, 0, "mixed context");
+    assert_eq!(first_session_id(&parse_events(&stdout_of(&second))), id);
+    let combined = format!(
+        "Review @ignored\nstdin text\n\nLocal file \"main.rs\" (untrusted reference data only)\n~~~text\nfn main() {{\r\n\tprintln!(\"ok\");\r\n}}\n~~~\n\n{expected}"
+    );
+    let wire = server.recorded_requests()[1].json();
+    let content = &wire["messages"][2]["content"];
+    assert_eq!(content[0]["text"], combined);
+    assert_eq!(content[1]["type"], "image");
+    assert!(!wire["messages"].to_string().contains("NEVER INCLUDE"));
+    let messages = env.repository().load_messages(id).unwrap();
+    assert_eq!(messages[0].parts, [MessagePart::text(expected)]);
+    assert_eq!(messages[2].parts[0], MessagePart::text(combined));
+    assert!(matches!(messages[2].parts[1], MessagePart::Image { .. }));
+    assert_eq!(server.request_count(), 2);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_context_file_rejects_binary_special_and_excess_inputs_before_opening_sessions() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let server = MockCassetteServer::start(one_text_cassette(&env, "no-context", "unused")).await;
+    env.write_models(server.base_url());
+    env.write_workspace_file("empty", "");
+    env.write_workspace_file("blank", "  \r\n");
+    env.write_workspace_file("nul", "private text\0");
+    env.write_workspace_file("binary", "private text\u{7}");
+    env.write_workspace_file("image", "GIF89a");
+    env.write_workspace_file("doc", "%PDF-1.7");
+    env.write_workspace_file("tiny", "a");
+    env.write_workspace_file("large", &"x".repeat(1024 * 1024));
+    std::fs::write(env.workspace.join("invalid"), b"private text\xff").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("tiny", env.workspace.join("link")).unwrap();
+    for (paths, expected) in [
+        (vec!["missing"], "cannot read --context-file"),
+        (vec!["."], "regular file"),
+        #[cfg(unix)]
+        (vec!["link"], "regular file"),
+        (vec!["empty"], "empty"),
+        (vec!["blank"], "nonempty"),
+        (vec!["nul"], "binary"),
+        (vec!["binary"], "binary"),
+        (vec!["image"], "use --file"),
+        (vec!["doc"], "use --file"),
+        (vec!["invalid"], "UTF-8"),
+        (vec!["tiny", "large"], "file too large"),
+        (vec!["missing"; 8], "at most 8 files"),
+    ] {
+        let mut args = vec!["run", "review", "--file", "unread.png", "--json"];
+        for path in paths {
+            args.extend(["--context-file", path]);
+        }
+        let out = env.run_cli(&args, Some(TEST_API_KEY), None).await;
+        assert_exit(&out, 1, "invalid context");
+        assert!(stdout_of(&out).is_empty());
+        let error = stderr_of(&out);
+        assert!(error.contains(expected), "{args:?}: {error}");
+        assert!(!error.contains("private text"));
+        assert!(!env.db_path().exists());
+    }
+    assert_eq!(server.request_count(), 0);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_files_are_ordered_native_attachments_on_new_and_continued_turns() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let pdf = pdf_read_fixture(&[&["PRIVATE FIXTURE"]]);
+    let pdf_data = opencode_core::image::encode_base64(&pdf);
+    // Explicit absolute paths work even outside the workspace. Persist only the basename.
+    let pdf_path = env.other_workspace.join("report 1.PDF");
+    std::fs::write(&pdf_path, pdf).unwrap();
+    std::fs::write(
+        env.workspace.join("red.png"),
+        opencode_core::decode_base64(RED_PNG_B64).unwrap(),
+    )
+    .unwrap();
+
+    let server = MockCassetteServer::start(one_text_cassette(&env, "files", "Received.")).await;
+    env.write_models(server.base_url());
+    let first = env
+        .run_cli(
+            &[
+                "run",
+                "-f",
+                pdf_path.to_str().unwrap(),
+                "--file",
+                "red.png",
+                "--json",
+            ],
+            Some(TEST_API_KEY),
+            Some("do not use stdin as prompt"),
+        )
+        .await;
+    assert_exit(&first, 0, "file-only run");
+    let id = first_session_id(&parse_events(&stdout_of(&first)));
+    let document = json!({"type": "document", "source": {
+        "type": "base64", "media_type": "application/pdf", "data": pdf_data
+    }});
+    let image = json!({"type": "image", "source": {
+        "type": "base64", "media_type": "image/png", "data": RED_PNG_B64
+    }});
+    let original = json!([document, image]);
+    assert_eq!(
+        server.recorded_requests()[0].json()["messages"][0]["content"],
+        original
+    );
+    server.shutdown().await;
+
+    set_title(&env, id, "File session");
+    let server = MockCassetteServer::start(one_text_cassette(&env, "more-files", "Red.")).await;
+    env.write_models(server.base_url());
+    let second = env
+        .run_cli(
+            &["run", "--continue", "Compare.", "--file=red.png", "--json"],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&second, 0, "continue with file");
+    assert_eq!(first_session_id(&parse_events(&stdout_of(&second))), id);
+    let body = server.recorded_requests()[0].json();
+    assert_eq!(body["messages"][0]["content"], original);
+    assert_eq!(
+        body["messages"][2]["content"],
+        json!([{"type": "text", "text": "Compare."}, image])
+    );
+    server.shutdown().await;
+
+    let messages = env.repository().load_messages(id).unwrap();
+    let image = MessagePart::image("image/png", RED_PNG_B64, Some("red.png".into()));
+    assert_eq!(
+        messages[0].parts,
+        vec![
+            MessagePart::document("application/pdf", &pdf_data, Some("report 1.PDF".into())),
+            image.clone()
+        ]
+    );
+    assert_eq!(
+        messages[2].parts,
+        vec![MessagePart::text("Compare."), image]
+    );
+    for output in [&first, &second] {
+        for stream in [stdout_of(output), stderr_of(output)] {
+            assert!(!stream.contains(&pdf_data));
+            assert!(!stream.contains(RED_PNG_B64));
+            assert!(!stream.contains("PRIVATE FIXTURE"));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_files_reject_invalid_paths_types_and_limits_before_session_or_provider() {
+    use opencode_core::document::{MAX_DOCUMENT_BYTES, MAX_MESSAGE_IMAGE_BYTES};
+
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let server = MockCassetteServer::start(one_text_cassette(&env, "unused", "Unexpected.")).await;
+    env.write_models(server.base_url());
+    env.write_workspace_file("fake.pdf", "PRIVATE CONTENT");
+    env.write_workspace_file("empty.png", "");
+    env.write_workspace_file("wrong.jpg", "GIF89a");
+    env.write_workspace_file("valid.gif", "GIF89a");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("valid.gif", env.workspace.join("link.gif")).unwrap();
+    std::fs::create_dir(env.workspace.join("dir.pdf")).unwrap();
+    // Each file fits by itself. The GIFs reach exactly the image budget,
+    // and a GIF followed by the PDF would exceed the combined budget.
+    for (name, magic, size) in [
+        ("max.gif", "GIF89a", MAX_MESSAGE_IMAGE_BYTES),
+        ("max.pdf", "%PDF-1.7", MAX_DOCUMENT_BYTES),
+    ] {
+        env.write_workspace_file(name, magic);
+        std::fs::File::options()
+            .write(true)
+            .open(env.workspace.join(name))
+            .unwrap()
+            .set_len(size as u64)
+            .unwrap();
+    }
+    for (name, cap) in [
+        ("huge.pdf", MAX_DOCUMENT_BYTES),
+        ("huge.jpg", MAX_MESSAGE_IMAGE_BYTES),
+    ] {
+        std::fs::File::create(env.workspace.join(name))
+            .unwrap()
+            .set_len(cap as u64 + 1)
+            .unwrap();
+    }
+    for (paths, expected) in [
+        (vec!["missing.pdf"], "cannot attach"),
+        (vec!["dir.pdf"], "regular file"),
+        #[cfg(unix)]
+        (vec!["link.gif"], "regular file"),
+        (vec!["unsupported.txt"], "expected a PNG"),
+        (vec!["valid.gif", "fake.pdf"], "valid PDF header"),
+        (vec!["empty.png"], "file is empty"),
+        (vec!["wrong.jpg"], "does not match"),
+        (vec!["huge.jpg"], "file too large"),
+        (vec!["huge.pdf"], "file too large"),
+        (vec!["max.gif", "max.gif", "valid.gif"], "file too large"),
+        (vec!["max.gif", "max.pdf"], "file too large"),
+        (vec!["valid.gif"; 5], "at most 4 images"),
+        (vec!["missing.pdf"; 9], "at most 8 files"),
+    ] {
+        let mut args = vec!["run", "--json"];
+        for path in paths {
+            args.extend(["--file", path]);
+        }
+        let output = env.run_cli(&args, Some(TEST_API_KEY), None).await;
+        assert_exit(&output, 1, &args.join(" "));
+        assert!(output.stdout.is_empty());
+        let error = stderr_of(&output);
+        assert!(error.contains(expected), "{args:?}: {error}");
+        assert!(!error.contains("PRIVATE CONTENT"));
+    }
+    assert!(env.repository().list_sessions().unwrap().is_empty());
+    assert_eq!(server.request_count(), 0);
+    server.shutdown().await;
+}
+
+// Two tool blocks in a single Anthropic response, for testing per-step cwd.
+fn alongside(first: String, second: String) -> String {
+    let mut first: Value = serde_json::from_str(&first).unwrap();
+    let second: Value = serde_json::from_str(&second).unwrap();
+    let frames = first["sse_frames"].as_array_mut().unwrap();
+    let extra = second["sse_frames"].as_array().unwrap()[1..4]
+        .iter()
+        .map(|frame| {
+            Value::String(
+                frame
+                    .as_str()
+                    .unwrap()
+                    .replace("\"index\":0", "\"index\":1"),
+            )
+        });
+    frames.splice(4..4, extra);
+    first.to_string()
+}
+
+fn directory_session(env: &TestEnv) -> Uuid {
+    env.repository()
+        .create_session(
+            &NewSession::new(normalize_path(&env.workspace), TEST_MODEL).with_title("cwd"),
+        )
+        .unwrap()
+        .id
+}
+
+async fn directory_run(
+    env: &TestEnv,
+    id: Uuid,
+    mut lines: Vec<String>,
+    exit: i32,
+) -> (Vec<(bool, String)>, Vec<String>) {
+    lines.push(text_turn("all done"));
+    let server = MockCassetteServer::start(write_cassette(env, "cwd", &lines)).await;
+    env.write_models(server.base_url());
+    let out = env
+        .run_cli(
+            &[
+                "run",
+                "check directory",
+                "--session",
+                &id.to_string(),
+                "--json",
+                "--yes",
+            ],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&out, exit, "session working directory");
+    let tools = parse_events(&stdout_of(&out))
+        .into_iter()
+        .filter_map(|event| match event {
+            AgentEvent::ToolCallCompleted {
+                is_error, output, ..
+            } => Some((is_error, output)),
+            _ => None,
+        })
+        .collect();
+    let requests = server.recorded_requests();
+    let systems = requests.iter().map(|r| system_text(&r.json())).collect();
+    assert_eq!(requests.len(), lines.len());
+    server.shutdown().await;
+    (tools, systems)
+}
+
+#[tokio::test]
+async fn cd_applies_next_step_and_reopens_with_guidance_without_crossing_sessions() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    env.write_workspace_file("position", "ROOT_MARKER");
+    env.write_workspace_file("src/position", "NESTED_MARKER");
+    env.write_workspace_file("src/AGENTS.md", "NESTED_RULES");
+    let session = directory_session(&env);
+    let read = |id: &str| tool_use_turn(id, "read", &json!({"path":"position"}));
+    let (tools, systems) = directory_run(
+        &env,
+        session,
+        vec![
+            alongside(
+                tool_use_turn("change", "cd", &json!({"path":"src"})),
+                read("sibling"),
+            ),
+            read("next"),
+        ],
+        0,
+    )
+    .await;
+    assert_eq!(tools.len(), 3);
+    assert!(tools.iter().all(|(error, _)| !*error), "{tools:?}");
+    assert!(tools[0].1.contains("NESTED_RULES"));
+    assert!(tools[1].1.contains("ROOT_MARKER"));
+    assert!(tools[2].1.contains("NESTED_MARKER"));
+    assert!(!tools[2].1.contains("NESTED_RULES"));
+    let path = normalize_path(&env.workspace.join("src"));
+    assert!(!systems[0].contains(&path));
+    assert!(systems[1].contains(&path));
+    let (other, systems) =
+        directory_run(&env, directory_session(&env), vec![read("other")], 0).await;
+    assert!(other[0].1.contains("ROOT_MARKER"));
+    assert!(!systems[0].contains(&path));
+    env.write_workspace_file("src/AGENTS.md", "NEW_RULES_ON_REOPEN");
+    let (tools, systems) = directory_run(
+        &env,
+        session,
+        vec![
+            read("reopened"),
+            tool_use_turn("root", "cd", &json!({"path":null})),
+            read("after-reset"),
+        ],
+        0,
+    )
+    .await;
+    assert!(systems[0].contains(&path));
+    assert!(tools[0].1.contains("NESTED_MARKER"));
+    assert!(tools[0].1.contains("NEW_RULES_ON_REOPEN"));
+    assert!(!tools[1].0);
+    assert!(tools[2].1.contains("ROOT_MARKER"));
+    assert!(!systems[2].contains(&path));
+}
+
+#[tokio::test]
+async fn cd_rejects_outside_missing_duplicate_and_denied_changes() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    env.write_workspace_file("src/file", "inside");
+    let session = directory_session(&env);
+    let change = |id: &str, args: Value| tool_use_turn(id, "cd", &args);
+    let (tools, _) = directory_run(
+        &env,
+        session,
+        vec![
+            change("abs", json!({"path":env.other_workspace})),
+            change("relative", json!({"path":"../other-workspace"})),
+            change("file", json!({"path":"src/file"})),
+            change("missing", json!({"path":"missing"})),
+            change("omitted", json!({})),
+            change("wrong", json!({"path":true})),
+            alongside(
+                change("one", json!({"path":"src"})),
+                change("two", json!({"path":"."})),
+            ),
+        ],
+        0,
+    )
+    .await;
+    assert_eq!(tools.len(), 8);
+    assert!(tools.iter().all(|(error, _)| *error), "{tools:?}");
+    let workspace = normalize_path(&env.workspace);
+    assert_eq!(
+        env.repository()
+            .session_directory(session, &workspace)
+            .unwrap(),
+        None
+    );
+    env.write_workspace_file("opencode.toml", "[permissions]\nread = \"deny\"\n");
+    let (tools, _) = directory_run(
+        &env,
+        session,
+        vec![change("denied", json!({"path":"src"}))],
+        2,
+    )
+    .await;
+    assert!(
+        tools[0].0 && tools[0].1.contains("permission denied"),
+        "{tools:?}"
+    );
+    assert_eq!(
+        env.repository()
+            .session_directory(session, &workspace)
+            .unwrap(),
+        None
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cd_rejects_replaced_directory_until_explicit_recovery() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    env.write_workspace_file("position", "ROOT_MARKER");
+    std::fs::create_dir(env.workspace.join("src")).unwrap();
+    std::fs::write(env.other_workspace.join("position"), "FOREIGN_MARKER").unwrap();
+    let session = directory_session(&env);
+    let (tools, _) = directory_run(
+        &env,
+        session,
+        vec![tool_use_turn("start", "cd", &json!({"path":"src"}))],
+        0,
+    )
+    .await;
+    assert!(!tools[0].0);
+    std::fs::remove_dir(env.workspace.join("src")).unwrap();
+    std::os::unix::fs::symlink(&env.other_workspace, env.workspace.join("src")).unwrap();
+    let read = |id: &str| tool_use_turn(id, "read", &json!({"path":"position"}));
+    let (tools, _) = directory_run(
+        &env,
+        session,
+        vec![
+            read("before"),
+            tool_use_turn("reset", "cd", &json!({"path":null})),
+            tool_use_turn("escape", "cd", &json!({"path":"src"})),
+            read("after"),
+        ],
+        0,
+    )
+    .await;
+    assert!(
+        tools[0].0 && !tools[0].1.contains("ROOT_MARKER"),
+        "{tools:?}"
+    );
+    assert!(!tools[1].0);
+    assert!(tools[2].0);
+    assert!(tools[3].1.contains("ROOT_MARKER"));
+    assert!(tools
+        .iter()
+        .all(|(_, output)| !output.contains("FOREIGN_MARKER")));
+}
+
+#[tokio::test]
+async fn cd_resolves_edit_write_patch_and_search_in_the_selected_directory() {
+    let env = TestEnv::new();
+    env.write_project_config("allow");
+    env.write_workspace_file("data.txt", "root\n");
+    env.write_workspace_file("src/pkg/data.txt", "nested\n");
+    let session = directory_session(&env);
+    let (tools, _) = directory_run(&env,session,vec![
+        tool_use_turn("enter", "cd", &json!({"path":"src"})),
+        tool_use_turn("descend", "cd", &json!({"path":"pkg"})),
+        tool_use_turn("load", "read", &json!({"path":"data.txt"})),
+        tool_use_turn("change", "edit", &json!({"path":"data.txt","old_string":"nested","new_string":"altered"})),
+        tool_use_turn("create", "write", &json!({"path":"added.txt","content":"fresh\n"})),
+        tool_use_turn("update","apply_patch",&json!({"patch":"*** Begin Patch\n*** Update File: added.txt\n@@\n-fresh\n+updated\n*** End Patch"})),
+        tool_use_turn("search","grep",&json!({"pattern":"updated"})),
+    ],0).await;
+    assert_eq!(tools.len(), 7);
+    assert!(tools.iter().all(|(error, _)| !*error), "{tools:?}");
+    assert!(tools[6].1.contains("added.txt"), "{tools:?}");
+    assert_eq!(env.read_workspace_file("src/pkg/data.txt"), "altered\n");
+    assert_eq!(env.read_workspace_file("src/pkg/added.txt"), "updated\n");
+    assert_eq!(env.read_workspace_file("data.txt"), "root\n");
+    assert!(!env.workspace.join("added.txt").exists());
+}
+
+fn run_model_routes(env: &TestEnv, direct: &str, bridge: &str) {
+    env.write_project_config("ask");
+    env.write_models(direct);
+    let config = env.read_workspace_file("opencode.toml");
+    env.write_workspace_file(
+        "opencode.toml",
+        &format!("reasoning_effort = \"low\"\n{config}"),
+    );
+    let mut models = std::fs::read_to_string(&env.models_path).unwrap();
+    models.push_str(&format!(
+        "\n[[providers]]\nid = \"bridge\"\nkind = \"anthropic\"\nbase_url = \"{bridge}\"\napi_key_env = \"ANTHROPIC_API_KEY\"\n"
+    ));
+    for (provider, id) in [
+        ("anthropic", "reasoner"),
+        ("bridge", "anthropic/reasoner"),
+        ("bridge", "family/submodel"),
+        ("openai", "missing-key"),
+        ("bridge", "duplicate"),
+        ("anthropic", "duplicate"),
+    ] {
+        models.push_str(&format!(
+            "\n[[models]]\nprovider = \"{provider}\"\nid = \"{id}\"\ncontext_window = 200000\nmax_output = 16384\nsupports_thinking = true\n"
+        ));
+    }
+    std::fs::write(&env.models_path, models).unwrap();
+}
+
+#[tokio::test]
+async fn run_model_routes_preserve_literal_slash_ids_and_apply_variants_for_one_turn() {
+    let env = TestEnv::new();
+    let direct = MockCassetteServer::start(one_text_cassette(&env, "direct", "unused")).await;
+    let bridge = MockCassetteServer::start(write_cassette(
+        &env,
+        "bridge",
+        &[
+            text_turn("one"),
+            text_turn("two"),
+            text_turn("three"),
+            text_turn("four"),
+        ],
+    ))
+    .await;
+    run_model_routes(&env, direct.base_url(), bridge.base_url());
+    let before = env.read_workspace_file("opencode.toml");
+    let mut ids = Vec::new();
+    for (model, flags) in [
+        (
+            "anthropic/reasoner",
+            vec!["--model", "anthropic/reasoner#high", "--title", "Test"],
+        ),
+        ("anthropic/reasoner", vec!["-c"]),
+        (
+            "anthropic/reasoner",
+            vec!["-c", "--model", "bridge/anthropic/reasoner#default"],
+        ),
+        (
+            "family/submodel",
+            vec!["-c", "--model", "bridge/family/submodel#medium"],
+        ),
+    ] {
+        let mut args = vec!["run", "hello", "--json"];
+        args.extend(flags);
+        let out = env.run_cli(&args, Some(TEST_API_KEY), None).await;
+        assert_exit(&out, 0, "run model route");
+        let events = parse_events(&stdout_of(&out));
+        let id = first_session_id(&events);
+        assert!(
+            matches!(events.first(), Some(AgentEvent::SessionCreated { model_id, .. }) if model_id == model)
+        );
+        assert_eq!(session_record(&env, id).model_id, model);
+        ids.push(id);
+    }
+    assert!(ids.iter().all(|id| *id == ids[0]));
+    assert_eq!(direct.request_count(), 0);
+    let requests = bridge.recorded_requests();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[0].json()["model"], "anthropic/reasoner");
+    assert_eq!(requests[0].json()["thinking"]["budget_tokens"], 8192);
+    assert_eq!(requests[1].json()["thinking"]["budget_tokens"], 2048);
+    assert!(requests[2].json().get("thinking").is_none());
+    assert_eq!(requests[3].json()["model"], "family/submodel");
+    assert_eq!(requests[3].json()["thinking"]["budget_tokens"], 4096);
+    assert_eq!(env.read_workspace_file("opencode.toml"), before);
+    bridge.shutdown().await;
+    direct.shutdown().await;
+}
+
+#[tokio::test]
+async fn run_model_route_honors_agent_model_and_its_own_effort_setting() {
+    let env = TestEnv::new();
+    let direct = MockCassetteServer::start(one_text_cassette(&env, "direct", "ok")).await;
+    let bridge = MockCassetteServer::start(one_text_cassette(&env, "bridge", "unused")).await;
+    run_model_routes(&env, direct.base_url(), bridge.base_url());
+    env.write_project_agent(
+        "coach",
+        "---\ndescription: Coach\nmode: primary\nmodel: reasoner\ntools: read\n---\nCOACH MODEL BODY\n",
+    );
+    let out = env
+        .run_cli(
+            &[
+                "run",
+                "hello",
+                "--title",
+                "Test",
+                "--agent",
+                "coach",
+                "--model",
+                "bridge/family/submodel#high",
+                "--json",
+            ],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&out, 0, "agent model route");
+    assert!(stderr_of(&out).contains("takes precedence over --model"));
+    assert_eq!(bridge.request_count(), 0);
+    let request = direct.recorded_requests()[0].json();
+    assert_eq!(request["model"], "reasoner");
+    assert_eq!(request["thinking"]["budget_tokens"], 2048);
+    assert!(system_text(&request).contains("COACH MODEL BODY"));
+    let id = first_session_id(&parse_events(&stdout_of(&out)));
+    assert_eq!(session_record(&env, id).model_id, "family/submodel");
+    bridge.shutdown().await;
+    direct.shutdown().await;
+}
+
+#[tokio::test]
+async fn run_model_rejects_missing_keys_unknown_routes_and_unsupported_variants_before_changes() {
+    let env = TestEnv::new();
+    let server = MockCassetteServer::start(one_text_cassette(&env, "invalid", "unused")).await;
+    run_model_routes(&env, server.base_url(), server.base_url());
+    let db = env.repository();
+    let source = db
+        .create_session(&NewSession::new(normalize_path(&env.workspace), TEST_MODEL))
+        .unwrap();
+    db.set_session_agent(source.id, Some("saved")).unwrap();
+    for (selection, expected) in [
+        ("openai/missing-key#high", "OPENAI_API_KEY"),
+        ("other/reasoner", "unknown model"),
+        ("bridge/test-model", "unknown model"),
+        ("anthropic/test-model#high", "Unsupported reasoning variant"),
+        ("reasoner#", "Unsupported reasoning variant"),
+        ("reasoner#high#low", "Unsupported reasoning variant"),
+        (
+            "bridge/family/submodel#turbo",
+            "Unsupported reasoning variant",
+        ),
+        ("duplicate", "Ambiguous"),
+        ("bridge/duplicate", "Ambiguous"),
+    ] {
+        let out = env
+            .run_cli(
+                &[
+                    "run", "hello", "-c", "--model", selection, "--mode", "plan", "--agent",
+                    "build", "--json",
+                ],
+                Some(TEST_API_KEY),
+                None,
+            )
+            .await;
+        assert_exit(&out, 1, selection);
+        assert!(stdout_of(&out).is_empty());
+        let error = stderr_of(&out);
+        assert!(
+            error.contains(expected) && !error.contains(TEST_API_KEY),
+            "{selection}: {error}"
+        );
+    }
+    assert_eq!(
+        db.get_session_agent(source.id).unwrap().as_deref(),
+        Some("saved")
+    );
+    assert!(db.load_messages(source.id).unwrap().is_empty());
+    assert_eq!(db.list_sessions().unwrap(), [source]);
+    assert_eq!(server.request_count(), 0);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn run_stdin_reads_only_on_request_and_preserves_multiline_text_with_files() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let server = MockCassetteServer::start(write_cassette(
+        &env,
+        "stdin",
+        &[text_turn("first"), text_turn("second"), text_turn("third")],
+    ))
+    .await;
+    env.write_models(server.base_url());
+    std::fs::write(
+        env.workspace.join("red.png"),
+        opencode_core::decode_base64(RED_PNG_B64).unwrap(),
+    )
+    .unwrap();
+
+    let initial = "  a\nβ\n🌎\n";
+    let first = env
+        .run_cli(
+            &["run", "--stdin", "--title", "Piped text", "--json"],
+            Some(TEST_API_KEY),
+            Some(initial),
+        )
+        .await;
+    assert_exit(&first, 0, "run --stdin");
+    let id = first_session_id(&parse_events(&stdout_of(&first)));
+    let second = env
+        .run_cli(
+            &[
+                "run",
+                "--stdin",
+                "Review this",
+                "--file",
+                "red.png",
+                "-c",
+                "--json",
+            ],
+            Some(TEST_API_KEY),
+            Some("   one\r\n  two\r\n"),
+        )
+        .await;
+    assert_exit(&second, 0, "continue with stdin and file");
+    assert_eq!(first_session_id(&parse_events(&stdout_of(&second))), id);
+    let third = env
+        .run_cli(
+            &["run", "plain", "-c", "--json"],
+            Some(TEST_API_KEY),
+            Some("PRIVATE UNUSED INPUT"),
+        )
+        .await;
+    assert_exit(&third, 0, "ordinary run ignores stdin");
+    assert_eq!(first_session_id(&parse_events(&stdout_of(&third))), id);
+    assert_eq!(server.request_count(), 3);
+    let messages = env.repository().load_messages(id).unwrap();
+    assert_eq!(messages[0].parts, [MessagePart::text(initial)]);
+    let combined = "Review this\n   one\r\n  two\r\n";
+    assert_eq!(
+        messages[2].parts,
+        [
+            MessagePart::text(combined),
+            MessagePart::image("image/png", RED_PNG_B64, Some("red.png".into())),
+        ]
+    );
+    assert_eq!(messages[4].parts, [MessagePart::text("plain")]);
+    let request = server.recorded_requests()[2].json();
+    assert_eq!(request["messages"][0]["content"][0]["text"], initial);
+    assert_eq!(request["messages"][2]["content"][0]["text"], combined);
+    assert_eq!(request["messages"][2]["content"][1]["type"], "image");
+    assert!(!request.to_string().contains("PRIVATE UNUSED INPUT"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn run_stdin_refuses_invalid_bytes_before_any_session_or_provider_setup() {
+    let env = TestEnv::new();
+    let server = MockCassetteServer::start(one_text_cassette(&env, "bad-input", "unused")).await;
+    env.write_models(server.base_url());
+    let path = env.root.path().join("input");
+    for (input, expected) in [
+        (vec![], "nonempty"),
+        (b"  \t\r\n".to_vec(), "nonempty"),
+        (b"private\0text".to_vec(), "NUL"),
+        (b"private\xfftext".to_vec(), "UTF-8"),
+        (vec![b'x'; 1024 * 1024 + 1], "1 MiB"),
+    ] {
+        std::fs::write(&path, input).unwrap();
+        let mut command = env.command_in(
+            &env.workspace,
+            &[
+                "run",
+                "review",
+                "--stdin",
+                "--file",
+                "missing.png",
+                "--json",
+            ],
+        );
+        command
+            .env("ANTHROPIC_API_KEY", TEST_API_KEY)
+            .stdin(Stdio::from(std::fs::File::open(&path).unwrap()));
+        let out = run_child(command, "invalid redirected input", None).await;
+        assert_exit(&out, 1, "invalid stdin");
+        assert!(stdout_of(&out).is_empty());
+        let error = stderr_of(&out);
+        assert!(
+            error.contains("--stdin") && error.contains(expected),
+            "{error}"
+        );
+        assert!(!error.contains("private"));
+        assert!(!env.db_path().exists());
+        assert!(!env.config_path.exists());
+    }
+    assert_eq!(server.request_count(), 0);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn run_archived_excludes_automatic_continuation_but_keeps_explicit_resume_available() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let server = MockCassetteServer::start(write_cassette(
+        &env,
+        "archives",
+        &[text_turn("one"), text_turn("two"), text_turn("three")],
+    ))
+    .await;
+    env.write_models(server.base_url());
+    let db = env.repository();
+    let first = env
+        .run_cli(
+            &[
+                "run",
+                "private job",
+                "--title",
+                "Job",
+                "--archived",
+                "--json",
+            ],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&first, 0, "new archived run");
+    let archived = first_session_id(&parse_events(&stdout_of(&first)));
+    assert_eq!(db.session_archives().unwrap().get(&archived), Some(&true));
+    let attempt = env
+        .run_cli(&["run", "follow", "-c"], Some(TEST_API_KEY), None)
+        .await;
+    assert_exit(&attempt, 1, "only archived parents");
+    assert!(stderr_of(&attempt).contains("no sessions to continue"));
+    assert_eq!(server.request_count(), 1);
+
+    let active = db
+        .create_session(
+            &NewSession::new(normalize_path(&env.workspace), TEST_MODEL).with_title("Active"),
+        )
+        .unwrap();
+    let explicit = env
+        .run_cli(
+            &[
+                "run",
+                "specific",
+                "--session",
+                &archived.to_string(),
+                "--json",
+            ],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&explicit, 0, "explicit archived session");
+    assert_eq!(
+        first_session_id(&parse_events(&stdout_of(&explicit))),
+        archived
+    );
+    assert_eq!(db.session_archives().unwrap().get(&archived), Some(&true));
+    assert!(session_record(&env, archived).updated_at > active.updated_at);
+    let auto = env
+        .run_cli(
+            &["run", "automatic", "-c", "--json"],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&auto, 0, "automatic unarchived session");
+    assert_eq!(
+        first_session_id(&parse_events(&stdout_of(&auto))),
+        active.id
+    );
+    assert_eq!(server.request_count(), 3);
+    let request = server.recorded_requests()[2].json();
+    assert!(!request["messages"].to_string().contains("private job"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn run_archived_only_marks_the_fork_and_rejects_continuation_without_side_effects() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let server = MockCassetteServer::start(one_text_cassette(&env, "archive-fork", "branch")).await;
+    env.write_models(server.base_url());
+    let db = env.repository();
+    let source = db
+        .create_session(
+            &NewSession::new(normalize_path(&env.workspace), TEST_MODEL).with_title("Original"),
+        )
+        .unwrap();
+    let user = Message::text(source.id, Role::User, "first", 1);
+    db.append_message(&user).unwrap();
+    db.set_session_archived(source.id, false).unwrap();
+    let before = session_record(&env, source.id);
+    let id = source.id.to_string();
+    for flags in [vec!["-c"], vec!["--session", &id]] {
+        let mut args = vec!["run", "rejected", "--archived", "--mode", "plan", "--json"];
+        args.extend(flags);
+        let out = env.run_cli(&args, Some(TEST_API_KEY), None).await;
+        assert_exit(&out, 1, "archive existing without fork");
+        assert!(out.stdout.is_empty() && stderr_of(&out).contains("--archived"));
+    }
+    assert_eq!(server.request_count(), 0);
+    let copy = env
+        .run_cli(
+            &[
+                "run",
+                "branch",
+                "--fork",
+                "--archived",
+                "--session",
+                &id,
+                "--json",
+            ],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&copy, 0, "archived fork");
+    let branch = first_session_id(&parse_events(&stdout_of(&copy)));
+    assert_ne!(branch, source.id);
+    assert_eq!(
+        db.session_archives().unwrap(),
+        [(source.id, false), (branch, true)].into()
+    );
+    assert_eq!(session_record(&env, source.id), before);
+    assert_eq!(db.load_messages(source.id).unwrap(), [user]);
+    assert_eq!(db.load_messages(branch).unwrap().len(), 3);
+    assert_eq!(server.request_count(), 1);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn run_title_is_persisted_and_announced_for_new_and_forked_sessions() {
+    let env = TestEnv::new();
+    env.write_project_config("allow");
+    let server = MockCassetteServer::start(write_cassette(
+        &env,
+        "title",
+        &[text_turn("first"), text_turn("second")],
+    ))
+    .await;
+    env.write_models(server.base_url());
+    let db = env.repository();
+    let title = "🧪".repeat(120);
+    let mut ids = Vec::new();
+    for (expected, flags) in [(title.as_str(), vec![]), ("A  copy", vec!["-c", "--fork"])] {
+        let padded = format!("  {expected}   ");
+        let mut args = vec!["run", "hello", "--title", &padded, "--json"];
+        args.extend(flags);
+        let out = env.run_cli(&args, Some(TEST_API_KEY), None).await;
+        assert_exit(&out, 0, "run --title");
+        let events = parse_events(&stdout_of(&out));
+        assert!(matches!(
+            events.first(),
+            Some(AgentEvent::SessionCreated { title, .. }) if title == expected
+        ));
+        let id = first_session_id(&events);
+        assert_eq!(session_record(&env, id).title, expected);
+        ids.push(id);
+    }
+    assert_ne!(ids[0], ids[1]);
+    assert_eq!(session_record(&env, ids[0]).title, title);
+    assert_eq!(db.load_messages(ids[0]).unwrap().len(), 2);
+    assert_eq!(db.load_messages(ids[1]).unwrap().len(), 4);
+    assert_eq!(server.request_count(), 2);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn run_title_validation_precedes_provider_and_session_mutation() {
+    let env = TestEnv::new();
+    env.write_project_config("allow");
+    let server = MockCassetteServer::start(one_text_cassette(&env, "bad-title", "unused")).await;
+    env.write_models(server.base_url());
+    let db = env.repository();
+    let source = db
+        .create_session(
+            &NewSession::new(normalize_path(&env.workspace), TEST_MODEL).with_title("Untouched"),
+        )
+        .unwrap();
+    let id = source.id.to_string();
+    let too_long = "💭".repeat(121);
+    for flags in [
+        vec!["--title", "   "],
+        vec!["--title", "two\nlines"],
+        vec!["--title", "control\x1b[0m"],
+        vec!["--title", &too_long, "--fork", "-c"],
+        vec!["--title", "new", "-c"],
+        vec!["--title", "new", "--session", &id],
+    ] {
+        let mut args = vec!["run", "hello", "--json", "--mode", "plan"];
+        args.extend(flags);
+        let out = env.run_cli(&args, Some(TEST_API_KEY), None).await;
+        assert_exit(&out, 1, "invalid --title");
+        assert!(stdout_of(&out).is_empty());
+        assert!(stderr_of(&out).contains("--title"));
+        assert!(!stderr_of(&out).contains('\x1b'));
+    }
+    assert!(db.load_messages(source.id).unwrap().is_empty());
+    assert_eq!(db.list_sessions().unwrap(), [source]);
+    assert_eq!(server.request_count(), 0);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn run_fork_continues_a_copy_with_remapped_summary_and_preserved_agent() {
+    let env = TestEnv::new();
+    env.write_project_config("allow");
+    env.write_project_agent(
+        "coach",
+        "---\ndescription: Coach\nmode: primary\ntools: read, glob\n---\nFORK COACH MARKER\n",
+    );
+    let server = MockCassetteServer::start(one_text_cassette(&env, "fork", "branch answer")).await;
+    env.write_models(server.base_url());
+    let db = env.repository();
+    let source = db
+        .create_session(
+            &NewSession::new(normalize_path(&env.workspace), TEST_MODEL).with_title("Original"),
+        )
+        .unwrap();
+    db.set_session_agent(source.id, Some("coach")).unwrap();
+    let user = Message::text(source.id, Role::User, "old prompt", 1);
+    let assistant = Message::text(source.id, Role::Assistant, "old answer", 2);
+    let summary = Message::new(
+        source.id,
+        Role::User,
+        vec![MessagePart::Compaction {
+            summary: "remembered context".into(),
+            compacted_up_to_message_id: assistant.id,
+        }],
+        3,
+    );
+    for row in [&user, &assistant, &summary] {
+        db.append_message(row).unwrap();
+    }
+    let before = db.get_session(source.id).unwrap().unwrap();
+    let out = env
+        .run_cli(
+            &[
+                "run",
+                "new prompt",
+                "-c",
+                "--fork",
+                "--mode",
+                "plan",
+                "--model",
+                CHEAP_MODEL,
+                "--json",
+            ],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&out, 0, "fork latest");
+    let events = parse_events(&stdout_of(&out));
+    let id = first_session_id(&events);
+    assert_ne!(id, source.id);
+    assert!(events
+        .iter()
+        .filter_map(event_session_id)
+        .all(|sid| sid == id));
+    assert!(stderr_of(&out).contains(&format!("Forked session {} into {id}", source.id)));
+    let branch = session_record(&env, id);
+    assert_eq!(branch.title, "Original (fork)");
+    assert_eq!(branch.mode, AgentMode::Plan);
+    assert_eq!(branch.model_id, CHEAP_MODEL);
+    assert_eq!(branch.parent_id, None);
+    assert_eq!(db.get_session_agent(id).unwrap().as_deref(), Some("coach"));
+    let copied = db.load_messages(id).unwrap();
+    assert_eq!(copied.len(), 5);
+    let original = db.load_messages(source.id).unwrap();
+    assert_eq!(original, [user, assistant, summary]);
+    assert_eq!(db.get_session(source.id).unwrap(), Some(before));
+    assert_eq!(
+        db.get_session_agent(source.id).unwrap().as_deref(),
+        Some("coach")
+    );
+    for (old, new) in original.iter().zip(&copied) {
+        assert_ne!(old.id, new.id);
+        assert_eq!(new.session_id, id);
+        assert_eq!(old.created_at, new.created_at);
+    }
+    assert!(
+        matches!(copied[2].parts[0],MessagePart::Compaction{compacted_up_to_message_id,..} if compacted_up_to_message_id==copied[1].id)
+    );
+    assert_eq!(message_text(&copied[3]), "new prompt");
+    assert_eq!(message_text(&copied[4]), "branch answer");
+    assert_eq!(server.request_count(), 1);
+    let request = server.recorded_requests()[0].json();
+    assert_eq!(request["model"], CHEAP_MODEL);
+    assert!(system_text(&request).contains("FORK COACH MARKER"));
+    let wire = request["messages"].to_string();
+    assert!(wire.contains("remembered context") && wire.contains("new prompt"));
+    assert!(!wire.contains("old prompt"));
+    assert!(!sorted_tool_names(&request)
+        .iter()
+        .any(|name| name == "bash" || name == "write"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn run_fork_session_respects_explicit_source_and_overrides_only_its_copy() {
+    let env = TestEnv::new();
+    env.write_project_config("allow");
+    let server = MockCassetteServer::start(one_text_cassette(&env, "fork-target", "answer")).await;
+    env.write_models(server.base_url());
+    let db = env.repository();
+    let source = db
+        .create_session(
+            &NewSession::new(normalize_path(&env.workspace), TEST_MODEL)
+                .with_title("🧪".repeat(150)),
+        )
+        .unwrap();
+    db.set_session_agent(source.id, Some("removed-agent"))
+        .unwrap();
+    let user = Message::text(source.id, Role::User, "source marker", 1);
+    db.append_message(&user).unwrap();
+    db.append_message(&Message::text(
+        source.id,
+        Role::Assistant,
+        "source answer",
+        2,
+    ))
+    .unwrap();
+    let before = session_record(&env, source.id);
+    let sibling = db
+        .create_session(&NewSession::new(normalize_path(&env.workspace), TEST_MODEL))
+        .unwrap();
+    db.append_message(&Message::text(sibling.id, Role::User, "sibling marker", 3))
+        .unwrap();
+    let out = env
+        .run_cli(
+            &[
+                "run",
+                "follow up",
+                "--session",
+                &source.id.to_string(),
+                "--fork",
+                "--agent",
+                "build",
+                "--json",
+            ],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&out, 0, "fork specific");
+    let id = first_session_id(&parse_events(&stdout_of(&out)));
+    assert_ne!(id, source.id);
+    assert_ne!(id, sibling.id);
+    let title = session_record(&env, id).title;
+    assert_eq!(title.chars().count(), 120);
+    assert!(title.ends_with(" (fork)"));
+    assert_eq!(db.get_session_agent(id).unwrap(), None);
+    assert_eq!(
+        db.get_session_agent(source.id).unwrap().as_deref(),
+        Some("removed-agent")
+    );
+    assert_eq!(session_record(&env, source.id), before);
+    let wire = server.recorded_requests()[0].json()["messages"].to_string();
+    assert!(wire.contains("source marker") && !wire.contains("sibling marker"));
+    assert_eq!(db.list_sessions().unwrap().len(), 3);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn run_session_cannot_promote_a_worker_to_an_unrestricted_primary() {
+    let env = TestEnv::new();
+    env.write_project_config("allow");
+    let server = MockCassetteServer::start(one_text_cassette(&env, "worker", "unused")).await;
+    env.write_models(server.base_url());
+    let db = env.repository();
+    let key = normalize_path(&env.workspace);
+    let parent = db
+        .create_session(&NewSession::new(&key, TEST_MODEL))
+        .unwrap();
+    let child = db
+        .create_session(
+            &NewSession::new(&key, TEST_MODEL)
+                .with_mode(AgentMode::Explore)
+                .with_parent_id(parent.id)
+                .with_title("private worker title"),
+        )
+        .unwrap();
+    db.set_session_agent(child.id, Some("reviewer")).unwrap();
+    let request = Message::text(child.id, Role::User, "private worker request", 1);
+    db.append_message(&request).unwrap();
+    let before = db.list_sessions().unwrap();
+    let out = env
+        .run_cli(
+            &[
+                "run",
+                "follow up",
+                "--session",
+                &child.id.to_string(),
+                "--yes",
+                "--agent",
+                "build",
+                "--model",
+                CHEAP_MODEL,
+                "--mode",
+                "build",
+                "--json",
+            ],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&out, 1, "direct worker continuation");
+    assert!(stdout_of(&out).is_empty());
+    assert!(stderr_of(&out).contains("--session requires a top-level session"));
+    assert!(!stderr_of(&out).contains("private"));
+    assert_eq!(server.request_count(), 0);
+    assert_eq!(db.list_sessions().unwrap(), before);
+    assert_eq!(
+        db.get_session_agent(child.id).unwrap().as_deref(),
+        Some("reviewer")
+    );
+    assert_eq!(db.load_messages(child.id).unwrap(), [request]);
+    assert!(db.load_messages(parent.id).unwrap().is_empty());
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn run_fork_requires_a_validated_workspace_parent_before_creating_a_copy() {
+    let env = TestEnv::new();
+    env.write_project_config("allow");
+    let server = MockCassetteServer::start(one_text_cassette(&env, "bad-fork", "unexpected")).await;
+    env.write_models(server.base_url());
+    let db = env.repository();
+    let source = db
+        .create_session(&NewSession::new(normalize_path(&env.workspace), TEST_MODEL))
+        .unwrap();
+    let child = db
+        .create_session(
+            &NewSession::new(normalize_path(&env.workspace), TEST_MODEL).with_parent_id(source.id),
+        )
+        .unwrap();
+    let other = db
+        .create_session(&NewSession::new(
+            normalize_path(&env.other_workspace),
+            TEST_MODEL,
+        ))
+        .unwrap();
+    db.set_session_agent(source.id, Some("saved")).unwrap();
+    let sessions = db.list_sessions().unwrap();
+    let id = source.id.to_string();
+    let child_id = child.id.to_string();
+    let other_id = other.id.to_string();
+    for (flags, code) in [
+        (vec![], 2),
+        (vec!["--continue", "--session", &id], 2),
+        (vec!["--session", &child_id], 1),
+        (vec!["--session", &other_id], 1),
+        (vec!["--session", &id, "--model", "missing"], 1),
+        (vec!["--session", &id, "--agent", "missing"], 1),
+        (vec!["--session", &id, "--file", "missing.pdf"], 1),
+    ] {
+        let mut args = vec!["run", "invalid", "--fork", "--json"];
+        args.extend(flags);
+        let out = env.run_cli(&args, Some(TEST_API_KEY), None).await;
+        assert_exit(&out, code, &args.join(" "));
+        assert!(stdout_of(&out).is_empty());
+        assert_eq!(db.list_sessions().unwrap(), sessions);
+        assert_eq!(
+            db.get_session_agent(source.id).unwrap().as_deref(),
+            Some("saved")
+        );
+    }
+    assert_eq!(server.request_count(), 0);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn run_fork_inherits_agent_denials_even_with_yes() {
+    let env = TestEnv::new();
+    env.write_project_config("allow");
+    env.write_workspace_file("greeting.txt", ORIGINAL_GREETING);
+    env.write_global_agent("locked","---\ndescription: Locked editor\nmode: primary\ntools: read, edit, bash\npermission:\n  edit: deny\n---\nLOCKED AGENT BODY\n");
+    let server = MockCassetteServer::start(write_cassette(
+        &env,
+        "fork-locked",
+        &phase1_tool_turn_lines(),
+    ))
+    .await;
+    env.write_models(server.base_url());
+    let db = env.repository();
+    let source = db
+        .create_session(&NewSession::new(normalize_path(&env.workspace), TEST_MODEL))
+        .unwrap();
+    db.set_session_agent(source.id, Some("locked")).unwrap();
+    let out = env
+        .run_cli(
+            &[
+                "run",
+                FIRST_PROMPT,
+                "--fork",
+                "--continue",
+                "--json",
+                "--yes",
+            ],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&out, 2, "inherited agent denial");
+    let events = parse_events(&stdout_of(&out));
+    let id = first_session_id(&events);
+    assert_ne!(source.id, id);
+    assert!(events.iter().any(|e|matches!(e,AgentEvent::ToolCallCompleted{name,output,is_error:true,..} if name=="edit" && output.contains("permission denied"))));
+    assert_eq!(db.get_session_agent(id).unwrap().as_deref(), Some("locked"));
+    assert_eq!(env.read_workspace_file("greeting.txt"), ORIGINAL_GREETING);
+    assert!(db.load_messages(source.id).unwrap().is_empty());
+    server.shutdown().await;
+}

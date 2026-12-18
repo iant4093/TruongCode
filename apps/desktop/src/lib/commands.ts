@@ -374,9 +374,11 @@ export function customCommandPreview(template: string, maxChars = 140): string {
   return `${collapsed.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`;
 }
 
+const commandArgument = /\$(?:ARGUMENTS|([1-9]\d*))/g;
+
 /** True when the template contains `$ARGUMENTS` or a `$1..$N` placeholder. */
 export function customCommandTemplateUsesArguments(template: string): boolean {
-  return /\$ARGUMENTS|\$\d+/.test(template);
+  return template.search(commandArgument) !== -1;
 }
 
 /** `/name` — the slash form shown in lists and menus. */
@@ -387,10 +389,10 @@ export function customCommandSlashName(name: string): string {
 /**
  * Expand a custom command template with the text typed after `/name`.
  *
- * OpenCode-compatible placeholders:
- * - `$ARGUMENTS` → the full argument text (trimmed);
- * - `$1`, `$2`, … → positional arguments split like MCP prompt arguments
- *   (whitespace separated, quoted strings kept whole; missing → empty).
+ * The highest numbered placeholder gets its argument and all following
+ * arguments joined by spaces, even if repeated or out of order. Lower
+ * positions get one argument. Missing arguments expand to empty text.
+ * `$ARGUMENTS` keeps the original trimmed input, including its quotes.
  *
  * When the template has neither placeholder and the user typed arguments, the
  * arguments are appended after a blank line (so `/standup extra notes` never
@@ -399,15 +401,28 @@ export function customCommandSlashName(name: string): string {
  */
 export function expandCustomCommandTemplate(template: string, argsText: string): string {
   const args = argsText.trim();
-  const positional = args.length > 0 ? parseMcpPromptArguments(args) : [];
   let used = false;
-  const output = template.replace(/\$ARGUMENTS|\$(\d+)/g, (match, digits: string | undefined) => {
+  let highest = 0;
+  for (const [, digits] of template.matchAll(commandArgument)) {
     used = true;
-    if (match === '$ARGUMENTS') return args;
-    const index = Number.parseInt(digits ?? '', 10) - 1;
-    return index >= 0 && index < positional.length ? (positional[index] as string) : '';
+    if (digits === undefined) continue;
+    const position = Number(digits);
+    // Any index outside the safe integer range exceeds every argument list.
+    if (!Number.isSafeInteger(position)) {
+      highest = Infinity;
+      break;
+    }
+    highest = Math.max(highest, position);
+  }
+  if (!used) return args ? `${template}\n\n${args}`.trim() : template.trim();
+  const positional = highest > 0 ? parseMcpPromptArguments(args) : [];
+  const tail = highest > 0 ? positional.slice(highest - 1).join(' ') : '';
+  const output = template.replace(commandArgument, (_match, digits: string | undefined) => {
+    if (digits === undefined) return args;
+    const position = Number(digits);
+    if (position > positional.length) return '';
+    return position === highest ? tail : positional[position - 1];
   });
-  if (!used && args.length > 0) return `${output}\n\n${args}`.trim();
   return output.trim();
 }
 

@@ -19,6 +19,7 @@ export type SessionActionId =
   | 'copy-id'
   | 'copy-title'
   | 'copy-project'
+  | 'copy-summary'
   | 'save-json'
   | 'import-json'
   | 'delete';
@@ -211,6 +212,13 @@ export function sessionMenuSections(options: SessionMenuOptions): SessionMenuSec
           label: 'Copy project path',
           description: 'Copy workspace path',
         },
+        ...(options.crossProject
+          ? []
+          : [{
+              id: 'copy-summary' as const,
+              label: 'Copy sanitized summary',
+              description: 'Copy JSON with mode, message count, roles and part types only',
+            }]),
       ],
     },
     {

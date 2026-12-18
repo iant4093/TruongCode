@@ -284,11 +284,12 @@ impl SnapshotManager for GitSnapshotManager {
         paths: &[PathBuf],
     ) -> Result<SnapshotRecord, SnapshotError> {
         let manager = self.clone();
+        let worker = opencode_core::agent::snapshot_worker();
         let paths = paths.to_vec();
         run_blocking(move || {
             manager
                 .inner
-                .snapshot_blocking(session_id, message_id, &paths)
+                .snapshot_blocking(session_id, message_id, &paths, worker)
         })
         .await
     }
@@ -328,11 +329,20 @@ impl Inner {
         session_id: Uuid,
         message_id: Uuid,
         paths: &[PathBuf],
+        worker: Option<Uuid>,
     ) -> Result<SnapshotRecord, SnapshotError> {
         let _guard = self.acquire_lock()?;
         let record = self.capture_locked(session_id, message_id, paths)?;
-        let connection = self.open_database()?;
-        insert_snapshot(&connection, &record)?;
+        let mut connection = self.open_database()?;
+        if let Some(child) = worker {
+            let storage_error = |e: rusqlite::Error| SnapshotError::Storage(e.to_string());
+            let tx = connection.transaction().map_err(storage_error)?;
+            insert_snapshot(&tx, &record)?;
+            crate::worker_edits::link(&tx, &record, child)?;
+            tx.commit().map_err(storage_error)?;
+        } else {
+            insert_snapshot(&connection, &record)?;
+        }
         Ok(record)
     }
 
@@ -631,6 +641,11 @@ impl Inner {
                 self.canonical_workspace_root.display()
             )));
         }
+        if cfg!(windows) && unsafe_windows_snapshot(&cleaned) {
+            return Err(SnapshotError::Other(
+                "unsupported Windows snapshot path".to_owned(),
+            ));
+        }
         if touches_git_metadata(&cleaned) {
             return Err(SnapshotError::Other(format!(
                 "path {} points inside Git metadata, which snapshots never capture",
@@ -657,11 +672,11 @@ impl Inner {
                     ))
                 })?;
             }
-            let hidden = self.git_dir.to_string_lossy().into_owned();
             // `git init` must not receive `GIT_WORK_TREE` (and needs no
             // `GIT_DIR`): it initializes the directory passed as its argument.
             let output = git_command(&self.git_dir, None)
-                .args(["init", "--bare", "--quiet", &hidden])
+                .args(["init", "--bare", "--quiet"])
+                .arg(&self.git_dir)
                 .output()
                 .map_err(|error| {
                     SnapshotError::Git(format!(
@@ -720,7 +735,6 @@ impl Inner {
     /// Run one Git command against the hidden repository and workspace.
     fn run_git(&self, args: &[&str]) -> Result<Vec<u8>, SnapshotError> {
         let output = git_command(&self.git_dir, Some(&self.git_work_tree))
-            .current_dir(&self.git_work_tree)
             .args(args)
             .output()
             .map_err(|error| {
@@ -812,16 +826,61 @@ impl Inner {
     }
 }
 
+/// Global options shared by repository review and hidden snapshots. Keep all
+/// of them before the subcommand, including when initializing a bare repo.
+pub(crate) fn git_process(workspace: Option<&Path>) -> Command {
+    let mut command = Command::new("git");
+    command
+        .args(["-c", "core.longpaths=true"])
+        .env("GIT_TERMINAL_PROMPT", "0");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+        // Let Git change directories itself. CreateProcess limits the length
+        // of its initial working directory independently of core.longpaths.
+        if let Some(path) = workspace {
+            command.arg("-C").arg(strip_verbatim_prefix(path));
+        }
+    }
+    #[cfg(not(windows))]
+    if let Some(path) = workspace {
+        command.current_dir(path);
+    }
+    command
+}
+
 /// Build a `git` command isolated from the user's global and system Git config.
 ///
 /// With `work_tree` set, the command is pointed at the hidden repository and
 /// that workspace work tree; without it, `git init` operates purely on its
 /// path argument.
 pub(crate) fn git_command(git_dir: &Path, work_tree: Option<&Path>) -> Command {
-    let mut command = Command::new("git");
+    let mut command = git_process(work_tree);
+    // A CLI started by a Git hook may inherit the user's repository and
+    // index. Never let hidden snapshots stage files in that repository.
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG",
+        "GIT_ATTR_SOURCE",
+        "GIT_TEMPLATE_DIR",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_PREFIX",
+        "GIT_QUARANTINE_PATH",
+    ] {
+        command.env_remove(key);
+    }
     command.env("GIT_CONFIG_NOSYSTEM", "1");
     command.env("GIT_CONFIG_GLOBAL", null_device());
-    command.env("GIT_TERMINAL_PROMPT", "0");
     if let Some(work_tree) = work_tree {
         command.env("GIT_DIR", git_dir);
         command.env("GIT_WORK_TREE", work_tree);
@@ -848,7 +907,12 @@ fn strip_verbatim_prefix(path: &Path) -> PathBuf {
                 return PathBuf::from(format!(r"\\{rest}"));
             }
             if let Some(rest) = text.strip_prefix(r"\\?\") {
-                return PathBuf::from(rest);
+                // Other verbatim namespaces (such as volume GUIDs) cannot
+                // safely be interpreted as ordinary relative paths.
+                if matches!(rest.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic())
+                {
+                    return PathBuf::from(rest);
+                }
             }
         }
     }
@@ -1023,7 +1087,10 @@ fn write_restored_file(
 /// Validate a stored normalized workspace-relative path before joining it to
 /// the workspace root.
 pub(crate) fn validate_relative_path(relative: &str) -> Result<PathBuf, SnapshotError> {
-    if relative.is_empty() || relative.contains('\\') {
+    if relative.is_empty()
+        || relative.contains('\\')
+        || (cfg!(windows) && unsafe_windows_snapshot(Path::new(relative)))
+    {
         return Err(SnapshotError::Other(format!(
             "invalid snapshot path `{relative}`"
         )));
@@ -1050,6 +1117,18 @@ pub(crate) fn validate_relative_path(relative: &str) -> Result<PathBuf, Snapshot
         )));
     }
     Ok(cleaned)
+}
+
+/// Stored paths always use forward slashes. Disallow Windows aliases of
+/// metadata directories and streams before joining any stored path to a root.
+fn unsafe_windows_snapshot(relative: &Path) -> bool {
+    relative.components().any(|part| {
+        let name = part.as_os_str().to_string_lossy();
+        name.contains(':')
+            || name.ends_with(['.', ' '])
+            || name.eq_ignore_ascii_case(".git")
+            || name.eq_ignore_ascii_case("git~1")
+    })
 }
 
 /// Whether a workspace-relative path points at Git metadata (any `.git`
@@ -1130,4 +1209,91 @@ fn select_snapshot(
         .optional()
         .map_err(|error| SnapshotError::Storage(format!("load snapshot {snapshot_id}: {error}")))?;
     row.map(decode_record).transpose()
+}
+
+#[cfg(test)]
+mod platform_tests {
+    use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn deep_git_process_uses_ordinary_paths_as_global_options() {
+        let root = Path::new(r"\\?\C:\deep folder\workspace");
+        let mut git = git_process(Some(root));
+        git.arg("status");
+        assert!(git.get_current_dir().is_none());
+        assert_eq!(
+            git.get_args().collect::<Vec<_>>(),
+            [
+                "-c",
+                "core.longpaths=true",
+                "-C",
+                r"C:\deep folder\workspace",
+                "status"
+            ]
+        );
+        let volume = Path::new(r"\\?\Volume{example}\workspace");
+        assert_eq!(strip_verbatim_prefix(volume), volume);
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\workspace")),
+            Path::new(r"\\server\share\workspace")
+        );
+    }
+
+    #[tokio::test]
+    async fn deep_git_snapshot_captures_and_restores_beyond_max_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("nested folder/".repeat(21));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let target = workspace.join("file.txt");
+        std::fs::write(&target, b"before\n").unwrap();
+        let manager = GitSnapshotManager::new(
+            workspace,
+            temp.path().join("state"),
+            temp.path().join("snapshots.db"),
+        )
+        .unwrap();
+        let record = manager
+            .snapshot_ephemeral(
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                std::slice::from_ref(&target),
+            )
+            .await
+            .unwrap();
+        assert_eq!(record.files, ["file.txt"]);
+        std::fs::write(&target, b"after\n").unwrap();
+        manager.restore(record.id).await.unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"before\n");
+    }
+
+    #[test]
+    fn windows_snapshot_paths_never_alias_metadata_or_streams() {
+        for path in [
+            "src/.Git/config",
+            "GIT~1/HEAD",
+            "nested/.git. /HEAD",
+            "a:b",
+            "ok/file:secret",
+        ] {
+            assert!(unsafe_windows_snapshot(Path::new(path)), "{path}");
+        }
+        for path in ["git/config", ".github/actions", "docs/hello world.md"] {
+            assert!(!unsafe_windows_snapshot(Path::new(path)), "{path}");
+        }
+    }
+
+    #[test]
+    fn snapshot_git_drops_inherited_repository_overrides() {
+        let cmd = git_command(Path::new("state"), Some(Path::new("workspace")));
+        let env: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+        for name in [
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_CONFIG_COUNT",
+            "GIT_OBJECT_DIRECTORY",
+        ] {
+            assert_eq!(env.get(std::ffi::OsStr::new(name)), Some(&None));
+        }
+    }
 }

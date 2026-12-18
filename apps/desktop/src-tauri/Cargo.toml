@@ -34,6 +34,7 @@ opencode-core = { path = "../../../crates/core" }
 opencode-integrations = { path = "../../../crates/integrations" }
 opencode-storage = { path = "../../../crates/storage" }
 opencode-tui = { path = "../../../crates/tui" }
+opencode-tools = { path = "../../../crates/tools" }
 portable-pty.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -47,6 +48,11 @@ tracing.workspace = true
 uuid.workspace = true
 # T105: native recursive filesystem watcher for the active workspace
 notify.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+webview2-com.workspace = true
+if-addrs.workspace = true
+windows-sys = { workspace = true, features = ["Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_System_Com"] }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
@@ -67,4 +73,3 @@ tower = { version = "=0.5.3", features = ["util"] }
 reqwest.workspace = true
 # T38 browser tool tests: the shared ToolContext test collaborators.
 tokio-util.workspace = true
-opencode-tools = { path = "../../../crates/tools" }

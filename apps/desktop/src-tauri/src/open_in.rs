@@ -9,8 +9,9 @@
 //!   (so a symlink pointing outside is rejected), and the workspace root itself
 //!   is allowed when no path is given. Missing/dangling targets are clean
 //!   errors. No arbitrary path can reach the OS launcher.
-//! * **No shell, no arbitrary programs.** Every launch is an argv vector passed
-//!   straight to [`std::process::Command`] — never a shell string. Editor ids
+//! * **No shell, no arbitrary programs.** Editors receive argv directly via
+//!   [`std::process::Command`]. Windows Explorer selects files using shell
+//!   item IDs, without invoking their default application. Editor ids
 //!   come from the fixed `EDITOR_SPECS` allowlist; the frontend can never
 //!   name a program, flag or argument. The target is always an absolute path
 //!   (never option-like) and is passed as the final argv element.
@@ -67,7 +68,7 @@ pub fn current_platform() -> Platform {
 /// was found during detection (never a frontend-supplied string).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Launcher {
-    /// macOS `open` / Linux `xdg-open` / Windows Explorer default handler.
+    /// macOS `open` / Linux `xdg-open` / Windows Explorer.
     System,
     /// macOS bundled app opened with `open -a <bundle name>`.
     MacApp(&'static str),
@@ -117,7 +118,7 @@ const EDITOR_SPECS: &[EditorSpec] = &[
         label: "Zed",
         mac_app: Some("Zed"),
         cli: "zed",
-        windows_apps: &["Zed/zed.exe", "Programs/Zed/zed.exe"],
+        windows_apps: &["Zed/Zed.exe", "Programs/Zed/Zed.exe", "Zed/bin/Zed.exe"],
     },
     EditorSpec {
         id: "sublime",
@@ -204,20 +205,70 @@ pub fn host_probe(platform: Platform) -> Probe {
     probe
 }
 
-/// True when `name` is an executable regular file inside one of `path_dirs`.
-/// On Windows only real `.exe` files count: `.cmd`/`.bat` shims cannot be
-/// launched directly by `CreateProcess` and would require a shell.
-fn find_on_path(path_dirs: &[PathBuf], name: &str, platform: Platform) -> Option<PathBuf> {
-    let file_names: Vec<String> = match platform {
-        Platform::Windows => vec![format!("{name}.exe")],
-        Platform::Macos | Platform::Linux => vec![name.to_owned()],
+fn find_on_path(path_dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
+    path_dirs
+        .iter()
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
+}
+
+fn local_editor_path(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::path::Prefix;
+        if !matches!(path.components().next(), Some(Component::Prefix(p))
+            if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+        {
+            return false;
+        }
+    }
+    path.is_absolute()
+}
+
+/// A portable installation may add only its bin directory to PATH. Find
+/// the known GUI executable beside that directory, never read or execute a
+/// batch file, and never use the process current directory for discovery.
+fn windows_editor(spec: &EditorSpec, probe: &Probe) -> Option<PathBuf> {
+    let gui = match spec.id {
+        "vscode" => "Code.exe",
+        "cursor" => "Cursor.exe",
+        "zed" => "Zed.exe",
+        "sublime" => "sublime_text.exe",
+        _ => return None,
     };
-    for dir in path_dirs {
-        for file_name in &file_names {
-            let candidate = dir.join(file_name);
+    for dir in probe
+        .program_dirs
+        .iter()
+        .filter(|dir| local_editor_path(dir))
+    {
+        for relative in spec.windows_apps {
+            let candidate = dir.join(relative);
             if candidate.is_file() {
                 return Some(candidate);
             }
+        }
+    }
+    for dir in probe.path_dirs.iter().filter(|dir| local_editor_path(dir)) {
+        let cli = dir.join(format!("{}.exe", spec.cli));
+        let in_bin = dir
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("bin"));
+        if in_bin && (cli.is_file() || dir.join(format!("{}.cmd", spec.cli)).is_file()) {
+            if let Some(sibling) = dir
+                .parent()
+                .map(|base| base.join(gui))
+                .filter(|p| p.is_file())
+            {
+                return Some(sibling);
+            }
+        }
+        if cli.is_file() {
+            return Some(cli);
+        }
+        let native = dir.join(gui);
+        if native.is_file() {
+            return Some(native);
         }
     }
     None
@@ -249,25 +300,13 @@ pub fn detect_editors(platform: Platform, probe: &Probe) -> Vec<DetectedEditor> 
                     });
                     match app {
                         Some(app) => Some(Launcher::MacApp(app)),
-                        None => find_on_path(&probe.path_dirs, spec.cli, platform)
-                            .map(Launcher::Executable),
+                        None => find_on_path(&probe.path_dirs, spec.cli).map(Launcher::Executable),
                     }
                 }
                 Platform::Linux => {
-                    find_on_path(&probe.path_dirs, spec.cli, platform).map(Launcher::Executable)
+                    find_on_path(&probe.path_dirs, spec.cli).map(Launcher::Executable)
                 }
-                Platform::Windows => spec
-                    .windows_apps
-                    .iter()
-                    .find_map(|relative| {
-                        probe
-                            .program_dirs
-                            .iter()
-                            .map(|dir| dir.join(relative))
-                            .find(|path| path.is_file())
-                    })
-                    .or_else(|| find_on_path(&probe.path_dirs, spec.cli, platform))
-                    .map(Launcher::Executable),
+                Platform::Windows => windows_editor(spec, probe).map(Launcher::Executable),
             };
             DetectedEditor {
                 id: spec.id,
@@ -418,8 +457,8 @@ fn system_open_plan(platform: Platform, target: &WorkspaceTarget) -> LaunchPlan 
         }
         Platform::Linux => LaunchPlan::new("xdg-open", [absolute]),
         Platform::Windows => {
-            // `explorer.exe <path>` opens a folder in Explorer and a file with
-            // its associated app without going through cmd.exe.
+            // Logical Explorer destination. The Windows entry point uses
+            // shell item IDs for files, never an association launch.
             LaunchPlan::new("explorer", [absolute])
         }
     }
@@ -447,13 +486,9 @@ pub fn reveal_plan(platform: Platform, target: &WorkspaceTarget) -> LaunchPlan {
             if target.relative.is_empty() {
                 LaunchPlan::new("explorer", [absolute])
             } else {
-                LaunchPlan::new(
-                    "explorer",
-                    [OsString::from(format!(
-                        "/select,{}",
-                        target.absolute.to_string_lossy()
-                    ))],
-                )
+                let mut select = OsString::from("/select,");
+                select.push(&target.absolute);
+                LaunchPlan::new("explorer", [select])
             }
         }
         Platform::Linux => {
@@ -505,15 +540,37 @@ pub fn launch_plan(
     }
 }
 
-/// Spawn a [`LaunchPlan`] without a shell, with inherited stdio nulled and a
-/// detached reaper thread so the child never becomes a zombie.
-fn spawn_plan(plan: &LaunchPlan) -> Result<(), String> {
+fn launcher_command(plan: &LaunchPlan) -> Command {
     let mut command = Command::new(&plan.program);
+    // An Electron editor started from an embedded terminal should launch
+    // its GUI instead of interpreting the workspace file as a Node script.
+    command.env_remove("ELECTRON_RUN_AS_NODE");
+    for (name, _) in std::env::vars_os() {
+        if name
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .ends_with("_API_KEY")
+        {
+            command.env_remove(name);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW for CLI wrappers
+    }
     command
         .args(&plan.args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    command
+}
+
+/// Spawn a [`LaunchPlan`] without a shell, with inherited stdio nulled and a
+/// detached reaper thread so the child never becomes a zombie.
+fn spawn_plan(plan: &LaunchPlan) -> Result<(), String> {
+    let mut command = launcher_command(plan);
     let mut child = command.spawn().map_err(|error| {
         format!(
             "Could not launch `{}`: {error}",
@@ -530,13 +587,131 @@ fn spawn_plan(plan: &LaunchPlan) -> Result<(), String> {
     Ok(())
 }
 
+/// Refuse a local code.exe planted in a project, including a PATH entry
+/// outside the project pointing into it through a junction. Canonical names
+/// must still identify the executable that was originally allowlisted.
+#[cfg(any(windows, test))]
+fn verified_windows_program(program: &Path, root: &Path) -> Result<PathBuf, String> {
+    let rejected = || "Choose an installed application outside the workspace.".to_owned();
+    if !local_editor_path(program)
+        || !program
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    {
+        return Err(rejected());
+    }
+    let resolved = fs::canonicalize(program).map_err(|_| rejected())?;
+    let workspace = fs::canonicalize(root).map_err(|_| rejected())?;
+    if !local_editor_path(&resolved)
+        || !resolved.is_file()
+        || resolved.starts_with(workspace)
+        || !resolved
+            .file_name()
+            .zip(program.file_name())
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+    {
+        return Err(rejected());
+    }
+    Ok(resolved)
+}
+
+/// Explorer and several native editors reject Rust's verbatim (\\?\)
+/// paths. Reuse the shell's local-drive and canonical identity checks
+/// before handing them a normal Win32 spelling.
+#[cfg(windows)]
+fn windows_target(target: &WorkspaceTarget) -> Result<WorkspaceTarget, String> {
+    let absolute = opencode_tools::bash::windows_shell_directory(&target.absolute)
+        .map_err(|_| "Open in requires a verified local Windows path.".to_owned())?;
+    if absolute.components().any(|component| matches!(component, Component::Normal(name) if name.to_string_lossy().contains(':'))) {
+        return Err("Cannot open an alternate data stream.".to_owned());
+    }
+    Ok(WorkspaceTarget {
+        absolute,
+        ..target.clone()
+    })
+}
+
+/// A shell namespace folder can have a special meaning to Explorer.
+/// Files (including shortcuts and scripts) must only ever be selected.
+#[cfg(any(windows, test))]
+fn windows_select_item(target: &WorkspaceTarget, reveal: bool) -> bool {
+    !target.is_dir
+        || (reveal && !target.relative.is_empty())
+        || target
+            .absolute
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().contains(".{"))
+}
+
+#[cfg(windows)]
+fn windows_explorer(root: &Path, target: &WorkspaceTarget, reveal: bool) -> Result<(), String> {
+    if windows_select_item(target, reveal) {
+        return select_windows_item(&target.absolute);
+    }
+    let windows = std::env::var_os("SystemRoot")
+        .ok_or_else(|| "Could not find Windows Explorer.".to_owned())?;
+    let explorer = verified_windows_program(&PathBuf::from(windows).join("explorer.exe"), root)?;
+    spawn_plan(&LaunchPlan::new(
+        explorer,
+        [target.absolute.clone().into_os_string()],
+    ))
+}
+
+/// Select an item by its binary shell ID. No command-line parsing, shortcut
+/// resolution or file association is involved, even for paths with commas.
+#[cfg(windows)]
+fn select_windows_item(path: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::RPC_E_CHANGED_MODE;
+    use windows_sys::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+    };
+    use windows_sys::Win32::UI::Shell::{
+        ILClone, ILCreateFromPathW, ILFindLastID, ILFree, ILRemoveLastID,
+        SHOpenFolderAndSelectItems,
+    };
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let error = || "Could not select the workspace item in Windows Explorer.".to_owned();
+    // SAFETY: The path is NUL-terminated. Parent and full ID lists are
+    // independently allocated. The last item borrows full until selection
+    // returns. Free each list once and balance successful COM initialization.
+    unsafe {
+        let hr = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+        if hr < 0 && hr != RPC_E_CHANGED_MODE {
+            return Err(error());
+        }
+        let full = ILCreateFromPathW(wide.as_ptr());
+        let mut selected = false;
+        if !full.is_null() {
+            let parent = ILClone(full);
+            if !parent.is_null() {
+                if ILRemoveLastID(parent) != 0 {
+                    let item = ILFindLastID(full).cast_const();
+                    selected =
+                        !item.is_null() && SHOpenFolderAndSelectItems(parent, 1, &item, 0) >= 0;
+                }
+                ILFree(parent);
+            }
+            ILFree(full);
+        }
+        if hr >= 0 {
+            CoUninitialize();
+        }
+        selected.then_some(()).ok_or_else(error)
+    }
+}
+
 /// Resolve, plan and spawn a reveal for `raw` inside `root` (or the root when
 /// omitted). Blocks while spawning; callers run this on a worker thread.
 pub fn reveal_in_file_manager(root: &Path, raw: Option<&str>) -> Result<(), String> {
-    let platform = current_platform();
     let target = resolve_workspace_target(root, raw)?;
-    let plan = reveal_plan(platform, &target);
-    spawn_plan(&plan)
+    #[cfg(windows)]
+    {
+        windows_explorer(root, &windows_target(&target)?, true)
+    }
+    #[cfg(not(windows))]
+    spawn_plan(&reveal_plan(current_platform(), &target))
 }
 
 /// Validate the editor id (when given), resolve the workspace target, detect
@@ -551,7 +726,18 @@ pub fn open_in_editor(root: &Path, raw: Option<&str>, editor: Option<&str>) -> R
     let target = resolve_workspace_target(root, raw)?;
     let detected = detect_editors(platform, &host_probe(platform));
     let editor_id = requested.unwrap_or_else(|| default_editor_id(&detected));
+    #[cfg(windows)]
+    let target = windows_target(&target)?;
+    #[cfg(windows)]
+    if editor_id == "system" {
+        return windows_explorer(root, &target, false);
+    }
     let plan = launch_plan(platform, &target, editor_id, &detected)?;
+    #[cfg(windows)]
+    let plan = LaunchPlan::new(
+        verified_windows_program(Path::new(&plan.program), root)?,
+        plan.args,
+    );
     spawn_plan(&plan)
 }
 
@@ -806,6 +992,97 @@ mod tests {
         assert!(!vscode.available, "only a .cmd shim exists for code");
         let cursor = editors.iter().find(|e| e.id == "cursor").expect("cursor");
         assert!(cursor.available);
+    }
+
+    #[test]
+    fn windows_portable_editor_bins_find_native_apps_without_interpreting_shims() {
+        let install = tempfile::tempdir().expect("portable install");
+        let bin = install.path().join("bin");
+        fs::create_dir(&bin).expect("bin");
+        fs::write(bin.join("code.cmd"), "arbitrary text").expect("shim");
+        fs::write(bin.join("cursor.bat"), "arbitrary text").expect("batch");
+        fs::write(bin.join("zed.exe"), "cli").expect("CLI wrapper");
+        fs::write(install.path().join("Code.exe"), "gui").expect("Code");
+        fs::write(install.path().join("Zed.exe"), "gui").expect("Zed");
+        fs::write(bin.join("sublime_text.exe"), "gui").expect("Sublime");
+        let probe = probe_with(&[Path::new("."), &bin], &[], &[]);
+        let editors = detected(Platform::Windows, &probe);
+        let launcher = |id| {
+            editors
+                .iter()
+                .find(|row| row.id == id)
+                .expect("allowed editor")
+                .launcher
+                .clone()
+        };
+        assert_eq!(
+            launcher("vscode"),
+            Some(Launcher::Executable(install.path().join("Code.exe")))
+        );
+        assert_eq!(
+            launcher("zed"),
+            Some(Launcher::Executable(install.path().join("Zed.exe")))
+        );
+        assert_eq!(
+            launcher("sublime"),
+            Some(Launcher::Executable(bin.join("sublime_text.exe")))
+        );
+        assert_eq!(launcher("cursor"), None);
+    }
+
+    #[test]
+    fn windows_launchers_reject_project_binaries_and_batch_files() {
+        let root = fixture_root();
+        let install = tempfile::tempdir().expect("external install");
+        let editor = install.path().join("Code.exe");
+        fs::write(&editor, "gui").expect("app");
+        let rogue = root.path().join("Code.exe");
+        fs::write(&rogue, "local").expect("workspace app");
+        let shim = install.path().join("code.cmd");
+        fs::write(&shim, "shim").expect("shim");
+        for denied in [Path::new("Code.exe"), &rogue, &shim] {
+            assert!(verified_windows_program(denied, root.path()).is_err());
+        }
+        let verified = verified_windows_program(&editor, root.path()).expect("verified");
+        assert_eq!(verified, fs::canonicalize(editor).expect("canonical exe"));
+        let command = launcher_command(&LaunchPlan::new(verified, [OsString::from("file")]));
+        assert!(command
+            .get_envs()
+            .any(|(key, value)| key == "ELECTRON_RUN_AS_NODE" && value.is_none()));
+        #[cfg(unix)]
+        {
+            let alias = install.path().join("project");
+            std::os::unix::fs::symlink(root.path(), &alias).expect("workspace alias");
+            assert!(verified_windows_program(&alias.join("Code.exe"), root.path()).is_err());
+        }
+    }
+
+    #[test]
+    fn windows_system_open_selects_files_and_namespace_folders_without_running_them() {
+        let root = fixture_root();
+        for name in [
+            "app.exe",
+            "one, two.cmd",
+            "link.lnk",
+            "launch.url",
+            "script.ps1",
+            "README.md",
+        ] {
+            fs::write(root.path().join(name), "workspace content").expect("file");
+            let resolved = target(root.path(), Some(name));
+            assert!(windows_select_item(&resolved, false));
+            assert!(windows_select_item(&resolved, true));
+        }
+        let special = "name.{00000000-0000-0000-0000-000000000000}";
+        fs::create_dir(root.path().join(special)).expect("namespace-like folder");
+        assert!(windows_select_item(
+            &target(root.path(), Some(special)),
+            false
+        ));
+        let folder = target(root.path(), Some("src"));
+        assert!(!windows_select_item(&folder, false));
+        assert!(windows_select_item(&folder, true));
+        assert!(!windows_select_item(&target(root.path(), None), true));
     }
 
     #[test]

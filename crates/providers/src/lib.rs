@@ -8,3 +8,6 @@
 
 pub mod anthropic;
 pub mod openai_compat;
+mod timeout;
+
+pub use timeout::ProviderTimeouts;

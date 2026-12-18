@@ -1,16 +1,22 @@
-// Image attachment staging helpers for the composer (T34).
+// Chat attachment staging helpers for the composer (T34 images, T115 PDFs).
 //
 // Pure/validation logic lives here so the composer, the App send path and the
 // Vitest suite share one definition of the limits and error copy. The Rust
-// host re-validates everything in `src-tauri/src/attachments.rs`; these checks
-// exist to give fast, short toasts before anything is staged or sent.
+// host re-validates everything in `src-tauri/src/attachments.rs` (and the TUI
+// importer does the same for `opencode-rs import`); these checks exist to give
+// fast, short toasts before anything is staged or sent.
 //
-// Pending images are in-memory only: base64 data is never written to
-// localStorage (text drafts keep their existing persistence) and images are not
-// restored after a reload. Staged state is cleared on a successful send and
-// retained when `send_prompt` rejects.
+// Pending attachments are in-memory only: base64 data is never written to
+// localStorage (text drafts keep their existing persistence) and attachments
+// are not restored after a reload. Staged state is cleared on a successful
+// send and retained when `send_prompt` rejects.
 
-import type { ImageAttachmentInput, ReadImageAttachment } from '../contract';
+import type {
+  AttachmentInput,
+  DocumentAttachmentInput,
+  ReadImageAttachment,
+  ReadPdfAttachment,
+} from '../contract';
 import {
   base64FromDataUrl,
   optimizeImageData,
@@ -48,6 +54,16 @@ export const MAX_IMAGE_COUNT = 4;
 export const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 /** Maximum raw bytes for all images on one message: 16 MiB. */
 export const MAX_TOTAL_IMAGE_BYTES = 16 * 1024 * 1024;
+/** Maximum attachments staged / sent per message (images + PDFs, T115). */
+export const MAX_ATTACHMENT_COUNT = 8;
+/** Maximum raw bytes per PDF document: 16 MiB (T115). */
+export const MAX_PDF_BYTES = 16 * 1024 * 1024;
+/** Maximum raw bytes for all images + PDFs on one message: 20 MiB (T115). */
+export const MAX_TOTAL_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+/** The only MIME type accepted for PDF documents. */
+export const PDF_MEDIA_TYPE = 'application/pdf' as const;
+/** `accept` attribute for the browser preview PDF fallback input. */
+export const PDF_ACCEPT = 'application/pdf,.pdf';
 
 /** Accepted MIME types, in display order. */
 export const ALLOWED_IMAGE_TYPES = [
@@ -61,6 +77,8 @@ export type ImageMime = (typeof ALLOWED_IMAGE_TYPES)[number];
 
 /** `accept` attribute for the browser fallback file input. */
 export const IMAGE_ACCEPT = ALLOWED_IMAGE_TYPES.join(',');
+/** `accept` attribute for the browser fallback input accepting both kinds. */
+export const ATTACHMENT_ACCEPT = `${IMAGE_ACCEPT},${PDF_ACCEPT}`;
 
 /** Short user-facing messages (same wording as the Rust host). */
 export const IMAGE_ERRORS = {
@@ -77,6 +95,30 @@ export const IMAGE_ERRORS = {
   steer: 'Wait for the turn to finish to steer images.',
   /** Alt+Enter while idle with images staged (queue is text-only). */
   notQueueable: 'Images can’t be queued — press Enter to send.',
+} as const;
+
+/** Short user-facing PDF errors (same wording as the Rust host, T115). */
+export const DOCUMENT_ERRORS = {
+  type: 'Only PNG, JPEG, WebP, GIF images or PDF documents.',
+  tooLarge: 'PDF is too large (max 16 MB).',
+  tooMany: 'You can attach up to 8 files.',
+  totalTooLarge: 'Attached files are too large together (max 20 MB).',
+  empty: 'PDF is empty.',
+  invalid: 'PDF data is not a valid PDF document.',
+  unreadable: 'Could not read the PDF.',
+} as const;
+
+/**
+ * Generic attachment copy used while any PDF is staged: queueing/steering are
+ * text-only, so attachment prompts must never be silently queued or steered.
+ */
+export const ATTACHMENT_ERRORS = {
+  type: DOCUMENT_ERRORS.type,
+  tooMany: DOCUMENT_ERRORS.tooMany,
+  totalTooLarge: DOCUMENT_ERRORS.totalTooLarge,
+  busy: 'Wait for the turn to finish to send attachments.',
+  steer: 'Wait for the turn to finish to steer attachments.',
+  notQueueable: 'Attachments can’t be queued — press Enter to send.',
 } as const;
 
 /** A validated image read from a File/drop/paste, before staging. */
@@ -102,6 +144,48 @@ export interface PendingImage {
   previewUrl: string;
   /** T63: original dimensions/bytes when the staged bytes were downscaled or re-encoded. */
   optimization?: ImageOptimizationInfo;
+}
+
+/** A validated PDF read from a File/drop/paste, before staging (T115). */
+export interface IncomingDocument {
+  media_type: 'application/pdf';
+  name: string;
+  size: number;
+  data: string;
+}
+
+/** One staged PDF document (in-memory only, never persisted as a draft). */
+export interface PendingDocument {
+  /** Local staging id (not sent to the host). */
+  id: string;
+  media_type: 'application/pdf';
+  name: string;
+  size: number;
+  /** Raw base64 without a data-URL prefix. */
+  data: string;
+}
+
+/** One staged composer attachment: an image or a PDF document (T115). */
+export type PendingAttachment = PendingImage | PendingDocument;
+
+/** Any incoming validated attachment before staging. */
+export type IncomingAttachment = IncomingImage | IncomingDocument;
+
+/** Result of staging any mix of images and PDFs (T115). */
+export interface AttachmentStageResult {
+  /** Every staged attachment in staging order (images and PDFs). */
+  attachments: PendingAttachment[];
+  errors: string[];
+}
+
+/** Whether a pending attachment is a PDF document. */
+export function isPendingDocument(attachment: PendingAttachment): attachment is PendingDocument {
+  return attachment.media_type === PDF_MEDIA_TYPE;
+}
+
+/** Whether an incoming attachment is a PDF document. */
+export function isIncomingDocument(attachment: IncomingAttachment): attachment is IncomingDocument {
+  return attachment.media_type === PDF_MEDIA_TYPE;
 }
 
 /** `ReadImageAttachment` plus the T63 optimization metadata when bytes changed. */
@@ -198,6 +282,85 @@ export function displayImageName(raw: string | null | undefined): string {
   return cleaned.length > 0 ? cleaned : 'image';
 }
 
+/**
+ * Normalize a declared PDF MIME type to `application/pdf`, or null when
+ * unsupported. Only `application/pdf` (and the legacy `application/x-pdf`
+ * spelling browsers occasionally report) are accepted.
+ */
+export function normalizePdfMime(raw: string | null | undefined): 'application/pdf' | null {
+  if (typeof raw !== 'string') return null;
+  const normalized = raw.trim().toLowerCase();
+  return normalized === 'application/pdf' || normalized === 'application/x-pdf'
+    ? 'application/pdf'
+    : null;
+}
+
+/** Infer a PDF MIME type from a filename extension (fallback when `File.type` is empty). */
+export function pdfMimeFromName(name: string | null | undefined): 'application/pdf' | null {
+  if (typeof name !== 'string') return null;
+  const base = name.trim().split(/[\\/]/).pop() ?? '';
+  return base.toLowerCase().endsWith('.pdf') ? 'application/pdf' : null;
+}
+
+/**
+ * Resolve the declared MIME first (`text/plain` named `report.pdf` stays
+ * unsupported); only an absent/empty declared type falls back to the `.pdf`
+ * extension. Mirrors the image resolver above.
+ */
+function resolvePdfMime(
+  declared: string | null | undefined,
+  name: string | null | undefined,
+): 'application/pdf' | null {
+  const raw = typeof declared === 'string' ? declared.trim() : '';
+  if (raw.length > 0) return normalizePdfMime(raw);
+  return pdfMimeFromName(name);
+}
+
+/** Basename-only PDF display filename, bounded to 120 chars, fallback `document.pdf`. */
+export function displayDocumentName(raw: string | null | undefined): string {
+  if (typeof raw !== 'string') return 'document.pdf';
+  const base = raw.trim().split(/[\\/]/).pop() ?? '';
+  const cleaned = Array.from(base.replace(/\p{Cc}/gu, '')).slice(0, 120).join('').trim();
+  return cleaned.length > 0 ? cleaned : 'document.pdf';
+}
+
+/**
+ * Sniff a base64 PDF payload the same way the Rust host does: a `%PDF-`
+ * header followed by `1.` or `2.` within the first 1024 decoded bytes.
+ */
+export function sniffBase64Pdf(data: string): boolean {
+  if (typeof data !== 'string' || data.length === 0) return false;
+  // Decode just enough of the prefix to cover the 1024-byte magic window.
+  const prefixLength = Math.ceil(1024 / 3) * 4 + 4;
+  const prefix = data.slice(0, prefixLength);
+  const usable = prefix.slice(0, prefix.length - (prefix.length % 4));
+  if (usable.length === 0) return false;
+  let bytes: Uint8Array;
+  try {
+    const binary = atob(usable);
+    bytes = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index += 1) {
+      bytes[index] = binary.charCodeAt(index);
+    }
+  } catch {
+    return false;
+  }
+  const window = bytes.subarray(0, Math.min(bytes.length, 1024));
+  for (let index = 0; index + 7 <= window.length; index += 1) {
+    if (
+      window[index] === 0x25 &&
+      window[index + 1] === 0x50 &&
+      window[index + 2] === 0x44 &&
+      window[index + 3] === 0x46 &&
+      window[index + 4] === 0x2d
+    ) {
+      const major = window[index + 5];
+      return (major === 0x31 || major === 0x32) && window[index + 6] === 0x2e;
+    }
+  }
+  return false;
+}
+
 /** `data:` URL for one image part (used for transcript thumbnails/previews). */
 export function imageDataUrl(mediaType: string, data: string): string {
   return `data:${mediaType};base64,${data}`;
@@ -208,23 +371,43 @@ export function pendingImageUrl(image: Pick<PendingImage, 'media_type' | 'data'>
   return imageDataUrl(image.media_type, image.data);
 }
 
-/** Build an attachment input for `send_prompt` from a staged image. */
-export function toAttachmentInput(image: PendingImage): ImageAttachmentInput {
-  return { media_type: image.media_type, name: image.name, data: image.data };
+/** Build an attachment input for `send_prompt` from a staged image or PDF. */
+export function toAttachmentInput(attachment: PendingAttachment): AttachmentInput {
+  if (attachment.media_type === PDF_MEDIA_TYPE) {
+    const document: DocumentAttachmentInput = {
+      media_type: PDF_MEDIA_TYPE,
+      name: attachment.name,
+      data: attachment.data,
+    };
+    return document;
+  }
+  return { media_type: attachment.media_type, name: attachment.name, data: attachment.data };
 }
 
-/** Payload `attachments` array for `send_prompt` (never includes local ids). */
-export function attachmentInputs(images: readonly PendingImage[]): ImageAttachmentInput[] {
-  return images.map(toAttachmentInput);
+/**
+ * Payload `attachments` array for `send_prompt` (never includes local ids).
+ * Staging order is preserved, so a mixed image/PDF prompt reaches the host
+ * (and the persisted message parts) in the order the user staged them.
+ */
+export function attachmentInputs(attachments: readonly PendingAttachment[]): AttachmentInput[] {
+  return attachments.map(toAttachmentInput);
 }
 
-/** Remove one staged image by id (returns the same array when unknown). */
+/** Remove one staged attachment by id (returns the same array when unknown). */
+export function removePendingAttachment<T extends { id: string }>(
+  attachments: readonly T[],
+  id: string,
+): T[] {
+  const next = attachments.filter((attachment) => attachment.id !== id);
+  return next.length === attachments.length ? (attachments as T[]) : next;
+}
+
+/** T34 name kept as a thin wrapper: remove one staged image by id. */
 export function removePendingImage(
   images: readonly PendingImage[],
   id: string,
 ): PendingImage[] {
-  const next = images.filter((image) => image.id !== id);
-  return next.length === images.length ? (images as PendingImage[]) : next;
+  return removePendingAttachment(images, id);
 }
 
 /** Deduplicate short error copy while preserving first-seen order. */
@@ -240,20 +423,58 @@ export function uniqueErrors(errors: readonly string[]): string[] {
 }
 
 /**
- * Add incoming images to the staged list, enforcing type, per-image size, the
- * 4-image cap and the 16 MiB total bound. Valid candidates are staged; rejected
- * ones produce short error copy (deduplicated). `makeId` supplies a unique
- * local id per candidate index.
+ * Add incoming images and PDFs to the staged list in order, enforcing type,
+ * per-file size, the 4-image cap, the 8-attachment cap, the 16 MiB image total
+ * and the 20 MiB combined total. Valid candidates are staged; rejected ones
+ * produce short error copy (deduplicated). `makeId` supplies a unique local id
+ * per candidate index.
  */
-export function stageImages(
-  existing: readonly PendingImage[],
-  incoming: readonly IncomingImage[],
+export function stageAttachments(
+  existing: readonly PendingAttachment[],
+  incoming: readonly IncomingAttachment[],
   makeId: (index: number) => string,
-): StageResult {
-  const images = existing.slice();
+): AttachmentStageResult {
+  const attachments = existing.slice();
   const errors: string[] = [];
-  let total = images.reduce((sum, image) => sum + image.size, 0);
+  let imageCount = attachments.filter((attachment) => !isPendingDocument(attachment)).length;
+  let imageBytes = attachments.reduce(
+    (sum, attachment) => sum + (isPendingDocument(attachment) ? 0 : attachment.size),
+    0,
+  );
+  let total = attachments.reduce((sum, attachment) => sum + attachment.size, 0);
   incoming.forEach((candidate, index) => {
+    if (isIncomingDocument(candidate)) {
+      const mediaType = resolvePdfMime(candidate.media_type, candidate.name);
+      if (mediaType === null) {
+        errors.push(ATTACHMENT_ERRORS.type);
+        return;
+      }
+      if (!Number.isFinite(candidate.size) || candidate.size <= 0) {
+        errors.push(DOCUMENT_ERRORS.empty);
+        return;
+      }
+      if (candidate.size > MAX_PDF_BYTES) {
+        errors.push(DOCUMENT_ERRORS.tooLarge);
+        return;
+      }
+      if (attachments.length >= MAX_ATTACHMENT_COUNT) {
+        errors.push(DOCUMENT_ERRORS.tooMany);
+        return;
+      }
+      if (total + candidate.size > MAX_TOTAL_ATTACHMENT_BYTES) {
+        errors.push(DOCUMENT_ERRORS.totalTooLarge);
+        return;
+      }
+      attachments.push({
+        id: makeId(index),
+        media_type: PDF_MEDIA_TYPE,
+        name: displayDocumentName(candidate.name),
+        size: candidate.size,
+        data: candidate.data,
+      });
+      total += candidate.size;
+      return;
+    }
     const mediaType = resolveImageMime(candidate.media_type, candidate.name);
     if (mediaType === null) {
       errors.push(IMAGE_ERRORS.type);
@@ -267,16 +488,24 @@ export function stageImages(
       errors.push(IMAGE_ERRORS.tooLarge);
       return;
     }
-    if (images.length >= MAX_IMAGE_COUNT) {
+    if (imageCount >= MAX_IMAGE_COUNT) {
       errors.push(IMAGE_ERRORS.tooMany);
       return;
     }
-    if (total + candidate.size > MAX_TOTAL_IMAGE_BYTES) {
+    if (attachments.length >= MAX_ATTACHMENT_COUNT) {
+      errors.push(ATTACHMENT_ERRORS.tooMany);
+      return;
+    }
+    if (imageBytes + candidate.size > MAX_TOTAL_IMAGE_BYTES) {
       errors.push(IMAGE_ERRORS.totalTooLarge);
       return;
     }
+    if (total + candidate.size > MAX_TOTAL_ATTACHMENT_BYTES) {
+      errors.push(ATTACHMENT_ERRORS.totalTooLarge);
+      return;
+    }
     const name = displayImageName(candidate.name);
-    images.push({
+    attachments.push({
       id: makeId(index),
       media_type: mediaType,
       name,
@@ -285,9 +514,47 @@ export function stageImages(
       previewUrl: imageDataUrl(mediaType, candidate.data),
       ...(candidate.optimization ? { optimization: candidate.optimization } : {}),
     });
+    imageCount += 1;
+    imageBytes += candidate.size;
     total += candidate.size;
   });
-  return { images, errors: uniqueErrors(errors) };
+  return { attachments, errors: uniqueErrors(errors) };
+}
+
+/**
+ * T34 image-only staging wrapper around [`stageAttachments`]: returns just the
+ * staged images so the existing image tests and callers keep their shape.
+ */
+export function stageImages(
+  existing: readonly PendingImage[],
+  incoming: readonly IncomingImage[],
+  makeId: (index: number) => string,
+): StageResult {
+  const result = stageAttachments(existing, incoming, makeId);
+  return {
+    images: result.attachments.filter((attachment): attachment is PendingImage =>
+      !isPendingDocument(attachment),
+    ),
+    errors: result.errors,
+  };
+}
+
+/** Stage already-host-validated `read_pdf_attachment` results (T115 picker). */
+export function stageReadDocuments(
+  existing: readonly PendingAttachment[],
+  read: readonly ReadPdfAttachment[],
+  makeId: (index: number) => string,
+): AttachmentStageResult {
+  return stageAttachments(
+    existing,
+    read.map((item) => ({
+      media_type: PDF_MEDIA_TYPE,
+      name: item.name,
+      size: item.size,
+      data: item.data,
+    })),
+    makeId,
+  );
 }
 
 /** Stage already-host-validated `read_image_attachment` results (picker path). */
@@ -351,6 +618,34 @@ export async function stageReadAttachmentFiles(
     optimized.push(await optimizeReadAttachment(item));
   }
   return stageReadAttachments(existing, optimized, makeId);
+}
+
+/**
+ * T115: picker path for images that keeps any already staged images/PDFs and
+ * returns the unified staged list. Same optimize-then-stage pipeline as
+ * [`stageReadAttachmentFiles`], but preserves the mixed `PendingAttachment`
+ * list for the composer.
+ */
+export async function stageReadImageAttachments(
+  existing: readonly PendingAttachment[],
+  read: readonly ReadImageAttachment[],
+  makeId: (index: number) => string,
+): Promise<AttachmentStageResult> {
+  const optimized: StagedReadAttachment[] = [];
+  for (const item of read) {
+    optimized.push(await optimizeReadAttachment(item));
+  }
+  return stageAttachments(
+    existing,
+    optimized.map((item) => ({
+      media_type: item.media_type,
+      name: item.name,
+      size: item.size,
+      data: item.data,
+      ...(item.optimization ? { optimization: item.optimization } : {}),
+    })),
+    makeId,
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -448,6 +743,111 @@ export async function stageImageFiles(
   return { images: staged.images, errors: uniqueErrors([...read.errors, ...staged.errors]) };
 }
 
+/**
+ * Read browser `File` objects (drop / paste / browser-preview picker) into
+ * validated PDFs + short errors (T115). Type/size are checked before any read;
+ * the base64 payload is sniffed for a `%PDF-` header; files are read one at a
+ * time via FileReader so huge batches cannot lock the UI. No optimization:
+ * PDF bytes are staged byte-identical.
+ */
+export async function readDocumentFiles(files: readonly File[]): Promise<{
+  documents: IncomingDocument[];
+  errors: string[];
+}> {
+  const documents: IncomingDocument[] = [];
+  const errors: string[] = [];
+  for (const file of files) {
+    const mediaType = resolvePdfMime(file.type, file.name);
+    if (mediaType === null) {
+      errors.push(ATTACHMENT_ERRORS.type);
+      continue;
+    }
+    const size = typeof file.size === 'number' ? file.size : 0;
+    if (size <= 0) {
+      errors.push(DOCUMENT_ERRORS.empty);
+      continue;
+    }
+    if (size > MAX_PDF_BYTES) {
+      errors.push(DOCUMENT_ERRORS.tooLarge);
+      continue;
+    }
+    try {
+      const dataUrl = await readFileAsDataUrl(file);
+      const data = base64FromDataUrl(dataUrl);
+      if (data === null) {
+        errors.push(DOCUMENT_ERRORS.unreadable);
+        continue;
+      }
+      if (!sniffBase64Pdf(data)) {
+        errors.push(DOCUMENT_ERRORS.invalid);
+        continue;
+      }
+      documents.push({
+        media_type: 'application/pdf',
+        name: displayDocumentName(file.name),
+        size,
+        data,
+      });
+    } catch {
+      errors.push(DOCUMENT_ERRORS.unreadable);
+    }
+  }
+  return { documents, errors: uniqueErrors(errors) };
+}
+
+/**
+ * Read browser `File` objects of either kind in their original order: images
+ * go through the T63 read/optimize pipeline, PDFs through the T115 document
+ * reader. Unsupported files become one short type error (image-specific copy
+ * for `image/*` types, generic attachment copy otherwise).
+ */
+export async function readAttachmentFiles(files: readonly File[]): Promise<{
+  attachments: IncomingAttachment[];
+  errors: string[];
+}> {
+  const attachments: IncomingAttachment[] = [];
+  const errors: string[] = [];
+  for (const file of files) {
+    const declared = typeof file.type === 'string' ? file.type.trim().toLowerCase() : '';
+    if (resolveImageMime(file.type, file.name) !== null) {
+      const read = await readImageFiles([file]);
+      attachments.push(...read.images);
+      errors.push(...read.errors);
+    } else if (resolvePdfMime(file.type, file.name) !== null) {
+      const read = await readDocumentFiles([file]);
+      attachments.push(...read.documents);
+      errors.push(...read.errors);
+    } else {
+      errors.push(declared.startsWith('image/') ? IMAGE_ERRORS.type : ATTACHMENT_ERRORS.type);
+    }
+  }
+  return { attachments, errors: uniqueErrors(errors) };
+}
+
+/**
+ * Read + stage mixed `File` objects in one step (the composer's drop / paste /
+ * browser-picker path): combines read errors with staging errors (caps/total).
+ */
+export async function stageAttachmentFiles(
+  existing: readonly PendingAttachment[],
+  files: readonly File[],
+  makeId: (index: number) => string,
+): Promise<AttachmentStageResult> {
+  let attachments = existing.slice();
+  const errors: string[] = [];
+  for (const [index, file] of files.entries()) {
+    if (attachments.length >= MAX_ATTACHMENT_COUNT) {
+      errors.push(ATTACHMENT_ERRORS.tooMany);
+      break;
+    }
+    const read = await readAttachmentFiles([file]);
+    const staged = stageAttachments(attachments, read.attachments, () => makeId(index));
+    attachments = staged.attachments;
+    errors.push(...read.errors, ...staged.errors);
+  }
+  return { attachments, errors: uniqueErrors(errors) };
+}
+
 /** Minimal shape shared by `DataTransfer` (drop) and `DataTransfer` on paste. */
 export interface FileTransferLike {
   items?: ArrayLike<{
@@ -489,6 +889,11 @@ export function isImageFile(file: File): boolean {
   return normalizeImageMime(file.type) !== null || imageMimeFromName(file.name) !== null;
 }
 
+/** Whether a File looks like a PDF by declared MIME or filename extension (T115). */
+export function isPdfFile(file: File): boolean {
+  return resolvePdfMime(file.type, file.name) !== null;
+}
+
 /**
  * Image files from a clipboard transfer: only images are returned, so a paste
  * that carries plain text (or a non-image file) is left to the browser's
@@ -497,6 +902,18 @@ export function isImageFile(file: File): boolean {
  */
 export function clipboardImageFiles(transfer: FileTransferLike | null | undefined): File[] {
   return transferFiles(transfer).filter(isImageFile);
+}
+
+/**
+ * T115: image and PDF files from a clipboard transfer. A paste that carries
+ * plain text (or only unsupported files) is left to the browser's normal paste
+ * handling; a clipboard carrying both text and a PDF/image attaches the files
+ * and suppresses the text.
+ */
+export function clipboardAttachmentFiles(
+  transfer: FileTransferLike | null | undefined,
+): File[] {
+  return transferFiles(transfer).filter((file) => isImageFile(file) || isPdfFile(file));
 }
 
 /** All files from a drop transfer (non-images become a type error toast). */
@@ -530,4 +947,13 @@ export function toolResultImageAlt(name: string | null | undefined): string {
 export function imageAltText(name: string | null | undefined): string {
   const display = displayImageName(name);
   return display === 'image' ? 'Attached image' : display;
+}
+
+type ComposerOrigin = { activeSessionId: string | null; workspacePath: string };
+
+/** A pending file read or failed send belongs only to its original composer.
+ * Two new threads have null IDs, so comparing IDs alone is insufficient. */
+export function sameComposerOrigin(origin: ComposerOrigin, current: ComposerOrigin): boolean {
+  return origin.activeSessionId === current.activeSessionId &&
+    origin.workspacePath === current.workspacePath;
 }

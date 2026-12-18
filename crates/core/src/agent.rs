@@ -136,19 +136,31 @@
 //!   and emits `SessionUpdated`. `run_turn` never awaits it.
 
 mod call;
+mod child_models;
+mod cwd;
+pub use child_models::{ChildModel, ChildModelResolver};
+pub use cwd::{mutation_base, WorkingDirectoryResolver};
 mod compaction;
+mod continuation;
+mod delegation;
 mod dispatch;
 mod error;
+mod media;
+mod mixed_wait;
 mod request;
 mod runner;
 mod steer;
 mod store;
 mod stream;
 mod subagent;
+mod threads;
+pub use threads::{ChildThreadClaim, ChildThreadResolver, ChildThreadSummary};
 mod support;
 mod title;
-mod truncate;
+pub mod truncate;
 mod view;
+mod worker_snapshots;
+pub use worker_snapshots::{snapshot_worker, WorkerSnapshots};
 
 pub use compaction::{
     CompactionResult, COMPACTION_SYSTEM_PROMPT, DEFAULT_COMPACTION_THRESHOLD, TODO_SECTION_HEADING,
@@ -156,7 +168,8 @@ pub use compaction::{
 pub use error::AgentError;
 pub use request::compute_cost_usd;
 pub use runner::{
-    AgentRunner, AgentRunnerConfig, ImageAttachment, TurnOutcome, DEFAULT_MAX_STEPS_PER_TURN,
+    AgentRunner, AgentRunnerConfig, DocumentAttachment, ImageAttachment, TurnOutcome,
+    UserAttachment, DEFAULT_MAX_STEPS_PER_TURN,
 };
 pub use steer::{
     SteerError, SteerMessage, SteerReceipt, MAX_PENDING_STEERS, MAX_STEER_PROMPT_LENGTH,

@@ -21,8 +21,7 @@
 //!   the loader) wrapped in an OpenCode-shaped `<skill_content>` block with
 //!   its base directory so relative `scripts/` / `references/` paths resolve;
 //! * bodies are bounded to [`MAX_SKILL_BODY_BYTES`] on a UTF-8 char boundary
-//!   with an explicit truncation notice; the full file path is included so
-//!   the model can `read` the rest;
+//!   with an explicit continuation that works for global skills too;
 //! * unknown ids fail with [`ToolError::NotFound`] listing the available ids.
 
 use std::collections::BTreeMap;
@@ -42,8 +41,8 @@ pub const SKILL_TOOL_NAME: &str = "skill";
 /// Maximum number of skill-body bytes included in one tool result.
 ///
 /// Larger bodies are cut on a UTF-8 char boundary and flagged both in the
-/// output text and `ToolOutput::truncated` / `metadata.truncated`. The full
-/// file stays readable through the `read` tool using the path in the header.
+/// output text and `ToolOutput::truncated` / `metadata.truncated`. The
+/// continuation cursor reads the same loaded body with a new permission check.
 pub const MAX_SKILL_BODY_BYTES: usize = 24 * 1024;
 
 /// Maximum characters of one skill description shown in the system prompt
@@ -110,6 +109,7 @@ impl SkillInfo {
 struct SkillArgs {
     /// Skill id (a loaded directory name, or the id from an `@<id>` mention).
     id: String,
+    cursor: Option<String>,
 }
 
 /// Loads a loaded skill's full instructions into the current conversation.
@@ -185,7 +185,7 @@ impl Tool for SkillTool {
             "",
             "The skill id must match an available skill or a skill explicitly referenced by the \
              user. Call this before following a skill's workflow; do not guess a skill's content. \
-             The result is a <skill_content> block with the skill body and its base directory.",
+             The result is a <skill_content> block with the skill body and its base directory. If truncated, call skill again with the same id and the supplied cursor.",
         ]
         .join("\n");
         ToolDefinition::new(
@@ -194,6 +194,10 @@ impl Tool for SkillTool {
             json!({
                 "type": "object",
                 "properties": {
+                    "cursor": {
+                        "type":"string",
+                        "description":"Use only the continuation token returned by the previous page for this skill."
+                    },
                     "id": {
                         "type": "string",
                         "description": "The id of an available skill (for example `release-notes`), or the skill id the user referenced with @<id>."
@@ -244,7 +248,17 @@ impl Tool for SkillTool {
         ctx.check_permission(PermissionAction::Read, format!("skill:{}", skill.id))
             .await?;
 
-        let (body, body_truncated) = truncate_body(&skill.body, MAX_SKILL_BODY_BYTES);
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        let start = match args.cursor {
+            Some(token) => page_start(&token, ctx, skill)?,
+            None => 0,
+        };
+        let body = page(&skill.body[start..]);
+        let end = start + body.len();
+        let body_truncated = end < skill.body.len();
+        let next_cursor = body_truncated.then(|| cursor(ctx, skill, end));
         let path = normalize_path(&skill.path);
         let directory = skill.base_directory();
         let name_attribute = escape_attribute(&skill.name);
@@ -254,9 +268,9 @@ impl Tool for SkillTool {
             "<skill_content name=\"{name_attribute}\">\n# Skill: {name_text}\n\n{body}\n\nBase directory for this skill: {directory}\nSkill source: {path} ({scope} skills)\nRelative paths in this skill (e.g. scripts/, references/) are relative to this base directory.\n</skill_content>",
             scope = skill.scope.as_str(),
         );
-        if body_truncated {
+        if let Some(token) = &next_cursor {
             content.push_str(&format!(
-                "\n\n[skill truncated: showing {shown} of {total} bytes; read {path} for the full instructions]",
+                "\n\n[skill truncated: showing {shown} of {total} bytes. Call skill again with the same id and cursor=\"{token}\" for the full instructions]",
                 shown = body.len(),
                 total = skill.body.len(),
             ));
@@ -272,6 +286,7 @@ impl Tool for SkillTool {
                 "path": path,
                 "truncated": body_truncated,
                 "bytes": skill.body.len(),
+                "next_cursor": next_cursor,
             }),
             truncated: body_truncated,
             images: Vec::new(),
@@ -279,18 +294,54 @@ impl Tool for SkillTool {
     }
 }
 
-/// Cut `body` to at most `max_bytes` bytes on a UTF-8 char boundary.
-///
-/// Returns the kept prefix and whether anything was dropped.
-fn truncate_body(body: &str, max_bytes: usize) -> (&str, bool) {
-    if body.len() <= max_bytes {
-        return (body, false);
+// Detect a changed live registry or a cursor carried into another session.
+// This fingerprint is a consistency check only. Authorization is performed
+// against the canonical skill ID on every page, before inspecting the token.
+fn cursor(ctx: &ToolContext, skill: &SkillInfo, offset: usize) -> String {
+    let mut hash = blake3::Hasher::new();
+    hash.update(ctx.session_id.as_bytes());
+    hash.update(&(offset as u64).to_le_bytes());
+    for value in [
+        ctx.workspace_root.as_os_str().as_encoded_bytes(),
+        skill.path.as_os_str().as_encoded_bytes(),
+        skill.scope.as_str().as_bytes(),
+        skill.id.as_bytes(),
+        skill.name.as_bytes(),
+        skill.body.as_bytes(),
+    ] {
+        hash.update(&(value.len() as u64).to_le_bytes());
+        hash.update(value);
     }
-    let mut cut = max_bytes;
-    while cut > 0 && !body.is_char_boundary(cut) {
-        cut -= 1;
+    format!("{offset}-{}", hash.finalize().to_hex())
+}
+
+fn page_start(token: &str, ctx: &ToolContext, skill: &SkillInfo) -> Result<usize, ToolError> {
+    token
+        .split_once('-')
+        .and_then(|(offset, _)| offset.parse::<usize>().ok())
+        .filter(|&n| {
+            n > 0
+                && n < skill.body.len()
+                && skill.body.is_char_boundary(n)
+                && token == cursor(ctx, skill, n)
+        })
+        .ok_or_else(|| {
+            ToolError::InvalidInput(
+                "Invalid or stale skill cursor. Start again with only the skill id.".into(),
+            )
+        })
+}
+
+/// Leave room for the header and continuation inside the runner's 200 lines.
+fn page(body: &str) -> &str {
+    let mut end = body.len().min(MAX_SKILL_BODY_BYTES);
+    while !body.is_char_boundary(end) {
+        end -= 1;
     }
-    (&body[..cut], true)
+    if let Some((newline, _)) = body[..end].match_indices('\n').nth(179) {
+        end = newline + 1;
+    }
+    &body[..end]
 }
 
 /// Escape text placed inside XML-ish prompt tags (`&`, `<`, `>`).

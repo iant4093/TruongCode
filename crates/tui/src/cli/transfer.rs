@@ -6,6 +6,9 @@
 //! timestamp is included, so exporting an unchanged session twice yields
 //! byte-identical output.
 //!
+//! An explicit `--sanitize` produces a separate, non-importable structural
+//! summary. It retains mode, message order, roles and part kinds only.
+//!
 //! Import is deliberately **new-session-only** and mirrors the T58 desktop
 //! rules for the parts a terminal host can enforce without a webview:
 //!
@@ -15,7 +18,7 @@
 //!   `compaction.compacted_up_to_message_id` pointers are remapped to the new
 //!   ids when the target is part of the export (unknown pointers stay as-is);
 //!   all other parts round-trip verbatim — text, reasoning + signature, tool
-//!   calls/results, inline images and step metadata;
+//!   calls/results, inline images, PDF documents and step metadata;
 //! * message `created_at` timestamps are preserved (missing → now); the new
 //!   session row uses `now` so it lands at the top of recent sessions;
 //! * the exported title is sanitized (control characters → spaces, whitespace
@@ -27,12 +30,15 @@
 //! * everything is validated **before** any row is created, and a failure while
 //!   writing messages deletes the partial session (cascade), so invalid input
 //!   never leaves a half-imported thread behind;
-//! * image parts are validated with the attachment/import rules: only PNG,
-//!   JPEG, WebP or GIF; strict base64; magic bytes must match the declared
-//!   MIME; ≤ 4 images per message; ≤ 8 MiB each and ≤ 16 MiB total for user
-//!   attachments; ≤ 4 tool-result images with the core 4 MiB / 8 MiB caps;
-//!   display names are reduced to sanitized basenames. Image bytes are inline
-//!   and never reference workspace paths, so an import cannot read or write
+//! * image and PDF parts are validated with the attachment/import rules: only
+//!   PNG, JPEG, WebP or GIF images (strict base64, magic bytes must match the
+//!   declared MIME, ≤ 4 images per message, ≤ 8 MiB each and ≤ 16 MiB total)
+//!   and `application/pdf` documents only (strict base64, `%PDF-` magic in the
+//!   leading 1024 bytes, ≤ 16 MiB each), with ≤ 8 attachments total and
+//!   ≤ 20 MiB combined per message; ≤ 4 tool-result images with the core
+//!   4 MiB / 8 MiB caps; display names are reduced to sanitized basenames
+//!   (PDF names fall back to `document.pdf`). Attachment bytes are inline and
+//!   never reference workspace paths, so an import cannot read or write
 //!   arbitrary files.
 //!
 //! Caps: [`MAX_SESSION_IMPORT_BYTES`] (32 MiB, aligned with the T20 export
@@ -52,6 +58,11 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use opencode_core::document::{
+    sanitize_document_name, validate_document_payload, MAX_MESSAGE_ATTACHMENTS, MAX_MESSAGE_IMAGES,
+    MAX_MESSAGE_IMAGE_BYTES, MAX_MESSAGE_TOTAL_ATTACHMENT_BYTES, MAX_MESSAGE_TOTAL_IMAGE_BYTES,
+    PDF_MEDIA_TYPE,
+};
 use opencode_core::image::{
     decode_base64, image_mime_for_bytes, sanitize_image_name, validate_tool_result_images,
     ALLOWED_IMAGE_TYPES,
@@ -77,10 +88,12 @@ const MAX_TOOL_IDENTIFIER_CHARS: usize = 200;
 /// Longest exported model id considered (longer ids fall back to current).
 const MAX_MODEL_ID_CHARS: usize = 200;
 
-/// User attachment caps (mirroring the desktop composer validation).
-const MAX_USER_IMAGES: usize = 4;
-const MAX_USER_IMAGE_BYTES: usize = 8 * 1024 * 1024;
-const MAX_USER_TOTAL_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+/// User attachment caps (mirroring the desktop composer validation, T34/T115).
+const MAX_USER_ATTACHMENTS: usize = MAX_MESSAGE_ATTACHMENTS;
+const MAX_USER_IMAGES: usize = MAX_MESSAGE_IMAGES;
+const MAX_USER_IMAGE_BYTES: usize = MAX_MESSAGE_IMAGE_BYTES;
+const MAX_USER_TOTAL_IMAGE_BYTES: usize = MAX_MESSAGE_TOTAL_IMAGE_BYTES;
+const MAX_USER_TOTAL_ATTACHMENT_BYTES: usize = MAX_MESSAGE_TOTAL_ATTACHMENT_BYTES;
 /// Base64 length of the largest accepted user image, checked before decoding.
 const MAX_ENCODED_USER_IMAGE_LEN: usize = MAX_USER_IMAGE_BYTES.div_ceil(3) * 4;
 
@@ -214,6 +227,65 @@ pub fn export_session_json(
     let mut payload = serde_json::to_string_pretty(&export)?;
     payload.push('\n');
     Ok(payload)
+}
+
+/// Build a deterministic, content-free summary for troubleshooting.
+/// Return its JSON and the exact message count from the same database read.
+///
+/// Use a separate allowlisted shape instead of editing the regular export.
+/// In particular, no session or message identifiers, model names, timestamps,
+/// filenames, signatures, tool identifiers, arguments or attachment bytes can
+/// reach the writer. Omitting the `session` envelope prevents importing this
+/// summary as though it were a restorable conversation.
+pub fn export_sanitized_session_json(
+    repository: &SqliteRepository,
+    session: &SessionRecord,
+) -> Result<(String, usize), TransferError> {
+    #[derive(Serialize)]
+    struct Summary {
+        sanitized: bool,
+        format: &'static str,
+        mode: AgentMode,
+        message_count: usize,
+        messages: Vec<SummaryMessage>,
+    }
+
+    #[derive(Serialize)]
+    struct SummaryMessage {
+        role: Role,
+        parts: Vec<SummaryPart>,
+    }
+
+    #[derive(Serialize)]
+    struct SummaryPart {
+        #[serde(rename = "type")]
+        kind: &'static str,
+    }
+
+    let messages: Vec<_> = repository
+        .load_messages(session.id)
+        // Decoding errors can contain untrusted field values from the store.
+        .map_err(|_| invalid("Could not read the session for a sanitized summary."))?
+        .into_iter()
+        .map(|message| SummaryMessage {
+            role: message.role,
+            parts: message
+                .parts
+                .iter()
+                .map(|part| SummaryPart { kind: part.kind() })
+                .collect(),
+        })
+        .collect();
+    let summary = Summary {
+        sanitized: true,
+        format: "sanitized_session_summary_v1",
+        mode: session.mode,
+        message_count: messages.len(),
+        messages,
+    };
+    let mut payload = serde_json::to_string_pretty(&summary)?;
+    payload.push('\n');
+    Ok((payload, summary.message_count))
 }
 
 /// Atomically write an export payload to `destination` (sibling temp file +
@@ -523,7 +595,7 @@ pub fn parse_session_import(json: &str) -> Result<ParsedSessionImport, TransferE
             None => now_millis(),
         };
         let mut parts = message.parts;
-        validate_parts(position, &mut parts, &id_map)?;
+        validate_parts(position, message.role, &mut parts, &id_map)?;
         messages.push(ImportedMessage {
             id: new_ids[index],
             role: message.role,
@@ -580,23 +652,104 @@ fn sanitize_model_id(raw: Option<&str>) -> String {
     trimmed.to_owned()
 }
 
-/// Validate every part of one message and remap compaction pointers.
+/// Validate and normalize attachments in place. An import can contain up
+/// to 20 MiB of media per message, so avoid copying encoded payloads.
 fn validate_parts(
     position: usize,
+    role: Role,
     parts: &mut [MessagePart],
     id_map: &HashMap<Uuid, Uuid>,
 ) -> Result<(), TransferError> {
-    let mut user_image_positions: Vec<usize> = Vec::new();
-    let mut user_images: Vec<(String, String, Option<String>)> = Vec::new();
-    for (index, part) in parts.iter_mut().enumerate() {
+    let count = parts
+        .iter()
+        .filter(|part| {
+            matches!(
+                part,
+                MessagePart::Image { .. } | MessagePart::Document { .. }
+            )
+        })
+        .count();
+    if count > MAX_USER_ATTACHMENTS {
+        return Err(invalid(format!(
+            "message {position} has too many attachments ({count}, limit {MAX_USER_ATTACHMENTS})"
+        )));
+    }
+    let mut image_count: usize = 0;
+    let mut image_bytes: usize = 0;
+    let mut total_bytes: usize = 0;
+    for part in parts {
         match part {
             MessagePart::Image {
                 media_type,
                 data,
                 name,
             } => {
-                user_images.push((media_type.clone(), data.clone(), name.clone()));
-                user_image_positions.push(index);
+                image_count += 1;
+                if image_count > MAX_USER_IMAGES {
+                    return Err(invalid(format!(
+                        "message {position} has too many images ({image_count}, limit {MAX_USER_IMAGES})"
+                    )));
+                }
+                *media_type = media_type.trim().to_ascii_lowercase();
+                if !ALLOWED_IMAGE_TYPES.contains(&media_type.as_str()) {
+                    return Err(invalid(format!(
+                        "message {position} has an invalid image attachment: only PNG, JPEG, WebP or GIF images are supported"
+                    )));
+                }
+                if data.trim().is_empty() {
+                    return Err(invalid(format!(
+                        "message {position} has an invalid image attachment: image data is empty"
+                    )));
+                }
+                if data.len() > MAX_ENCODED_USER_IMAGE_LEN {
+                    return Err(invalid(format!(
+                        "message {position} has an invalid image attachment: image is too large (max 8 MB)"
+                    )));
+                }
+                let decoded = decode_base64(data).map_err(|error| {
+                    invalid(format!(
+                        "message {position} has an invalid image attachment: {error}"
+                    ))
+                })?;
+                if decoded.is_empty() {
+                    return Err(invalid(format!(
+                        "message {position} has an invalid image attachment: image data is empty"
+                    )));
+                }
+                if decoded.len() > MAX_USER_IMAGE_BYTES {
+                    return Err(invalid(format!(
+                        "message {position} has an invalid image attachment: image is too large (max 8 MB)"
+                    )));
+                }
+                image_bytes = image_bytes.saturating_add(decoded.len());
+                if image_bytes > MAX_USER_TOTAL_IMAGE_BYTES {
+                    return Err(invalid(format!(
+                        "message {position} has invalid image attachments: images are too large together (max 16 MB)"
+                    )));
+                }
+                if image_mime_for_bytes(&decoded) != Some(media_type.as_str()) {
+                    return Err(invalid(format!(
+                        "message {position} has an invalid image attachment: image data does not match its declared type"
+                    )));
+                }
+                total_bytes += decoded.len();
+                *name = sanitize_image_name(name.as_deref());
+            }
+            MessagePart::Document {
+                media_type,
+                data,
+                name,
+            } => {
+                if role != Role::User {
+                    return Err(invalid(format!("message {position} has an invalid PDF attachment: only user messages can contain documents")));
+                }
+                total_bytes += validate_document_payload(media_type, data).map_err(|error| {
+                    invalid(format!(
+                        "message {position} has an invalid PDF attachment: {error}"
+                    ))
+                })?;
+                *media_type = PDF_MEDIA_TYPE.to_owned();
+                *name = Some(sanitize_document_name(name.as_deref()));
             }
             MessagePart::ToolCall { call_id, name, .. } => {
                 validate_identifier(position, "tool call id", call_id)?;
@@ -642,90 +795,14 @@ fn validate_parts(
             }
             MessagePart::Text { .. } | MessagePart::Reasoning { .. } => {}
         }
-    }
-    if !user_images.is_empty() {
-        let validated = validate_user_images(position, &user_images)?;
-        for (part_index, (media_type, _, name)) in
-            user_image_positions.into_iter().zip(validated.into_iter())
-        {
-            if let Some(MessagePart::Image {
-                media_type: part_type,
-                name: part_name,
-                ..
-            }) = parts.get_mut(part_index)
-            {
-                *part_type = media_type;
-                *part_name = name;
-            }
+
+        if total_bytes > MAX_USER_TOTAL_ATTACHMENT_BYTES {
+            return Err(invalid(format!(
+                "message {position} has invalid attachments: files are too large together (max 20 MB)"
+            )));
         }
     }
     Ok(())
-}
-
-/// Validate user image parts against the composer attachment rules and return
-/// normalized `(media_type, data, name)` triples.
-fn validate_user_images(
-    position: usize,
-    images: &[(String, String, Option<String>)],
-) -> Result<Vec<(String, String, Option<String>)>, TransferError> {
-    if images.len() > MAX_USER_IMAGES {
-        return Err(invalid(format!(
-            "message {position} has too many images ({}, limit {MAX_USER_IMAGES})",
-            images.len()
-        )));
-    }
-    let mut total_bytes: usize = 0;
-    let mut normalized: Vec<(String, String, Option<String>)> = Vec::with_capacity(images.len());
-    for (media_type, data, name) in images {
-        let media_type = media_type.trim().to_ascii_lowercase();
-        if !ALLOWED_IMAGE_TYPES.contains(&media_type.as_str()) {
-            return Err(invalid(format!(
-                "message {position} has an invalid image attachment: only PNG, JPEG, WebP or GIF images are supported"
-            )));
-        }
-        if data.trim().is_empty() {
-            return Err(invalid(format!(
-                "message {position} has an invalid image attachment: image data is empty"
-            )));
-        }
-        if data.len() > MAX_ENCODED_USER_IMAGE_LEN {
-            return Err(invalid(format!(
-                "message {position} has an invalid image attachment: image is too large (max 8 MB)"
-            )));
-        }
-        let decoded = decode_base64(data).map_err(|error| {
-            invalid(format!(
-                "message {position} has an invalid image attachment: {error}"
-            ))
-        })?;
-        if decoded.is_empty() {
-            return Err(invalid(format!(
-                "message {position} has an invalid image attachment: image data is empty"
-            )));
-        }
-        if decoded.len() > MAX_USER_IMAGE_BYTES {
-            return Err(invalid(format!(
-                "message {position} has an invalid image attachment: image is too large (max 8 MB)"
-            )));
-        }
-        total_bytes = total_bytes.saturating_add(decoded.len());
-        if total_bytes > MAX_USER_TOTAL_IMAGE_BYTES {
-            return Err(invalid(format!(
-                "message {position} has invalid image attachments: images are too large together (max 16 MB)"
-            )));
-        }
-        if image_mime_for_bytes(&decoded) != Some(media_type.as_str()) {
-            return Err(invalid(format!(
-                "message {position} has an invalid image attachment: image data does not match its declared type"
-            )));
-        }
-        normalized.push((
-            media_type,
-            data.clone(),
-            sanitize_image_name(name.as_deref()),
-        ));
-    }
-    Ok(normalized)
 }
 
 /// Tool ids / names / step model ids must be non-empty and bounded.
@@ -844,5 +921,41 @@ fn import_effective_model(loaded: &LoadedConfig, requested: &str, current: &str)
             requested.to_owned()
         }
         _ => current.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opencode_core::document::MAX_DOCUMENT_BYTES;
+    use opencode_core::image::encode_base64;
+
+    #[test]
+    fn pdf_import_combined_limit_counts_decoded_bytes_across_part_types() {
+        fn payload(header: &[u8], size: usize) -> String {
+            let mut bytes = header.to_vec();
+            bytes.resize(size, 0);
+            encode_base64(&bytes)
+        }
+
+        let image =
+            |size| MessagePart::image("image/png", payload(b"\x89PNG\r\n\x1a\n", size), None);
+        let remaining = MAX_USER_TOTAL_ATTACHMENT_BYTES - MAX_DOCUMENT_BYTES;
+        let mut parts = [
+            MessagePart::document(
+                PDF_MEDIA_TYPE,
+                payload(b"%PDF-1.4\n", MAX_DOCUMENT_BYTES),
+                None,
+            ),
+            image(remaining),
+        ];
+        validate_parts(1, Role::User, &mut parts, &HashMap::new()).expect("exactly 20 MiB");
+        parts[1] = image(remaining + 1);
+        let error = validate_parts(1, Role::User, &mut parts, &HashMap::new())
+            .expect_err("one byte over cap");
+        assert!(
+            error.to_string().contains("files are too large together"),
+            "{error}"
+        );
     }
 }

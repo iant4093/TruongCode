@@ -125,7 +125,9 @@
 //! provider view keeps only the summary and messages after the cutoff (see
 //! [`super::view`]). Summarizer failure is non-fatal (`Error { fatal: false }`)
 //! and is attempted at most once per turn. [`AgentRunner::compact_now`] exposes
-//! the same compaction explicitly for `/compact`.
+//! full compaction for `/compact`. Automatic compaction preserves the
+//! newest exchange when it fits. A context rejection before streaming can
+//! compact earlier exchanges and retry once within the step budget.
 //!
 //! # Async titling
 //!
@@ -166,7 +168,10 @@ use crate::todo::TodoItem;
 use crate::tool::{Tool, ToolDefinition};
 
 use super::call::ParsedCall;
-use super::compaction::{CompactionAttempt, DEFAULT_COMPACTION_THRESHOLD};
+use super::compaction::{
+    is_context_overflow, CompactionAttempt, CompactionTrigger, DEFAULT_COMPACTION_THRESHOLD,
+};
+use super::continuation::{Continuation, Finish};
 use super::dispatch::MutationLocks;
 use super::request::{build_completion_request, compute_cost_usd};
 use super::steer::{SteerChannel, SteerError, SteerMessage, SteerReceipt, SteerTurnGuard};
@@ -179,7 +184,7 @@ use super::subagent::{
 };
 use super::support::{DenyAllPermissionRequester, NoopFileTracker, NoopSnapshotManager};
 use super::title::{self, DEFAULT_TITLE_TIMEOUT};
-use super::view::{latest_step_usage, provider_visible_messages};
+use super::view::latest_step_usage;
 use super::{AgentError, CANCELLED_BY_USER_OUTPUT};
 
 /// Default maximum number of provider calls per user turn
@@ -199,6 +204,34 @@ pub struct ImageAttachment {
     pub media_type: String,
     pub data: String,
     pub name: Option<String>,
+}
+
+/// T115: one user-supplied PDF document attachment for
+/// [`AgentRunner::run_turn_with_attachments`].
+///
+/// `media_type` is `application/pdf`, `data` is raw standard padded base64 (no
+/// `data:` URL prefix) and `name` is a display filename hint only, never a
+/// filesystem path. The runner maps every document to a
+/// [`MessagePart::Document`] on the persisted user message. Validation and
+/// size limits live in the caller (the desktop host / CLI importer), because
+/// this module is transport-agnostic and simply carries already-validated
+/// parts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocumentAttachment {
+    pub media_type: String,
+    pub data: String,
+    pub name: Option<String>,
+}
+
+/// T115: one ordered user attachment — image or PDF document — for
+/// [`AgentRunner::run_turn_with_attachments`].
+///
+/// The variant order is preserved on the persisted user message (after the
+/// prompt `Text` part) and therefore on the provider wire.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UserAttachment {
+    Image(ImageAttachment),
+    Document(DocumentAttachment),
 }
 
 /// Complete configuration for one [`AgentRunner`].
@@ -690,7 +723,8 @@ pub struct TurnOutcome {
     /// pre-cancelled turn).
     pub final_message_id: Option<Uuid>,
     /// Concatenated `Text` parts of the last assistant message persisted during
-    /// this turn. `None` when the turn persisted no assistant message or when
+    /// this turn. A successfully continued final answer includes its earlier
+    /// output-limited text fragments as well. `None` when the turn persisted no assistant message or when
     /// that message has no `Text` part.
     pub final_text: Option<String>,
 }
@@ -724,6 +758,7 @@ impl TurnOutcome {
 pub struct AgentRunner {
     pub(crate) config: AgentRunnerConfig,
     pub(crate) locks: Arc<MutationLocks>,
+    pub(super) directory: super::cwd::DirectorySource,
     pub(crate) turn_lock: Arc<Mutex<()>>,
     /// Live agent mode; starts as `config.mode` and is changed by
     /// [`AgentRunner::set_mode`].
@@ -732,8 +767,11 @@ pub struct AgentRunner {
     pub(crate) todos: Arc<std::sync::Mutex<Option<Vec<TodoItem>>>>,
     /// One-shot guard: titling is attempted at most once per runner.
     pub(crate) title_attempted: Arc<AtomicBool>,
+    one_shot_titles: bool,
     /// T55: mid-turn steering channel shared by clones of this runner.
     pub(crate) steer: Arc<SteerChannel>,
+    active_children: super::threads::ActiveChildren,
+    delegation: super::delegation::Delegation,
 }
 
 impl fmt::Debug for AgentRunner {
@@ -761,7 +799,59 @@ impl AgentRunner {
     /// `subagent` becomes available to General children (never `subagent`
     /// itself, so children cannot recurse). Everything else in `config` is
     /// retained as-is.
-    pub fn new(mut config: AgentRunnerConfig) -> Self {
+    pub fn new(config: AgentRunnerConfig) -> Self {
+        Self::build(config, None, None, None)
+    }
+
+    /// Construct a runner with parent-local named child sessions that can
+    /// survive a new runner or a host restart.
+    pub fn new_with_child_threads(
+        config: AgentRunnerConfig,
+        resolver: Arc<dyn super::ChildThreadResolver>,
+    ) -> Self {
+        Self::build(config, Some(resolver), None, None)
+    }
+
+    /// Build with host-scoped named threads and explicit child model selection.
+    pub fn new_with_child_options(
+        config: AgentRunnerConfig,
+        resolver: Arc<dyn super::ChildThreadResolver>,
+        models: Arc<dyn super::ChildModelResolver>,
+        new_tracker: fn() -> Arc<dyn FileTracker>,
+    ) -> Self {
+        Self::build(config, Some(resolver), Some(models), Some(new_tracker))
+    }
+
+    /// Finish titling before a one-shot host exits. Automatic titles use
+    /// the local prompt fallback. Only an explicit title model uses the network.
+    pub fn with_one_shot_titles(mut self) -> Self {
+        self.one_shot_titles = true;
+        self
+    }
+
+    /// Install the host's directory resolver once, before running any turns.
+    /// All children share it but resolve their own session identifiers.
+    pub fn with_working_directory(self, resolve: Arc<super::WorkingDirectoryResolver>) -> Self {
+        let _ = self.directory.set(resolve);
+        self
+    }
+
+    /// True while this runner is awaiting the child, including a resumed
+    /// child for which no new session creation event is emitted.
+    pub fn is_active_child(&self, child: Uuid) -> bool {
+        self.active_children.contains(child)
+    }
+
+    fn build(
+        mut config: AgentRunnerConfig,
+        resolver: Option<Arc<dyn super::ChildThreadResolver>>,
+        models: Option<Arc<dyn super::ChildModelResolver>>,
+        new_tracker: Option<fn() -> Arc<dyn FileTracker>>,
+    ) -> Self {
+        let directory = super::cwd::DirectorySource::default();
+        let locks = Arc::new(MutationLocks::new());
+        let active_children = super::threads::ActiveChildren::default();
+        let delegation = super::delegation::Delegation::default();
         // The built-in `subagent` tool is registered when Explore, General or
         // any custom subagent wiring is present. Explore keeps its own
         // provider/model; General gets the full parent toolset minus
@@ -896,6 +986,11 @@ impl AgentRunner {
                     }
                 };
                 let runtime = SubagentRuntime {
+                    new_tracker,
+                    models,
+                    locks: locks.clone(),
+                    directory: directory.clone(),
+                    shell_wait: config.tools.iter().any(|t| t.name() == "bash_wait"),
                     explore,
                     general,
                     custom,
@@ -911,18 +1006,27 @@ impl AgentRunner {
                     snapshots: Arc::clone(&config.snapshots),
                     lsp_client: config.lsp_client.clone(),
                 };
-                config.tools.push(Arc::new(SubagentTool::new(runtime)));
+                config.tools.push(Arc::new(SubagentTool::new(
+                    runtime,
+                    resolver,
+                    active_children.clone(),
+                    delegation.clone(),
+                )));
             }
         }
         let mode = config.mode;
         Self {
             config,
-            locks: Arc::new(MutationLocks::new()),
+            locks,
+            directory,
             turn_lock: Arc::new(Mutex::new(())),
             mode: Arc::new(RwLock::new(mode)),
             todos: Arc::new(std::sync::Mutex::new(None)),
             title_attempted: Arc::new(AtomicBool::new(false)),
+            one_shot_titles: false,
             steer: Arc::new(SteerChannel::new()),
+            active_children,
+            delegation,
         }
     }
 
@@ -966,6 +1070,9 @@ impl AgentRunner {
         match self.mode.write() {
             Ok(mut guard) => *guard = mode,
             Err(poisoned) => *poisoned.into_inner() = mode,
+        }
+        if mode.is_read_only() {
+            self.delegation.stop_writers();
         }
         if let Err(error) = self
             .config
@@ -1060,7 +1167,7 @@ impl AgentRunner {
                 SteerError::NotRunning
             });
         }
-        let message = self.steer.with(|state| state.submit(prompt))?;
+        let message = self.steer.submit(prompt)?;
         Ok(SteerReceipt {
             session_id: self.config.session_id,
             message_id: message.id,
@@ -1113,7 +1220,36 @@ impl AgentRunner {
         prompt: &str,
         images: Vec<ImageAttachment>,
     ) -> Result<TurnOutcome, AgentError> {
-        self.run_turn_inner(Some(prompt), images).await
+        let attachments = images
+            .into_iter()
+            .map(UserAttachment::Image)
+            .collect::<Vec<_>>();
+        self.run_turn_inner(Some(prompt), attachments).await
+    }
+
+    /// T115: run one user turn that may carry ordered image and PDF document
+    /// attachments.
+    ///
+    /// Identical to [`AgentRunner::run_turn_with_images`] except that the
+    /// persisted user message contains one [`MessagePart::Image`] or
+    /// [`MessagePart::Document`] per attachment, **in the order supplied**,
+    /// after the prompt text. When `prompt` is empty and at least one
+    /// attachment is supplied, the user message omits the `Text` part
+    /// entirely (attachment-only prompts are represented that way in history
+    /// and on the provider wire).
+    ///
+    /// Documents are included in provider requests, prompt-cache breakpoint
+    /// computation treats them as non-cacheable (they never receive a cache
+    /// marker), and the compaction summarizer receives a short
+    /// `[PDF attachment: <name>]` placeholder instead of the bytes so cheap
+    /// text-only summarizer models still work. Title generation only reads
+    /// text parts (with a short `PDF: <name>` hint for document-only prompts).
+    pub async fn run_turn_with_attachments(
+        &self,
+        prompt: &str,
+        attachments: Vec<UserAttachment>,
+    ) -> Result<TurnOutcome, AgentError> {
+        self.run_turn_inner(Some(prompt), attachments).await
     }
 
     /// T90: run a **background-resume turn** for this runner's session.
@@ -1148,7 +1284,7 @@ impl AgentRunner {
     async fn run_turn_inner(
         &self,
         prompt: Option<&str>,
-        images: Vec<ImageAttachment>,
+        attachments: Vec<UserAttachment>,
     ) -> Result<TurnOutcome, AgentError> {
         let config = &self.config;
         let session_id = config.session_id;
@@ -1177,25 +1313,41 @@ impl AgentRunner {
         // MaxSteps, cancellation, provider/store failure or panic.
         let _steer_guard = SteerTurnGuard::begin(Arc::clone(&self.steer), max_steps);
 
+        let _children = self.delegation.begin(
+            session_id,
+            config.workspace_root.clone(),
+            self.steer.clone(),
+        );
         let mut history = match config.store.load_messages(session_id) {
             Ok(messages) => messages,
             Err(error) => return Err(self.abort_turn(0, error)),
         };
+        // Freeze the set before persisting this turn's prompt. Steers and
+        // screenshots returned by tools in this turn are protected as well.
+        let mut media = super::media::MediaWindow::new(&history);
         // `prompt = None` is the T90 background-resume turn: no user prompt is
         // persisted (the only user-role messages it may add are the synthetic
         // shell completion notices claimed at the first step boundary).
         if let Some(prompt) = prompt {
-            let mut parts = Vec::with_capacity(1 + images.len());
+            let mut parts = Vec::with_capacity(1 + attachments.len());
             // A text-only prompt keeps its single `Text` part exactly as before
             // (including an empty string, which direct callers may pass). With
-            // images, an empty prompt means "image-only": omit the Text part.
-            if !prompt.is_empty() || images.is_empty() {
+            // attachments, an empty prompt means "attachments only": omit the
+            // Text part.
+            if !prompt.is_empty() || attachments.is_empty() {
                 parts.push(MessagePart::text(prompt));
             }
-            parts.extend(images.into_iter().map(|image| MessagePart::Image {
-                media_type: image.media_type,
-                data: image.data,
-                name: image.name,
+            parts.extend(attachments.into_iter().map(|attachment| match attachment {
+                UserAttachment::Image(image) => MessagePart::Image {
+                    media_type: image.media_type,
+                    data: image.data,
+                    name: image.name,
+                },
+                UserAttachment::Document(document) => MessagePart::Document {
+                    media_type: document.media_type,
+                    data: document.data,
+                    name: document.name,
+                },
             }));
             let user_message = Message::new(session_id, Role::User, parts, now_millis());
             if let Err(error) = config.store.save_message(&user_message) {
@@ -1211,6 +1363,8 @@ impl AgentRunner {
         // After a summarizer failure, automatic compaction is attempted at most
         // once per turn: the turn continues with the uncompacted context.
         let mut compaction_failed = false;
+        let mut overflow_retried = false;
+        let mut continuation = Continuation::default();
 
         loop {
             if config.cancel.is_cancelled() {
@@ -1261,6 +1415,9 @@ impl AgentRunner {
             // model. The first iteration covers a steer submitted before the
             // very first provider call.
             let pending = self.steer.with(|state| state.take_pending());
+            if !pending.is_empty() || persisted_notices > 0 {
+                continuation.reset();
+            }
             if let Err(error) = self.persist_steers(&mut history, session_id, pending) {
                 return Err(self.abort_turn(steps, error));
             }
@@ -1269,6 +1426,11 @@ impl AgentRunner {
             // `set_mode` (even one issued by a tool of the previous step) takes
             // effect here, on the next step's request and tool contexts.
             let step_mode = self.mode();
+            if step_mode.is_read_only() {
+                // A job launched by a preceding in-flight Build step may have
+                // registered after a concurrent mode transition.
+                self.delegation.stop_writers();
+            }
             let active_tools = self.tools_for_mode(step_mode);
             let tool_definitions: Vec<ToolDefinition> =
                 active_tools.iter().map(|tool| tool.definition()).collect();
@@ -1279,8 +1441,16 @@ impl AgentRunner {
             self.steer.with(|state| state.set_steps_used(steps));
             let step_number = steps;
             let assistant_id = Uuid::new_v4();
-            let request = build_completion_request(config, &tool_definitions, &history);
+            let mut request = build_completion_request(config, &tool_definitions, &history);
+            let directory = super::cwd::StepDirectory::resolve(
+                &self.directory,
+                session_id,
+                &config.workspace_root,
+                &config.working_dir,
+            );
+            directory.describe(&config.workspace_root, &mut request.system_prompt);
 
+            let visible_media = media.prepare(&mut request, &config.model);
             // Open the provider stream, racing cancellation so a stalled
             // provider cannot delay a cancelled turn.
             let provider_result = tokio::select! {
@@ -1294,9 +1464,50 @@ impl AgentRunner {
             let mut stream = match provider_result {
                 Ok(stream) => stream,
                 Err(error) => {
-                    // The stream never opened: there is no partial content to
-                    // persist. History ends with the user message, which is
-                    // valid for the next turn.
+                    // Only pre-stream errors are safe to retry. No partial
+                    // assistant message or tool execution has been produced
+                    // for this step. The rejected attempt still counts.
+                    if steps < max_steps
+                        && !is_context_overflow(&error)
+                        && media.recover(visible_media, &error)
+                    {
+                        self.emit(AgentEvent::Error{
+                            session_id:Some(session_id),
+                            message:"Provider media limit reached. Retrying without earlier attachments of the affected type. The saved conversation is unchanged.".into(),
+                            fatal:false,
+                        });
+                        continue;
+                    }
+                    if !overflow_retried
+                        && !compaction_failed
+                        && steps < max_steps
+                        && is_context_overflow(&error)
+                    {
+                        match self
+                            .attempt_compaction(&mut history, CompactionTrigger::Overflow, None)
+                            .await
+                        {
+                            CompactionAttempt::Compacted(_) => {
+                                overflow_retried = true;
+                                continue;
+                            }
+                            CompactionAttempt::Cancelled => {
+                                return Ok(self.finish_turn(
+                                    steps,
+                                    TurnStopReason::Cancelled,
+                                    last_assistant.as_ref(),
+                                ));
+                            }
+                            CompactionAttempt::Failed(message) => {
+                                self.emit(AgentEvent::Error {
+                                    session_id: Some(session_id),
+                                    message,
+                                    fatal: false,
+                                });
+                            }
+                            CompactionAttempt::NothingToCompact => {}
+                        }
+                    }
                     self.emit(AgentEvent::Error {
                         session_id: Some(session_id),
                         message: error.to_string(),
@@ -1376,7 +1587,7 @@ impl AgentRunner {
                         Err(store_error) => Err(store_error),
                     };
                 }
-                StreamStop::Done => {
+                StreamStop::Done(finish) => {
                     let calls = accumulator.finish_pending();
                     let usage = accumulator.usage;
                     let cost_usd = compute_cost_usd(&config.model, &usage);
@@ -1403,20 +1614,62 @@ impl AgentRunner {
                     last_assistant = Some(assistant.clone());
                     history.push(assistant);
 
+                    // A complete JSON argument is still unsafe when the
+                    // provider cut the response short. Pair all calls before
+                    // considering continuation, cancellation or refusal.
+                    if let Some(result) = finish.skipped_tools(session_id, &calls) {
+                        if let Err(error) = config.store.save_message(&result) {
+                            return Err(self.abort_turn(steps, error));
+                        }
+                        history.push(result);
+                    }
+                    let fragment = if finish == Finish::Length && calls.is_empty() {
+                        last_assistant.as_ref().and_then(message_text)
+                    } else {
+                        None
+                    };
+                    match continuation.next(finish, !calls.is_empty(), fragment) {
+                        Err(error) => return Err(self.abort_turn(steps, error)),
+                        Ok(Some(instruction)) => {
+                            // At the budget boundary the loop will finish with
+                            // MaxSteps. Don't leave a dangling synthetic prompt.
+                            if steps < max_steps {
+                                let note = SteerMessage {
+                                    id: Uuid::new_v4(),
+                                    text: instruction.into(),
+                                };
+                                if let Err(error) =
+                                    self.persist_steers(&mut history, session_id, vec![note])
+                                {
+                                    return Err(self.abort_turn(steps, error));
+                                }
+                            }
+                            continue;
+                        }
+                        Ok(None) => {}
+                    }
                     // Auto-compaction: estimate context usage from the latest
                     // usage report (this step's StepMeta, or the newest
-                    // StepMeta still in the provider-visible history when the
+                    // StepMeta after the last compaction when the
                     // step reported no usage) against `model.context_window`.
                     let compact_due = !compaction_failed
-                        && latest_step_usage(&provider_visible_messages(&history))
+                        && latest_step_usage(&history)
                             .is_some_and(|latest| self.compaction_due(&latest));
 
                     if calls.is_empty() {
                         if compact_due {
-                            match self.attempt_compaction(&mut history).await {
+                            match self
+                                .attempt_compaction(
+                                    &mut history,
+                                    CompactionTrigger::Automatic,
+                                    None,
+                                )
+                                .await
+                            {
                                 CompactionAttempt::Compacted(_)
                                 | CompactionAttempt::NothingToCompact => {}
                                 CompactionAttempt::Failed(message) => {
+                                    compaction_failed = true;
                                     // Non-fatal: the turn still completes with
                                     // the uncompacted context.
                                     self.emit(AgentEvent::Error {
@@ -1432,6 +1685,26 @@ impl AgentRunner {
                                         last_assistant.as_ref(),
                                     ));
                                 }
+                            }
+                        }
+                        if steps < max_steps {
+                            if let Some(results) =
+                                self.delegation.finish_pending(&config.cancel).await
+                            {
+                                if let Err(error) =
+                                    self.persist_steers(&mut history, session_id, vec![results])
+                                {
+                                    return Err(self.abort_turn(steps, error));
+                                }
+                                continuation.reset();
+                                continue;
+                            }
+                            if config.cancel.is_cancelled() {
+                                return Ok(self.finish_turn(
+                                    steps,
+                                    TurnStopReason::Cancelled,
+                                    last_assistant.as_ref(),
+                                ));
                             }
                         }
                         // T81: final step boundary. A background shell that
@@ -1452,6 +1725,7 @@ impl AgentRunner {
                                 ) {
                                     return Err(self.abort_turn(steps, error));
                                 }
+                                continuation.reset();
                                 // Carry any steer accepted during the final
                                 // step along with the notice without closing
                                 // the steering channel.
@@ -1475,6 +1749,7 @@ impl AgentRunner {
                         // reached the budget, so `continue` can only happen
                         // while another provider call is still allowed.
                         if let Some(pending) = self.steer.with(|state| state.take_or_close()) {
+                            continuation.reset();
                             match self.persist_steers(&mut history, session_id, pending) {
                                 Ok(0) => {
                                     return Ok(self.finish_turn(
@@ -1487,19 +1762,30 @@ impl AgentRunner {
                                 Err(error) => return Err(self.abort_turn(steps, error)),
                             }
                         }
-                        let outcome = self.finish_turn(
+                        let mut outcome = self.finish_turn(
                             steps,
                             TurnStopReason::Completed,
                             last_assistant.as_ref(),
                         );
-                        // Detached titling: spawned after TurnFinished, never
-                        // awaited and never able to change the outcome.
-                        self.maybe_spawn_title(first_user_prompt.as_deref());
+                        continuation.combine(&mut outcome);
+                        self.maybe_title(first_user_prompt.as_deref()).await;
                         return Ok(outcome);
                     }
 
+                    let prepared = if compact_due {
+                        self.prepare_compaction(&history)
+                    } else {
+                        None
+                    };
                     let outcomes = self
-                        .execute_tool_calls(assistant_id, &calls, &active_tools, step_mode)
+                        .execute_tool_calls(
+                            assistant_id,
+                            &calls,
+                            &active_tools,
+                            step_mode,
+                            directory,
+                            &history,
+                        )
                         .await;
                     let result_parts: Vec<MessagePart> = outcomes
                         .iter()
@@ -1546,7 +1832,14 @@ impl AgentRunner {
                     // Compact after the step's tool results are persisted and
                     // before the next provider request.
                     if compact_due {
-                        match self.attempt_compaction(&mut history).await {
+                        match self
+                            .attempt_compaction(
+                                &mut history,
+                                CompactionTrigger::Automatic,
+                                prepared,
+                            )
+                            .await
+                        {
                             CompactionAttempt::Compacted(_)
                             | CompactionAttempt::NothingToCompact => {}
                             CompactionAttempt::Failed(message) => {
@@ -1616,15 +1909,9 @@ impl AgentRunner {
             .collect()
     }
 
-    /// Spawn the detached titling task after a successful (`Completed`) turn.
-    ///
-    /// One-shot per runner: only the first `Completed` turn whose store reports
-    /// a known but empty session title (`session_title` → `Ok(Some(""))`)
-    /// spawns the detached `tokio::spawn` task. Stores without session metadata
-    /// (`Ok(None)`) and sessions with a non-empty title are skipped. The task is
-    /// never awaited, so `run_turn` returns immediately; its failures surface
-    /// only as non-fatal `Error` events inside the task.
-    fn maybe_spawn_title(&self, first_user_prompt: Option<&str>) {
+    /// Title at most once after a completed turn. Skip named sessions and
+    /// stores without session metadata.
+    async fn maybe_title(&self, first_user_prompt: Option<&str>) {
         if self.title_attempted.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -1642,20 +1929,16 @@ impl AgentRunner {
                 return;
             }
         }
-        // A dedicated title model wins over the shared explore/subagent wiring;
-        // without one, titling keeps its existing Automatic behavior.
-        let cheap = self
-            .config
-            .title_model
-            .as_ref()
-            .map(|(provider, model)| (Arc::clone(provider), model.clone()))
-            .or_else(|| {
-                self.config
-                    .subagent
-                    .as_ref()
-                    .map(|subagent| (Arc::clone(&subagent.provider), subagent.model.clone()))
-            });
-        title::spawn_title_task(
+        let cheap = self.config.title_model.clone().or_else(|| {
+            if self.one_shot_titles {
+                return None;
+            }
+            self.config
+                .subagent
+                .as_ref()
+                .map(|subagent| (Arc::clone(&subagent.provider), subagent.model.clone()))
+        });
+        let finish = title::finish_title(
             session_id,
             first_user_prompt.unwrap_or_default().to_owned(),
             cheap,
@@ -1663,6 +1946,14 @@ impl AgentRunner {
             Arc::clone(&self.config.store),
             self.config.events.clone(),
         );
+        if self.one_shot_titles {
+            tokio::select! {
+                _ = self.config.cancel.cancelled() => {}
+                () = finish => {}
+            }
+        } else {
+            tokio::spawn(finish);
+        }
     }
 
     /// Publish an event on the configured bus.
@@ -1869,12 +2160,14 @@ fn message_text(message: &Message) -> Option<String> {
 ///
 /// Compaction messages are `Role::User` but carry only a `Compaction` part, so
 /// they are skipped; the fallback scans seeded user messages before the current
-/// prompt, then the current prompt itself. An image-only user message has no
-/// text; it contributes a short display hint built from the first attachment's
-/// `name` (`Image: photo.png`) or the bare word `Image` so image-only sessions
-/// still get a meaningful title instead of the generic untitled fallback.
+/// prompt, then the current prompt itself. An attachment-only user message has
+/// no text; it contributes a short display hint built from the first
+/// attachment's `name` (`Image: photo.png`, `PDF: report.pdf`) or the bare
+/// word (`Image`, `PDF`) so attachment-only sessions still get a meaningful
+/// title instead of the generic untitled fallback. PDF bytes are never read
+/// for the title (text-only generation).
 /// Returns `None` only when no user message has non-whitespace text or an
-/// image (the title fallback then uses [`super::UNTITLED_FALLBACK_TITLE`]).
+/// attachment (the title fallback then uses [`super::UNTITLED_FALLBACK_TITLE`]).
 fn first_user_prompt(history: &[Message]) -> Option<String> {
     history.iter().find_map(|message| {
         if message.role != Role::User {
@@ -1882,40 +2175,44 @@ fn first_user_prompt(history: &[Message]) -> Option<String> {
         }
         message_text(message)
             .filter(|text| !text.trim().is_empty())
-            .or_else(|| image_title_hint(message))
+            .or_else(|| attachment_title_hint(message))
     })
 }
 
-/// Short title hint for an image-only user message: `Image: <name>` when the
-/// first image carries a display name, otherwise `Image`.
-fn image_title_hint(message: &Message) -> Option<String> {
-    let mut has_image = false;
+/// Short title hint for an attachment-only user message: `Image: <name>` /
+/// `PDF: <name>` for the first image or document carrying a display name,
+/// otherwise the bare kind (`Image` / `PDF`).
+fn attachment_title_hint(message: &Message) -> Option<String> {
+    let mut kind: Option<&'static str> = None;
     let mut name: Option<&str> = None;
     for part in &message.parts {
-        if let MessagePart::Image {
-            name: part_name, ..
-        } = part
-        {
-            has_image = true;
-            if name.is_none() {
-                name = part_name
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|candidate| !candidate.is_empty());
-            }
+        let (part_kind, part_name) = match part {
+            MessagePart::Image {
+                name: part_name, ..
+            } => ("Image", part_name.as_deref()),
+            MessagePart::Document {
+                name: part_name, ..
+            } => ("PDF", part_name.as_deref()),
+            _ => continue,
+        };
+        if kind.is_none() {
+            kind = Some(part_kind);
+        }
+        if name.is_none() {
+            name = part_name
+                .map(str::trim)
+                .filter(|candidate| !candidate.is_empty());
         }
     }
-    if !has_image {
-        return None;
-    }
-    Some(match name {
-        Some(name) => {
+    let kind = kind?;
+    Some(match (kind, name) {
+        (_, Some(name)) => {
             let bounded: String = name.chars().take(TITLE_NAME_HINT_CHARS).collect();
-            format!("Image: {bounded}")
+            format!("{kind}: {bounded}")
         }
-        None => "Image".to_owned(),
+        (kind, None) => kind.to_owned(),
     })
 }
 
-/// Maximum characters of an image filename used in the title fallback hint.
+/// Maximum characters of an attachment filename used in the title fallback hint.
 const TITLE_NAME_HINT_CHARS: usize = 40;

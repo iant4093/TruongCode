@@ -6,9 +6,10 @@
 //! access, and they are gated by the canonical `Read` permission action (not `Mcp`), with
 //! targets that let operators scope them:
 //!
-//! * `list_mcp_resources` → `mcp resources` (all servers) or `mcp resources: <server>`;
-//! * `read_mcp_resource` → `mcp resource: <uri>` (server auto-resolved) or
-//!   `mcp resource: <server>:<uri>` when `server` is given.
+//! * `list_mcp_resources` → `mcp resources: <server>` for each server, preceded
+//!   by `mcp resources` when listing all servers;
+//! * `read_mcp_resource` → `mcp resource: <server>:<uri>`, preceded by
+//!   `mcp resource: <uri>` when resolving the server automatically.
 //!
 //! That means the onboarding default `read = "allow"` lets the agent list/read resources like
 //! file reads, while `[permissions.read] "mcp resource:*" = "ask"` or `= "deny"` (or a
@@ -105,16 +106,25 @@ impl Tool for ListMcpResourcesTool {
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty());
-        let target = match server {
-            Some(server) => format!("mcp resources: {server}"),
-            None => "mcp resources".to_owned(),
-        };
-        ctx.check_permission(PermissionAction::Read, target).await?;
-        let catalog = self
-            .manager
-            .resource_catalog(server)
-            .await
-            .map_err(resource_tool_error)?;
+        let catalog = if let Some(server) = server {
+            ctx.check_permission(PermissionAction::Read, format!("mcp resources: {server}"))
+                .await?;
+            self.manager.resource_catalog(Some(server)).await
+        } else {
+            ctx.check_permission(PermissionAction::Read, "mcp resources")
+                .await?;
+            let targets = self.manager.catalog_targets();
+            // Preflight the entire batch before contacting even the first server.
+            for target in &targets {
+                ctx.check_permission(
+                    PermissionAction::Read,
+                    format!("mcp resources: {}", target.server),
+                )
+                .await?;
+            }
+            self.manager.aggregate_catalog(&targets).await
+        }
+        .map_err(resource_tool_error)?;
         Ok(ToolOutput::text(render_catalog_for_tool(&catalog, server)))
     }
 }
@@ -157,7 +167,7 @@ impl Tool for ReadMcpResourceTool {
                     },
                     "server": {
                         "type": "string",
-                        "description": "MCP server name as configured. Omit to resolve the URI across all connected servers."
+                        "description": "Use the server from list_mcp_resources. Omit only for a unique listed URI or a single resource-capable server."
                     }
                 },
                 "required": ["uri"]
@@ -192,9 +202,20 @@ impl Tool for ReadMcpResourceTool {
             None => format!("mcp resource: {uri}"),
         };
         ctx.check_permission(PermissionAction::Read, target).await?;
+        let (uri, destination) = self
+            .manager
+            .resource_target(server, uri)
+            .map_err(resource_tool_error)?;
+        if server.is_none() {
+            ctx.check_permission(
+                PermissionAction::Read,
+                format!("mcp resource: {}:{uri}", destination.server),
+            )
+            .await?;
+        }
         let read = self
             .manager
-            .read_resource_auto(uri, server)
+            .read_from_target(&destination, &uri)
             .await
             .map_err(resource_tool_error)?;
         Ok(ToolOutput::text(super::resources::render_read_for_tool(

@@ -16,7 +16,7 @@
 //! | `Shift+Enter` / `Alt+Enter` | Insert newline |
 //! | `Esc` / `Ctrl+C` | Cancel the active turn; when idle double-tap to quit |
 //! | `Ctrl+N` | New session |
-//! | `Ctrl+L` / `Ctrl+R` | Session switcher |
+//! | `Ctrl+L` / `Ctrl+R` | Session manager (filter · rename · delete · refresh) |
 //! | `Ctrl+U` | Undo the latest snapshot for the current session |
 //! | `Ctrl+O` | Toggle the selected (or latest) tool card |
 //! | `↑` / `↓` | Select tool cards (empty composer) or browse prompt history |
@@ -40,6 +40,9 @@
 //! cancels the turn through the existing path. Printable keys are only
 //! inserted while the Other… editor is active; typed characters on an option
 //! row are ignored, so nothing leaks into the composer.
+//!
+//! In `/sessions`, all printable keys filter. F2 edits the selected title,
+//! Delete asks for confirmation, and F5 or Ctrl+R reloads saved sessions.
 
 use std::time::Instant;
 
@@ -50,6 +53,7 @@ use opencode_integrations::env_secrets::{validate_env_secret_value, MAX_ENV_SECR
 use crate::questions::{
     validate_answers, QuestionAnswerInput, QuestionPrompt, MAX_CUSTOM_ANSWER_CHARS,
 };
+use crate::tui::sessions::SessionAction;
 use crate::tui::state::{
     AppState, CustomCommandSubmit, Effect, NoticeKind, Overlay, QuestionModal, INTERRUPT_WINDOW,
     MOUSE_SCROLL_LINES,
@@ -67,8 +71,13 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
         "Esc / Ctrl+C",
         "Cancel the active turn; when idle double-tap to quit",
     ),
+    (
+        "Ctrl+Q or F8 / Ctrl+K",
+        "Queue a follow-up / restore the first and pause the rest",
+    ),
+    ("Ctrl+S", "Steer a running turn with the current text draft"),
     ("Ctrl+N", "Start a new session"),
-    ("Ctrl+L / Ctrl+R", "Open the session switcher"),
+    ("Ctrl+L / Ctrl+R", "Open the session manager"),
     ("Ctrl+U", "Undo the latest snapshot for this session"),
     ("Ctrl+O", "Toggle the selected (or latest) tool card"),
     (
@@ -85,6 +94,14 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("F1", "Open this help from anywhere"),
     ("/", "Slash command palette at the start of the composer"),
     ("@", "Fuzzy workspace file completion at the current token"),
+    (
+        "Sessions: F2 / Delete",
+        "Rename inline (Enter saves) · delete after inline confirmation",
+    ),
+    (
+        "Sessions: type · F5 / Ctrl+R",
+        "Filter title/mode/model/id · refresh list",
+    ),
     (
         "y / a / n",
         "Permission modal: allow once / allow always / deny",
@@ -172,9 +189,47 @@ impl AppState {
         // Any other key disarms a pending idle quit.
         self.reset_interrupt();
 
+        // F8 also works on terminals that intercept Ctrl+Q for flow control.
+        let queue_key = (ctrl && matches!(key.code, KeyCode::Char('q' | 'Q')))
+            || (key.code == KeyCode::F(8) && key.modifiers.is_empty());
+        if self.worker_parent.is_some()
+            && (queue_key
+                || (ctrl && matches!(key.code, KeyCode::Char('s' | 'S' | 'u' | 'U' | 'k' | 'K'))))
+        {
+            self.worker_notice();
+            return Vec::new();
+        }
+        if !alt && (queue_key || (ctrl && matches!(key.code, KeyCode::Char('s' | 'S')))) {
+            let draft = self.composer.text();
+            let warning = if !self.busy || self.cancelling {
+                "No active turn. Your draft was kept."
+            } else if self.has_files() {
+                "Detach staged files or wait for the next prompt. This shortcut accepts text only."
+            } else if draft.trim().is_empty()
+                || draft.trim_start().starts_with('/')
+                || self.overlay.is_completion()
+            {
+                "Enter plain text. Commands and completions cannot be queued or steered."
+            } else if let Some(session) = self.session_id {
+                return vec![if queue_key {
+                    Effect::Queue { session }
+                } else {
+                    Effect::Steer { session }
+                }];
+            } else {
+                "No active session. Your draft was kept."
+            };
+            self.push_notice(NoticeKind::Warning, warning);
+            return Vec::new();
+        }
+
         // 6. Global control shortcuts.
         if ctrl {
             match key.code {
+                KeyCode::Char('k' | 'K') if !alt => {
+                    self.restore_followup();
+                    return Vec::new();
+                }
                 KeyCode::Char('n') | KeyCode::Char('N') => {
                     self.overlay = Overlay::None;
                     return vec![Effect::NewSession];
@@ -247,7 +302,21 @@ impl AppState {
                 self.refresh_completion_overlay();
                 return Vec::new();
             }
-            if self.composer.is_empty() {
+            if self.worker_parent.is_some() && (!self.composer.is_empty() || self.has_files()) {
+                self.worker_notice();
+                return Vec::new();
+            }
+            if self.composer.text().trim().eq_ignore_ascii_case("/new") && self.new_is_alias() {
+                self.composer.clear();
+                return vec![Effect::NewSession];
+            }
+            if let Some(effects) = self.typed_fork() {
+                return effects;
+            }
+            if let Some(effects) = self.submit_file_command() {
+                return effects;
+            }
+            if self.composer.is_empty() && !self.has_files() {
                 if let Some(selected) = self.selected_tool {
                     self.toggle_tool_card(selected);
                 }
@@ -266,6 +335,10 @@ impl AppState {
                         "Cannot run a command while a turn is running — press Esc to cancel first; your draft was kept",
                     );
                 }
+                return Vec::new();
+            }
+            if self.has_files() && self.has_typed_custom_command() {
+                self.warn_files_with_command();
                 return Vec::new();
             }
             // T98: a typed `/name args…` for a loaded custom command expands
@@ -290,8 +363,13 @@ impl AppState {
                     return vec![Effect::SendCommand(invocation)];
                 }
             }
-            let Some(prompt) = self.composer.take_prompt() else {
-                return Vec::new();
+            let prompt = match self.composer.take_prompt() {
+                Some(value) => value,
+                None if self.has_files() => {
+                    self.composer.clear();
+                    String::new()
+                }
+                None => return Vec::new(),
             };
             self.overlay = Overlay::None;
             self.follow_latest = true;
@@ -304,10 +382,13 @@ impl AppState {
             self.turn_finished_seen = false;
             self.stream_assistant = None;
             self.stream_reasoning = None;
-            self.transcript
-                .push(crate::tui::state::TranscriptEntry::User {
-                    text: prompt.clone(),
-                });
+            if !prompt.is_empty() {
+                self.transcript
+                    .push(crate::tui::state::TranscriptEntry::User {
+                        text: prompt.clone(),
+                    });
+            }
+            self.show_staged_files();
             return vec![Effect::SendPrompt(prompt)];
         }
 
@@ -316,7 +397,7 @@ impl AppState {
             KeyCode::Char(ch) if !alt => {
                 if self.composer.is_empty() {
                     match ch {
-                        't' | 'T' => {
+                        't' | 'T' if !self.has_files() && !self.busy && self.tool_count() > 0 => {
                             self.toggle_latest_tool();
                             return Vec::new();
                         }
@@ -571,7 +652,7 @@ impl AppState {
             self.overlay = Overlay::None;
             return Vec::new();
         }
-        match self.overlay.clone() {
+        match &self.overlay {
             Overlay::Help => {
                 if !ctrl
                     && !alt
@@ -581,7 +662,8 @@ impl AppState {
                 }
                 Vec::new()
             }
-            Overlay::Model { .. } | Overlay::Sessions { .. } | Overlay::Agent { .. } => {
+            Overlay::Sessions { .. } => self.handle_sessions_overlay_key(key),
+            Overlay::Model { .. } | Overlay::Agent { .. } => {
                 if ctrl || alt {
                     return Vec::new();
                 }
@@ -604,6 +686,96 @@ impl AppState {
             }
             _ => Vec::new(),
         }
+    }
+
+    fn handle_sessions_overlay_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let Overlay::Sessions {
+            action, sessions, ..
+        } = &mut self.overlay
+        else {
+            return Vec::new();
+        };
+        if key.modifiers.contains(KeyModifiers::ALT) {
+            return Vec::new();
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            return match key.code {
+                KeyCode::Char('r' | 'R') => vec![Effect::RefreshSessions],
+                KeyCode::Char('n') if sessions.is_empty() => vec![Effect::NewSession],
+                _ => Vec::new(),
+            };
+        }
+        if key.code == KeyCode::F(5) {
+            return vec![Effect::RefreshSessions];
+        }
+        match action {
+            SessionAction::Browse => match key.code {
+                KeyCode::Esc => self.overlay = Overlay::None,
+                KeyCode::Up => self.move_overlay_selection(-1),
+                KeyCode::Down => self.move_overlay_selection(1),
+                KeyCode::Enter | KeyCode::Tab => return self.accept_overlay_selection(),
+                KeyCode::F(2) => {
+                    self.begin_session_rename();
+                }
+                KeyCode::F(3) => {
+                    let Some(row) = self.selected_session_record() else {
+                        return Vec::new();
+                    };
+                    if row.parent_id.is_some() {
+                        self.sessions_refresh_failed(
+                            "Only top-level chats can be archived.".into(),
+                        );
+                        return Vec::new();
+                    }
+                    return vec![Effect::SetSessionArchived {
+                        id: row.id,
+                        archived: !self.session_is_archived(row.id),
+                    }];
+                }
+                KeyCode::Delete => {
+                    self.begin_session_delete();
+                }
+                KeyCode::Backspace => {
+                    self.backspace_session_filter();
+                }
+                KeyCode::Char(ch) => {
+                    self.push_session_filter_char(ch);
+                }
+                _ => {}
+            },
+            SessionAction::Rename { editor, error, .. } => {
+                match key.code {
+                    KeyCode::Esc => {
+                        self.cancel_session_action();
+                        return Vec::new();
+                    }
+                    KeyCode::Enter => return self.confirm_session_rename(),
+                    KeyCode::Left => editor.move_left(),
+                    KeyCode::Right => editor.move_right(),
+                    KeyCode::Home => editor.home(),
+                    KeyCode::End => editor.end(),
+                    KeyCode::Backspace => {
+                        editor.backspace();
+                    }
+                    KeyCode::Delete => {
+                        editor.delete();
+                    }
+                    KeyCode::Char(ch) => {
+                        editor.insert(ch);
+                    }
+                    _ => return Vec::new(),
+                }
+                *error = None;
+            }
+            SessionAction::ConfirmDelete { .. } => match key.code {
+                KeyCode::Esc | KeyCode::Char('n' | 'N') => {
+                    self.cancel_session_action();
+                }
+                KeyCode::Enter | KeyCode::Char('y' | 'Y') => return self.confirm_session_delete(),
+                _ => {}
+            },
+        }
+        Vec::new()
     }
 }
 

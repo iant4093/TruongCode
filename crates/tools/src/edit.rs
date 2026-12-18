@@ -19,11 +19,15 @@
 //! and lower tiers are never consulted. `replace_all` replaces every candidate
 //! found in the winning tier.
 //!
-//! Existing line endings are preserved: a replacement adopts the dominant line
-//! ending of the matched region, falling back to the file's dominant ending
-//! (LF or CRLF). The BLAKE3 hash recorded by `read`/`write` is verified before
+//! In mixed LF/CRLF files, retained and updated lines keep their endings.
+//! Insertions use the matched region's dominant ending or the file's for a
+//! tie. Edits changing only carriage returns use exact bytes instead.
+//! The BLAKE3 hash recorded by `read`/`write` is verified before
 //! matching and refreshed after the write.
 
+mod lines;
+
+use std::borrow::Cow;
 use std::io::ErrorKind;
 use std::path::PathBuf;
 
@@ -106,8 +110,8 @@ impl Tool for EditTool {
              (ignoring surrounding whitespace and typographic quote/dash/space variants), then a \
              sufficiently similar block anchored on the first and last non-empty lines. By \
              default `old_string` must match exactly once; multiple matches fail unless \
-             `replace_all` is true. Existing LF/CRLF line endings are preserved. Returns a \
-             unified diff.",
+             `replace_all` is true. Existing LF/CRLF line endings are preserved unless the \
+             edit changes only carriage returns, which matches exact bytes. Returns a unified diff.",
             json!({
                 "type": "object",
                 "properties": {
@@ -252,33 +256,44 @@ fn replace_in_source(
     replace_all: bool,
     display: &str,
 ) -> Result<(String, usize), ToolError> {
-    let has_crlf = source.contains("\r\n");
-    let view_storage;
-    let view: &str = if has_crlf {
-        view_storage = source.replace("\r\n", "\n");
-        &view_storage
-    } else {
-        source
-    };
-    let old_lf = old_string.replace("\r\n", "\n");
-    let new_lf = new_string.replace("\r\n", "\n");
+    // A request to strip or add carriage returns must bypass normalization
+    // and all fuzzy tiers, including the whitespace-trimmed fallback.
+    let endings_only = old_string
+        .bytes()
+        .filter(|&b| b != b'\r')
+        .eq(new_string.bytes().filter(|&b| b != b'\r'));
+    let view = match_view(source, endings_only);
+    let needle = match_view(old_string, endings_only);
+    let replacement = match_view(new_string, endings_only);
 
-    let exact = find_occurrences(view, &old_lf);
-    let matches = if !exact.is_empty() {
+    let exact = find_occurrences(&view, &needle, endings_only);
+    let matches = if endings_only || !exact.is_empty() {
         exact
     } else {
-        let trimmed = line_trimmed_matches(view, &old_lf);
+        let trimmed = line_trimmed_matches(&view, &needle);
         if !trimmed.is_empty() {
             trimmed
         } else {
-            block_anchor_matches(view, &old_lf)
+            block_anchor_matches(&view, &needle)
         }
     };
 
     if matches.is_empty() {
+        // Only refer to the supplied replacement. Never quote nearby source
+        // text or reveal a match location on a failed edit.
+        let hint =
+            if replacement.trim().chars().count() >= 20 && view.contains(replacement.as_ref()) {
+                ". The file already contains new_string, so this edit may already be applied."
+            } else {
+                ""
+            };
+        let requirement = if endings_only {
+            "line-ending conversions require an exact byte match"
+        } else {
+            "it must match the file text exactly, after trimming each line, or as a sufficiently similar anchored block"
+        };
         return Err(ToolError::InvalidInput(format!(
-            "Could not find old_string in {display}; it must match the file text exactly, after \
-             trimming each line, or as a sufficiently similar anchored block"
+            "Could not find old_string in {display}; {requirement}{hint}"
         )));
     }
     if matches.len() > 1 && !replace_all {
@@ -290,12 +305,12 @@ fn replace_in_source(
     }
 
     let selected: &[Match] = if replace_all { &matches } else { &matches[..1] };
-    let removed = if has_crlf {
+    let removed = if view.len() != source.len() {
         removed_cr_offsets(source)
     } else {
         Vec::new()
     };
-    let file_ending = dominant_line_ending(source);
+    let (file_ending, _) = lines::ending(source, "\n");
     let mut output = String::with_capacity(source.len());
     let mut source_cursor = 0usize;
     for matched in selected {
@@ -307,12 +322,10 @@ fn replace_in_source(
             )));
         }
         output.push_str(&source[source_cursor..start]);
-        let region = &source[start..end];
-        let ending = ending_for_region(region, file_ending);
-        if ending == "\n" {
-            output.push_str(&new_lf);
+        if endings_only {
+            output.push_str(new_string);
         } else {
-            output.push_str(&new_lf.replace('\n', ending));
+            lines::append(&mut output, &source[start..end], &replacement, file_ending);
         }
         source_cursor = end;
     }
@@ -320,8 +333,16 @@ fn replace_in_source(
     Ok((output, selected.len()))
 }
 
+fn match_view(text: &str, endings_only: bool) -> Cow<'_, str> {
+    if endings_only || !text.contains("\r\n") {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(text.replace("\r\n", "\n"))
+    }
+}
+
 /// All non-overlapping occurrences of `needle` in `haystack`.
-fn find_occurrences(haystack: &str, needle: &str) -> Vec<Match> {
+fn find_occurrences(haystack: &str, needle: &str, endings_only: bool) -> Vec<Match> {
     let mut matches = Vec::new();
     if needle.is_empty() {
         return matches;
@@ -329,6 +350,11 @@ fn find_occurrences(haystack: &str, needle: &str) -> Vec<Match> {
     let mut cursor = 0usize;
     while let Some(offset) = haystack[cursor..].find(needle) {
         let start = cursor + offset;
+        // An LF-to-CRLF conversion must not turn existing CRLFs into CRCRLF.
+        if endings_only && needle.starts_with('\n') && haystack[..start].ends_with('\r') {
+            cursor = start + 1;
+            continue;
+        }
         let end = start + needle.len();
         matches.push(Match { start, end });
         cursor = end;
@@ -497,33 +523,6 @@ fn block_anchor_matches(view: &str, old: &str) -> Vec<Match> {
         candidates.push(Match { start, end });
     }
     candidates
-}
-
-/// Dominant line ending of `text`, defaulting to LF when it has no newlines.
-fn dominant_line_ending(text: &str) -> &'static str {
-    let crlf = text.matches("\r\n").count();
-    let bare_lf = text.matches('\n').count().saturating_sub(crlf);
-    if crlf > bare_lf {
-        "\r\n"
-    } else {
-        "\n"
-    }
-}
-
-/// Line ending to use for a replacement in `region`, falling back to the
-/// file's dominant ending when the region has none (or is tied).
-fn ending_for_region(region: &str, fallback: &'static str) -> &'static str {
-    let crlf = region.matches("\r\n").count();
-    let bare_lf = region.matches('\n').count().saturating_sub(crlf);
-    if crlf == 0 && bare_lf == 0 {
-        fallback
-    } else if crlf > bare_lf {
-        "\r\n"
-    } else if bare_lf > crlf {
-        "\n"
-    } else {
-        fallback
-    }
 }
 
 /// View offsets of the `\n` bytes that replaced a `\r\n` pair in `source`.

@@ -141,6 +141,17 @@ export type MessagePart =
       data: string;
       name?: string;
     }
+  | {
+      /**
+       * T115: user-supplied PDF document attachment (raw base64 + MIME,
+       * filename hint). `media_type` is always `application/pdf`; bytes are
+       * only ever carried in `data`, never rendered as text.
+       */
+      type: 'document';
+      media_type: string;
+      data: string;
+      name?: string;
+    }
   | { type: 'compaction'; summary: string; compacted_up_to_message_id: string }
   | {
       type: 'step_meta';
@@ -170,6 +181,33 @@ export interface ImageAttachmentInput {
  */
 export interface ReadImageAttachment {
   media_type: string;
+  name: string;
+  data: string;
+  /** Raw decoded byte count. */
+  size: number;
+}
+
+/**
+ * One PDF document attachment sent with `send_prompt` (T115). `data` is raw
+ * base64 without a `data:` URL prefix; `media_type` is always
+ * `application/pdf`; `name` is a display filename hint, never a path.
+ */
+export interface DocumentAttachmentInput {
+  media_type: 'application/pdf';
+  name?: string | null;
+  data: string;
+}
+
+/** Any chat attachment accepted by `send_prompt` (T34 images + T115 PDFs). */
+export type AttachmentInput = ImageAttachmentInput | DocumentAttachmentInput;
+
+/**
+ * Result of `read_pdf_attachment` for a dialog-selected PDF file: already
+ * validated by the host (PDF signature, regular file, size cap) and ready to
+ * stage in the composer.
+ */
+export interface ReadPdfAttachment {
+  media_type: 'application/pdf';
   name: string;
   data: string;
   /** Raw decoded byte count. */
@@ -1069,7 +1107,7 @@ export function bootstrap(): Promise<WorkspaceSnapshot> {
  */
 export function sendPrompt(
   prompt: string,
-  attachments?: readonly ImageAttachmentInput[],
+  attachments?: readonly AttachmentInput[],
   overrides?: CommandOverrides | null,
 ): Promise<SendPromptResult> {
   const payload: Record<string, unknown> = { prompt };
@@ -1234,6 +1272,15 @@ export function skipSecretRequest(secretRequestId: string): Promise<SecretReques
 /** Switch the active/live mode (UI exposes build and plan). Returns the effective mode. */
 export function switchMode(mode: AgentMode): Promise<AgentMode> {
   return invoke<AgentMode>('switch_mode', { mode });
+}
+
+/** Explicit archive overrides for local chats. Missing IDs use the desktop preference. */
+export function getSessionArchives(): Promise<Record<string, boolean>> {
+  return invoke<Record<string, boolean>>('get_session_archives');
+}
+
+export function setSessionArchived(sessionId: string, archived: boolean): Promise<void> {
+  return invoke<void>('set_session_archived', { sessionId, archived });
 }
 
 export function listSessions(): Promise<SessionDto[]> {
@@ -1551,6 +1598,61 @@ export interface SettingsOverview {
    * or folders); secret-free.
    */
   custom_skill_notices: string[];
+  /**
+   * T116: saved default web-search provider from the global
+   * `[websearch] provider` key: `auto` (Tavily first, then Exa fallback),
+   * `tavily` (Tavily only) or `exa` (Exa only). Missing/invalid values read
+   * as `auto`. Shared use: the `websearch` agent tool (desktop/TUI/CLI) and
+   * `test_websearch` read the global config live; an explicit tool `provider`
+   * argument still overrides it.
+   */
+  websearch_provider: WebsearchProviderId;
+  /**
+   * T116: whether `TAVILY_API_KEY` is configured for the active workspace
+   * (T107 env-secret store project→global, then process env). Presence only —
+   * the value, length and source are never exposed. Keyless search works when
+   * false.
+   */
+  tavily_key_set: boolean;
+  /**
+   * T116: whether `EXA_API_KEY` is configured for the active workspace
+   * (T107 env-secret store project→global, then process env). Presence only —
+   * the value, length and source are never exposed. Keyless search works when
+   * false.
+   */
+  exa_key_set: boolean;
+}
+
+/**
+ * T116: saved default web-search provider preference (`auto` = Tavily first,
+ * then Exa fallback; `tavily`/`exa` = that provider only, no fallback).
+ */
+export type WebsearchProviderId = 'auto' | 'tavily' | 'exa';
+
+/** T116: one top result from the Settings "Test search" check (title + URL only). */
+export interface WebsearchTestHit {
+  title: string;
+  url: string;
+}
+
+/**
+ * T116: result of `test_websearch`. No secrets, snippets or raw provider
+ * bodies: winning provider, fallback flag + body-free note, result count, the
+ * top 3 title/URL pairs and the measured latency.
+ */
+export interface WebsearchTestResult {
+  /** Winning provider id (`tavily` or `exa`). */
+  provider: Exclude<WebsearchProviderId, 'auto'>;
+  /** True when the preferred provider failed/returned nothing and another answered. */
+  fallback: boolean;
+  /** Body-free fallback reason, e.g. `Tavily: rate limited (HTTP 429)`. */
+  fallback_note: string | null;
+  /** Total usable results returned by the provider (before the top-3 slice). */
+  results_count: number;
+  /** At most 3 results: title + URL only. */
+  top: WebsearchTestHit[];
+  /** Measured provider latency in milliseconds. */
+  latency_ms: number;
 }
 
 /** T79: layer a custom command file lives in (`project` overrides `global`). */
@@ -1917,6 +2019,35 @@ export function setAutoResume(enabled: boolean): Promise<SettingsOverview> {
 }
 
 /**
+ * T116: persist the default web-search provider in the global config
+ * (`[websearch] provider = "auto" | "tavily" | "exa"`). The runtime
+ * `websearch` tool and `test_websearch` read the global config live, so no
+ * rebuild/restart is needed and running turns are undisturbed. Resolves with
+ * the refreshed overview; unknown ids reject cleanly without writing.
+ */
+export function setWebsearchProvider(provider: WebsearchProviderId): Promise<SettingsOverview> {
+  return invoke<SettingsOverview>('set_websearch_provider', { provider });
+}
+
+/**
+ * T116: run the explicit Settings **Test search** against the real fixed
+ * Tavily/Exa endpoints (bounded query 1–200 characters; optional `provider`
+ * overrides the saved preference for this test). This is a Settings check,
+ * not an agent tool: no permission prompt, no session/config side effects and
+ * no keys, snippets or raw bodies in the response. Clean errors surface as
+ * rejected promises (rate limit, timeout, network, …).
+ */
+export function testWebsearch(
+  query: string,
+  provider?: WebsearchProviderId,
+): Promise<WebsearchTestResult> {
+  return invoke<WebsearchTestResult>(
+    'test_websearch',
+    provider === undefined ? { query } : { query, provider },
+  );
+}
+
+/**
  * Set the Explore subagent model (T41): a catalog model id, or `null` for
  * Automatic (the chat model). Unknown model ids reject cleanly; the host
  * persists the global `[agents.explore] model`, rebuilds the runtime (busy
@@ -2214,6 +2345,11 @@ export function workspaceRelativePath(path: string): Promise<string> {
  */
 export function exportSessionJson(sessionId?: string): Promise<string> {
   return invoke<string>('export_session_json', { sessionId: sessionId ?? null });
+}
+
+/** Non-restorable structural diagnostics. Never request the full export for this action. */
+export function exportSanitizedSessionJson(sessionId: string): Promise<string> {
+  return invoke<string>('export_sanitized_session_json', { sessionId });
 }
 
 /**
@@ -2558,6 +2694,49 @@ export async function pickImageFiles(): Promise<string[]> {
  */
 export function readImageAttachment(path: string): Promise<ReadImageAttachment> {
   return invoke<ReadImageAttachment>('read_image_attachment', { path });
+}
+
+/**
+ * Native multi-select PDF picker for the composer's `+` → `Attach PDF…`
+ * action (T115). Uses `tauri-plugin-dialog` `open` with a `.pdf` filter and
+ * the existing `dialog:allow-open` capability. Resolves to the chosen absolute
+ * paths, or `[]` when the user cancels or outside Tauri (plain browser preview
+ * falls back to the composer's hidden `.pdf` file input).
+ */
+export async function pickPdfFiles(): Promise<string[]> {
+  if (!isTauri()) {
+    return [];
+  }
+  try {
+    const { open } = await import('@tauri-apps/plugin-dialog');
+    const selected: unknown = await open({
+      directory: false,
+      multiple: true,
+      title: 'Attach PDFs',
+      filters: [{ name: 'PDF documents', extensions: ['pdf'] }],
+    });
+    if (typeof selected === 'string') {
+      return selected.trim().length > 0 ? [selected] : [];
+    }
+    if (Array.isArray(selected)) {
+      return selected.filter(
+        (path): path is string => typeof path === 'string' && path.trim().length > 0,
+      );
+    }
+    return [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Read one dialog-selected PDF file into validated base64 for composer
+ * staging (T115). The host rejects non-PDF paths, relative paths, unreadable
+ * or oversized files and content without a `%PDF-` header; errors are clean
+ * strings safe to toast. Local Tauri command only (not exposed remotely).
+ */
+export function readPdfAttachment(path: string): Promise<ReadPdfAttachment> {
+  return invoke<ReadPdfAttachment>('read_pdf_attachment', { path });
 }
 
 /**

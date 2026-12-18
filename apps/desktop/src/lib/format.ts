@@ -305,6 +305,8 @@ export function summarizeToolCall(name: string, args: unknown): string {
   const tool = name.toLowerCase();
   const path = argString(args, 'path') ?? argString(args, 'file_path') ?? argString(args, 'filePath');
   switch (tool) {
+    case 'cd':
+      return path ? truncate(path, 84) : 'Workspace root';
     case 'read':
     case 'edit':
     case 'write':
@@ -349,6 +351,11 @@ export function summarizeToolCall(name: string, args: unknown): string {
       );
     }
     case 'subagent': {
+      const title = argString(args, 'description');
+      const action = argString(args, 'action');
+      const thread = argString(args, 'thread');
+      if (title) return truncate(title, 72);
+      if (action && action !== 'run') return truncate(thread ? `${action} · ${thread}` : action, 72);
       const prompt = argString(args, 'prompt');
       return prompt ? truncate(prompt, 72) : '';
     }

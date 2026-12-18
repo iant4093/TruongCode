@@ -1,0 +1,336 @@
+//! Session maintenance against isolated temporary stores, without provider setup.
+
+use std::process::{Command, Output};
+
+use opencode_core::{normalize_path, now_millis, Message, MessagePart, Role};
+use opencode_integrations::config::ConfigPaths;
+use opencode_storage::repository::{NewSession, SqliteRepository};
+use opencode_tui::runtime::{canonicalize_workspace, database_path};
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use uuid::Uuid;
+
+struct Lab {
+    root: TempDir,
+    paths: ConfigPaths,
+}
+
+impl Lab {
+    fn new() -> Self {
+        let root = TempDir::new().unwrap();
+        let workspace = root.path().join("project");
+        std::fs::create_dir(&workspace).unwrap();
+        let paths = ConfigPaths::from_roots(
+            root.path().join("cfg"),
+            root.path().join("data"),
+            canonicalize_workspace(&workspace).unwrap(),
+        );
+        // Maintenance must work even when the project's configuration is broken.
+        std::fs::write(&paths.project_config, "malformed [").unwrap();
+        Self { root, paths }
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        let root = self.root.path();
+        Command::new(env!("CARGO_BIN_EXE_opencode-rs"))
+            .args(args)
+            .current_dir(&self.paths.workspace_root)
+            .env("XDG_CONFIG_HOME", root.join("cfg"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("XDG_STATE_HOME", root.join("state"))
+            .env("HOME", root)
+            .env("USERPROFILE", root)
+            .env("APPDATA", root.join("cfg"))
+            .env("LOCALAPPDATA", root.join("data"))
+            .output()
+            .unwrap()
+    }
+
+    fn delete(&self, id: Uuid) -> Output {
+        self.run(&["session", "delete", &id.to_string(), "--yes", "--json"])
+    }
+}
+
+fn seed(repo: &SqliteRepository, workspace: &str, parent: Option<Uuid>) -> Uuid {
+    let mut session = NewSession::new(workspace, "test").with_title("private title");
+    if let Some(id) = parent {
+        session = session.with_parent_id(id);
+    }
+    let id = repo.create_session(&session).unwrap().id;
+    repo.append_message(&Message::new(
+        id,
+        Role::User,
+        vec![MessagePart::text("private prompt")],
+        now_millis(),
+    ))
+    .unwrap();
+    repo.set_session_agent(id, Some("reviewer")).unwrap();
+    id
+}
+
+#[test]
+fn archive_and_unarchive_are_workspace_scoped_and_preserve_default_inventory() {
+    let lab = Lab::new();
+    let missing = Uuid::new_v4().to_string();
+    let absent = lab.run(&["session", "archive", &missing, "--json"]);
+    assert_eq!(absent.status.code(), Some(1));
+    assert!(!database_path(&lab.paths).exists());
+    let repo = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let key = normalize_path(&lab.paths.workspace_root);
+    let id = seed(&repo, &key, None);
+    let child = seed(&repo, &key, Some(id));
+    let foreign = seed(&repo, "another-project", None);
+    let before = lab.run(&["sessions", "--json"]);
+    assert!(before.status.success());
+    let messages = repo.load_messages(id).unwrap();
+    for operation in ["archive", "unarchive"] {
+        for other in [child.to_string(), foreign.to_string(), missing.clone()] {
+            let result = lab.run(&["session", operation, &other, "--json"]);
+            assert_eq!(result.status.code(), Some(1));
+            assert!(result.stdout.is_empty());
+            let error = String::from_utf8(result.stderr).unwrap();
+            assert!(error.contains("top-level session"));
+            assert!(!error.contains("private") && !error.contains("another-project"));
+        }
+    }
+    assert!(repo.session_archives().unwrap().is_empty());
+    for (operation, archived) in [("archive", true), ("archive", true), ("unarchive", false)] {
+        let result = lab.run(&["session", operation, &id.to_string(), "--json"]);
+        assert!(
+            result.status.success() && result.stderr.is_empty(),
+            "{result:?}"
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&result.stdout).unwrap(),
+            json!({"session_id": id, "archived": archived})
+        );
+        assert_eq!(repo.session_archives().unwrap(), [(id, archived)].into());
+        assert_eq!(lab.run(&["sessions", "--json"]).stdout, before.stdout);
+        assert_eq!(repo.load_messages(id).unwrap(), messages);
+        assert_eq!(
+            repo.get_session_agent(id).unwrap().as_deref(),
+            Some("reviewer")
+        );
+    }
+    let empty = lab.run(&["sessions", "--archived"]);
+    assert!(empty.status.success());
+    assert!(String::from_utf8_lossy(&empty.stdout).contains("No archived sessions"));
+}
+
+#[test]
+fn archived_inventory_and_search_filter_before_limits_and_ranking() {
+    let lab = Lab::new();
+    let repo = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let key = normalize_path(&lab.paths.workspace_root);
+    let archived = seed(&repo, &key, None);
+    let active = seed(&repo, &key, None);
+    let foreign = seed(&repo, "another-project", None);
+    repo.update_session_title(active, "prompt prompt").unwrap();
+    repo.update_session_title(foreign, "prompt prompt prompt")
+        .unwrap();
+    repo.set_session_archived(foreign, true).unwrap();
+    repo.set_session_archived(active, false).unwrap();
+    let result = lab.run(&["session", "archive", &archived.to_string()]);
+    assert!(result.status.success());
+    assert!(String::from_utf8_lossy(&result.stdout).contains("Archived local session"));
+    for args in [
+        vec!["sessions", "--archived", "--limit", "1", "--json"],
+        vec![
+            "session",
+            "list",
+            "--archived",
+            "--search",
+            "prompt",
+            "--limit",
+            "1",
+            "--json",
+        ],
+    ] {
+        let result = lab.run(&args);
+        assert!(
+            result.status.success() && result.stderr.is_empty(),
+            "{result:?}"
+        );
+        let rows = serde_json::from_slice::<Vec<Value>>(&result.stdout).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], json!(archived));
+        assert!(rows[0].get("archived").is_none());
+    }
+    let none = lab.run(&["sessions", "--archived", "--limit", "0", "--json"]);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&none.stdout).unwrap(),
+        json!([])
+    );
+}
+
+#[test]
+fn delete_removes_only_the_confirmed_local_conversation() {
+    let lab = Lab::new();
+    let repo = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let key = normalize_path(&lab.paths.workspace_root);
+    let top = seed(&repo, &key, None);
+    let child = seed(&repo, &key, Some(top));
+    let nested = seed(&repo, &key, Some(child));
+    let other = seed(&repo, &key, None);
+    let foreign = seed(&repo, "other-project", None);
+    let result = lab.delete(top);
+    assert!(result.status.success(), "{result:?}");
+    assert!(result.stderr.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&result.stdout).unwrap(),
+        json!({"deleted": true, "session_id": top, "deleted_sessions": 3})
+    );
+    for id in [top, child, nested] {
+        assert!(repo.get_session(id).unwrap().is_none());
+        assert!(repo.load_messages(id).unwrap().is_empty());
+        assert!(repo.get_session_agent(id).unwrap().is_none());
+    }
+    for id in [other, foreign] {
+        assert!(repo.get_session(id).unwrap().is_some());
+        assert_eq!(repo.load_messages(id).unwrap().len(), 1);
+        assert!(repo.get_session_agent(id).unwrap().is_some());
+    }
+    assert_eq!(lab.delete(top).status.code(), Some(1));
+    assert_eq!(
+        std::fs::read_to_string(&lab.paths.project_config).unwrap(),
+        "malformed ["
+    );
+    assert_eq!(
+        std::fs::read_dir(&lab.paths.workspace_root)
+            .unwrap()
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn delete_rejects_children_foreign_or_missing_sessions_and_mixed_subtrees() {
+    let lab = Lab::new();
+    let repo = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let key = normalize_path(&lab.paths.workspace_root);
+    let top = seed(&repo, &key, None);
+    let child = seed(&repo, &key, Some(top));
+    let mixed = seed(&repo, &key, None);
+    let middle = seed(&repo, &key, Some(mixed));
+    seed(&repo, "other-project", Some(middle));
+    let foreign = seed(&repo, "other-project", None);
+    let before = repo.list_sessions().unwrap();
+    for id in [child, mixed, foreign, Uuid::new_v4()] {
+        let result = lab.delete(id);
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty());
+        let error = String::from_utf8(result.stderr).unwrap();
+        assert!(error.contains("top-level session"));
+        assert!(!error.contains("private") && !error.contains("other-project"));
+    }
+    assert_eq!(repo.list_sessions().unwrap(), before);
+    for session in before {
+        assert_eq!(repo.load_messages(session.id).unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn delete_requires_an_existing_database_valid_uuid_and_explicit_confirmation() {
+    let lab = Lab::new();
+    assert_eq!(lab.delete(Uuid::new_v4()).status.code(), Some(1));
+    assert!(!database_path(&lab.paths).exists());
+    let repo = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let id = seed(&repo, &normalize_path(&lab.paths.workspace_root), None);
+    let no_confirmation = lab.run(&["session", "delete", &id.to_string(), "--json"]);
+    assert_eq!(no_confirmation.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&no_confirmation.stderr).contains("--yes"));
+    let malformed = lab.run(&["session", "delete", "bogus", "--yes"]);
+    assert_eq!(malformed.status.code(), Some(2));
+    assert!(repo.get_session(id).unwrap().is_some());
+    let confirmed = lab.run(&["session", "delete", &id.to_string(), "--yes"]);
+    assert!(confirmed.status.success());
+    assert_eq!(
+        confirmed.stdout,
+        format!("Deleted local session {id}.\n").as_bytes()
+    );
+    assert!(repo.get_session(id).unwrap().is_none());
+}
+
+#[test]
+fn full_ids_are_available_in_session_tables_and_search_without_changing_json() {
+    let lab = Lab::new();
+    let repo = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let key = normalize_path(&lab.paths.workspace_root);
+    let id = seed(&repo, &key, None).to_string();
+    for args in [
+        vec!["sessions"],
+        vec!["session", "list", "--search", "prompt"],
+    ] {
+        let full = lab.run(&[args.as_slice(), &["--full"]].concat());
+        assert!(full.status.success());
+        assert!(String::from_utf8_lossy(&full.stdout).contains(&id));
+        let short = lab.run(&args);
+        assert!(short.status.success());
+        assert!(!String::from_utf8_lossy(&short.stdout).contains(&id));
+        let json = lab.run(&[args.as_slice(), &["--json"]].concat());
+        let both = lab.run(&[args.as_slice(), &["--json", "--full"]].concat());
+        assert!(json.status.success() && both.status.success());
+        assert_eq!(json.stdout, both.stdout);
+    }
+}
+
+#[test]
+fn session_list_retains_sessions_search_and_limit_behavior() {
+    let lab = Lab::new();
+    let repo = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let key = normalize_path(&lab.paths.workspace_root);
+    seed(&repo, &key, None);
+    seed(&repo, &key, None);
+    for args in [
+        &["--json", "--limit", "1"],
+        &["--json", "--search", "prompt"],
+    ] {
+        let old = lab.run(&[&["sessions"][..], args].concat());
+        let new = lab.run(&[&["session", "list"][..], args].concat());
+        assert!(old.status.success() && new.status.success());
+        assert_eq!(old.stdout, new.stdout);
+    }
+}
+
+#[test]
+fn session_list_filters_before_count_and_keeps_global_inventory_separate() {
+    let lab = Lab::new();
+    let repo = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let key = normalize_path(&lab.paths.workspace_root);
+    let older = seed(&repo, &key, None);
+    let latest = seed(&repo, &key, None);
+    seed(&repo, &key, Some(latest));
+    let archived = seed(&repo, &key, None);
+    repo.set_session_archived(archived, true).unwrap();
+    seed(&repo, "another-workspace", None);
+    for extra in [
+        vec!["-n", "1"],
+        vec!["--max-count", "1", "--search", "prompt"],
+    ] {
+        let mut args = vec!["session", "list", "--format", "json"];
+        args.extend(extra);
+        let output = lab.run(&args);
+        assert!(output.status.success(), "{output:?}");
+        let rows: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], json!(latest));
+    }
+    let active: Vec<Value> =
+        serde_json::from_slice(&lab.run(&["session", "list", "--json"]).stdout).unwrap();
+    assert_eq!(active.len(), 2);
+    assert_eq!(active[1]["id"], json!(older));
+    let all: Vec<Value> = serde_json::from_slice(&lab.run(&["sessions", "--json"]).stdout).unwrap();
+    assert_eq!(all.len(), 5);
+    for args in [
+        vec!["-n", "0"],
+        vec!["-n", "1", "--limit", "2"],
+        vec!["--json", "--format", "table"],
+    ] {
+        assert_eq!(
+            lab.run(&[&["session", "list"][..], &args].concat())
+                .status
+                .code(),
+            Some(2)
+        );
+    }
+}

@@ -137,6 +137,15 @@ describe('SessionMenu — cross-project row policy (T62)', () => {
     expect(menu().querySelector('.session-menu-note')?.textContent).toBe(CROSS_PROJECT_MENU_NOTE);
   });
 
+  it('offers a separate sanitized copy action only for the current workspace', () => {
+    const props = render({ crossProject: false });
+    const summary = items().find((item) => item.dataset.sessionAction === 'copy-summary')!;
+    expect(summary.textContent).toContain('Copy sanitized summary');
+    expect(summary.title).toContain('roles and part types only');
+    act(() => summary.click());
+    expect(props.onAction).toHaveBeenCalledExactlyOnceWith('copy-summary');
+  });
+
   it('leaves the same-workspace row menu unchanged (no Open item, no note)', () => {
     render({ crossProject: false });
     expect(menu().querySelector('.session-menu-note')).toBeNull();

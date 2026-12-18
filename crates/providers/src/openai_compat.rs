@@ -6,12 +6,14 @@
 //! always requests usage (`stream_options.include_usage`), and applies the
 //! frozen provider retry policy before any chunk is yielded.
 
+use crate::timeout::{http_client, parse_retry_after, should_retry, ProviderTimeouts};
 use std::collections::{BTreeMap, VecDeque};
 use std::pin::Pin;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use futures::{Stream, StreamExt};
+use opencode_core::document::{sanitize_document_name, PDF_MEDIA_TYPE};
 use opencode_core::message::{Message, MessagePart, Role, TokenUsage, ToolResultImage};
 use opencode_core::provider::{
     CompletionRequest, Provider, ProviderError, ProviderStream, ReasoningEffort, StreamChunk,
@@ -28,17 +30,26 @@ const ERROR_EXCERPT_CHARS: usize = 512;
 ///
 /// `base_url` is the API prefix (for OpenAI: `https://api.openai.com/v1`); the
 /// adapter appends `/chat/completions`. A trailing `/` is ignored.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OpenAiCompatConfig {
     pub base_url: String,
     pub api_key: String,
+}
+
+impl std::fmt::Debug for OpenAiCompatConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenAiCompatConfig")
+            .field("base_url", &"[redacted]")
+            .field("api_key", &"[redacted]")
+            .finish()
+    }
 }
 
 /// Retry knobs for [`OpenAiCompatProvider`].
 ///
 /// Production defaults follow the frozen policy: up to 3 retries with
 /// exponential backoff plus jitter. `max_delay` only bounds the exponential
-/// backoff; a server-supplied `Retry-After` is honored as-is.
+/// backoff. Server delays of 15 minutes or more surface the HTTP error immediately.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetryPolicy {
     /// Number of retries after the initial attempt (3 means 4 attempts total).
@@ -61,7 +72,8 @@ impl Default for RetryPolicy {
 
 /// Streaming client for OpenAI-compatible Chat Completions APIs.
 pub struct OpenAiCompatProvider {
-    client: reqwest::Client,
+    client: Result<reqwest::Client, ProviderError>,
+    timeouts: ProviderTimeouts,
     config: OpenAiCompatConfig,
     retry: RetryPolicy,
 }
@@ -70,10 +82,17 @@ impl OpenAiCompatProvider {
     /// Build a provider with the production retry policy.
     pub fn new(config: OpenAiCompatConfig) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: http_client(),
+            timeouts: ProviderTimeouts::default(),
             config,
             retry: RetryPolicy::default(),
         }
+    }
+
+    /// Override the response header, error body and stream inactivity limits.
+    pub fn with_timeouts(mut self, timeouts: ProviderTimeouts) -> Self {
+        self.timeouts = timeouts;
+        self
     }
 
     /// Override retry behavior (used by tests to keep delays in milliseconds).
@@ -89,11 +108,11 @@ impl OpenAiCompatProvider {
 
     async fn send_attempt(
         &self,
+        client: &reqwest::Client,
         url: &str,
         body: &Value,
     ) -> Result<reqwest::Response, ProviderError> {
-        let request = self
-            .client
+        let request = client
             .post(url)
             .header(
                 reqwest::header::AUTHORIZATION,
@@ -107,7 +126,7 @@ impl OpenAiCompatProvider {
             .await
             .map_err(|error| ProviderError::Transport {
                 message: redact_secret(
-                    &format!("request to {url} failed: {error}"),
+                    &format!("provider request failed: {}", error.without_url()),
                     &self.config.api_key,
                 ),
             })
@@ -115,8 +134,23 @@ impl OpenAiCompatProvider {
 
     async fn classify_http_error(&self, response: reqwest::Response) -> ProviderError {
         let status = response.status().as_u16();
-        let retry_after = parse_retry_after(response.headers().get(reqwest::header::RETRY_AFTER));
-        let excerpt = self.read_error_excerpt(response).await;
+        if response.status().is_redirection() {
+            return ProviderError::Http {
+                status,
+                message: "Provider redirect refused. Configure the final API endpoint directly."
+                    .into(),
+                retry_after: None,
+            };
+        }
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(parse_retry_after);
+        let excerpt = self
+            .timeouts
+            .read_error(self.read_error_excerpt(response))
+            .await;
         let message = if excerpt.is_empty() {
             "empty response body".to_string()
         } else {
@@ -165,10 +199,6 @@ impl OpenAiCompatProvider {
         redact_secret(bounded_excerpt(&text).as_str(), &self.config.api_key)
     }
 
-    fn should_retry(&self, error: &ProviderError, attempt: u32) -> bool {
-        attempt < self.retry.max_retries && error.is_retryable()
-    }
-
     async fn sleep_before_retry(&self, attempt: u32, error: &ProviderError) {
         let delay = match error.retry_after() {
             Some(retry_after) => retry_after,
@@ -215,20 +245,25 @@ impl Provider for OpenAiCompatProvider {
     }
 
     async fn stream(&self, request: CompletionRequest) -> Result<ProviderStream, ProviderError> {
+        let client = self.client.as_ref().map_err(Clone::clone)?;
         let body = serde_json::to_value(build_request_body(&request)).map_err(|error| {
             ProviderError::Other(format!("failed to encode completion request: {error}"))
         })?;
         let url = self.endpoint();
         let mut attempt: u32 = 0;
         loop {
-            let error = match self.send_attempt(&url, &body).await {
+            let error = match self
+                .timeouts
+                .wait_for_headers(self.send_attempt(client, &url, &body))
+                .await?
+            {
                 Ok(response) if response.status().is_success() => {
-                    return Ok(self.response_stream(response));
+                    return Ok(self.timeouts.guard_stream(self.response_stream(response)));
                 }
                 Ok(response) => self.classify_http_error(response).await,
                 Err(error) => error,
             };
-            if !self.should_retry(&error, attempt) {
+            if !should_retry(&error) || attempt >= self.retry.max_retries {
                 return Err(error);
             }
             self.sleep_before_retry(attempt, &error).await;
@@ -273,7 +308,8 @@ struct WireMessage {
 }
 
 /// String for ordinary text-only messages (preserves the existing wire
-/// shape); content-part array only when a user message carries images.
+/// shape); content-part array only when a user message carries images or PDF
+/// documents.
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 enum WireContent {
@@ -284,13 +320,29 @@ enum WireContent {
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum WireContentPart {
-    Text { text: String },
-    ImageUrl { image_url: WireImageUrl },
+    Text {
+        text: String,
+    },
+    ImageUrl {
+        image_url: WireImageUrl,
+    },
+    /// T115: Chat Completions inline PDF file part, mirroring OpenCode's
+    /// `openai-chat.ts` lowering:
+    /// `{"type":"file","file":{"filename":"report.pdf","file_data":"data:application/pdf;base64,..."}}`.
+    File {
+        file: WireFile,
+    },
 }
 
 #[derive(Debug, Serialize)]
 struct WireImageUrl {
     url: String,
+}
+
+#[derive(Debug, Serialize)]
+struct WireFile {
+    filename: String,
+    file_data: String,
 }
 
 #[derive(Serialize)]
@@ -464,14 +516,14 @@ fn convert_message(
         Role::Tool => "user",
     };
     let is_assistant = matches!(message.role, Role::Assistant);
-    // Image parts are only meaningful on user turns; ignore stray images on
-    // assistant, tool and system rows.
+    // Image/document parts are only meaningful on user turns; ignore stray
+    // attachments on assistant, tool and system rows.
     let is_user = matches!(message.role, Role::User);
     let mut aggregate = PendingWireMessage::new(role, is_assistant);
 
     for part in &message.parts {
         match part {
-            MessagePart::Text { text } => aggregate.text.push(text.clone()),
+            MessagePart::Text { text } => aggregate.push_text(text),
             MessagePart::Reasoning { text, .. } => aggregate.reasoning.push(text.clone()),
             MessagePart::ToolCall {
                 call_id,
@@ -485,14 +537,28 @@ fn convert_message(
                     arguments: arguments.to_string(),
                 },
             }),
-            MessagePart::Compaction { summary, .. } => aggregate.text.push(summary.clone()),
+            MessagePart::Compaction { summary, .. } => aggregate.push_text(summary),
             MessagePart::Image {
                 media_type, data, ..
             } => {
                 if is_user {
-                    aggregate.images.push(WireContentPart::ImageUrl {
+                    aggregate.push_media(WireContentPart::ImageUrl {
                         image_url: WireImageUrl {
                             url: format!("data:{media_type};base64,{data}"),
+                        },
+                    });
+                }
+            }
+            MessagePart::Document {
+                media_type,
+                data,
+                name,
+            } => {
+                if is_user && media_type.trim().eq_ignore_ascii_case(PDF_MEDIA_TYPE) {
+                    aggregate.push_media(WireContentPart::File {
+                        file: WireFile {
+                            filename: sanitize_document_name(name.as_deref()),
+                            file_data: format!("data:{PDF_MEDIA_TYPE};base64,{data}"),
                         },
                     });
                 }
@@ -523,14 +589,22 @@ fn convert_message(
     }
 }
 
-/// Accumulates the contiguous non-`ToolResult` parts of one message.
+/// Accumulates the contiguous non-`ToolResult` parts of one message while
+/// preserving the canonical order of user content parts (`text`, `image_url`,
+/// `file`). Text-only messages still collapse to a plain string at `take`.
 struct PendingWireMessage {
     role: &'static str,
     is_assistant: bool,
+    /// Every text part in order; the plain-string body joins them with
+    /// newlines exactly as before.
     text: Vec<String>,
+    /// Text pieces since the last media part; flushed as one text content part
+    /// at a media boundary and again at `take`.
+    text_run: Vec<String>,
+    /// Ordered content parts (text runs, image URLs and PDF file parts).
+    ordered: Vec<WireContentPart>,
     reasoning: Vec<String>,
     tool_calls: Vec<WireToolCall>,
-    images: Vec<WireContentPart>,
 }
 
 impl PendingWireMessage {
@@ -539,24 +613,59 @@ impl PendingWireMessage {
             role,
             is_assistant,
             text: Vec::new(),
+            text_run: Vec::new(),
+            ordered: Vec::new(),
             reasoning: Vec::new(),
             tool_calls: Vec::new(),
-            images: Vec::new(),
         }
     }
 
+    fn push_text(&mut self, text: &str) {
+        self.text.push(text.to_owned());
+        self.text_run.push(text.to_owned());
+    }
+
+    /// Flush the current text run as one content part (empty runs are dropped,
+    /// matching the old "no empty text part for an image-only prompt" rule).
+    fn flush_text_run(&mut self) {
+        let joined = self.text_run.join("\n");
+        self.text_run.clear();
+        if !joined.is_empty() {
+            self.ordered.push(WireContentPart::Text { text: joined });
+        }
+    }
+
+    /// Append an image/file content part, flushing preceding text first so the
+    /// canonical part order is preserved.
+    fn push_media(&mut self, part: WireContentPart) {
+        self.flush_text_run();
+        self.ordered.push(part);
+    }
+
+    fn has_media(&self) -> bool {
+        self.ordered
+            .iter()
+            .any(|part| !matches!(part, WireContentPart::Text { .. }))
+    }
+
+    fn clear(&mut self) {
+        self.text.clear();
+        self.text_run.clear();
+        self.ordered.clear();
+        self.reasoning.clear();
+        self.tool_calls.clear();
+    }
+
     fn take(&mut self) -> Option<WireMessage> {
+        self.flush_text_run();
         let has_text = self.text.iter().any(|part| !part.is_empty());
+        let has_media = self.has_media();
         let has_reasoning = self.is_assistant && self.reasoning.iter().any(|part| !part.is_empty());
         let has_tool_calls = !self.tool_calls.is_empty();
-        if !has_text && !has_reasoning && !has_tool_calls && self.images.is_empty() {
-            self.text.clear();
-            self.reasoning.clear();
-            self.tool_calls.clear();
-            self.images.clear();
+        if !has_text && !has_reasoning && !has_tool_calls && !has_media {
+            self.clear();
             return None;
         }
-        let content = self.text.join("\n");
         let reasoning_content = if has_reasoning {
             Some(self.reasoning.join("\n"))
         } else {
@@ -564,20 +673,16 @@ impl PendingWireMessage {
         };
         // A tool-call-only assistant message uses `content: null`; an assistant
         // with no text but with reasoning keeps an empty string content.
-        let images = std::mem::take(&mut self.images);
-        let wire_content = if !images.is_empty() {
-            let mut parts = Vec::with_capacity(images.len() + usize::from(!content.is_empty()));
-            if !content.is_empty() {
-                parts.push(WireContentPart::Text { text: content });
-            }
-            parts.extend(images);
-            Some(WireContent::Parts(parts))
+        let wire_content = if has_media {
+            Some(WireContent::Parts(std::mem::take(&mut self.ordered)))
         } else if self.is_assistant && !has_text && has_tool_calls {
             None
         } else {
-            Some(WireContent::Text(content))
+            Some(WireContent::Text(self.text.join("\n")))
         };
         self.text.clear();
+        self.text_run.clear();
+        self.ordered.clear();
         self.reasoning.clear();
         Some(WireMessage {
             role: self.role,
@@ -606,6 +711,8 @@ struct ResponseState {
     last_tool_index: Option<u64>,
     usage: Option<TokenUsage>,
     finish_reason: Option<String>,
+    conflicting_finish: bool,
+    refused: bool,
     queue: VecDeque<Result<StreamChunk, ProviderError>>,
     terminal: bool,
     done_emitted: bool,
@@ -628,6 +735,8 @@ impl ResponseState {
             last_tool_index: None,
             usage: None,
             finish_reason: None,
+            conflicting_finish: false,
+            refused: false,
             queue: VecDeque::new(),
             terminal: false,
             done_emitted: false,
@@ -655,7 +764,10 @@ impl ResponseState {
                 Some(Ok(chunk)) => self.buffer.extend_from_slice(&chunk),
                 Some(Err(error)) => {
                     let message = redact_secret(
-                        &format!("stream failed while reading the response body: {error}"),
+                        &format!(
+                            "stream failed while reading the response body: {}",
+                            error.without_url()
+                        ),
                         &self.api_key,
                     );
                     self.queue.push_back(Err(ProviderError::Stream { message }));
@@ -821,7 +933,13 @@ impl ResponseState {
             self.handle_delta(delta);
         }
         if let Some(finish_reason) = choice.get("finish_reason").and_then(Value::as_str) {
-            if !finish_reason.is_empty() {
+            if !finish_reason.trim().is_empty() {
+                // Keep consuming usage-only frames, but never execute calls
+                // when the server contradicts its earlier finish reason.
+                self.conflicting_finish |= self
+                    .finish_reason
+                    .as_deref()
+                    .is_some_and(|previous| previous != finish_reason);
                 self.finish_reason = Some(finish_reason.to_string());
                 if matches!(finish_reason, "error" | "network_error") {
                     let message =
@@ -834,6 +952,12 @@ impl ResponseState {
     }
 
     fn handle_delta(&mut self, delta: &serde_json::Map<String, Value>) {
+        // Some compatible endpoints stream a refusal separately and
+        // subsequently report an ordinary finish_reason of "stop".
+        self.refused |= delta
+            .get("refusal")
+            .and_then(Value::as_str)
+            .is_some_and(|v| !v.is_empty());
         if let Some(reasoning) = delta.get("reasoning_content").and_then(Value::as_str) {
             if !reasoning.is_empty() {
                 self.queue
@@ -936,14 +1060,24 @@ impl ResponseState {
         self.terminal = true;
     }
 
-    /// Emit the final `Usage` (when seen) and exactly one `Done`.
+    /// Emit the final `Usage` (when seen) and exactly one terminal result.
     fn finalize_completion(&mut self) {
         if self.terminal || self.done_emitted {
             return;
         }
+        if self.conflicting_finish {
+            if let Some(usage) = self.usage.take() {
+                self.queue.push_back(Ok(StreamChunk::Usage(usage)));
+            }
+            self.fail_stream("Provider stream reported conflicting finish reasons.".into());
+            return;
+        }
+        if self.refused {
+            self.finish_reason = Some("refusal".into());
+        }
         let truncated = matches!(
             self.finish_reason.as_deref(),
-            Some("length" | "content_filter")
+            Some("length" | "content_filter" | "refusal")
         );
         if !truncated {
             if let Some((index, _)) = self
@@ -1164,22 +1298,6 @@ pub fn friendly_error_message(status: u16, excerpt: &str) -> String {
     excerpt.to_owned()
 }
 
-fn parse_retry_after(value: Option<&reqwest::header::HeaderValue>) -> Option<Duration> {
-    let raw = value?.to_str().ok()?.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    if let Ok(seconds) = raw.parse::<u64>() {
-        return Some(Duration::from_secs(seconds));
-    }
-    if let Ok(seconds) = raw.parse::<f64>() {
-        if seconds.is_finite() && seconds >= 0.0 {
-            return Some(Duration::from_secs_f64(seconds));
-        }
-    }
-    None
-}
-
 /// Jitter fraction in `[0.5, 1.0)` sourced from the clock without a `rand` dep.
 fn jitter_fraction() -> f64 {
     let nanos = SystemTime::now()
@@ -1281,6 +1399,172 @@ mod image_wire_tests {
         assert_eq!(body["messages"][2]["content"], "hi there");
         assert!(body["messages"][1]["content"].is_string());
         assert!(body["messages"][2]["content"].is_string());
+    }
+
+    const PDF_B64: &str = "JVBERi0xLjQK";
+
+    #[test]
+    fn user_text_image_and_pdf_use_ordered_parts_with_a_data_url_file_part() {
+        let body = body(vec![message(
+            1,
+            Role::User,
+            vec![
+                MessagePart::text("Read these."),
+                MessagePart::image("image/png", "iVBORw0KGgo=", Some("red.png".to_owned())),
+                MessagePart::document("application/pdf", PDF_B64, Some("report.pdf".to_owned())),
+                MessagePart::text("Then summarize."),
+            ],
+        )]);
+        assert_eq!(
+            body["messages"][1]["content"],
+            json!([
+                {"type": "text", "text": "Read these."},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}
+                },
+                {
+                    "type": "file",
+                    "file": {
+                        "filename": "report.pdf",
+                        "file_data": format!("data:application/pdf;base64,{PDF_B64}")
+                    }
+                },
+                {"type": "text", "text": "Then summarize."}
+            ])
+        );
+    }
+
+    #[test]
+    fn pdf_only_user_turn_emits_only_a_file_part_with_safe_filename() {
+        let body = body(vec![
+            message(
+                1,
+                Role::User,
+                vec![MessagePart::document(
+                    "application/pdf",
+                    PDF_B64,
+                    Some("report.pdf".to_owned()),
+                )],
+            ),
+            message(
+                2,
+                Role::User,
+                vec![MessagePart::document("application/pdf", PDF_B64, None)],
+            ),
+            message(
+                3,
+                Role::User,
+                vec![MessagePart::document(
+                    "application/pdf",
+                    PDF_B64,
+                    Some("/tmp/private/quarterly.pdf".to_owned()),
+                )],
+            ),
+        ]);
+        let messages = body["messages"].as_array().expect("messages");
+        assert_eq!(
+            messages[1]["content"],
+            json!([{
+                "type": "file",
+                "file": {
+                    "filename": "report.pdf",
+                    "file_data": format!("data:application/pdf;base64,{PDF_B64}")
+                }
+            }])
+        );
+        assert!(messages[1]["content"]
+            .as_array()
+            .expect("content array")
+            .iter()
+            .all(|part| part["type"] != "text"));
+        // Missing names fall back to document.pdf; paths never leak.
+        assert_eq!(
+            messages[2]["content"],
+            json!([{
+                "type": "file",
+                "file": {
+                    "filename": "document.pdf",
+                    "file_data": format!("data:application/pdf;base64,{PDF_B64}")
+                }
+            }])
+        );
+        assert_eq!(
+            messages[3]["content"][0]["file"]["filename"],
+            "quarterly.pdf"
+        );
+        assert!(!body.to_string().contains("/tmp/private"));
+    }
+
+    #[test]
+    fn pdf_before_image_keeps_canonical_part_order_without_invented_text() {
+        let body = body(vec![message(
+            1,
+            Role::User,
+            vec![
+                MessagePart::document("application/pdf", PDF_B64, Some("first.pdf".to_owned())),
+                MessagePart::image("image/webp", "UklGRg==", None),
+                MessagePart::document("application/pdf", PDF_B64, Some("second.pdf".to_owned())),
+            ],
+        )]);
+        let parts = body["messages"][1]["content"]
+            .as_array()
+            .expect("content array");
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0]["type"], "file");
+        assert_eq!(parts[0]["file"]["filename"], "first.pdf");
+        assert_eq!(parts[1]["type"], "image_url");
+        assert_eq!(parts[2]["type"], "file");
+        assert_eq!(parts[2]["file"]["filename"], "second.pdf");
+        // No text content part was invented for the media-only prompt.
+        assert!(parts.iter().all(|part| part["type"] != "text"));
+    }
+
+    #[test]
+    fn stray_or_non_pdf_documents_on_assistant_and_tool_rows_are_ignored() {
+        let body = body(vec![
+            message(1, Role::User, vec![MessagePart::text("hi")]),
+            message(
+                2,
+                Role::Assistant,
+                vec![
+                    MessagePart::text("calling tool"),
+                    MessagePart::document("application/pdf", PDF_B64, Some("a.pdf".to_owned())),
+                ],
+            ),
+            message(
+                3,
+                Role::Tool,
+                vec![
+                    MessagePart::tool_result("call_1", "read", "file body", false, false),
+                    MessagePart::document("application/pdf", PDF_B64, Some("b.pdf".to_owned())),
+                ],
+            ),
+            // A non-PDF "document" on a user row is skipped (text stays a
+            // plain string; nothing invalid goes on the wire).
+            message(
+                4,
+                Role::User,
+                vec![
+                    MessagePart::text("next"),
+                    MessagePart::document("text/plain", "aGVsbG8=", Some("a.txt".to_owned())),
+                ],
+            ),
+        ]);
+        assert_eq!(body["messages"][2]["role"], "assistant");
+        assert_eq!(body["messages"][2]["content"], "calling tool");
+        assert_eq!(
+            body["messages"][3],
+            json!({
+                "role": "tool",
+                "content": "file body",
+                "tool_call_id": "call_1"
+            })
+        );
+        assert_eq!(body["messages"][4]["content"], "next");
+        assert!(!body.to_string().contains("\"file\""));
+        assert!(!body.to_string().contains("file_data"));
+        assert!(!body.to_string().contains(PDF_B64));
     }
 
     #[test]
@@ -1717,5 +2001,41 @@ mod free_limit_error_tests {
             retry_after: Some(Duration::from_secs(1)),
         }
         .is_retryable());
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn conflicting_finish_reasons_keep_usage_and_fail_without_done() {
+        for (first, second) in [("content_filter", "stop"), ("length", "tool_calls")] {
+            let mut state = ResponseState::new(Box::pin(futures::stream::empty()), String::new());
+            for reason in [first, second] {
+                state.handle_json(&json!({"choices":[{"index":0,"finish_reason":reason}]}));
+            }
+            state.handle_json(&json!({"choices":[],"usage":{"completion_tokens":17}}));
+            state.finalize_on_eof();
+            assert!(
+                matches!(state.queue.pop_front(), Some(Ok(StreamChunk::Usage(usage))) if usage.output_tokens == 17)
+            );
+            assert!(
+                matches!(state.queue.pop_front(), Some(Err(ProviderError::Stream { message })) if message.contains("conflicting"))
+            );
+            assert!(state.queue.is_empty() && state.terminal);
+        }
+    }
+
+    #[test]
+    fn streamed_refusal_remains_terminal_even_if_finish_reason_is_stop() {
+        let mut state = ResponseState::new(Box::pin(futures::stream::empty()), String::new());
+        state.handle_json(&json!({"choices":[{"index":0,"delta":{"refusal":"Filtered"}}]}));
+        state.handle_json(&json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}));
+        state.finalize_completion();
+        assert!(
+            matches!(state.queue.back(),Some(Ok(StreamChunk::Done{stop_reason})) if stop_reason=="refusal")
+        );
     }
 }

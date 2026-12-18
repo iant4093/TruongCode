@@ -66,7 +66,7 @@ impl HttpTransport {
             })?;
         let url = reqwest::Url::parse(raw_url).map_err(|error| McpError::InvalidConfig {
             server: server.to_owned(),
-            message: format!("invalid `url` `{raw_url}`: {error}"),
+            message: format!("invalid `url` `[redacted]`: {error}"),
         })?;
         if !matches!(url.scheme(), "http" | "https") {
             return Err(McpError::InvalidConfig {
@@ -95,7 +95,14 @@ impl HttpTransport {
             custom_headers.insert(header_name, header_value);
         }
 
-        let client = reqwest::Client::builder()
+        // Session headers, tool arguments and arbitrary configured credentials
+        // belong only to the configured endpoint. Local servers never need a
+        // system proxy, including during a concurrent cold start.
+        let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+        if url.host_str().is_some_and(super::oauth::is_loopback_host) {
+            builder = builder.no_proxy();
+        }
+        let client = builder
             .user_agent(concat!("opencode-rs/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|error| {
@@ -217,7 +224,10 @@ impl HttpTransport {
             return self.read_sse_response(response, expected_id, method).await;
         }
         let text = response.text().await.map_err(|error| {
-            McpError::Http(format!("failed to read `{method}` response body: {error}"))
+            McpError::Http(format!(
+                "failed to read `{method}` response body: {}",
+                error.without_url()
+            ))
         })?;
         match serde_json::from_str::<Value>(&text) {
             Ok(payload) => {
@@ -306,7 +316,18 @@ impl HttpTransport {
                 .body(body.clone())
                 .send()
                 .await
-                .map_err(|error| McpError::Http(format!("`{method}` request failed: {error}")))?;
+                .map_err(|error| {
+                    McpError::Http(format!(
+                        "`{method}` request failed: {}",
+                        error.without_url()
+                    ))
+                })?;
+            if response.status().is_redirection() {
+                return Err(McpError::Http(format!(
+                    "MCP redirect refused (HTTP {}). Configure the final server URL.",
+                    response.status().as_u16()
+                )));
+            }
             if response.status() != StatusCode::UNAUTHORIZED {
                 return Ok(response);
             }
@@ -315,7 +336,6 @@ impl HttpTransport {
                 return Ok(response);
             };
             if refreshed_once {
-                let _ = response.bytes().await;
                 let message = format!(
                     "MCP server `{}` rejected the refreshed OAuth token. Sign in again from Settings → MCP servers.",
                     self.server
@@ -331,7 +351,7 @@ impl HttpTransport {
                 .get(WWW_AUTHENTICATE)
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_owned);
-            let _ = response.bytes().await;
+            drop(response);
             refreshed_once = true;
             let refreshed = oauth
                 .refresh_after_unauthorized(token.as_deref(), hint.as_deref())
@@ -360,11 +380,21 @@ impl HttpTransport {
         McpError::Http(message)
     }
 
-    async fn read_error_body(response: reqwest::Response) -> String {
-        match response.text().await {
-            Ok(text) => text,
-            Err(error) => format!("<unreadable body: {error}>"),
-        }
+    async fn read_error_body(mut response: reqwest::Response) -> String {
+        // A failed endpoint can stream forever or omit Content-Length. Keep
+        // only enough bytes for a diagnostic, even when a chunk is huge.
+        const LIMIT: usize = MAX_ERROR_BODY_CHARS * 4;
+        let mut body = Vec::with_capacity(LIMIT);
+        let read = async {
+            while body.len() < LIMIT {
+                let Ok(Some(chunk)) = response.chunk().await else {
+                    break;
+                };
+                body.extend_from_slice(&chunk[..chunk.len().min(LIMIT - body.len())]);
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(1), read).await;
+        String::from_utf8_lossy(&body).into_owned()
     }
 
     fn response_content_type(response: &reqwest::Response) -> String {
@@ -580,7 +610,8 @@ impl HttpTransport {
                 }
                 Some(Err(error)) => {
                     return Err(McpError::Http(format!(
-                        "failed to read SSE response for `{method}`: {error}"
+                        "failed to read SSE response for `{method}`: {}",
+                        error.without_url()
                     )));
                 }
                 None => {
@@ -677,11 +708,8 @@ impl RpcTransport for HttpTransport {
             let body = Self::read_error_body(response).await;
             return Err(self.status_error(method, status, &body));
         }
-        // A notification is normally answered with `202 Accepted`; drain small bodies so the
-        // connection can be reused, but never wait on an event stream.
-        if !Self::response_content_type(&response).contains("text/event-stream") {
-            let _ = response.bytes().await;
-        }
+        // One-way notifications have no result to consume. Never wait for
+        // the server to close an optional response stream.
         Ok(())
     }
 
@@ -727,13 +755,11 @@ impl RpcTransport for HttpTransport {
         }
         let request = self.client.delete(self.url.clone()).headers(headers);
         match tokio::time::timeout(SESSION_DELETE_TIMEOUT, request.send()).await {
-            Ok(Ok(response)) => {
-                let _ = response.bytes().await;
-            }
+            Ok(Ok(_)) => {}
             Ok(Err(error)) => tracing::debug!(
                 target: "opencode_integrations::mcp",
                 server = %self.server,
-                "MCP session DELETE failed: {error}"
+                "MCP session DELETE failed: {}", error.without_url()
             ),
             Err(_) => tracing::debug!(
                 target: "opencode_integrations::mcp",

@@ -172,6 +172,13 @@ impl ServerConfig {
 
 /// Serve exactly one HTTP/1.1 response on an ephemeral localhost port.
 async fn spawn_server(config: ServerConfig) -> String {
+    recording_server(config).await.0
+}
+
+async fn recording_server(
+    config: ServerConfig,
+) -> (String, tokio::sync::oneshot::Receiver<String>) {
+    let (send, request_headers) = tokio::sync::oneshot::channel();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -191,13 +198,14 @@ async fn spawn_server(config: ServerConfig) -> String {
                 }
             }
         }
+        let _ = send.send(String::from_utf8(request).unwrap());
         if let Some(delay) = config.delay {
             tokio::time::sleep(delay).await;
         }
-        let mut head = format!(
-            "HTTP/1.1 {}\r\nContent-Type: {}\r\nConnection: close\r\n",
-            config.status, config.content_type
-        );
+        let mut head = format!("HTTP/1.1 {}\r\nConnection: close\r\n", config.status);
+        if !config.content_type.is_empty() {
+            head.push_str(&format!("Content-Type: {}\r\n", config.content_type));
+        }
         if config.send_content_length {
             head.push_str(&format!("Content-Length: {}\r\n", config.body.len()));
         }
@@ -206,7 +214,7 @@ async fn spawn_server(config: ServerConfig) -> String {
         let _ = stream.write_all(&config.body).await;
         let _ = stream.shutdown().await;
     });
-    format!("http://{address}/")
+    (format!("http://{address}/"), request_headers)
 }
 
 fn temp_context(permissions: Arc<Permissions>) -> (TempDir, ToolContext) {
@@ -991,4 +999,214 @@ async fn webfetch_does_not_follow_redirects_to_an_unapproved_origin() {
         permissions.requests(),
         vec![(PermissionAction::Webfetch, redirect_url)]
     );
+}
+
+#[tokio::test]
+async fn webfetch_negotiates_formats_and_omits_hidden_subtrees_from_readable_html() {
+    let html = concat!(
+        "<html><body><h1>Résumé &amp; 東京</h1>",
+        "<p>Co<strong>de</strong> <a href='/link'>link</a> 🚀</p>",
+        "<script>hidden script</script><style>hidden CSS</style>",
+        "<iframe>hidden frame</iframe><noscript>hidden fallback</noscript>",
+        "<object><b>hidden nested content</b></object><embed src='hidden embed'>",
+        "<p>After<br>break</p></body></html>"
+    );
+    let (_temp, ctx) = temp_context(Permissions::allowing());
+    for (format, preferred) in [
+        (None, "text/markdown"),
+        (Some("markdown"), "text/markdown"),
+        (Some("text"), "text/plain"),
+        (Some("html"), "text/html"),
+    ] {
+        let (url, headers) = recording_server(ServerConfig::new(
+            "200 OK",
+            "TeXt/HTML; charset=UTF-8",
+            html,
+        ))
+        .await;
+        let mut args = json!({"url":url});
+        if let Some(format) = format {
+            args["format"] = json!(format);
+        }
+        let out = WebfetchTool::new().execute(args, &ctx).await.unwrap();
+        let headers = headers.await.unwrap().to_ascii_lowercase();
+        assert!(
+            headers
+                .lines()
+                .any(|line| line.starts_with(&format!("accept: {preferred};q=1.0,"))),
+            "{headers}"
+        );
+        assert_eq!(out.metadata["format"], format.unwrap_or("markdown"));
+        assert_eq!(out.metadata["bytes"], html.len());
+        if format == Some("html") {
+            assert_eq!(out.content, html);
+            continue;
+        }
+        assert!(!out.content.contains("hidden"), "{}", out.content);
+        assert!(out.content.contains("東京"));
+        assert!(out.content.contains("🚀"));
+        assert!(out.content.contains("After"));
+        if format == Some("text") {
+            assert_eq!(out.content, "Résumé & 東京\nCode link 🚀\nAfter\nbreak");
+        } else {
+            assert!(out.content.contains("# Résumé"));
+            assert!(out.content.contains("[link](/link)"));
+            assert!(out.content.contains("**de**"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn webfetch_sniffs_missing_type_handles_xhtml_and_preserves_other_text() {
+    let (_temp, ctx) = temp_context(Permissions::allowing());
+    let html = "<html><body><p>Café &amp; 茶</p></body></html>";
+    for mime in [
+        "",
+        "application/xhtml+xml; charset=utf-8",
+        "text/plain; note=html",
+        "application/vnd.test+json",
+        "application/xml",
+        "image/svg+xml",
+        "text/markdown",
+        "application/javascript",
+    ] {
+        let url = spawn_server(ServerConfig::new("200 OK", mime, html)).await;
+        let out = WebfetchTool::new()
+            .execute(json!({"url":url, "format":"text"}), &ctx)
+            .await
+            .unwrap();
+        let expected = if mime.is_empty() || mime.starts_with("application/xhtml") {
+            "Café & 茶"
+        } else {
+            html
+        };
+        assert_eq!(out.content, expected, "{mime}");
+    }
+}
+
+#[tokio::test]
+async fn webfetch_rejects_binary_types_and_payloads_without_exposing_secrets() {
+    let (_temp, ctx) = temp_context(Permissions::allowing());
+    for (mime, bytes, reason) in [
+        ("image/png", b"".as_slice(), "content type"),
+        ("application/pdf", b"", "content type"),
+        (
+            "application/octet-stream; token=private-token",
+            b"",
+            "content type",
+        ),
+        ("audio/mpeg", b"", "content type"),
+        ("video/mp4", b"", "content type"),
+        ("text/plain", b"before\0after", "binary"),
+        ("text/html", b"\xff\xfe", "binary"),
+        ("application/json", b"\x1b[31m", "binary"),
+        ("", b"%PDF-1.4", "binary"),
+    ] {
+        let mut body = bytes.to_vec();
+        body.extend_from_slice(b"private-contents");
+        let url = spawn_server(ServerConfig::new("200 OK", mime, body)).await;
+        let error = WebfetchTool::new()
+            .execute(
+                json!({"url":format!("{url}private-path?token=private-token"), "format":"html"}),
+                &ctx,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(reason) && !error.contains("private-"),
+            "{error}"
+        );
+    }
+    for status in ["404 Not Found", "302 Found"] {
+        let url = spawn_server(ServerConfig::new(status, "text/plain", "private-contents")).await;
+        let error = WebfetchTool::new()
+            .execute(
+                json!({"url":format!("{url}private-path?token=private-token")}),
+                &ctx,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("private-"), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn webfetch_formats_preserve_body_limit_and_unicode_output_cap() {
+    let (_temp, ctx) = temp_context(Permissions::allowing());
+    for format in ["html", "text"] {
+        let html = format!("<p>{}</p>", "東京🦀".repeat(5_000));
+        let url = spawn_server(ServerConfig::new("200 OK", "text/html", html)).await;
+        let out = WebfetchTool::new()
+            .execute(json!({"url":url,"format":format}), &ctx)
+            .await
+            .unwrap();
+        assert!(out.truncated);
+        assert!(out.content.len() <= MAX_TOOL_OUTPUT_BYTES);
+        assert!(out.content.ends_with("... [response truncated to 32 KiB]"));
+        assert_eq!(out.content.starts_with("<p>"), format == "html");
+    }
+    let url = spawn_server(ServerConfig::new(
+        "200 OK",
+        "text/html",
+        vec![b'x'; 5 * 1024 * 1024 + 1],
+    ))
+    .await;
+    let error = WebfetchTool::new()
+        .execute(json!({"url":url,"format":"html"}), &ctx)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("5 MB"));
+}
+
+#[tokio::test]
+async fn webfetch_invalid_formats_never_request_permission() {
+    let permissions = Permissions::denying();
+    let (_temp, ctx) = temp_context(permissions.clone());
+    let tool = WebfetchTool::new();
+    let schema = tool.definition().parameters;
+    assert_eq!(
+        schema["properties"]["format"]["enum"],
+        json!(["text", "markdown", "html"])
+    );
+    assert_eq!(schema["properties"]["format"]["default"], "markdown");
+    for format in [json!("pdf"), json!(""), json!(null), json!(1)] {
+        let err = tool
+            .execute(json!({"url":"https://example.com","format":format}), &ctx)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::InvalidArguments(_)));
+    }
+    assert!(permissions.requests().is_empty());
+}
+
+#[tokio::test]
+async fn webfetch_deep_markup_falls_back_to_text_and_decoded_control_bytes_are_rejected() {
+    let (_temp, ctx) = temp_context(Permissions::allowing());
+    let html = format!(
+        "{}<p>Visible λ</p><script>hidden</script>{}",
+        "<div>".repeat(512),
+        "</div>".repeat(512)
+    );
+    let url = spawn_server(ServerConfig::new("200 OK", "text/html", html)).await;
+    let out = WebfetchTool::new()
+        .execute(json!({"url":url}), &ctx)
+        .await
+        .unwrap();
+    assert!(out.content.contains("plain text"));
+    assert!(out.content.ends_with("Visible λ"));
+    assert!(!out.content.contains("hidden"));
+    let url = spawn_server(ServerConfig::new(
+        "200 OK",
+        "text/html",
+        "<p>&#27;[31mprivate</p>",
+    ))
+    .await;
+    let err = WebfetchTool::new()
+        .execute(json!({"url":url,"format":"text"}), &ctx)
+        .await
+        .unwrap_err();
+    assert!(!err.to_string().contains("private"));
+    assert!(err.to_string().contains("binary"));
 }

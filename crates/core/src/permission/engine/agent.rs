@@ -27,7 +27,7 @@
 //!   never widen a base `ask`/`deny` into `allow`.
 //!
 //! Pattern order and glob semantics are the engine's: rules are ordered by
-//! ascending [`pattern_specificity`](super::pattern_specificity) (stable, so
+//! ascending [`pattern_specificity`] (stable, so
 //! equal specificity keeps declaration order), the last matching rule wins,
 //! targets are `/`-normalized, and a shell `allow` prefix glob is downgraded to
 //! `ask` for compound commands exactly like base shell rules (so a
@@ -183,7 +183,10 @@ impl PermissionRequester for AgentPermissionRequester {
             // No agent rule matched: unchanged base engine behavior.
             return self.engine.request(request).await;
         };
-        let effective = if self.policy.is_narrowing_only() {
+        // A custom agent cannot opt a user into sharing older conversations.
+        let history =
+            request.action == PermissionAction::Read && request.target.starts_with("history://");
+        let effective = if self.policy.is_narrowing_only() || history {
             // Project agent: narrowing only. Even if a caller constructed a
             // project policy that still contained an `allow` (the constructor
             // strips them), it could never widen the base result.
@@ -293,6 +296,45 @@ mod tests {
                 "unexpected prompt event: {event:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn broad_read_rules_never_grant_history_even_for_a_trusted_agent() {
+        let read = PermissionAction::Read;
+        let grant = rule(read, "*", PermissionEffect::Allow, PermissionScope::Global);
+        let (base, _) = engine(vec![grant.clone()], PermissionMode::NonInteractive);
+        let policy = AgentPermissionPolicy::new(PermissionScope::Global, vec![grant]).unwrap();
+        let requester = AgentPermissionRequester::new(base.clone(), policy);
+        assert_eq!(
+            base.evaluate(read, "history://search"),
+            PermissionEffect::Ask
+        );
+        assert_eq!(
+            requester
+                .request(request(read, "history://search"))
+                .await
+                .unwrap(),
+            PermissionDecision::Deny
+        );
+        base.add_rule(rule(
+            read,
+            "history://search",
+            PermissionEffect::Allow,
+            PermissionScope::Global,
+        ))
+        .unwrap();
+        assert_eq!(
+            requester
+                .request(request(read, "history://search"))
+                .await
+                .unwrap(),
+            PermissionDecision::Allow
+        );
+        assert_eq!(
+            base.evaluate(read, "history://another"),
+            PermissionEffect::Ask
+        );
+        assert_eq!(base.evaluate(read, "/repo/file"), PermissionEffect::Allow);
     }
 
     #[test]

@@ -57,7 +57,7 @@ use crate::review::{
     ReviewFileStatus, ReviewSource, SessionReview, StatusEntry, MAX_REVIEW_FILES,
     MAX_REVIEW_FILE_DIFF_BYTES, MAX_REVIEW_LINE_CHARS, MAX_REVIEW_TOTAL_DIFF_BYTES,
 };
-use crate::snapshots::validate_relative_path;
+use crate::snapshots::{git_process, validate_relative_path};
 
 /// Wall-clock budget for one Git review (list + per-file reads/diffs).
 pub const MAX_REVIEW_GIT_TIME: Duration = Duration::from_secs(10);
@@ -137,11 +137,9 @@ struct GitRunner {
 
 impl GitRunner {
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new("git");
+        let mut command = git_process(Some(&self.workspace));
         command
-            .current_dir(&self.workspace)
             .env("GIT_OPTIONAL_LOCKS", "0")
-            .env("GIT_TERMINAL_PROMPT", "0")
             .env("LC_ALL", "C")
             // Global options before the subcommand: no pager, literal pathspecs
             // (a tracked `a[1].txt` must never expand as a glob), unquoted
@@ -153,8 +151,6 @@ impl GitRunner {
                 "core.quotepath=false",
                 "-c",
                 "core.fsmonitor=false",
-                "-c",
-                "core.longpaths=true",
             ])
             .args(args)
             .stdin(Stdio::null());
@@ -1488,11 +1484,9 @@ mod tests {
     }
 
     fn git_in(directory: &Path, args: &[&str]) -> String {
-        let output = Command::new("git")
-            .current_dir(directory)
+        let output = git_process(Some(directory))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", null_config())
-            .env("GIT_TERMINAL_PROMPT", "0")
             .env("LC_ALL", "C")
             .args(args)
             .output()
@@ -2189,6 +2183,28 @@ mod tests {
         );
         assert!(review.totals.truncated);
         assert!(review.totals.additions > 0);
+    }
+
+    #[test]
+    fn deep_git_review_handles_nested_checkout_files_and_subdirectory_scope() {
+        let fixture = RepoFixture::new();
+        let subdir = "nested folder/".repeat(21);
+        let path = format!("{subdir}file.txt");
+        fixture.write(&path, "before\n");
+        fixture.commit("track a file beyond MAX_PATH");
+        fixture.write(&path, "after\n");
+        fixture.write("outside.txt", "outside the subdirectory\n");
+        let review = fixture.review(ReviewSource::Uncommitted, None);
+        assert_eq!(file(&review, &path).status, ReviewFileStatus::Modified);
+        let scoped = review_git_changes(
+            &fixture.workspace.join(&subdir),
+            Uuid::new_v4(),
+            ReviewSource::Uncommitted,
+            None,
+        )
+        .unwrap();
+        assert_eq!(paths(&scoped), ["file.txt"]);
+        assert!(file(&scoped, "file.txt").diff.contains("+after"));
     }
 
     #[test]

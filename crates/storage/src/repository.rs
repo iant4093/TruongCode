@@ -39,6 +39,10 @@ use uuid::Uuid;
 
 use crate::migrations::{LATEST_SCHEMA_VERSION, MIGRATIONS};
 
+// Read-modify-write transactions reserve the writer slot before their
+// first SELECT. A deferred transaction upgrading a stale WAL snapshot
+// can otherwise fail immediately despite the busy timeout when two
+// concurrent chats persist a step through separate runtime connections.
 /// Busy timeout configured on every repository connection so competing
 /// connections (for example the snapshot manager's) wait for locks instead of
 /// failing immediately.
@@ -171,6 +175,10 @@ impl SqliteRepository {
         // frozen migration files stay untouched; `from_connection` runs on
         // every open (including in-memory test databases).
         crate::session_agents::ensure_table(&connection)?;
+        crate::archive::ensure_table(&connection)?;
+        crate::output_cache::ensure_table(&connection)?;
+        crate::child_threads::ensure_table(&connection)?;
+        crate::working_directory::ensure_table(&mut connection)?;
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
         })
@@ -306,7 +314,8 @@ impl SqliteRepository {
             updated_at: now,
         };
         let mut connection = self.lock()?;
-        let transaction = connection.transaction()?;
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if let Some(parent_id) = record.parent_id {
             ensure_session_exists(&transaction, parent_id)?;
         }
@@ -327,6 +336,32 @@ impl SqliteRepository {
         )?;
         transaction.commit()?;
         Ok(record)
+    }
+
+    /// Read only the version tags from successful reads and cd calls since the
+    /// last summary. This also handles session restart and transcript rewind.
+    pub fn read_guidance_headers(
+        &self,
+        session: Uuid,
+        prefix: &str,
+    ) -> Result<Vec<String>, StorageError> {
+        let connection = self.lock()?;
+        let mut stmt = connection.prepare(
+            "SELECT substr(json_extract(p.payload_json, '$.output'),1,1024)
+             FROM messages m JOIN message_parts p ON p.message_id=m.id
+             WHERE m.session_id=?1 AND m.role='tool' AND p.kind='tool_result'
+             AND m.seq > COALESCE((SELECT max(c.seq) FROM messages c JOIN message_parts cp ON cp.message_id=c.id
+                 WHERE c.session_id=?1 AND cp.kind='compaction'),-1)
+             AND instr(p.payload_json,?2)>0 AND json_extract(p.payload_json,'$.name') IN ('read','cd')
+             AND json_extract(p.payload_json,'$.is_error')=0 ORDER BY m.seq DESC LIMIT 256")?;
+        let rows = stmt.query_map(params![session.to_string(), prefix], |row| {
+            row.get::<_, String>(0)
+        })?;
+        Ok(rows
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .filter_map(|value| value.lines().next().map(str::to_owned))
+            .collect())
     }
 
     /// Fetch a session by id, or `Ok(None)` when it does not exist.
@@ -452,7 +487,8 @@ impl SqliteRepository {
             return Err(StorageError::InvalidWorkspacePath);
         }
         let mut connection = self.lock()?;
-        let transaction = connection.transaction()?;
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let existing =
             select_session(&transaction, id)?.ok_or(StorageError::SessionNotFound(id))?;
         let previous_workspace_path = existing.workspace_path.clone();
@@ -578,6 +614,48 @@ impl SqliteRepository {
         Ok(deleted > 0)
     }
 
+    /// Delete a top-level conversation only if its entire subtree belongs to
+    /// the given normalized workspace. Returns the number of sessions deleted,
+    /// or `None` for missing, child or out-of-scope sessions.
+    pub fn delete_workspace_session_tree(
+        &self,
+        id: Uuid,
+        workspace: &str,
+    ) -> Result<Option<i64>, StorageError> {
+        if workspace.trim().is_empty() {
+            return Err(StorageError::InvalidWorkspacePath);
+        }
+        // Reserve the writer before checking scope. Another client must not
+        // move a descendant or add a child between validation and the cascade.
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let id = id.to_string();
+        let (total, local): (i64, i64) = tx.query_row(
+            "WITH RECURSIVE tree(id, workspace_path) AS (
+                SELECT id, workspace_path FROM sessions
+                WHERE id = ?1 AND parent_id IS NULL AND workspace_path = ?2
+                UNION
+                SELECT s.id, s.workspace_path FROM sessions s
+                JOIN tree t ON s.parent_id = t.id
+             )
+             SELECT COUNT(*), COUNT(*) FILTER (WHERE workspace_path = ?2) FROM tree",
+            params![id, workspace],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if total == 0 || local != total {
+            return Ok(None);
+        }
+        let deleted = tx.execute(
+            "DELETE FROM sessions WHERE id = ?1 AND parent_id IS NULL AND workspace_path = ?2",
+            params![id, workspace],
+        )?;
+        if deleted != 1 {
+            return Ok(None);
+        }
+        tx.commit()?;
+        Ok(Some(total))
+    }
+
     fn update_session_fields(
         &self,
         id: Uuid,
@@ -586,7 +664,8 @@ impl SqliteRepository {
         model_id: Option<String>,
     ) -> Result<SessionRecord, StorageError> {
         let mut connection = self.lock()?;
-        let transaction = connection.transaction()?;
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let existing =
             select_session(&transaction, id)?.ok_or(StorageError::SessionNotFound(id))?;
         let SessionRecord {
@@ -641,7 +720,8 @@ impl SqliteRepository {
     /// already stored (use [`SqliteRepository::save_message`] to rewrite it).
     pub fn append_message(&self, message: &Message) -> Result<i64, StorageError> {
         let mut connection = self.lock()?;
-        let transaction = connection.transaction()?;
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let seq = append_message_row(&transaction, message)?;
         transaction.commit()?;
         Ok(seq)
@@ -660,7 +740,8 @@ impl SqliteRepository {
     /// stored in a different session.
     pub fn save_message(&self, message: &Message) -> Result<i64, StorageError> {
         let mut connection = self.lock()?;
-        let transaction = connection.transaction()?;
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         ensure_session_exists(&transaction, message.session_id)?;
         let existing = transaction
             .query_row(
@@ -1034,7 +1115,8 @@ impl SqliteRepository {
     /// on it). Duplicate snapshot ids surface as [`StorageError::Sqlite`].
     pub fn insert_snapshot(&self, snapshot: &SnapshotRecord) -> Result<(), StorageError> {
         let mut connection = self.lock()?;
-        let transaction = connection.transaction()?;
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         ensure_session_exists(&transaction, snapshot.session_id)?;
         let files_json = serde_json::to_string(&snapshot.files)?;
         transaction.execute(
@@ -1298,7 +1380,7 @@ pub(crate) fn ensure_session_exists(
 // Row decoding
 // ---------------------------------------------------------------------------
 
-fn parse_uuid(column: &'static str, raw: &str) -> Result<Uuid, StorageError> {
+pub(crate) fn parse_uuid(column: &'static str, raw: &str) -> Result<Uuid, StorageError> {
     Uuid::parse_str(raw).map_err(|_| StorageError::InvalidData {
         column,
         value: raw.to_owned(),

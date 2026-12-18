@@ -1,61 +1,61 @@
-//! LLM-bound tool-output spillover for the agent runtime.
-//!
-//! This is a local re-implementation of the T1.B2 truncation contract
-//! (`opencode-tools::truncate`): `opencode-core` cannot depend on the tools
-//! crate, so the same behavior is reproduced here. Output that fits inside
-//! both caps — **200 lines or 32 KiB** (whichever is exceeded first) — is
-//! returned untouched. Larger output is rendered as a head, a truncation
-//! marker and a tail that strictly respect both caps, and the complete original
-//! is written to `${TMPDIR}/opencode-rs/outputs/<sanitized call_id>.txt` (or to
-//! an override directory supplied through
-//! [`super::AgentRunnerConfig::tool_output_dir`]). The marker includes the
-//! absolute, `/`-normalized path of that file so the model can read it back.
-//!
-//! Nothing is written to disk unless the output actually exceeds a cap.
+//! Bounded previews and exclusive, private spill files shared by the
+//! runner and the built-in tools. Runtime tools can also use an opaque
+//! session reference in a preview instead of writing a temporary file.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::path_util::normalize_path;
-
-/// Maximum number of lines kept in LLM-bound tool output. Lines are counted
-/// the same way [`str::lines`] counts them (a trailing newline does not add an
-/// extra line).
-pub const MAX_TOOL_OUTPUT_LINES: usize = 200;
-
-/// Maximum number of UTF-8 bytes kept in LLM-bound tool output.
-pub const MAX_TOOL_OUTPUT_BYTES: usize = 32 * 1024;
+use crate::normalize_path;
+use std::io::Write;
 
 /// Default directory for complete tool outputs: `${TMPDIR}/opencode-rs/outputs`.
 pub fn default_tool_output_dir() -> PathBuf {
     std::env::temp_dir().join("opencode-rs").join("outputs")
 }
 
+/// Maximum number of lines kept in LLM-bound tool output. A line is counted
+/// the same way [`str::lines`] counts it (a trailing newline does not add an
+/// extra line).
+pub const MAX_TOOL_OUTPUT_LINES: usize = 200;
+
+/// Maximum number of UTF-8 bytes kept in LLM-bound tool output.
+pub const MAX_TOOL_OUTPUT_BYTES: usize = 32 * 1024;
+
 /// Result of applying spillover truncation to one tool output.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TruncatedOutput {
+pub struct TruncatedOutput {
     /// LLM-bound content: the original output when it fits, otherwise a
     /// head + truncation marker + tail rendering that respects both caps.
-    pub(crate) content: String,
+    pub content: String,
     /// Whether the output exceeded the line or byte cap.
-    pub(crate) truncated: bool,
+    pub truncated: bool,
     /// Where the complete output was written, when truncation happened.
-    pub(crate) full_output_path: Option<PathBuf>,
+    pub full_output_path: Option<PathBuf>,
 }
 
-/// Apply spillover truncation, writing the complete output under `output_dir`
-/// when — and only when — truncation happens.
+/// Apply spillover truncation with the default system output directory
+/// (`${TMPDIR}/opencode-rs/outputs/`).
+///
+/// The full output is written only when truncation happens, and the returned
+/// `content` includes the saved path so the model can read it back.
+pub fn truncate_tool_output(output: &str, call_id: &str) -> io::Result<TruncatedOutput> {
+    let output_dir = default_tool_output_dir();
+    truncate_tool_output_to(output, call_id, output_dir)
+}
+
+/// Testable form of [`truncate_tool_output`] that writes spillover files under
+/// `output_dir` instead of the system temp directory.
 ///
 /// `call_id` is sanitized to a safe file name: only ASCII alphanumerics, `-`
 /// and `_` are kept; every other character becomes `_`. An empty sanitized id
-/// becomes `output`, so two empty ids collide on `output.txt` (call ids are
-/// expected to be unique per tool call).
-pub(crate) fn truncate_tool_output_to(
+/// becomes `output`.
+pub fn truncate_tool_output_to(
     output: &str,
     call_id: &str,
-    output_dir: &Path,
+    output_dir: impl AsRef<Path>,
 ) -> io::Result<TruncatedOutput> {
+    let output_dir = output_dir.as_ref();
     let total_lines = output.lines().count();
     let total_bytes = output.len();
 
@@ -68,9 +68,7 @@ pub(crate) fn truncate_tool_output_to(
     }
 
     let sanitized = sanitize_call_id(call_id);
-    let full_path = output_dir.join(format!("{sanitized}.txt"));
-    fs::create_dir_all(output_dir)?;
-    fs::write(&full_path, output)?;
+    let full_path = save_output(output_dir, &sanitized, output)?;
 
     let saved_path = normalize_path(&full_path);
     let marker = format!(
@@ -78,6 +76,61 @@ pub(crate) fn truncate_tool_output_to(
          full output saved to {saved_path}] ..."
     );
 
+    let content = preview(output, &marker);
+    Ok(TruncatedOutput {
+        content,
+        truncated: true,
+        full_output_path: Some(full_path),
+    })
+}
+
+// Never truncate an existing result, even when provider IDs repeat or
+// sanitize to the same filename. A pre-existing symlink is a collision too.
+fn save_output(dir: &Path, name: &str, output: &str) -> io::Result<PathBuf> {
+    let redirected = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing a symlink in the tool output directory",
+        )
+    };
+    // The system temporary directory itself can be an OS-managed alias (macOS).
+    // Verify the two application-owned components before creating children.
+    if dir == default_tool_output_dir() && dir.parent().is_some_and(Path::is_symlink) {
+        return Err(redirected());
+    }
+    fs::create_dir_all(dir)?;
+    if dir.is_symlink() {
+        return Err(redirected());
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut path = dir.join(format!("{name}.txt"));
+    let mut file = match options.open(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            path = dir.join(format!("{name}-{}.txt", uuid::Uuid::new_v4()));
+            options.open(&path)?
+        }
+        Err(e) => return Err(e),
+    };
+    if let Err(error) = file.write_all(output.as_bytes()) {
+        drop(file);
+        let _ = fs::remove_file(&path);
+        return Err(error);
+    }
+    Ok(path)
+}
+
+/// Present the head and tail of a long, redacted result around a short
+/// single-line marker. The marker can point at an opaque session handle.
+pub fn preview(output: &str, marker: &str) -> String {
+    let marker = &marker[..floor_char_boundary(marker, marker.len().min(1024))];
+    let marker = marker.replace(['\n', '\r'], " ");
     // The marker occupies one line and `marker.len()` bytes. Two newlines join
     // head, marker and tail. Both caps are strict.
     let available_lines = MAX_TOOL_OUTPUT_LINES.saturating_sub(1);
@@ -87,14 +140,14 @@ pub(crate) fn truncate_tool_output_to(
     let head_bytes = available_bytes / 2;
     let tail_bytes = available_bytes - head_bytes;
 
-    let lines: Vec<&str> = output.lines().collect();
+    let total_lines = output.lines().count();
 
     // Head: as many leading whole lines as fit in `head_bytes` (and the line
     // cap). If even the first line is too large, keep a char-boundary prefix.
     let mut head = String::new();
     let mut head_line_count = 0usize;
     let mut head_whole_lines = 0usize;
-    for line in lines.iter().take(head_line_cap) {
+    for line in output.lines().take(head_line_cap) {
         let separator = usize::from(head_line_count > 0);
         if head.len() + separator + line.len() > head_bytes {
             break;
@@ -107,7 +160,7 @@ pub(crate) fn truncate_tool_output_to(
         head_whole_lines += 1;
     }
     if head_line_count == 0 && head_bytes > 0 {
-        if let Some(first) = lines.first() {
+        if let Some(first) = output.lines().next() {
             let end = floor_char_boundary(first, head_bytes);
             if end > 0 {
                 head.push_str(&first[..end]);
@@ -120,12 +173,12 @@ pub(crate) fn truncate_tool_output_to(
     // line is too large, keep a char-boundary suffix.
     let mut tail_reversed: Vec<&str> = Vec::new();
     let mut tail_used = 0usize;
-    for index in (0..lines.len()).rev().take(tail_line_cap) {
-        if index < head_whole_lines {
-            break;
-        }
+    for line in output
+        .lines()
+        .rev()
+        .take(tail_line_cap.min(total_lines.saturating_sub(head_whole_lines)))
+    {
         let separator = usize::from(!tail_reversed.is_empty());
-        let line = lines[index];
         if tail_used + separator + line.len() > tail_bytes {
             break;
         }
@@ -135,9 +188,9 @@ pub(crate) fn truncate_tool_output_to(
     tail_reversed.reverse();
     let mut tail = tail_reversed.join("\n");
     if tail.is_empty() && tail_bytes > 0 {
-        if let Some(last) = lines.last() {
+        if let Some(last) = output.lines().next_back() {
             if last.len() <= tail_bytes {
-                tail = (*last).to_owned();
+                tail = last.to_owned();
             } else {
                 let start = ceil_char_boundary(last, last.len() - tail_bytes);
                 tail = last[start..].to_owned();
@@ -158,17 +211,14 @@ pub(crate) fn truncate_tool_output_to(
     debug_assert!(content.len() <= MAX_TOOL_OUTPUT_BYTES);
     debug_assert!(content.lines().count() <= MAX_TOOL_OUTPUT_LINES);
 
-    Ok(TruncatedOutput {
-        content,
-        truncated: true,
-        full_output_path: Some(full_path),
-    })
+    content
 }
 
 /// Reduce a tool-call id to characters that are always safe in a file name.
 fn sanitize_call_id(call_id: &str) -> String {
     let sanitized: String = call_id
         .chars()
+        .take(120)
         .map(|character| {
             if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
                 character
@@ -290,5 +340,76 @@ mod tests {
         assert!(result.content.ends_with('é'));
         let path = dir.path().join("output.txt");
         assert!(path.exists(), "empty call id maps to output.txt");
+    }
+
+    #[test]
+    fn spill_preserves_collisions_and_bounds_untrusted_call_ids() {
+        let dir = TempDir::new();
+        let original = "a".repeat(MAX_TOOL_OUTPUT_BYTES + 1);
+        let other = "b".repeat(MAX_TOOL_OUTPUT_BYTES + 1);
+        let first = truncate_tool_output_to(&original, "a/b", dir.path())
+            .unwrap()
+            .full_output_path
+            .unwrap();
+        let second = truncate_tool_output_to(&other, "a?b", dir.path())
+            .unwrap()
+            .full_output_path
+            .unwrap();
+        assert_ne!(first, second);
+        assert_eq!(fs::read_to_string(first).unwrap(), original);
+        assert_eq!(fs::read_to_string(second).unwrap(), other);
+        let bounded = truncate_tool_output_to(&other, &"x".repeat(10000), dir.path()).unwrap();
+        assert!(bounded.content.len() <= MAX_TOOL_OUTPUT_BYTES);
+        assert!(bounded.full_output_path.unwrap().file_name().unwrap().len() < 255);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spill_rejects_redirected_directory_and_never_follows_a_file_link() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = TempDir::new();
+        let output = "secret".repeat(8000);
+        let protected = dir.path().join("protected");
+        fs::write(&protected, "keep").unwrap();
+        symlink(&protected, dir.path().join("link.txt")).unwrap();
+        let result = truncate_tool_output_to(&output, "link", dir.path()).unwrap();
+        let saved = result.full_output_path.unwrap();
+        assert_eq!(
+            fs::metadata(&saved).unwrap().permissions().mode() & 0o077,
+            0
+        );
+        assert_eq!(fs::read_to_string(saved).unwrap(), output);
+        assert_eq!(fs::read_to_string(protected).unwrap(), "keep");
+        let other = TempDir::new();
+        let redirected = dir.path().join("redirected");
+        symlink(other.path(), &redirected).unwrap();
+        assert!(truncate_tool_output_to(&output, "bad", &redirected).is_err());
+        assert_eq!(fs::read_dir(other.path()).unwrap().count(), 0);
+    }
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_call_id_keeps_only_safe_characters() {
+        assert_eq!(sanitize_call_id("call-1_valid"), "call-1_valid");
+        assert_eq!(sanitize_call_id("../../etc/passwd"), "______etc_passwd");
+        assert_eq!(sanitize_call_id(""), "output");
+    }
+
+    #[test]
+    fn char_boundary_helpers_round_to_valid_boundaries() {
+        let text = "aébc";
+        assert_eq!(floor_char_boundary(text, 0), 0);
+        assert_eq!(floor_char_boundary(text, 1), 1);
+        assert_eq!(floor_char_boundary(text, 2), 1);
+        assert_eq!(floor_char_boundary(text, 3), 3);
+        assert_eq!(floor_char_boundary(text, 99), text.len());
+        assert_eq!(ceil_char_boundary(text, 0), 0);
+        assert_eq!(ceil_char_boundary(text, 1), 1);
+        assert_eq!(ceil_char_boundary(text, 2), 3);
+        assert_eq!(ceil_char_boundary(text, 99), text.len());
     }
 }

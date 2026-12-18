@@ -278,6 +278,7 @@ describe('custom command list helpers (T79)', () => {
 
     expect(customCommandTemplateUsesArguments('Explain $ARGUMENTS')).toBe(true);
     expect(customCommandTemplateUsesArguments('Compare $1 with $2')).toBe(true);
+    expect(customCommandTemplateUsesArguments('$0 / $01')).toBe(false);
     expect(customCommandTemplateUsesArguments('Plain template')).toBe(false);
     expect(customCommandTemplateUsesArguments('$ARGUMENTS_SUFFIX')).toBe(true);
 
@@ -300,8 +301,11 @@ describe('custom command template expansion (T79)', () => {
   });
 
   it('substitutes positional $1..$N with quoted arguments kept whole and missing ones empty', () => {
-    expect(expandCustomCommandTemplate('Compare $1 with $2', 'alpha "two words" extra')).toBe(
+    expect(expandCustomCommandTemplate('Compare $1 with $2', 'alpha "two words"')).toBe(
       'Compare alpha with two words',
+    );
+    expect(expandCustomCommandTemplate('Compare $1 with $2', 'alpha "two words" extra')).toBe(
+      'Compare alpha with two words extra',
     );
     expect(expandCustomCommandTemplate('First: $1 / missing: $2 / again: $1', 'only')).toBe(
       'First: only / missing:  / again: only',
@@ -310,6 +314,28 @@ describe('custom command template expansion (T79)', () => {
     expect(expandCustomCommandTemplate("Quotes: $1 | $2", `'single quoted' "double quoted"`)).toBe(
       'Quotes: single quoted | double quoted',
     );
+  });
+
+  it('collects the tail at the highest numbered placeholder wherever it occurs', () => {
+    expect(expandCustomCommandTemplate('$1 | $2', '\ufeffone\ufefftwo\u0085three\u00a0four')).toBe(
+      'one | two\u0085three four',
+    );
+    expect(expandCustomCommandTemplate('$3 | $1 | $3', `one two "three  words"\n\t'four five' six`)).toBe(
+      'three  words four five six | one | three  words four five six',
+    );
+    expect(expandCustomCommandTemplate('$10 / $2', '1 2 3 4 5 6 7 8 9 10 11')).toBe('10 11 / 2');
+    expect(expandCustomCommandTemplate('$1 / $ARGUMENTS', "  'one two'  [Image 1]  $2  ")).toBe(
+      "one two [Image 1] $2 / 'one two'  [Image 1]  $2",
+    );
+    expect(expandCustomCommandTemplate('$1', 'literal !`echo hi` $ARGUMENTS')).toBe(
+      'literal !`echo hi` $ARGUMENTS',
+    );
+  });
+
+  it('leaves zero-prefixed positions literal and skips missing or oversized positions', () => {
+    expect(expandCustomCommandTemplate('$0 / $01', 'one two')).toBe('$0 / $01\n\none two');
+    expect(expandCustomCommandTemplate('$0 / $01 / $1', 'one two')).toBe('$0 / $01 / one two');
+    expect(expandCustomCommandTemplate('$1[$999999999999999999999999]', 'one two')).toBe('one[]');
   });
 
   it('appends arguments after a blank line when the template has no placeholder', () => {

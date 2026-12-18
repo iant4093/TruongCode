@@ -2046,3 +2046,142 @@ oauth = "yes"
     assert!(message.contains("oauth"), "message: {message}");
     assert!(message.contains("boolean or a table"), "message: {message}");
 }
+
+#[cfg(unix)]
+#[test]
+fn project_startup_rejects_escaped_and_broken_files_before_parsing() {
+    use std::os::unix::fs::symlink;
+    let fixture = Fixture::new();
+    let p = &fixture.paths;
+    let outside = fixture.dir.path().join("private");
+    write_file(&outside, "untrusted-outside-content");
+    for path in [
+        p.project_config.clone(),
+        p.workspace_root.join("AGENTS.md"),
+        p.project_system_prompt.clone(),
+        p.project_commands_dir.join("unsafe.md"),
+        p.project_skills_dir.join("unsafe/SKILL.md"),
+    ] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        symlink(&outside, &path).unwrap();
+        let err = fixture.load_result().unwrap_err();
+        assert!(
+            matches!(&err, ConfigError::Read {path: bad,..} if *bad == path),
+            "{err}"
+        );
+        assert!(!err.to_string().contains("untrusted-outside-content"));
+        fs::remove_file(path).unwrap();
+    }
+    symlink(fixture.dir.path().join("missing"), &p.project_config).unwrap();
+    assert!(
+        load_config(p).is_err(),
+        "a dangling link must not drop project restrictions"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn project_discovery_and_nested_instructions_guard_parent_directories() {
+    use opencode_integrations::config::{
+        load_commands, load_custom_agent_manager, load_custom_agents, load_custom_commands,
+        load_custom_skill_manager, load_instructions_for, load_skills, load_system_prompt,
+    };
+    use std::os::unix::fs::symlink;
+    let fixture = Fixture::new();
+    let p = &fixture.paths;
+    let outside = fixture.dir.path().join("outside");
+    for path in [
+        "AGENTS.md",
+        "system_prompt.md",
+        "commands/report.md",
+        "agents/worker.md",
+        "skills/unsafe/SKILL.md",
+    ] {
+        write_file(&outside.join(path), "must stay outside");
+    }
+    symlink(&outside, &p.project_opencode_dir).unwrap();
+    assert!(load_system_prompt(p).is_err());
+    assert!(load_commands(p).is_err());
+    assert!(load_skills(p).is_err());
+    assert!(load_custom_agents(p).is_err());
+    assert!(load_custom_agent_manager(p).is_err());
+    assert!(load_custom_commands(p).is_err());
+    assert!(load_custom_skill_manager(p).is_err());
+
+    let linked = p.workspace_root.join("linked");
+    symlink(&outside, &linked).unwrap();
+    assert!(load_instructions_for(p, &linked).is_err());
+    fs::remove_file(&p.project_opencode_dir).unwrap();
+    fs::create_dir_all(&p.project_skills_dir).unwrap();
+    symlink(
+        outside.join("skills/unsafe"),
+        p.project_skills_dir.join("external"),
+    )
+    .unwrap();
+    assert!(load_skills(p).is_err());
+    symlink(outside.join("commands"), &p.project_commands_dir).unwrap();
+    assert!(load_commands(p).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn project_confined_links_and_trusted_global_files_remain_available() {
+    use std::os::unix::fs::symlink;
+    let fixture = Fixture::new();
+    let p = &fixture.paths;
+    write_file(&p.workspace_root.join("local.md"), "local instructions");
+    symlink("local.md", p.workspace_root.join("AGENTS.md")).unwrap();
+    write_file(
+        &p.workspace_root.join("rules.toml"),
+        "[permissions]\nread = \"deny\"\n",
+    );
+    symlink("rules.toml", &p.project_config).unwrap();
+    write_file(
+        &p.workspace_root.join("local/system_prompt.md"),
+        "custom prompt",
+    );
+    symlink("local", &p.project_opencode_dir).unwrap();
+    let global = fixture.dir.path().join("trusted.md");
+    write_file(&global, "trusted instructions");
+    fs::create_dir_all(&p.global_config_dir).unwrap();
+    symlink(&global, &p.global_instructions).unwrap();
+    let loaded = fixture.load();
+    assert!(loaded.instructions.text.contains("local instructions"));
+    assert!(loaded.instructions.text.contains("trusted instructions"));
+    assert_eq!(loaded.system_prompt.content, "custom prompt");
+    assert!(loaded
+        .config
+        .permission_rules()
+        .iter()
+        .any(|rule| rule.scope == PermissionScope::Project
+            && rule.action == PermissionAction::Read
+            && rule.effect == PermissionEffect::Deny));
+}
+
+#[test]
+fn project_startup_bounds_text_reads_and_rejects_non_regular_files() {
+    let fixture = Fixture::new();
+    let p = &fixture.paths;
+    for path in [
+        p.project_config.clone(),
+        p.workspace_root.join("AGENTS.md"),
+        p.project_system_prompt.clone(),
+        p.project_commands_dir.join("large.md"),
+        p.project_skills_dir.join("large/SKILL.md"),
+    ] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::File::create(&path)
+            .unwrap()
+            .set_len(1024 * 1024 + 1)
+            .unwrap();
+        let err = fixture.load_result().unwrap_err();
+        assert!(
+            matches!(&err, ConfigError::Read {path: bad,..} if *bad == path),
+            "{err}"
+        );
+        assert!(err.to_string().contains("byte limit"), "{err}");
+        fs::remove_file(&path).unwrap();
+    }
+    fs::create_dir(&p.project_config).unwrap();
+    assert!(matches!(load_config(p), Err(ConfigError::Read { .. })));
+}

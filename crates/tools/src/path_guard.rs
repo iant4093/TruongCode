@@ -53,9 +53,74 @@ impl GuardedPath {
     }
 }
 
+/// Windows interprets these components as device names, alternate streams or
+/// aliases of a different filename, even under an otherwise valid directory.
+/// Test the spelling before canonicalization can open a device or network path.
+#[cfg(any(windows, test))]
+fn unsafe_windows_name(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    name.contains([':', '\\', '/', '\0'])
+        || name.ends_with(['.', ' '])
+        || matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        )
+        || stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|port| {
+                matches!(
+                    port,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            })
+}
+
+/// Validate a Windows input spelling before probing the filesystem.
+/// Callers must still check containment after resolving links.
+#[cfg(windows)]
+pub fn validate_windows_input(path: &Path, root: &Path) -> Result<(), ToolError> {
+    use std::path::{Component, Prefix};
+    let invalid = || {
+        ToolError::InvalidInput(
+            "Unsupported Windows path or device name inside the workspace".to_owned(),
+        )
+    };
+    if path.has_root() && !path.is_absolute() {
+        return Err(invalid());
+    }
+    for part in path.components() {
+        match part {
+            Component::Prefix(prefix) => match prefix.kind() {
+                Prefix::Disk(_) | Prefix::VerbatimDisk(_) if path.is_absolute() => {}
+                Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _) if path.starts_with(root) => {}
+                _ => return Err(invalid()),
+            },
+            Component::Normal(name) if unsafe_windows_name(&name.to_string_lossy()) => {
+                return Err(invalid())
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Resolve `input` against the context working directory and require the real
 /// target to stay inside the canonical workspace root.
 pub fn guard_workspace_path(ctx: &ToolContext, input: &str) -> Result<GuardedPath, ToolError> {
+    // normalize_path renders the canonical drive prefix as //?/C:/...
+    // Convert it back to native separators before parsing Windows components.
+    #[cfg(windows)]
+    let native = input.replace('/', "\\");
+    #[cfg(windows)]
+    let input = native.as_str();
+    #[cfg(windows)]
+    validate_windows_input(Path::new(input), &ctx.workspace_root)?;
     let logical = ctx.resolve_path(input);
     let canonical_root = fs::canonicalize(&ctx.workspace_root).map_err(|error| {
         ToolError::Io(format!(
@@ -197,6 +262,56 @@ mod tests {
         async fn latest(&self, _session_id: Uuid) -> Result<Option<SnapshotRecord>, SnapshotError> {
             Err(SnapshotError::Other("not used".to_owned()))
         }
+    }
+
+    #[test]
+    fn windows_aliases_and_devices_are_rejected_but_normal_names_are_preserved() {
+        for bad in [
+            "NUL",
+            "con.txt",
+            "COM2.log",
+            "lpt¹",
+            "AUX .txt",
+            "data.",
+            "file ",
+            "notes:secret",
+            "file::$DATA",
+        ] {
+            assert!(unsafe_windows_name(bad), "{bad}");
+        }
+        for good in ["console.txt", ".env", "COM10", "report 1.md", "a.b.c"] {
+            assert!(!unsafe_windows_name(good), "{good}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn drive_relative_or_network_device_inputs_cannot_be_probed() {
+        let root = TempDir::new().expect("workspace");
+        let ctx = context(root.path());
+        for bad in [
+            r"C:relative",
+            r"\rooted",
+            r"\\server\share\test",
+            r"\\.\pipe\name",
+            "folder/text.txt:stream",
+            "aux.txt",
+        ] {
+            assert!(
+                matches!(
+                    guard_workspace_path(&ctx, bad),
+                    Err(ToolError::InvalidInput(_))
+                ),
+                "{bad}"
+            );
+        }
+        let path = root.path().canonicalize().expect("root").join("valid.txt");
+        assert_eq!(
+            guard_workspace_path(&ctx, &opencode_core::normalize_path(&path))
+                .expect("normalized absolute")
+                .canonical,
+            path
+        );
     }
 
     #[test]

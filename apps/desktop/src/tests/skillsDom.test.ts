@@ -43,6 +43,9 @@ function overview(rows: CustomSkillRow[], notices: string[] = []): SettingsOverv
     custom_command_notices: [],
     custom_skill_rows: rows,
     custom_skill_notices: notices,
+    websearch_provider: 'auto',
+    tavily_key_set: false,
+    exa_key_set: false,
     permissions: [],
     mcp_servers: [],
   };

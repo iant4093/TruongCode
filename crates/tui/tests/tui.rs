@@ -817,6 +817,20 @@ fn key_char(ch: char) -> KeyEvent {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn new_alias_preserves_an_existing_custom_command() {
+    let now = Instant::now();
+    let mut state = dashboard_state();
+    state.commands.push(SlashCommand::custom(
+        "new",
+        "Custom command",
+        "Existing template",
+    ));
+    type_text(&mut state, "/new", now);
+    assert!(state.handle_key(press(KeyCode::Enter), now).is_empty());
+    assert_eq!(state.composer.text(), "Existing template");
+}
+
+#[test]
 fn slash_palette_lists_builtins_filters_and_runs_each_command() {
     let mut state = dashboard_state().with_commands({
         let mut commands = tui_builtin_commands();
@@ -866,6 +880,7 @@ fn slash_palette_lists_builtins_filters_and_runs_each_command() {
             "/clear",
             "/model",
             "/sessions",
+            "/fork",
             "/review",
             "Review the pending diff",
         ],
@@ -894,6 +909,7 @@ fn slash_palette_lists_builtins_filters_and_runs_each_command() {
         ("/undo", Effect::Undo),
         ("/redo", Effect::Redo),
         ("/clear", Effect::NewSession),
+        ("/new", Effect::NewSession),
         ("/sessions", Effect::OpenSessions),
     ] {
         state.composer.clear();
@@ -999,6 +1015,8 @@ fn model_picker_session_switcher_and_help_overlays_render_and_select() {
             "/plan",
             "/sessions",
             "/agent",
+            "/attach",
+            "/detach",
             "Press Esc to close",
         ],
         "help overlay",
@@ -3633,4 +3651,175 @@ fn secret_keys_are_documented_in_help_and_key_bindings() {
         ],
         "secret help overlay",
     );
+}
+
+#[test]
+fn session_filter_owns_printable_keys_and_preserves_selection_on_refresh() {
+    let mut state = dashboard_state();
+    state.composer.set_text("draft");
+    let now = Instant::now();
+    let a = session_record(Uuid::new_v4(), "Dynamic alpha", AgentMode::Plan);
+    let b = session_record(Uuid::new_v4(), "Dynamic beta", AgentMode::Plan);
+    state.open_sessions(vec![a.clone(), b.clone()]);
+    type_text(&mut state, "dynamic plan", now);
+    assert_eq!(state.session_overlay_indices(), &[0, 1]);
+    state.handle_key(press(KeyCode::Down), now);
+    assert_eq!(
+        state.handle_key(ctrl('r'), now),
+        vec![Effect::RefreshSessions]
+    );
+    state.apply_sessions_refresh(vec![b.clone(), a]);
+    assert_eq!(state.selected_session_record().unwrap().id, b.id);
+    type_text(&mut state, "z", now);
+    assert!(state.handle_key(press(KeyCode::Enter), now).is_empty());
+    assert!(state.handle_key(press(KeyCode::Delete), now).is_empty());
+    assert!(buffer_text(&render_at(&state, 100, 25)).contains("No sessions match"));
+    state.handle_key(press(KeyCode::Backspace), now);
+    assert_eq!(state.composer.text(), "draft");
+    assert_eq!(
+        state.handle_key(press(KeyCode::Enter), now),
+        vec![Effect::LoadSession(b.id)]
+    );
+}
+
+#[test]
+fn session_rename_validation_retry_and_cancel_keep_the_draft_isolated() {
+    let mut state = dashboard_state();
+    let now = Instant::now();
+    let id = state.session_id.unwrap();
+    state.open_sessions(vec![session_record(id, "X", AgentMode::Build)]);
+    state.handle_key(press(KeyCode::F(2)), now);
+    state.handle_key(press(KeyCode::Backspace), now);
+    assert!(state.handle_key(press(KeyCode::Enter), now).is_empty());
+    assert!(buffer_text(&render_at(&state, 100, 25)).contains("cannot be empty"));
+    type_text(&mut state, &"界".repeat(121), now);
+    assert!(state.handle_key(press(KeyCode::Enter), now).is_empty());
+    assert!(buffer_text(&render_at(&state, 100, 25)).contains("120 characters"));
+    assert!(buffer_text(&render_at(&state, 24, 8)).contains("▏"));
+    state.handle_key(press(KeyCode::Esc), now);
+    state.handle_key(press(KeyCode::F(2)), now);
+    type_text(&mut state, " 日本  ", now);
+    let effect = vec![Effect::RenameSession {
+        id,
+        title: "X 日本".into(),
+    }];
+    assert_eq!(state.handle_key(press(KeyCode::Enter), now), effect);
+    state.session_rename_failed(id, "disk full".into());
+    assert!(buffer_text(&render_at(&state, 100, 25)).contains("disk full"));
+    assert_eq!(state.handle_key(press(KeyCode::Enter), now), effect);
+    state.apply_sessions_refresh(vec![]);
+    assert!(state.handle_key(press(KeyCode::Enter), now).is_empty());
+    assert!(buffer_text(&render_at(&state, 100, 25)).contains("no longer exists"));
+    assert_eq!(state.handle_key(ctrl('n'), now), vec![Effect::NewSession]);
+}
+
+#[test]
+fn session_delete_shows_target_and_cascade_on_small_screens_and_blocks_busy_parent() {
+    let mut state = dashboard_state();
+    let now = Instant::now();
+    let root = Uuid::new_v4();
+    let mut child = session_record(state.session_id.unwrap(), "child", AgentMode::Build);
+    child.parent_id = Some(root);
+    let mut rows = vec![child; 1];
+    rows.extend(
+        (0..25).map(|i| session_record(Uuid::new_v4(), &format!("row {i}"), AgentMode::Plan)),
+    );
+    rows.push(session_record(
+        root,
+        &format!("Archive {}", "界".repeat(80)),
+        AgentMode::Build,
+    ));
+    state.open_sessions(rows);
+    state.handle_key(press(KeyCode::Up), now);
+    assert!(buffer_text(&render_at(&state, 40, 12)).contains("Archive"));
+    state.handle_key(press(KeyCode::Delete), now);
+    for (w, h) in [(24, 8), (40, 12), (100, 30)] {
+        let text = buffer_text(&render_at(&state, w, h));
+        assert_contains(
+            &text,
+            &["Archive", "Permanent", "1 child", "Enter", "Esc"],
+            "delete",
+        );
+    }
+    state.handle_key(press(KeyCode::Esc), now);
+    assert_eq!(state.selected_session_record().unwrap().id, root);
+    state.handle_key(press(KeyCode::Delete), now);
+    state.busy = true;
+    assert!(state.handle_key(key_char('y'), now).is_empty());
+    assert!(buffer_text(&render_at(&state, 40, 12)).contains("Turn running"));
+    state.busy = false;
+    assert_eq!(
+        state.handle_key(press(KeyCode::Enter), now),
+        vec![Effect::DeleteSession { id: root }]
+    );
+}
+
+#[test]
+fn bracketed_paste_inserts_once_at_cursor_and_never_activates_shortcuts() {
+    let mut state = AppState::new(".");
+    state.composer.insert_str("ab");
+    state.composer.move_left();
+    state.handle_paste("/quit\r\n🙂\r\t?\u{1b}\u{3}");
+    let expected = "a/quit\n🙂\n    ?b";
+    assert_eq!(state.composer.text(), expected);
+    assert!(!state.busy);
+    assert!(!state.quit_armed);
+    for huge in ["x".repeat(65537), "\n".repeat(1000), "\t".repeat(20000)] {
+        state.handle_paste(&huge);
+        assert_eq!(state.composer.text(), expected);
+    }
+    state.overlay = Overlay::Help;
+    state.handle_paste("y");
+    assert_eq!(state.composer.text(), expected);
+    state.close_overlay();
+    state.apply_event(&AgentEvent::PermissionRequested {
+        request: PermissionRequest {
+            id: Uuid::new_v4(),
+            session_id: Uuid::new_v4(),
+            action: PermissionAction::Shell,
+            target: "ls".to_owned(),
+            description: None,
+        },
+    });
+    state.handle_paste("a\r\n");
+    assert!(state.pending_permission.is_some());
+    assert_eq!(state.composer.text(), expected);
+}
+
+#[test]
+fn bracketed_paste_keeps_secrets_masked_and_answers_in_the_question_editor() {
+    let (mut state, _) = secret_state(pending_secret("EXAMPLE_KEY", None, EnvSecretScope::Project));
+    state.handle_paste("private-value");
+    state.handle_paste("invalid\nextra");
+    state.handle_paste(&"a".repeat(16384));
+    let modal = state.pending_secret.as_ref().unwrap();
+    assert_eq!(modal.value, "private-value");
+    assert!(!modal.submitting);
+    assert!(modal.error.is_some());
+    assert!(state.composer.is_empty());
+    assert!(!secret_text(&state, 120, 32).contains("private-value"));
+    state.present_question(pending_question(vec![qp("Answer", None, &[], false, true)]));
+    state.handle_paste("still-private");
+    assert!(state
+        .pending_question
+        .as_ref()
+        .unwrap()
+        .draft()
+        .unwrap()
+        .custom
+        .is_empty());
+    assert!(state.composer.is_empty());
+
+    let (mut form, _) = question_state(vec![qp("Answer", None, &[], false, true)]);
+    form.handle_paste("蓝色");
+    form.handle_paste("no\nsend");
+    form.handle_paste(&"x".repeat(501));
+    let modal = form.pending_question.as_ref().unwrap();
+    assert_eq!(
+        modal.draft().unwrap().custom_answer().as_deref(),
+        Some("蓝色")
+    );
+    assert!(modal.error.is_some());
+    assert!(!modal.submitting);
+    assert!(form.composer.is_empty());
 }

@@ -39,6 +39,7 @@ use thiserror::Error;
 
 use super::error::ConfigError;
 use super::frontmatter;
+use super::fs_util::{guard_discovery_parent, project_path, read_definition, PROJECT_FILE_LIMIT};
 use super::instructions::ConfigScope;
 use super::paths::ConfigPaths;
 
@@ -88,16 +89,30 @@ pub struct SkillDefinition {
 /// order).
 pub fn load_skills(paths: &ConfigPaths) -> Result<BTreeMap<String, SkillDefinition>, ConfigError> {
     let mut skills = BTreeMap::new();
-    load_directory(&paths.global_skills_dir, ConfigScope::Global, &mut skills)?;
-    load_directory(&paths.project_skills_dir, ConfigScope::Project, &mut skills)?;
+    load_directory(
+        &paths.workspace_root,
+        &paths.global_skills_dir,
+        ConfigScope::Global,
+        &mut skills,
+    )?;
+    load_directory(
+        &paths.workspace_root,
+        &paths.project_skills_dir,
+        ConfigScope::Project,
+        &mut skills,
+    )?;
     Ok(skills)
 }
 
 fn load_directory(
+    workspace: &Path,
     directory: &Path,
     scope: ConfigScope,
     skills: &mut BTreeMap<String, SkillDefinition>,
 ) -> Result<(), ConfigError> {
+    if scope == ConfigScope::Project && project_path(workspace, directory)?.is_none() {
+        return Ok(());
+    }
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -123,10 +138,19 @@ fn load_directory(
         else {
             continue;
         };
-        if id.starts_with('.') || !path.is_dir() {
+        if id.starts_with('.') {
+            continue;
+        }
+        if scope == ConfigScope::Project {
+            project_path(workspace, &path)?;
+        }
+        if !path.is_dir() {
             continue;
         }
         let skill_file = path.join(SKILL_FILENAME);
+        if scope == ConfigScope::Project {
+            project_path(workspace, &skill_file)?;
+        }
         if skill_file.is_file() {
             candidates.push((id, skill_file));
         }
@@ -134,17 +158,19 @@ fn load_directory(
     candidates.sort_by(|left, right| left.0.cmp(&right.0));
 
     for (id, skill_file) in candidates {
-        let skill = parse_skill(&id, &skill_file, scope)?;
+        let skill = parse_skill(workspace, &id, &skill_file, scope)?;
         skills.insert(id, skill);
     }
     Ok(())
 }
 
-fn parse_skill(id: &str, path: &Path, scope: ConfigScope) -> Result<SkillDefinition, ConfigError> {
-    let source = fs::read_to_string(path).map_err(|source| ConfigError::Read {
-        path: path.to_path_buf(),
-        source,
-    })?;
+fn parse_skill(
+    workspace: &Path,
+    id: &str,
+    path: &Path,
+    scope: ConfigScope,
+) -> Result<SkillDefinition, ConfigError> {
+    let source = super::fs_util::read_discovered(workspace, path, scope)?;
     let (skill, _extra_fields) =
         skill_from_source(id, &source, path, scope).map_err(|message| ConfigError::Parse {
             path: path.to_path_buf(),
@@ -259,6 +285,7 @@ pub fn load_custom_skill_manager(
         &mut global_extra,
         &mut notices,
     )?;
+    guard_discovery_parent(&paths.workspace_root, &paths.project_skills_dir)?;
     collect_skill_directory(
         &paths.project_skills_dir,
         ConfigScope::Project,
@@ -411,7 +438,7 @@ fn collect_skill_directory(
                 continue;
             }
         }
-        let source = match fs::read_to_string(&skill_file) {
+        let source = match read_definition(&skill_file, scope, PROJECT_FILE_LIMIT) {
             Ok(source) => source,
             Err(error) => {
                 notices.push(format!(
@@ -578,6 +605,18 @@ fn validate_skill_delete_id(id: &str) -> Result<(), String> {
     if id.contains('/') || id.contains('\\') || id.chars().any(|character| character.is_control()) {
         return Err(format!(
             "`{id}` is not a valid skill id: path separators and control characters are not allowed."
+        ));
+    }
+    // A drive-relative prefix can replace the scope directory during join.
+    // Reject stream names, device aliases and trailing characters that Win32
+    // would silently trim before opening a different directory.
+    if cfg!(windows)
+        && (id.contains(':')
+            || id.ends_with(['.', ' '])
+            || is_windows_reserved_device_name(id.split('.').next().unwrap_or(id).trim_end()))
+    {
+        return Err(format!(
+            "This skill id is not a safe Windows folder name: {id}"
         ));
     }
     Ok(())
@@ -986,23 +1025,10 @@ fn write_atomic_skill(
     Ok(())
 }
 
-#[cfg(not(windows))]
+// Rust's rename replaces an existing file on Windows as well. A sharing
+// violation or other failure must leave the last saved version intact.
 fn replace_file(temp: &Path, target: &Path) -> std::io::Result<()> {
     fs::rename(temp, target)
-}
-
-#[cfg(windows)]
-fn replace_file(temp: &Path, target: &Path) -> std::io::Result<()> {
-    match fs::rename(temp, target) {
-        Ok(()) => Ok(()),
-        Err(error) if target.exists() => {
-            // Windows cannot rename over an existing file; remove it first.
-            // The temp file is complete and synced before the target is touched.
-            fs::remove_file(target)?;
-            fs::rename(temp, target).map_err(|_| error)
-        }
-        Err(error) => Err(error),
-    }
 }
 
 /// Delete one project or global custom skill's `SKILL.md` (T86).
@@ -1110,6 +1136,15 @@ mod tests {
 
     use std::fs;
     use std::path::Path;
+
+    #[test]
+    fn failed_replacement_preserves_the_previous_version() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("existing.md");
+        fs::write(&target, "original").unwrap();
+        assert!(replace_file(&dir.path().join("missing.tmp"), &target).is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "original");
+    }
 
     struct Fixture {
         _dir: TempDir,
@@ -1860,6 +1895,15 @@ mod tests {
                 format!("skill `{id}` was not found in the project scope")
             );
         }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn skill_delete_refuses_windows_drive_stream_and_device_aliases() {
+        for id in ["D:other", "name:stream", "name.", "name ", "NUL.md", "LPT1"] {
+            assert!(validate_skill_delete_id(id).is_err(), "{id}");
+        }
+        assert!(validate_skill_delete_id("Legacy Skill").is_ok());
     }
 
     #[test]

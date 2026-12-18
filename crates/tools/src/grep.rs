@@ -8,9 +8,9 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use globset::{GlobBuilder, GlobMatcher};
-use grep_regex::RegexMatcherBuilder;
+use grep_matcher::Matcher;
+use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkMatch};
-use ignore::WalkBuilder;
 use opencode_core::{
     normalize_path, PermissionAction, Tool, ToolContext, ToolDefinition, ToolError, ToolOutput,
 };
@@ -18,6 +18,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::path_guard::guard_workspace_path;
+use crate::search;
 
 /// Maximum number of matching lines returned by one `grep` call.
 const MAX_GREP_MATCHES: usize = 100;
@@ -42,9 +43,26 @@ impl GrepTool {
 struct GrepArgs {
     pattern: String,
     #[serde(default)]
+    literal: bool,
+    #[serde(alias = "caseSensitive")]
+    case_sensitive: Option<bool>,
+    #[serde(default)]
+    output_mode: OutputMode,
+    #[serde(default)]
     path: Option<String>,
+    #[serde(flatten)]
+    options: search::Options,
     #[serde(default)]
     include: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize, Clone, Copy, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum OutputMode {
+    #[default]
+    Content,
+    Files,
+    Count,
 }
 
 #[async_trait]
@@ -61,6 +79,12 @@ impl Tool for GrepTool {
             json!({
                 "type": "object",
                 "properties": {
+                    "offset": {"type":"integer","minimum":1,"description":"First result to return (1-based)."},
+                    "limit": {"type":"integer","minimum":1,"description":"Results per page, capped at 100."},
+                    "hidden": {"type":"boolean","description":"Include hidden paths while respecting ignore rules. Defaults to false."},
+                    "literal": {"type":"boolean","description":"Search for exact text instead of a regex."},
+                    "case_sensitive":{"type":"boolean","description":"Match case (default true)."},
+                    "output_mode":{"type":"string","enum":["content","files","count"],"description":"Matching lines (default), file paths, or matching line counts per file. Offset and limit apply to output rows."},
                     "pattern": {
                         "type": "string",
                         "description": "Regular expression to match against file contents."
@@ -89,9 +113,16 @@ impl Tool for GrepTool {
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let args: GrepArgs = serde_json::from_value(args)
-            .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
+            .map_err(|error| ToolError::InvalidArguments(format!("Invalid arguments: {error}")))?;
 
+        if args.pattern.is_empty() {
+            return Err(ToolError::InvalidInput(
+                "Search pattern cannot be empty".into(),
+            ));
+        }
         let matcher = RegexMatcherBuilder::new()
+            .fixed_strings(args.literal)
+            .case_insensitive(!args.case_sensitive.unwrap_or(true))
             .build(&args.pattern)
             .map_err(|error| {
                 ToolError::InvalidInput(format!(
@@ -105,158 +136,159 @@ impl Tool for GrepTool {
             None => None,
         };
 
-        let guarded = guard_workspace_path(ctx, args.path.as_deref().unwrap_or("."))?;
-        let root = guarded.logical;
-        ctx.check_permission(PermissionAction::Grep, normalize_path(&root))
-            .await?;
+        let page = args.options.page(MAX_GREP_MATCHES)?;
+        search::run(ctx, PermissionAction::Grep, args.path, move |root, ctx| {
+            let root_display = display_path(&root, &ctx.working_dir);
+            let metadata = std::fs::metadata(&root).map_err(|error| match error.kind() {
+                std::io::ErrorKind::NotFound => {
+                    ToolError::NotFound(format!("search path does not exist: {root_display}"))
+                }
+                _ => ToolError::Io(format!(
+                    "failed to read metadata for {root_display}: {error}"
+                )),
+            })?;
 
-        let root_display = display_path(&root, &ctx.working_dir);
-        let metadata = std::fs::metadata(&root).map_err(|error| match error.kind() {
-            std::io::ErrorKind::NotFound => {
-                ToolError::NotFound(format!("search path does not exist: {root_display}"))
-            }
-            _ => ToolError::Io(format!(
-                "failed to read metadata for {root_display}: {error}"
-            )),
-        })?;
+            let files = if metadata.is_file() {
+                vec![root.clone()]
+            } else if metadata.is_dir() {
+                let walker = args.options.walker(&root).build();
+                let mut files: Vec<PathBuf> = walker
+                    .flatten()
+                    .take_while(|_| !ctx.cancel.is_cancelled())
+                    .filter(|entry| entry.depth() > 0)
+                    .filter(|entry| {
+                        entry
+                            .file_type()
+                            .is_some_and(|file_type| file_type.is_file())
+                    })
+                    .map(|entry| entry.path().to_path_buf())
+                    .collect();
+                // Deterministic output: walk order depends on directory iteration.
+                files.sort_by_cached_key(|path| display_path(path, &ctx.working_dir));
+                files
+            } else {
+                return Err(ToolError::InvalidInput(format!(
+                    "search path is not a file or directory: {root_display}"
+                )));
+            };
 
-        let files = if metadata.is_file() {
-            vec![root.clone()]
-        } else if metadata.is_dir() {
-            let walker = WalkBuilder::new(&root)
-                .hidden(true)
-                .git_ignore(true)
-                .git_global(false)
-                .git_exclude(true)
-                .ignore(true)
-                .parents(true)
-                .require_git(false)
-                .follow_links(false)
+            let mut searcher = SearcherBuilder::new()
+                .binary_detection(BinaryDetection::quit(0))
+                .line_number(true)
                 .build();
-            let mut files: Vec<PathBuf> = walker
-                .flatten()
-                .filter(|entry| entry.depth() > 0)
-                .filter(|entry| {
-                    entry
-                        .file_type()
-                        .is_some_and(|file_type| file_type.is_file())
-                })
-                .map(|entry| entry.path().to_path_buf())
-                .collect();
-            // Deterministic output: walk order depends on directory iteration.
-            files.sort_by_key(|path| display_path(path, &ctx.working_dir));
-            files
-        } else {
-            return Err(ToolError::InvalidInput(format!(
-                "search path is not a file or directory: {root_display}"
-            )));
-        };
 
-        let mut searcher = SearcherBuilder::new()
-            .binary_detection(BinaryDetection::quit(0))
-            .line_number(true)
-            .build();
-
-        let mut matches: Vec<GrepMatch> = Vec::new();
-        let mut truncated = false;
-        'files: for file in &files {
-            if let Some(include) = &include {
-                let candidate = include_candidate(file, &root);
-                if !include.matches(candidate) {
+            let mut matches = Vec::new();
+            let mut skip = page.offset - 1;
+            let mut more = false;
+            for file in &files {
+                if ctx.cancel.is_cancelled() {
+                    return Err(ToolError::Cancelled);
+                }
+                if let Some(include) = &include {
+                    if !include.matches(include_candidate(file, &root)) {
+                        continue;
+                    }
+                }
+                let path = display_path(file, &ctx.working_dir);
+                // A directory traversal can outlive a rename. Recheck the
+                // candidate immediately before opening it, including symlinks
+                // introduced after the walk. Never open a substituted FIFO.
+                let Some(input) = file.to_str() else { continue };
+                let guarded = guard_workspace_path(&ctx, input)?;
+                if !guarded.canonical.is_file() {
                     continue;
                 }
+                let mut collector = MatchCollector {
+                    matcher: &matcher,
+                    path: &path,
+                    rows: Vec::new(),
+                    skip,
+                    remaining: page.limit - matches.len(),
+                    seen: 0,
+                    overflow: false,
+                    binary: false,
+                    mode: args.output_mode,
+                    cancel: &ctx.cancel,
+                };
+                searcher
+                    .search_path(&matcher, &guarded.canonical, &mut collector)
+                    .map_err(|e| ToolError::Io(format!("failed to search {path}: {e}")))?;
+                if ctx.cancel.is_cancelled() {
+                    return Err(ToolError::Cancelled);
+                }
+                if collector.binary || collector.seen == 0 {
+                    continue;
+                }
+                match args.output_mode {
+                    OutputMode::Content => {
+                        skip = collector.skip;
+                        matches.extend(collector.rows);
+                        if collector.overflow {
+                            more = true;
+                            break;
+                        }
+                    }
+                    mode => {
+                        if skip > 0 {
+                            skip -= 1;
+                            continue;
+                        }
+                        if matches.len() == page.limit {
+                            more = true;
+                            break;
+                        }
+                        let row = if mode == OutputMode::Files {
+                            path
+                        } else {
+                            format!("{path}: {}", collector.seen)
+                        };
+                        matches.push(row);
+                    }
+                }
             }
-            let remaining = MAX_GREP_MATCHES.saturating_sub(matches.len());
-            let mut collector = MatchCollector {
-                display_path: display_path(file, &ctx.working_dir),
-                matches: Vec::new(),
-                limit: remaining,
-                overflow: false,
-                binary: false,
-            };
-            searcher
-                .search_path(&matcher, file, &mut collector)
-                .map_err(|error| {
-                    ToolError::Io(format!(
-                        "failed to search {}: {error}",
-                        display_path(file, &ctx.working_dir)
-                    ))
-                })?;
-            if collector.binary {
-                continue;
-            }
-            let overflow = collector.overflow;
-            matches.extend(collector.matches);
-            if overflow {
-                truncated = true;
-                break 'files;
-            }
-        }
-
-        let count = matches.len();
-        let mut content = if matches.is_empty() {
-            "No matches found".to_owned()
-        } else {
-            matches
-                .iter()
-                .map(|found| format!("{}:{}: {}", found.path, found.line, found.text))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        if truncated {
-            content.push('\n');
-            content.push_str(&format!(
-                "(Results are truncated: showing first {MAX_GREP_MATCHES} matches. \
-                 Consider using a more specific path or pattern.)"
-            ));
-        }
-
-        Ok(ToolOutput {
-            content,
-            diff: None,
-            metadata: json!({ "count": count, "truncated": truncated }),
-            truncated,
-            images: Vec::new(),
+            Ok(page.finish(matches, more, "No matches found", json!({})))
         })
+        .await
     }
 }
 
-/// One matching line, already rendered to the model-facing shape.
-struct GrepMatch {
-    path: String,
-    line: u64,
-    text: String,
-}
-
-/// Per-file `grep-searcher` sink. Binary files discard everything collected
-/// for that file; matches are bounded so a huge file cannot grow the list past
-/// the global cap.
-struct MatchCollector {
-    display_path: String,
-    matches: Vec<GrepMatch>,
-    /// How many more matches the caller is willing to accept.
-    limit: usize,
-    /// Set when another match existed beyond `limit`.
+// Roll back skipped rows as well as matches if the file proves binary.
+struct MatchCollector<'a> {
+    matcher: &'a RegexMatcher,
+    path: &'a str,
+    rows: Vec<String>,
+    skip: usize,
+    remaining: usize,
+    seen: usize,
     overflow: bool,
     binary: bool,
+    mode: OutputMode,
+    cancel: &'a tokio_util::sync::CancellationToken,
 }
 
-impl Sink for MatchCollector {
+impl Sink for MatchCollector<'_> {
     type Error = io::Error;
 
     fn matched(&mut self, _searcher: &Searcher, mat: &SinkMatch<'_>) -> Result<bool, io::Error> {
-        if self.matches.len() >= self.limit {
+        if self.cancel.is_cancelled() {
+            return Ok(false);
+        }
+        self.seen += 1;
+        if self.mode != OutputMode::Content {
+            return Ok(true);
+        }
+        if self.skip > 0 {
+            self.skip -= 1;
+            return Ok(true);
+        }
+        if self.rows.len() >= self.remaining {
             self.overflow = true;
             return Ok(false);
         }
-        let line = mat.line_number().unwrap_or(0);
+        let number = mat.line_number().unwrap_or(0);
         let raw = String::from_utf8_lossy(mat.bytes());
-        let text = raw.trim_end_matches(['\r', '\n']);
-        self.matches.push(GrepMatch {
-            path: self.display_path.clone(),
-            line,
-            text: truncate_line(text),
-        });
+        let text = truncate_line(raw.trim_end_matches(['\r', '\n']), self.matcher);
+        self.rows.push(format!("{}:{number}: {text}", self.path));
         Ok(true)
     }
 
@@ -270,14 +302,41 @@ impl Sink for MatchCollector {
     }
 }
 
-/// Cut a matched line preview to [`MAX_LINE_CHARS`] scalar values on a char
-/// boundary and mark the cut with an ellipsis.
-fn truncate_line(text: &str) -> String {
-    if text.chars().count() <= MAX_LINE_CHARS {
+/// Only run a second match on long lines. Keep a visible prefix for
+/// early hits and shift the window for late hits, preserving the matching
+/// text even in generated files containing thousands of characters per line.
+fn truncate_line(text: &str, matcher: &RegexMatcher) -> String {
+    let Some((prefix_end, _)) = text.char_indices().nth(MAX_LINE_CHARS) else {
         return text.to_owned();
+    };
+    let first = matcher.find(text.as_bytes()).ok().flatten();
+    let mut start = 0;
+    if let Some(hit) = first.filter(|hit| hit.end() > prefix_end || hit.start() >= prefix_end) {
+        let at = text.floor_char_boundary(hit.start());
+        let end = text.ceil_char_boundary(hit.end());
+        let width = text[at..end].chars().take(MAX_LINE_CHARS).count();
+        let remaining = MAX_LINE_CHARS - width;
+        let following = text[end..].chars().take(remaining).count();
+        let before = (remaining - following).max(remaining / 2);
+        start = if before == 0 {
+            at
+        } else {
+            text[..at]
+                .char_indices()
+                .rev()
+                .nth(before - 1)
+                .map_or(0, |(i, _)| i)
+        };
     }
-    let mut preview: String = text.chars().take(MAX_LINE_CHARS).collect();
-    preview.push(LINE_ELLIPSIS);
+    let mut preview = String::new();
+    if start > 0 {
+        preview.push(LINE_ELLIPSIS);
+    }
+    let mut chars = text[start..].chars();
+    preview.extend(chars.by_ref().take(MAX_LINE_CHARS));
+    if chars.next().is_some() {
+        preview.push(LINE_ELLIPSIS);
+    }
     preview
 }
 

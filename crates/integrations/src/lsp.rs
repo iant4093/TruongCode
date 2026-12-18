@@ -162,8 +162,8 @@ pub struct LspServerConfig {
     pub command: String,
     /// Command-line arguments passed after `command`.
     pub args: Vec<String>,
-    /// Extra environment variables set on the child process (the inherited
-    /// environment is kept).
+    /// Extra environment variables set on the child process after inherited
+    /// provider API keys are removed.
     pub env: BTreeMap<String, String>,
 }
 

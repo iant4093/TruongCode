@@ -36,7 +36,15 @@ pub(crate) fn canonical_key(path: &Path) -> PathBuf {
 /// unreserved set (plus `/` and `:` for Windows drive letters) is
 /// percent-encoded as UTF-8 bytes with uppercase hex digits.
 pub(crate) fn path_to_file_uri(path: &Path) -> Option<Uri> {
+    #[cfg(windows)]
+    if !local_windows_path(path) {
+        return None;
+    }
     let absolute = canonical_key(path);
+    #[cfg(windows)]
+    if !local_windows_path(&absolute) {
+        return None;
+    }
     let raw = absolute.to_string_lossy();
     let normalized = raw.replace('\\', "/");
     // Windows canonical paths look like `\\?\C:\...`; drop the verbatim prefix.
@@ -75,28 +83,44 @@ fn file_uri_str_to_path(raw: &str) -> Option<PathBuf> {
     }
     let decoded = percent_decode(path)?;
     let decoded = String::from_utf8(decoded).ok()?;
-    if decoded.is_empty() {
+    if decoded.is_empty() || decoded.contains('\0') {
         return None;
     }
     #[cfg(windows)]
     {
-        // `/C:/foo/bar` -> `C:\foo\bar`.
-        let bytes = decoded.as_bytes();
-        let trimmed = if bytes.len() >= 3
-            && bytes[0] == b'/'
-            && bytes[1].is_ascii_alphabetic()
-            && bytes[2] == b':'
-        {
-            &decoded[1..]
-        } else {
-            decoded.as_str()
-        };
-        Some(PathBuf::from(trimmed.replace('/', "\\")))
+        decode_windows_path(&decoded)
     }
     #[cfg(not(windows))]
     {
         Some(PathBuf::from(decoded))
     }
+}
+
+#[cfg(windows)]
+fn local_windows_path(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    match path.components().next() {
+        Some(Component::Prefix(prefix)) => {
+            matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        }
+        _ => true,
+    }
+}
+
+#[cfg(any(windows, test))]
+fn decode_windows_path(decoded: &str) -> Option<PathBuf> {
+    // Check after percent decoding. A second leading separator can turn a
+    // local-looking URI into a UNC or device path on canonicalization.
+    let without_root = decoded.strip_prefix('/')?;
+    if without_root.starts_with(['/', '\\']) {
+        return None;
+    }
+    let local = match without_root.as_bytes() {
+        [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() => without_root,
+        [_, b':', ..] => return None,
+        _ => decoded,
+    };
+    Some(PathBuf::from(local.replace('/', "\\")))
 }
 
 fn percent_encode(input: &str) -> String {
@@ -191,6 +215,41 @@ mod tests {
         assert!(file_uri_str_to_path("file:///tmp/bad%ZZ.rs").is_none());
         assert!(file_uri_str_to_path("file:///tmp/bad%FF.rs").is_none());
         assert!(file_uri_str_to_path("file://").is_none());
+        assert!(file_uri_str_to_path("file:///tmp/zero%00.rs").is_none());
+    }
+
+    #[test]
+    fn windows_uris_decode_drives_and_reject_remote_or_device_paths() {
+        assert_eq!(
+            decode_windows_path("/C:/src/my file.rs").unwrap(),
+            PathBuf::from(r"C:\src\my file.rs")
+        );
+        for path in [
+            "//server/share",
+            r"/\server\share",
+            "//?/C:/file",
+            "//./pipe",
+            "/c:relative",
+        ] {
+            assert!(decode_windows_path(path).is_none(), "{path}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_uris_reject_encoded_unc_before_any_filesystem_lookups() {
+        for uri in [
+            "file:////server/share",
+            "file://localhost/%5Cserver/share",
+            "file:///%2F%3F/C:/file",
+        ] {
+            assert!(file_uri_str_to_path(uri).is_none(), "{uri}");
+        }
+        assert!(path_to_file_uri(Path::new(r"\\server\share")).is_none());
+        assert_eq!(
+            file_uri_str_to_path("file:///C%3A/dir/source.rs").unwrap(),
+            PathBuf::from(r"C:\dir\source.rs")
+        );
     }
 
     #[test]

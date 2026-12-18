@@ -841,6 +841,13 @@ async fn cli_turn_resolves_global_then_project_env_secret_store_keys_over_proces
     assert!(!stdout.contains("env-exa-key"));
     assert!(!stderr.contains("env-tavily-key"));
 
+    // The first process can start its detached session titler after
+    // TurnFinished. Give the next invocation a fresh response queue so
+    // that request can never claim its scripted tool call.
+    provider.shutdown().await;
+    let provider = MockCassetteServer::start(&cassette).await;
+    env.write_models(provider.base_url());
+
     // Project scope overrides global (and process env) for both providers.
     store
         .set(
@@ -1040,4 +1047,33 @@ async fn cli_custom_agent_webfetch_deny_map_blocks_websearch() {
     provider.shutdown().await;
     tavily.shutdown();
     exa.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_shot_cli_finishes_titles_and_uses_the_provider_only_when_configured() {
+    let turn = include_str!("../../../tests/cassettes/anthropic/text_stream.jsonl");
+    for (configured, expected, requests) in
+        [(false, "Check web search", 1), (true, "Hello, world!", 2)]
+    {
+        let env = TuiEnv::new();
+        let cassette = env._root.path().join("titles.jsonl");
+        fs::write(&cassette, turn.repeat(2)).expect("title replay");
+        let server = MockCassetteServer::start(&cassette).await;
+        env.write_models(server.base_url());
+        if configured {
+            let path = env.workspace.join("opencode.toml");
+            let project = fs::read_to_string(&path).expect("project");
+            fs::write(path, format!("title_model = \"{TEST_MODEL}\"\n{project}"))
+                .expect("explicit title model");
+        }
+        let output = env
+            .run_cli(&["run", "Check \n web   search", "--json"], &[])
+            .await;
+        assert!(output.status.success(), "{}", stderr_of(&output));
+        let list = env.run_cli(&["sessions", "--json"], &[]).await;
+        let rows: Value = serde_json::from_str(&stdout_of(&list)).expect("sessions");
+        assert_eq!(rows[0]["title"], expected);
+        assert_eq!(server.request_count(), requests);
+        server.shutdown().await;
+    }
 }

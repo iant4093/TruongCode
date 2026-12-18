@@ -94,10 +94,13 @@ pub const READ_CHUNK_BYTES: usize = 8192;
 /// Largest single `terminal_write` payload accepted over IPC.
 pub const MAX_WRITE_BYTES: usize = 1024 * 1024;
 /// How long the reader polls for a stop request before checking again (Unix).
+#[cfg(unix)]
 const READER_POLL_MS: libc::c_int = 50;
 /// Grace period for a shell to exit on its own after EOF (no stop requested).
+#[cfg(unix)]
 const NATURAL_EXIT_GRACE: Duration = Duration::from_millis(2000);
 /// Grace period for a shell to exit after `SIGHUP` before `SIGKILL` is sent.
+#[cfg(unix)]
 const HANGUP_GRACE: Duration = Duration::from_millis(500);
 /// How long to keep waiting for the child after a forced `SIGKILL`.
 const KILL_REAP_GRACE: Duration = Duration::from_millis(1500);
@@ -300,6 +303,9 @@ struct ManagerState {
 
 struct Session {
     info: TerminalInfo,
+    /// Close the entire console job before releasing the ConPTY master.
+    #[cfg(windows)]
+    _job: Option<opencode_tools::bash::ProcessTree>,
     /// Kept for `resize`; on Unix the reader thread holds a clone so the raw
     /// descriptor cannot be recycled while a poll is in flight.
     master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
@@ -427,6 +433,13 @@ impl TerminalManager {
         launch: ShellLaunch,
     ) -> Result<TerminalInfo, String> {
         let cwd = canonicalize_terminal_cwd(cwd)?;
+        #[cfg(windows)]
+        let cwd = if launch.name == "cmd" {
+            opencode_tools::bash::windows_shell_directory(&cwd)
+                .map_err(|error| error.to_string())?
+        } else {
+            cwd
+        };
         let (cols, rows) = clamp_size(cols, rows, &self.options.limits);
         let size = PtySize {
             rows,
@@ -464,6 +477,8 @@ impl TerminalManager {
         drop(slave);
         let process_id = child.process_id();
         let process_group = process_group_of(process_id);
+        #[cfg(windows)]
+        let job = opencode_tools::bash::ProcessTree::from_child(child.as_ref());
 
         let writer = match master.take_writer() {
             Ok(writer) => writer,
@@ -471,6 +486,17 @@ impl TerminalManager {
                 abort_spawned_child(&mut child, process_group);
                 return Err(format!("failed to open the terminal input stream: {error}"));
             }
+        };
+        // portable-pty uses PSEUDOCONSOLE_INHERIT_CURSOR. The webview may
+        // not yet be listening, so satisfy ConPTY's startup query here.
+        #[cfg(windows)]
+        let writer = {
+            let mut writer = writer;
+            if let Err(error) = writer.write_all(b"\x1b[1;1R").and_then(|()| writer.flush()) {
+                abort_spawned_child(&mut child, process_group);
+                return Err(format!("failed to initialize the terminal cursor: {error}"));
+            }
+            writer
         };
         let master = Arc::new(Mutex::new(master));
         let reader = match make_reader(&master) {
@@ -491,6 +517,8 @@ impl TerminalManager {
             shell: launch.name,
         };
         state.sessions.push(Session {
+            #[cfg(windows)]
+            _job: job,
             info: info.clone(),
             master: Arc::clone(&master),
             writer: Arc::new(Mutex::new(writer)),
@@ -903,12 +931,13 @@ fn resolve_windows_shell_with(env: &ShellEnvironment) -> ShellLaunch {
     let program = env
         .comspec
         .clone()
-        .filter(|value| !value.is_empty())
+        .filter(|value| Path::new(value).is_absolute())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("cmd.exe"));
+        .or_else(|| find_shell_on_path("cmd", env.path.as_deref()))
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"));
     ShellLaunch {
         program,
-        args: Vec::new(),
+        args: vec!["/D".to_owned()],
         name: "cmd".to_owned(),
     }
 }
@@ -933,7 +962,7 @@ fn curated_shell_launch(name: &str, env: &ShellEnvironment) -> Result<ShellLaunc
         .ok_or_else(|| unavailable_shell_error(name))?;
     let args = match name {
         "pwsh" | "powershell" => vec!["-NoLogo".to_owned()],
-        "cmd" => Vec::new(),
+        "cmd" => vec!["/D".to_owned()],
         _ => return Err(invalid_shell_error()),
     };
     Ok(ShellLaunch {
@@ -1053,29 +1082,8 @@ fn build_shell_command(launch: &ShellLaunch, cwd: &Path) -> CommandBuilder {
     builder.env("TERM", "xterm-256color");
     builder.env("COLORTERM", "truecolor");
     builder.env("TERM_PROGRAM", "TruongCode");
-    scrub_provider_env(&mut builder);
+    opencode_tools::bash::scrub_provider_env(&mut builder);
     builder
-}
-
-/// Remove provider API-key variables from the shell's inherited environment.
-///
-/// Mirrors the `bash` tool and MCP child scrubbers: every `*_API_KEY` variable
-/// plus the known provider key names is removed so an interactive shell cannot
-/// read keys that were exported only for the agent process. Everything else
-/// (`PATH`, `HOME`, `LANG`/`LC_*`, …) is inherited. Users who need a key inside
-/// their terminal can `export` it there themselves.
-fn scrub_provider_env(builder: &mut CommandBuilder) {
-    for (name, _value) in std::env::vars_os() {
-        let text = name.to_string_lossy();
-        let is_provider_key = text.ends_with("_API_KEY")
-            || matches!(
-                text.as_ref(),
-                "ANTHROPIC_API_KEY" | "OPENAI_API_KEY" | "META_API_KEY"
-            );
-        if is_provider_key {
-            builder.env_remove(&name);
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1197,37 +1205,44 @@ impl Reader {
 fn run_reader(
     shared: Arc<Shared>,
     id: String,
-    mut reader: Reader,
+    reader: Reader,
     mut child: Box<dyn Child + Send + Sync>,
     stop: Arc<AtomicBool>,
     process_group: Option<ProcessGroup>,
 ) {
-    let mut buffer = [0_u8; READ_CHUNK_BYTES];
-    loop {
-        if stop.load(Ordering::Relaxed) {
-            break;
+    #[cfg(unix)]
+    let status = {
+        drain_output(&shared, &id, reader, &stop);
+        let status = wait_for_child(&mut child, &stop, process_group);
+        shared
+            .lock_state()
+            .sessions
+            .retain(|session| session.info.id != id);
+        status
+    };
+    // ConPTY can keep the output pipe open after the shell exits. Wait on
+    // the child independently, then close the master outside the session
+    // lock while a reader drains the remaining bytes through EOF.
+    #[cfg(windows)]
+    let status = thread::scope(|scope| {
+        let output = thread::Builder::new()
+            .name("tc-conpty-output".into())
+            .spawn_scoped(scope, || drain_output(&shared, &id, reader, &stop));
+        if output.is_err() {
+            abort_spawned_child(&mut child, process_group);
         }
-        match reader.read(&mut buffer, &stop) {
-            ReaderChunk::Data(count) => {
-                shared.sink.output(&TerminalOutputEvent {
-                    id: id.clone(),
-                    data_base64: encode_base64(&buffer[..count]),
-                });
-            }
-            ReaderChunk::Eof | ReaderChunk::Stop => break,
-        }
-    }
-    // Closing the master on a tee hangup is what delivers SIGHUP to the
-    // terminal's foreground process group; on Unix the session was already
-    // removed by `close`, so this is the last reference. On Windows dropping
-    // the master closes the ConPTY so a blocked read returns.
-    drop(reader);
-
-    let status = wait_for_child(&mut child, &stop, process_group);
-    {
-        let mut state = shared.lock_state();
-        state.sessions.retain(|session| session.info.id != id);
-    }
+        let status = child.wait().ok();
+        let finished = {
+            let mut state = shared.lock_state();
+            state
+                .sessions
+                .iter()
+                .position(|session| session.info.id == id)
+                .map(|index| state.sessions.remove(index))
+        };
+        drop(finished);
+        status
+    });
     let exit = match &status {
         Some(status) => match status.signal() {
             Some(signal) => TerminalExitEvent {
@@ -1251,8 +1266,28 @@ fn run_reader(
     shared.reader_finished();
 }
 
+fn drain_output(shared: &Shared, id: &str, mut reader: Reader, stop: &AtomicBool) {
+    let mut buffer = [0_u8; READ_CHUNK_BYTES];
+    // Closing the pseudoconsole can itself block until its output drains.
+    #[cfg(windows)]
+    let drain = AtomicBool::new(false);
+    #[cfg(windows)]
+    let read_stop = &drain;
+    #[cfg(unix)]
+    let read_stop = stop;
+    while let ReaderChunk::Data(count) = reader.read(&mut buffer, read_stop) {
+        if !stop.load(Ordering::Relaxed) {
+            shared.sink.output(&TerminalOutputEvent {
+                id: id.to_owned(),
+                data_base64: encode_base64(&buffer[..count]),
+            });
+        }
+    }
+}
+
 /// Wait for the shell to exit, escalating to a forced kill if it ignores the
 /// hangup or hangs after the PTY closes.
+#[cfg(unix)]
 fn wait_for_child(
     child: &mut Box<dyn Child + Send + Sync>,
     stop: &AtomicBool,
@@ -1282,11 +1317,8 @@ fn wait_for_child(
         }
     }
     if status.is_none() {
-        // Final escalation: kill the whole shell process group (and the shell
-        // itself on Windows), then reap with a bounded wait.
+        // Final escalation: kill the whole group, then reap with a bounded wait.
         kill_group(process_group);
-        #[cfg(not(unix))]
-        let _ = child.kill();
         let deadline = Instant::now() + KILL_REAP_GRACE;
         while Instant::now() < deadline {
             match child.try_wait() {

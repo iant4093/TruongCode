@@ -50,7 +50,14 @@
 //! `bash_output` / `bash_wait` / `bash_kill` tools live in
 //! `crates/tools/src/background.rs`.
 
+#[cfg(windows)]
+mod windows_job;
+#[cfg(windows)]
+pub use windows_job::WindowsJob;
+
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::{self, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -315,6 +322,14 @@ pub fn shell_log_path(log_root: &Path, session_id: Uuid, shell_id: &str) -> Opti
     Some(session_log_dir(log_root, session_id).join(format!("{shell_id}.log")))
 }
 
+/// Closing an evicted entry is terminal, even when its supervisor is late.
+#[derive(Debug)]
+enum RetainedLog {
+    Pending,
+    Ready { file: File, digest: [u8; 32] },
+    Closed,
+}
+
 /// Shared state of one background shell.
 ///
 /// Created by the `bash` tool after spawning the child; the supervisor task in
@@ -337,6 +352,9 @@ pub struct ShellEntry {
     /// T90: path of the optional full log file (set once by the tool after the
     /// file exists). `None` when no log root was configured or creation failed.
     log_path: OnceLock<PathBuf>,
+    /// The original private log handle and its writer's content digest.
+    /// Never reopen the display path to serve a page of shell output.
+    retained_log: Mutex<RetainedLog>,
     /// T90: completion-event sink installed by the registry at registration.
     completion_events: Mutex<Option<broadcast::Sender<BackgroundCompletionEvent>>>,
     /// T107: redactor over the env-secret values injected into this shell at
@@ -374,6 +392,7 @@ impl ShellEntry {
             notice_claimed: AtomicBool::new(false),
             notification_id: Uuid::new_v4(),
             log_path: OnceLock::new(),
+            retained_log: Mutex::new(RetainedLog::Pending),
             completion_events: Mutex::new(None),
             redaction: Mutex::new(None),
         }
@@ -427,6 +446,39 @@ impl ShellEntry {
     /// entry is evicted or its session/workspace/registry is shut down.
     pub fn log_path(&self) -> Option<&Path> {
         self.log_path.get().map(PathBuf::as_path)
+    }
+
+    /// Transfer ownership of the original file from the shell supervisor
+    /// after its readers have finished, before publishing shell completion.
+    pub fn retain_completed_log(&self, file: File, digest: [u8; 32]) {
+        let mut slot = self.retained_log.lock().unwrap_or_else(|p| p.into_inner());
+        if matches!(*slot, RetainedLog::Pending) && self.status().is_running() {
+            *slot = RetainedLog::Ready { file, digest };
+        }
+    }
+
+    /// Read a bounded snapshot from the original file handle. The caller
+    /// must verify the returned writer digest before displaying any bytes.
+    /// Blocking I/O, only available after shell completion.
+    pub fn read_retained_log(&self) -> io::Result<Option<(Vec<u8>, [u8; 32])>> {
+        if self.status().is_running() {
+            return Ok(None);
+        }
+        let mut slot = self.retained_log.lock().unwrap_or_else(|p| p.into_inner());
+        let RetainedLog::Ready { file, digest } = &mut *slot else {
+            return Ok(None);
+        };
+        let cap = BACKGROUND_LOG_CAP_BYTES + BACKGROUND_LOG_TRUNCATION_MARKER.len();
+        file.rewind()?;
+        let mut bytes = Vec::new();
+        file.take((cap + 1) as u64).read_to_end(&mut bytes)?;
+        if bytes.len() > cap {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "background log exceeds its retention limit",
+            ));
+        }
+        Ok(Some((bytes, *digest)))
     }
 
     /// T107: install the redactor for the env-secret values injected into this
@@ -638,6 +690,50 @@ impl ShellEntry {
         self.notice_claimed
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
+    }
+
+    /// Claim one finished shell for inline delivery or an automatic notice.
+    /// A mixed wait must never drain all the other notices in this session.
+    pub(crate) fn take_notice(&self) -> Option<BackgroundNotice> {
+        let completion = self.completion()?;
+        if !self.claim_notice() {
+            return None;
+        }
+
+        // A secret can cross the notice cutoff. Scrub the retained ring before
+        // clipping in that case, while still reporting the raw byte budget.
+        let redactor = self.redactor().filter(Redactor::is_active);
+        let output = self.output(if redactor.is_some() {
+            BACKGROUND_OUTPUT_CAPACITY
+        } else {
+            NOTICE_OUTPUT_TAIL_BYTES
+        });
+        let mut output_tail = decode_for_notice(&output.bytes);
+        if let Some(redactor) = redactor {
+            output_tail = redactor.redact(&output_tail);
+        }
+        let start = output_tail
+            .ceil_char_boundary(output_tail.len().saturating_sub(NOTICE_OUTPUT_TAIL_BYTES));
+        output_tail.drain(..start);
+        Some(BackgroundNotice {
+            shell_id: self.id().to_owned(),
+            notification_id: self.notification_id(),
+            session_id: self.session_id(),
+            command: self.redact_text(self.command()),
+            status: completion.status,
+            exit_code: completion.exit_code,
+            signal: completion.signal,
+            started_at: self.started_at(),
+            completed_at: completion.completed_at,
+            duration_ms: duration_ms(self.started_at(), completion.completed_at),
+            output_tail,
+            output_tail_bytes: output.returned_bytes.min(NOTICE_OUTPUT_TAIL_BYTES),
+            total_output_bytes: output.total_bytes,
+            truncated: output.truncated
+                || output.returned_bytes > NOTICE_OUTPUT_TAIL_BYTES
+                || start > 0,
+            log_path: self.log_path().map(crate::normalize_path),
+        })
     }
 
     /// Whether the completion notice has already been claimed.
@@ -942,38 +1038,11 @@ impl BackgroundShells {
     /// `session_id`, oldest completion first. Each notice is claimed at most
     /// once; a shell still running never produces one.
     pub fn take_pending_notices(&self, session_id: Uuid) -> Vec<BackgroundNotice> {
-        let entries = self.list(session_id);
-        let mut notices = Vec::new();
-        for entry in entries {
-            let Some(completion) = entry.completion() else {
-                continue;
-            };
-            if !entry.claim_notice() {
-                continue;
-            }
-            let output = entry.output(NOTICE_OUTPUT_TAIL_BYTES);
-            let output_tail = crate::background_shells::decode_for_notice(&output.bytes);
-            // T107: the notice is model-facing; never surface injected secret
-            // values in its bounded output tail.
-            let output_tail = entry.redact_text(&output_tail);
-            notices.push(BackgroundNotice {
-                shell_id: entry.id().to_owned(),
-                notification_id: entry.notification_id(),
-                session_id,
-                command: entry.command().to_owned(),
-                status: completion.status,
-                exit_code: completion.exit_code,
-                signal: completion.signal,
-                started_at: entry.started_at(),
-                completed_at: completion.completed_at,
-                duration_ms: duration_ms(entry.started_at(), completion.completed_at),
-                output_tail,
-                output_tail_bytes: output.returned_bytes,
-                total_output_bytes: output.total_bytes,
-                truncated: output.truncated,
-                log_path: entry.log_path().map(crate::normalize_path),
-            });
-        }
+        let mut notices: Vec<_> = self
+            .list(session_id)
+            .iter()
+            .filter_map(|entry| entry.take_notice())
+            .collect();
         notices.sort_by(|left, right| {
             left.completed_at
                 .cmp(&right.completed_at)
@@ -1151,6 +1220,9 @@ impl BackgroundShells {
 /// hostile path can never make this delete anything outside the log root).
 fn remove_entry_logs(entries: &[Arc<ShellEntry>]) {
     for entry in entries {
+        // Close before unlinking (especially on Windows). External entry
+        // references must not keep the log readable after registry removal.
+        *entry.retained_log.lock().unwrap_or_else(|p| p.into_inner()) = RetainedLog::Closed;
         let Some(path) = entry.log_path() else {
             continue;
         };

@@ -240,7 +240,7 @@ fn split_extension(name: &str) -> (&str, &str) {
 /// The candidate is *not* percent-decoded here: suggestions from the platform
 /// are already decoded names, and decoding a second time would corrupt a
 /// literal `%20` the user meant to keep. URL path segments are decoded by
-/// [`last_url_segment`] before reaching this function.
+/// `last_url_segment` before reaching this function.
 pub fn sanitize_download_candidate(raw: &str) -> Option<String> {
     // Keep only the last non-empty segment of any path-like value.
     let segment = raw
@@ -1174,29 +1174,26 @@ mod tests {
 
     #[test]
     fn downloads_dir_resolution_prefers_user_downloads_then_fallback() {
-        let home = Path::new("/home/alice");
-        let downloads = Path::new("/home/alice/Downloads");
-        let xdg = Path::new("/data/xdg");
+        let root = temp_root();
+        let home = &root.path().join("alice");
+        let downloads = &home.join("Downloads");
+        let xdg = &root.path().join("data/xdg");
         assert_eq!(
             resolve_downloads_dir(Some(downloads), Some(xdg), Some(home)),
-            Some(PathBuf::from("/home/alice/Downloads/TruongCode"))
+            Some(downloads.join("TruongCode"))
         );
         assert_eq!(
             resolve_downloads_dir(None, Some(xdg), Some(home)),
-            Some(PathBuf::from("/data/xdg/opencode-rs/downloads"))
+            Some(xdg.join("opencode-rs/downloads"))
         );
         assert_eq!(
             resolve_downloads_dir(None, None, Some(home)),
-            Some(PathBuf::from(
-                "/home/alice/.local/share/opencode-rs/downloads"
-            ))
+            Some(home.join(".local/share/opencode-rs/downloads"))
         );
         // Relative inputs are ignored rather than resolved against the cwd.
         assert_eq!(
             resolve_downloads_dir(Some(Path::new("relative/Downloads")), None, Some(home)),
-            Some(PathBuf::from(
-                "/home/alice/.local/share/opencode-rs/downloads"
-            ))
+            Some(home.join(".local/share/opencode-rs/downloads"))
         );
         assert_eq!(resolve_downloads_dir(None, None, None), None);
     }
@@ -1234,9 +1231,9 @@ mod tests {
         let root = temp_root();
         let real = root.path().join("real");
         fs::create_dir_all(&real).expect("real");
-        let link = root.path().join("link");
         #[cfg(unix)]
         {
+            let link = root.path().join("link");
             std::os::unix::fs::symlink(&real, &link).expect("symlink");
             let error = prepare_downloads_dir(&link).expect_err("symlink rejected");
             assert!(error.contains("symbolic link"), "{error}");
@@ -1254,22 +1251,14 @@ mod tests {
 
     #[test]
     fn is_direct_child_refuses_escapes_and_nested_paths() {
-        let dir = Path::new("/managed/TruongCode");
-        assert!(is_direct_child(
-            dir,
-            Path::new("/managed/TruongCode/file.txt")
-        ));
-        assert!(!is_direct_child(
-            dir,
-            Path::new("/managed/TruongCode/sub/file.txt")
-        ));
-        assert!(!is_direct_child(dir, Path::new("/managed/other.txt")));
-        assert!(!is_direct_child(dir, Path::new("/managed/TruongCode")));
+        let root = temp_root();
+        let dir = &root.path().join("TruongCode");
+        assert!(is_direct_child(dir, &dir.join("file.txt")));
+        assert!(!is_direct_child(dir, &dir.join("sub/file.txt")));
+        assert!(!is_direct_child(dir, &root.path().join("other.txt")));
+        assert!(!is_direct_child(dir, dir));
         assert!(!is_direct_child(dir, Path::new("file.txt")));
-        assert!(!is_direct_child(
-            dir,
-            Path::new("/managed/TruongCode/../other.txt")
-        ));
+        assert!(!is_direct_child(dir, &dir.join("../other.txt")));
     }
 
     #[test]
@@ -1511,15 +1500,19 @@ mod tests {
         let root = temp_root();
         let (mut store, dir) = store_for(root.path());
         let target = url("http://127.0.0.1:4188/x.txt");
-        let (requested, _destination) = store
+        let (requested, destination) = store
             .request(None, None, &target, Some("x.txt"))
             .expect("request");
+        assert!(is_direct_child(
+            &fs::canonicalize(&dir).expect("canonical dir"),
+            &destination
+        ));
         // Replace the reserved destination with a symlink to an outside file.
         let outside = root.path().join("keep-me.txt");
         write_file(&outside, b"important");
         #[cfg(unix)]
         {
-            let _ = fs::remove_file(&_destination);
+            let _ = fs::remove_file(&destination);
             let canonical_dir = fs::canonicalize(&dir).expect("canonical dir");
             std::os::unix::fs::symlink(&outside, canonical_dir.join("x.txt")).expect("symlink");
         }

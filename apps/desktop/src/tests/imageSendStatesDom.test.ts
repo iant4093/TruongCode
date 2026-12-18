@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { Composer } from '../components/Composer';
 import { TurnCard } from '../components/TurnCard';
 import { beginOptimisticTurn, initialState } from '../lib/workbench';
-import { imageDataUrl, type ImageOptimizationInfo, type PendingImage } from '../lib/attachments';
+import { imageDataUrl, type ImageOptimizationInfo, type PendingImage, type PendingAttachment } from '../lib/attachments';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -38,7 +38,7 @@ function composerImage(overrides: Partial<PendingImage> = {}): PendingImage {
   };
 }
 
-function renderComposer(root: Root, images: PendingImage[]): void {
+function renderComposer(root: Root, images: PendingAttachment[]): void {
   act(() => {
     root.render(
       createElement(Composer, {
@@ -87,8 +87,8 @@ function renderComposer(root: Root, images: PendingImage[]): void {
         onSteer: noop,
         queuedCount: 0,
         onCancel: noop,
-        images,
-        onImagesChange: noop,
+        attachments: images,
+        onAttachmentsChange: noop,
         quotes: [],
         onRemoveQuote: noop,
         onClearQuotes: noop,
@@ -129,6 +129,14 @@ describe('T63 composer staged-image metadata', () => {
     expect(container.querySelector('.composer-attachment-thumb')?.getAttribute('src')).toBe(
       `data:image/webp;base64,${WEBP_B64}`,
     );
+  });
+
+  it('stages a PDF chip with a remove button and never renders file bytes', () => {
+    const data = btoa('%PDF-1.7');
+    renderComposer(root, [{ id: 'a', name: 'notes.pdf', media_type: 'application/pdf', data, size: 8 }]);
+    expect(container.querySelector('[data-testid=composer-document]')?.textContent).toContain('notes.pdf');
+    expect(container.querySelector('[aria-label="Remove notes.pdf"]')).not.toBeNull();
+    expect(container.innerHTML).not.toContain(data);
   });
 
   it('shows no resize note for a small byte-identical image', () => {
@@ -196,6 +204,19 @@ describe('T63 TurnCard sending state', () => {
     renderTurn(turn, false);
     expect(container.querySelector('[data-testid="image-sending"]')).toBeNull();
     expect(container.textContent).toContain('Waiting for the first token');
+  });
+
+  it('renders a PDF-only request with an accessible chip during send', () => {
+    const data = btoa('%PDF-1.7');
+    const turn = beginOptimisticTurn(initialState(), '', 1000, [
+      { media_type: 'application/pdf', name: '/sensitive/path/notes.pdf', data },
+    ]).turns[0];
+    renderTurn(turn, true);
+    expect(container.querySelector('[data-testid=turn-document]')?.textContent).toContain('notes.pdf');
+    expect(container.textContent).toContain('Sending attachments');
+    expect(container.innerHTML).not.toContain(data);
+    expect(container.innerHTML).not.toContain('/sensitive/path/');
+    expect(container.querySelector('.turn-attachments img')).toBeNull();
   });
 
   it('keeps Waiting for the first token… for a text-only send', () => {

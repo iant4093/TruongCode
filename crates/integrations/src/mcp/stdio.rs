@@ -1,7 +1,6 @@
 //! Stdio transport: spawn a child process and speak newline-delimited JSON-RPC.
 
 use std::collections::HashMap;
-use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
@@ -9,13 +8,14 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::process::ChildStdin;
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 
 use super::protocol;
 use super::transport::{NotificationHandler, RpcTransport};
 use super::{McpError, McpServerConfig};
+use crate::child_command::ServerChild;
 
 /// How long `close` waits for a child to exit after its stdin is closed before killing it.
 const GRACEFUL_EXIT_TIMEOUT: Duration = Duration::from_millis(100);
@@ -103,7 +103,7 @@ impl Drop for PendingGuard<'_> {
 /// Stdio JSON-RPC transport over a spawned child process.
 pub(crate) struct StdioTransport {
     shared: Arc<StdioShared>,
-    child: StdMutex<Option<Child>>,
+    child: StdMutex<Option<ServerChild>>,
     tasks: StdMutex<Vec<JoinHandle<()>>>,
     shutdown_started: AtomicBool,
 }
@@ -121,44 +121,35 @@ impl StdioTransport {
                 message: "stdio transport requires a non-empty `command`".to_owned(),
             })?;
 
-        let mut child_command = Command::new(command);
-        child_command.args(&config.args);
-        // The child inherits the parent environment; `env` entries extend/override it.
-        // Provider key variables exported for the agent itself are scrubbed so an
-        // MCP server cannot read them just by existing. An entry explicitly set in
-        // the (trusted, global) server config may still pass one through.
-        for (name, _value) in std::env::vars_os() {
-            let name_text = name.to_string_lossy();
-            let is_provider_key = name_text.ends_with("_API_KEY")
-                || matches!(
-                    name_text.as_ref(),
-                    "ANTHROPIC_API_KEY" | "OPENAI_API_KEY" | "META_API_KEY"
-                );
-            if is_provider_key && !config.env.contains_key(name_text.as_ref()) {
-                child_command.env_remove(&name);
-            }
-        }
-        child_command.envs(config.env.iter());
-        if let Some(cwd) = config.cwd.as_deref().filter(|value| !value.is_empty()) {
-            child_command.current_dir(cwd);
-        }
-        child_command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        child_command.kill_on_drop(true);
-
-        let mut child = child_command.spawn().map_err(|error| McpError::Spawn {
-            server: server.to_owned(),
-            message: format!("failed to spawn `{command}`: {error}"),
-        })?;
+        let cwd = config
+            .cwd
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .map(std::path::Path::new);
+        let mut child = crate::child_command::spawn(command, &config.args, &config.env, cwd)
+            .map_err(|error| McpError::Spawn {
+                server: server.to_owned(),
+                message: format!("failed to spawn `{command}`: {error}"),
+            })?;
         let missing_pipe = |pipe: &str| McpError::Spawn {
             server: server.to_owned(),
             message: format!("spawned child did not expose a {pipe} pipe"),
         };
-        let stdin = child.stdin.take().ok_or_else(|| missing_pipe("stdin"))?;
-        let stdout = child.stdout.take().ok_or_else(|| missing_pipe("stdout"))?;
-        let stderr = child.stderr.take().ok_or_else(|| missing_pipe("stderr"))?;
+        let stdin = child
+            .process
+            .stdin
+            .take()
+            .ok_or_else(|| missing_pipe("stdin"))?;
+        let stdout = child
+            .process
+            .stdout
+            .take()
+            .ok_or_else(|| missing_pipe("stdout"))?;
+        let stderr = child
+            .process
+            .stderr
+            .take()
+            .ok_or_else(|| missing_pipe("stderr"))?;
 
         let shared = Arc::new(StdioShared {
             server: server.to_owned(),
@@ -288,7 +279,7 @@ impl StdioTransport {
         tasks.drain(..).collect()
     }
 
-    fn take_child(&self) -> Option<Child> {
+    fn take_child(&self) -> Option<ServerChild> {
         self.child
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -312,12 +303,12 @@ impl StdioTransport {
         }
         if let Some(mut child) = self.take_child() {
             let exited_gracefully = matches!(
-                tokio::time::timeout(GRACEFUL_EXIT_TIMEOUT, child.wait()).await,
+                tokio::time::timeout(GRACEFUL_EXIT_TIMEOUT, child.process.wait()).await,
                 Ok(Ok(_))
             );
             if !exited_gracefully {
                 let _ = child.start_kill();
-                match tokio::time::timeout(REAP_TIMEOUT, child.wait()).await {
+                match tokio::time::timeout(REAP_TIMEOUT, child.process.wait()).await {
                     Ok(Ok(_)) => {}
                     Ok(Err(error)) => tracing::debug!(
                         target: "opencode_integrations::mcp",

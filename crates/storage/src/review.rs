@@ -724,7 +724,6 @@ impl ReviewGit<'_> {
     fn command(&self) -> Command {
         let mut command = git_command(self.git_dir, Some(self.work_tree));
         command
-            .current_dir(self.work_tree)
             .env("GIT_INDEX_FILE", self.index)
             // Literal pathspecs on every command: snapshot paths are exact
             // files, so names containing `*`, `?` or `[` must never expand as

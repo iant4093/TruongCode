@@ -53,11 +53,13 @@ import {
   deleteMcpServer,
   deleteSession,
   exportSessionJson,
+  exportSanitizedSessionJson,
   forkSession,
   forkSessionFromMessage,
   getAppVersion,
   getComposerMenu,
   getHomeOverview,
+  getSessionArchives,
   getSettingsOverview,
   getSetupInfo,
   getWorktreeSettings,
@@ -109,7 +111,9 @@ import {
   setModel,
   setMcpServerEnabled,
   setPermission,
+  setWebsearchProvider,
   setReasoningEffort,
+  setSessionArchived,
   setSubagentModel,
   setTitleModel,
   setWorktreeStartup,
@@ -157,6 +161,7 @@ import {
   type SetupInfo,
   type SteerPromptResult,
   type UpdateProgress,
+  type WebsearchProviderId,
   type WorkspaceFilesChangedEvent,
   type WorkspaceSnapshot,
   type WorktreeCreateResult,
@@ -187,6 +192,8 @@ import {
   type ContextMenuIcon,
 } from './components/ContextMenu';
 import { Composer } from './components/Composer';
+import { WorkerTranscript } from './components/WorkerTranscript';
+import { workerParentId } from './lib/workerTranscript';
 import { DeleteSessionModal } from './components/DeleteSessionModal';
 import { FileViewer } from './components/FileViewer';
 import { FilesPanel } from './components/FilesPanel';
@@ -276,6 +283,7 @@ import {
   matchCustomCommandDraft,
 } from './lib/commands';
 import { sameProjectPath, shellBreadcrumb } from './lib/projects';
+import { normalizeWebsearchProvider, websearchProviderLabel } from './lib/websearch';
 import {
   closeWorkspaceDock,
   closeWorkspaceDockTab,
@@ -457,11 +465,13 @@ import {
   type QueueStore,
   type QueuedPrompt,
 } from './lib/followups';
+import { ArchiveSync, mergeSessionArchives } from './lib/archive';
 import type { SessionActionId } from './lib/sessionActions';
 import {
   IMAGE_ERRORS,
   attachmentInputs,
-  type PendingImage,
+  sameComposerOrigin,
+  type PendingAttachment,
 } from './lib/attachments';
 import {
   defaultSessionExportPath,
@@ -483,7 +493,6 @@ import {
   markSessionUnread,
   saveSessionState,
   shouldMarkUnreadOnTurnFinish,
-  toggleArchived,
   toggleHidden,
   toggleMuted,
   togglePinned,
@@ -637,14 +646,14 @@ interface AppState {
   /** Composer text saved when history browsing started (restored after newest). */
   historyDraft: string;
   /**
-   * Staged image attachments (T34). In-memory only: never written to
+   * Staged images and PDFs. In-memory only: never written to
    * localStorage and never restored after a reload. Cleared on a successful
    * send or when the active session changes; restored when `send_prompt`
    * rejects (mirroring the text draft).
    */
-  pendingImages: PendingImage[];
+  pendingAttachments: PendingAttachment[];
   /**
-   * T63: optimistic turn whose `send_prompt` request (carrying images) is
+   * T63: optimistic turn whose `send_prompt` request (carrying attachments) is
    * still in flight. The turn card shows `Sending image…` until the host
    * accepts the payload (or first token/turn events arrive); cleared in the
    * send's `finally`, so a rejected send falls back to its restored draft.
@@ -652,7 +661,7 @@ interface AppState {
   sendingTurnId: string | null;
   /**
    * T46: quoted passages attached to the composer. In-memory only (like
-   * `pendingImages`): cleared on a session switch and after a successful
+   * `pendingAttachments`): cleared on a session switch and after a successful
    * send/queue, restored when a send fails. Drafts persist the raw text only.
    */
   quotes: readonly MessageQuote[];
@@ -695,6 +704,9 @@ interface AppState {
   /** T90: background-shell auto-resume preference change in flight + inline error. */
   autoResumePending: boolean;
   autoResumeError: string | null;
+  /** T116: default web-search provider change in flight + inline error. */
+  websearchProviderPending: boolean;
+  websearchProviderError: string | null;
   /** Subagent (Explore) model change in flight + inline error (T41). */
   subagentModelPending: boolean;
   subagentModelError: string | null;
@@ -865,7 +877,7 @@ interface AppState {
 
 const nativeMacTitlebar =
   typeof navigator !== 'undefined' && /Mac/.test(navigator.platform);
-const windowsCaption = !nativeMacTitlebar && isWindowsPlatform();
+const windowsCaption = isTauri() && !nativeMacTitlebar && isWindowsPlatform();
 
 const NO_SESSION_IDS: string[] = [];
 
@@ -1026,7 +1038,7 @@ function initialAppState(): AppState {
     draft: '',
     historyCursor: null,
     historyDraft: '',
-    pendingImages: [],
+    pendingAttachments: [],
     sendingTurnId: null,
     quotes: [],
     historyNavSignal: 0,
@@ -1048,6 +1060,8 @@ function initialAppState(): AppState {
     titleModelError: null,
     autoResumePending: false,
     autoResumeError: null,
+    websearchProviderPending: false,
+    websearchProviderError: null,
     subagentModelPending: false,
     subagentModelError: null,
     generalModelPending: false,
@@ -1176,18 +1190,22 @@ export function App() {
     [state.preferences.keymapOverrides],
   );
 
-  // T34: staged images belong to the thread they were attached to and live in
+  // T34: staged attachments belong to the thread they were attached to and live in
   // memory only. Switching sessions/tabs clears them so an image staged for
   // one thread can never be sent into another; a reload loses them by design.
-  const imagesSessionRef = useRef<string | null>(state.board.activeSessionId);
+  const attachmentsOriginRef = useRef({
+    activeSessionId: state.board.activeSessionId,
+    workspacePath: state.board.workspacePath,
+  });
   useEffect(() => {
-    if (imagesSessionRef.current === state.board.activeSessionId) return;
-    imagesSessionRef.current = state.board.activeSessionId;
-    update((s) => (s.pendingImages.length > 0 ? { ...s, pendingImages: [] } : s));
-  }, [state.board.activeSessionId, update]);
+    const { activeSessionId, workspacePath } = state.board;
+    if (sameComposerOrigin(attachmentsOriginRef.current, state.board)) return;
+    attachmentsOriginRef.current = { activeSessionId, workspacePath };
+    update((s) => (s.pendingAttachments.length > 0 ? { ...s, pendingAttachments: [] } : s));
+  }, [state.board.activeSessionId, state.board.workspacePath, update]);
 
   // T46: quote cards belong to the thread they were captured in and live in
-  // memory only (same per-session containment as pending images). Switching
+  // memory only (same per-session containment as pending attachments). Switching
   // sessions/tabs clears them so a quote can never ride along into another
   // thread; a reload loses the cards by design while the raw draft persists.
   const quotesSessionRef = useRef<string | null>(state.board.activeSessionId);
@@ -1202,12 +1220,15 @@ export function App() {
   // switch), so sessions stored with the legacy `plan` mode are normalized to
   // the straight agentic Build flow once per load. `switch_mode` is the real
   // runtime switch: it updates the runner's advertised tools and persists the
-  // session row, so a legacy read-only session is never trapped. Explore
-  // subagent sessions stay read-only and are never normalized.
+  // session row. Merely inspecting a worker must never change its mode.
   const legacyNormalizeRef = useRef<{ sessionId: string; attempts: number } | null>(null);
   useEffect(() => {
     if (state.phase !== 'ready') return;
-    if (state.board.mode !== 'plan' || state.board.activeSessionId === null) {
+    if (
+      state.board.mode !== 'plan' ||
+      state.board.activeSessionId === null ||
+      workerParentId(state.board) !== null
+    ) {
       legacyNormalizeRef.current = null;
       return;
     }
@@ -1249,6 +1270,7 @@ export function App() {
     state.phase,
     state.board.mode,
     state.board.activeSessionId,
+    state.board.activeSession?.parent_id,
     state.legacyModePending,
     state.resyncing,
     state.pendingSessionId,
@@ -1302,6 +1324,10 @@ export function App() {
   );
   const newThreadMetaRef = useRef<NewThreadDraftMeta | null>(newThreadMeta);
   newThreadMetaRef.current = newThreadMeta;
+  const [archiveSync] = useState(() => new ArchiveSync(
+    () => getSessionArchives(),
+    (id, archived) => setSessionArchived(id, archived),
+  ));
   const pruneDoneRef = useRef(false);
   const emptySessionsSeqRef = useRef(0);
 
@@ -1750,8 +1776,8 @@ export function App() {
     if (pending === null || drainingRef.current) return;
     const cur = ref.current;
     if (cur.phase !== 'ready') return;
-    if (cur.pendingSessionId !== null) {
-      // A session switch is in flight; never auto-send into the old thread.
+    if (cur.pendingSessionId !== null || workerParentId(cur.board) !== null) {
+      // A session switch is in flight or a worker is displayed; never auto-send into the old thread.
       pendingDrainRef.current = null;
       clearDrainTimer();
       return;
@@ -1843,6 +1869,13 @@ export function App() {
     try {
       for (let attempt = 0; attempt < 15; attempt += 1) {
         if (heldQueuesRef.current.has(bucket)) return;
+        // A worker may have a saved queue from an older version. Keep the
+        // local data, but never submit it when the worker finishes.
+        const cached = hiddenRunningRef.current.get(sessionId);
+        if (
+          workerParentId(ref.current.board, sessionId) !== null ||
+          (cached && workerParentId(cached.board, sessionId) !== null)
+        ) return;
         const item = queueForSession(queuesRef.current, sessionId)[0];
         if (item === undefined) return;
         try {
@@ -1907,6 +1940,7 @@ export function App() {
   ): Promise<void> {
     if (drainingRef.current) return;
     const cur = ref.current;
+    if (workerParentId(cur.board) !== null) return;
     if (
       cur.phase !== 'ready' ||
       cur.resyncing ||
@@ -2065,10 +2099,11 @@ export function App() {
   async function handleQueueDraft() {
     flushPendingDeltas();
     const cur = ref.current;
+    if (workerParentId(cur.board) !== null) return;
     // T34: the queue is text-only. Never enqueue (or silently drop) a prompt
-    // while images are staged; the composer blocks Enter/Alt+Enter/Queue with
+    // while attachments are staged; the composer blocks Enter/Alt+Enter/Queue with
     // the same short toast, and this is the App-side guard for any caller.
-    if (cur.pendingImages.length > 0) {
+    if (cur.pendingAttachments.length > 0) {
       pushToast(
         'error',
         cur.board.busy || cur.board.cancelling ? IMAGE_ERRORS.busy : IMAGE_ERRORS.notQueueable,
@@ -2086,6 +2121,7 @@ export function App() {
     // T57: queue the expanded MCP prompt text (arguments validated first); on
     // error the raw command draft, quotes and queue stay untouched.
     const expanded = await expandCommandDraft(cur.draft);
+    if (ref.current.pendingSessionId !== null || workerParentId(ref.current.board) !== null) return;
     if (expanded !== null && 'busy' in expanded) return;
     if (expanded !== null && 'error' in expanded) {
       pushToast('error', expanded.error);
@@ -2155,8 +2191,9 @@ export function App() {
   async function handleSteerDraft() {
     flushPendingDeltas();
     const cur = ref.current;
+    if (workerParentId(cur.board) !== null) return;
     if (cur.phase !== 'ready' || cur.resyncing || cur.pendingSessionId !== null) return;
-    if (cur.pendingImages.length > 0) {
+    if (cur.pendingAttachments.length > 0) {
       pushToast('error', IMAGE_ERRORS.steer);
       return;
     }
@@ -2164,6 +2201,7 @@ export function App() {
     // T57: steer carries the expanded MCP prompt text; a validation/transport
     // error leaves the raw command draft in place and toasts.
     const expanded = await expandCommandDraft(cur.draft);
+    if (ref.current.pendingSessionId !== null || workerParentId(ref.current.board) !== null) return;
     if (expanded !== null && 'busy' in expanded) return;
     if (expanded !== null && 'error' in expanded) {
       pushToast('error', expanded.error);
@@ -2236,6 +2274,7 @@ export function App() {
   /** "Send next" on the strip: resume a held queue (or retry a failed prompt). */
   function handleSendNext() {
     const cur = ref.current;
+    if (workerParentId(cur.board) !== null) return;
     if (
       cur.phase !== 'ready' ||
       cur.board.busy ||
@@ -2511,6 +2550,13 @@ export function App() {
     if (!force && now - overviewAtRef.current < 1500) return;
     overviewAtRef.current = now;
     const seq = (overviewSeqRef.current += 1);
+    // This refresh also runs at bootstrap, after setup and on focus resync.
+    // Keep it independent from overview failures and startup readiness.
+    void archiveSync.refresh((overrides, protectedIds) => {
+      const current = ref.current.sessionUi;
+      const next = mergeSessionArchives(current, overrides, protectedIds);
+      if (next !== current) commitSessionUi(next);
+    });
     update((s) => (s.phase === 'ready' ? { ...s, overviewLoading: true } : s));
     try {
       const overview = await getHomeOverview();
@@ -2941,6 +2987,63 @@ export function App() {
       const message = describeError(reason);
       update((s) => ({ ...s, autoResumePending: false, autoResumeError: message }));
       pushToast('error', `Could not update background auto-resume: ${message}`);
+    }
+  }
+
+  // Settings → Preferences → Web search: T116 default provider preference.
+  // The host persists `[websearch] provider` in the global config; the
+  // `websearch` tool and `test_websearch` read the global config live, so no
+  // runtime rebuild, restart or idle turn is required. Optimistic: the select
+  // shows the chosen provider immediately and rolls back to the previous
+  // overview if the save fails (inline error + toast).
+  async function handleSetWebsearchProvider(next: WebsearchProviderId) {
+    const cur = ref.current;
+    if (cur.phase !== 'ready' || cur.websearchProviderPending || isUpdateInFlight(cur.update.phase)) {
+      return;
+    }
+    const provider = normalizeWebsearchProvider(next);
+    const previous = cur.settingsOverview;
+    if (previous === null || provider === previous.websearch_provider) return;
+    settingsSeqRef.current += 1; // invalidate any in-flight overview refresh
+    update((s) => ({
+      ...s,
+      settingsLoading: false,
+      websearchProviderPending: true,
+      websearchProviderError: null,
+      settingsOverview:
+        s.settingsOverview === null
+          ? s.settingsOverview
+          : { ...s.settingsOverview, websearch_provider: provider },
+    }));
+    try {
+      const overview = await setWebsearchProvider(provider);
+      update((s) => ({
+        ...s,
+        // Merge only this preference. Another settings command may have
+        // finished, or the workspace may have changed, during the IPC call.
+        settingsOverview: s.settingsOverview && {
+          ...s.settingsOverview,
+          websearch_provider: overview.websearch_provider,
+        },
+        websearchProviderPending: false,
+        websearchProviderError: null,
+      }));
+      pushToast(
+        'success',
+        `Web search provider set to ${websearchProviderLabel(provider)}. Applies to the next search in desktop, TUI and CLI.`,
+      );
+    } catch (reason) {
+      const message = describeError(reason);
+      update((s) => ({
+        ...s,
+        settingsOverview: s.settingsOverview && {
+          ...s.settingsOverview,
+          websearch_provider: previous.websearch_provider,
+        },
+        websearchProviderPending: false,
+        websearchProviderError: message,
+      }));
+      pushToast('error', `Could not update the web search provider: ${message}`);
     }
   }
 
@@ -3919,6 +4022,7 @@ export function App() {
     board: WorkbenchState,
     sessionId: string,
   ): { board: WorkbenchState; changed: boolean; dropped: number } {
+    if (workerParentId(board, sessionId) !== null) return { board, changed: false, dropped: 0 };
     const pending = board.turns.filter((turn) => turn.steerPending === true);
     if (pending.length === 0) return { board, changed: false, dropped: 0 };
     let store = queuesRef.current;
@@ -4620,6 +4724,7 @@ export function App() {
           heldQueuesRef.current.has(finishedBucket) ||
           (awaitingAdoption && heldQueuesRef.current.has(NEW_THREAD_QUEUE_KEY));
         if (
+          workerParentId(nextBoard, finishedSessionId) === null &&
           shouldAutoDrainFollowUp({
             reason: event.reason,
             queueCount: queuedCount,
@@ -4782,7 +4887,7 @@ export function App() {
       ...s,
       board: stateFromSnapshot(snapshot, undefined, { fresh: true }),
       draft: nextDraft,
-      pendingImages: [],
+      pendingAttachments: [],
       quotes: [],
       historyCursor: sameSession ? s.historyCursor : null,
       historyDraft: sameSession ? s.historyDraft : '',
@@ -4812,15 +4917,16 @@ export function App() {
   async function handleSend() {
     flushPendingDeltas();
     const cur = ref.current;
+    if (workerParentId(cur.board) !== null) return;
     if (
       cur.phase !== 'ready' ||
       cur.board.busy ||
       cur.resyncing ||
       cur.pendingSessionId !== null ||
       currentPermission(cur.board.permissions) !== null ||
-      // T46: quotes alone are not sendable — text or images are still
+      // T46: quotes alone are not sendable — text or attachments are still
       // required (the same pure rule drives Composer's Send/Enter and canSend).
-      !hasSendablePrompt(cur.draft, cur.pendingImages.length)
+      !hasSendablePrompt(cur.draft, cur.pendingAttachments.length)
     ) {
       return;
     }
@@ -4834,6 +4940,17 @@ export function App() {
     // the rendered `prompts/get` text before anything is cleared or sent; a
     // validation/transport error keeps the draft untouched and toasts.
     const expanded = await expandCommandDraft(cur.draft);
+    // A prompt expansion can await an MCP server. Never send its result
+    // or the original files into a newly selected chat or over a newer edit.
+    const current = ref.current;
+    if (workerParentId(current.board) !== null || !sameComposerOrigin(cur.board, current.board) ||
+        current.pendingSessionId !== null ||
+        current.board.busy || current.draft !== cur.draft ||
+        current.pendingAttachments !== cur.pendingAttachments || current.quotes !== cur.quotes) {
+      sendInFlightRef.current = false;
+      pushToast('info', 'The conversation or draft changed. Nothing was sent.');
+      return;
+    }
     if (expanded !== null && 'busy' in expanded) {
       sendInFlightRef.current = false;
       return;
@@ -4854,21 +4971,29 @@ export function App() {
     const rawPrompt = expanded?.text ?? rawDraft;
     const prompt = composePromptWithQuotes(rawPrompt, cur.quotes);
     const quotes = cur.quotes;
-    // T34: snapshot the staged images for this send. They are cleared
+    // T34: snapshot the staged attachments for this send. They are cleared
     // optimistically below (like the draft) and restored if `send_prompt`
     // rejects; the host re-validates every image regardless.
-    const images = cur.pendingImages;
+    const attachments = cur.pendingAttachments;
     // Captured before the send: a `session_created` event may adopt a freshly
     // created session while `send_prompt` is still in flight, so the board's
     // active id at resolution time is not a reliable "was new thread" signal.
     const startingSessionId = cur.board.activeSessionId;
+    function failedInAnotherChat(reason: unknown): boolean {
+      if (sameComposerOrigin(cur.board, ref.current.board)) return false;
+      if (startingSessionId !== null && !draftForSession(startingSessionId)) {
+        persistDraftForSession(startingSessionId, rawDraft);
+      }
+      pushToast('error', describeError(reason));
+      return true;
+    }
     // T91: per-invocation overrides from the typed custom command's
     // frontmatter (`null` for every other draft, keeping old payloads intact).
     const overrides = expanded?.overrides ?? null;
-    if (overrides?.subtask === true && images.length > 0) {
+    if (overrides?.subtask === true && attachments.length > 0) {
       pushToast(
         'error',
-        'Subtask commands are text-only — remove the staged images or turn off Run as subtask.',
+        'Subtask commands are text-only — remove the staged attachments or turn off Run as subtask.',
       );
       sendInFlightRef.current = false;
       return;
@@ -4921,6 +5046,7 @@ export function App() {
         );
         void resync();
       } catch (reason) {
+        if (failedInAnotherChat(reason)) return;
         const message = describeError(reason);
         if (ref.current.draft.length === 0) {
           persistDraftForSession(ref.current.board.activeSessionId, rawDraft);
@@ -4946,7 +5072,7 @@ export function App() {
       cur.board,
       prompt,
       Date.now(),
-      attachmentInputs(images),
+      attachmentInputs(attachments),
     );
     const turnId = optimistic.turns[optimistic.turns.length - 1]?.id ?? null;
     update((s) => ({
@@ -4954,7 +5080,7 @@ export function App() {
       board: optimistic,
       sendingTurnId: turnId,
       draft: '',
-      pendingImages: [],
+      pendingAttachments: [],
       quotes: [],
       historyCursor: null,
       historyDraft: '',
@@ -4966,8 +5092,8 @@ export function App() {
       // Image-only sends pass an empty prompt plus attachments; text-only
       // sends keep the exact historical `sendPrompt(prompt)` payload.
       const result =
-        images.length > 0
-          ? await sendPrompt(prompt, attachmentInputs(images), overrides)
+        attachments.length > 0
+          ? await sendPrompt(prompt, attachmentInputs(attachments), overrides)
           : await sendPrompt(prompt, undefined, overrides);
       // Remember real prompts (trimmed, newest first, consecutive duplicates
       // collapsed). Slash commands never reach handleSend.
@@ -4987,6 +5113,7 @@ export function App() {
       afterSessionAdopted(result.session_id, migrated);
       lastResyncAtRef.current = Date.now();
     } catch (reason) {
+      if (failedInAnotherChat(reason)) return;
       let next = ref.current.board;
       if (turnId) {
         next = rollbackOptimisticTurn(next, turnId);
@@ -5003,10 +5130,10 @@ export function App() {
         ...s,
         board: next,
         draft: s.draft.length === 0 ? rawDraft : s.draft,
-        // Failed send keeps the staged images so the user can retry without
-        // re-attaching. If new images were staged while the send was in
+        // Failed send keeps the staged attachments so the user can retry without
+        // re-attaching. If new attachments were staged while the send was in
         // flight, keep those instead (never merge beyond the caps).
-        pendingImages: s.pendingImages.length === 0 ? images : s.pendingImages,
+        pendingAttachments: s.pendingAttachments.length === 0 ? attachments : s.pendingAttachments,
         // T46: same restore rule for quote cards — the failed send's cards
         // come back unless the user already staged new ones in flight.
         quotes: s.quotes.length === 0 ? quotes : s.quotes,
@@ -5671,6 +5798,9 @@ export function App() {
         );
         return;
       }
+      case 'copy-summary':
+        void handleCopySanitizedSummary(sessionId);
+        return;
       case 'save-json':
         void handleSaveSessionExport(sessionId);
         return;
@@ -5804,7 +5934,7 @@ export function App() {
     }
   }
 
-  /** Persist the local pin/archive/unread/mute/hide overlay (presentation-only localStorage, T20 + T31). */
+  /** Retain the local overlay even if native archive storage is unavailable. */
   function commitSessionUi(next: SessionUiState) {
     saveSessionState(next);
     update((s) => ({ ...s, sessionUi: next }));
@@ -5820,7 +5950,8 @@ export function App() {
   function handleToggleArchived(sessionId: string) {
     const cur = ref.current;
     const nowArchived = !isSessionArchived(cur.sessionUi, sessionId);
-    commitSessionUi(toggleArchived(cur.sessionUi, sessionId));
+    commitSessionUi(mergeSessionArchives(cur.sessionUi, { [sessionId]: nowArchived }));
+    void archiveSync.set(sessionId, nowArchived);
     pushToast(
       'success',
       nowArchived
@@ -5833,8 +5964,7 @@ export function App() {
   function handleUnarchiveSession(sessionId: string) {
     const cur = ref.current;
     if (!isSessionArchived(cur.sessionUi, sessionId)) return;
-    commitSessionUi(toggleArchived(cur.sessionUi, sessionId));
-    pushToast('success', 'Session unarchived.');
+    handleToggleArchived(sessionId);
   }
 
   /** Search → Show hidden → Unhide (T31): restore a hidden session. */
@@ -8173,6 +8303,16 @@ export function App() {
     }
   }
 
+  async function handleCopySanitizedSummary(sessionId: string) {
+    const failure = 'Could not copy the sanitized summary.';
+    try {
+      const summary = await exportSanitizedSessionJson(sessionId);
+      await copySessionValue(summary, 'Sanitized summary copied.', failure);
+    } catch {
+      pushToast('error', failure);
+    }
+  }
+
   async function handleExportSession() {
     const cur = ref.current;
     if (cur.board.activeSessionId === null) {
@@ -8847,12 +8987,15 @@ export function App() {
   }, [update]);
 
   /**
-   * Replace the staged image list (composer picker/paste/drop/remove).
+   * Replace the staged attachment list (composer picker/paste/drop/remove).
    * In-memory only: nothing is written to localStorage.
    */
-  const handleImagesChange = useCallback((next: PendingImage[]) => {
-    update((s) => (s.pendingImages === next ? s : { ...s, pendingImages: next }));
-  }, [update]);
+  // An asynchronous picker or file read may finish after a session switch.
+  // Only accept the result in the workspace and session that initiated it.
+  const handleAttachmentsChange = useCallback((next: PendingAttachment[]) => {
+    update((s) => !sameComposerOrigin(state.board, s.board) || s.pendingAttachments === next
+      ? s : { ...s, pendingAttachments: next });
+  }, [update, state.board.activeSessionId, state.board.workspacePath]);
 
   /**
    * T46: capture a selection or whole message into the composer's quote cards.
@@ -8874,6 +9017,10 @@ export function App() {
   const handleAddQuote = useCallback((draft: QuoteDraft) => {
     const cur = ref.current;
     if (cur.phase !== 'ready' || cur.setupReconfigure) return false;
+    if (workerParentId(cur.board) !== null) {
+      pushToast('info', 'Open the parent chat to add context to a follow-up.');
+      return false;
+    }
     const fromSurface =
       draft.role === 'terminal' ||
       draft.role === 'review' ||
@@ -9861,6 +10008,15 @@ export function App() {
         return;
       }
       case 'findInSession': {
+        if (cur.view === 'settings' && !document.querySelector('[aria-modal="true"]')) {
+          const input = document.getElementById('settings-search-input');
+          if (input instanceof HTMLInputElement) {
+            event.preventDefault();
+            input.focus();
+            input.select();
+          }
+          return;
+        }
         // Outside the find bar (the open-find case is handled above).
         if (cur.view === 'workbench' && cur.phase === 'ready' && !cur.setupReconfigure) {
           event.preventDefault();
@@ -10033,6 +10189,10 @@ export function App() {
   }, []);
   const onSettingsTabStable = useCallback((tab: SettingsTabId) => {
     update((s) => (s.settingsTab === tab ? s : { ...s, settingsTab: tab }));
+    // The Secrets panel updates the store independently of the overview.
+    if (tab === 'preferences' && !ref.current.websearchProviderPending) {
+      void refreshSettingsOverview();
+    }
     if (tab === 'worktrees') void refreshWorktrees(true);
   }, [update]);
   const onReasoningEffortStable = useCallback((effort: ReasoningEffort | null) => {
@@ -10181,7 +10341,7 @@ export function App() {
     );
     const input: NewThreadDraftInput = {
       text: state.draft,
-      imageCount: state.pendingImages.length,
+      imageCount: state.pendingAttachments.length,
       quoteCount: state.quotes.length,
       agent: state.board.agent,
       modelId: state.board.modelId,
@@ -10213,7 +10373,7 @@ export function App() {
     state.pendingSessionId,
     state.resyncing,
     state.draft,
-    state.pendingImages.length,
+    state.pendingAttachments.length,
     state.quotes.length,
     state.board.agent,
     state.board.modelId,
@@ -10230,9 +10390,11 @@ export function App() {
   useEffect(() => {
     if (state.phase !== 'ready' || state.setupReconfigure || pruneDoneRef.current) return;
     pruneDoneRef.current = true;
-    const keep = pruneKeepIds(emptyKeepStateFor(ref.current, draftsRef.current));
     void (async () => {
       try {
+        if (!(await archiveSync.beforePrune())) return;
+        if (ref.current.phase !== 'ready' || ref.current.setupReconfigure) return;
+        const keep = pruneKeepIds(emptyKeepStateFor(ref.current, draftsRef.current));
         const removed = await pruneEmptySessions(keep);
         if (removed.length === 0) return;
         update((s) => ({
@@ -10399,6 +10561,7 @@ export function App() {
   const board = state.board;
   // T23: queued follow-ups for the active session (the `new` bucket before any
   // session exists). The strip renders only while non-empty.
+  const workerParent = workerParentId(board);
   const activeQueue = queueForSession(queues, board.activeSessionId);
   const queueLocked = state.resyncing || state.pendingSessionId !== null;
   // T36: a rewind is refused while a turn is running or cancelling, while a
@@ -10462,7 +10625,7 @@ export function App() {
     [state.overview, hiddenEmptyIds],
   );
   // T71: the started ephemeral new-thread draft row (rail + Inbox). While on
-  // the draft it is computed live from the composer (text, staged images/quotes,
+  // the draft it is computed live from the composer (text, staged attachments/quotes,
   // non-default agent/model/access); while away, the saved `new` draft text and
   // the persisted intent record keep the row visible so the draft can be resumed.
   const newThreadDraftRow = useMemo(() => {
@@ -10480,7 +10643,7 @@ export function App() {
     );
     const input: NewThreadDraftInput = {
       text: state.draft,
-      imageCount: state.pendingImages.length,
+      imageCount: state.pendingAttachments.length,
       quoteCount: state.quotes.length,
       agent: board.agent,
       modelId: board.modelId,
@@ -10522,7 +10685,7 @@ export function App() {
     }
     return {
       text: active ? state.draft : savedText,
-      imageCount: active ? state.pendingImages.length : 0,
+      imageCount: active ? state.pendingAttachments.length : 0,
       quoteCount: active ? state.quotes.length : 0,
       flags: [...new Set(flags)],
       active: active && state.view === 'workbench',
@@ -10534,7 +10697,7 @@ export function App() {
     board.modelId,
     board.workspacePath,
     state.draft,
-    state.pendingImages.length,
+    state.pendingAttachments.length,
     state.quotes.length,
     state.view,
     state.accessModes,
@@ -10838,11 +11001,12 @@ export function App() {
   // shared pure predicate (raw prompt text or image attachments), used by
   // Composer's Send/Enter/Queue enablement and App's handleSend guard too.
   const canSend =
+    workerParent === null &&
     state.phase === 'ready' &&
     !board.busy &&
     !state.resyncing &&
     permissionRequest === null &&
-    hasSendablePrompt(state.draft, state.pendingImages.length);
+    hasSendablePrompt(state.draft, state.pendingAttachments.length);
   const totalTokens = telemetry.inputTokens + telemetry.outputTokens;
   const composerCommands = useMemo(
     () => buildDesktopCommands(state.composerMenu),
@@ -11372,6 +11536,7 @@ export function App() {
 
     return () => {
       disposed = true;
+      archiveSync.invalidate();
       mediaQuery.removeEventListener('change', applyNarrow);
       schemeQuery?.removeEventListener?.('change', onSchemeChange);
       window.removeEventListener('keydown', onKeydown);
@@ -11752,6 +11917,8 @@ export function App() {
         titleModelError={state.titleModelError}
         autoResumePending={state.autoResumePending}
         autoResumeError={state.autoResumeError}
+        websearchProviderPending={state.websearchProviderPending}
+        websearchProviderError={state.websearchProviderError}
         subagentModelPending={state.subagentModelPending}
         subagentModelError={state.subagentModelError}
         generalModelPending={state.generalModelPending}
@@ -11766,6 +11933,7 @@ export function App() {
         onSetProviderVisibility={handleSetProviderVisibility}
         onSetTitleModel={(model) => void handleSetTitleModel(model)}
         onSetAutoResume={(enabled) => void handleSetAutoResume(enabled)}
+        onSetWebsearchProvider={(provider) => void handleSetWebsearchProvider(provider)}
         onSetSubagentModel={(model) => void handleSetSubagentModel(model)}
         onSetGeneralModel={(model) => void handleSetGeneralModel(model)}
         onSaveCustomCommand={handleSaveCustomCommand}
@@ -11861,7 +12029,7 @@ export function App() {
       </div>
     ) : null;
 
-  const emptyThread = turns.length === 0;
+  const emptyThread = turns.length === 0 && workerParent === null;
 
   const composerDock = (
     <div className="composer-dock">
@@ -11880,84 +12048,100 @@ export function App() {
             onClearError={clearQuestionError}
           />
         )}
-        {activeQueue.length > 0 && (
-          <QueuedFollowUps
-            items={activeQueue}
-            busy={board.busy}
+        {workerParent !== null ? (
+          <WorkerTranscript
+            parentId={workerParent}
+            locked={queueLocked || updateBusy}
+            onParent={(id) => void handleSelectSession(id)}
             cancelling={board.cancelling}
-            locked={queueLocked}
-            onRemove={onQueueRemoveStable}
-            onEdit={onQueueEditStable}
-            onMove={onQueueMoveStable}
-            onClear={onQueueClearStable}
-            onSendNext={onQueueSendNextStable}
+            onStop={
+              board.busy && runningSessionIdFor(board) === board.activeSessionId
+                ? onCancelStable
+                : undefined
+            }
           />
+        ) : (
+          <>
+            {activeQueue.length > 0 && (
+              <QueuedFollowUps
+                items={activeQueue}
+                busy={board.busy}
+                cancelling={board.cancelling}
+                locked={queueLocked}
+                onRemove={onQueueRemoveStable}
+                onEdit={onQueueEditStable}
+                onMove={onQueueMoveStable}
+                onClear={onQueueClearStable}
+                onSendNext={onQueueSendNextStable}
+              />
+            )}
+            <Composer
+              value={state.draft}
+              onChange={handleDraftChange}
+              busy={board.busy}
+              cancelling={board.cancelling}
+              statusText={statusText}
+              canSend={canSend}
+              locked={state.resyncing}
+              focusSignal={state.focusSignal}
+              mode={board.mode}
+              agents={board.agents}
+              agent={board.agent}
+              onAgent={onAgentStable}
+              agentPending={state.switchingAgent}
+              modePending={state.legacyModePending}
+              cycleAgentHint={shortcuts.cycleAgent}
+              accessMode={activeAccessMode}
+              onAccessMode={onAccessModeStable}
+              modelId={board.modelId}
+              models={board.models}
+              modelBusy={state.switchingModel}
+              modelPickerOpen={state.modelPickerOpen}
+              onOpenModelPicker={onOpenModelPickerStable}
+              historyCount={promptHistoryRef.current.length}
+              historyCursor={state.historyCursor}
+              historySignal={state.historyNavSignal}
+              onHistoryNavigate={onHistoryNavigateStable}
+              reasoningEffort={board.reasoningEffort}
+              reasoningVariants={board.reasoningVariants}
+              reasoningPending={state.switchingEffort}
+              onReasoningEffort={onReasoningEffortStable}
+              onAttachError={onAttachErrorStable}
+              attachments={state.pendingAttachments}
+              onAttachmentsChange={handleAttachmentsChange}
+              quotes={state.quotes}
+              onRemoveQuote={handleRemoveQuote}
+              onClearQuotes={handleClearQuotes}
+              mcpPromptHint={mcpPromptHint}
+              ariaShortcuts={shortcutAriaMap}
+              workspacePath={board.workspacePath}
+              projectMenuOpen={projectMenuOpen}
+              projectDisabled={projectSwitchLocked}
+              onOpenProjectMenu={onOpenProjectMenuStable}
+              worktreeLabel={worktreeControl.label}
+              worktreeTitle={worktreeControl.title}
+              worktreeActive={worktreeControl.active}
+              worktreeMenuOpen={state.worktreeMenuAnchor !== null}
+              worktreeDisabled={worktreeSwitchLocked}
+              onOpenWorktreeMenu={onOpenWorktreeMenuStable}
+              commands={composerCommands}
+              files={composerFiles}
+              skills={composerSkills}
+              sessions={mentionSessions}
+              onCommand={onComposerCommandStable}
+              onMenuOpen={handleComposerMenuOpen}
+              onSend={onSendStable}
+              onQueue={onQueueStable}
+              onSteer={onSteerStable}
+              followUpBehavior={state.preferences.followUpBehavior}
+              queuedCount={activeQueue.length}
+              onCancel={onCancelStable}
+              showProjectRow={emptyThread}
+              spellcheck={state.preferences.spellcheck}
+              hiddenModelIds={state.preferences.hiddenModels}
+            />
+          </>
         )}
-        <Composer
-          value={state.draft}
-          onChange={handleDraftChange}
-          busy={board.busy}
-          cancelling={board.cancelling}
-          statusText={statusText}
-          canSend={canSend}
-          locked={state.resyncing}
-          focusSignal={state.focusSignal}
-          mode={board.mode}
-          agents={board.agents}
-          agent={board.agent}
-          onAgent={onAgentStable}
-          agentPending={state.switchingAgent}
-          modePending={state.legacyModePending}
-          cycleAgentHint={shortcuts.cycleAgent}
-          accessMode={activeAccessMode}
-          onAccessMode={onAccessModeStable}
-          modelId={board.modelId}
-          models={board.models}
-          modelBusy={state.switchingModel}
-          modelPickerOpen={state.modelPickerOpen}
-          onOpenModelPicker={onOpenModelPickerStable}
-          historyCount={promptHistoryRef.current.length}
-          historyCursor={state.historyCursor}
-          historySignal={state.historyNavSignal}
-          onHistoryNavigate={onHistoryNavigateStable}
-          reasoningEffort={board.reasoningEffort}
-          reasoningVariants={board.reasoningVariants}
-          reasoningPending={state.switchingEffort}
-          onReasoningEffort={onReasoningEffortStable}
-          onAttachError={onAttachErrorStable}
-          images={state.pendingImages}
-          onImagesChange={handleImagesChange}
-          quotes={state.quotes}
-          onRemoveQuote={handleRemoveQuote}
-          onClearQuotes={handleClearQuotes}
-          mcpPromptHint={mcpPromptHint}
-          ariaShortcuts={shortcutAriaMap}
-          workspacePath={board.workspacePath}
-          projectMenuOpen={projectMenuOpen}
-          projectDisabled={projectSwitchLocked}
-          onOpenProjectMenu={onOpenProjectMenuStable}
-          worktreeLabel={worktreeControl.label}
-          worktreeTitle={worktreeControl.title}
-          worktreeActive={worktreeControl.active}
-          worktreeMenuOpen={state.worktreeMenuAnchor !== null}
-          worktreeDisabled={worktreeSwitchLocked}
-          onOpenWorktreeMenu={onOpenWorktreeMenuStable}
-          commands={composerCommands}
-          files={composerFiles}
-          skills={composerSkills}
-          sessions={mentionSessions}
-          onCommand={onComposerCommandStable}
-          onMenuOpen={handleComposerMenuOpen}
-          onSend={onSendStable}
-          onQueue={onQueueStable}
-          onSteer={onSteerStable}
-          followUpBehavior={state.preferences.followUpBehavior}
-          queuedCount={activeQueue.length}
-          onCancel={onCancelStable}
-          showProjectRow={emptyThread}
-          spellcheck={state.preferences.spellcheck}
-          hiddenModelIds={state.preferences.hiddenModels}
-        />
       </div>
     </div>
   );
@@ -12275,6 +12459,11 @@ export function App() {
   return (
     <>
       <div className={frameClass} inert={modalOpen}>
+        {windowsCaption && (
+          <div className="windows-captions-layer" data-tauri-drag-region>
+            <WindowsCaptionButtons />
+          </div>
+        )}
         {topLayoutActive && (
           <TopTabsBar
             hints={shortcuts}
@@ -12363,11 +12552,6 @@ export function App() {
 
         <main className="workspace panel-shell">
           <div className="panel-drag-strip" data-tauri-drag-region aria-hidden="true" />
-          {isTauri() && windowsCaption && (
-            <div className="windows-captions-layer">
-              <WindowsCaptionButtons />
-            </div>
-          )}
           {body}
           {state.phase === 'ready' && !state.setupReconfigure && (
             <TerminalPanel

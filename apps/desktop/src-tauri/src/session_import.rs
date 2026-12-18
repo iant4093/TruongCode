@@ -13,8 +13,8 @@
 //!   `compaction.compacted_up_to_message_id` pointers are remapped to the new
 //!   ids when the target is part of the export (unknown pointers are left
 //!   unchanged, like `fork_session`); all other parts round-trip verbatim —
-//!   text, reasoning + signature, tool calls/results, inline images and step
-//!   metadata;
+//!   text, reasoning + signature, tool calls/results, inline images, PDF
+//!   documents and step metadata;
 //! * message `created_at` timestamps are preserved (missing → now); the new
 //!   session row uses `now` for `created_at`/`updated_at` so it lands at the
 //!   top of recent sessions;
@@ -28,11 +28,14 @@
 //! * everything is validated **before** any row is created, and a failure while
 //!   writing messages or activating the session deletes the partial session
 //!   (cascade), so invalid input never leaves a half-imported thread behind;
-//! * image parts are validated with the same attachment rules as `send_prompt`
-//!   (allowed MIME, magic/signature agreement, strict base64, ≤ 4 per message,
-//!   per-image/total byte caps) and display names are sanitized to basenames.
-//!   Image bytes are inline (never paths), so an export cannot reference files
-//!   outside the workspace/attachments directory; no arbitrary path is written.
+//! * image and PDF document parts are validated with the same attachment rules
+//!   as `send_prompt`: allowed image MIME + magic/signature agreement, PDF
+//!   `application/pdf` only with `%PDF-` magic, strict padded base64, ≤ 4
+//!   images, ≤ 8 attachments total, ≤ 8 MiB/16 MiB image caps, ≤ 16 MiB per
+//!   PDF and ≤ 20 MiB combined per message; display names are sanitized to
+//!   basenames (PDF names fall back to `document.pdf`). Attachment bytes are
+//!   inline (never paths), so an export cannot reference files outside the
+//!   workspace/attachments directory; no arbitrary path is written.
 //!
 //! Caps: [`MAX_SESSION_IMPORT_BYTES`] (32 MiB, aligned with the T20 export
 //! writer so an image-bearing export can be re-imported), up to
@@ -50,12 +53,17 @@ use std::path::Path;
 use serde::Deserialize;
 use uuid::Uuid;
 
+use opencode_core::agent::UserAttachment;
 use opencode_core::message::{MessagePart, Role};
 use opencode_core::mode::AgentMode;
 use opencode_core::now_millis;
 
 use crate::app::SESSION_TITLE_MAX_CHARS;
-use crate::attachments::{sanitize_display_name, validate_attachments_owned, AttachmentInput};
+use crate::attachments::{
+    sanitize_display_name, validate_attachments_owned, AttachmentInput, ERR_ATTACHMENTS_TOO_LARGE,
+    ERR_ATTACHMENT_TYPE, ERR_IMAGE_TOO_LARGE, ERR_IMAGE_TYPE, ERR_PDF_TOO_LARGE,
+    ERR_TOO_MANY_ATTACHMENTS, ERR_TOO_MANY_IMAGES, ERR_TOTAL_TOO_LARGE,
+};
 use crate::export_file::MAX_SESSION_EXPORT_BYTES;
 
 /// Maximum accepted import payload (32 MiB), aligned with the T20 export cap.
@@ -244,7 +252,7 @@ pub fn parse_session_import(json: &str) -> Result<ParsedSessionImport, String> {
             None => now_millis(),
         };
         let mut parts = message.parts;
-        validate_parts(position, &mut parts, &id_map)?;
+        validate_parts(position, message.role, &mut parts, &id_map)?;
         messages.push(ImportedMessage {
             id: new_ids[index],
             role: message.role,
@@ -304,24 +312,35 @@ fn sanitize_model_id(raw: Option<&str>) -> String {
 /// Validate every part of one message and remap compaction pointers.
 fn validate_parts(
     position: usize,
+    role: Role,
     parts: &mut [MessagePart],
     id_map: &HashMap<Uuid, Uuid>,
 ) -> Result<(), String> {
-    let mut images: Vec<AttachmentInput> = Vec::new();
-    let mut image_positions: Vec<usize> = Vec::new();
+    let mut attachments: Vec<AttachmentInput> = Vec::new();
+    let mut attachment_positions: Vec<usize> = Vec::new();
     for (index, part) in parts.iter_mut().enumerate() {
         match part {
+            MessagePart::Document { .. } if role != Role::User => {
+                return Err(format!("Message {position} has an invalid PDF attachment. Only user messages can contain documents."));
+            }
             MessagePart::Image {
                 media_type,
                 data,
                 name,
+            }
+            | MessagePart::Document {
+                media_type,
+                data,
+                name,
             } => {
-                images.push(AttachmentInput {
-                    media_type: media_type.clone(),
-                    name: name.clone(),
-                    data: data.clone(),
+                // The host validates MIME + bytes. Also check its result
+                // against the declared message part kind before accepting it.
+                attachments.push(AttachmentInput {
+                    media_type: std::mem::take(media_type),
+                    name: name.take(),
+                    data: std::mem::take(data),
                 });
-                image_positions.push(index);
+                attachment_positions.push(index);
             }
             MessagePart::ToolCall { call_id, name, .. } => {
                 validate_identifier(position, "tool call id", call_id)?;
@@ -369,17 +388,53 @@ fn validate_parts(
             MessagePart::Text { .. } | MessagePart::Reasoning { .. } => {}
         }
     }
-    if !images.is_empty() {
-        let validated = validate_attachments_owned(images).map_err(|error| {
-            format!("Message {position} has an invalid image attachment: {error}")
+    if !attachments.is_empty() {
+        let validated = validate_attachments_owned(attachments).map_err(|error| {
+            format!(
+                "Message {position} has an invalid {}: {error}",
+                attachment_error_label(&error)
+            )
         })?;
-        for (part_index, validated_image) in image_positions.into_iter().zip(validated) {
-            if let Some(MessagePart::Image { name, .. }) = parts.get_mut(part_index) {
-                *name = sanitize_display_name(validated_image.name.as_deref());
-            }
+        for (part_index, attachment) in attachment_positions.into_iter().zip(validated) {
+            parts[part_index] = match (&parts[part_index], attachment) {
+                (MessagePart::Image { .. }, UserAttachment::Image(image)) => {
+                    MessagePart::image(image.media_type, image.data, image.name)
+                }
+                (MessagePart::Document { .. }, UserAttachment::Document(document)) => {
+                    MessagePart::document(document.media_type, document.data, document.name)
+                }
+                _ => {
+                    return Err(format!(
+                        "Message {position} has an invalid attachment. Its declared part type does not match its media type."
+                    ));
+                }
+            };
         }
     }
     Ok(())
+}
+
+/// Label used in the "Message N has an invalid ..." import error. Image copy
+/// (T34/T58) is kept stable for image-only failures; PDF and combined-cap
+/// failures get their own honest label.
+fn attachment_error_label(error: &str) -> &'static str {
+    if error == ERR_PDF_TOO_LARGE || error.starts_with("PDF ") {
+        "PDF attachment"
+    } else if error == ERR_IMAGE_TYPE
+        || error == ERR_IMAGE_TOO_LARGE
+        || error == ERR_TOO_MANY_IMAGES
+        || error == ERR_TOTAL_TOO_LARGE
+        || error.starts_with("Image ")
+    {
+        "image attachment"
+    } else if error == ERR_ATTACHMENT_TYPE
+        || error == ERR_TOO_MANY_ATTACHMENTS
+        || error == ERR_ATTACHMENTS_TOO_LARGE
+    {
+        "attachment"
+    } else {
+        "image attachment"
+    }
 }
 
 /// Tool ids / names / step model ids must be non-empty and bounded.
@@ -755,6 +810,35 @@ mod tests {
         payload["messages"][1]["parts"][1]["call_id"] = json!("c".repeat(500));
         let error = parse_session_import(&payload.to_string()).expect_err("long call id");
         assert!(error.contains("longer than 200 characters"), "{error}");
+    }
+
+    #[test]
+    fn pdf_import_rejects_wrong_role_mislabeled_or_invalid_parts_and_excess_count() {
+        let mut payload = export_json();
+        let data = opencode_core::image::encode_base64(b"%PDF-1.4\nprivate contents\n%%EOF\n");
+        let pdf = json!({"type":"document","media_type":"application/pdf","data":data});
+        let image_as_pdf =
+            json!({"type":"document","media_type":"image/png","data":tiny_png_base64()});
+        let mut pdf_as_image = pdf.clone();
+        pdf_as_image["type"] = json!("image");
+        let mut invalid = pdf.clone();
+        invalid["data"] = json!("not-valid-base64!!");
+        for (role, parts, reason) in [
+            ("assistant", json!([pdf]), "Only user messages"),
+            ("system", json!([pdf]), "Only user messages"),
+            ("tool", json!([pdf]), "Only user messages"),
+            ("user", json!([pdf, image_as_pdf]), "declared part type"),
+            ("user", json!([pdf_as_image]), "declared part type"),
+            ("user", json!([invalid]), "invalid PDF attachment"),
+            ("user", Value::Array(vec![pdf; 9]), "up to 8 files"),
+        ] {
+            payload["messages"][0]["role"] = json!(role);
+            payload["messages"][0]["parts"] = parts;
+            let error = parse_session_import(&payload.to_string()).unwrap_err();
+            assert!(error.contains(reason), "{error}");
+            assert!(!error.contains(&data));
+            assert!(!error.contains("not-valid-base64!!"));
+        }
     }
 
     #[test]

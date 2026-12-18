@@ -31,6 +31,7 @@ use uuid::Uuid;
 use crate::app::{AppRuntime, DesktopOptions};
 use crate::bridge::test_support::{wait_for_event, RecordingSink};
 use crate::bridge::EventSink;
+use crate::env_secrets_tests::secret_length_command;
 use crate::secret_requests::{
     PendingSecretRequest, SecretRequestBroker, SecretRequestEventSink, SecretRequestResolution,
     SecretRequestResolved, TauriSecretRequestSink, SECRET_REQUESTED_EVENT, SECRET_RESOLVED_EVENT,
@@ -334,7 +335,7 @@ async fn request_secret_tool_blocks_the_turn_and_saves_the_value_write_only() {
             "toolu_secret_bash",
             "bash",
             &json!({
-                "command": "printf 'len=%s\\n' \"${#T111_DESKTOP_TOKEN}\"; printenv T111_DESKTOP_TOKEN"
+                "command": secret_length_command("len", "T111_DESKTOP_TOKEN")
             }),
         )),
         ScriptedTurn::new(text_turn("Saved and injected.")),

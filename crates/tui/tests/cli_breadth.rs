@@ -487,6 +487,8 @@ fn help_and_parse_cover_every_new_subcommand() {
     assert_eq!(
         parsed.command,
         Some(CliCommand::Export(ExportArgs {
+            sanitize: false,
+            session_flag: None,
             session: Some(session_id),
             output: Some(PathBuf::from("session.json")),
             json: true,
@@ -579,7 +581,9 @@ fn help_and_parse_cover_every_new_subcommand() {
     assert_eq!(
         parsed.command,
         Some(CliCommand::Sessions(SessionsArgs {
+            archived: false,
             json: true,
+            full: false,
             search: Some("login bug".to_owned()),
             limit: Some(5),
         }))
@@ -2768,4 +2772,91 @@ async fn doctor_reports_offline_configuration_without_secrets_or_spawning_mcp() 
         !out.contains("super-secret"),
         "doctor must never print secrets: {out}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pdf_session_transfer_preserves_mixed_parts_and_rejects_invalid_documents_atomically() {
+    let env = CliEnv::new();
+    let path = env.root.path().join("pdf.json");
+    let file = path.to_string_lossy();
+    let data = encode_base64(b"%PDF-1.4\nprivate content\n%%EOF\n");
+    let pdf = json!({"type":"document","media_type":"application/pdf","name":"../report.pdf","data":data});
+    let image = json!({"type":"image","media_type":"image/png","name":"pic.png","data":encode_base64(&png_bytes())});
+    let mut payload = json!({
+        "session":{"title":"PDF docs"},
+        "messages":[{"role":"user","parts":[pdf, image, {"type":"text","text":"check"}]}]
+    });
+    std::fs::write(&path, payload.to_string()).unwrap();
+    let imported = env.run_json(&["import", &file, "--json"], &[]).await;
+    let id = imported["session_id"].as_str().unwrap();
+    let exported = env.run_json(&["export", id, "--json"], &[]).await;
+    payload["messages"][0]["parts"][0]["name"] = json!("report.pdf");
+    let expected = &payload["messages"][0]["parts"];
+    assert_eq!(&exported["messages"][0]["parts"], expected);
+    let stored = env
+        .open_repository()
+        .load_messages(Uuid::parse_str(id).unwrap())
+        .unwrap();
+    assert_eq!(&json!(stored[0].parts), expected);
+
+    let mut mislabeled = image.clone();
+    mislabeled["type"] = json!("document");
+    let mut bad_magic = pdf.clone();
+    bad_magic["data"] = image["data"].clone();
+    for (role, parts, error) in [
+        ("assistant", json!([pdf]), "only user messages"),
+        ("tool", json!([pdf]), "only user messages"),
+        ("user", json!([mislabeled]), "invalid PDF attachment"),
+        ("user", json!([pdf, bad_magic]), "invalid PDF attachment"),
+        ("user", Value::Array(vec![pdf; 9]), "too many attachments"),
+    ] {
+        payload["messages"][0] = json!({"role":role,"parts":parts});
+        std::fs::write(&path, payload.to_string()).unwrap();
+        let output = env.run(&["import", &file], &[]).await;
+        assert_clean_failure(&output, "PDF import", error);
+        assert!(!stderr_of(&output).contains(&data));
+        assert!(!stdout_of(&output).contains(&data));
+    }
+    assert_eq!(env.open_repository().list_sessions().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_transfer_aliases_preserve_json_and_validation() {
+    let env = CliEnv::new();
+    let (source, messages) = rich_session(&env);
+    let id = source.id.to_string();
+    let direct = env.run(&["export", &id, "--json"], &[]).await;
+    let nested = env.run(&["session", "export", &id, "--json"], &[]).await;
+    assert_success(&direct, "direct export");
+    assert_success(&nested, "session export");
+    assert_eq!(nested.stdout, direct.stdout);
+    assert_eq!(nested.stderr, direct.stderr);
+
+    let path = env.root.path().join("session.json");
+    let name = path.to_str().unwrap();
+    let summary = env
+        .run_json(&["session", "export", "-o", name, "--json"], &[])
+        .await;
+    assert_eq!(summary["session_id"], json!(source.id));
+    assert_eq!(summary["messages"], json!(messages.len()));
+    assert_eq!(std::fs::read(&path).unwrap(), direct.stdout);
+    let imported = env
+        .run_json(&["session", "import", name, "--json"], &[])
+        .await;
+    assert_ne!(imported["session_id"], json!(source.id));
+    assert_eq!(
+        imported["workspace_path"],
+        json!(normalize_path(&env.workspace))
+    );
+    assert_eq!(imported["messages"], json!(messages.len()));
+    let repository = env.open_repository();
+    let before = repository.list_sessions().unwrap();
+    assert_eq!(before.len(), 2);
+    std::fs::write(&path, "{invalid").unwrap();
+    let bad = env.run(&["session", "import", name, "--json"], &[]).await;
+    let direct_bad = env.run(&["import", name, "--json"], &[]).await;
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(bad.stdout.is_empty());
+    assert_eq!(bad.stderr, direct_bad.stderr);
+    assert_eq!(repository.list_sessions().unwrap(), before);
 }

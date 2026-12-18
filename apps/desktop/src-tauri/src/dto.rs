@@ -68,23 +68,7 @@ pub struct ProjectDto {
 /// Human-readable display name for a workspace path: its final component,
 /// tolerating `/` and `\` separators and trailing separators. Filesystem roots
 /// (`/`, `C:\`) keep the raw path because they have no basename.
-pub fn project_name(path: &str) -> String {
-    let raw = path.trim();
-    if raw.is_empty() {
-        return String::new();
-    }
-    let trimmed = raw.trim_end_matches(['/', '\\']);
-    let bytes = trimmed.as_bytes();
-    let drive_root = bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
-    if trimmed.is_empty() || drive_root {
-        return raw.to_owned();
-    }
-    trimmed
-        .rsplit(['/', '\\'])
-        .find(|part| !part.is_empty())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| raw.to_owned())
-}
+pub use opencode_tui::worktrees::project_name;
 
 /// One top-level session in the cross-workspace Home / Search lists.
 ///
@@ -461,6 +445,56 @@ pub struct SettingsOverview {
     /// Non-fatal custom-skill loader notices (skipped malformed/symlinked
     /// files or folders); secret-free.
     pub custom_skill_notices: Vec<String>,
+    /// T116: saved default web-search provider preference from the global
+    /// `[websearch] provider` key: `auto` (Tavily first, then Exa fallback),
+    /// `tavily` (Tavily only) or `exa` (Exa only). Missing/invalid values read
+    /// as `auto`. The `websearch` agent tool and `test_websearch` read the
+    /// global config live, so the same preference is shared by desktop, TUI
+    /// and CLI; an explicit tool `provider` argument still overrides it.
+    pub websearch_provider: String,
+    /// T116: whether a `TAVILY_API_KEY` value is configured for the active
+    /// workspace — T107 env-secret store (project over global) then process
+    /// env. Presence only: the value, length and source are never exposed.
+    pub tavily_key_set: bool,
+    /// T116: whether an `EXA_API_KEY` value is configured for the active
+    /// workspace — T107 env-secret store (project over global) then process
+    /// env. Presence only: the value, length and source are never exposed.
+    pub exa_key_set: bool,
+}
+
+/// T116: one top result returned by the Settings "Test search" check.
+///
+/// Title + validated `http`/`https` URL only; snippets, raw provider bodies,
+/// request URLs and API keys never cross IPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebsearchTestHitDto {
+    /// Bounded, sanitized result title.
+    pub title: String,
+    /// Display-only result URL (never fetched by the UI).
+    pub url: String,
+}
+
+/// T116: result of the Settings "Test search" check (`test_websearch`).
+///
+/// No secrets, snippets or raw bodies: the winning provider, whether a
+/// fallback happened and its body-free reason, the result count, the top 3
+/// title/URL pairs and the measured latency.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebsearchTestResultDto {
+    /// Winning provider id (`tavily` or `exa`).
+    pub provider: String,
+    /// True when the preferred provider failed/returned nothing and a second
+    /// provider answered (only possible for the `auto` preference).
+    pub fallback: bool,
+    /// Body-free, key-free fallback reason (e.g. `Tavily: rate limited (HTTP
+    /// 429)`); `None` when no fallback happened.
+    pub fallback_note: Option<String>,
+    /// Total usable results the provider returned (before the top-3 slice).
+    pub results_count: usize,
+    /// At most 3 results: title + URL only.
+    pub top: Vec<WebsearchTestHitDto>,
+    /// Wall-clock duration of the provider attempt(s) in milliseconds.
+    pub latency_ms: u64,
 }
 
 /// One custom command file row for Settings → Commands (T79).

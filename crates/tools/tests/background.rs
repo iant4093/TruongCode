@@ -239,26 +239,139 @@ fn process_alive(pid: u32) -> bool {
     std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-#[cfg(not(unix))]
-fn process_alive(_pid: u32) -> bool {
-    true
+#[cfg(windows)]
+fn process_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    };
+
+    // SAFETY: query only the liveness of the process captured by this test.
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        let error = std::io::Error::last_os_error();
+        assert_eq!(
+            error.raw_os_error(),
+            Some(ERROR_INVALID_PARAMETER as i32),
+            "{error}"
+        );
+        return false;
+    }
+    // SAFETY: the owned handle is valid until the matching CloseHandle.
+    let status = unsafe { WaitForSingleObject(handle, 0) };
+    unsafe { CloseHandle(handle) };
+    assert!(matches!(status, WAIT_OBJECT_0 | WAIT_TIMEOUT));
+    status == WAIT_TIMEOUT
 }
 
 /// Poll until `pid` is gone (reaped), failing the test after 4 seconds.
 async fn assert_process_dead(pid: u32) {
-    #[cfg(unix)]
-    {
-        let deadline = Instant::now() + Duration::from_secs(4);
-        while Instant::now() < deadline {
-            if !process_alive(pid) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        if !process_alive(pid) {
+            return;
         }
-        assert!(!process_alive(pid), "process {pid} is still alive");
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    #[cfg(not(unix))]
-    let _ = pid;
+    assert!(!process_alive(pid), "process {pid} is still alive");
+}
+
+#[cfg(unix)]
+fn script(unix: &str, _case: &str) -> String {
+    unix.to_owned()
+}
+
+// Windows has no POSIX sleep, printf or awk. Run this same test binary as
+// a real cmd child for precise timing and byte fixtures. Silence libtest's
+// stdout so the shell captures exactly what the fixture writes to stderr.
+#[cfg(windows)]
+fn script(_unix: &str, case: &str) -> String {
+    let exe = std::env::current_exe().unwrap();
+    format!(
+        r#"set "TC_BG_FIXTURE={case}" && "{}" --exact windows_shell_fixture --nocapture >NUL"#,
+        exe.display()
+    )
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_shell_fixture() {
+    use std::io::Write;
+    let Ok(case) = std::env::var("TC_BG_FIXTURE") else {
+        return;
+    };
+    let pause = |ms| std::thread::sleep(Duration::from_millis(ms));
+    let write = |s: &str| std::io::stderr().write_all(s.as_bytes()).unwrap();
+    match case.as_str() {
+        "delayed" => {
+            pause(1000);
+            write("BG_ONE_DONE\n");
+        }
+        "chunks" => {
+            pause(250);
+            write("first-chunk\n");
+            pause(1000);
+            write("second-chunk\n");
+        }
+        "late" => {
+            pause(400);
+            write("late-output\n");
+        }
+        "eventually" => {
+            pause(1200);
+            write("eventually\n");
+        }
+        "cancel" => {
+            write("survives-cancel\n");
+            pause(30000);
+        }
+        "private" => {
+            write("session-a-secret\n");
+            pause(30000);
+        }
+        "long" => pause(30000),
+        "child" => {
+            write(&format!("CHILD_START\nCHILD={}\n", std::process::id()));
+            pause(30000);
+        }
+        "one" => {
+            pause(600);
+            write("shell-one\n");
+        }
+        "two" => {
+            pause(700);
+            write("shell-two\n");
+            std::process::exit(3);
+        }
+        "three" => {
+            pause(800);
+            write("shell-three\n");
+        }
+        "lines" => {
+            let mut output = String::new();
+            for index in 0..5000 {
+                output.push_str(&format!("line-{index:04}-abcdefghij\n"));
+            }
+            write(&output);
+        }
+        "alpha" => write("alpha\nbeta\n"),
+        "out" => write("out-line\n"),
+        "err" => write("err-line\n\x1b[31mred\x1b[0m\n"),
+        "environment" => {
+            let key =
+                std::env::var("TRUONGCODE_BG_TEST_ONLY_API_KEY").unwrap_or_else(|_| "unset".into());
+            let keep = std::env::var("TRUONGCODE_BG_TEST_KEEP").unwrap();
+            let pwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+            write(&format!("key={key} keep={keep} pwd={}\n", pwd.display()));
+        }
+        _ => panic!("unknown fixture {case}"),
+    }
+}
+
+fn long_running() -> String {
+    script("sleep 30", "long")
 }
 
 /// Poll `bash_output` until `needle` appears (test-side polling only; the
@@ -352,7 +465,7 @@ async fn foreground_bash_stays_blocking_and_has_no_shell_id(
     let harness = ShellHarness::new();
     let output = BashTool::new()
         .execute(
-            json!({ "command": "printf 'foreground-ok\\n'", "timeout_ms": 5000 }),
+            json!({ "command": "echo foreground-ok", "timeout_ms": 5000 }),
             &harness.ctx(),
         )
         .await?;
@@ -375,10 +488,11 @@ async fn foreground_bash_stays_blocking_and_has_no_shell_id(
 async fn background_spawn_returns_immediately_with_shell_id_pid_and_running_status(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let harness = ShellHarness::new();
+    let command = script("sleep 1; echo BG_ONE_DONE", "delayed");
     let started = Instant::now();
     let output = BashTool::new()
         .execute(
-            json!({ "command": "sleep 1; echo BG_ONE_DONE", "background": true }),
+            json!({ "command": command, "background": true }),
             &harness.ctx(),
         )
         .await?;
@@ -399,7 +513,12 @@ async fn background_spawn_returns_immediately_with_shell_id_pid_and_running_stat
     assert!(content.contains(&format!("Shell ID: {shell_id}")));
     assert!(content.contains("Status: running"), "content: {content}");
     assert!(content.contains("PID: "), "content: {content}");
-    assert!(content.contains("sleep 1; echo BG_ONE_DONE"));
+    assert!(
+        content.contains(&opencode_core::background_shells::command_preview(
+            &command, 200
+        ))
+    );
+    assert_eq!(output.metadata["command"], command);
     assert!(content.contains("in-memory tail buffer"));
     assert!(content.contains("You will be notified automatically"));
     assert!(content.contains("bash_output"));
@@ -411,10 +530,7 @@ async fn background_spawn_returns_immediately_with_shell_id_pid_and_running_stat
     assert_eq!(output.metadata["timeout_ms"], Value::Null);
     assert!(!output.truncated);
     // The spawn permission target is the command, like foreground bash.
-    assert_eq!(
-        harness.requester.recorded()[0].target,
-        "sleep 1; echo BG_ONE_DONE"
-    );
+    assert_eq!(harness.requester.recorded()[0].target, command);
 
     // Running output read: status running, no exit code yet.
     let running = harness.output(json!({ "shell_id": shell_id })).await?;
@@ -457,7 +573,10 @@ async fn background_output_reads_incrementally_and_returns_the_current_tail(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let harness = ShellHarness::new();
     let (shell_id, _pid) = harness
-        .spawn("sleep 0.25; printf 'first-chunk\\n'; sleep 1; printf 'second-chunk\\n'")
+        .spawn(&script(
+            "sleep 0.25; printf 'first-chunk\\n'; sleep 1; printf 'second-chunk\\n'",
+            "chunks",
+        ))
         .await;
 
     // `wait_ms` returns as soon as new output arrives (or exit); it must not
@@ -500,7 +619,9 @@ async fn background_output_reads_incrementally_and_returns_the_current_tail(
 async fn background_output_wait_ms_waits_for_late_output() -> Result<(), Box<dyn std::error::Error>>
 {
     let harness = ShellHarness::new();
-    let (shell_id, _pid) = harness.spawn("sleep 0.4; printf 'late-output\\n'").await;
+    let (shell_id, _pid) = harness
+        .spawn(&script("sleep 0.4; printf 'late-output\\n'", "late"))
+        .await;
     let immediate = harness.output(json!({ "shell_id": shell_id })).await?;
     assert_eq!(immediate.metadata["status"], json!("running"));
     assert!(content_of(&immediate).contains("no output yet"));
@@ -538,7 +659,7 @@ async fn background_env_scrubbing_cwd_and_workdir_match_foreground(
     let output = BashTool::new()
         .execute(
             json!({
-                "command": "printf 'key=%s keep=%s pwd=%s\\n' \"${TRUONGCODE_BG_TEST_ONLY_API_KEY:-unset}\" \"${TRUONGCODE_BG_TEST_KEEP:-unset}\" \"$(pwd)\"",
+                "command": script("printf 'key=%s keep=%s pwd=%s\\n' \"${TRUONGCODE_BG_TEST_ONLY_API_KEY:-unset}\" \"${TRUONGCODE_BG_TEST_KEEP:-unset}\" \"$(pwd)\"", "environment"),
                 "workdir": "nested",
                 "background": true
             }),
@@ -583,14 +704,18 @@ async fn background_env_scrubbing_cwd_and_workdir_match_foreground(
 // Bounded output tail + notices
 // ---------------------------------------------------------------------------
 
-const BIG_OUTPUT_COMMAND: &str =
-    "awk 'BEGIN { for (i = 0; i < 5000; i++) printf \"line-%04d-abcdefghij\\n\", i }'";
+fn big_output_command() -> String {
+    script(
+        "awk 'BEGIN { for (i = 0; i < 5000; i++) printf \"line-%04d-abcdefghij\\n\", i }'",
+        "lines",
+    )
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn background_output_is_a_bounded_tail_with_truncation_flags(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let harness = ShellHarness::new();
-    let (shell_id, _pid) = harness.spawn(BIG_OUTPUT_COMMAND).await;
+    let (shell_id, _pid) = harness.spawn(&big_output_command()).await;
     let waited = harness
         .wait(json!({ "shell_id": shell_id, "timeout_ms": 10_000 }))
         .await?;
@@ -647,7 +772,7 @@ async fn background_output_is_a_bounded_tail_with_truncation_flags(
 async fn completed_shell_notice_is_bounded_and_claimed_once(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let harness = ShellHarness::new();
-    let (shell_id, _pid) = harness.spawn(BIG_OUTPUT_COMMAND).await;
+    let (shell_id, _pid) = harness.spawn(&big_output_command()).await;
     let entry = BackgroundShells::global()
         .find(harness.session, harness.temp.path(), &shell_id)
         .expect("registered entry");
@@ -702,19 +827,19 @@ async fn kill_terminates_process_group_including_children_and_reaps_without_orph
 ) -> Result<(), Box<dyn std::error::Error>> {
     let harness = ShellHarness::new();
     let (shell_id, shell_pid) = harness
-        .spawn("echo CHILD_START; sleep 30 & echo \"CHILD=$!\"; wait")
+        .spawn(&script(
+            "echo CHILD_START; sleep 30 & echo \"CHILD=$!\"; wait",
+            "child",
+        ))
         .await;
     let (child_pid, _first_output) = wait_for_child_pid(&harness, &shell_id).await;
     let shell_pid = shell_pid.expect("shell pid");
     assert_ne!(child_pid, shell_pid);
-    #[cfg(unix)]
-    {
-        assert!(
-            process_alive(child_pid),
-            "child sleep should still be running"
-        );
-        assert!(process_alive(shell_pid), "shell should still be running");
-    }
+    assert!(
+        process_alive(child_pid),
+        "child sleep should still be running"
+    );
+    assert!(process_alive(shell_pid), "shell should still be running");
 
     let started = Instant::now();
     let killed = harness.kill(&shell_id).await?;
@@ -752,7 +877,7 @@ async fn background_timeout_stops_the_shell_and_marks_it_timed_out(
     let started = Instant::now();
     let output = BashTool::new()
         .execute(
-            json!({ "command": "sleep 30", "background": true, "timeout_ms": 300 }),
+            json!({ "command": long_running(), "background": true, "timeout_ms": 300 }),
             &harness.ctx(),
         )
         .await?;
@@ -794,7 +919,9 @@ async fn background_timeout_stops_the_shell_and_marks_it_timed_out(
 async fn bash_wait_timeout_returns_running_without_killing_or_claiming(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let harness = ShellHarness::new();
-    let (shell_id, pid) = harness.spawn("sleep 1.2; printf 'eventually\\n'").await;
+    let (shell_id, pid) = harness
+        .spawn(&script("sleep 1.2; printf 'eventually\\n'", "eventually"))
+        .await;
     let started = Instant::now();
     let waited = harness
         .wait(json!({ "shell_id": shell_id, "timeout_ms": 200 }))
@@ -832,7 +959,9 @@ async fn bash_wait_timeout_returns_running_without_killing_or_claiming(
 async fn cancelling_a_turn_does_not_kill_a_background_shell_but_cancels_waits(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let harness = ShellHarness::new();
-    let (shell_id, _pid) = harness.spawn("printf 'survives-cancel\\n'; sleep 30").await;
+    let (shell_id, _pid) = harness
+        .spawn(&script("printf 'survives-cancel\\n'; sleep 30", "cancel"))
+        .await;
     // Let the first output arrive.
     let _ = wait_for_output(&harness, &shell_id, "survives-cancel").await;
 
@@ -924,7 +1053,7 @@ async fn permission_ask_deny_and_plan_mode_are_enforced_for_all_background_tools
     );
 
     // --- Allow spawn, then deny output/wait/kill individually.
-    let (shell_id, _pid) = harness.spawn("sleep 30").await;
+    let (shell_id, _pid) = harness.spawn(&long_running()).await;
     for (tool, target) in [
         ("bash_output", format!("bash_output {shell_id}")),
         ("bash_wait", format!("bash_wait {shell_id}")),
@@ -1041,7 +1170,7 @@ async fn shells_are_isolated_by_session_and_workspace_and_bad_ids_are_clean_erro
 ) -> Result<(), Box<dyn std::error::Error>> {
     let harness = ShellHarness::new();
     let (shell_id, _pid) = harness
-        .spawn("printf 'session-a-secret\\n'; sleep 30")
+        .spawn(&script("printf 'session-a-secret\\n'; sleep 30", "private"))
         .await;
     let _ = wait_for_output(&harness, &shell_id, "session-a-secret").await;
 
@@ -1202,15 +1331,18 @@ async fn concurrent_background_shells_capture_independent_output_and_exit_codes(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let harness = ShellHarness::new();
     let first = harness
-        .spawn("sleep 0.6; printf 'shell-one\\n'; exit 0")
+        .spawn(&script("sleep 0.6; printf 'shell-one\\n'; exit 0", "one"))
         .await
         .0;
     let second = harness
-        .spawn("sleep 0.7; printf 'shell-two\\n'; exit 3")
+        .spawn(&script("sleep 0.7; printf 'shell-two\\n'; exit 3", "two"))
         .await
         .0;
     let third = harness
-        .spawn("sleep 0.8; printf 'shell-three\\n'; exit 0")
+        .spawn(&script(
+            "sleep 0.8; printf 'shell-three\\n'; exit 0",
+            "three",
+        ))
         .await
         .0;
     assert_eq!(BackgroundShells::global().len(harness.session), 3);
@@ -1246,8 +1378,8 @@ async fn concurrent_background_shells_capture_independent_output_and_exit_codes(
 async fn workspace_shutdown_kills_running_shells_and_clears_registry(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let harness = ShellHarness::new();
-    let (shell_id, pid) = harness.spawn("sleep 30").await;
-    let finished = harness.spawn("printf 'already-done\\n'").await.0;
+    let (shell_id, pid) = harness.spawn(&long_running()).await;
+    let finished = harness.spawn("echo already-done").await.0;
     let _ = harness
         .wait(json!({ "shell_id": finished, "timeout_ms": 5000 }))
         .await?;
@@ -1300,7 +1432,12 @@ async fn full_log_records_exact_output_with_private_mode_and_is_referenced_every
         .join("state-home")
         .join("opencode-rs")
         .join("background-shells");
-    let spawned = spawn_with_logs(&harness, &log_root, "printf 'alpha\\nbeta\\n'").await?;
+    let spawned = spawn_with_logs(
+        &harness,
+        &log_root,
+        &script("printf 'alpha\\nbeta\\n'", "alpha"),
+    )
+    .await?;
     let shell_id = spawned.metadata["shell_id"]
         .as_str()
         .expect("shell id")
@@ -1387,12 +1524,11 @@ async fn full_log_records_exact_output_with_private_mode_and_is_referenced_every
 
     // A second shell with interleaved stderr: the raw log keeps both streams,
     // while the decoded tail strips ANSI exactly like bash_output.
-    let started = spawn_with_logs(
-        &harness,
-        &log_root,
-        "printf 'out-line\\n'; printf 'err-line\\n' >&2; awk 'BEGIN { printf \"\\033[31mred\\033[0m\\n\" }'",
-    )
-    .await?;
+    #[cfg(unix)]
+    let command = "printf 'out-line\\n'; printf 'err-line\\n' >&2; awk 'BEGIN { printf \"\\033[31mred\\033[0m\\n\" }'";
+    #[cfg(windows)]
+    let command = &format!("({}) 2>&1 & {}", script("", "out"), script("", "err"));
+    let started = spawn_with_logs(&harness, &log_root, command).await?;
     let second_id = started.metadata["shell_id"]
         .as_str()
         .expect("second shell id")
@@ -1492,6 +1628,11 @@ async fn full_log_is_capped_at_8_mib_with_one_truncation_marker(
         1,
         "marker written once"
     );
+    let first_page = harness
+        .output(json!({"shell_id":shell_id,"offset":1,"limit":1}))
+        .await?;
+    assert_eq!(first_page.content.lines().next(), Some("LOG_START"));
+    assert_eq!(first_page.metadata["next_offset"], 2);
     // The in-memory tail (last 64 KiB) still carries the newest output.
     let output = harness
         .output(json!({ "shell_id": shell_id, "max_bytes": 65536 }))
@@ -1583,4 +1724,909 @@ async fn full_log_creation_failures_are_graceful_and_symlinks_are_refused(
     );
     harness.cleanup().await;
     Ok(())
+}
+
+#[tokio::test]
+#[cfg(windows)]
+async fn windows_cmd_keeps_quoted_paths_and_yielded_children_are_reaped() {
+    let h = ShellHarness::new();
+    let done = BashTool::new()
+        .execute(
+            json!({"command": "echo quoted>\"file with spaces.txt\" & exit /b 7", "yield_ms":5000}),
+            &h.ctx(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(done.metadata["exit_code"], 7);
+    assert_eq!(
+        std::fs::read_to_string(h.temp.path().join("file with spaces.txt"))
+            .unwrap()
+            .trim(),
+        "quoted"
+    );
+    let started = BashTool::new()
+        .execute(
+            json!({"command":script("", "child"),"yield_ms":25}),
+            &h.ctx(),
+        )
+        .await
+        .unwrap();
+    let id = started.metadata["shell_id"].as_str().unwrap();
+    let (child, _) = wait_for_child_pid(&h, id).await;
+    assert!(process_alive(child));
+    h.kill(id).await.unwrap();
+    assert_process_dead(child).await;
+    h.cleanup().await;
+}
+
+#[tokio::test]
+async fn wait_any_returns_one_completion_once_and_leaves_other_notices_intact() {
+    use opencode_core::background_shells::{ShellCompletion, ShellEntry};
+    let h = ShellHarness::new();
+    let registry = BackgroundShells::global();
+    let register = |root: &Path| {
+        let entry = Arc::new(ShellEntry::new(h.session, root, "fixture", None));
+        registry.register(entry.clone()).unwrap();
+        entry
+    };
+    let a = register(h.temp.path());
+    let b = register(h.temp.path());
+    let other = TempDir::new().unwrap();
+    let foreign = register(other.path());
+    let finish = |entry: &ShellEntry| {
+        entry.finish(ShellCompletion {
+            status: ShellStatus::Exited,
+            exit_code: Some(0),
+            signal: None,
+            completed_at: opencode_core::now_millis(),
+        })
+    };
+    finish(&foreign);
+    let args = json!({"shell_id":"any","timeout_ms":5000});
+    let first = h.wait(args.clone());
+    tokio::pin!(first);
+    tokio::select! {
+        biased;
+        _=&mut first=>panic!("foreign workspace must not satisfy the wait"),
+        _=tokio::task::yield_now()=>{}
+    }
+    finish(&b);
+    let done = first.await.unwrap();
+    assert_eq!(done.metadata["shell_id"], b.id());
+    assert!(b.notice_claimed() && !a.notice_claimed() && !foreign.notice_claimed());
+    assert_eq!(
+        h.requester
+            .recorded()
+            .iter()
+            .map(|r| r.target.clone())
+            .collect::<Vec<_>>(),
+        vec![
+            format!("bash_wait {}", a.id()),
+            format!("bash_wait {}", b.id())
+        ]
+    );
+    finish(&a);
+    assert_eq!(
+        h.wait(args.clone()).await.unwrap().metadata["shell_id"],
+        a.id()
+    );
+    assert_eq!(h.wait(args).await.unwrap().metadata["status"], "idle");
+    assert!(!foreign.notice_claimed());
+    h.cleanup().await;
+}
+
+#[tokio::test]
+async fn wait_any_timeout_denial_and_cancellation_never_consume_a_notice() {
+    let h = ShellHarness::new();
+    let (id, _) = h.spawn(&long_running()).await;
+    let entry = BackgroundShells::global()
+        .find(h.session, h.temp.path(), &id)
+        .unwrap();
+    let args = json!({"shell_id":"any","timeout_ms":10});
+    let timeout = h.wait(args.clone()).await.unwrap();
+    assert_eq!(timeout.metadata["timed_out"], true);
+    assert!(timeout.content.contains(&id));
+    let ctx = context_for(
+        h.temp.path(),
+        h.session,
+        Arc::new(StubPermissionRequester::new(PermissionDecision::Deny)),
+        AgentMode::Build,
+        CancellationToken::new(),
+    );
+    assert!(matches!(
+        BashWaitTool::new().execute(args.clone(), &ctx).await,
+        Err(ToolError::PermissionDenied { .. })
+    ));
+    h.cancel.cancel();
+    assert!(matches!(h.wait(args).await, Err(ToolError::Cancelled)));
+    assert!(entry.status().is_running() && !entry.notice_claimed());
+    h.cleanup().await;
+}
+
+#[tokio::test]
+async fn inventory_lists_only_unclaimed_session_jobs_with_redacted_bounded_previews() {
+    use opencode_core::background_shells::{ShellCompletion, ShellEntry};
+
+    let h = ShellHarness::new();
+    let registry = BackgroundShells::global();
+    let empty = h.output(json!({"shell_id":"list"})).await.unwrap();
+    assert_eq!(empty.metadata["count"], 0);
+    assert_eq!(h.requester.recorded()[0].target, "bash_output list");
+    let add = |session, root: &Path, command: &str| {
+        let entry = Arc::new(ShellEntry::new(session, root, command, Some(123)));
+        registry.register(entry.clone()).unwrap();
+        entry
+    };
+    let secret = "sensitive-value-at-preview-boundary";
+    let command = format!("echo\n{} {secret} {}", "🦀".repeat(100), "x".repeat(50));
+    let local = add(h.session, h.temp.path(), &command);
+    local.set_redaction_values(vec![secret.to_string()]);
+    local.append_output(b"output-is-not-in-inventory");
+    let claimed = add(h.session, h.temp.path(), "already-seen");
+    let other = TempDir::new().unwrap();
+    let outside = add(h.session, other.path(), "other-workspace");
+    let foreign = add(Uuid::new_v4(), h.temp.path(), "other-session");
+    for entry in [&local, &claimed, &outside, &foreign] {
+        entry.finish(ShellCompletion {
+            status: ShellStatus::Exited,
+            exit_code: Some(7),
+            signal: None,
+            completed_at: entry.started_at() + 567,
+        });
+    }
+    claimed.claim_notice();
+    let list = h.output(json!({"shell_id":"list"})).await.unwrap();
+    assert_eq!(list.metadata["count"], 1);
+    let job = &list.metadata["shells"][0];
+    assert_eq!(job["shell_id"], local.id());
+    assert_eq!(job["status"], "exited");
+    assert_eq!(job["duration_ms"], 567);
+    assert_eq!(job["exit_code"], 7);
+    assert_eq!(job["pid"], 123);
+    assert_eq!(
+        job["command_preview"].as_str().unwrap().chars().count(),
+        121
+    );
+    assert!(list.content.contains("***") && list.content.contains("567 ms"));
+    assert_eq!(list.content.lines().count(), 2);
+    for text in [
+        "sensitive-value",
+        "other-workspace",
+        "other-session",
+        "already-seen",
+        "output-is-not-in-inventory",
+    ] {
+        assert!(!list.content.contains(text) && !list.metadata.to_string().contains(text));
+    }
+    let requests = h.requester.recorded();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[2].target, format!("bash_output {}", local.id()));
+    assert!(!local.notice_claimed() && !outside.notice_claimed() && !foreign.notice_claimed());
+    registry.remove_finished(foreign.session_id());
+    h.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batch_kill_stops_only_explicit_jobs_and_claims_their_results_once() {
+    let h = ShellHarness::new();
+    let (a, pid_a) = h.spawn(&long_running()).await;
+    let (b, pid_b) = h.spawn(&long_running()).await;
+    let (other, _) = h.spawn(&long_running()).await;
+    let list = h.output(json!({"shell_id":"list"})).await.unwrap();
+    assert_eq!(list.metadata["count"], 3);
+    assert_eq!(list.metadata["shells"][0]["status"], "running");
+    let before = h.requester.recorded().len();
+    let result = BashKillTool::new()
+        .execute(
+            json!({"shell_id":a, "additional_shell_ids":[b,a,b]}),
+            &h.ctx(),
+        )
+        .await
+        .unwrap();
+    let requests = h.requester.recorded();
+    assert_eq!(requests.len(), before + 2);
+    assert_eq!(requests[before].target, format!("bash_kill {a}"));
+    assert_eq!(requests[before + 1].target, format!("bash_kill {b}"));
+    assert_eq!(result.metadata["count"], 2);
+    for (index, id) in [&a, &b].into_iter().enumerate() {
+        let row = &result.metadata["shells"][index];
+        assert_eq!(row["shell_id"], *id);
+        assert_eq!(row["status"], "killed");
+        assert_eq!(row["kill_requested"], true);
+        assert!(result.content.contains(id));
+    }
+    assert_process_dead(pid_a.unwrap()).await;
+    assert_process_dead(pid_b.unwrap()).await;
+    let remaining = h.output(json!({"shell_id":"list"})).await.unwrap();
+    assert_eq!(remaining.metadata["count"], 1);
+    assert_eq!(remaining.metadata["shells"][0]["shell_id"], other);
+    assert_eq!(remaining.metadata["shells"][0]["status"], "running");
+    let repeated = BashKillTool::new()
+        .execute(json!({"shell_id":a, "additional_shell_ids":[b]}), &h.ctx())
+        .await
+        .unwrap();
+    assert_eq!(repeated.metadata["shells"][0]["kill_requested"], false);
+    assert!(BackgroundShells::global()
+        .take_pending_notices(h.session)
+        .is_empty());
+    h.cleanup().await;
+}
+
+struct DenySelectedShell(String);
+
+#[async_trait]
+impl PermissionRequester for DenySelectedShell {
+    async fn request(
+        &self,
+        request: PermissionRequest,
+    ) -> Result<PermissionDecision, PermissionError> {
+        assert_eq!(request.action, PermissionAction::Shell);
+        Ok(if request.target.ends_with(&self.0) {
+            PermissionDecision::Deny
+        } else {
+            PermissionDecision::Allow
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batch_kill_preflights_access_and_scope_for_every_job_before_signalling() {
+    let h = ShellHarness::new();
+    let (a, _) = h.spawn(&long_running()).await;
+    let (b, _) = h.spawn(&long_running()).await;
+    let mut ctx = h.ctx();
+    ctx.permission_requester = Arc::new(DenySelectedShell(b.clone()));
+    let args = json!({"shell_id":a,"additional_shell_ids":[b]});
+    assert!(matches!(
+        BashOutputTool::new()
+            .execute(json!({"shell_id":"list"}), &ctx)
+            .await,
+        Err(ToolError::PermissionDenied { .. })
+    ));
+    assert!(matches!(
+        BashKillTool::new().execute(args.clone(), &ctx).await,
+        Err(ToolError::PermissionDenied { .. })
+    ));
+    let foreign = ShellHarness::new();
+    let (foreign_id, _) = foreign.spawn(&long_running()).await;
+    assert!(matches!(
+        BashKillTool::new()
+            .execute(
+                json!({"shell_id":a,"additional_shell_ids":[foreign_id]}),
+                &h.ctx()
+            )
+            .await,
+        Err(ToolError::NotFound(_))
+    ));
+    let cancelled = h.ctx();
+    cancelled.cancel.cancel();
+    assert!(matches!(
+        BashKillTool::new().execute(args, &cancelled).await,
+        Err(ToolError::Cancelled)
+    ));
+    let registry = BackgroundShells::global();
+    for (owner, id) in [(&h, a), (&h, b), (&foreign, foreign_id)] {
+        let entry = registry
+            .find(owner.session, owner.temp.path(), &id)
+            .unwrap();
+        assert!(entry.kill_reason().is_none() && entry.status().is_running());
+        assert!(!entry.notice_claimed());
+    }
+    h.cleanup().await;
+    foreign.cleanup().await;
+}
+
+#[tokio::test]
+async fn inventory_and_batch_kill_validate_inputs_and_modes_before_permissions() {
+    let h = ShellHarness::new();
+    for args in [
+        json!({"shell_id":"sh_00000000","additional_shell_ids":["any"]}),
+        json!({"shell_id":"sh_00000000","additional_shell_ids":vec!["sh_00000001";32]}),
+        json!({"shell_id":"sh_00000000","additional_shell_ids":"sh_00000001"}),
+        json!({"shell_id":"sh_00000000","shell_ids":["sh_00000001"]}),
+    ] {
+        assert!(matches!(
+            BashKillTool::new().execute(args, &h.ctx()).await,
+            Err(ToolError::InvalidInput(_) | ToolError::InvalidArguments(_))
+        ));
+    }
+    assert!(matches!(
+        h.output(json!({"shell_id":"list","wait_ms":1000})).await,
+        Err(ToolError::InvalidInput(_))
+    ));
+    for mode in [AgentMode::Plan, AgentMode::Explore] {
+        let mut ctx = h.ctx();
+        ctx.agent_mode = mode;
+        assert!(matches!(
+            BashOutputTool::new()
+                .execute(json!({"shell_id":"list"}), &ctx)
+                .await,
+            Err(ToolError::Unsupported(_))
+        ));
+        assert!(matches!(
+            BashKillTool::new()
+                .execute(
+                    json!({"shell_id":"sh_00000000","additional_shell_ids":["sh_00000001"]}),
+                    &ctx
+                )
+                .await,
+            Err(ToolError::Unsupported(_))
+        ));
+    }
+    assert!(h.requester.recorded().is_empty());
+}
+
+#[tokio::test]
+async fn background_command_secret_is_redacted_before_clipping_or_notice_delivery() {
+    use opencode_tools::env_secrets::StaticEnvSecrets;
+
+    let h = ShellHarness::new();
+    let secret = "sensitive-command-at-preview-boundary";
+    let provider = StaticEnvSecrets::from_pairs([("DEMO_COMMAND_SECRET", secret)]);
+    let tool = BashTool::new().with_env_secrets(Arc::new(provider));
+    let command = format!("echo {}{secret}", "x".repeat(180));
+    let result = tool
+        .execute(json!({"command":command,"background":true}), &h.ctx())
+        .await
+        .unwrap();
+    let id = result.metadata["shell_id"].as_str().unwrap();
+    let registry = BackgroundShells::global();
+    let entry = registry.find(h.session, h.temp.path(), id).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), entry.wait_for_completion())
+        .await
+        .unwrap();
+    assert!(!entry.command().contains("sensitive"));
+    let tail = h.output(json!({"shell_id":id})).await.unwrap();
+    let notices = registry.take_pending_notices(h.session);
+    assert_eq!(notices.len(), 1);
+    for value in [
+        result.content,
+        result.metadata.to_string(),
+        tail.content,
+        tail.metadata.to_string(),
+        notices[0].render(),
+    ] {
+        assert!(!value.contains("sensitive"));
+        assert!(value.contains("***"));
+    }
+    h.cleanup().await;
+}
+
+async fn await_logged_shell(
+    h: &ShellHarness,
+    result: &opencode_core::ToolOutput,
+) -> Arc<opencode_core::background_shells::ShellEntry> {
+    let id = result.metadata["shell_id"].as_str().unwrap();
+    let entry = BackgroundShells::global()
+        .find(h.session, h.temp.path(), id)
+        .unwrap();
+    let completion = tokio::time::timeout(Duration::from_secs(10), entry.wait_for_completion())
+        .await
+        .unwrap();
+    assert_eq!(completion.exit_code, Some(0));
+    entry
+}
+
+#[tokio::test]
+async fn log_pages_recover_evicted_head_and_preserve_completion_notice() {
+    let h = ShellHarness::new();
+    let logs = h.temp.path().join("logs");
+    let result = spawn_with_logs(&h, &logs, &big_output_command())
+        .await
+        .unwrap();
+    let entry = await_logged_shell(&h, &result).await;
+    let id = entry.id();
+    let tail = h.output(json!({"shell_id":id})).await.unwrap();
+    assert!(tail.truncated && !tail.content.contains("line-0000-abcdefghij"));
+    assert!(tail.content.contains("offset=1"));
+    let page = h
+        .output(json!({"shell_id":id,"offset":1,"limit":500}))
+        .await
+        .unwrap();
+    assert!(page.content.starts_with("line-0000-abcdefghij"));
+    assert!(page.content.len() <= 32768);
+    assert_eq!(page.content.lines().count(), 200);
+    assert_eq!(page.metadata["next_offset"], 200);
+    assert_eq!(page.metadata["next_column"], 1);
+    let final_page = h
+        .output(json!({"shell_id":id,"offset":4999,"limit":2}))
+        .await
+        .unwrap();
+    assert!(final_page.content.ends_with("line-4999-abcdefghij\n"));
+    assert!(!final_page.truncated && final_page.metadata["next_offset"].is_null());
+    let beyond = h
+        .output(json!({"shell_id":id,"offset":5001}))
+        .await
+        .unwrap();
+    assert!(beyond.content.contains("End of retained"));
+    assert!(!entry.notice_claimed());
+    let path = entry.log_path().unwrap().to_owned();
+    h.cleanup().await;
+    assert!(!path.exists());
+    assert!(entry.read_retained_log().unwrap().is_none());
+    assert!(matches!(
+        h.output(json!({"shell_id":id,"offset":1})).await,
+        Err(ToolError::NotFound(_))
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn log_pages_reassemble_unicode_and_redact_plain_text_before_column_slicing() {
+    use opencode_tools::env_secrets::StaticEnvSecrets;
+
+    let h = ShellHarness::new();
+    let logs = h.temp.path().join("logs");
+    let provider = StaticEnvSecrets::from_pairs([("TEST_SECRET", "secret-key-redacted")]);
+    let tool = BashTool::with_log_root(logs).with_env_secrets(Arc::new(provider));
+    let command = r#"printf 'secret-\033[31mkey-redacted\033[0m!\r\n'; awk 'BEGIN {for(i=0;i<21000;i++)printf "🦀";print "";print "done"}'"#;
+    let result = tool
+        .execute(json!({"command":command,"background":true}), &h.ctx())
+        .await
+        .unwrap();
+    let entry = await_logged_shell(&h, &result).await;
+    let id = entry.id();
+    let secret = h
+        .output(json!({"shell_id":id,"offset":1,"column":2,"limit":1}))
+        .await
+        .unwrap();
+    assert_eq!(secret.content.lines().next(), Some("**!"));
+    assert!(!secret.content.contains("key-redacted"));
+    assert_eq!(secret.metadata["next_offset"], 2);
+    let mut column = 1;
+    let mut decoded = String::new();
+    for _ in 0..4 {
+        let page = h
+            .output(json!({"shell_id":id,"offset":2,"column":column}))
+            .await
+            .unwrap();
+        assert!(page.content.len() <= 32768 && page.content.lines().count() <= 200);
+        decoded.push_str(page.content.lines().next().unwrap());
+        if !page.truncated {
+            assert!(page.content.ends_with("done\n"));
+            break;
+        }
+        assert_eq!(page.metadata["next_offset"], 2);
+        let next = page.metadata["next_column"].as_u64().unwrap();
+        assert!(next > column);
+        column = next;
+    }
+    assert_eq!(decoded, "🦀".repeat(21000));
+    assert!(!entry.notice_claimed());
+    h.cleanup().await;
+}
+
+#[tokio::test]
+async fn log_pages_never_open_replacements_and_reject_changes_to_the_original_bytes() {
+    let h = ShellHarness::new();
+    let logs = h.temp.path().join("logs");
+    let result = spawn_with_logs(&h, &logs, "echo original").await.unwrap();
+    let entry = await_logged_shell(&h, &result).await;
+    let path = entry.log_path().unwrap();
+    let original = h.temp.path().join("saved-log");
+    std::fs::rename(path, &original).unwrap();
+    std::fs::write(path, b"replacement data").unwrap();
+    let args = json!({"shell_id":entry.id(),"offset":1});
+    assert_eq!(h.output(args.clone()).await.unwrap().content, "original\n");
+    #[cfg(unix)]
+    {
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(outside.path(), b"EXTERNAL").unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::os::unix::fs::symlink(outside.path(), path).unwrap();
+        assert_eq!(h.output(args.clone()).await.unwrap().content, "original\n");
+        std::fs::remove_file(path).unwrap();
+    }
+    std::fs::write(&original, b"tampered\n").unwrap();
+    let error = h.output(args).await.unwrap_err();
+    assert!(matches!(error, ToolError::InvalidInput(_)));
+    assert!(!error.to_string().contains("tampered"));
+    assert!(!entry.notice_claimed());
+    h.cleanup().await;
+}
+
+#[tokio::test]
+async fn log_pages_require_valid_arguments_authorized_owner_and_completed_log() {
+    let h = ShellHarness::new();
+    let tool = BashOutputTool::new();
+    let valid = "sh_aabbccdd";
+    for args in [
+        json!({"shell_id":valid,"path":"filename","offset":1}),
+        json!({"shell_id":valid,"offset":0}),
+        json!({"shell_id":valid,"offset":1,"column":0}),
+        json!({"shell_id":valid,"limit":2}),
+        json!({"shell_id":valid,"offset":1,"limit":0}),
+        json!({"shell_id":valid,"offset":1,"wait_ms":2}),
+        json!({"shell_id":valid,"offset":1,"max_bytes":1024}),
+        json!({"shell_id":"list","offset":1}),
+    ] {
+        assert!(matches!(
+            h.output(args).await,
+            Err(ToolError::InvalidArguments(_) | ToolError::InvalidInput(_))
+        ));
+    }
+    assert!(h.requester.recorded().is_empty());
+    let logs = h.temp.path().join("logs");
+    let result = spawn_with_logs(&h, &logs, "echo protected").await.unwrap();
+    let entry = await_logged_shell(&h, &result).await;
+    let args = json!({"shell_id":entry.id(),"offset":1});
+    let deny = Arc::new(StubPermissionRequester::new(PermissionDecision::Deny));
+    let mut ctx = h.ctx();
+    ctx.permission_requester = deny.clone();
+    assert!(matches!(
+        tool.execute(args.clone(), &ctx).await,
+        Err(ToolError::PermissionDenied { .. })
+    ));
+    assert_eq!(
+        deny.recorded()[0].target,
+        format!("bash_output {}", entry.id())
+    );
+    let mut foreign = h.ctx();
+    foreign.session_id = Uuid::new_v4();
+    assert!(matches!(
+        tool.execute(args.clone(), &foreign).await,
+        Err(ToolError::NotFound(_))
+    ));
+    let mut moved = h.ctx();
+    moved.workspace_root.push("other");
+    assert!(matches!(
+        tool.execute(args, &moved).await,
+        Err(ToolError::NotFound(_))
+    ));
+    let (no_log, _) = h.spawn("echo no-log").await;
+    h.wait(json!({"shell_id":no_log})).await.unwrap();
+    assert!(matches!(
+        h.output(json!({"shell_id":no_log,"offset":1})).await,
+        Err(ToolError::NotFound(_))
+    ));
+    let started = spawn_with_logs(&h, &logs, &long_running()).await.unwrap();
+    let running = json!({"shell_id":started.metadata["shell_id"],"offset":1});
+    assert!(matches!(
+        h.output(running).await,
+        Err(ToolError::InvalidInput(_))
+    ));
+    assert!(!entry.notice_claimed());
+    h.cleanup().await;
+}
+
+#[tokio::test]
+async fn yielding_validates_window_mode_workdir_and_permission_before_launch() {
+    let h = ShellHarness::new();
+    let tool = BashTool::new();
+    assert_eq!(
+        tool.definition().parameters["properties"]["yield_ms"]["minimum"],
+        1
+    );
+    for args in [
+        json!({"command":"echo bad","yield_ms":0}),
+        json!({"command":"echo bad","yield_ms":-1}),
+        json!({"command":"echo bad","yield_ms":"1"}),
+        json!({"command":"echo bad","yield_ms":120001,"timeout_ms":500000}),
+        json!({"command":"echo bad","yield_ms":1,"background":true}),
+        json!({"command":"echo bad","yield_ms":2,"timeout_ms":2}),
+        json!({"command":"echo bad","yield_ms":3,"timeout_ms":2}),
+        json!({"command":"echo bad","yield_ms":1,"timeout_ms":86400001}),
+        json!({"command":"echo bad","yield_ms":10,"workdir":".."}),
+    ] {
+        assert!(tool.execute(args, &h.ctx()).await.is_err());
+    }
+    let args = json!({"command":"echo test","yield_ms":100});
+    let mut ctx = h.ctx();
+    ctx.agent_mode = AgentMode::Plan;
+    assert!(matches!(
+        tool.execute(args.clone(), &ctx).await,
+        Err(ToolError::Unsupported(_))
+    ));
+    assert!(h.requester.recorded().is_empty());
+    ctx.agent_mode = AgentMode::Build;
+    let denied = Arc::new(StubPermissionRequester::new(PermissionDecision::Deny));
+    ctx.permission_requester = denied.clone();
+    assert!(matches!(
+        tool.execute(args, &ctx).await,
+        Err(ToolError::PermissionDenied { .. })
+    ));
+    assert_eq!(denied.recorded()[0].target, "echo test");
+    assert!(BackgroundShells::global().is_empty(h.session));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn yielding_short_command_returns_once_with_redacted_output_and_session_workdir() {
+    use opencode_tools::env_secrets::StaticEnvSecrets;
+    let h = ShellHarness::new();
+    let nested = h.temp.path().join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    let mut ctx = h.ctx();
+    ctx.working_dir = nested.clone();
+    let tool = BashTool::with_log_root(h.temp.path().join("logs")).with_env_secrets(Arc::new(
+        StaticEnvSecrets::from_pairs([("YIELD_SECRET", "yield-private-key")]),
+    ));
+    std::env::set_var("TRUONGCODE_YIELD_TEST_API_KEY", "fake-provider-key");
+    let result=tool.execute(json!({
+        "command":"printf '\\033[31mtest\\033[0m %s %s\\n' \"$YIELD_SECRET\" \"${TRUONGCODE_YIELD_TEST_API_KEY:-scrubbed}\"; echo ran > status; exit 7",
+        "yield_ms":5000,
+    }),&ctx).await;
+    std::env::remove_var("TRUONGCODE_YIELD_TEST_API_KEY");
+    let result = result.unwrap();
+    assert_eq!(result.metadata["yielded"], false);
+    assert_eq!(result.metadata["background"], false);
+    assert_eq!(result.metadata["timeout_ms"], 120_000);
+    assert!(result.metadata["workdir"]
+        .as_str()
+        .unwrap()
+        .ends_with("/nested"));
+    assert_eq!(result.metadata["exit_code"], 7);
+    assert!(
+        output_body(&result.content).contains("test *** scrubbed"),
+        "{}",
+        result.content
+    );
+    assert!(!result.content.contains("yield-private-key"));
+    assert!(!result.content.contains("fake-provider-key"));
+    assert_eq!(
+        std::fs::read_to_string(nested.join("status")).unwrap(),
+        "ran\n"
+    );
+    let permissions = h.requester.recorded();
+    assert_eq!(permissions.len(), 1);
+    assert!(permissions[0].target.ends_with("/nested]"));
+    let log = std::fs::read_to_string(result.metadata["log_path"].as_str().unwrap()).unwrap();
+    assert!(log.contains("*** scrubbed"));
+    assert!(!log.contains("yield-private-key"));
+    assert!(BackgroundShells::global()
+        .take_pending_notices(h.session)
+        .is_empty());
+    h.cleanup().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn yielding_long_command_hands_off_same_process_and_retains_exactly_one_completion() {
+    let h = ShellHarness::new();
+    let result=BashTool::new().execute(json!({
+        "command":"echo started >> launches; while [ ! -e release ]; do sleep 0.05; done; echo finished-$$",
+        "yield_ms":10
+    }),&h.ctx()).await.unwrap();
+    assert_eq!(result.metadata["yielded"], true);
+    assert_eq!(result.metadata["timeout_ms"], 120000);
+    let id = result.metadata["shell_id"].as_str().unwrap();
+    assert!(is_hex_shell_id(id));
+    let registry = BackgroundShells::global();
+    let entry = registry.find(h.session, h.temp.path(), id).unwrap();
+    let pid = entry.pid().unwrap();
+    assert_eq!(result.metadata["pid"], pid);
+    assert!(entry.status().is_running());
+    assert!(!entry.notice_claimed());
+    h.cancel.cancel();
+    std::fs::write(h.temp.path().join("release"), "").unwrap();
+    let done = tokio::time::timeout(Duration::from_secs(5), entry.wait_for_completion())
+        .await
+        .unwrap();
+    assert_eq!(done.exit_code, Some(0));
+    assert_eq!(
+        std::fs::read_to_string(h.temp.path().join("launches")).unwrap(),
+        "started\n"
+    );
+    let notices = registry.take_pending_notices(h.session);
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].shell_id, id);
+    assert!(notices[0].output_tail.contains(&format!("finished-{pid}")));
+    assert!(registry.take_pending_notices(h.session).is_empty());
+    assert_process_dead(pid).await;
+    h.cleanup().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn yielding_preserves_the_hard_deadline_and_inline_wait_suppresses_notice() {
+    let h = ShellHarness::new();
+    let result = BashTool::new()
+        .execute(
+            json!({
+                "command":"echo beginning; sleep 30",
+                "yield_ms":10,
+                "timeout_ms":700
+            }),
+            &h.ctx(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.metadata["yielded"], true);
+    assert_eq!(result.metadata["timeout_ms"], 700);
+    let id = result.metadata["shell_id"].as_str().unwrap();
+    let final_result = h
+        .wait(json!({"shell_id":id,"timeout_ms":5000}))
+        .await
+        .unwrap();
+    assert_eq!(final_result.metadata["status"], "timed_out");
+    assert!(output_body(&final_result.content).contains("beginning"));
+    assert_eq!(
+        BackgroundShells::global().pending_notice_count(h.session),
+        0
+    );
+    assert_process_dead(result.metadata["pid"].as_u64().unwrap() as u32).await;
+    h.cleanup().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dropping_or_cancelling_before_yield_reaps_the_process_group_without_notifications() {
+    for drop_tool in [false, true] {
+        let h = ShellHarness::new();
+        let ctx = h.ctx();
+        let task = tokio::spawn(async move {
+            BashTool::new()
+                .execute(
+                    json!({
+                        "command":"sleep 30 & echo child=$!; wait",
+                        "yield_ms":15000,
+                    }),
+                    &ctx,
+                )
+                .await
+        });
+        let registry = BackgroundShells::global();
+        let entry = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(entry) = registry.list(h.session).into_iter().next() {
+                    if entry.total_output_bytes() > 0 {
+                        break entry;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let child_pid = String::from_utf8(entry.output(128).bytes)
+            .unwrap()
+            .trim()
+            .strip_prefix("child=")
+            .unwrap()
+            .parse::<u32>()
+            .unwrap();
+        if drop_tool {
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+        } else {
+            h.cancel.cancel();
+            assert!(matches!(task.await.unwrap(), Err(ToolError::Cancelled)));
+        }
+        let done = tokio::time::timeout(Duration::from_secs(5), entry.wait_for_completion())
+            .await
+            .unwrap();
+        assert_eq!(done.status, ShellStatus::Killed);
+        assert!(entry.notice_claimed());
+        assert_process_dead(entry.pid().unwrap()).await;
+        assert_process_dead(child_pid).await;
+        assert!(registry.take_pending_notices(h.session).is_empty());
+        h.cleanup().await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn yielding_verbose_short_command_bounds_output_and_preserves_the_final_lines() {
+    use opencode_core::background_shells::BACKGROUND_OUTPUT_CAPACITY;
+    let h = ShellHarness::new();
+    let result = BashTool::new()
+        .execute(
+            json!({"command":&big_output_command(),"yield_ms":10000}),
+            &h.ctx(),
+        )
+        .await
+        .unwrap();
+    assert!(result.truncated);
+    assert_eq!(
+        result.metadata["returned_output_bytes"],
+        BACKGROUND_OUTPUT_CAPACITY
+    );
+    assert_eq!(result.metadata["yielded"], false);
+    let text = output_body(&result.content);
+    assert!(text.ends_with("line-4999-abcdefghij\n"));
+    assert!(!text.contains("line-0000-abcdefghij"));
+    assert!(text.len() <= BACKGROUND_OUTPUT_CAPACITY + 1);
+    assert!(BackgroundShells::global()
+        .take_pending_notices(h.session)
+        .is_empty());
+    h.cleanup().await;
+}
+
+/// Exercise the actual environment entry point in a separate test process so
+/// other concurrently running shell tests keep their own interpreter.
+#[tokio::test]
+async fn trusted_shell_is_shared_by_foreground_background_and_yield() {
+    const MARKER: &str = "TRUONGCODE_TEST_SHELL_PREFERENCE";
+    #[cfg(unix)]
+    let (name, syntax, command) = (
+        "bash",
+        "/bin/bash",
+        r#"vals=(alpha beta); [[ ${vals[1]} == beta ]] || exit 1; printf 'shell-%d\n' "$((7123 + 17))"; exit 7"#,
+    );
+    #[cfg(windows)]
+    let (name, syntax, command) = (
+        "powershell",
+        "Windows PowerShell",
+        r#"Write-Output ("shell-" + (7123 + 17)); exit 7"#,
+    );
+    if std::env::var_os(MARKER).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "trusted_shell_is_shared_by_foreground_background_and_yield",
+                "--nocapture",
+            ])
+            .env(MARKER, "1")
+            .env("TRUONGCODE_SHELL", name)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        return;
+    }
+
+    let h = ShellHarness::new();
+    let tool = BashTool::with_log_root(h.temp.path().join("logs"));
+    let definition = tool.definition();
+    let schema = &definition.parameters["properties"];
+    assert!(schema["command"]["description"]
+        .as_str()
+        .unwrap()
+        .contains(syntax));
+    assert!(schema.get("shell").is_none());
+
+    // An invalid value fails before permission or launch. It cannot affect
+    // the tool that was constructed above and advertised to the model.
+    std::env::set_var("TRUONGCODE_SHELL", "./workspace-shell");
+    let rejected = BashTool::new()
+        .execute(json!({"command":command}), &h.ctx())
+        .await
+        .unwrap_err();
+    assert!(matches!(rejected, ToolError::InvalidInput(_)));
+    assert!(h.requester.recorded().is_empty());
+
+    let foreground = tool
+        .execute(json!({"command":command}), &h.ctx())
+        .await
+        .unwrap();
+    assert!(foreground.content.contains("shell-7140"), "{foreground:?}");
+    assert!(
+        foreground.content.contains("Exit code: 7"),
+        "{foreground:?}"
+    );
+
+    let yielded = tool
+        .execute(json!({"command":command, "yield_ms":10000}), &h.ctx())
+        .await
+        .unwrap();
+    assert_eq!(yielded.metadata["yielded"], false);
+    assert_eq!(yielded.metadata["exit_code"], 7);
+    assert!(
+        output_body(&yielded.content).contains("shell-7140"),
+        "{yielded:?}"
+    );
+
+    let background = tool
+        .execute(json!({"command":command, "background":true}), &h.ctx())
+        .await
+        .unwrap();
+    assert_eq!(background.metadata["command"], command);
+    let requests = h.requester.recorded();
+    assert_eq!(requests.len(), 3);
+    assert!(requests
+        .iter()
+        .all(|r| r.action == PermissionAction::Shell && r.target == command));
+    let waited = h
+        .wait(json!({"shell_id":background.metadata["shell_id"], "timeout_ms":10000}))
+        .await
+        .unwrap();
+    assert_eq!(waited.metadata["exit_code"], 7);
+    assert!(
+        output_body(&waited.content).contains("shell-7140"),
+        "{waited:?}"
+    );
+    h.cleanup().await;
 }

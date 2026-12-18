@@ -1,0 +1,483 @@
+//! Text-only projection for agent recall. SQL excludes tool calls, tool
+//! results, reasoning and media before any JSON decoding or result slicing.
+
+use rusqlite::{params, Connection, OptionalExtension};
+use uuid::Uuid;
+
+use crate::repository::{SqliteRepository, StorageError};
+
+const READ_BUDGET: usize = 4 * 1024 * 1024;
+
+/// A visible part of a conversation. The part UUID survives appends but
+/// ceases to resolve when the containing message is rewritten or removed.
+pub struct RecallEntry {
+    pub anchor: Uuid,
+    pub role: String,
+    pub text: String,
+}
+
+/// A stable boundary for reads. Both directional variants exclude the anchor.
+#[derive(Clone, Copy)]
+pub enum RecallStart {
+    Newest { skip: usize },
+    Oldest,
+    Around(Uuid),
+    Before(Uuid),
+    After(Uuid),
+}
+
+/// Entries run from the boundary outwards. The other side of an exclusive
+/// page is represented by an empty slice with `more` set.
+#[derive(Default)]
+pub struct RecallSlice {
+    pub entries: Vec<RecallEntry>,
+    pub more: bool,
+}
+
+/// A visible anchor plus the adjacent entries, read in one SQLite snapshot.
+#[derive(Default)]
+pub struct RecallWindow {
+    pub focus: Option<RecallEntry>,
+    pub older: RecallSlice,
+    pub newer: RecallSlice,
+}
+
+struct Scope<'a> {
+    subagents: bool,
+    db: &'a Connection,
+    workspace: &'a str,
+    caller: String,
+    target: String,
+}
+
+// All queries, including the lookup of a user-supplied anchor, must share
+// the same scope and visibility predicate. Never hydrate hidden data.
+const VISIBLE: &str = "
+    SELECT p.id, CASE WHEN p.kind='compaction' THEN 'summary' ELSE m.role END,
+           CASE WHEN length(CAST(p.payload_json AS BLOB))>262144 THEN '[oversized message omitted]'
+                WHEN p.kind='compaction' THEN json_extract(p.payload_json,'$.summary')
+                ELSE json_extract(p.payload_json,'$.text') END,
+           m.seq,p.seq
+    FROM sessions s JOIN messages m ON m.session_id=s.id
+    JOIN message_parts p ON p.message_id=m.id
+    WHERE s.id=?1 AND s.id<>?2 AND s.workspace_path=?3
+    AND (s.parent_id IS NULL OR (?4 AND EXISTS(
+        SELECT 1 FROM sessions parent WHERE parent.id=s.parent_id
+        AND parent.parent_id IS NULL AND parent.workspace_path=?3)))
+    AND EXISTS(SELECT 1 FROM sessions a WHERE a.id=?2 AND a.workspace_path=?3 AND a.parent_id IS NULL)
+    AND m.role IN ('user','assistant') AND p.kind IN ('text','compaction')";
+
+fn row_id(row: &rusqlite::Row<'_>) -> rusqlite::Result<Uuid> {
+    let id: String = row.get(0)?;
+    Uuid::parse_str(&id).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(err))
+    })
+}
+
+fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<RecallEntry> {
+    let anchor = row_id(row)?;
+    let role: String = row.get(1)?;
+    let mut text: String = row.get(2)?;
+    if role == "user" && text.starts_with("<background-result ") {
+        text = "[background tool result omitted]".to_owned();
+    }
+    Ok(RecallEntry { anchor, role, text })
+}
+
+impl Scope<'_> {
+    fn slice(
+        &self,
+        boundary: Option<(i64, i64)>,
+        newer: bool,
+        skip: usize,
+        limit: usize,
+        budget: &mut usize,
+    ) -> Result<RecallSlice, StorageError> {
+        // Both sequences start at zero. Use sentinels outside the valid
+        // range to start at either end without an unindexed OR predicate.
+        let (order, comparison, start) = if newer {
+            ("ASC", ">", -1)
+        } else {
+            ("DESC", "<", i64::MAX)
+        };
+        let (message, part) = boundary.unwrap_or((start, start));
+        let sql = format!(
+            "{VISIBLE} AND (m.seq,p.seq) {comparison} (?5,?6)
+            ORDER BY m.seq {order},p.seq {order} LIMIT ?7 OFFSET ?8"
+        );
+        let mut statement = self.db.prepare_cached(&sql)?;
+        let mut rows = statement.query(params![
+            self.target,
+            self.caller,
+            self.workspace,
+            self.subagents,
+            message,
+            part,
+            (limit + 1) as i64,
+            skip.min(100_000) as i64
+        ])?;
+        let mut slice = RecallSlice::default();
+        while let Some(row) = rows.next()? {
+            if slice.entries.len() == limit {
+                slice.more = true;
+                break;
+            }
+            let entry = decode(row)?;
+            let Some(left) = budget.checked_sub(entry.text.len()) else {
+                slice.more = true;
+                break;
+            };
+            *budget = left;
+            slice.entries.push(entry);
+        }
+        Ok(slice)
+    }
+}
+
+impl SqliteRepository {
+    /// List recent top-level sessions for recall. A permission prompt can
+    /// outlive a caller move or deletion, so check both sides here too.
+    pub fn recall_titles(
+        &self,
+        workspace: &str,
+        caller: Uuid,
+    ) -> Result<Vec<(Uuid, String)>, StorageError> {
+        Ok(self
+            .recall_catalog(workspace, caller, false)?
+            .into_iter()
+            .map(|(id, title, _)| (id, title))
+            .collect())
+    }
+
+    /// The final flag distinguishes direct child sessions from parent chats.
+    pub fn recall_catalog(
+        &self,
+        workspace: &str,
+        caller: Uuid,
+        subagents: bool,
+    ) -> Result<Vec<(Uuid, String, bool)>, StorageError> {
+        let db = self.lock()?;
+        let mut statement=db.prepare_cached(
+            "SELECT s.id, CASE WHEN length(CAST(s.title AS BLOB))>16384 THEN '[oversized title omitted]' ELSE s.title END,s.parent_id IS NOT NULL
+             FROM sessions s
+             WHERE s.workspace_path=?1 AND s.id<>?2
+             AND (s.parent_id IS NULL OR (?3 AND EXISTS(
+                 SELECT 1 FROM sessions parent WHERE parent.id=s.parent_id
+                 AND parent.parent_id IS NULL AND parent.workspace_path=?1)))
+             AND EXISTS(SELECT 1 FROM sessions a WHERE a.id=?2 AND a.workspace_path=?1 AND a.parent_id IS NULL)
+             ORDER BY s.updated_at DESC,s.rowid DESC LIMIT 256"
+        )?;
+        let rows = statement
+            .query_map(params![workspace, caller.to_string(), subagents], |row| {
+                Ok((row_id(row)?, row.get(1)?, row.get(2)?))
+            })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// Read bounded visible parts of a different top-level session. Both
+    /// session scopes are checked in the same statement as the data read.
+    pub fn recall_entries(
+        &self,
+        workspace: &str,
+        caller: Uuid,
+        target: Uuid,
+        skip: usize,
+        limit: usize,
+        budget: usize,
+    ) -> Result<Vec<RecallEntry>, StorageError> {
+        self.recall_page(workspace, caller, target, (skip, limit), budget, false)
+    }
+
+    /// Project only authorized text, including direct children on explicit opt-in.
+    pub fn recall_page(
+        &self,
+        workspace: &str,
+        caller: Uuid,
+        target: Uuid,
+        (skip, limit): (usize, usize),
+        budget: usize,
+        subagents: bool,
+    ) -> Result<Vec<RecallEntry>, StorageError> {
+        let connection = self.lock()?;
+        let scope = Scope {
+            subagents,
+            db: &connection,
+            workspace,
+            caller: caller.to_string(),
+            target: target.to_string(),
+        };
+        let mut remaining = budget.min(READ_BUDGET);
+        Ok(scope
+            .slice(None, false, skip, limit.min(500), &mut remaining)?
+            .entries)
+    }
+
+    /// Resolve an exact visible part and page by the pair of sequence numbers,
+    /// never by timestamps or a mutable count from the top of the conversation.
+    /// A missing or inaccessible anchor is never treated as an unanchored read.
+    pub fn recall_window(
+        &self,
+        workspace: &str,
+        caller: Uuid,
+        target: Uuid,
+        start: RecallStart,
+        limit: usize,
+    ) -> Result<RecallWindow, StorageError> {
+        self.recall_context(workspace, caller, target, start, limit, false)
+    }
+
+    /// Recheck scope and anchor visibility in a single SQLite transaction.
+    pub fn recall_context(
+        &self,
+        workspace: &str,
+        caller: Uuid,
+        target: Uuid,
+        start: RecallStart,
+        limit: usize,
+        subagents: bool,
+    ) -> Result<RecallWindow, StorageError> {
+        let mut db = self.lock()?;
+        let tx = db.transaction()?;
+        let scope = Scope {
+            subagents,
+            db: &tx,
+            workspace,
+            caller: caller.to_string(),
+            target: target.to_string(),
+        };
+        let limit = limit.clamp(1, 20);
+        let mut budget = READ_BUDGET;
+        let mut page = RecallWindow::default();
+        match start {
+            RecallStart::Newest { skip } => {
+                page.older = scope.slice(None, false, skip, limit, &mut budget)?;
+                page.newer.more = skip > 0;
+            }
+            RecallStart::Oldest => page.newer = scope.slice(None, true, 0, limit, &mut budget)?,
+            RecallStart::Before(id) | RecallStart::After(id) | RecallStart::Around(id) => {
+                let sql = format!("{VISIBLE} AND p.id=?5");
+                let (entry, seq) = tx
+                    .query_row(
+                        &sql,
+                        params![
+                            scope.target,
+                            scope.caller,
+                            workspace,
+                            subagents,
+                            id.to_string()
+                        ],
+                        |row| Ok((decode(row)?, (row.get(3)?, row.get(4)?))),
+                    )
+                    .optional()?
+                    .ok_or(StorageError::SessionNotFound(target))?;
+                match start {
+                    RecallStart::Before(_) => {
+                        page.older = scope.slice(Some(seq), false, 0, limit, &mut budget)?;
+                        page.newer.more = true;
+                    }
+                    RecallStart::After(_) => {
+                        page.newer = scope.slice(Some(seq), true, 0, limit, &mut budget)?;
+                        page.older.more = true;
+                    }
+                    _ => {
+                        budget = budget.saturating_sub(entry.text.len());
+                        page.focus = Some(entry);
+                        page.older =
+                            scope.slice(Some(seq), false, 0, (limit - 1) / 2, &mut budget)?;
+                        page.newer = scope.slice(Some(seq), true, 0, limit / 2, &mut budget)?;
+                    }
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(page)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::repository::NewSession;
+    use opencode_core::{Message, MessagePart, Role};
+
+    #[test]
+    fn child_recall_checks_both_sides_and_excludes_grandchildren_and_foreign_parents() {
+        let db = SqliteRepository::open_in_memory().unwrap();
+        let create = |workspace: &str, parent| {
+            let mut spec = NewSession::new(workspace, "m");
+            spec.parent_id = parent;
+            db.create_session(&spec).unwrap().id
+        };
+        let caller = create("w", None);
+        let parent = create("w", None);
+        let child = create("w", Some(parent));
+        let grandchild = create("w", Some(child));
+        let outside = create("other", None);
+        let mismatched = create("w", Some(outside));
+        let abroad = create("other", Some(parent));
+        for target in [child, grandchild, mismatched, abroad] {
+            db.save_message(&Message::text(target, Role::Assistant, "child reply", 1))
+                .unwrap();
+        }
+        let catalog = db.recall_catalog("w", caller, true).unwrap();
+        assert_eq!(catalog.len(), 2);
+        assert!(catalog
+            .iter()
+            .any(|(id, _, nested)| *id == child && *nested));
+        let entries = |who, target, include| {
+            db.recall_page("w", who, target, (0, 10), 500, include)
+                .unwrap()
+        };
+        assert!(entries(caller, child, false).is_empty());
+        for blocked in [grandchild, mismatched, abroad] {
+            assert!(entries(caller, blocked, true).is_empty());
+        }
+        assert!(entries(child, parent, true).is_empty());
+        let anchor = entries(caller, child, true)[0].anchor;
+        assert!(db
+            .recall_window("w", caller, child, RecallStart::Around(anchor), 5)
+            .is_err());
+        assert_eq!(
+            db.recall_context("w", caller, child, RecallStart::Around(anchor), 5, true)
+                .unwrap()
+                .focus
+                .unwrap()
+                .text,
+            "child reply"
+        );
+        db.move_session_to_workspace(parent, "other").unwrap();
+        assert!(entries(caller, child, true).is_empty());
+    }
+
+    #[test]
+    fn recall_titles_recheck_the_caller_and_exclude_child_sessions() {
+        let db = SqliteRepository::open_in_memory().unwrap();
+        let caller = db.create_session(&NewSession::new("w", "m")).unwrap().id;
+        let target = db
+            .create_session(&NewSession::new("w", "m").with_title("previous"))
+            .unwrap()
+            .id;
+        let child = db
+            .create_session(&NewSession::new("w", "m").with_parent_id(target))
+            .unwrap()
+            .id;
+        db.create_session(&NewSession::new("other", "m")).unwrap();
+        assert_eq!(
+            db.recall_titles("w", caller).unwrap(),
+            vec![(target, "previous".into())]
+        );
+        assert!(db.recall_titles("w", child).unwrap().is_empty());
+        db.move_session_to_workspace(caller, "other").unwrap();
+        assert!(db.recall_titles("w", caller).unwrap().is_empty());
+        db.delete_session(caller).unwrap();
+        assert!(db.recall_titles("other", caller).unwrap().is_empty());
+    }
+
+    #[test]
+    fn recall_cursor_excludes_other_scopes_hidden_parts_and_stale_rewrites() {
+        let db = SqliteRepository::open_in_memory().unwrap();
+        let root = || db.create_session(&NewSession::new("w", "m")).unwrap().id;
+        let caller = root();
+        let target = root();
+        let unrelated = root();
+        let child = db
+            .create_session(&NewSession::new("w", "m").with_parent_id(caller))
+            .unwrap()
+            .id;
+        let saved = Message::new(
+            target,
+            Role::User,
+            vec![
+                MessagePart::text("visible"),
+                MessagePart::document(
+                    "application/pdf",
+                    "PRIVATE_DOCUMENT",
+                    Some("hidden.pdf".into()),
+                ),
+                MessagePart::reasoning("PRIVATE_REASONING", None),
+                MessagePart::text("also visible"),
+            ],
+            1,
+        );
+        db.save_message(&saved).unwrap();
+        db.save_message(&Message::text(target, Role::System, "PRIVATE_SYSTEM", 1))
+            .unwrap();
+        let before = db.recall_entries("w", caller, target, 0, 5, 4096).unwrap();
+        assert_eq!(
+            before.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(),
+            ["also visible", "visible"]
+        );
+        let anchor = before[0].anchor;
+        let read = |from, to, id| db.recall_window("w", from, to, RecallStart::Around(id), 3);
+        for (from, to) in [
+            (caller, unrelated),
+            (child, target),
+            (target, target),
+            (caller, child),
+        ] {
+            assert!(read(from, to, anchor).is_err());
+        }
+        for kind in ["document", "reasoning"] {
+            let hidden: String = db
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT id FROM message_parts WHERE kind=?1",
+                    [kind],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(read(caller, target, hidden.parse().unwrap()).is_err());
+        }
+        db.save_message(&saved).unwrap();
+        assert!(read(caller, target, anchor).is_err());
+        let fresh = db.recall_entries("w", caller, target, 0, 1, 4096).unwrap()[0].anchor;
+        db.move_session_to_workspace(target, "other").unwrap();
+        assert!(read(caller, target, fresh).is_err());
+        assert!(db
+            .recall_entries("w", caller, target, 0, 5, 4096)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn recall_cursor_is_stable_across_parts_appends_and_database_reopen() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("sessions.sqlite");
+        let db = SqliteRepository::open(&path).unwrap();
+        let caller = db.create_session(&NewSession::new("w", "m")).unwrap().id;
+        let target = db.create_session(&NewSession::new("w", "m")).unwrap().id;
+        db.save_message(&Message::new(
+            target,
+            Role::Assistant,
+            vec![
+                MessagePart::text("first"),
+                MessagePart::reasoning("not visible", None),
+                MessagePart::text("second"),
+                MessagePart::text("third"),
+            ],
+            1,
+        ))
+        .unwrap();
+        let anchor = db.recall_entries("w", caller, target, 0, 3, 4096).unwrap()[1].anchor;
+        drop(db);
+        let db = SqliteRepository::open(&path).unwrap();
+        db.save_message(&Message::text(target, Role::User, "fourth", 1))
+            .unwrap();
+        let read = |start, limit| db.recall_window("w", caller, target, start, limit).unwrap();
+        let middle = read(RecallStart::Around(anchor), 3);
+        assert_eq!(middle.focus.unwrap().text, "second");
+        assert_eq!(middle.older.entries[0].text, "first");
+        assert!(!middle.older.more);
+        let next = middle.newer.entries[0].anchor;
+        assert_eq!(middle.newer.entries[0].text, "third");
+        assert!(middle.newer.more);
+        let last = read(RecallStart::After(next), 1);
+        assert_eq!(last.newer.entries[0].text, "fourth");
+        assert!(!last.newer.more && last.older.more);
+        let previous = read(RecallStart::Before(anchor), 3);
+        assert_eq!(previous.older.entries.len(), 1);
+        assert_eq!(previous.older.entries[0].text, "first");
+        assert!(!previous.older.more && previous.newer.more);
+    }
+}

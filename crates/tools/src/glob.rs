@@ -5,14 +5,13 @@ use std::time::SystemTime;
 
 use async_trait::async_trait;
 use globset::GlobBuilder;
-use ignore::WalkBuilder;
 use opencode_core::{
     normalize_path, PermissionAction, Tool, ToolContext, ToolDefinition, ToolError, ToolOutput,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::path_guard::guard_workspace_path;
+use crate::search;
 
 /// Maximum number of matching files returned by one `glob` call.
 const MAX_GLOB_RESULTS: usize = 200;
@@ -32,6 +31,8 @@ struct GlobArgs {
     pattern: String,
     #[serde(default)]
     path: Option<String>,
+    #[serde(flatten)]
+    options: search::Options,
 }
 
 #[async_trait]
@@ -48,6 +49,9 @@ impl Tool for GlobTool {
             json!({
                 "type": "object",
                 "properties": {
+                    "offset": {"type":"integer","minimum":1,"description":"First result to return (1-based)."},
+                    "limit": {"type":"integer","minimum":1,"description":"Results per page, capped at 200."},
+                    "hidden": {"type":"boolean","description":"Include hidden paths while respecting ignore rules. Defaults to false."},
                     "pattern": {
                         "type": "string",
                         "description": "Glob pattern matched against paths relative to the search path (for example \"**/*.rs\")."
@@ -72,7 +76,7 @@ impl Tool for GlobTool {
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let args: GlobArgs = serde_json::from_value(args)
-            .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
+            .map_err(|error| ToolError::InvalidArguments(format!("Invalid arguments: {error}")))?;
 
         // Match with `literal_separator(true)` so `*` stays inside one path
         // component while `**` crosses directories (ordinary glob semantics).
@@ -86,88 +90,60 @@ impl Tool for GlobTool {
             })?
             .compile_matcher();
 
-        let guarded = guard_workspace_path(ctx, args.path.as_deref().unwrap_or("."))?;
-        let root = guarded.logical;
-        ctx.check_permission(PermissionAction::Glob, normalize_path(&root))
-            .await?;
-
-        let root_display = display_path(&root, &ctx.working_dir);
-        let metadata = std::fs::metadata(&root).map_err(|error| match error.kind() {
-            std::io::ErrorKind::NotFound => {
-                ToolError::NotFound(format!("search path does not exist: {root_display}"))
+        let page = args.options.page(MAX_GLOB_RESULTS)?;
+        search::run(ctx, PermissionAction::Glob, args.path, move |root, ctx| {
+            let root_display = display_path(&root, &ctx.working_dir);
+            let metadata = std::fs::metadata(&root).map_err(|error| match error.kind() {
+                std::io::ErrorKind::NotFound => {
+                    ToolError::NotFound(format!("search path does not exist: {root_display}"))
+                }
+                _ => ToolError::Io(format!(
+                    "failed to read metadata for {root_display}: {error}"
+                )),
+            })?;
+            if !metadata.is_dir() {
+                return Err(ToolError::InvalidInput(format!(
+                    "search path is not a directory: {root_display}"
+                )));
             }
-            _ => ToolError::Io(format!(
-                "failed to read metadata for {root_display}: {error}"
-            )),
-        })?;
-        if !metadata.is_dir() {
-            return Err(ToolError::InvalidInput(format!(
-                "search path is not a directory: {root_display}"
-            )));
-        }
 
-        let walker = WalkBuilder::new(&root)
-            .hidden(true)
-            .git_ignore(true)
-            .git_global(false)
-            .git_exclude(true)
-            .ignore(true)
-            .parents(true)
-            .require_git(false)
-            .follow_links(false)
-            .build();
+            let walker = args.options.walker(&root).build();
 
-        let mut matches: Vec<(String, SystemTime)> = Vec::new();
-        for entry in walker.flatten() {
-            if entry.depth() == 0 {
-                continue;
+            let mut matches: Vec<(String, SystemTime)> = Vec::new();
+            for entry in walker.flatten() {
+                if ctx.cancel.is_cancelled() {
+                    return Err(ToolError::Cancelled);
+                }
+                if entry.depth() == 0 {
+                    continue;
+                }
+                if !entry
+                    .file_type()
+                    .is_some_and(|file_type| file_type.is_file())
+                {
+                    continue;
+                }
+                let relative = entry.path().strip_prefix(&root).unwrap_or(entry.path());
+                if !matcher.is_match(relative) {
+                    continue;
+                }
+                let modified = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|metadata| metadata.modified().ok())
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                matches.push((display_path(entry.path(), &ctx.working_dir), modified));
             }
-            if !entry
-                .file_type()
-                .is_some_and(|file_type| file_type.is_file())
-            {
-                continue;
-            }
-            let relative = entry.path().strip_prefix(&root).unwrap_or(entry.path());
-            if !matcher.is_match(relative) {
-                continue;
-            }
-            let modified = entry
-                .metadata()
-                .ok()
-                .and_then(|metadata| metadata.modified().ok())
-                .unwrap_or(SystemTime::UNIX_EPOCH);
-            matches.push((display_path(entry.path(), &ctx.working_dir), modified));
-        }
 
-        // Newest first; equal mtimes fall back to the path so the ordering is
-        // deterministic across filesystems with coarse timestamp resolution.
-        matches.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+            // Newest first; equal mtimes fall back to the path so the ordering is
+            // deterministic across filesystems with coarse timestamp resolution.
+            matches.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
 
-        let truncated = matches.len() > MAX_GLOB_RESULTS;
-        matches.truncate(MAX_GLOB_RESULTS);
-        let count = matches.len();
-
-        let content = if matches.is_empty() {
-            "No files found".to_owned()
-        } else {
-            let mut lines: Vec<String> = matches.into_iter().map(|(path, _)| path).collect();
-            if truncated {
-                lines.push(format!(
-                    "(Results are truncated: showing first {MAX_GLOB_RESULTS} matches. \
-                     Consider using a more specific path or pattern.)"
-                ));
-            }
-            lines.join("\n")
-        };
-
-        Ok(ToolOutput {
-            content,
-            diff: None,
-            metadata: json!({ "count": count, "truncated": truncated }),
-            truncated,
-            images: Vec::new(),
+            let (rows, more) = page.select(matches);
+            let rows = rows.into_iter().map(|(path, _)| path).collect();
+            Ok(page.finish(rows, more, "No files found", json!({})))
         })
+        .await
     }
 }
 

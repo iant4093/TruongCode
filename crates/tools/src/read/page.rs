@@ -1,0 +1,286 @@
+//! Consecutive pages for the model. A normal tool spill would lose the
+//! middle of the requested range and point outside the guarded workspace.
+
+use std::path::Path;
+
+use opencode_core::agent::{MAX_TOOL_OUTPUT_BYTES, MAX_TOOL_OUTPUT_LINES};
+use opencode_core::{ToolError, ToolOutput};
+use serde_json::json;
+use tokio::fs::File;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio_util::sync::CancellationToken;
+
+use super::read_error;
+
+const BUFFER: usize = 64 * 1024;
+// Reserve one line for a continuation with two decimal usize values.
+const BODY_BYTES: usize = MAX_TOOL_OUTPUT_BYTES - 96;
+
+struct Page {
+    agent: bool,
+    offset: usize,
+    limit: usize,
+    returned: usize,
+    content: String,
+    full: bool,
+    omitted: usize,
+}
+
+impl Page {
+    fn new(offset: usize, limit: usize, agent: bool) -> Self {
+        Self {
+            offset,
+            limit,
+            agent,
+            returned: 0,
+            content: String::new(),
+            full: false,
+            omitted: 0,
+        }
+    }
+
+    fn wants(&self, number: usize) -> bool {
+        !self.full
+            && number >= self.offset
+            && self.returned < self.limit
+            && (!self.agent || self.returned < MAX_TOOL_OUTPUT_LINES - 1)
+    }
+
+    // Never cut a line in the middle, including a potential secret that
+    // still needs to pass through the runtime's redaction wrapper.
+    fn push(&mut self, mut row: String) {
+        let omitted = self.agent && row.len() + 1 > BODY_BYTES;
+        if omitted {
+            let number = self.offset + self.returned;
+            row = format!("{number}: [line too long for one page, omitted]");
+        }
+        if self.agent && self.content.len() + row.len() + 1 > BODY_BYTES {
+            self.full = true;
+            return;
+        }
+        self.omitted += usize::from(omitted);
+        self.content.push_str(&row);
+        self.content.push('\n');
+        self.returned += 1;
+    }
+
+    fn finish(mut self, path: &str, total: usize, directory: bool) -> ToolOutput {
+        let next = self.offset.saturating_add(self.returned);
+        let more = next <= total;
+        let unit = if directory { "entries" } else { "lines" };
+        if self.agent {
+            if more {
+                self.content.push_str(&format!(
+                    "[{total} {unit} total. Continue with offset={next}]\n"
+                ));
+            } else if self.returned == 0 {
+                self.content = format!(
+                    "[End of {}. {total} {unit} total.]\n",
+                    if directory { "directory" } else { "file" }
+                );
+            }
+        }
+        let truncated = more || self.omitted > 0;
+        let mut metadata = json!({
+            "path": path, "offset": self.offset, "limit": self.limit, "truncated": truncated
+        });
+        if directory {
+            metadata["total_entries"] = json!(total);
+            metadata["entries_returned"] = json!(self.returned);
+        } else {
+            metadata["total_lines"] = json!(total);
+            metadata["lines_returned"] = json!(self.returned);
+            metadata["lines_omitted"] = json!(self.omitted);
+        }
+        if more {
+            metadata["next_offset"] = json!(next);
+        }
+        ToolOutput {
+            content: self.content,
+            metadata,
+            truncated,
+            diff: None,
+            images: Vec::new(),
+        }
+    }
+}
+
+pub(super) async fn directory(
+    path: &Path,
+    target: &str,
+    offset: i64,
+    limit: usize,
+    cancel: &CancellationToken,
+) -> Result<ToolOutput, ToolError> {
+    let offset = usize::try_from(offset).map_err(|_| {
+        ToolError::InvalidInput(
+            "Directory offsets start at 1. Negative offsets apply only to text files.".into(),
+        )
+    })?;
+    let mut dir = tokio::fs::read_dir(path)
+        .await
+        .map_err(|e| read_error(target, e))?;
+    let mut names = Vec::new();
+    while let Some(entry) = dir.next_entry().await.map_err(|e| read_error(target, e))? {
+        if cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        // file_type does not follow links. No target outside the guarded
+        // directory needs to be inspected to list immediate children.
+        let kind = entry.file_type().await.map_err(|e| read_error(target, e))?;
+        if !kind.is_dir() && !kind.is_file() {
+            continue;
+        }
+        let mut name = entry
+            .file_name()
+            .to_string_lossy()
+            .replace(char::is_control, "�");
+        if kind.is_dir() {
+            name.push('/');
+        }
+        names.push(name);
+    }
+    names.sort_unstable();
+    let total = names.len();
+    let mut page = Page::new(offset, limit, true);
+    for name in names.into_iter().skip(offset - 1) {
+        if !page.wants(offset) {
+            break;
+        }
+        page.push(name);
+    }
+    Ok(page.finish(target, total, true))
+}
+
+// Tail requests require a count before choosing the first row. Rewind the
+// same handle instead of saving an unbounded ring of possibly huge lines.
+async fn tail_start(
+    file: &mut File,
+    distance: u64,
+    cancel: &CancellationToken,
+) -> Result<usize, ToolError> {
+    file.rewind().await?;
+    let mut chunk = vec![0; BUFFER];
+    let mut lines = 0usize;
+    let mut partial = false;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        let n = file.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        lines += chunk[..n].iter().filter(|&&b| b == b'\n').count();
+        partial = chunk[n - 1] != b'\n';
+    }
+    file.rewind().await?;
+    let total = lines + usize::from(partial);
+    Ok(total.saturating_sub(usize::try_from(distance).unwrap_or(usize::MAX)) + 1)
+}
+
+#[derive(Default)]
+struct Lines {
+    complete: usize,
+    pending: String,
+    unfinished: bool,
+}
+
+impl Lines {
+    fn feed(&mut self, text: &str, page: &mut Page) {
+        for part in text.split_inclusive('\n') {
+            let slice = part.strip_suffix('\n');
+            if page.wants(self.complete + 1) && (!page.agent || self.pending.len() <= BODY_BYTES) {
+                self.pending.push_str(slice.unwrap_or(part));
+            }
+            self.unfinished = slice.is_none();
+            if !self.unfinished {
+                self.end_line(page, true);
+            }
+        }
+    }
+
+    fn end_line(&mut self, page: &mut Page, newline: bool) {
+        self.complete += 1;
+        if page.wants(self.complete) {
+            let mut line = self.pending.as_str();
+            if newline {
+                line = line.strip_suffix('\r').unwrap_or(line);
+            }
+            page.push(format!("{}: {line}", self.complete));
+            self.pending.clear();
+        }
+    }
+}
+
+pub(super) async fn text(
+    mut file: File,
+    mut chunk: Vec<u8>,
+    target: &str,
+    offset: i64,
+    limit: usize,
+    agent: bool,
+    cancel: &CancellationToken,
+) -> Result<(ToolOutput, String), ToolError> {
+    let start = if offset < 0 {
+        chunk.clear();
+        tail_start(&mut file, offset.unsigned_abs(), cancel).await?
+    } else {
+        usize::try_from(offset)
+            .map_err(|_| ToolError::InvalidInput("offset is too large".into()))?
+    };
+    let mut page = Page::new(start, limit, agent);
+    let mut lines = Lines::default();
+    let mut hash = blake3::Hasher::new();
+    let mut n = chunk.len();
+    hash.update(&chunk);
+    chunk.resize(BUFFER, 0);
+    let invalid = || {
+        ToolError::InvalidInput(format!(
+            "{target} is not valid UTF-8 text; read supports UTF-8 text, PNG, JPEG, WebP or GIF images, and PDFs only"
+        ))
+    };
+
+    // Validate and hash even the bytes beyond this page. Otherwise a partial
+    // read could authorize an edit against a stale or binary file.
+    loop {
+        if cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        if chunk[..n].contains(&0) {
+            return Err(ToolError::InvalidInput(format!(
+                "{target} is a binary file (contains NUL bytes); read supports UTF-8 text, PNG, JPEG, WebP or GIF images, and PDFs only"
+            )));
+        }
+        let valid = match std::str::from_utf8(&chunk[..n]) {
+            Ok(text) => text,
+            Err(e) if e.error_len().is_none() => {
+                std::str::from_utf8(&chunk[..e.valid_up_to()]).map_err(|_| invalid())?
+            }
+            Err(_) => return Err(invalid()),
+        };
+        lines.feed(valid, &mut page);
+        let end = valid.len();
+        let carry = n - end;
+        chunk.copy_within(end..n, 0);
+        let read = file
+            .read(&mut chunk[carry..])
+            .await
+            .map_err(|e| read_error(target, e))?;
+        if read == 0 {
+            if carry != 0 {
+                return Err(invalid());
+            }
+            break;
+        }
+        n = read + carry;
+        hash.update(&chunk[carry..n]);
+    }
+    if lines.unfinished {
+        lines.end_line(&mut page, false);
+    }
+    Ok((
+        page.finish(target, lines.complete, false),
+        hash.finalize().to_hex().to_string(),
+    ))
+}

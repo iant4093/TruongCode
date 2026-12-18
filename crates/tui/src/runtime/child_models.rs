@@ -1,0 +1,223 @@
+//! Per-call child model routing. Only catalog model IDs can select a
+//! provider. No user-supplied endpoint or credential enters the resolver.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use opencode_core::agent::{
+    AgentRunnerConfig, ChildModel, ChildModelResolver, DEFAULT_EXPLORE_SYSTEM_PROMPT,
+    DEFAULT_GENERAL_SYSTEM_PROMPT,
+};
+use opencode_core::model::{ModelCatalog, ModelSpec};
+use opencode_core::provider::{Provider, ReasoningEffort};
+use opencode_core::ToolError;
+use opencode_integrations::config::AuthStore;
+
+use super::{build_provider, compose_system_prompt, optimize_system_prompt, Runtime};
+
+pub(super) struct CatalogModels {
+    catalog: ModelCatalog,
+    auth: AuthStore,
+    main: (String, Arc<dyn Provider>),
+    effort: Option<ReasoningEffort>,
+    mcp_section: Option<String>,
+    // None marks a collision. For example, meta/muse-ember-1.1 is both
+    // an OpenRouter model ID and a qualified ID on the direct provider.
+    routes: BTreeMap<String, Option<usize>>,
+}
+
+fn safe_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 256
+        && !id.contains("://")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_./-~:+".contains(&b))
+}
+
+fn routes(catalog: &ModelCatalog) -> BTreeMap<String, Option<usize>> {
+    let mut names = BTreeMap::new();
+    for (index, model) in catalog.models.iter().enumerate() {
+        if !safe_id(&model.provider) || model.provider.contains('/') || !safe_id(&model.id) {
+            continue;
+        }
+        for name in [model.id.clone(), format!("{}/{}", model.provider, model.id)] {
+            names
+                .entry(name)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(index));
+        }
+    }
+    names
+}
+
+impl CatalogModels {
+    pub(super) fn new(
+        runtime: &Runtime,
+        parent: &AgentRunnerConfig,
+        mcp_section: Option<String>,
+    ) -> Self {
+        Self {
+            routes: routes(&runtime.loaded.catalog),
+            catalog: runtime.loaded.catalog.clone(),
+            auth: runtime.loaded.auth_store(),
+            main: (parent.model.provider.clone(), parent.provider.clone()),
+            effort: runtime
+                .reasoning_effort
+                .or(runtime.loaded.config.reasoning_effort),
+            mcp_section,
+        }
+    }
+}
+
+impl ChildModelResolver for CatalogModels {
+    fn models(&self) -> Vec<String> {
+        let mut available = BTreeMap::new();
+        // Match the catalog order within each group. Prefer the parent
+        // provider so that cross-provider routing is always a deliberate choice.
+        let mut choices = self
+            .catalog
+            .models
+            .iter()
+            .enumerate()
+            .filter_map(|(index, model)| {
+                let provider = self.catalog.provider(&model.provider)?;
+                let qualified = format!("{}/{}", model.provider, model.id);
+                let choice = [qualified, model.id.clone()]
+                    .into_iter()
+                    .find(|name| self.routes.get(name) == Some(&Some(index)))?;
+                let configured = available.entry(provider.id.as_str()).or_insert_with(|| {
+                    provider.id == self.main.0 || self.auth.has_api_key(provider).unwrap_or(false)
+                });
+                configured.then_some((provider.id != self.main.0, choice))
+            })
+            .collect::<Vec<_>>();
+        choices.sort_by_key(|(other, _)| *other);
+        choices.into_iter().map(|(_, name)| name).collect()
+    }
+
+    fn describe(&self, id: &str) -> Option<String> {
+        let index = self.routes.get(id).copied().flatten()?;
+        let model = &self.catalog.models[index];
+        let mut description = format!(
+            "{} context · {} max output",
+            model.context_window, model.max_output
+        );
+        let (input, output) = (model.input_cost_per_mtok, model.output_cost_per_mtok);
+        // Zero is also the default for absent prices in the frozen catalog.
+        if input.is_finite() && output.is_finite() && input > 0.0 && output > 0.0 {
+            description.push_str(&format!(" · ${input}/${output} per Mtok in/out"));
+        } else {
+            description.push_str(" · pricing unspecified");
+        }
+        if model.supports_reasoning_effort() {
+            description.push_str(" · #default");
+            for effort in model.reasoning_efforts() {
+                description.push_str(" #");
+                description.push_str(effort.as_str());
+            }
+        }
+        Some(description)
+    }
+
+    fn resolve(&self, id: &str) -> Result<ChildModel, ToolError> {
+        let (name, variant) = id
+            .split_once('#')
+            .map_or((id, None), |(name, variant)| (name, Some(variant)));
+        let index = match self.routes.get(name) {
+            Some(Some(index)) => *index,
+            Some(None) => {
+                return Err(ToolError::InvalidInput(
+                    "Ambiguous child model. Use an unambiguous choice from subagent action=models."
+                        .into(),
+                ))
+            }
+            None => {
+                return Err(ToolError::InvalidInput(
+                    "Unknown child model. Choose a catalog ID from subagent action=models.".into(),
+                ))
+            }
+        };
+        let model = &self.catalog.models[index];
+        let spec = self.catalog.provider(&model.provider).ok_or_else(|| {
+            ToolError::InvalidInput("The child model has no configured provider.".into())
+        })?;
+        let reasoning_effort = match variant {
+            Some("default") => None,
+            Some(value)
+                if value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_') =>
+            {
+                Some(
+                    ReasoningEffort::parse(value)
+                        .filter(|effort| model.reasoning_efforts().contains(effort))
+                        .ok_or_else(|| {
+                            ToolError::InvalidInput(
+                                "Unsupported child model reasoning variant.".into(),
+                            )
+                        })?,
+                )
+            }
+            Some(_) => {
+                return Err(ToolError::InvalidInput(
+                    "Unsupported child model reasoning variant.".into(),
+                ))
+            }
+            None => self
+                .effort
+                .filter(|effort| model.reasoning_efforts().contains(effort)),
+        };
+        let provider = if spec.id == self.main.0 {
+            self.main.1.clone()
+        } else {
+            let key = self.auth.resolve_api_key(spec).map_err(|_| {
+                ToolError::InvalidInput(
+                    "Child model provider credentials are missing or unavailable.".into(),
+                )
+            })?;
+            build_provider(spec, &key)
+        };
+        Ok(ChildModel {
+            provider,
+            model: model.clone(),
+            reasoning_effort,
+        })
+    }
+
+    fn system_prompt(&self, agent: &str, model: &ModelSpec) -> Option<String> {
+        let base = match agent {
+            "explore" => DEFAULT_EXPLORE_SYSTEM_PROMPT,
+            "general" => DEFAULT_GENERAL_SYSTEM_PROMPT,
+            _ => return None, // Keep the user-authored custom prompt.
+        };
+        let prompt = optimize_system_prompt(base, &model.id);
+        Some(match &self.mcp_section {
+            Some(section) => compose_system_prompt(&prompt, section),
+            None => prompt,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opencode_integrations::config::load_model_catalog;
+
+    #[test]
+    fn bundled_model_routes_have_unambiguous_spellings_for_each_provider() {
+        let catalog = load_model_catalog(None).unwrap();
+        let routes = routes(&catalog);
+        for (i, model) in catalog.models.iter().enumerate() {
+            let qualified = format!("{}/{}", model.provider, model.id);
+            assert!(
+                routes.get(&qualified) == Some(&Some(i)) || routes.get(&model.id) == Some(&Some(i)),
+                "{qualified}"
+            );
+        }
+        assert_eq!(routes.get("meta/muse-ember-1.1"), Some(&None));
+        assert!(!safe_id("https://host"));
+        assert!(!safe_id("id\nother"));
+        assert!(!safe_id("id#variant"));
+    }
+}

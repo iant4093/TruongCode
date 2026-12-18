@@ -29,8 +29,8 @@
 //! failure; the explicit [`AgentRunner::compact_now`] path reports the failure
 //! through its `Err` result instead.
 //!
-//! Usage is estimated from the newest [`MessagePart::StepMeta`] still visible
-//! to the provider: `input_tokens + cache_read_tokens + cache_write_tokens +
+//! Usage is estimated from the newest [`MessagePart::StepMeta`] recorded
+//! after the last compaction: `input_tokens + cache_read_tokens + cache_write_tokens +
 //! output_tokens` divided by `ModelSpec::context_window`.
 
 use std::sync::Arc;
@@ -102,6 +102,91 @@ enum SummarizerStop {
     Done(String),
     Cancelled,
     Failed(String),
+}
+
+/// A single tool batch owns the work. Dropping a cancelled or failed
+/// batch must also stop the provider request. Only the runner persists it.
+pub(super) struct PreparedSummary {
+    cutoff: Uuid,
+    task: tokio::task::JoinHandle<SummarizerStop>,
+}
+
+impl Drop for PreparedSummary {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Explicit compaction summarizes everything. Automatic compaction tries
+/// to keep a bounded recent exchange. Recovery must preserve the pending
+/// request verbatim, even if that means we cannot compact anything.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CompactionTrigger {
+    Explicit,
+    Automatic,
+    Overflow,
+}
+
+/// Only recover from a clear input-context rejection before streaming.
+/// Output length, authentication, invalid requests and transport failures
+/// must retain their original errors.
+pub(super) fn is_context_overflow(error: &ProviderError) -> bool {
+    let ProviderError::Http {
+        status: 400 | 413 | 422,
+        message,
+        ..
+    } = error
+    else {
+        return false;
+    };
+    let detail = message.to_ascii_lowercase();
+    [
+        "context_length_exceeded",
+        "maximum context length",
+        "prompt is too long",
+        "input exceeds the context window",
+        "input is too long for the context window",
+    ]
+    .iter()
+    .any(|marker| detail.contains(marker))
+}
+
+/// Split only at a user boundary. In particular a tool call and its results
+/// can never land on opposite sides. A prior summary alone is not a useful
+/// prefix to summarize again.
+fn summary_prefix(view: &[Message], trigger: CompactionTrigger, window: u32) -> &[Message] {
+    if trigger == CompactionTrigger::Explicit {
+        return view;
+    }
+    let starts_exchange = |row: &Message| {
+        row.role == Role::User
+            && !row
+                .parts
+                .iter()
+                .any(|part| matches!(part, MessagePart::Compaction { .. }))
+    };
+    let Some(split) = view
+        .iter()
+        .rposition(starts_exchange)
+        .filter(|&index| view[..index].iter().any(starts_exchange))
+    else {
+        return if trigger == CompactionTrigger::Overflow {
+            &[]
+        } else {
+            view
+        };
+    };
+    if trigger == CompactionTrigger::Automatic {
+        // Use a conservative byte budget, not an assumed tokenizer. Writing
+        // into a fixed slice stops oversized media without allocating a
+        // second serialized transcript. Keep at most 48 KiB.
+        let budget = (window as usize / 8).min(48 * 1024);
+        let mut buffer = vec![0_u8; budget];
+        if serde_json::to_writer(buffer.as_mut_slice(), &view[split..]).is_err() {
+            return view;
+        }
+    }
+    &view[..split]
 }
 
 /// Normalize a configured compaction threshold.
@@ -207,7 +292,10 @@ impl AgentRunner {
         let _turn = self.turn_lock.lock().await;
         let session_id = self.config().session_id;
         let mut history = self.config().store.load_messages(session_id)?;
-        match self.attempt_compaction(&mut history).await {
+        match self
+            .attempt_compaction(&mut history, CompactionTrigger::Explicit, None)
+            .await
+        {
             CompactionAttempt::Compacted(result) => Ok(Some(result)),
             CompactionAttempt::NothingToCompact => Ok(None),
             CompactionAttempt::Failed(message) => {
@@ -222,30 +310,78 @@ impl AgentRunner {
         }
     }
 
+    /// At the threshold, overlap the required summary with tool latency.
+    /// The current exchange cannot be summarized while its calls are still
+    /// open. Only prepare an older prefix that ends before the newest user
+    /// request. No speculative requests below the threshold.
+    pub(super) fn prepare_compaction(&self, history: &[Message]) -> Option<PreparedSummary> {
+        let mut view = provider_visible_messages(history);
+        let prefix = summary_prefix(
+            &view,
+            CompactionTrigger::Automatic,
+            self.config.model.context_window,
+        );
+        if prefix.len() == view.len() {
+            return None;
+        }
+        let cutoff = prefix.last()?.id;
+        view.truncate(prefix.len());
+        let runner = self.clone();
+        let task = tokio::spawn(async move { runner.summarize_prefix(&view).await });
+        Some(PreparedSummary { cutoff, task })
+    }
+
+    async fn summarize_prefix(&self, prefix: &[Message]) -> SummarizerStop {
+        let config = self.config();
+        let (provider, model) = match &config.subagent {
+            Some(subagent) => (&subagent.provider, &subagent.model),
+            None => (&config.provider, &config.model),
+        };
+        summarize(provider, model, prefix, config.session_id, &config.cancel).await
+    }
+
     /// Summarize and persist a compaction for `history`, appending the new
     /// compaction message to it on success.
     ///
     /// Callers decide how to surface [`CompactionAttempt::Failed`] (both auto
     /// and explicit paths emit a non-fatal `AgentEvent::Error` with the
     /// message) and how to handle [`CompactionAttempt::Cancelled`].
-    pub(crate) async fn attempt_compaction(&self, history: &mut Vec<Message>) -> CompactionAttempt {
+    pub(super) async fn attempt_compaction(
+        &self,
+        history: &mut Vec<Message>,
+        trigger: CompactionTrigger,
+        prepared: Option<PreparedSummary>,
+    ) -> CompactionAttempt {
         if !has_uncompacted_messages(history) {
             return CompactionAttempt::NothingToCompact;
         }
         let config = self.config();
         let session_id = config.session_id;
         let view = provider_visible_messages(history);
-        let (provider, model) = match &config.subagent {
-            Some(subagent) => (Arc::clone(&subagent.provider), subagent.model.clone()),
-            None => (Arc::clone(&config.provider), config.model.clone()),
+        let prefix = summary_prefix(&view, trigger, config.model.context_window);
+        let Some(cutoff) = prefix.last().map(|message| message.id) else {
+            return CompactionAttempt::NothingToCompact;
         };
-        let summary = match summarize(&provider, &model, &view, session_id, &config.cancel).await {
+        // The turn lock guarantees an append-only prefix here. New tool
+        // results (especially media) may exceed the retention budget. Never
+        // install a summary of a different range in that case.
+        let result = match prepared {
+            Some(mut draft) if draft.cutoff == cutoff => match (&mut draft.task).await {
+                Ok(result) => result,
+                Err(_) => SummarizerStop::Failed("background compaction was interrupted".into()),
+            },
+            stale => {
+                drop(stale);
+                self.summarize_prefix(prefix).await
+            }
+        };
+        if config.cancel.is_cancelled() {
+            return CompactionAttempt::Cancelled;
+        }
+        let summary = match result {
             SummarizerStop::Done(summary) => summary,
             SummarizerStop::Cancelled => return CompactionAttempt::Cancelled,
             SummarizerStop::Failed(message) => return CompactionAttempt::Failed(message),
-        };
-        let Some(cutoff) = history.last().map(|message| message.id) else {
-            return CompactionAttempt::NothingToCompact;
         };
         let todos = self.latest_todos();
         let summary = append_todo_section(&summary, todos.as_deref().unwrap_or(&[]));
@@ -295,10 +431,10 @@ async fn summarize(
     cancel: &CancellationToken,
 ) -> SummarizerStop {
     // Summarizers may be text-only (the cheap explore model). Never send raw
-    // image bytes to them: replace every Image part with a short text note and
-    // strip images off ToolResult parts (recording a short marker in the
-    // output) so the summary records that images were shared without
-    // requiring vision.
+    // image or PDF bytes to them: replace every Image/Document part with a
+    // short text note and strip images off ToolResult parts (recording a short
+    // marker in the output) so the summary records that attachments were
+    // shared without requiring vision or PDF support.
     let mut messages: Vec<Message> = view
         .iter()
         .cloned()
@@ -310,6 +446,12 @@ async fn summarize(
                             format!("[image attachment: {}]", name.trim())
                         }
                         _ => "[image attachment]".to_owned(),
+                    }),
+                    MessagePart::Document { name, .. } => Some(match name.as_deref() {
+                        Some(name) if !name.trim().is_empty() => {
+                            format!("[PDF attachment: {}]", name.trim())
+                        }
+                        _ => "[PDF attachment]".to_owned(),
                     }),
                     MessagePart::ToolResult { output, images, .. } if !images.is_empty() => {
                         let mut combined = output.clone();
@@ -378,7 +520,13 @@ async fn summarize(
             _ = cancel.cancelled() => return SummarizerStop::Cancelled,
             item = stream.next() => match item {
                 Some(Ok(StreamChunk::TextDelta(delta))) => summary.push_str(&delta),
-                Some(Ok(StreamChunk::Done { .. })) => break,
+                Some(Ok(StreamChunk::Done { stop_reason })) => {
+                    use super::continuation::Finish;
+                    if Finish::classify(&stop_reason) != Finish::Complete {
+                        return SummarizerStop::Failed("Compaction summary was truncated or refused. Original history retained.".into());
+                    }
+                    break;
+                },
                 // Reasoning deltas, tool calls and usage are not part of the
                 // summary text; a summarizer request offers no tools anyway.
                 Some(Ok(_)) => {}

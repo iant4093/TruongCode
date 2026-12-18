@@ -1,7 +1,8 @@
 //! Line-numbered text file reader (owned by T1.B1) with T100 image reads and
 //! T108 PDF text extraction.
 //!
-//! `read` returns UTF-8 text exactly as before. A regular file whose leading
+//! The agent receives consecutive, bounded pages of text or directory entries.
+//! Direct callers can request raw numbered lines using [`ReadTool::new`]. A regular file whose leading
 //! bytes sniff as an allowed tool-result image (`image/png`, `image/jpeg`,
 //! `image/webp` or `image/gif`) is attached to the result as a
 //! [`ToolResultImage`]. A regular file whose header sniffs as a PDF (`%PDF-`
@@ -19,6 +20,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio_util::sync::CancellationToken;
 
 use opencode_core::event::AgentEvent;
 use opencode_core::image::{
@@ -30,10 +32,15 @@ use opencode_core::path_util::normalize_path;
 use opencode_core::permission::PermissionAction;
 use opencode_core::tool::{Tool, ToolContext, ToolDefinition, ToolError, ToolOutput};
 
-use crate::file_tracker::blake3_hex;
 use crate::path_guard::guard_workspace_path;
 
-/// Default (and documented) maximum number of lines returned by [`ReadTool`].
+pub mod instructions;
+mod page;
+mod pdf;
+mod suggestions;
+use pdf::{Continuation, PageRange};
+
+/// Default line limit for direct callers of [`ReadTool::new`].
 pub const DEFAULT_READ_LIMIT: usize = 2000;
 
 /// Maximum bytes accepted for one image read (mirrors the T75 per-image cap).
@@ -69,18 +76,21 @@ const PDF_ERROR_DETAIL_CHARS: usize = 160;
 struct ReadArgs {
     path: String,
     #[serde(default)]
-    offset: Option<usize>,
+    offset: Option<i64>,
     #[serde(default)]
     limit: Option<usize>,
+    pages: Option<String>,
+    page_char: Option<usize>,
 }
 
 /// Reads a UTF-8 text file and prefixes every returned line with its 1-based
 /// line number as `"{line_no}: {line}"`, or attaches an allowlisted image as
 /// a tool-result image.
 ///
-/// * `offset` is the 1-based first line to return (default `1`).
-/// * `limit` is the maximum number of lines to return (default and documented
-///   cap [`DEFAULT_READ_LIMIT`] = 2000).
+/// * `offset` is the 1-based first line to return (default `1`). The runtime
+///   also accepts negative offsets for text and positive offsets for directories.
+/// * `limit` is the maximum number of lines requested (default [`DEFAULT_READ_LIMIT`]).
+///   Agent results also fit the runner's byte and line budget.
 /// * A successful read records the BLAKE3 hex digest of the raw file bytes in
 ///   the session [`opencode_core::FileTracker`], so a later `edit` can verify
 ///   freshness.
@@ -98,7 +108,10 @@ struct ReadArgs {
 ///   page is introduced by `--- Page N ---` (no line numbers); pages are
 ///   bounded to 200, extracted characters to 200000, the raw file to 32 MiB
 ///   and extraction to 15 s. `offset`/`limit` are accepted but ignored for
-///   PDFs (the output says so). Encrypted/password-protected PDFs, malformed
+///   PDFs (the output says so). Use `pages` for a single page ("7"), an
+///   inclusive range ("7-10"), or the remainder ("201-"). `page_char`
+///   resumes at a 1-based character in the first requested page.
+///   Encrypted/password-protected PDFs, malformed
 ///   or truncated PDFs, PDFs with no pages and PDFs with no extractable text
 ///   (for example scanned/image-only PDFs) are rejected with clear
 ///   [`ToolError::InvalidInput`] messages; OCR is not performed. A `.pdf`
@@ -113,12 +126,20 @@ struct ReadArgs {
 ///   after a successful text read and published as
 ///   [`AgentEvent::DiagnosticsUpdated`].
 #[derive(Debug, Clone, Copy, Default)]
-pub struct ReadTool;
+pub struct ReadTool {
+    agent_pages: bool,
+}
 
 impl ReadTool {
-    /// Create the `read` tool.
+    /// File reader for direct callers that consume the full ToolOutput and metadata.
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Use the runner's smaller output budget, expose directory pages and
+    /// include continuation instructions in the text forwarded to the model.
+    pub fn for_agent() -> Self {
+        Self { agent_pages: true }
     }
 }
 
@@ -129,25 +150,45 @@ impl Tool for ReadTool {
     }
 
     fn definition(&self) -> ToolDefinition {
-        ToolDefinition::new(
+        let paging = if self.agent_pages {
+            format!(
+                "Directories list immediate entries. Use the next offset shown to continue. \
+                 Negative offsets count back from EOF for text (-1 = last line). \
+                 Text and directory pages fit {} lines and {} KiB including the continuation. \
+                 Oversized individual lines are labeled and omitted.",
+                opencode_core::agent::MAX_TOOL_OUTPUT_LINES,
+                opencode_core::agent::MAX_TOOL_OUTPUT_BYTES / 1024,
+            )
+        } else {
+            "Use offset and limit (default 2000) to page through large text files.".to_owned()
+        };
+        let mut definition = ToolDefinition::new(
             self.name(),
-            "Read a file: text, images and PDFs. Each text output line is prefixed with \
-             its 1-based line number as `{line_no}: {line}`; the prefix is not part of the file \
-             content. Use offset (1-based starting line, default 1) and limit (maximum lines, \
-             default 2000) to page through large text files. PNG, JPEG, WebP and GIF images \
+            format!("Read a file: text, images and PDFs. Text lines start with their 1-based \
+             line number followed by `: `. The prefix is not part of the file content. {paging} PNG, JPEG, WebP and GIF images \
              are detected by their bytes and attached to the result as an image (whole image; \
              offset and limit are ignored, images are capped at 4 MiB). PDFs are detected by \
              their %PDF- header and their extracted text is returned page by page with \
              `--- Page N ---` separators (no OCR; scanned/image-only, encrypted and malformed \
              PDFs are rejected; capped at 32 MiB, 200 pages, 200000 extracted characters and \
-             15 seconds; offset and limit are ignored for PDFs). Other binary files, \
-             unsupported image formats and non-UTF-8 files are rejected.",
+             15 seconds; offset and limit are ignored for PDFs). Use pages to select PDF pages \
+             and follow the continuation shown for longer results. Other binary files, \
+             unsupported image formats and non-UTF-8 files are rejected."),
             json!({
                 "type": "object",
                 "properties": {
                     "path": {
                         "type": "string",
                         "description": "File to read (text, a PNG/JPEG/WebP/GIF image, or a PDF)"
+                    },
+                    "pages": {
+                        "type": "string",
+                        "description": "PDF only. 1-based page, inclusive range or open-ended range, e.g. 3, 3-7 or 201-. Up to 200 pages per call."
+                    },
+                    "page_char": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "PDF only. Resume an oversized page at this 1-based character in the first selected page. Requires pages."
                     },
                     "offset": {
                         "type": "integer",
@@ -163,7 +204,18 @@ impl Tool for ReadTool {
                 "required": ["path"],
                 "additionalProperties": false
             }),
-        )
+        );
+        if self.agent_pages {
+            let fields = &mut definition.parameters["properties"];
+            fields["path"]["description"] = json!("File or directory inside the workspace");
+            fields["offset"] = json!({
+                "type": "integer",
+                "description": "First line or directory entry (1-based). Negative for text tails. Zero is invalid."
+            });
+            fields["limit"]["description"] =
+                json!("Maximum lines or entries requested, subject to the page budget");
+        }
+        definition
     }
 
     fn permission_action(&self) -> Option<PermissionAction> {
@@ -176,10 +228,16 @@ impl Tool for ReadTool {
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let args: ReadArgs = serde_json::from_value(args)
-            .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
+            .map_err(|error| ToolError::InvalidArguments(format!("Invalid arguments: {error}")))?;
+        let pages = PageRange::parse(args.pages.as_deref(), args.page_char)?;
         let offset = args.offset.unwrap_or(1);
         let limit = args.limit.unwrap_or(DEFAULT_READ_LIMIT);
-        if offset == 0 {
+        if self.agent_pages && offset == 0 {
+            return Err(ToolError::InvalidInput(
+                "offset cannot be zero. Use 1 for the start or -1 for the last text line.".into(),
+            ));
+        }
+        if !self.agent_pages && offset <= 0 {
             return Err(ToolError::InvalidInput(
                 "offset must be a positive integer (1-based)".to_owned(),
             ));
@@ -200,84 +258,86 @@ impl Tool for ReadTool {
         ctx.check_permission(PermissionAction::Read, target.clone())
             .await?;
 
-        // Read at most 4 MiB + 1 bytes first so a huge image never gets loaded
-        // into memory just to discover it exceeds the tool-result image cap.
-        // For files within the cap this is the complete file (one read, as
-        // before); larger non-image files fall through to the unchanged full
-        // text read below.
-        let mut bytes = read_bounded(&read_path, MAX_READ_IMAGE_BYTES)
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        // A target may have been replaced while approval was pending.
+        if guard_workspace_path(ctx, &args.path)?.canonical != read_path {
+            return Err(ToolError::InvalidInput(
+                "Read target changed during approval".into(),
+            ));
+        }
+        if self.agent_pages {
+            let kind = match tokio::fs::metadata(&read_path).await {
+                Ok(kind) => kind,
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    return Err(suggestions::missing(ctx, &resolved, &target).await);
+                }
+                Err(e) => return Err(read_error(&target, e)),
+            };
+            if kind.is_dir() {
+                if pages.is_some() {
+                    return Err(pdf_only());
+                }
+                return page::directory(&read_path, &target, offset, limit, &ctx.cancel).await;
+            }
+            if !kind.is_file() {
+                return Err(ToolError::InvalidInput(format!(
+                    "Expected a regular file or directory: {target}"
+                )));
+            }
+        }
+
+        // Sniff only the header. Stream text from this same file handle so
+        // hashing, validation and the displayed page all see the same bytes.
+        use tokio::io::AsyncReadExt;
+        let mut file = tokio::fs::File::open(&read_path)
             .await
-            .map_err(|error| read_error(&target, error))?;
+            .map_err(|e| read_error(&target, e))?;
+        let mut bytes = Vec::new();
+        (&mut file)
+            .take(PDF_MAGIC_SEARCH_BYTES as u64)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|e| read_error(&target, e))?;
         let page_requested = args.offset.is_some() || args.limit.is_some();
         if let Some(media_type) = image_mime_for_bytes(&bytes) {
+            if pages.is_some() {
+                return Err(pdf_only());
+            }
+            file.take((MAX_READ_IMAGE_BYTES + 1 - bytes.len()) as u64)
+                .read_to_end(&mut bytes)
+                .await
+                .map_err(|e| read_error(&target, e))?;
             return image_output(&resolved, &target, media_type, &bytes, page_requested);
         }
         if is_pdf_bytes(&bytes) {
-            return read_pdf(&read_path, &target, page_requested).await;
+            let limits = PdfLimits {
+                pages,
+                agent_budget: self.agent_pages,
+                ..PdfLimits::default()
+            };
+            return read_pdf(file, bytes, &target, page_requested, limits, &ctx.cancel).await;
         }
         if has_pdf_extension(&resolved) {
             return Err(pdf_not_pdf_error(&target));
         }
-        if bytes.len() > MAX_READ_IMAGE_BYTES {
-            bytes = tokio::fs::read(&read_path)
-                .await
-                .map_err(|error| read_error(&target, error))?;
-            // Re-sniff the full bytes: a file that became an image or a PDF
-            // between the bounded read and this one must not be rejected as
-            // binary.
-            if let Some(media_type) = image_mime_for_bytes(&bytes) {
-                return image_output(&resolved, &target, media_type, &bytes, page_requested);
-            }
-            if is_pdf_bytes(&bytes) {
-                return read_pdf(&read_path, &target, page_requested).await;
-            }
-            if has_pdf_extension(&resolved) {
-                return Err(pdf_not_pdf_error(&target));
-            }
+        if pages.is_some() {
+            return Err(pdf_only());
         }
-        if bytes.contains(&0) {
-            return Err(ToolError::InvalidInput(format!(
-                "{target} is a binary file (contains NUL bytes); read supports UTF-8 text, \
-                 PNG, JPEG, WebP or GIF images, and PDFs only"
-            )));
-        }
-        let text = std::str::from_utf8(&bytes).map_err(|_| {
-            ToolError::InvalidInput(format!(
-                "{target} is not valid UTF-8 text; read supports UTF-8 text, PNG, JPEG, WebP \
-                 or GIF images, and PDFs only"
-            ))
-        })?;
-
-        let hash = blake3_hex(&bytes);
+        let (output, hash) = page::text(
+            file,
+            bytes,
+            &target,
+            offset,
+            limit,
+            self.agent_pages,
+            &ctx.cancel,
+        )
+        .await?;
         ctx.file_tracker.record(&resolved, &hash);
-
-        let all_lines: Vec<&str> = text.lines().collect();
-        let total_lines = all_lines.len();
-        let start_index = (offset - 1).min(total_lines);
-        let end_index = start_index.saturating_add(limit).min(total_lines);
-        let mut content = String::new();
-        for (index, line) in all_lines[start_index..end_index].iter().enumerate() {
-            let line_number = start_index + index + 1;
-            content.push_str(&format!("{line_number}: {line}\n"));
-        }
-        let truncated = end_index < total_lines;
-
         publish_diagnostics(ctx, &resolved).await;
-
-        Ok(ToolOutput {
-            content,
-            diff: None,
-            metadata: json!({
-                "path": target,
-                "total_lines": total_lines,
-                "offset": offset,
-                "limit": limit,
-                "lines_returned": end_index - start_index,
-                "truncated": truncated,
-            }),
-            truncated,
-            images: Vec::new(),
-        })
+        Ok(output)
     }
 }
 
@@ -380,6 +440,10 @@ fn has_pdf_extension(path: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
 }
 
+fn pdf_only() -> ToolError {
+    ToolError::InvalidInput("pages and page_char are available for PDFs only.".into())
+}
+
 fn pdf_not_pdf_error(target: &str) -> ToolError {
     ToolError::InvalidInput(format!(
         "{target} has a .pdf extension but is not a PDF (missing %PDF- header); read only \
@@ -402,12 +466,14 @@ fn format_pdf_duration(duration: Duration) -> String {
 }
 
 /// Bounded, panic-guarded extraction limits. Tests use smaller values; the
-/// `read` tool always uses [`PdfLimits::default`].
+/// `read` tool uses the defaults plus the requested page range and output mode.
 #[derive(Debug, Clone, Copy)]
 struct PdfLimits {
     max_pages: usize,
     max_chars: usize,
     timeout: Duration,
+    pages: Option<PageRange>,
+    agent_budget: bool,
 }
 
 impl Default for PdfLimits {
@@ -416,6 +482,8 @@ impl Default for PdfLimits {
             max_pages: MAX_READ_PDF_PAGES,
             max_chars: MAX_READ_PDF_CHARS,
             timeout: PDF_EXTRACT_TIMEOUT,
+            pages: None,
+            agent_budget: false,
         }
     }
 }
@@ -441,6 +509,7 @@ struct PdfExtraction {
     extracted_chars: usize,
     failed_pages: Vec<usize>,
     sections: Vec<PdfPageSection>,
+    continuation: Option<Continuation>,
 }
 
 /// Clean failure categories for a PDF read.
@@ -449,6 +518,8 @@ enum PdfFailure {
     Encrypted,
     NoPages,
     NoText,
+    InvalidRange(String),
+    Cancelled,
     Malformed(String),
     Timeout(Duration),
 }
@@ -462,6 +533,8 @@ struct CappedTextSink {
     chars: usize,
     limit: usize,
     hit: bool,
+    skip: usize,
+    started: bool,
 }
 
 impl CappedTextSink {
@@ -471,6 +544,8 @@ impl CappedTextSink {
             chars: 0,
             limit,
             hit: false,
+            skip: 0,
+            started: false,
         }
     }
 }
@@ -480,6 +555,20 @@ impl Write for CappedTextSink {
         let text = std::str::from_utf8(data).map_err(|_| {
             std::io::Error::new(ErrorKind::InvalidData, "PDF text was not valid UTF-8")
         })?;
+        // Count from the first visible character, matching the text shown
+        // to the agent. Skip earlier chunks without buffering them again.
+        let mut text = text;
+        if !self.started {
+            text = text.trim_start();
+            self.started = !text.is_empty();
+        }
+        if self.skip != 0 {
+            let mut chars = text.chars();
+            while self.skip > 0 && chars.next().is_some() {
+                self.skip -= 1;
+            }
+            text = chars.as_str();
+        }
         let count = text.chars().count();
         if self.chars.saturating_add(count) > self.limit {
             let room = self.limit.saturating_sub(self.chars);
@@ -533,6 +622,8 @@ fn pdf_failure_error(target: &str, failure: PdfFailure) -> ToolError {
             "PDF is encrypted or password-protected and cannot be read: {target} (read does \
              not decrypt PDFs)"
         )),
+        PdfFailure::InvalidRange(message) => ToolError::InvalidInput(message),
+        PdfFailure::Cancelled => ToolError::Cancelled,
         PdfFailure::NoPages => ToolError::InvalidInput(format!("PDF has no pages: {target}")),
         PdfFailure::NoText => ToolError::InvalidInput(format!(
             "No extractable text found in PDF: {target} (the PDF may be a scanned or \
@@ -555,9 +646,18 @@ fn pdf_failure_error(target: &str, failure: PdfFailure) -> ToolError {
 async fn extract_pdf_guarded(
     bytes: Vec<u8>,
     limits: PdfLimits,
+    cancel: &CancellationToken,
 ) -> Result<PdfExtraction, PdfFailure> {
-    let task = tokio::task::spawn_blocking(move || extract_pdf_blocking(&bytes, limits));
-    await_pdf_task(task, limits.timeout).await
+    // Blocking parsing cannot be forcefully stopped in the middle of a
+    // page. A timeout or dropped future stops it at the next page boundary.
+    let worker = cancel.child_token();
+    let _stop = worker.clone().drop_guard();
+    let task = tokio::task::spawn_blocking(move || extract_pdf_blocking(&bytes, limits, &worker));
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(PdfFailure::Cancelled),
+        result = await_pdf_task(task, limits.timeout) => result,
+    }
 }
 
 /// Await a blocking PDF extraction task with a wall-clock budget. A timeout
@@ -585,9 +685,13 @@ async fn await_pdf_task(
 /// Outer panic guard: `pdf-extract` has `unwrap`/`expect`/`panic!` sites on
 /// malformed or unusual PDFs, so the whole parse runs inside `catch_unwind`
 /// and panics become clean malformed-PDF failures.
-fn extract_pdf_blocking(bytes: &[u8], limits: PdfLimits) -> Result<PdfExtraction, PdfFailure> {
+fn extract_pdf_blocking(
+    bytes: &[u8],
+    limits: PdfLimits,
+    cancel: &CancellationToken,
+) -> Result<PdfExtraction, PdfFailure> {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        extract_pdf_inner(bytes, limits)
+        extract_pdf_inner(bytes, limits, cancel)
     }));
     match outcome {
         Ok(result) => result,
@@ -597,7 +701,14 @@ fn extract_pdf_blocking(bytes: &[u8], limits: PdfLimits) -> Result<PdfExtraction
     }
 }
 
-fn extract_pdf_inner(bytes: &[u8], limits: PdfLimits) -> Result<PdfExtraction, PdfFailure> {
+fn extract_pdf_inner(
+    bytes: &[u8],
+    limits: PdfLimits,
+    cancel: &CancellationToken,
+) -> Result<PdfExtraction, PdfFailure> {
+    if cancel.is_cancelled() {
+        return Err(PdfFailure::Cancelled);
+    }
     let doc = pdf_extract::Document::load_mem(bytes).map_err(classify_pdf_load_error)?;
     // lopdf transparently decrypts PDFs that open with an empty user password
     // (owner-password-only encryption) and removes `/Encrypt`; `was_encrypted`
@@ -612,20 +723,43 @@ fn extract_pdf_inner(bytes: &[u8], limits: PdfLimits) -> Result<PdfExtraction, P
     if total_pages == 0 {
         return Err(PdfFailure::NoPages);
     }
-    let page_limit = limits.max_pages.min(total_pages);
-    let page_numbers: Vec<u32> = page_ids.keys().copied().take(page_limit).collect();
-    let mut sections: Vec<PdfPageSection> = Vec::with_capacity(page_numbers.len());
+    let first = limits.pages.map_or(1, |range| range.first);
+    let end = limits
+        .pages
+        .and_then(|range| range.last)
+        .unwrap_or(total_pages)
+        .min(total_pages);
+    if first > total_pages {
+        return Err(PdfFailure::InvalidRange(format!(
+            "PDF has {total_pages} pages. Requested page {first} is past the end."
+        )));
+    }
+    let requested = end - first + 1;
+    let page_limit = limits.max_pages.min(requested);
+    let mut sections: Vec<PdfPageSection> = Vec::with_capacity(page_limit);
     let mut failed_pages: Vec<usize> = Vec::new();
     let mut extracted_chars = 0usize;
     let mut char_limit_reached = false;
-
-    for page_number in page_numbers {
+    let mut budget = limits.agent_budget.then(pdf::Budget::new);
+    let mut continuation = None;
+    for page_number in page_ids.keys().copied().skip(first - 1).take(page_limit) {
+        if cancel.is_cancelled() {
+            return Err(PdfFailure::Cancelled);
+        }
+        let page = page_number as usize;
         let remaining = limits.max_chars.saturating_sub(extracted_chars);
         if remaining == 0 {
             char_limit_reached = true;
+            continuation = Some(Continuation::new(page, end, 1));
             break;
         }
         let mut sink = CappedTextSink::new(remaining);
+        let start = if page == first {
+            limits.pages.map_or(1, |range| range.character)
+        } else {
+            1
+        };
+        sink.skip = start - 1;
         // Per-page panic guard: a page that panics in the extractor (for
         // example a page without `/MediaBox`) is reported as unreadable while
         // the other pages are still returned.
@@ -640,24 +774,41 @@ fn extract_pdf_inner(bytes: &[u8], limits: PdfLimits) -> Result<PdfExtraction, P
             Ok(Err(_)) => !sink.hit,
             Err(_) => !sink.hit,
         };
-        if failed {
-            failed_pages.push(page_number as usize);
-            sections.push(PdfPageSection {
-                page_number,
-                text: None,
-                failed: true,
-            });
-            continue;
+        if start > 1 && !failed && sink.buffer.is_empty() {
+            return Err(PdfFailure::InvalidRange(format!(
+                "page_char is past the end of PDF page {page}."
+            )));
         }
-        let text = sink.buffer.trim().to_owned();
-        extracted_chars = extracted_chars.saturating_add(text.chars().count());
-        char_limit_reached = sink.hit;
+        let text = if failed {
+            "[This page could not be extracted]"
+        } else if sink.hit {
+            sink.buffer.as_str()
+        } else {
+            sink.buffer.trim_end()
+        };
+        let cut = if let Some(budget) = &mut budget {
+            let Some(cut) = budget.accept(text, sections.is_empty()) else {
+                continuation = Some(Continuation::new(page, end, 1));
+                break;
+            };
+            cut
+        } else {
+            text.len()
+        };
+        if failed {
+            failed_pages.push(page);
+        }
+        let shown = &text[..cut];
+        let chars = if failed { 0 } else { shown.chars().count() };
+        extracted_chars += chars;
         sections.push(PdfPageSection {
             page_number,
-            text: Some(text),
-            failed: false,
+            text: (!failed).then(|| shown.to_owned()),
+            failed,
         });
-        if char_limit_reached {
+        if cut < text.len() || sink.hit {
+            char_limit_reached = sink.hit && cut == text.len();
+            continuation = Some(Continuation::new(page, end, start.saturating_add(chars)));
             break;
         }
     }
@@ -667,16 +818,22 @@ fn extract_pdf_inner(bytes: &[u8], limits: PdfLimits) -> Result<PdfExtraction, P
         .iter()
         .filter(|section| section.text.as_deref().is_some_and(|text| !text.is_empty()))
         .count();
-    if extracted_chars == 0 {
+    let pages_truncated = continuation.is_none() && requested > page_limit;
+    if pages_truncated {
+        continuation = Some(Continuation::new(first + page_limit, end, 1));
+    }
+    if extracted_chars == 0 && continuation.is_none() {
         if !failed_pages.is_empty() {
             return Err(PdfFailure::Malformed(format!(
                 "no page text could be extracted ({} of {pages_extracted} page(s) unreadable)",
                 failed_pages.len()
             )));
         }
+        if first != 1 || end != total_pages {
+            return Err(PdfFailure::InvalidRange(format!("No extractable text on PDF pages {first}-{end} of {total_pages}. The selection may be scanned or image-only. OCR is unavailable.")));
+        }
         return Err(PdfFailure::NoText);
     }
-    let pages_truncated = total_pages > limits.max_pages && pages_extracted == limits.max_pages;
 
     Ok(PdfExtraction {
         total_pages,
@@ -688,13 +845,18 @@ fn extract_pdf_inner(bytes: &[u8], limits: PdfLimits) -> Result<PdfExtraction, P
         extracted_chars,
         failed_pages,
         sections,
+        continuation,
     })
 }
 
 /// Render the model-facing PDF text: one `--- Page N ---` block per extracted
 /// page in document order, `[This page could not be extracted]` for a page
 /// that failed, then explicit truncation / ignored-offset notes.
-fn render_pdf_extraction(extraction: &PdfExtraction, page_requested: bool) -> String {
+fn render_pdf_extraction(
+    extraction: &PdfExtraction,
+    page_requested: bool,
+    range: Option<PageRange>,
+) -> String {
     let mut content = String::new();
     for (index, section) in extraction.sections.iter().enumerate() {
         if index > 0 {
@@ -709,7 +871,13 @@ fn render_pdf_extraction(extraction: &PdfExtraction, page_requested: bool) -> St
         }
     }
     let mut notes: Vec<String> = Vec::new();
-    if extraction.pages_truncated {
+    if let Some(range) = range {
+        let last = range.first + extraction.pages_extracted - 1;
+        notes.push(format!(
+            "[PDF pages {}-{last} of {}]",
+            range.first, extraction.total_pages
+        ));
+    } else if extraction.pages_truncated {
         notes.push(format!(
             "[PDF text truncated: only the first {} of {} pages were extracted]",
             extraction.pages_extracted, extraction.total_pages
@@ -727,6 +895,9 @@ fn render_pdf_extraction(extraction: &PdfExtraction, page_requested: bool) -> St
                 .to_owned(),
         );
     }
+    if let Some(next) = &extraction.continuation {
+        notes.push(next.hint());
+    }
     for note in notes {
         if !content.is_empty() && !content.ends_with('\n') {
             content.push('\n');
@@ -742,33 +913,46 @@ fn render_pdf_extraction(extraction: &PdfExtraction, page_requested: bool) -> St
 /// `MAX_READ_PDF_BYTES + 1` bytes; the tracker and LSP diagnostics are not
 /// touched (mirrors image reads).
 async fn read_pdf(
-    read_path: &Path,
+    file: tokio::fs::File,
+    mut bytes: Vec<u8>,
     target: &str,
     page_requested: bool,
+    limits: PdfLimits,
+    cancel: &CancellationToken,
 ) -> Result<ToolOutput, ToolError> {
-    let bytes = read_bounded(read_path, MAX_READ_PDF_BYTES)
-        .await
-        .map_err(|error| read_error(target, error))?;
+    use tokio::io::AsyncReadExt;
+    // Continue from the sniffed handle. Reopening a path after inspecting
+    // the header could read a different file from the one authorized.
+    let mut reader = file.take((MAX_READ_PDF_BYTES + 1 - bytes.len()) as u64);
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(ToolError::Cancelled),
+        result = reader.read_to_end(&mut bytes) => result.map_err(|error| read_error(target,error))?,
+    };
     if bytes.len() > MAX_READ_PDF_BYTES {
-        let actual = match tokio::fs::metadata(read_path).await {
-            Ok(metadata) => usize::try_from(metadata.len()).unwrap_or(bytes.len()),
-            Err(_) => bytes.len(),
-        };
+        let actual = reader
+            .get_ref()
+            .metadata()
+            .await
+            .ok()
+            .and_then(|meta| usize::try_from(meta.len()).ok())
+            .unwrap_or(bytes.len());
         return Err(pdf_too_large(target, actual));
     }
-    if !is_pdf_bytes(&bytes) {
-        return Err(pdf_not_pdf_error(target));
-    }
-    let limits = PdfLimits::default();
-    let extraction = extract_pdf_guarded(bytes, limits)
+    let extraction = extract_pdf_guarded(bytes, limits, cancel)
         .await
         .map_err(|failure| pdf_failure_error(target, failure))?;
-    let content = render_pdf_extraction(&extraction, page_requested);
-    let truncated = extraction.pages_truncated || extraction.char_limit_reached;
+    let content = render_pdf_extraction(&extraction, page_requested, limits.pages);
+    let truncated = extraction.continuation.is_some();
+    let next = extraction.continuation.as_ref();
     let metadata = json!({
         "path": target,
         "pdf": true,
         "pages": extraction.total_pages,
+        "first_page": extraction.sections.first().map(|s|s.page_number),
+        "last_page": extraction.sections.last().map(|s|s.page_number),
+        "next_pages": next.map(|c|&c.pages),
+        "next_page_char": next.map(|c|c.character),
         "pages_extracted": extraction.pages_extracted,
         "pages_with_text": extraction.pages_with_text,
         "pages_failed": extraction.failed_pages,
@@ -916,6 +1100,7 @@ mod tests {
                 extracted_chars: 0,
                 failed_pages: Vec::new(),
                 sections: Vec::new(),
+                continuation: None,
             })
         });
         let failure = await_pdf_task(task, Duration::from_millis(5))
@@ -933,8 +1118,9 @@ mod tests {
             max_pages: 10,
             max_chars: 1_000,
             timeout: Duration::from_secs(10),
+            ..PdfLimits::default()
         };
-        let extraction = extract_pdf_guarded(bytes, limits)
+        let extraction = extract_pdf_guarded(bytes, limits, &CancellationToken::new())
             .await
             .expect("a valid PDF completes inside the budget");
         assert_eq!(extraction.pages_extracted, 2);

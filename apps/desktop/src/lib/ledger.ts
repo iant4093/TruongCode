@@ -8,6 +8,7 @@
 
 import type {
   ImageAttachmentInput,
+  AttachmentInput,
   LspDiagnostic,
   MessageDto,
   PermissionRequest,
@@ -16,6 +17,7 @@ import type {
   ToolResultImage,
   TurnStopReason,
 } from '../contract';
+import { displayDocumentName } from './attachments';
 import { prettyJson } from './format';
 
 export type NoticeKind = 'info' | 'success' | 'warning' | 'error';
@@ -155,6 +157,28 @@ export interface TurnRequest {
    * the persisted `image` parts (raw base64 + MIME + optional display name).
    */
   images?: ImageAttachmentInput[];
+  /** Mixed files in their original order. Document bytes stay out of the view model. */
+  attachments?: (ImageAttachmentInput | { kind: 'pdf'; name: string })[];
+}
+
+/** Build the same display payload for a live send and a restored transcript. */
+export function requestAttachments(files: readonly AttachmentInput[]): Pick<TurnRequest, 'images' | 'attachments'> {
+  const images: ImageAttachmentInput[] = [];
+  const attachments: NonNullable<TurnRequest['attachments']> = [];
+  for (const file of files) {
+    if (typeof file.data !== 'string' || !file.data || typeof file.media_type !== 'string') continue;
+    if (file.media_type === 'application/pdf') {
+      attachments.push({ kind: 'pdf', name: displayDocumentName(file.name) });
+    } else if (file.media_type.startsWith('image/')) {
+      const image = { media_type: file.media_type, data: file.data, ...(file.name ? { name: file.name } : {}) };
+      images.push(image);
+      attachments.push(image);
+    }
+  }
+  return {
+    ...(images.length ? { images } : {}),
+    ...(attachments.length > images.length ? { attachments } : {}),
+  };
 }
 
 /** One ledger card: a user request and everything the assistant did for it. */
@@ -565,30 +589,19 @@ export function buildTurnsFromMessages(
         (part): part is Extract<MessageDto['parts'][number], { type: 'step_meta' }> =>
           part.type === 'step_meta',
       );
-      const images = message.parts.filter(
-        (part): part is Extract<MessageDto['parts'][number], { type: 'image' }> =>
-          part.type === 'image' &&
-          typeof part.data === 'string' &&
-          part.data.length > 0 &&
-          typeof part.media_type === 'string' &&
-          part.media_type.length > 0,
-      );
-      if (texts.length > 0 || images.length > 0) {
+      const files = requestAttachments(message.parts.filter(
+        (part): part is Extract<MessageDto['parts'][number], { type: 'image' | 'document' }> =>
+          (part.type === 'image' && part.media_type !== 'application/pdf') ||
+          (part.type === 'document' && part.media_type === 'application/pdf'),
+      ));
+      if (texts.length > 0 || files.images || files.attachments) {
         const steered = lastMeaningful !== null && isMidTurnSteerPredecessor(lastMeaningful);
         const request: TurnRequest = {
           id: message.id,
           text: texts.map((part) => part.text).join('\n\n'),
           createdAt: message.created_at,
           ...(steered ? { steered: true } : {}),
-          ...(images.length > 0
-            ? {
-                images: images.map((image) => ({
-                  media_type: image.media_type,
-                  data: image.data,
-                  ...(image.name ? { name: image.name } : {}),
-                })),
-              }
-            : {}),
+          ...files,
         };
         const turn = startTurn(`turn-${message.id}`, request, message.created_at);
         for (const compaction of compactions) {
@@ -642,6 +655,7 @@ export function buildTurnsFromMessages(
           // Images are user attachments only; a stray assistant image part is
           // ignored rather than rendered as assistant prose.
           case 'image':
+          case 'document':
             break;
         }
       }
@@ -663,6 +677,7 @@ export function buildTurnsFromMessages(
             appendBlockDraft(turn, { kind: 'compaction', summary: part.summary });
             break;
           case 'image':
+          case 'document':
             break;
           default:
             break;

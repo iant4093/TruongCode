@@ -781,6 +781,8 @@ enum HttpMode {
     AlwaysExpiredCall,
     /// T57: prompts, resources, resource templates and server instructions over HTTP.
     Extras,
+    /// A second resource server sharing one URI and advertising a stale entry.
+    AlternateResources,
     /// T57: the first `prompts/get` answers 404 (expired session); after re-initialization the
     /// retry succeeds.
     SessionExpiredPrompt,
@@ -800,6 +802,7 @@ fn http_extras_mode(mode: HttpMode) -> bool {
     matches!(
         mode,
         HttpMode::Extras
+            | HttpMode::AlternateResources
             | HttpMode::SessionExpiredPrompt
             | HttpMode::SessionExpiredRead
             | HttpMode::LiveSse
@@ -1114,6 +1117,16 @@ async fn handle_http_connection(
         "prompts/get" if http_extras_mode(mode) => {
             (mock_prompts_get_response(&id, &rpc_params, "remote"), None)
         }
+        "resources/list" if mode == HttpMode::AlternateResources => (
+            rpc_result(
+                &id,
+                json!({"resources": [
+                    {"uri":"file:///notes.md","name":"shared"},
+                    {"uri":"file:///missing","name":"stale"}
+                ]}),
+            ),
+            None,
+        ),
         "resources/list" if http_extras_mode(mode) => (
             mock_resources_list_response(&id, "extras", &rpc_params),
             None,
@@ -3311,8 +3324,8 @@ async fn stdio_prompts_resources_instructions_are_cached_and_bounded() {
         .expect_err("invalid uri");
     assert!(matches!(invalid, McpError::InvalidResourceUri { .. }));
 
-    // read_resource_auto resolves the server from cached lists and gives a clean
-    // aggregated error when no server has the URI.
+    // read_resource_auto resolves the server from cached lists and returns a
+    // clean error when the single server has no such URI.
     let auto = manager
         .read_resource_auto("file:///notes.md", None)
         .await
@@ -3508,6 +3521,191 @@ async fn resource_tools_are_read_only_and_gated_by_read_permission() {
             .contains("No MCP servers are connected."),
         "{after_shutdown}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resource_tools_preflight_each_server_before_any_resource_request() {
+    let temp = TempDir::new().unwrap();
+    let alpha = HttpMock::start(HttpMode::AlternateResources).await;
+    let beta = HttpMock::start(HttpMode::Extras).await;
+    let manager = McpManager::with_timeout(SMALL_TIMEOUT);
+    let outcomes = manager
+        .connect_all(&[beta.config("beta"), alpha.config("alpha")])
+        .await;
+    assert!(
+        outcomes.iter().all(McpServerOutcome::is_connected),
+        "{outcomes:?}"
+    );
+    let listing = ListMcpResourcesTool::new(manager.clone());
+    let reading = ReadMcpResourceTool::new(manager.clone());
+    let before = (alpha.recorded().len(), beta.recorded().len());
+    let policy = PermissionEngine::new(
+        EventBus::default(),
+        vec![
+            permission_rule(
+                PermissionAction::Read,
+                "mcp resource*",
+                PermissionEffect::Allow,
+            ),
+            permission_rule(
+                PermissionAction::Read,
+                "mcp resources: beta",
+                PermissionEffect::Deny,
+            ),
+            permission_rule(
+                PermissionAction::Read,
+                "mcp resource: beta:*",
+                PermissionEffect::Deny,
+            ),
+        ],
+        PermissionMode::NonInteractive,
+    )
+    .unwrap();
+    let ctx = tool_context(&temp, Arc::new(policy), CancellationToken::new());
+    for args in [json!({}), json!({"server":"beta"})] {
+        let err = listing.execute(args, &ctx).await.unwrap_err();
+        assert!(
+            matches!(err, ToolError::PermissionDenied { target, .. } if target == "mcp resources: beta")
+        );
+    }
+    for args in [
+        json!({"uri":"file:///blob.bin"}),
+        json!({"server":"beta","uri":"file:///blob.bin"}),
+    ] {
+        let err = reading.execute(args, &ctx).await.unwrap_err();
+        assert!(
+            matches!(err, ToolError::PermissionDenied { target, .. } if target == "mcp resource: beta:file:///blob.bin")
+        );
+    }
+    assert_eq!((alpha.recorded().len(), beta.recorded().len()), before);
+    let listed = listing
+        .execute(json!({"server":"alpha"}), &ctx)
+        .await
+        .unwrap();
+    assert!(listed.content.contains("Server: alpha"));
+    assert!(!listed.content.contains("Server: beta"));
+    assert_eq!(beta.recorded().len(), before.1);
+
+    let (ctx, requester) = allowing_context(&temp);
+    let listed = listing.execute(json!({}), &ctx).await.unwrap();
+    assert!(listed.content.contains("Server: alpha"));
+    assert!(listed.content.contains("Server: beta"));
+    assert_eq!(
+        requester
+            .recorded()
+            .iter()
+            .map(|request| request.target.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "mcp resources",
+            "mcp resources: alpha",
+            "mcp resources: beta"
+        ]
+    );
+    manager.shutdown().await;
+    alpha.stop().await;
+    beta.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn omitted_resource_server_never_probes_or_retries_another_connection() {
+    let temp = TempDir::new().unwrap();
+    let alpha = HttpMock::start(HttpMode::AlternateResources).await;
+    let beta = HttpMock::start(HttpMode::Extras).await;
+    let manager = McpManager::with_timeout(SMALL_TIMEOUT);
+    let outcomes = manager
+        .connect_all(&[alpha.config("alpha"), beta.config("beta")])
+        .await;
+    assert!(
+        outcomes.iter().all(McpServerOutcome::is_connected),
+        "{outcomes:?}"
+    );
+    let reading = ReadMcpResourceTool::new(manager.clone());
+    let (ctx, requester) = allowing_context(&temp);
+    let read_uris = |mock: &HttpMock| {
+        mock.recorded()
+            .into_iter()
+            .filter(|request| request.rpc_method() == Some("resources/read"))
+            .map(|request| request.body["params"]["uri"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+
+    // Both servers advertise notes. Neither advertises multi, but either
+    // would return its contents if the client tried an unscoped read.
+    for uri in ["file:///notes.md", "file:///multi"] {
+        let err = reading.execute(json!({"uri":uri}), &ctx).await.unwrap_err();
+        assert!(
+            err.to_string().contains("Specify server explicitly"),
+            "{err}"
+        );
+        assert!(manager.read_resource_auto(uri, None).await.is_err());
+    }
+    assert!(read_uris(&alpha).is_empty());
+    assert!(read_uris(&beta).is_empty());
+    let stale = reading
+        .execute(json!({"uri":"file:///missing"}), &ctx)
+        .await
+        .unwrap_err();
+    assert!(stale.to_string().contains("resource not found"), "{stale}");
+    assert_eq!(read_uris(&alpha), ["file:///missing"]);
+    assert!(read_uris(&beta).is_empty());
+    let explicit = reading
+        .execute(json!({"server":"alpha","uri":"file:///notes.md"}), &ctx)
+        .await
+        .unwrap();
+    assert!(explicit.content.contains("hello from demo"));
+    let auto = reading
+        .execute(json!({"uri":"file:///blob.bin"}), &ctx)
+        .await
+        .unwrap();
+    assert!(auto.content.contains("QUJDRA=="));
+    assert_eq!(read_uris(&alpha), ["file:///missing", "file:///notes.md"]);
+    assert_eq!(read_uris(&beta), ["file:///blob.bin"]);
+    let recorded = requester.recorded();
+    assert_eq!(
+        recorded[recorded.len() - 2].target,
+        "mcp resource: file:///blob.bin"
+    );
+    assert_eq!(
+        recorded.last().unwrap().target,
+        "mcp resource: beta:file:///blob.bin"
+    );
+
+    manager.shutdown().await;
+    alpha.stop().await;
+    beta.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn uncached_uri_can_use_the_only_resource_capable_server() {
+    let temp = TempDir::new().unwrap();
+    let (ctx, requester) = allowing_context(&temp);
+    let resources = HttpMock::start(HttpMode::Extras).await;
+    let tools = HttpMock::start(HttpMode::Json).await;
+    let manager = McpManager::with_timeout(SMALL_TIMEOUT);
+    let outcomes = manager
+        .connect_all(&[tools.config("tools"), resources.config("docs")])
+        .await;
+    assert!(
+        outcomes.iter().all(McpServerOutcome::is_connected),
+        "{outcomes:?}"
+    );
+    let read = ReadMcpResourceTool::new(manager.clone())
+        .execute(json!({"uri": "file:///multi"}), &ctx)
+        .await
+        .unwrap();
+    assert!(read.content.contains("first part"));
+    assert_eq!(
+        requester.recorded().last().unwrap().target,
+        "mcp resource: docs:file:///multi"
+    );
+    assert!(!tools
+        .recorded()
+        .iter()
+        .any(|request| request.rpc_method() == Some("resources/read")));
+    manager.shutdown().await;
+    resources.stop().await;
+    tools.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4545,4 +4743,65 @@ async fn http_server_without_list_changed_capabilities_gets_no_notification_stre
     );
     manager.shutdown().await;
     mock.stop().await;
+}
+
+#[tokio::test]
+async fn http_redirects_never_forward_mcp_requests_or_expose_endpoint_credentials() {
+    let other = HttpMock::start(HttpMode::Json).await;
+    let origin = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let url = format!(
+        "http://{}/mcp?key=SOURCE_SECRET",
+        origin.local_addr().unwrap()
+    );
+    let target = format!("{}?key=TARGET_SECRET", other.url());
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = origin.accept().await.unwrap();
+        let request = read_http_request(&mut stream).await.unwrap().unwrap();
+        assert_eq!(request.rpc_method(), Some("initialize"));
+        let response = format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: {target}\r\nContent-Length: 13\r\nConnection: close\r\n\r\nTARGET_SECRET");
+        stream.write_all(response.as_bytes()).await.unwrap();
+    });
+    let mut config = McpServerConfig::streamable_http("redirect", url.clone());
+    config
+        .headers
+        .insert("X-Service-Key".to_owned(), "HEADER_SECRET".to_owned());
+    let manager = McpManager::with_timeout(Duration::from_secs(5));
+    let error = manager.connect(&config).await.unwrap_err().to_string();
+    server.await.unwrap();
+    assert!(other.recorded().is_empty());
+    assert!(error.contains("307"), "{error}");
+    assert!(!error.contains("SECRET"));
+    let refused = manager.connect(&config).await.unwrap_err().to_string();
+    assert!(!refused.contains("SOURCE_SECRET"));
+    assert!(manager.tools().is_empty());
+    manager.shutdown().await;
+    other.stop().await;
+}
+
+#[tokio::test]
+async fn http_error_diagnostic_is_bounded_even_when_the_body_never_finishes() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let config = McpServerConfig::streamable_http(
+        "partial",
+        format!("http://{}/mcp", listener.local_addr().unwrap()),
+    );
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_http_request(&mut stream).await.unwrap().unwrap();
+        let response = format!(
+            "HTTP/1.1 500 Error\r\nContent-Length: 99999999\r\n\r\nfixture failed {}HIDDEN_TAIL",
+            ".".repeat(1300)
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+        std::future::pending::<()>().await;
+    });
+    let manager = McpManager::with_timeout(Duration::from_secs(5));
+    let error = manager.connect(&config).await.unwrap_err().to_string();
+    assert!(
+        error.contains("HTTP 500") && error.contains("fixture failed"),
+        "{error}"
+    );
+    assert!(!error.contains("HIDDEN_TAIL"));
+    server.abort();
+    manager.shutdown().await;
 }

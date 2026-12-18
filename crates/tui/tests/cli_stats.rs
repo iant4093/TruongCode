@@ -1,0 +1,195 @@
+//! Exercise the real CLI with private SQLite data and no model configuration.
+use std::process::{Command, Output};
+
+use opencode_core::{normalize_path, now_millis, Message, MessagePart, Role};
+use opencode_integrations::config::ConfigPaths;
+use opencode_storage::repository::{NewSession, SqliteRepository};
+use opencode_tui::runtime::{canonicalize_workspace, database_path};
+use serde_json::{json, Value};
+use tempfile::TempDir;
+
+struct Lab {
+    root: TempDir,
+    paths: ConfigPaths,
+}
+
+impl Lab {
+    fn new() -> Self {
+        let root = TempDir::new().unwrap();
+        let workspace = root.path().join("project");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let paths = ConfigPaths::from_roots(
+            root.path().join("cfg"),
+            root.path().join("data"),
+            canonicalize_workspace(&workspace).unwrap(),
+        );
+        // A stats request must not attempt project configuration or auth.
+        std::fs::write(&paths.project_config, "malformed TOML [").unwrap();
+        Self { root, paths }
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        let root = self.root.path();
+        Command::new(env!("CARGO_BIN_EXE_opencode-rs"))
+            .current_dir(&self.paths.workspace_root)
+            .arg("stats")
+            .args(args)
+            .env("XDG_CONFIG_HOME", root.join("cfg"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("XDG_STATE_HOME", root.join("state"))
+            .env("HOME", root)
+            .env("USERPROFILE", root)
+            .env("APPDATA", root.join("cfg"))
+            .env("LOCALAPPDATA", root.join("data"))
+            .output()
+            .unwrap()
+    }
+
+    fn json(&self, args: &[&str]) -> Value {
+        let output = self.run(&[args, &["--json"]].concat());
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stderr.is_empty());
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    fn seed(&self) {
+        let repo = SqliteRepository::open(database_path(&self.paths)).unwrap();
+        let key = normalize_path(&self.paths.workspace_root);
+        let top = repo
+            .create_session(&NewSession::new(&key, "base").with_title("private-title"))
+            .unwrap();
+        let sub = repo
+            .create_session(&NewSession::new(&key, "other").with_parent_id(top.id))
+            .unwrap();
+        let foreign = repo
+            .create_session(&NewSession::new("another-project", "other"))
+            .unwrap();
+        let now = now_millis();
+        repo.append_message(&Message::new(
+            top.id,
+            Role::User,
+            vec![
+                MessagePart::text("private-prompt"),
+                MessagePart::document(
+                    "application/pdf",
+                    "private-attachment",
+                    Some("private-filename".into()),
+                ),
+            ],
+            now,
+        ))
+        .unwrap();
+        for (id, model, tool, time) in [
+            (top.id, "base", "read", now),
+            (top.id, "base", "read", now),
+            (sub.id, "other", "grep", now),
+            (foreign.id, "third", "list", now),
+            (top.id, "historic", "bash", 946_684_800_000),
+            (top.id, "before", "edit", 946_684_799_999),
+            (top.id, "after", "write", 978_307_200_000),
+        ] {
+            repo.append_message(&Message::new(
+                id,
+                Role::Assistant,
+                vec![
+                    MessagePart::text("private-reply"),
+                    MessagePart::tool_call(
+                        "private-id",
+                        tool,
+                        json!({"command":"private-argument"}),
+                    ),
+                    MessagePart::step_meta(model, u32::MAX, 30, 20, 4, 0.125),
+                ],
+                time,
+            ))
+            .unwrap();
+            repo.append_message(&Message::new(
+                id,
+                Role::Tool,
+                vec![MessagePart::tool_result(
+                    "private-id",
+                    tool,
+                    "private-result",
+                    false,
+                    false,
+                )],
+                time,
+            ))
+            .unwrap();
+        }
+    }
+}
+
+#[test]
+fn stats_scope_includes_worker_usage_without_any_transcript_or_arguments() {
+    let lab = Lab::new();
+    lab.seed();
+    let stats = lab.json(&["--days", "2"]);
+    assert_eq!(stats["sessions"], 1);
+    assert_eq!(stats["subagents"], 1);
+    assert_eq!(stats["active_days"], 1);
+    assert_eq!(stats["user_messages"], 1);
+    assert_eq!(stats["assistant_messages"], 3);
+    assert_eq!(
+        stats["usage"],
+        json!({
+            "steps":3,"input_tokens":3*u64::from(u32::MAX),"output_tokens":90,
+            "cache_read_tokens":60,"cache_write_tokens":12,"cost_usd":0.375
+        })
+    );
+    assert_eq!(stats["tool_calls"], 3);
+    assert_eq!(
+        stats["tools"],
+        json!([{"name":"read","calls":2},{"name":"grep","calls":1}])
+    );
+    assert_eq!(stats["models"][0]["model_id"], "base");
+    assert_eq!(stats["models"][0]["input_tokens"], 2 * u64::from(u32::MAX));
+    assert_eq!(stats["models"][1]["model_id"], "other");
+    assert!(!stats.to_string().contains("private-"));
+    assert!(!stats.to_string().contains("another-project"));
+    let all = lab.json(&["--all-projects", "--days", "2"]);
+    assert_eq!(all["sessions"], 2);
+    assert_eq!(all["usage"]["steps"], 4);
+    assert_eq!(lab.json(&["--all"])["usage"]["steps"], 6);
+}
+
+#[test]
+fn stats_utc_year_boundaries_and_text_detail_limits_are_deterministic() {
+    let lab = Lab::new();
+    lab.seed();
+    let stats = lab.json(&["--year", "2000"]);
+    assert_eq!(stats["from_ms"], 946_684_800_000_i64);
+    assert_eq!(stats["to_ms_exclusive"], 978_307_200_000_i64);
+    assert_eq!(stats["usage"]["steps"], 1);
+    assert_eq!(stats["models"][0]["model_id"], "historic");
+    let output = lab.run(&["--full", "--days", "2", "--limit", "1"]);
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("Recorded cost · $0.375000"));
+    assert!(text.contains("Models · showing 1 of 2"));
+    assert!(text.contains("Tools · showing 1 of 2"));
+    assert!(text.contains("read · 2"));
+    assert!(!text.contains("grep"));
+    assert!(!text.contains("private-"));
+}
+
+#[test]
+fn stats_missing_database_stays_missing_and_bad_ranges_fail_cleanly() {
+    let lab = Lab::new();
+    assert_eq!(lab.json(&[])["sessions"], 0);
+    for args in [
+        &["--all", "--days", "3"][..],
+        &["--days", "0"],
+        &["--year", "2000", "--all"],
+        &["--limit", "0"],
+    ] {
+        let result = lab.run(args);
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
+    }
+    assert!(!database_path(&lab.paths).exists());
+}

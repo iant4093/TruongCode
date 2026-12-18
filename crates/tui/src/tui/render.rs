@@ -30,11 +30,15 @@ use opencode_core::mode::AgentMode;
 use opencode_core::permission::{PermissionAction, PermissionDecision, PermissionRequest};
 use opencode_core::todo::TodoStatus;
 
-use crate::tui::completions::{FileMatch, MAX_COMPLETION_ITEMS};
+use crate::tui::completions::{BuiltinCommand, FileMatch, MAX_COMPLETION_ITEMS};
 use crate::tui::input::KEY_BINDINGS;
 use crate::tui::markdown::{
     self, char_display_width, render_diff, render_markdown, render_text_block, truncate_display,
     WrapMode,
+};
+use crate::tui::sessions::{
+    format_session_age, session_display_title, session_subtree_ids, SessionAction,
+    SessionTitleEditor,
 };
 use crate::tui::state::{
     format_tokens, AppState, NoticeKind, Overlay, PermissionModal, QuestionModal, SecretModal,
@@ -657,7 +661,7 @@ fn welcome_lines(state: &AppState, theme: &Theme) -> Vec<Line<'static>> {
     for (name, description) in [
         ("/plan", "switch to read-only PLAN mode"),
         ("/model", "choose a model"),
-        ("/sessions", "browse saved sessions"),
+        ("/sessions", "filter, rename or delete saved sessions"),
         ("@file", "fuzzy-insert a workspace file"),
         ("?", "show the full keymap"),
     ] {
@@ -715,6 +719,12 @@ fn composer_layout(chars: &[char], cursor: usize, width: usize) -> (Vec<Vec<char
     (rows, cursor_row, cursor_column)
 }
 
+/// Keep every file number visible in a normal terminal. The batch is
+/// capped at eight files and uses no more than four rows.
+fn file_columns(width: usize) -> usize {
+    (width / 26).clamp(2, 4)
+}
+
 fn composer_height(state: &AppState, width: u16) -> u16 {
     if width < 4 {
         return 1;
@@ -722,7 +732,13 @@ fn composer_height(state: &AppState, width: u16) -> u16 {
     let inner = usize::from(width.saturating_sub(2)).max(1);
     let (rows, _, _) = composer_layout(state.composer.chars(), state.composer.cursor(), inner);
     let visible = rows.len().clamp(1, MAX_COMPOSER_ROWS);
-    u16::try_from(visible + 2).unwrap_or(u16::MAX)
+    let file_rows = state
+        .pending_files
+        .iter()
+        .len()
+        .div_ceil(file_columns(inner));
+    let queued_rows = state.queued().map_or(0, |queue| queue.len().min(2));
+    u16::try_from(visible + 2 + file_rows + queued_rows).unwrap_or(u16::MAX)
 }
 
 fn render_composer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
@@ -747,7 +763,7 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Them
         frame.render_widget(Paragraph::new(Line::from(Span::styled(text, style))), area);
         return;
     }
-    let focused = !state.busy
+    let focused = (!state.busy || !state.composer.is_empty())
         && state.overlay.is_none()
         && state.pending_permission.is_none()
         && state.pending_question.is_none()
@@ -757,12 +773,16 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Them
     } else {
         Style::new().fg(theme.border).bg(theme.ink)
     };
-    let title = if state.busy {
+    let title = if state.worker_parent.is_some() {
+        " worker transcript · view-only ".to_owned()
+    } else if state.busy {
         if state.cancelling {
             " prompt · cancelling… ".to_owned()
         } else {
             " prompt · running… ".to_owned()
         }
+    } else if state.has_files() {
+        format!(" {} staged · /detach N ", state.pending_files.iter().len())
     } else if state.overlay.is_completion() {
         " prompt · completion open ".to_owned()
     } else {
@@ -779,10 +799,70 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Them
             ),
             Span::styled(title, Style::new().fg(theme.accent_soft)),
         ]));
-    let inner = block.inner(area);
+    let mut inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.height == 0 || inner.width == 0 {
         return;
+    }
+    if let (Some(queue), Some(session)) = (state.queued(), state.session_id) {
+        let status = if state.followups.running(session) {
+            "queued"
+        } else {
+            "paused"
+        };
+        for (index, draft) in queue.iter().take(2).enumerate() {
+            if inner.height <= 1 {
+                break;
+            }
+            let label = if index == 0 {
+                format!("{} {status} · Ctrl+K restore · ", queue.len())
+            } else {
+                "  2 · ".to_owned()
+            };
+            let width = usize::from(inner.width);
+            let preview = draft
+                .chars()
+                .take(width)
+                .map(|ch| if ch.is_control() { ' ' } else { ch })
+                .collect::<String>();
+            let line = Line::from(vec![
+                Span::styled(label, Style::new().fg(theme.accent_soft)),
+                Span::styled(truncate_display(&preview, width), theme.muted_style()),
+            ]);
+            frame.render_widget(
+                Paragraph::new(line),
+                Rect::new(inner.x, inner.y, inner.width, 1),
+            );
+            inner.height -= 1;
+            inner.y += 1;
+        }
+    }
+    if state.has_files() && inner.height > 1 {
+        let files: Vec<_> = state.file_labels().collect();
+        let width = usize::from(inner.width);
+        let columns = file_columns(width).min(files.len()).max(1);
+        let cell_width = width / columns;
+        for (row, items) in files.chunks(columns).enumerate() {
+            if inner.height <= 1 {
+                break;
+            }
+            let mut line = String::new();
+            for (column, (_, name)) in items.iter().enumerate() {
+                let index = row * columns + column + 1;
+                let item =
+                    truncate_display(&format!("{index} {name}"), cell_width.saturating_sub(1));
+                let padding = cell_width.saturating_sub(Span::raw(&item).width());
+                line.push_str(&item);
+                line.push_str(&" ".repeat(padding));
+            }
+            let area = Rect::new(inner.x, inner.y, inner.width, 1);
+            frame.render_widget(
+                Paragraph::new(Span::styled(line, Style::new().fg(theme.accent_soft))),
+                area,
+            );
+            inner.height -= 1;
+            inner.y += 1;
+        }
     }
     let inner_width = usize::from(inner.width);
     let inner_height = usize::from(inner.height);
@@ -798,12 +878,16 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Them
     };
     let mut lines: Vec<Line<'static>> = Vec::new();
     if empty {
-        let placeholder = if state.busy {
+        let placeholder = if state.worker_parent.is_some() {
+            "Use Ctrl+L to open the parent chat".to_owned()
+        } else if state.busy {
             if state.cancelling {
                 "cancelling — waiting for the runner to stop…".to_owned()
             } else {
                 "running — Esc cancels the turn".to_owned()
             }
+        } else if state.has_files() {
+            "Add a prompt or press Enter to send the staged files".to_owned()
         } else {
             "Ask opencode-rs to build, explain or plan…   / commands · @ files".to_owned()
         };
@@ -902,11 +986,44 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
             add_key_hint(&mut spans, "Enter", "switch", theme);
             add_key_hint(&mut spans, "Esc", "cancel", theme);
         }
-        Overlay::Sessions { .. } => {
-            add_key_hint(&mut spans, "↑ ↓", "choose session", theme);
-            add_key_hint(&mut spans, "Enter", "load", theme);
-            add_key_hint(&mut spans, "Esc", "cancel", theme);
-        }
+        Overlay::Sessions {
+            sessions, action, ..
+        } => match action {
+            SessionAction::Rename { .. } => {
+                add_key_hint(&mut spans, "Enter", "save", theme);
+                add_key_hint(&mut spans, "Esc", "cancel", theme);
+                add_key_hint(&mut spans, "← → Home End", "move cursor", theme);
+                add_key_hint(&mut spans, "Backspace", "delete char", theme);
+            }
+            SessionAction::ConfirmDelete { .. } => {
+                add_key_hint(&mut spans, "y / Enter", "confirm", theme);
+                add_key_hint(&mut spans, "Esc", "cancel", theme);
+            }
+            SessionAction::Browse if sessions.is_empty() => {
+                add_key_hint(&mut spans, "Ctrl+N", "new session", theme);
+                add_key_hint(&mut spans, "Esc", "close", theme);
+            }
+            SessionAction::Browse => {
+                add_key_hint(&mut spans, "Enter", "open", theme);
+                add_key_hint(&mut spans, "F2", "rename", theme);
+                if let Some(row) = state
+                    .selected_session_record()
+                    .filter(|row| row.parent_id.is_none())
+                {
+                    let action = if state.session_is_archived(row.id) {
+                        "restore"
+                    } else {
+                        "archive"
+                    };
+                    add_key_hint(&mut spans, "F3", action, theme);
+                }
+                add_key_hint(&mut spans, "Del", "delete", theme);
+                add_key_hint(&mut spans, "F5", "refresh", theme);
+                add_key_hint(&mut spans, "Esc", "close", theme);
+                add_key_hint(&mut spans, "type", "filter", theme);
+                add_key_hint(&mut spans, "↑↓", "move", theme);
+            }
+        },
         Overlay::Agent { .. } => {
             add_key_hint(&mut spans, "↑ ↓", "choose agent", theme);
             add_key_hint(&mut spans, "Enter", "switch", theme);
@@ -916,8 +1033,22 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
             add_key_hint(&mut spans, "Esc", "close help", theme);
         }
         Overlay::None => {
-            if state.busy {
+            if state.worker_parent.is_some() {
+                add_key_hint(&mut spans, "Ctrl+L", "sessions", theme);
+                add_key_hint(&mut spans, "Ctrl+N", "new chat", theme);
+                add_key_hint(&mut spans, "PgUp / PgDn", "scroll", theme);
+                add_key_hint(&mut spans, "Esc ×2", "quit", theme);
+            } else if state.busy {
                 add_key_hint(&mut spans, "Esc / Ctrl+C", "cancel turn", theme);
+                if !state.cancelling && !state.has_files() {
+                    add_key_hint(&mut spans, "Ctrl+S", "steer", theme);
+                    if state
+                        .session_id
+                        .is_some_and(|session| state.followups.running(session))
+                    {
+                        add_key_hint(&mut spans, "Ctrl+Q / F8", "queue", theme);
+                    }
+                }
                 add_key_hint(&mut spans, "PgUp / PgDn", "scroll", theme);
                 add_key_hint(&mut spans, "Ctrl+L", "sessions", theme);
                 add_key_hint(&mut spans, "Ctrl+N", "new session", theme);
@@ -937,7 +1068,7 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
                 add_key_hint(&mut spans, "Ctrl+N", "new", theme);
                 add_key_hint(&mut spans, "Ctrl+L", "sessions", theme);
                 add_key_hint(&mut spans, "Ctrl+U", "undo", theme);
-                if state.composer.is_empty() {
+                if state.composer.is_empty() && !state.has_files() && state.tool_count() > 0 {
                     add_key_hint(&mut spans, "t", "latest card", theme);
                 } else {
                     add_key_hint(&mut spans, "↑ ↓", "history", theme);
@@ -1056,7 +1187,7 @@ fn render_slash_popup(
         area,
         composer_area,
     } = chrome;
-    let visible_rows = matches.len().clamp(1, MAX_COMPLETION_ITEMS);
+    let visible_rows = matches.len().clamp(1, BuiltinCommand::ALL.len() + 1);
     let width = area.width.saturating_sub(4).min(82);
     let desired_height = u16::try_from(visible_rows + 2).unwrap_or(u16::MAX);
     let Some(rect) = popup_rect(area, composer_area, width, desired_height) else {
@@ -1299,15 +1430,19 @@ fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
 fn render_modal_overlays(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     match &state.overlay {
         Overlay::Model { selected } => render_model_picker(frame, area, state, *selected, theme),
-        Overlay::Sessions { sessions, selected } => {
-            render_session_picker(frame, area, state, sessions, *selected, theme)
-        }
+        Overlay::Sessions { .. } => render_session_picker(frame, area, state, theme),
         Overlay::Agent { selected } => render_agent_picker(frame, area, state, *selected, theme),
         Overlay::Help => render_help(frame, area, state, theme),
         _ => {}
     }
     if let Some(modal) = &state.pending_permission {
-        render_permission_modal(frame, area, modal, theme);
+        render_permission_modal(
+            frame,
+            area,
+            modal,
+            state.session_id != Some(modal.request.session_id),
+            theme,
+        );
     }
     // T111: masked write-only secret prompt. Drawn above the permission modal;
     // if a question form is somehow pending too, the question form draws last
@@ -1428,103 +1563,468 @@ fn render_model_picker(
     frame.render_widget(Paragraph::new(Text::from(lines)), inner);
 }
 
-fn render_session_picker(
-    frame: &mut Frame,
-    area: Rect,
-    state: &AppState,
-    sessions: &[opencode_storage::repository::SessionRecord],
-    selected: usize,
+// ---------------------------------------------------------------------------
+// T117: /sessions manager (filter · rename · delete · refresh)
+// ---------------------------------------------------------------------------
+
+/// Everything the `/sessions` manager needs to lay out one frame. Bundled in
+/// a small view struct so the filter/prefix/row builders stay readable and
+/// testable without a frame.
+struct SessionPickerView<'a> {
+    state: &'a AppState,
+    sessions: &'a [opencode_storage::repository::SessionRecord],
+    query: &'a str,
+    action: &'a SessionAction,
+    error: Option<&'a str>,
+    matches: &'a [usize],
+    inner_width: usize,
+    now_ms: i64,
+    theme: &'a Theme,
+}
+
+impl SessionPickerView<'_> {
+    /// `filter  <query or placeholder>▏  <shown> of <total>` row. The count is
+    /// right-aligned and degrades to `shown/total`, then disappears, so the
+    /// field stays usable on 24-column terminals.
+    fn filter_line(&self) -> Line<'static> {
+        let theme = self.theme;
+        let total = self.sessions.len();
+        let shown = self.matches.len();
+        let label = "filter  ";
+        let count_full = format!("{shown} of {total}");
+        let count_compact = format!("{shown}/{total}");
+        let count = if label.len() + count_full.len() + 2 + 8 <= self.inner_width {
+            count_full
+        } else if label.len() + count_compact.len() + 2 + 4 <= self.inner_width {
+            count_compact
+        } else {
+            String::new()
+        };
+        let count_width = count.len();
+        let field_width = self
+            .inner_width
+            .saturating_sub(label.len() + if count_width == 0 { 0 } else { count_width + 2 })
+            .max(1);
+        let editing = matches!(self.action, SessionAction::Browse);
+        let text_width = field_width.saturating_sub(usize::from(editing)).max(1);
+        let mut spans = vec![Span::styled(label, Style::new().fg(theme.muted))];
+        if self.query.is_empty() {
+            spans.push(Span::styled(
+                truncate_display("Type to filter…", text_width),
+                Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
+            ));
+        } else {
+            spans.push(Span::styled(
+                tail_display(self.query, text_width),
+                Style::new().fg(theme.text).add_modifier(Modifier::BOLD),
+            ));
+        }
+        if editing {
+            spans.push(Span::styled(
+                "▏",
+                Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+            ));
+        }
+        if !count.is_empty() {
+            let used: usize = spans.iter().map(Span::width).sum();
+            let padding = self.inner_width.saturating_sub(used + count_width);
+            if padding > 0 {
+                spans.push(Span::raw(" ".repeat(padding)));
+            }
+            spans.push(Span::styled(count, Style::new().fg(theme.muted)));
+        }
+        Line::from(spans)
+    }
+
+    /// Inline rename editor row: `rename  <draft with cursor>`.
+    fn rename_line(&self, editor: &SessionTitleEditor) -> Line<'static> {
+        let label = "rename  ";
+        let field_width = self.inner_width.saturating_sub(label.len()).max(1);
+        let mut spans = vec![Span::styled(label, Style::new().fg(self.theme.muted))];
+        spans.extend(editor_spans(editor, field_width, self.theme));
+        Line::from(spans)
+    }
+
+    /// Wrapped inline error (validation or persistence) with a two-cell
+    /// indent; wrapped so the full message stays readable on narrow terminals.
+    fn error_block(&self, message: &str) -> Vec<Line<'static>> {
+        render_text_block(
+            message,
+            self.inner_width,
+            Style::new()
+                .fg(self.theme.error)
+                .add_modifier(Modifier::BOLD),
+            &[Span::raw("  ")],
+        )
+    }
+
+    /// One session row: `marker [MODE] title · model · id8 · age · current`.
+    /// Title is truncated so the richest meta suffix that shares the row with a
+    /// readable title fits `inner_width`; narrower terminals shed the age/id
+    /// first and then the model.
+    fn row_line(
+        &self,
+        session: &opencode_storage::repository::SessionRecord,
+        is_selected: bool,
+    ) -> Line<'static> {
+        let theme = self.theme;
+        let is_current = self.state.session_id == Some(session.id);
+        let marker = match (is_selected, is_current) {
+            (true, true) => "▸● ",
+            (true, false) => "▸ ",
+            (false, true) => "● ",
+            (false, false) => "  ",
+        };
+        let marker_color = if is_current {
+            theme.success
+        } else {
+            theme.accent
+        };
+        let mode_color = match session.mode {
+            AgentMode::Build => theme.accent,
+            AgentMode::Plan => theme.secondary,
+            AgentMode::Explore => theme.explore,
+        };
+        let archived = self.state.session_is_archived(session.id);
+        let badge = match (archived, self.inner_width) {
+            (true, ..36) => "[archived] ".to_owned(),
+            (true, _) => format!("[{}] [archived] ", session.mode.as_str().to_uppercase()),
+            _ => format!("[{}] ", session.mode.as_str().to_uppercase()),
+        };
+        let prefix_width = Span::raw(format!("{marker}{badge}")).width();
+        let available = self.inner_width.saturating_sub(prefix_width);
+        let display_title: String = session_display_title(&session.title)
+            .chars()
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .collect();
+        let age = format_session_age(session.updated_at, self.now_ms);
+        let id_short: String = session.id.to_string().chars().take(8).collect();
+        let current_tag = if is_current { " · current" } else { "" };
+        let full_meta = format!(" · {} · {id_short} · {age}{current_tag}", session.model_id);
+        let short_meta = format!(" · {}{current_tag}", session.model_id);
+        let title_width = Span::raw(display_title.as_str()).width();
+        let min_title = 12usize;
+        let (title_text, meta) = if title_width + Span::raw(full_meta.as_str()).width() <= available
+        {
+            (display_title, full_meta)
+        } else if title_width + Span::raw(short_meta.as_str()).width() <= available {
+            (display_title, short_meta)
+        } else {
+            let short_width = Span::raw(short_meta.as_str()).width();
+            if available > short_width + min_title {
+                (
+                    truncate_display(&display_title, available - short_width),
+                    short_meta,
+                )
+            } else {
+                (truncate_display(&display_title, available), String::new())
+            }
+        };
+        let mut spans = vec![
+            Span::styled(
+                marker.to_owned(),
+                Style::new().fg(marker_color).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                badge,
+                Style::new().fg(mode_color).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                title_text,
+                Style::new().fg(theme.text).add_modifier(Modifier::BOLD),
+            ),
+        ];
+        if !meta.is_empty() {
+            spans.push(Span::styled(meta, Style::new().fg(theme.muted)));
+        }
+        let mut line = Line::from(spans);
+        if is_selected {
+            let padding = self.inner_width.saturating_sub(line.width());
+            if padding > 0 {
+                line.spans.push(Span::styled(
+                    " ".repeat(padding),
+                    Style::new().bg(theme.selection_bg),
+                ));
+            }
+            line.style = Style::new().bg(theme.selection_bg);
+        }
+        line
+    }
+
+    /// Lines above the session rows (filter, inline rename/delete prompt,
+    /// errors, empty/no-results copy) and the line span that must stay visible
+    /// when the modal is shorter than this block (scroll-to-focus).
+    fn prefix_lines(&self) -> (Vec<Line<'static>>, (usize, usize)) {
+        let theme = self.theme;
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        if self.sessions.is_empty() {
+            if let Some(message) = self.error {
+                return (self.error_block(message), (0, 1));
+            }
+            lines.extend(render_text_block(
+                "No saved sessions yet — press Ctrl+N to create one.",
+                self.inner_width,
+                Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
+                &[],
+            ));
+            let end = lines.len().max(1);
+            return (lines, (0, end));
+        }
+        lines.push(self.filter_line());
+        let mut focus: (usize, usize) = (0, 1);
+        if let Some(error) = self.error {
+            let start = lines.len();
+            lines.extend(self.error_block(error));
+            focus = (start.min(lines.len().saturating_sub(1)), lines.len());
+        }
+        match self.action {
+            SessionAction::Browse => {
+                if self.matches.is_empty() {
+                    let start = lines.len();
+                    let query = truncate_display(self.query.trim(), 48);
+                    let message =
+                        format!("No sessions match “{query}”. Backspace edits the filter.");
+                    lines.extend(render_text_block(
+                        &message,
+                        self.inner_width,
+                        Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
+                        &[],
+                    ));
+                    focus = (start.min(lines.len().saturating_sub(1)), lines.len());
+                }
+            }
+            SessionAction::Rename { editor, error, .. } => {
+                let start = lines.len();
+                lines.push(self.rename_line(editor));
+                if let Some(message) = error {
+                    lines.extend(self.error_block(message));
+                }
+                focus = (start, lines.len());
+            }
+            SessionAction::ConfirmDelete { session_id, error } => {
+                let start = lines.len();
+                let title = self
+                    .sessions
+                    .iter()
+                    .find(|row| row.id == *session_id)
+                    .map(|row| session_display_title(&row.title))
+                    .unwrap_or_default()
+                    .replace(char::is_control, " ");
+                let subtree = session_subtree_ids(self.sessions, *session_id);
+                let children = subtree.len().saturating_sub(1);
+                let active = self
+                    .state
+                    .session_id
+                    .is_some_and(|id| subtree.contains(&id));
+                let warning = Style::new().fg(theme.warning).add_modifier(Modifier::BOLD);
+                let width = self.inner_width;
+                let summary = if children == 0 {
+                    "Permanent deletion".to_owned()
+                } else {
+                    format!(
+                        "Permanent (+{children} child{})",
+                        if children == 1 { "" } else { "ren" }
+                    )
+                };
+                lines.push(Line::styled(
+                    truncate_display(&format!("Delete “{title}”?"), width),
+                    warning,
+                ));
+                lines.push(Line::styled(truncate_display(&summary, width), warning));
+                if let Some(message) = error {
+                    lines.extend(self.error_block(message));
+                } else if active && self.state.busy {
+                    lines.extend(self.error_block("Turn running. Cancel before deleting."));
+                } else {
+                    lines.push(Line::styled(
+                        if width < 31 {
+                            "Enter yes · Esc no"
+                        } else {
+                            "Enter / y confirm · Esc cancel"
+                        },
+                        Style::new().fg(theme.text),
+                    ));
+                }
+                lines.extend(render_text_block(
+                    "Removes local history, snapshots and saved agent choices. Stops session shells. Workspace files stay intact.",
+                    width, Style::new().fg(theme.muted), &[],
+                ));
+                if active && !self.state.busy {
+                    lines.extend(render_text_block(
+                        "Opens the newest remaining workspace session or starts a fresh one.",
+                        width,
+                        Style::new().fg(theme.secondary),
+                        &[],
+                    ));
+                }
+                focus = (start, lines.len());
+            }
+        }
+        let last = lines.len().saturating_sub(1);
+        focus.0 = focus.0.min(last);
+        focus.1 = focus.1.max(focus.0 + 1).min(lines.len());
+        (lines, focus)
+    }
+}
+
+/// Right-truncated display for a query being typed: keeps the newest (end)
+/// characters and prefixes `…` when the text does not fit.
+fn tail_display(text: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    if Span::raw(text).width() <= max {
+        return text.to_owned();
+    }
+    if max == 1 {
+        return "…".to_owned();
+    }
+    let mut used = 1usize;
+    let mut kept: Vec<char> = Vec::new();
+    for ch in text.chars().rev() {
+        let width = markdown::char_display_width(ch);
+        if used + width > max {
+            break;
+        }
+        used += width;
+        kept.push(ch);
+    }
+    kept.reverse();
+    let mut out = String::from("…");
+    out.extend(kept);
+    out
+}
+
+/// Render the inline title editor with a visible `▏` cursor cell. Text before
+/// the cursor keeps its tail (with a leading `…` when long) so typing at the
+/// end of a long title never hides the cursor; text after it is truncated
+/// with a trailing `…` when it does not fit.
+fn editor_spans(
+    editor: &SessionTitleEditor,
+    max_width: usize,
     theme: &Theme,
-) {
-    if area.width < 30 || area.height < 7 {
+) -> Vec<Span<'static>> {
+    let chars = editor.chars();
+    let cursor = editor.cursor().min(chars.len());
+    let cursor_span = Span::styled(
+        "▏",
+        Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+    );
+    let text_style = Style::new().fg(theme.text).add_modifier(Modifier::BOLD);
+    if max_width <= 1 {
+        return vec![cursor_span];
+    }
+    let budget = max_width - 1;
+    let before = tail_display(&chars[..cursor].iter().collect::<String>(), budget);
+    let remaining = budget.saturating_sub(Span::raw(&before).width());
+    let after = truncate_display(&chars[cursor..].iter().collect::<String>(), remaining);
+    vec![
+        Span::styled(before, text_style),
+        cursor_span,
+        Span::styled(after, text_style),
+    ]
+}
+
+fn render_session_picker(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
+    if area.width < 20 || area.height < 5 {
         return;
     }
-    let rows = sessions.len().max(1);
-    let width = area.width.saturating_sub(6).clamp(40, 92).min(area.width);
-    let max_height = area.height.saturating_sub(2).max(4);
-    let desired = u16::try_from(rows + 2).unwrap_or(u16::MAX);
-    let height = desired.min(max_height).max(4);
+    let Overlay::Sessions {
+        sessions,
+        query,
+        selected,
+        action,
+        matches,
+        error,
+        ..
+    } = &state.overlay
+    else {
+        return;
+    };
+    let width = area.width.saturating_sub(2).clamp(24, 92).min(area.width);
+    let inner_width = usize::from(width.saturating_sub(2)).max(1);
+    let now_ms = opencode_core::now_millis();
+    let view = SessionPickerView {
+        state,
+        sessions,
+        query,
+        action,
+        error: error.as_deref(),
+        matches,
+        inner_width,
+        now_ms,
+        theme,
+    };
+    let (mut content, focus) = view.prefix_lines();
+    let max_height = area.height.saturating_sub(2).max(4).min(area.height);
+    let max_inner = usize::from(max_height.saturating_sub(2));
+    // The height is capped by the terminal, so only lay out as many filtered
+    // rows as fit below the prefix; the selected row scrolls into that window.
+    let list_capacity = max_inner.saturating_sub(content.len());
+    let selected = (*selected).min(matches.len().saturating_sub(1));
+    let visible_rows = matches.len().min(list_capacity);
+    if visible_rows > 0 {
+        let window = visible_window(selected, matches.len(), visible_rows);
+        for position in window..(window + visible_rows).min(matches.len()) {
+            if let Some(session) = matches.get(position).and_then(|&index| sessions.get(index)) {
+                content.push(view.row_line(session, position == selected));
+            }
+        }
+    }
+    let content_len = content.len();
+    let focus_start = focus.0.min(content_len.saturating_sub(1));
+    let focus_end = focus.1.max(focus_start + 1).min(content_len);
+    let desired = u16::try_from(content_len + 2).unwrap_or(u16::MAX);
+    let height = desired.min(max_height).max(4.min(area.height));
+    let inner_height = usize::from(height.saturating_sub(2)).max(1);
+    // Scroll-to-focus on short/narrow screens: keep the inline editor, delete
+    // prompt or inline error visible even when wrapped copy fills the modal.
+    let mut offset = focus_end.saturating_sub(inner_height);
+    if focus_start < offset {
+        offset = focus_start;
+    }
+    offset = offset.min(content_len.saturating_sub(inner_height));
+    let more_above = offset > 0;
+    let more_below = offset + inner_height < content_len;
+    let mut title = match action {
+        SessionAction::Rename { .. } => "sessions · rename".to_owned(),
+        SessionAction::ConfirmDelete { .. } => "sessions · delete".to_owned(),
+        SessionAction::Browse => {
+            let total = sessions.len();
+            let shown = matches.len();
+            if query.trim().is_empty() {
+                format!(
+                    "sessions · newest first · {total} session{}",
+                    if total == 1 { "" } else { "s" }
+                )
+            } else {
+                format!(
+                    "sessions · {shown} of {total} match{}",
+                    if shown == 1 { "" } else { "es" }
+                )
+            }
+        }
+    };
+    match (more_above, more_below) {
+        (true, true) => title.push_str(" · ▲▼"),
+        (true, false) => title.push_str(" · ▲"),
+        (false, true) => title.push_str(" · ▼"),
+        (false, false) => {}
+    }
     let rect = centered_rect(area, width, height);
     frame.render_widget(Clear, rect);
-    let block = modal_block("sessions · newest first".to_owned(), theme.accent, theme);
+    let block = modal_block(title, theme.accent, theme);
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
     if inner.height == 0 || inner.width == 0 {
         return;
     }
-    let inner_width = usize::from(inner.width);
-    let inner_height = usize::from(inner.height);
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    if sessions.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "No saved sessions yet — press Ctrl+N to create one",
-            Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
-        )));
-    } else {
-        let window = visible_window(selected, sessions.len(), inner_height);
-        for (index, session) in sessions.iter().enumerate().skip(window).take(inner_height) {
-            let is_selected = index == selected;
-            let is_current = state.session_id == Some(session.id);
-            let marker = if is_selected {
-                "▸ "
-            } else if is_current {
-                "● "
-            } else {
-                "  "
-            };
-            let mode_color = match session.mode {
-                AgentMode::Build => theme.accent,
-                AgentMode::Plan => theme.secondary,
-                AgentMode::Explore => theme.explore,
-            };
-            let title = if session.title.trim().is_empty() {
-                "(untitled session)".to_owned()
-            } else {
-                truncate_display(&session.title, 36)
-            };
-            let id_text: String = session.id.to_string().chars().take(8).collect();
-            let mut spans = vec![
-                Span::styled(
-                    marker,
-                    Style::new()
-                        .fg(if is_current {
-                            theme.success
-                        } else {
-                            theme.accent
-                        })
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!("[{}] ", session.mode.as_str().to_uppercase()),
-                    Style::new().fg(mode_color).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!("{title:<38}"),
-                    Style::new().fg(theme.text).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!(" {} · {id_text}", session.model_id),
-                    Style::new().fg(theme.muted),
-                ),
-            ];
-            if is_current {
-                spans.push(Span::styled("  ● current", Style::new().fg(theme.success)));
-            }
-            let mut line = Line::from(spans);
-            if is_selected {
-                let padding = inner_width.saturating_sub(line.width());
-                if padding > 0 {
-                    line.spans.push(Span::styled(
-                        " ".repeat(padding),
-                        Style::new().bg(theme.selection_bg),
-                    ));
-                }
-                line.style = Style::new().bg(theme.selection_bg);
-            }
-            lines.push(line);
-        }
-    }
-    frame.render_widget(Paragraph::new(Text::from(lines)), inner);
+    let visible: Vec<Line<'static>> = content
+        .into_iter()
+        .skip(offset)
+        .take(usize::from(inner.height))
+        .collect();
+    frame.render_widget(Paragraph::new(Text::from(visible)), inner);
 }
 
 /// T98: `/agent` primary-agent picker. Rows are the default Build agent plus
@@ -1652,7 +2152,7 @@ fn render_help(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     if area.width < 30 || area.height < 8 {
         return;
     }
-    let width = area.width.saturating_sub(6).clamp(44, 104).min(area.width);
+    let width = area.width.saturating_sub(6).clamp(44, 136).min(area.width);
     let inner_width = usize::from(width.saturating_sub(2)).max(1);
     let mut content: Vec<Line<'static>> = Vec::new();
     content.push(Line::from(Span::styled(
@@ -1666,7 +2166,6 @@ fn render_help(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
             Span::styled(*action, Style::new().fg(theme.text)),
         ]));
     }
-    content.push(Line::default());
     content.push(Line::from(Span::styled(
         "Slash commands",
         Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
@@ -1697,10 +2196,6 @@ fn render_help(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         "Secret prompt: type the value (shown as • per character) · Tab/←→ project/global scope · Enter save · Esc skip · Ctrl+C cancel turn",
         Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
     )));
-    content.push(Line::from(Span::styled(
-        "Press Esc to close",
-        Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
-    )));
     let wrapped: Vec<Line<'static>> = content
         .into_iter()
         .flat_map(|line| {
@@ -1712,7 +2207,11 @@ fn render_help(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let height = desired.min(max_height).max(5);
     let rect = centered_rect(area, width, height);
     frame.render_widget(Clear, rect);
-    let block = modal_block("help · keymap & commands".to_owned(), theme.accent, theme);
+    let block = modal_block(
+        "help · keymap & commands · Press Esc to close".to_owned(),
+        theme.accent,
+        theme,
+    );
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
     if inner.height == 0 || inner.width == 0 {
@@ -1725,7 +2224,13 @@ fn render_help(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     frame.render_widget(Paragraph::new(Text::from(visible)), inner);
 }
 
-fn render_permission_modal(frame: &mut Frame, area: Rect, modal: &PermissionModal, theme: &Theme) {
+fn render_permission_modal(
+    frame: &mut Frame,
+    area: Rect,
+    modal: &PermissionModal,
+    delegated: bool,
+    theme: &Theme,
+) {
     if area.width < 26 || area.height < 8 {
         return;
     }
@@ -1737,7 +2242,15 @@ fn render_permission_modal(frame: &mut Frame, area: Rect, modal: &PermissionModa
     let height = desired.min(max_height).max(5);
     let rect = centered_rect(area, width, height);
     frame.render_widget(Clear, rect);
-    let block = modal_block("permission required".to_owned(), theme.warning, theme);
+    let title = if delegated {
+        format!(
+            "subagent permission · {}",
+            &modal.request.session_id.to_string()[..8]
+        )
+    } else {
+        "permission required".to_owned()
+    };
+    let block = modal_block(title, theme.warning, theme);
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
     if inner.height == 0 || inner.width == 0 {

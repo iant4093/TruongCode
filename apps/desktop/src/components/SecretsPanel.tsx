@@ -859,7 +859,9 @@ export function SecretsPanel({
             covers bash and background shells only (MCP servers and other child processes do not
             receive these values). The <code>websearch</code> tool also reads optional{' '}
             <code>TAVILY_API_KEY</code> / <code>EXA_API_KEY</code> secrets from this store; keyless
-            web search works without them. Redaction is best-effort and exact-match based.
+            web search works without them. Choose the default provider and run a Test search in
+            Settings → Preferences → Web search; keys are optional and only raise limits.
+            Redaction is best-effort and exact-match based.
           </p>
         </>
       )}

@@ -123,6 +123,19 @@ pub enum MessagePart {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
     },
+    /// T115: user-supplied PDF document attachment (base64-encoded bytes +
+    /// MIME type). Only valid on user messages; `media_type` is always
+    /// `application/pdf`, `data` is raw standard padded base64 (no `data:`
+    /// URL prefix) and `name` is a display filename hint, never a path.
+    /// Additive and backward compatible: older payloads never contain this
+    /// tag and are unaffected, and no SQLite migration is needed because
+    /// parts are stored as JSON.
+    Document {
+        media_type: String,
+        data: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
     /// Summary replacing everything up to `compacted_up_to_message_id`.
     Compaction {
         summary: String,
@@ -154,6 +167,7 @@ impl MessagePart {
             MessagePart::ToolCall { .. } => "tool_call",
             MessagePart::ToolResult { .. } => "tool_result",
             MessagePart::Image { .. } => "image",
+            MessagePart::Document { .. } => "document",
             MessagePart::Compaction { .. } => "compaction",
             MessagePart::StepMeta { .. } => "step_meta",
         }
@@ -224,6 +238,19 @@ impl MessagePart {
         name: Option<String>,
     ) -> Self {
         MessagePart::Image {
+            media_type: media_type.into(),
+            data: data.into(),
+            name,
+        }
+    }
+
+    /// T115: build a PDF document attachment part.
+    pub fn document(
+        media_type: impl Into<String>,
+        data: impl Into<String>,
+        name: Option<String>,
+    ) -> Self {
+        MessagePart::Document {
             media_type: media_type.into(),
             data: data.into(),
             name,

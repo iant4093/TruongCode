@@ -68,6 +68,9 @@ function overview(mcp_servers: McpServerSetting[]): SettingsOverview {
     custom_command_notices: [],
     custom_skill_rows: [],
     custom_skill_notices: [],
+    websearch_provider: 'auto',
+    tavily_key_set: false,
+    exa_key_set: false,
     permissions: [],
     mcp_servers,
   };

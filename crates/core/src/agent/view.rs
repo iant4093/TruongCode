@@ -8,8 +8,7 @@
 //! * without a [`MessagePart::Compaction`] part the view is the full history;
 //! * with one, the view is the message carrying the **latest** compaction
 //!   part, followed by every history message stored after the
-//!   `compacted_up_to_message_id` cutoff (excluding the compaction message
-//!   itself), in original order.
+//!   `compacted_up_to_message_id` cutoff, excluding summary rows, in original order.
 //!
 //! A summary whose cutoff id is no longer present in the history (for example a
 //! store that pruned old rows) is ignored and the full history is returned
@@ -56,11 +55,89 @@ pub(crate) fn provider_visible_messages(history: &[Message]) -> Vec<Message> {
     let mut view = Vec::with_capacity(history.len().saturating_sub(cutoff_index));
     view.push(history[compaction_index].clone());
     for (index, message) in history.iter().enumerate() {
-        if index > cutoff_index && index != compaction_index {
+        // A prior summary was appended *after* a retained exchange. A
+        // later cutoff may therefore precede that superseded summary.
+        if index > cutoff_index
+            && index != compaction_index
+            && !matches!(message.parts.as_slice(), [MessagePart::Compaction { .. }])
+        {
             view.push(message.clone());
         }
     }
     view
+}
+
+/// A process can die between persisting an assistant tool batch and its
+/// results. Repair this only in the outbound view. The operation may already
+/// have happened, so never infer success or resubmit it. Match within the
+/// immediately following result block, since providers may reuse call IDs.
+pub(super) fn pair_interrupted_calls(mut messages: Vec<Message>) -> Vec<Message> {
+    use crate::Role;
+    use std::collections::HashSet;
+    let mut repairs = Vec::new();
+    for (index, assistant) in messages.iter().enumerate() {
+        if assistant.role != Role::Assistant
+            || !assistant
+                .parts
+                .iter()
+                .any(|p| matches!(p, MessagePart::ToolCall { .. }))
+        {
+            continue;
+        }
+        let mut known = HashSet::new();
+        let mut end = index + 1;
+        for next in &messages[end..] {
+            if next.role != Role::Tool
+                && !(next.role == Role::User
+                    && next
+                        .parts
+                        .iter()
+                        .any(|p| matches!(p, MessagePart::ToolResult { .. })))
+            {
+                break;
+            }
+            end += 1;
+            for part in &next.parts {
+                if let MessagePart::ToolResult { call_id, .. } = part {
+                    known.insert(call_id.as_str());
+                }
+            }
+        }
+        let mut missing = Vec::new();
+        for part in &assistant.parts {
+            if let MessagePart::ToolCall { call_id, name, .. } = part {
+                if known.insert(call_id.as_str()) {
+                    missing.push(MessagePart::tool_result(call_id,name,
+                        "Execution status unknown after an interrupted turn. Verify the current state before considering a retry. Do not repeat a side effect blindly.",true,false));
+                }
+            }
+        }
+        if !missing.is_empty() {
+            repairs.push((
+                end,
+                Message::new(
+                    assistant.session_id,
+                    Role::Tool,
+                    missing,
+                    assistant.created_at,
+                ),
+            ));
+        }
+    }
+    if repairs.is_empty() {
+        return messages;
+    }
+    // Merge linearly even for a long imported history with many gaps.
+    let mut repaired = Vec::with_capacity(messages.len() + repairs.len());
+    let mut rows = messages.drain(..);
+    let mut consumed = 0;
+    for (end, synthetic) in repairs {
+        repaired.extend(rows.by_ref().take(end - consumed));
+        repaired.push(synthetic);
+        consumed = end;
+    }
+    repaired.extend(rows);
+    repaired
 }
 
 /// Whether `history` contains anything a new compaction would summarize.
@@ -78,25 +155,23 @@ pub(crate) fn has_uncompacted_messages(history: &[Message]) -> bool {
             else {
                 return true;
             };
-            history
-                .iter()
-                .enumerate()
-                .any(|(index, _message)| index > cutoff_index && index != compaction_index)
+            history.iter().enumerate().any(|(index, message)| {
+                index > cutoff_index
+                    && index != compaction_index
+                    && !matches!(message.parts.as_slice(), [MessagePart::Compaction { .. }])
+            })
         }
     }
 }
 
-/// Usage reported by the newest [`MessagePart::StepMeta`] still present in
-/// `messages`, if any.
-///
-/// Auto-compaction estimates context usage from the latest step report:
-/// `input + cache_read + cache_write + output` tokens against
-/// `ModelSpec::context_window`. Scanning the provider-visible history means a
-/// step that reported no usage falls back to the newest report the provider
-/// can still see, and a summary that replaced old metadata never re-triggers
-/// compaction by itself.
+/// Scan persisted order. Retained messages still have their original usage
+/// figures, which describe the larger context before the summary was made.
+/// Stop at the summary so they cannot trigger another compaction.
 pub(crate) fn latest_step_usage(messages: &[Message]) -> Option<TokenUsage> {
     for message in messages.iter().rev() {
+        if matches!(message.parts.as_slice(), [MessagePart::Compaction { .. }]) {
+            return None;
+        }
         for part in message.parts.iter().rev() {
             if let MessagePart::StepMeta {
                 input_tokens,

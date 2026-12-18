@@ -66,7 +66,7 @@ use uuid::Uuid;
 
 use opencode_core::agent::{
     AgentError, AgentRunner, AgentRunnerConfig, CustomSubagentConfig, CustomSubagentTools,
-    MessageStore, SubagentConfig, TurnOutcome, DEFAULT_EXPLORE_SYSTEM_PROMPT,
+    MessageStore, SubagentConfig, TurnOutcome, WorkerSnapshots, DEFAULT_EXPLORE_SYSTEM_PROMPT,
     DEFAULT_GENERAL_SYSTEM_PROMPT,
 };
 use opencode_core::event::{AgentEvent, EventBus, TurnStopReason};
@@ -85,8 +85,8 @@ use opencode_core::provider::{Provider, ReasoningEffort};
 use opencode_core::snapshot::{SnapshotError, SnapshotManager, SnapshotRecord};
 use opencode_core::tool::Tool;
 use opencode_integrations::config::{
-    ConfigError, ConfigLoader, ConfigPaths, ConfigScope, CustomAgentDefinition,
-    CustomAgentToolPolicy, LoadedConfig,
+    read_websearch_provider_from_path, ConfigError, ConfigLoader, ConfigPaths, ConfigScope,
+    CustomAgentDefinition, CustomAgentToolPolicy, LoadedConfig, WebsearchProviderSetting,
 };
 use opencode_integrations::lsp::{LspConfig, LspManager};
 use opencode_integrations::mcp::{
@@ -111,11 +111,24 @@ use opencode_tools::file_tracker::InMemoryFileTracker;
 use opencode_tools::glob::GlobTool;
 use opencode_tools::grep::GrepTool;
 use opencode_tools::list::ListTool;
-use opencode_tools::read::ReadTool;
+mod cd;
+mod child_models;
+mod history;
+mod outputs;
+mod workspace_read;
 use opencode_tools::todowrite::TodoWriteTool;
 use opencode_tools::webfetch::WebfetchTool;
 use opencode_tools::websearch::WebsearchTool;
 use opencode_tools::write::WriteTool;
+
+// T116: re-exported for the desktop host's Settings "Test search" / key-status
+// wiring, so the desktop crate does not need a direct `opencode-tools`
+// dependency (it only had one in dev-dependencies).
+pub use opencode_tools::websearch::{
+    WebsearchPreference, WebsearchTestHit, WebsearchTestResult,
+    EXA_API_KEY_ENV as WEBSEARCH_EXA_API_KEY_ENV,
+    TAVILY_API_KEY_ENV as WEBSEARCH_TAVILY_API_KEY_ENV,
+};
 
 use crate::model_prompt::optimize_system_prompt;
 use crate::questions::{QuestionBroker, QuestionTool, QUESTION_TOOL_NAME};
@@ -542,15 +555,24 @@ impl Runtime {
     /// * [`RuntimeError::Storage`] / [`RuntimeError::Snapshot`] — the SQLite
     ///   database or hidden snapshot directory cannot be opened;
     /// * [`RuntimeError::Permission`] — a configured permission glob is invalid.
-    pub async fn build(options: RuntimeOptions) -> Result<Self, RuntimeError> {
-        let workspace_root = canonicalize_workspace(&options.workspace_root)?;
-        let workspace_key = opencode_core::normalize_path(&workspace_root);
-        let paths = match options.paths {
+    pub async fn build(mut options: RuntimeOptions) -> Result<Self, RuntimeError> {
+        options.workspace_root = canonicalize_workspace(&options.workspace_root)?;
+        let paths = match options.paths.take() {
             Some(paths) => paths,
-            None => config_paths(&workspace_root)?,
+            None => config_paths(&options.workspace_root)?,
         };
         let loaded = ConfigLoader::new(paths).load()?;
+        Self::build_loaded(options, loaded).await
+    }
 
+    /// Wire a canonical workspace with the same catalog snapshot used to
+    /// resolve the explicit CLI model, even if the catalog changes on disk.
+    pub(crate) async fn build_loaded(
+        options: RuntimeOptions,
+        loaded: LoadedConfig,
+    ) -> Result<Self, RuntimeError> {
+        let workspace_root = options.workspace_root;
+        let workspace_key = opencode_core::normalize_path(&workspace_root);
         // --- model + provider for the selected mode / --model override -------
         let (provider_spec, model) = match options.model.as_deref() {
             Some(model_id) => {
@@ -773,7 +795,11 @@ impl Runtime {
 
         // --- built-in tools + MCP tools ---------------------------------------
         let mut tools: Vec<Arc<dyn Tool>> = vec![
-            Arc::new(ReadTool::new()),
+            Arc::new(workspace_read::WorkspaceRead::new(
+                repository.clone(),
+                env_secret_provider.clone(),
+            )),
+            cd::tool(repository.clone()),
             Arc::new(WriteTool::new()),
             Arc::new(EditTool::new()),
             Arc::new(ApplyPatchTool::new()),
@@ -796,7 +822,26 @@ impl Runtime {
             // TUI, desktop (`build_runtime` → `Runtime::build`) and subagents
             // all share the same definition and permissions; Plan/Explore keep
             // it because it is read-only.
-            Arc::new(WebsearchTool::new().with_env_secrets(Arc::clone(&env_secret_provider))),
+            //
+            // T116: the default provider preference (`[websearch] provider` in
+            // the global config) is read live on every call through this
+            // resolver, so a Settings change applies to the next search (and
+            // TUI/CLI honor the same file) without rebuilding the runtime. An
+            // explicit tool `provider` argument still overrides it.
+            Arc::new(
+                WebsearchTool::new()
+                    .with_env_secrets(Arc::clone(&env_secret_provider))
+                    .with_preference_resolver({
+                        let websearch_config = loaded.paths.global_config.clone();
+                        Arc::new(move || {
+                            match read_websearch_provider_from_path(&websearch_config) {
+                                WebsearchProviderSetting::Auto => WebsearchPreference::Auto,
+                                WebsearchProviderSetting::Tavily => WebsearchPreference::Tavily,
+                                WebsearchProviderSetting::Exa => WebsearchPreference::Exa,
+                            }
+                        })
+                    }),
+            ),
             Arc::new(TodoWriteTool::new()),
         ];
         // `skill` is registered only when skills exist, so a workspace with no
@@ -972,7 +1017,12 @@ impl Runtime {
             Some(provider) => tools
                 .into_iter()
                 .map(|tool| {
-                    Arc::new(RedactingTool::new(tool, Arc::clone(provider))) as Arc<dyn Tool>
+                    let repo = self.repository.clone();
+                    let redacted = RedactingTool::new(tool, Arc::clone(provider))
+                        .with_output_handler(Arc::new(move |ctx, output| {
+                            outputs::cache(&repo, ctx, output)
+                        }));
+                    Arc::new(redacted) as Arc<dyn Tool>
                 })
                 .collect(),
             None => tools,
@@ -999,8 +1049,17 @@ impl Runtime {
     /// Subscribe to [`Runtime::events`] before calling so the event is not
     /// missed.
     pub fn create_session(&self) -> Result<SessionRecord, RuntimeError> {
-        let new_session =
-            NewSession::new(self.workspace_key.clone(), self.model.id.clone()).with_mode(self.mode);
+        self.create_session_with_title("")
+    }
+
+    /// Persist the requested title before publishing the first session event.
+    pub(crate) fn create_session_with_title(
+        &self,
+        title: &str,
+    ) -> Result<SessionRecord, RuntimeError> {
+        let new_session = NewSession::new(self.workspace_key.clone(), self.model.id.clone())
+            .with_mode(self.mode)
+            .with_title(title);
         let session = self.repository.create_session(&new_session)?;
         self.announce_session(&session);
         Ok(session)
@@ -1255,7 +1314,8 @@ impl Runtime {
             }
         };
         let snapshots: Arc<dyn SnapshotManager> = Arc::new(self.snapshot_manager.clone());
-        let file_tracker: Arc<dyn FileTracker> = self.file_tracker.clone();
+        let file_tracker: Arc<dyn FileTracker> =
+            Arc::new(self.file_tracker.for_session(session.id));
         let lsp_client: Arc<dyn LspClient> = self.lsp.clone();
         // T65: resolve the main-turn overrides for a custom primary agent. Build
         // keeps the runtime's selected provider/model/prompt/tools untouched.
@@ -1379,7 +1439,17 @@ impl Runtime {
         if let Some((provider, model)) = &self.title_generation {
             config = config.with_title_model(Arc::clone(provider), model.clone());
         }
-        AgentRunner::new(config)
+        let cwd_repository = self.repository.clone();
+        let models = child_models::CatalogModels::new(self, &config, mcp_section);
+        AgentRunner::new_with_child_options(
+            config,
+            Arc::new(self.repository.clone()),
+            Arc::new(models),
+            || Arc::new(InMemoryFileTracker::new()),
+        )
+        .with_working_directory(Arc::new(move |id, root, launch| {
+            cd::current(&cwd_repository, id, root, launch)
+        }))
     }
 
     /// T65: compose the system prompt for a custom **primary** main-chat turn.
@@ -1548,6 +1618,45 @@ impl Runtime {
             None => None,
         };
         self.command_subtask_runner_inner(session, agent, runtime_override)
+    }
+
+    /// Validate a resolved slash-command worker before either host creates
+    /// a child. Check both the live mode and the persisted parent, which may
+    /// have changed while the runtime was being built.
+    pub fn check_command_subtask(
+        &self,
+        parent: Uuid,
+        live_mode: AgentMode,
+        target: (String, AgentMode),
+    ) -> Result<(String, AgentMode), String> {
+        self.command_subtask_directory(parent, live_mode, target.1)?;
+        Ok(target)
+    }
+
+    fn command_subtask_directory(
+        &self,
+        parent: Uuid,
+        live_mode: AgentMode,
+        worker_mode: AgentMode,
+    ) -> Result<PathBuf, String> {
+        let row = self
+            .repository
+            .get_session(parent)
+            .map_err(|error| format!("Could not load the parent session: {error}"))?
+            .ok_or_else(|| "The parent session no longer exists.".to_owned())?;
+        if row.workspace_path != self.workspace_key || row.parent_id.is_some() {
+            return Err("Command workers need a top-level parent in this workspace.".to_owned());
+        }
+        if !worker_mode.is_read_only() && (live_mode.is_read_only() || row.mode.is_read_only()) {
+            return Err("A read-only parent cannot launch a write-capable subtask. Use explore or switch to Build.".to_owned());
+        }
+        cd::current(
+            &self.repository,
+            parent,
+            &self.workspace_root,
+            &self.workspace_root,
+        )
+        .map_err(|error| error.to_string())
     }
 
     /// Shared body of the T91/T98 subtask runner builders.
@@ -1724,22 +1833,37 @@ impl Runtime {
             .reasoning_effort
             .or(self.loaded.config.reasoning_effort)
             .filter(|effort| model.reasoning_efforts().contains(effort));
+        // Revalidate at construction too. The child has its own directory
+        // sidecar and read tracker. Its initial directory is fixed at launch.
+        let parent = session.parent_id.unwrap_or(session.id);
+        let launch = self.command_subtask_directory(parent, session.mode, mode)?;
         let snapshots: Arc<dyn SnapshotManager> = Arc::new(self.snapshot_manager.clone());
+        let snapshots: Arc<dyn SnapshotManager> = match session.parent_id {
+            // Both hosts use the new child's UUID as the synthetic assistant
+            // message ID when persisting the parent subtask call/result pair.
+            Some(parent) => Arc::new(WorkerSnapshots::new(snapshots, parent, session.id)),
+            None => snapshots,
+        };
         let config = AgentRunnerConfig::new(session.id, provider, model, system_prompt, store)
             .with_tools(tools)
-            .with_workspace(self.workspace_root.clone(), self.workspace_root.clone())
+            .with_workspace(self.workspace_root.clone(), launch)
             .with_mode(mode)
             .with_temperature(temperature)
             .with_reasoning_effort(reasoning_effort)
             .with_max_steps_per_turn(max_steps_per_turn)
             .with_events(self.events.clone())
-            .with_file_tracker(self.file_tracker.clone())
+            .with_file_tracker(Arc::new(InMemoryFileTracker::new()))
             .with_snapshots(snapshots)
             .with_lsp_client(Some(self.lsp.clone()))
             .with_permission_requester(permission_requester)
             .with_tool_output_dir(Some(self.tool_output_dir.clone()))
             .with_compaction_threshold(self.loaded.config.compaction_threshold);
-        Ok(AgentRunner::new(config))
+        let repository = self.repository.clone();
+        Ok(
+            AgentRunner::new(config).with_working_directory(Arc::new(move |id, root, launch| {
+                cd::current(&repository, id, root, launch)
+            })),
+        )
     }
 
     /// T91: effective model id and mode of a `subtask: true` command child for
@@ -1868,16 +1992,29 @@ pub fn canonicalize_workspace(path: &Path) -> Result<PathBuf, RuntimeError> {
     Ok(strip_verbatim_prefix(canonical))
 }
 
-fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+pub(crate) fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {
-        if let Some(text) = path.to_str() {
-            if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-                return PathBuf::from(format!(r"\\{rest}"));
+        use std::path::{Component, Prefix};
+        if let Some(Component::Prefix(prefix)) = path.components().next() {
+            // Work on OsStr components to preserve non-Unicode names. Never
+            // turn a volume GUID or device namespace into a relative path.
+            let mut ordinary = match prefix.kind() {
+                Prefix::VerbatimDisk(letter) => PathBuf::from(format!("{}:\\", char::from(letter))),
+                Prefix::VerbatimUNC(server, share) => {
+                    let mut root = PathBuf::from(r"\\");
+                    root.push(server);
+                    root.push(share);
+                    root
+                }
+                _ => return path,
+            };
+            for component in path.components() {
+                if let Component::Normal(name) = component {
+                    ordinary.push(name);
+                }
             }
-            if let Some(rest) = text.strip_prefix(r"\\?\") {
-                return PathBuf::from(rest);
-            }
+            return ordinary;
         }
     }
     path
@@ -1900,6 +2037,32 @@ pub fn config_paths(workspace_root: &Path) -> Result<ConfigPaths, ConfigError> {
         _ => paths,
     };
     Ok(paths)
+}
+
+/// T116: run the Settings **Test search** probe.
+///
+/// Builds the production [`WebsearchTool`] with the same T107 env-secret
+/// precedence (project over global, then process env), the same fixed
+/// Tavily/Exa endpoints (or documented QA endpoint overrides), timeout and
+/// output bounds as the runtime tool, then runs [`WebsearchTool::test_search`]
+/// with `preference`. No agent permission is checked and no session, message,
+/// snapshot, event or config side effect happens. Used by the desktop
+/// `test_websearch` command; tests can call it directly against loopback
+/// endpoint overrides.
+pub async fn test_websearch(
+    paths: &ConfigPaths,
+    workspace_root: &Path,
+    query: &str,
+    preference: WebsearchPreference,
+) -> Result<WebsearchTestResult, String> {
+    let provider: Arc<dyn EnvSecretProvider> = Arc::new(StoreEnvSecretProvider {
+        store: opencode_integrations::env_secrets::EnvSecretStore::from_paths(paths),
+        workspace_root: workspace_root.to_path_buf(),
+    });
+    WebsearchTool::new()
+        .with_env_secrets(provider)
+        .test_search(query, preference)
+        .await
 }
 
 /// Load the complete configuration bundle for `workspace_root` from the
@@ -1960,7 +2123,7 @@ pub fn exit_code_for(outcome: &TurnOutcome, denied: bool) -> i32 {
     }
 }
 
-/// Install a Ctrl+C (SIGINT) handler that cancels `runner`'s current turn.
+/// Cancel the current turn on Ctrl+C, or Ctrl+Break in a Windows console.
 ///
 /// The `tokio::signal::ctrl_c` future is polled once before spawning the
 /// handler task, which registers the signal listener synchronously. A SIGINT
@@ -1970,13 +2133,28 @@ pub fn exit_code_for(outcome: &TurnOutcome, denied: bool) -> i32 {
 ///
 /// Callers should abort the returned task once the turn has finished.
 pub fn spawn_ctrl_c_canceller(runner: &AgentRunner) -> tokio::task::JoinHandle<()> {
-    let mut signal = Box::pin(tokio::signal::ctrl_c());
+    let mut signal = Box::pin(async {
+        // New Windows process groups may disable Ctrl+C, but still accept
+        // targeted Ctrl+Break events. Keep Ctrl+C if Break is unavailable.
+        #[cfg(windows)]
+        if let Ok(mut ctrl_break) = tokio::signal::windows::ctrl_break() {
+            return tokio::select! {
+                result = tokio::signal::ctrl_c() => result,
+                Some(()) = ctrl_break.recv() => Ok(()),
+            };
+        }
+        tokio::signal::ctrl_c().await
+    });
     let mut context = Context::from_waker(Waker::noop());
-    // Polling once registers the signal listener; `Pending` is the normal result.
-    let _ = signal.as_mut().poll(&mut context);
+    // If registration failed immediately, never poll a completed future twice.
+    let registered = signal.as_mut().poll(&mut context);
     let runner = runner.clone();
     tokio::spawn(async move {
-        match signal.await {
+        let result = match registered {
+            std::task::Poll::Pending => signal.await,
+            std::task::Poll::Ready(result) => result,
+        };
+        match result {
             Ok(()) => runner.cancel(),
             Err(error) => {
                 tracing::warn!(%error, "failed to listen for Ctrl+C; cancellation is unavailable");
@@ -2240,5 +2418,24 @@ fn build_provider(provider: &ProviderSpec, api_key: &str) -> Arc<dyn Provider> {
             base_url: provider.base_url.clone(),
             api_key: api_key.to_owned(),
         })),
+    }
+}
+
+#[cfg(all(test, windows))]
+#[path = "../tests/support/windows_shell.rs"]
+pub(crate) mod windows_shell;
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_canonical_paths_keep_drive_unc_and_volume_roots() {
+    for (input, expected) in [
+        (r"\\?\C:\folder name\work", r"C:\folder name\work"),
+        (r"\\?\C:\", r"C:\"),
+        (r"\\?\UNC\server\share\work", r"\\server\share\work"),
+        (r"\\?\Volume{01234567}\work", r"\\?\Volume{01234567}\work"),
+    ] {
+        let path = strip_verbatim_prefix(PathBuf::from(input));
+        assert!(path.is_absolute(), "{}", path.display());
+        assert_eq!(path, Path::new(expected));
     }
 }

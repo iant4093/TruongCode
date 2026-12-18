@@ -29,6 +29,14 @@
 //!   config) and the global `[worktree]` table is ignored. Worktree creation
 //!   reads the base repository's `opencode.toml` directly (see
 //!   [`super::worktree`]), so a linked worktree cannot override the script;
+//! * `[websearch] provider` (T116) is a **global-only** preference
+//!   (`auto` = Tavily then Exa fallback, `tavily` = Tavily only, `exa` = Exa
+//!   only; missing/invalid values fall back to `auto`). It is read fresh from
+//!   the global config by the `websearch` tool on every call (through
+//!   [`read_websearch_provider`]), so the desktop Settings selector, TUI, CLI
+//!   and `test_websearch` share one preference without a restart. A project
+//!   `opencode.toml` `[websearch]` table is ignored so an untrusted workspace
+//!   cannot redirect search traffic to another provider;
 //! * permission rules are **added**, with project rules being **narrowing-only**:
 //!   all global rules (tagged [`PermissionScope::Global`]) come first, then the
 //!   project rules (tagged [`PermissionScope::Project`]) that are not `Allow`.
@@ -80,7 +88,7 @@ use serde::Deserialize;
 use crate::mcp::{oauth_setting_from_value, McpOAuthSetting, McpServerConfig, McpTransport};
 
 use super::error::ConfigError;
-use super::fs_util::read_optional_text;
+use super::fs_util::{read_optional_text, read_project_text};
 use super::model::{resolve_model, ResolvedModel};
 use super::paths::ConfigPaths;
 use super::worktree::{worktree_config_from_value, WorktreeConfig};
@@ -131,7 +139,8 @@ impl AgentModels {
 /// Defaults when no config files exist: `default_model: None`,
 /// `compaction_threshold: 0.80`, `max_steps_per_turn: 50`,
 /// `reasoning_effort: None` (Default variant), `title_model: None`
-/// (Automatic), no agent overrides, no permission rules and no MCP servers.
+/// (Automatic), no agent overrides, no permission rules, no MCP servers,
+/// `websearch_provider: Auto` and no worktree startup script.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     /// Model id used when a mode has no explicit `[agents.<mode>] model`.
@@ -166,6 +175,13 @@ pub struct Config {
     /// `[worktree]` table is ignored (worktree startup is per project, like
     /// OpenCode). `None` means no startup script (missing, blank or invalid).
     pub worktree: WorktreeConfig,
+    /// T116: global-only default web-search provider preference from
+    /// `[websearch] provider` (`auto` | `tavily` | `exa`). Missing or invalid
+    /// values (and any project `[websearch]` table) fall back to
+    /// [`WebsearchProviderSetting::Auto`]. The `websearch` tool re-reads the
+    /// global config on every call, so the desktop, TUI and CLI all honor the
+    /// same saved choice without a restart.
+    pub websearch_provider: WebsearchProviderSetting,
 }
 
 impl Default for Config {
@@ -180,7 +196,61 @@ impl Default for Config {
             permissions: Vec::new(),
             mcp_servers: BTreeMap::new(),
             worktree: WorktreeConfig::default(),
+            websearch_provider: WebsearchProviderSetting::Auto,
         }
+    }
+}
+
+/// T116: persisted default web-search provider preference.
+///
+/// Stored in the **global** config as `[websearch] provider = "auto" |
+/// "tavily" | "exa"`. `Auto` keeps the original T110 deterministic order
+/// (Tavily first, Exa only when Tavily fails or returns no usable results);
+/// `Tavily` and `Exa` use only that provider with no fallback. Missing,
+/// non-table, non-string or unknown values are tolerated as `Auto` so a
+/// hand-edited config can never break startup or web search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WebsearchProviderSetting {
+    /// Tavily first, then Exa on failure or no usable results (default).
+    #[default]
+    Auto,
+    /// Use Tavily only (no fallback to Exa).
+    Tavily,
+    /// Use Exa only (no fallback to Tavily).
+    Exa,
+}
+
+impl WebsearchProviderSetting {
+    /// Every accepted value in UI order.
+    pub const ALL: [WebsearchProviderSetting; 3] = [
+        WebsearchProviderSetting::Auto,
+        WebsearchProviderSetting::Tavily,
+        WebsearchProviderSetting::Exa,
+    ];
+
+    /// Stable lowercase id used in `config.toml`, IPC and metadata.
+    pub const fn id(self) -> &'static str {
+        match self {
+            WebsearchProviderSetting::Auto => "auto",
+            WebsearchProviderSetting::Tavily => "tavily",
+            WebsearchProviderSetting::Exa => "exa",
+        }
+    }
+
+    /// Parse a provider preference id (case-insensitive, trimmed).
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(WebsearchProviderSetting::Auto),
+            "tavily" => Some(WebsearchProviderSetting::Tavily),
+            "exa" => Some(WebsearchProviderSetting::Exa),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for WebsearchProviderSetting {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.id())
     }
 }
 
@@ -242,8 +312,16 @@ impl Config {
 /// Missing files use defaults; see the [config module documentation](crate::config) for the
 /// merge rules, permission ordering and validation policy.
 pub fn load_config(paths: &ConfigPaths) -> Result<Config, ConfigError> {
-    let global = load_layer(&paths.global_config, PermissionScope::Global)?;
-    let project = load_layer(&paths.project_config, PermissionScope::Project)?;
+    let global = load_layer(
+        &paths.global_config,
+        PermissionScope::Global,
+        read_optional_text(&paths.global_config)?,
+    )?;
+    let project = load_layer(
+        &paths.project_config,
+        PermissionScope::Project,
+        read_project_text(&paths.workspace_root, &paths.project_config)?,
+    )?;
     merge_layers(global, project, &paths.global_config)
 }
 
@@ -264,6 +342,9 @@ struct RawConfig {
     /// Raw value so a non-table `worktree` or non-string `startup` is ignored
     /// tolerantly instead of failing the whole config load.
     worktree: Option<toml::Value>,
+    /// T116: raw `[websearch]` table so a wrong type or unknown provider is
+    /// tolerated as `auto` instead of failing the whole config load.
+    websearch: Option<toml::Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -304,10 +385,15 @@ struct ConfigLayer {
     permissions: Vec<PermissionRule>,
     mcp_servers: BTreeMap<String, RawMcpServer>,
     worktree: WorktreeConfig,
+    websearch_provider: WebsearchProviderSetting,
 }
 
-fn load_layer(path: &Path, scope: PermissionScope) -> Result<ConfigLayer, ConfigError> {
-    let Some(source) = read_optional_text(path)? else {
+fn load_layer(
+    path: &Path,
+    scope: PermissionScope,
+    source: Option<String>,
+) -> Result<ConfigLayer, ConfigError> {
+    let Some(source) = source else {
         return Ok(ConfigLayer {
             default_model: None,
             compaction_threshold: None,
@@ -318,6 +404,7 @@ fn load_layer(path: &Path, scope: PermissionScope) -> Result<ConfigLayer, Config
             permissions: Vec::new(),
             mcp_servers: BTreeMap::new(),
             worktree: WorktreeConfig::default(),
+            websearch_provider: WebsearchProviderSetting::Auto,
         });
     };
     parse_layer(&source, path, scope)
@@ -402,6 +489,19 @@ fn parse_layer(
         WorktreeConfig::default()
     };
 
+    // T116: `[websearch] provider` is a global-only preference (like MCP
+    // servers, an untrusted workspace must not be able to redirect search
+    // traffic). Tolerant: a non-table `websearch` or unknown/malformed
+    // provider value falls back to `auto` instead of failing the load.
+    let websearch_provider = if scope == PermissionScope::Global {
+        raw.websearch
+            .as_ref()
+            .map(websearch_provider_from_value)
+            .unwrap_or_default()
+    } else {
+        WebsearchProviderSetting::Auto
+    };
+
     // MCP servers are global-only trust: project-scoped entries are ignored
     // (and never validated or surfaced) so a workspace cannot spawn or override
     // a process when it is opened. See the module docs.
@@ -441,6 +541,7 @@ fn parse_layer(
         permissions,
         mcp_servers,
         worktree,
+        websearch_provider,
     })
 }
 
@@ -601,6 +702,8 @@ fn merge_layers(
     };
     // T48: project-only; `global.worktree` is always default (see parse_layer).
     let worktree = project.worktree;
+    // T116: global-only; `project.websearch_provider` is always Auto.
+    let websearch_provider = global.websearch_provider;
 
     // Project permission rules are narrowing-only: `Allow` from an untrusted
     // workspace is dropped; project `Ask`/`Deny` remain so a repository can
@@ -631,7 +734,71 @@ fn merge_layers(
         permissions,
         mcp_servers,
         worktree,
+        websearch_provider,
     })
+}
+
+/// T116: tolerant reader for one raw `[websearch]` value. Only a table with a
+/// string `provider` equal to `auto`/`tavily`/`exa` (trimmed, case-insensitive)
+/// is accepted; everything else means [`WebsearchProviderSetting::Auto`].
+fn websearch_provider_from_value(value: &toml::Value) -> WebsearchProviderSetting {
+    value
+        .as_table()
+        .and_then(|table| table.get("provider"))
+        .and_then(toml::Value::as_str)
+        .and_then(WebsearchProviderSetting::parse)
+        .unwrap_or_default()
+}
+
+/// T116: global `[websearch] provider` setting from a parsed config table.
+/// Missing, non-table, non-string and unknown values fall back to `auto`.
+pub fn websearch_provider_setting(table: &toml::Table) -> WebsearchProviderSetting {
+    table
+        .get("websearch")
+        .map(websearch_provider_from_value)
+        .unwrap_or_default()
+}
+
+/// T116: persist the global `[websearch] provider` preference.
+///
+/// Only `[websearch] provider` is touched: other keys in `[websearch]` (and
+/// every other top-level key) are preserved, and a non-table `websearch` value
+/// is replaced by a fresh table. Project config is never written.
+pub fn apply_websearch_provider(table: &mut toml::Table, provider: WebsearchProviderSetting) {
+    let entry = table
+        .entry("websearch".to_owned())
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    if !entry.is_table() {
+        *entry = toml::Value::Table(toml::Table::new());
+    }
+    if let Some(section) = entry.as_table_mut() {
+        section.insert(
+            "provider".to_owned(),
+            toml::Value::String(provider.id().to_owned()),
+        );
+    }
+}
+
+/// T116: read the saved `[websearch] provider` preference from the global
+/// config at `path`, tolerance-first. Missing files, unreadable files, invalid
+/// TOML and invalid values all resolve to [`WebsearchProviderSetting::Auto`];
+/// this is called on every websearch/test-search call so a config edit applies
+/// immediately and a hand-broken config can never break searching.
+pub fn read_websearch_provider_from_path(path: &Path) -> WebsearchProviderSetting {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return WebsearchProviderSetting::Auto;
+    };
+    let Ok(table) = toml::from_str::<toml::Table>(&text) else {
+        return WebsearchProviderSetting::Auto;
+    };
+    websearch_provider_setting(&table)
+}
+
+/// T116: read the saved `[websearch] provider` preference from the global
+/// config of `paths` (the same file the desktop Settings selector writes and
+/// the TUI/CLI load). See [`read_websearch_provider_from_path`].
+pub fn read_websearch_provider(paths: &ConfigPaths) -> WebsearchProviderSetting {
+    read_websearch_provider_from_path(&paths.global_config)
 }
 
 impl RawMcpServer {
@@ -686,6 +853,29 @@ mod worktree_config_tests {
         std::fs::write(&paths.global_config, global).expect("write global config");
         std::fs::write(&paths.project_config, project).expect("write project config");
         load_config(&paths).expect("config loads")
+    }
+
+    #[test]
+    fn websearch_is_global_only_tolerant_and_preserves_sibling_keys() {
+        let global = "[websearch]\nprovider='Exa'\nother=42\n";
+        let project = "[websearch]\nprovider='tavily'\n";
+        assert_eq!(
+            load(global, project).websearch_provider,
+            WebsearchProviderSetting::Exa
+        );
+        for bad in ["", "websearch=42", "[websearch]\nprovider='unknown'"] {
+            assert_eq!(
+                load(bad, project).websearch_provider,
+                WebsearchProviderSetting::Auto
+            );
+        }
+        let mut table = toml::from_str::<toml::Table>(global).unwrap();
+        apply_websearch_provider(&mut table, WebsearchProviderSetting::Tavily);
+        assert_eq!(table["websearch"]["other"].as_integer(), Some(42));
+        assert_eq!(
+            websearch_provider_setting(&table),
+            WebsearchProviderSetting::Tavily
+        );
     }
 
     #[test]

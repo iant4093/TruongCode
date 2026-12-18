@@ -33,7 +33,7 @@ pub(crate) fn build_completion_request(
     tool_definitions: &[ToolDefinition],
     history: &[Message],
 ) -> CompletionRequest {
-    let messages = provider_visible_messages(history);
+    let messages = super::view::pair_interrupted_calls(provider_visible_messages(history));
     let breakpoints = prompt_cache_breakpoints(&config.model, tool_definitions.len(), &messages);
     CompletionRequest {
         model_id: config.model.id.clone(),
@@ -70,9 +70,10 @@ pub(crate) fn effective_temperature(model: &ModelSpec, configured: Option<f32>) 
 ///    exactly one breakpoint at its **last cacheable part index**.
 ///
 /// Cacheable parts are `Text`, `ToolCall`, `ToolResult` and `Compaction`.
-/// `Reasoning` parts are not cache targets, and `StepMeta` telemetry is never a
-/// cache target; a message with no cacheable part (for example a
-/// StepMeta-only message) is skipped and the search continues with older
+/// `Reasoning` parts are not cache targets, `Image`/`Document` attachments are
+/// never cache targets (T34/T115), and `StepMeta` telemetry is never a cache
+/// target; a message with no cacheable part (for example a StepMeta-only or
+/// attachment-only message) is skipped and the search continues with older
 /// messages. Message breakpoints are ordered oldest-to-newest.
 pub(crate) fn prompt_cache_breakpoints(
     model: &ModelSpec,
@@ -123,7 +124,8 @@ pub(crate) fn last_cacheable_part_index(parts: &[MessagePart]) -> Option<usize> 
             | MessagePart::Compaction { .. } => Some(index),
             MessagePart::Reasoning { .. }
             | MessagePart::StepMeta { .. }
-            | MessagePart::Image { .. } => None,
+            | MessagePart::Image { .. }
+            | MessagePart::Document { .. } => None,
         })
 }
 

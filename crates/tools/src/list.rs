@@ -3,14 +3,13 @@
 use std::path::Path;
 
 use async_trait::async_trait;
-use ignore::WalkBuilder;
 use opencode_core::{
     normalize_path, PermissionAction, Tool, ToolContext, ToolDefinition, ToolError, ToolOutput,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::path_guard::guard_workspace_path;
+use crate::search;
 
 /// Maximum number of entries returned by one `list` call.
 const MAX_LIST_ENTRIES: usize = 200;
@@ -32,6 +31,8 @@ impl ListTool {
 struct ListArgs {
     #[serde(default)]
     path: Option<String>,
+    #[serde(flatten)]
+    options: search::Options,
     #[serde(default)]
     depth: Option<u64>,
 }
@@ -50,6 +51,9 @@ impl Tool for ListTool {
             json!({
                 "type": "object",
                 "properties": {
+                    "offset": {"type":"integer","minimum":1,"description":"First result to return (1-based)."},
+                    "limit": {"type":"integer","minimum":1,"description":"Results per page, capped at 200."},
+                    "hidden": {"type":"boolean","description":"Include hidden paths while respecting ignore rules. Defaults to false."},
                     "path": {
                         "type": "string",
                         "description": "Directory to list. Defaults to \".\" (the working directory)."
@@ -74,7 +78,7 @@ impl Tool for ListTool {
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let args: ListArgs = serde_json::from_value(args)
-            .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
+            .map_err(|error| ToolError::InvalidArguments(format!("Invalid arguments: {error}")))?;
 
         let depth_arg = args.depth.unwrap_or(DEFAULT_DEPTH);
         if depth_arg == 0 {
@@ -85,79 +89,55 @@ impl Tool for ListTool {
         let depth = usize::try_from(depth_arg)
             .map_err(|_| ToolError::InvalidInput("depth is too large".to_owned()))?;
 
-        let guarded = guard_workspace_path(ctx, args.path.as_deref().unwrap_or("."))?;
-        let root = guarded.logical;
-        ctx.check_permission(PermissionAction::Read, normalize_path(&root))
-            .await?;
-
-        let root_display = display_path(&root, &ctx.working_dir);
-        let metadata = std::fs::metadata(&root).map_err(|error| match error.kind() {
-            std::io::ErrorKind::NotFound => {
-                ToolError::NotFound(format!("search path does not exist: {root_display}"))
+        let page = args.options.page(MAX_LIST_ENTRIES)?;
+        search::run(ctx, PermissionAction::Read, args.path, move |root, ctx| {
+            let root_display = display_path(&root, &ctx.working_dir);
+            let metadata = std::fs::metadata(&root).map_err(|error| match error.kind() {
+                std::io::ErrorKind::NotFound => {
+                    ToolError::NotFound(format!("search path does not exist: {root_display}"))
+                }
+                _ => ToolError::Io(format!(
+                    "failed to read metadata for {root_display}: {error}"
+                )),
+            })?;
+            if !metadata.is_dir() {
+                return Err(ToolError::InvalidInput(format!(
+                    "list path is not a directory: {root_display}"
+                )));
             }
-            _ => ToolError::Io(format!(
-                "failed to read metadata for {root_display}: {error}"
-            )),
-        })?;
-        if !metadata.is_dir() {
-            return Err(ToolError::InvalidInput(format!(
-                "list path is not a directory: {root_display}"
-            )));
-        }
 
-        let walker = WalkBuilder::new(&root)
-            .max_depth(Some(depth))
-            .hidden(true)
-            .git_ignore(true)
-            .git_global(false)
-            .git_exclude(true)
-            .ignore(true)
-            .parents(true)
-            .require_git(false)
-            .follow_links(false)
-            .build();
+            let walker = args.options.walker(&root).max_depth(Some(depth)).build();
 
-        let mut entries: Vec<(String, bool)> = Vec::new();
-        for entry in walker.flatten() {
-            if entry.depth() == 0 {
-                continue;
+            let mut entries: Vec<(String, bool)> = Vec::new();
+            for entry in walker.flatten() {
+                if ctx.cancel.is_cancelled() {
+                    return Err(ToolError::Cancelled);
+                }
+                if entry.depth() == 0 {
+                    continue;
+                }
+                let is_dir = entry
+                    .file_type()
+                    .is_some_and(|file_type| file_type.is_dir());
+                entries.push((display_path(entry.path(), &ctx.working_dir), is_dir));
             }
-            let is_dir = entry
-                .file_type()
-                .is_some_and(|file_type| file_type.is_dir());
-            entries.push((display_path(entry.path(), &ctx.working_dir), is_dir));
-        }
 
-        // Deterministic order independent of filesystem directory iteration.
-        entries.sort_by(|left, right| left.0.cmp(&right.0));
+            // Deterministic order independent of filesystem directory iteration.
+            entries.sort_by(|left, right| left.0.cmp(&right.0));
 
-        let truncated = entries.len() > MAX_LIST_ENTRIES;
-        entries.truncate(MAX_LIST_ENTRIES);
-        let count = entries.len();
-
-        let content = if entries.is_empty() {
-            "No files or directories found".to_owned()
-        } else {
-            let mut lines: Vec<String> = entries
+            let (rows, more) = page.select(entries);
+            let rows = rows
                 .into_iter()
                 .map(|(path, is_dir)| if is_dir { format!("{path}/") } else { path })
                 .collect();
-            if truncated {
-                lines.push(format!(
-                    "(Results are truncated: showing first {MAX_LIST_ENTRIES} entries. \
-                     Use a smaller depth or a more specific path for fewer results.)"
-                ));
-            }
-            lines.join("\n")
-        };
-
-        Ok(ToolOutput {
-            content,
-            diff: None,
-            metadata: json!({ "count": count, "truncated": truncated, "depth": depth_arg }),
-            truncated,
-            images: Vec::new(),
+            Ok(page.finish(
+                rows,
+                more,
+                "No files or directories found",
+                json!({"depth": depth_arg}),
+            ))
         })
+        .await
     }
 }
 

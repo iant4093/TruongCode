@@ -92,6 +92,80 @@ impl SnapshotManager for NoopSnapshotManager {
     }
 }
 
+// On Windows use the test binary as a child of the real shell. This works
+// without Unix utilities or PowerShell startup latency inside 250ms timeouts.
+// Discard the libtest banner on stdout. The probes use the captured stderr.
+fn shell_probe(unix: &str, case: &str) -> String {
+    if cfg!(windows) {
+        format!(r"set TC_PROBE={case}&&.\probe.exe --exact windows_secret_probe --nocapture >NUL")
+    } else {
+        unix.to_owned()
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_secret_probe() {
+    let Ok(case) = std::env::var("TC_PROBE") else {
+        return;
+    };
+    let read = |key| std::env::var(key).expect("injected probe variable");
+    let length = |label: &str, value: String| eprintln!("{label}={}\n{value}", value.len());
+    let pause = || std::thread::sleep(Duration::from_secs(30));
+    match case.as_str() {
+        "foreground" => length("len", read("T107_FG_TOKEN")),
+        "missing" => {
+            assert!(std::env::var_os("T107_MISSING_TOKEN").is_none());
+            eprintln!("not-set\nordinary-output-42");
+        }
+        "multiple" => {
+            let long = read("T107_LONG_TOKEN");
+            eprintln!("{long}|{}|{long}|unchanged", read("T107_TOKEN"));
+        }
+        "tiny" => {
+            let value = read("T107_TINY_TOKEN");
+            eprintln!("tiny={value} len={}", value.len());
+        }
+        "six" => eprintln!("six={}", read("T107_SIX_TOKEN")),
+        "user" => {
+            length("probe-len", read("T107_SCRUB_PROBE_API_KEY"));
+            length("user-len", read("T107_USER_API_KEY"));
+        }
+        "scrub" => {
+            assert!(std::env::var_os("T107_SCRUB_PROBE_API_KEY").is_none());
+            eprintln!("scrubbed-ok");
+        }
+        "timeout" => {
+            eprintln!("before {} after", read("T107_TIMEOUT_TOKEN"));
+            pause();
+        }
+        "background" => {
+            length("bg-len", read("T107_BG_TOKEN"));
+            eprintln!("tail-ordinary");
+        }
+        "split" => {
+            let secret = read("T107_SPLIT_TOKEN");
+            let (a, b) = secret.split_at(12);
+            eprint!("before {a}");
+            std::thread::sleep(Duration::from_millis(500));
+            eprintln!("{b} after");
+        }
+        "kill" => {
+            eprintln!("kill-prefix {}", read("T107_KILL_TOKEN"));
+            pause();
+        }
+        "bg_timeout" => {
+            eprintln!("timeout-prefix {}", read("T107_BG_TIMEOUT_TOKEN"));
+            pause();
+        }
+        "error" => {
+            eprintln!("prefix {} suffix", read("T107_ERR_TOKEN"));
+            pause();
+        }
+        _ => panic!("unknown probe"),
+    }
+}
+
 struct ShellHarness {
     temp: TempDir,
     session: Uuid,
@@ -100,8 +174,17 @@ struct ShellHarness {
 
 impl ShellHarness {
     fn new() -> Self {
+        let temp = TempDir::new().expect("tempdir");
+        #[cfg(windows)]
+        {
+            let exe = std::env::current_exe().expect("test executable");
+            let dest = temp.path().join("probe.exe");
+            if std::fs::hard_link(&exe, &dest).is_err() {
+                std::fs::copy(exe, dest).expect("copy probe across volumes");
+            }
+        }
         Self {
-            temp: TempDir::new().expect("tempdir"),
+            temp,
             session: Uuid::new_v4(),
             cancel: CancellationToken::new(),
         }
@@ -219,7 +302,7 @@ async fn foreground_injects_the_secret_and_redacts_printenv_output() {
     let result = tool
         .execute(
             json!({
-                "command": "printf 'len=%s\\n' \"${#T107_FG_TOKEN}\"; printenv T107_FG_TOKEN"
+                "command": shell_probe("printf 'len=%s\\n' \"${#T107_FG_TOKEN}\"; printenv T107_FG_TOKEN", "foreground")
             }),
             &harness.ctx(),
         )
@@ -257,7 +340,7 @@ async fn foreground_missing_secret_is_not_set_and_non_secret_output_is_unchanged
     let result = tool
         .execute(
             json!({
-                "command": "if [ \"${T107_MISSING_TOKEN+x}\" = x ]; then echo LEAKED-ENV; else echo not-set; fi; echo ordinary-output-42"
+                "command": shell_probe("if [ \"${T107_MISSING_TOKEN+x}\" = x ]; then echo LEAKED-ENV; else echo not-set; fi; echo ordinary-output-42", "missing")
             }),
             &harness.ctx(),
         )
@@ -296,7 +379,7 @@ async fn foreground_redacts_multiple_exact_occurrences_longest_first() {
     let result = tool
         .execute(
             json!({
-                "command": "printf '%s|%s|%s|unchanged\\n' \"$T107_LONG_TOKEN\" \"$T107_TOKEN\" \"$T107_LONG_TOKEN\""
+                "command": shell_probe("printf '%s|%s|%s|unchanged\\n' \"$T107_LONG_TOKEN\" \"$T107_TOKEN\" \"$T107_LONG_TOKEN\"", "multiple")
             }),
             &harness.ctx(),
         )
@@ -326,7 +409,7 @@ async fn foreground_short_secret_is_injected_but_not_redacted() {
     let tool = bash(Some(provider(&[("T107_TINY_TOKEN", "abcde")])), None);
     let result = tool
         .execute(
-            json!({ "command": "printf 'tiny=%s len=%s\\n' \"$T107_TINY_TOKEN\" \"${#T107_TINY_TOKEN}\"" }),
+            json!({ "command": shell_probe("printf 'tiny=%s len=%s\\n' \"$T107_TINY_TOKEN\" \"${#T107_TINY_TOKEN}\"", "tiny") }),
             &harness.ctx(),
         )
         .await
@@ -341,7 +424,7 @@ async fn foreground_short_secret_is_injected_but_not_redacted() {
     let six = bash(Some(provider(&[("T107_SIX_TOKEN", "abcdef")])), None);
     let result = six
         .execute(
-            json!({ "command": "printf 'six=%s\\n' \"$T107_SIX_TOKEN\"" }),
+            json!({ "command": shell_probe("printf 'six=%s\\n' \"$T107_SIX_TOKEN\"", "six") }),
             &harness.ctx(),
         )
         .await
@@ -372,7 +455,7 @@ async fn provider_api_keys_are_scrubbed_before_user_defined_secret_injection() {
     let result = tool
         .execute(
             json!({
-                "command": "if [ \"${T107_SCRUB_PROBE_API_KEY+x}\" = x ]; then printf 'probe-len=%s\\n' \"${#T107_SCRUB_PROBE_API_KEY}\"; printenv T107_SCRUB_PROBE_API_KEY; else echo scrub-failed; fi; printf 'user-len=%s\\n' \"${#T107_USER_API_KEY}\"; printenv T107_USER_API_KEY"
+                "command": shell_probe("if [ \"${T107_SCRUB_PROBE_API_KEY+x}\" = x ]; then printf 'probe-len=%s\\n' \"${#T107_SCRUB_PROBE_API_KEY}\"; printenv T107_SCRUB_PROBE_API_KEY; else echo scrub-failed; fi; printf 'user-len=%s\\n' \"${#T107_USER_API_KEY}\"; printenv T107_USER_API_KEY", "user")
             }),
             &harness.ctx(),
         )
@@ -413,7 +496,7 @@ async fn provider_api_keys_are_scrubbed_before_user_defined_secret_injection() {
     let result = scrubbed_only
         .execute(
             json!({
-                "command": "if [ \"${T107_SCRUB_PROBE_API_KEY+x}\" = x ]; then echo LEAKED; else echo scrubbed-ok; fi"
+                "command": shell_probe("if [ \"${T107_SCRUB_PROBE_API_KEY+x}\" = x ]; then echo LEAKED; else echo scrubbed-ok; fi", "scrub")
             }),
             &harness.ctx(),
         )
@@ -435,7 +518,7 @@ async fn foreground_timeout_partial_output_is_redacted() {
     let error = tool
         .execute(
             json!({
-                "command": "printf 'before %s after\\n' \"$T107_TIMEOUT_TOKEN\"; sleep 5",
+                "command": shell_probe("printf 'before %s after\\n' \"$T107_TIMEOUT_TOKEN\"; sleep 5", "timeout"),
                 "timeout_ms": 250
             }),
             &harness.ctx(),
@@ -511,7 +594,7 @@ async fn background_injects_the_secret_and_redacts_tail_wait_notice_and_log() {
     let spawn = spawn_tool
         .execute(
             json!({
-                "command": "printf 'bg-len=%s\\n' \"${#T107_BG_TOKEN}\"; printenv T107_BG_TOKEN; printf 'tail-ordinary\\n'",
+                "command": shell_probe("printf 'bg-len=%s\\n' \"${#T107_BG_TOKEN}\"; printenv T107_BG_TOKEN; printf 'tail-ordinary\\n'", "background"),
                 "background": true
             }),
             &harness.ctx(),
@@ -619,7 +702,7 @@ async fn background_secret_split_across_pipe_chunks_is_redacted_in_tail_and_log(
     let spawn = spawn_tool
         .execute(
             json!({
-                "command": "a=$(printf '%s' \"$T107_SPLIT_TOKEN\" | cut -c1-12); b=$(printf '%s' \"$T107_SPLIT_TOKEN\" | cut -c13-); printf 'before %s' \"$a\"; sleep 0.5; printf '%s after\\n' \"$b\"",
+                "command": shell_probe("a=$(printf '%s' \"$T107_SPLIT_TOKEN\" | cut -c1-12); b=$(printf '%s' \"$T107_SPLIT_TOKEN\" | cut -c13-); printf 'before %s' \"$a\"; sleep 0.5; printf '%s after\\n' \"$b\"", "split"),
                 "background": true
             }),
             &harness.ctx(),
@@ -669,7 +752,7 @@ async fn background_kill_output_is_redacted() {
     let spawn = tool
         .execute(
             json!({
-                "command": "printf 'kill-prefix %s\\n' \"$T107_KILL_TOKEN\"; sleep 30",
+                "command": shell_probe("printf 'kill-prefix %s\\n' \"$T107_KILL_TOKEN\"; sleep 30", "kill"),
                 "background": true
             }),
             &harness.ctx(),
@@ -740,7 +823,7 @@ async fn background_timeout_output_and_log_are_redacted() {
     let spawn = tool
         .execute(
             json!({
-                "command": "printf 'timeout-prefix %s\\n' \"$T107_BG_TIMEOUT_TOKEN\"; sleep 30",
+                "command": shell_probe("printf 'timeout-prefix %s\\n' \"$T107_BG_TIMEOUT_TOKEN\"; sleep 30", "bg_timeout"),
                 "background": true,
                 "timeout_ms": 350
             }),
@@ -854,7 +937,7 @@ async fn redacting_tool_scrubs_error_text_and_passes_through_when_inactive_or_fa
     let error = wrapped
         .execute(
             json!({
-                "command": "printf 'prefix %s suffix\\n' \"$T107_ERR_TOKEN\"; sleep 5",
+                "command": shell_probe("printf 'prefix %s suffix\\n' \"$T107_ERR_TOKEN\"; sleep 5", "error"),
                 "timeout_ms": 250
             }),
             &harness.ctx(),

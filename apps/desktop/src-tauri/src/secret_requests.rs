@@ -7,7 +7,7 @@
 //! to the workspace, and if not emits `secret-requested` to the `main` webview
 //! and **waits** for the user to type a value into a masked, write-only modal.
 //!
-//! The value never passes through the tool: [`AppRuntime::answer_secret_request`]
+//! The value never passes through the tool: [`crate::AppRuntime::answer_secret_request`]
 //! validates the user-entered value and writes it straight into T107's
 //! `0600` [`EnvSecretStore`](opencode_integrations::env_secrets::EnvSecretStore)
 //! before waking the waiting tool with [`SecretRequestOutcome::Set`]. The tool

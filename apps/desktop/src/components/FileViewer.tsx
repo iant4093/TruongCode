@@ -57,11 +57,30 @@
 // or media error resets it to Fit (and closes fullscreen). Audio/video/PDF,
 // Markdown/table/HTML/Mermaid, Source and T83/T105 live-refresh behavior are
 // unchanged; image previews still never auto-replace on a stale badge.
-import { useEffect, useRef, useState } from 'react';
-import type { MouseEvent as ReactMouseEvent, SyntheticEvent } from 'react';
+//
+// T119 adds client-side sort/filter to the CSV/TSV preview without changing
+// the T59 parser or its 500-row × 50-column caps (rows/columns beyond the cap
+// are never seen by these tools). Column headers are accessible buttons that
+// cycle ascending → descending → original order (`aria-sort` on the `th`;
+// stable numeric-aware sort with empty/missing cells last); a live
+// `Filter rows…` field ANDs whitespace tokens as case-insensitive substrings
+// across body cells only, with a `Showing X of Y rows` count, a clear button
+// and a `No rows match “…”` state. Filtering runs before sorting. State lives
+// in FileViewer so Preview↔Source keeps it; a file switch/close resets it and
+// a T83/T105 refresh keeps sort/filter while the table stays valid (a sorted
+// column that disappeared clears the sort; malformed/empty snapshots reset).
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type {
+  KeyboardEvent as ReactKeyboardEvent,
+  MouseEvent as ReactMouseEvent,
+  SyntheticEvent,
+} from 'react';
 import {
+  ArrowDown,
+  ArrowUp,
   Check,
   ChevronDown,
+  ChevronsUpDown,
   CircleAlert,
   Copy,
   ExternalLink,
@@ -71,6 +90,7 @@ import {
   Loader2,
   Music2,
   RefreshCw,
+  Search,
   Workflow,
   X,
 } from 'lucide-react';
@@ -103,6 +123,21 @@ import {
   type FileViewModeChoice,
   type ImageDimensions,
 } from '../lib/filePreview';
+import {
+  TABLE_FILTER_PLACEHOLDER,
+  emptyTableTools,
+  nextTableSort,
+  reconcileTableTools,
+  selectTableRows,
+  tableAriaSort,
+  tableColumnCount,
+  tableNoMatchesLabel,
+  tableRowCountLabel,
+  tableSortButtonLabel,
+  tableSortButtonTitle,
+  type TableToolsSnapshot,
+  type TableToolsState,
+} from '../lib/tableTools';
 import {
   FILE_STAT_POLL_MS,
   REFRESHING_LABEL,
@@ -242,6 +277,38 @@ export function FileViewer({
   // T105: the watch seq this viewer mounted with is never re-applied.
   const watchSeqRef = useRef(watchEvent?.seq ?? 0);
   const watchProbeRef = useRef(0);
+  // T119 table tools. Sort/filter state lives here (not inside the preview
+  // renderer) so Preview↔Source keeps it while the viewer stays mounted. The
+  // raw state is reconciled against every parsed snapshot: a different path,
+  // malformed/empty content or a vanished sort column resets what no longer
+  // applies; a same-path valid refresh keeps sort and filter (validated in
+  // lib/tableTools.ts). Rendering always uses the reconciled state, and the
+  // effect persists resets so a transient invalid sort can never revive.
+  const tableModel = useMemo(
+    () =>
+      file !== null && previewKind === 'table' && !loading && error === null
+        ? tablePreviewModel(file.content, file.extension, file.truncated)
+        : null,
+    [file, previewKind, loading, error],
+  );
+  const tableColumns = tableModel !== null && !tableModel.malformed
+    ? tableColumnCount(tableModel.table)
+    : 0;
+  const tableToolsSnapshot = useMemo<TableToolsSnapshot>(
+    () => ({
+      path,
+      malformed: tableModel?.malformed ?? false,
+      empty: tableModel?.empty ?? true,
+      columnCount: tableColumns,
+    }),
+    [path, tableModel, tableColumns],
+  );
+  const [tableToolsRaw, setTableToolsRaw] = useState<TableToolsState>(() => emptyTableTools(path));
+  const tableTools = reconcileTableTools(tableToolsRaw, tableToolsSnapshot);
+  const tableFilterInputRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (tableTools !== tableToolsRaw) setTableToolsRaw(tableTools);
+  }, [tableTools, tableToolsRaw]);
 
   const isMediaKind = isMediaPreviewKind(previewKind);
   const wantsMedia =
@@ -682,6 +749,32 @@ export function FileViewer({
     setPlaybackError(previewKind === 'audio' ? AUDIO_PLAYBACK_ERROR : VIDEO_PLAYBACK_ERROR);
   }
 
+  /** T119: ascending → descending → original order, per column (by index). */
+  function toggleTableSort(column: number) {
+    setTableToolsRaw({ ...tableTools, sort: nextTableSort(tableTools.sort, column) });
+  }
+
+  /**
+   * Enter/Space activate the focused column header. Handling these explicitly
+   * keeps activation consistent (and testable in jsdom); preventDefault stops
+   * the browser from also synthesizing a click, so one key press = one cycle.
+   */
+  function handleTableSortKey(event: ReactKeyboardEvent<HTMLButtonElement>, column: number) {
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    event.preventDefault();
+    toggleTableSort(column);
+  }
+
+  function changeTableFilter(value: string) {
+    setTableToolsRaw({ ...tableTools, filter: value });
+  }
+
+  /** Clear only the filter (sort stays); return focus to the filter field. */
+  function clearTableFilter() {
+    setTableToolsRaw({ ...tableTools, filter: '' });
+    tableFilterInputRef.current?.focus();
+  }
+
   const lines = file && !file.binary ? splitFileLines(file.content) : [];
   const staleLabel = freshnessBadgeLabel(freshness);
   const liveStatusVisible = staleLabel !== null || refreshing || justUpdated;
@@ -769,7 +862,8 @@ export function FileViewer({
   }
 
   function renderTablePreview(loaded: WorkspaceFileContent) {
-    const model = tablePreviewModel(loaded.content, loaded.extension, loaded.truncated);
+    const model =
+      tableModel ?? tablePreviewModel(loaded.content, loaded.extension, loaded.truncated);
     const notices = model.notices.map((notice) => (
       <div className="file-viewer-notice" role="status" key={notice}>
         {notice}
@@ -804,8 +898,12 @@ export function FileViewer({
     }
     const header = table.rows[0] ?? [];
     const bodyRows = table.rows.slice(1);
-    const columnCount = table.rows.reduce((widest, row) => Math.max(widest, row.length), 0);
+    const columnCount = tableColumnCount(table);
     const columns = Array.from({ length: columnCount }, (_, column) => column);
+    // T119: filter body rows first, then sort the matching rows. The header is
+    // never filtered; rows/columns beyond the T59 caps were never parsed.
+    const selection = selectTableRows(bodyRows, tableTools, columnCount);
+    const activeSort = selection.sort;
     return (
       <div className="file-preview file-preview-table-wrap" data-preview-kind="table">
         <div className="file-preview-table-meta">
@@ -817,33 +915,112 @@ export function FileViewer({
           </span>
         </div>
         {notices}
-        <div
-          className="file-preview-scroll file-preview-table-scroll"
-          role="region"
-          aria-label={`Table preview of ${loaded.path}`}
-          tabIndex={0}
-        >
-          <table className="file-preview-table" data-table-preview>
-            <thead>
-              <tr>
-                {columns.map((column) => (
-                  <th key={column} scope="col">
-                    {header[column] ?? ''}
-                  </th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {bodyRows.map((row, rowIndex) => (
-                <tr key={rowIndex}>
-                  {columns.map((column) => (
-                    <td key={column}>{row[column] ?? ''}</td>
-                  ))}
-                </tr>
-              ))}
-            </tbody>
-          </table>
+        <div className="file-preview-table-tools" data-table-tools>
+          <div className="file-preview-table-filter">
+            <Search size={13} className="file-preview-table-filter-icon" aria-hidden="true" />
+            <input
+              ref={tableFilterInputRef}
+              type="search"
+              className="file-preview-table-filter-input"
+              placeholder={TABLE_FILTER_PLACEHOLDER}
+              aria-label="Filter rows"
+              value={tableTools.filter}
+              onChange={(event) => changeTableFilter(event.target.value)}
+              autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="off"
+              spellCheck={false}
+              data-table-filter
+            />
+            {tableTools.filter.length > 0 && (
+              <button
+                type="button"
+                className="icon-button file-preview-table-filter-clear"
+                aria-label="Clear filter"
+                title="Clear filter"
+                onClick={clearTableFilter}
+                data-table-clear
+              >
+                <X size={13} aria-hidden="true" />
+              </button>
+            )}
+          </div>
+          <span
+            className="file-preview-table-count"
+            role="status"
+            aria-live="polite"
+            data-table-count
+          >
+            {tableRowCountLabel(selection)}
+          </span>
         </div>
+        {selection.noMatches ? (
+          <div className="file-viewer-message file-preview-table-no-results" data-table-no-results>
+            <p className="file-preview-table-no-results-title">
+              {tableNoMatchesLabel(selection.normalizedFilter)}
+            </p>
+            <p>Try a different search or clear the filter.</p>
+            <button type="button" className="button" onClick={clearTableFilter} data-table-clear>
+              Clear filter
+            </button>
+          </div>
+        ) : (
+          <div
+            className="file-preview-scroll file-preview-table-scroll"
+            role="region"
+            aria-label={`Table preview of ${loaded.path}`}
+            tabIndex={0}
+          >
+            <table className="file-preview-table" data-table-preview>
+              <thead>
+                <tr>
+                  {columns.map((column) => {
+                    const ariaSort = tableAriaSort(activeSort, column);
+                    const sorted = activeSort?.column === column;
+                    return (
+                      <th key={column} scope="col" aria-sort={ariaSort}>
+                        <button
+                          type="button"
+                          className={`file-preview-table-sort${sorted ? ' is-active' : ''}`}
+                          aria-label={tableSortButtonLabel(header, column)}
+                          title={tableSortButtonTitle(header, column, activeSort)}
+                          onClick={() => toggleTableSort(column)}
+                          onKeyDown={(event) => handleTableSortKey(event, column)}
+                          data-table-sort={column}
+                        >
+                          <span className="file-preview-table-sort-label">
+                            {header[column] ?? ''}
+                          </span>
+                          <span className="file-preview-table-sort-icon" aria-hidden="true">
+                            {ariaSort === 'ascending' ? (
+                              <ArrowUp size={12} />
+                            ) : ariaSort === 'descending' ? (
+                              <ArrowDown size={12} />
+                            ) : (
+                              <ChevronsUpDown size={12} />
+                            )}
+                          </span>
+                        </button>
+                      </th>
+                    );
+                  })}
+                </tr>
+              </thead>
+              <tbody>
+                {selection.indices.map((bodyIndex) => {
+                  const row = bodyRows[bodyIndex] ?? [];
+                  return (
+                    <tr key={bodyIndex}>
+                      {columns.map((column) => (
+                        <td key={column}>{row[column] ?? ''}</td>
+                      ))}
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
     );
   }

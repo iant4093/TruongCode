@@ -241,7 +241,9 @@ pub use prompt::{
     BUNDLED_SYSTEM_PROMPT,
 };
 pub use settings::{
-    load_config, AgentModels, Config, DEFAULT_COMPACTION_THRESHOLD, DEFAULT_MAX_STEPS_PER_TURN,
+    apply_websearch_provider, load_config, read_websearch_provider,
+    read_websearch_provider_from_path, websearch_provider_setting, AgentModels, Config,
+    WebsearchProviderSetting, DEFAULT_COMPACTION_THRESHOLD, DEFAULT_MAX_STEPS_PER_TURN,
 };
 pub use skills::{
     delete_custom_skill, load_custom_skill_manager, load_skills, save_custom_skill,

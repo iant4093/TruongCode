@@ -37,9 +37,10 @@
 //! # Retry policy
 //!
 //! Production defaults live in [`RetryPolicy::default`]: up to 3 retries with exponential backoff
-//! from 500 ms (capped at 8 s) plus jitter, honoring `Retry-After` (capped at 15 minutes). Tests
+//! from 500 ms (capped at 8 s) plus jitter, honoring `Retry-After` below 15 minutes. Longer waits surface the HTTP error. Tests
 //! shrink every delay through [`AnthropicProvider::with_retry_policy`].
 
+use crate::timeout::{http_client, parse_retry_after, should_retry, ProviderTimeouts};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::pin::Pin;
@@ -53,6 +54,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+use opencode_core::document::PDF_MEDIA_TYPE;
 use opencode_core::message::{Message, MessagePart, Role, TokenUsage, ToolResultImage};
 use opencode_core::provider::{
     CompletionRequest, PromptCacheBreakpoint, Provider, ProviderError, ProviderStream,
@@ -98,7 +100,7 @@ impl fmt::Debug for AnthropicConfig {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("AnthropicConfig")
-            .field("base_url", &self.base_url)
+            .field("base_url", &REDACTED)
             .field("api_key", &REDACTED)
             .finish()
     }
@@ -123,7 +125,7 @@ impl Default for RetryPolicy {
             max_retries: 3,
             base_delay: Duration::from_millis(500),
             max_delay: Duration::from_secs(8),
-            max_retry_after: Duration::from_secs(15 * 60),
+            max_retry_after: crate::timeout::MAX_RETRY_AFTER,
         }
     }
 }
@@ -132,7 +134,8 @@ impl Default for RetryPolicy {
 pub struct AnthropicProvider {
     config: AnthropicConfig,
     retry: RetryPolicy,
-    client: reqwest::Client,
+    client: Result<reqwest::Client, ProviderError>,
+    timeouts: ProviderTimeouts,
 }
 
 impl AnthropicProvider {
@@ -141,8 +144,15 @@ impl AnthropicProvider {
         Self {
             config,
             retry: RetryPolicy::default(),
-            client: reqwest::Client::new(),
+            client: http_client(),
+            timeouts: ProviderTimeouts::default(),
         }
+    }
+
+    /// Override the response header, error body and stream inactivity limits.
+    pub fn with_timeouts(mut self, timeouts: ProviderTimeouts) -> Self {
+        self.timeouts = timeouts;
+        self
     }
 
     /// Replace the retry/backoff policy (tests use millisecond delays).
@@ -162,10 +172,10 @@ impl AnthropicProvider {
         body: &[u8],
         beta_header: Option<&str>,
     ) -> Result<reqwest::Response, ProviderError> {
+        let client = self.client.as_ref().map_err(Clone::clone)?;
         let mut retries_used: u32 = 0;
         loop {
-            let mut request = self
-                .client
+            let mut request = client
                 .post(url)
                 .header("x-api-key", self.config.api_key.as_str())
                 .header("anthropic-version", ANTHROPIC_VERSION)
@@ -176,24 +186,35 @@ impl AnthropicProvider {
                 request = request.header("anthropic-beta", beta);
             }
 
-            let error = match request.send().await {
+            let error = match self.timeouts.wait_for_headers(request.send()).await? {
                 Ok(response) if response.status().is_success() => return Ok(response),
                 Ok(response) => {
                     let status = response.status().as_u16();
+                    if response.status().is_redirection() {
+                        return Err(ProviderError::Http {
+                            status,
+                            message: "Provider redirect refused. Configure the final API endpoint directly."
+                                .into(),
+                            retry_after: None,
+                        });
+                    }
                     let retry_after = response
                         .headers()
                         .get("retry-after")
                         .and_then(|value| value.to_str().ok())
                         .and_then(parse_retry_after);
-                    let excerpt = read_error_excerpt(response).await;
+                    let excerpt = self.timeouts.read_error(read_error_excerpt(response)).await;
                     map_http_error(status, &excerpt, retry_after, &self.config.api_key)
                 }
                 Err(error) => ProviderError::Transport {
-                    message: redact_secret(&transport_message(&error), &self.config.api_key),
+                    message: redact_secret(
+                        &transport_message(&error.without_url()),
+                        &self.config.api_key,
+                    ),
                 },
             };
 
-            if !error.is_retryable() || retries_used >= self.retry.max_retries {
+            if !should_retry(&error) || retries_used >= self.retry.max_retries {
                 return Err(error);
             }
             let delay = retry_delay(&self.retry, retries_used, error.retry_after());
@@ -227,7 +248,9 @@ impl Provider for AnthropicProvider {
         let response = self
             .send_with_retry(&prepared.url, &body, prepared.beta_header)
             .await?;
-        Ok(stream_from_response(response, &self.config.api_key))
+        Ok(self
+            .timeouts
+            .guard_stream(stream_from_response(response, &self.config.api_key)))
     }
 }
 
@@ -387,6 +410,15 @@ enum WireBlock {
         #[serde(skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
     },
+    /// T115: a base64 PDF document block. The wire shape is exactly
+    /// `{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"..."}}`
+    /// (no unsupported extra fields such as a title); a cache marker rides on
+    /// the block itself when a caller explicitly marks the document part.
+    Document {
+        source: WireDocumentSource,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
 }
 
 /// `tool_result.content` is either a plain string (text-only results keep the
@@ -441,6 +473,26 @@ impl WireImageSource {
         Self {
             kind: "base64",
             media_type: media_type.to_owned(),
+            data: data.to_owned(),
+        }
+    }
+}
+
+/// Anthropic's base64 PDF source (`Base64PDFSource` in the SDK): always
+/// `application/pdf`, never an arbitrary caller-supplied media type.
+#[derive(Debug, Clone, Serialize)]
+struct WireDocumentSource {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    media_type: &'static str,
+    data: String,
+}
+
+impl WireDocumentSource {
+    fn pdf(data: &str) -> Self {
+        Self {
+            kind: "base64",
+            media_type: PDF_MEDIA_TYPE,
             data: data.to_owned(),
         }
     }
@@ -561,6 +613,8 @@ fn build_wire_messages(
                         // image persisted on an assistant turn rather than
                         // sending an invalid assistant block.
                         MessagePart::Image { .. } => {}
+                        // T115: documents are valid only in user messages too.
+                        MessagePart::Document { .. } => {}
                         MessagePart::StepMeta { .. } => {}
                     }
                 }
@@ -594,6 +648,20 @@ fn build_wire_messages(
                             if is_user {
                                 content.push(WireBlock::Image {
                                     source: WireImageSource::base64(media_type, data),
+                                    cache_control,
+                                });
+                            }
+                        }
+                        MessagePart::Document {
+                            media_type, data, ..
+                        } => {
+                            // Documents are valid only on user turns and only
+                            // `application/pdf` is accepted by Anthropic (and by
+                            // the T115 contract); skip anything else rather than
+                            // emitting an invalid block.
+                            if is_user && media_type.trim().eq_ignore_ascii_case(PDF_MEDIA_TYPE) {
+                                content.push(WireBlock::Document {
+                                    source: WireDocumentSource::pdf(data),
                                     cache_control,
                                 });
                             }
@@ -654,11 +722,11 @@ struct StreamState {
     active_tools: HashMap<usize, String>,
     usage: UsageAccumulator,
     stop_reason: Option<String>,
+    conflicting_stop: bool,
     finished: bool,
 }
 
-fn stream_from_response(response: reqwest::Response, api_key: &str) -> ProviderStream {
-    let events: BoxedEventStream = Box::pin(response.bytes_stream().eventsource());
+fn event_stream(events: BoxedEventStream, api_key: &str) -> ProviderStream {
     let state = StreamState {
         events,
         api_key: api_key.to_owned(),
@@ -666,6 +734,7 @@ fn stream_from_response(response: reqwest::Response, api_key: &str) -> ProviderS
         active_tools: HashMap::new(),
         usage: UsageAccumulator::default(),
         stop_reason: None,
+        conflicting_stop: false,
         finished: false,
     };
     // `unfold` owns the response body (and therefore the connection) directly: there is no
@@ -696,6 +765,10 @@ fn stream_from_response(response: reqwest::Response, api_key: &str) -> ProviderS
         }
     });
     Box::pin(stream)
+}
+
+fn stream_from_response(response: reqwest::Response, api_key: &str) -> ProviderStream {
+    event_stream(Box::pin(response.bytes_stream().eventsource()), api_key)
 }
 
 fn is_known_event(name: &str) -> bool {
@@ -765,7 +838,15 @@ fn process_known_event(state: &mut StreamState, kind: &str, data: &str) {
                     state.usage.merge(usage);
                 }
                 if let Some(stop_reason) = event.delta.and_then(|delta| delta.stop_reason) {
-                    state.stop_reason = Some(stop_reason);
+                    if !stop_reason.trim().is_empty() {
+                        // A later ordinary stop must never erase a refusal.
+                        // Continue collecting usage until message_stop.
+                        state.conflicting_stop |= state
+                            .stop_reason
+                            .as_ref()
+                            .is_some_and(|previous| previous != &stop_reason);
+                        state.stop_reason = Some(stop_reason);
+                    }
                 }
             }
         }
@@ -776,6 +857,13 @@ fn process_known_event(state: &mut StreamState, kind: &str, data: &str) {
             }
             let usage = state.usage.finish();
             state.pending.push_back(Ok(StreamChunk::Usage(usage)));
+            if state.conflicting_stop {
+                state.pending.push_back(Err(ProviderError::Stream {
+                    message: "Anthropic stream reported conflicting stop reasons.".into(),
+                }));
+                state.finished = true;
+                return;
+            }
             let stop_reason = state
                 .stop_reason
                 .take()
@@ -924,7 +1012,7 @@ fn is_empty_object(value: &Value) -> bool {
 
 fn stream_transport_error(error: EventStreamError<reqwest::Error>, api_key: &str) -> ProviderError {
     let detail = match error {
-        EventStreamError::Transport(error) => format!("transport error: {error}"),
+        EventStreamError::Transport(error) => format!("transport error: {}", error.without_url()),
         EventStreamError::Utf8(error) => format!("invalid UTF-8 in event stream: {error}"),
         EventStreamError::Parser(error) => format!("malformed SSE framing: {error}"),
     };
@@ -1143,24 +1231,6 @@ fn jitter_fraction() -> f64 {
     (value >> 11) as f64 / (1u64 << 53) as f64
 }
 
-/// Parse a `Retry-After` header. Numeric seconds (integer or fractional) are supported; HTTP
-/// dates are ignored and fall back to local exponential backoff.
-fn parse_retry_after(raw: &str) -> Option<Duration> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Ok(seconds) = trimmed.parse::<u64>() {
-        return Some(Duration::from_secs(seconds));
-    }
-    if let Ok(seconds) = trimmed.parse::<f64>() {
-        if seconds.is_finite() && seconds >= 0.0 {
-            return Duration::try_from_secs_f64(seconds).ok();
-        }
-    }
-    None
-}
-
 /// Read at most [`MAX_ERROR_EXCERPT_BYTES`] of an error response body.
 async fn read_error_excerpt(response: reqwest::Response) -> String {
     let mut stream = response.bytes_stream();
@@ -1258,6 +1328,34 @@ mod tests {
     use super::*;
     use opencode_core::tool::ToolDefinition;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn conflicting_stop_reasons_keep_usage_and_fail_without_done() {
+        let frames = [
+            r#"{"delta":{"stop_reason":"refusal"}}"#,
+            r#"{"delta":{"stop_reason":"max_tokens"}}"#,
+            r#"{"usage":{"output_tokens":13}}"#,
+        ]
+        .map(|data| Event {
+            event: "message_delta".into(),
+            data: data.into(),
+            ..Default::default()
+        });
+        let stop = Event {
+            event: "message_stop".into(),
+            data: "{}".into(),
+            ..Default::default()
+        };
+        let events = futures::stream::iter(frames.into_iter().chain([stop]).map(Ok));
+        let mut stream = event_stream(Box::pin(events), "");
+        assert!(
+            matches!(stream.next().await, Some(Ok(StreamChunk::Usage(usage))) if usage.output_tokens == 13)
+        );
+        assert!(
+            matches!(stream.next().await, Some(Err(ProviderError::Stream { message })) if message.contains("conflicting"))
+        );
+        assert!(stream.next().await.is_none());
+    }
 
     fn config() -> AnthropicConfig {
         AnthropicConfig {
@@ -1478,6 +1576,200 @@ mod tests {
             .expect("content array")
             .iter()
             .all(|block| block["type"] != "text"));
+    }
+
+    const PDF_B64: &str = "JVBERi0xLjQK";
+
+    #[test]
+    fn user_text_image_and_pdf_serialize_in_order_with_exact_document_block() {
+        let mut request = request();
+        request.messages = vec![message(
+            1,
+            Role::User,
+            vec![
+                MessagePart::text("Summarize the image and the PDF."),
+                MessagePart::image("image/png", "iVBORw0KGgo=", Some("red.png".to_owned())),
+                MessagePart::document("application/pdf", PDF_B64, Some("report.pdf".to_owned())),
+                MessagePart::text("Then compare both."),
+            ],
+        )];
+        let prepared = PreparedRequest::build(&config(), &request).expect("build request");
+        let body = serde_json::to_value(&prepared.body).expect("serialize body");
+        assert_eq!(
+            body["messages"],
+            json!([{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Summarize the image and the PDF."},
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "image/png",
+                            "data": "iVBORw0KGgo="
+                        }
+                    },
+                    {
+                        "type": "document",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "application/pdf",
+                            "data": PDF_B64
+                        }
+                    },
+                    {"type": "text", "text": "Then compare both."}
+                ]
+            }])
+        );
+        // The exact document block shape: no `title`, no filename and no
+        // `cache_control` unless a caller explicitly marks the part.
+        let document = &body["messages"][0]["content"][2];
+        assert_eq!(
+            document.as_object().expect("document object").len(),
+            2,
+            "document block must only carry type + source"
+        );
+        assert_eq!(
+            document["source"].as_object().expect("source object").len(),
+            3,
+            "source must only carry type + media_type + data"
+        );
+    }
+
+    #[test]
+    fn pdf_only_user_turn_emits_only_a_document_block() {
+        let mut request = request();
+        request.messages = vec![message(
+            1,
+            Role::User,
+            vec![MessagePart::document(
+                "application/pdf",
+                PDF_B64,
+                Some("report.pdf".to_owned()),
+            )],
+        )];
+        let prepared = PreparedRequest::build(&config(), &request).expect("build request");
+        let body = serde_json::to_value(&prepared.body).expect("serialize body");
+        assert_eq!(
+            body["messages"][0]["content"],
+            json!([{
+                "type": "document",
+                "source": {
+                    "type": "base64",
+                    "media_type": "application/pdf",
+                    "data": PDF_B64
+                }
+            }])
+        );
+        assert!(body["messages"][0]["content"]
+            .as_array()
+            .expect("content array")
+            .iter()
+            .all(|block| block["type"] != "text"));
+    }
+
+    #[test]
+    fn cache_markers_on_document_carrying_messages_stay_on_the_marked_part() {
+        let user_id = Uuid::from_u128(7);
+        let mut request = request();
+        request.messages = vec![message(
+            7,
+            Role::User,
+            vec![
+                MessagePart::text("read this"),
+                MessagePart::document("application/pdf", PDF_B64, None),
+            ],
+        )];
+        // The runtime only marks cacheable parts (the text at index 0); the
+        // document after it stays uncached but still serializes intact.
+        request.prompt_cache_breakpoints = vec![
+            PromptCacheBreakpoint::SystemPrompt,
+            PromptCacheBreakpoint::Message {
+                message_id: user_id,
+                part_index: 0,
+            },
+        ];
+        let prepared = PreparedRequest::build(&config(), &request).expect("build request");
+        let body = serde_json::to_value(&prepared.body).expect("serialize body");
+        let content = body["messages"][0]["content"]
+            .as_array()
+            .expect("content array");
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0]["cache_control"], json!({"type": "ephemeral"}));
+        assert!(content[0]["type"] == "text");
+        assert!(content[1].get("cache_control").is_none());
+        assert_eq!(content[1]["type"], "document");
+
+        // A caller that explicitly marks the document part gets the marker on
+        // the document block itself (Anthropic accepts cache_control on
+        // document blocks).
+        let mut document_marked = request;
+        document_marked.prompt_cache_breakpoints = vec![PromptCacheBreakpoint::Message {
+            message_id: user_id,
+            part_index: 1,
+        }];
+        let prepared = PreparedRequest::build(&config(), &document_marked).expect("build request");
+        let body = serde_json::to_value(&prepared.body).expect("serialize body");
+        let content = body["messages"][0]["content"]
+            .as_array()
+            .expect("content array");
+        assert!(content[0].get("cache_control").is_none());
+        assert_eq!(content[1]["cache_control"], json!({"type": "ephemeral"}));
+    }
+
+    #[test]
+    fn stray_or_non_pdf_documents_on_assistant_and_tool_rows_are_ignored() {
+        let mut request = request();
+        request.messages = vec![
+            message(1, Role::User, vec![MessagePart::text("hi")]),
+            message(
+                2,
+                Role::Assistant,
+                vec![
+                    MessagePart::text("answer"),
+                    MessagePart::document("application/pdf", PDF_B64, None),
+                ],
+            ),
+            message(
+                3,
+                Role::Tool,
+                vec![
+                    MessagePart::tool_result("toolu_1", "read", "content", false, false),
+                    MessagePart::document("application/pdf", PDF_B64, None),
+                ],
+            ),
+            // A non-PDF "document" on a user row is skipped instead of being
+            // sent as an invalid application/pdf block.
+            message(
+                4,
+                Role::User,
+                vec![
+                    MessagePart::text("next"),
+                    MessagePart::document("text/plain", "aGVsbG8=", None),
+                ],
+            ),
+        ];
+        let prepared = PreparedRequest::build(&config(), &request).expect("build request");
+        let body = serde_json::to_value(&prepared.body).expect("serialize body");
+        assert_eq!(
+            body["messages"][1]["content"],
+            json!([{"type": "text", "text": "answer"}])
+        );
+        // Anthropic combines consecutive user-role rows, including tool
+        // results followed by another user prompt. Check the full sequence.
+        assert_eq!(body["messages"].as_array().unwrap().len(), 3);
+        assert_eq!(body["messages"][2]["role"], "user");
+        assert_eq!(
+            body["messages"][2]["content"],
+            json!([{
+                "type": "tool_result",
+                "tool_use_id": "toolu_1",
+                "content": "content",
+                "is_error": false
+            }, {"type": "text", "text": "next"}])
+        );
+        assert!(!body.to_string().contains("\"document\""));
+        assert!(!body.to_string().contains(PDF_B64));
     }
 
     #[test]

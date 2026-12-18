@@ -1294,3 +1294,34 @@ async fn dropping_the_stream_cancels_the_inflight_request() {
         .expect("server should observe the cancelled connection")
         .expect("server closed signal");
 }
+
+#[tokio::test]
+async fn anthropic_refuses_redirects_without_forwarding_custom_auth_or_conversations() {
+    let target = MockServer::start(Vec::new()).await;
+    for status in [307, 308] {
+        let origin = MockServer::start(vec![CassetteTurn {
+            status,
+            headers: HashMap::from([(
+                "Location".to_owned(),
+                format!("{}/private?secret=location-key", target.base_url),
+            )]),
+            sse_frames: vec!["private response body".to_owned()],
+        }])
+        .await;
+        let error = open_error(
+            &provider_for(&origin, API_KEY),
+            request("claude", vec![user_message(1, "private transcript")], 256),
+        )
+        .await;
+        assert!(matches!(error,ProviderError::Http{status:s,..} if s==status));
+        assert!(!error.is_retryable());
+        assert!(!error.to_string().contains("location-key"));
+        assert!(!error.to_string().contains("private"));
+        assert_eq!(origin.request_count(), 1);
+        assert_eq!(
+            origin.recorded_requests()[0].header("x-api-key"),
+            Some(API_KEY)
+        );
+        assert_eq!(target.request_count(), 0);
+    }
+}

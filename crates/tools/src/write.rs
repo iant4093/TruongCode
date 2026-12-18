@@ -59,18 +59,19 @@ pub(crate) fn display_path(ctx: &ToolContext, resolved: &Path) -> String {
 /// Best-effort path resolution for [`Tool::affected_paths`], which by frozen
 /// contract receives only the raw argument JSON and no [`ToolContext`].
 ///
-/// Absolute paths are lexically normalized. Relative paths are resolved
-/// against the process working directory (the workspace root for CLI
-/// invocations) so they line up with `ctx.resolve_path` in the common case.
+/// The dispatcher binds the current step directory during this synchronous
+/// lookup. Standalone callers keep their process-directory fallback.
 pub(crate) fn resolve_without_context(path: &str) -> PathBuf {
     let raw = Path::new(path);
     if raw.is_absolute() {
         normalize_lexical(raw)
     } else {
-        match std::env::current_dir() {
-            Ok(cwd) => normalize_lexical(&cwd.join(raw)),
-            Err(_) => normalize_lexical(raw),
-        }
+        opencode_core::agent::mutation_base()
+            .or_else(|| std::env::current_dir().ok())
+            .map_or_else(
+                || normalize_lexical(raw),
+                |cwd| normalize_lexical(&cwd.join(raw)),
+            )
     }
 }
 

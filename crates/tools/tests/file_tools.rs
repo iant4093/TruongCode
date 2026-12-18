@@ -2882,6 +2882,123 @@ async fn edit_preserves_crlf_and_lf_line_endings() {
 }
 
 #[tokio::test]
+async fn edit_mixed_endings_align_retained_changed_and_inserted_lines() {
+    let h = Harness::new(AgentMode::Build);
+    let path = h.write_fixture(
+        "mixed.txt",
+        "prefix\r\nstart\r\ndrop\nkeep\r\nold\nanchor\nend\r\nsuffix",
+    );
+    read_file(&h, "mixed.txt").await;
+    EditTool::new()
+        .execute(
+            json!({
+                "path": "mixed.txt",
+                "old_string": "start\ndrop\nkeep\nold\nanchor\nend\n",
+                "new_string": "start\nkeep\nchanged\nanchor\nadded\nend\n"
+            }),
+            &h.ctx,
+        )
+        .await
+        .expect("mixed-ending edit");
+    // The region is tied, so only the inserted line adopts the file's CRLF.
+    let expected = b"prefix\r\nstart\r\nkeep\r\nchanged\nanchor\nadded\r\nend\r\nsuffix";
+    assert_eq!(h.read_fixture_bytes("mixed.txt"), expected);
+    assert_eq!(h.tracker.get(&path).unwrap().hash, hash_of(expected));
+}
+
+#[tokio::test]
+async fn edit_mixed_endings_replace_all_maps_each_region_independently() {
+    let h = Harness::new(AgentMode::Build);
+    h.write_fixture("regions.txt", "αa\r\nb\ncδ\nαa\nb\r\ncδ");
+    read_file(&h, "regions.txt").await;
+    let output = EditTool::new()
+        .execute(
+            json!({
+                "path": "regions.txt",
+                "old_string": "a\nb\nc",
+                "new_string": "A\nB\nC",
+                "replace_all": true
+            }),
+            &h.ctx,
+        )
+        .await
+        .expect("mixed-ending replace all");
+    assert_eq!(output.metadata["replacements"], 2);
+    assert_eq!(h.read_fixture("regions.txt"), "αA\r\nB\nCδ\nαA\nB\r\nCδ");
+}
+
+#[tokio::test]
+async fn edit_newline_only_uses_exact_bytes_and_keeps_ambiguity_checks() {
+    let h = Harness::new(AgentMode::Build);
+    h.write_fixture("convert.txt", "one\r\ntwo\nthree\r\n");
+    read_file(&h, "convert.txt").await;
+    let edit = EditTool::new();
+    let strip = json!({"path": "convert.txt", "old_string": "\r", "new_string": ""});
+    let err = edit.execute(strip.clone(), &h.ctx).await.unwrap_err();
+    assert!(expect_invalid_input(err).contains("Found 2 matches"));
+    assert!(h.snapshots.calls().is_empty());
+
+    let add = json!({
+        "path": "convert.txt", "old_string": "\n", "new_string": "\r\n", "replace_all": true
+    });
+    let output = edit.execute(add.clone(), &h.ctx).await.unwrap();
+    assert_eq!(output.metadata["replacements"], 1);
+    assert_eq!(
+        h.read_fixture_bytes("convert.txt"),
+        b"one\r\ntwo\r\nthree\r\n"
+    );
+    let err = edit.execute(add, &h.ctx).await.unwrap_err();
+    assert!(expect_invalid_input(err).contains("Could not find old_string"));
+
+    let exact = json!({
+        "path": "convert.txt", "old_string": "one\r\ntwo", "new_string": "one\ntwo"
+    });
+    edit.execute(exact.clone(), &h.ctx).await.unwrap();
+    assert_eq!(
+        h.read_fixture_bytes("convert.txt"),
+        b"one\ntwo\r\nthree\r\n"
+    );
+    let err = edit.execute(exact, &h.ctx).await.unwrap_err();
+    assert!(expect_invalid_input(err).contains("Could not find old_string"));
+
+    let mut strip = strip;
+    strip["replace_all"] = json!(true);
+    let output = edit.execute(strip, &h.ctx).await.unwrap();
+    assert_eq!(output.metadata["replacements"], 2);
+    assert_eq!(h.read_fixture_bytes("convert.txt"), b"one\ntwo\nthree\n");
+    assert_eq!(h.snapshots.calls().len(), 3);
+}
+
+#[tokio::test]
+async fn edit_miss_suggests_already_applied_without_echoing_file_contents() {
+    let h = Harness::new(AgentMode::Build);
+    h.write_fixture(
+        "retry.txt",
+        "private marker\r\nlet status = current();\r\nok\r\n",
+    );
+    read_file(&h, "retry.txt").await;
+    let edit = EditTool::new();
+    let args = json!({
+        "path": "retry.txt",
+        "old_string": "let status = previous();",
+        "new_string": "let status = current();\nok"
+    });
+    let message = expect_invalid_input(edit.execute(args.clone(), &h.ctx).await.unwrap_err());
+    assert!(message.contains("may already be applied"));
+    assert!(!message.contains("private marker"));
+    assert!(!message.contains("current()"));
+    let short = json!({"path": "retry.txt", "old_string": "absent", "new_string": "ok"});
+    let message = expect_invalid_input(edit.execute(short, &h.ctx).await.unwrap_err());
+    assert!(!message.contains("already"));
+    h.permissions.deny_target_containing("retry.txt");
+    assert!(matches!(
+        edit.execute(args, &h.ctx).await,
+        Err(ToolError::PermissionDenied { .. })
+    ));
+    assert!(h.snapshots.calls().is_empty());
+}
+
+#[tokio::test]
 async fn edit_publishes_lsp_diagnostics_event() {
     let mut h = Harness::new(AgentMode::Build);
     let lsp = h.enable_lsp();
@@ -3555,4 +3672,734 @@ async fn in_workspace_symlink_reads_and_edits_the_real_target_safely() {
     assert!(output.content.contains("Wrote"));
     assert_eq!(h.read_fixture("real2.txt"), "new2\n");
     assert!(h.tracker.get(&h.resolve("link2.txt")).is_some());
+}
+
+#[tokio::test]
+async fn agent_read_pages_reconstruct_every_line_within_both_runner_caps() {
+    use opencode_core::agent::{MAX_TOOL_OUTPUT_BYTES, MAX_TOOL_OUTPUT_LINES};
+    let h = Harness::new(AgentMode::Explore);
+    let text = (1..=620)
+        .map(|i| {
+            let width = if (250..=320).contains(&i) { 1024 } else { 3 };
+            format!("{i} {}\r\n", "界".repeat(width))
+        })
+        .collect::<String>();
+    let path = h.write_fixture("many.txt", &text);
+    let mut offset = 1usize;
+    let mut result = Vec::new();
+    let mut pages = 0;
+    loop {
+        let page = ReadTool::for_agent()
+            .execute(
+                json!({"path":"many.txt", "offset":offset, "limit":5000}),
+                &h.ctx,
+            )
+            .await
+            .unwrap();
+        assert!(page.content.len() <= MAX_TOOL_OUTPUT_BYTES);
+        assert!(page.content.lines().count() <= MAX_TOOL_OUTPUT_LINES);
+        let count = page.metadata["lines_returned"].as_u64().unwrap() as usize;
+        assert!(count > 0);
+        result.extend(page.content.lines().take(count).map(str::to_owned));
+        pages += 1;
+        if !page.truncated {
+            break;
+        }
+        offset += count;
+        assert_eq!(page.metadata["next_offset"], offset);
+        assert!(page
+            .content
+            .ends_with(&format!("Continue with offset={offset}]\n")));
+        assert!(offset <= 620);
+    }
+    assert!(pages > 4);
+    assert_eq!(
+        result,
+        text.lines()
+            .enumerate()
+            .map(|(i, line)| format!("{}: {line}", i + 1))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(h.tracker.get(&path).unwrap().hash, hash_of(text.as_bytes()));
+}
+
+#[tokio::test]
+async fn agent_read_tail_handles_crlf_blank_lines_and_past_eof() {
+    let h = Harness::new(AgentMode::Plan);
+    let read = ReadTool::for_agent();
+    for body in ["one\r\n\r\nthree", "one\r\n\r\nthree\r\n"] {
+        h.write_fixture("demo", body);
+        let page = read
+            .execute(json!({"path":"demo","offset":-2}), &h.ctx)
+            .await
+            .unwrap();
+        assert_eq!(page.content, "2: \n3: three\n");
+        assert_eq!(page.metadata["offset"], 2);
+        assert!(!page.truncated);
+        let first = read
+            .execute(json!({"path":"demo","offset":i64::MIN,"limit":1}), &h.ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            first.content,
+            "1: one\n[3 lines total. Continue with offset=2]\n"
+        );
+        let past = read
+            .execute(json!({"path":"demo","offset":4}), &h.ctx)
+            .await
+            .unwrap();
+        assert_eq!(past.content, "[End of file. 3 lines total.]\n");
+    }
+    h.write_fixture("empty", "");
+    let empty = read
+        .execute(json!({"path":"empty","offset":-1}), &h.ctx)
+        .await
+        .unwrap();
+    assert_eq!(empty.metadata["total_lines"], 0);
+    assert!(!empty.truncated);
+    assert!(read
+        .execute(json!({"path":"empty","offset":0}), &h.ctx)
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn agent_read_large_lines_and_split_utf8_keep_following_lines_and_stale_guard() {
+    let h = Harness::new(AgentMode::Build);
+    // The first 1024 bytes end inside a four-byte Unicode scalar.
+    let body = format!(
+        "{}🚀\r\n{}\nedit me\nfinal",
+        "a".repeat(1023),
+        "🚀".repeat(1_100_000)
+    );
+    let path = h.write_fixture("big", &body);
+    let page = ReadTool::for_agent()
+        .execute(json!({"path":"big","limit":3}), &h.ctx)
+        .await
+        .unwrap();
+    assert!(page
+        .content
+        .contains("🚀\n2: [line too long for one page, omitted]\n3: edit me\n"));
+    assert_eq!(page.metadata["lines_omitted"], 1);
+    assert_eq!(page.metadata["next_offset"], 4);
+    assert_eq!(h.tracker.get(&path).unwrap().hash, hash_of(body.as_bytes()));
+    h.write_fixture("big", format!("{body} changed"));
+    let err = EditTool::new()
+        .execute(
+            json!({"path":"big","old_string":"edit me","new_string":"edited"}),
+            &h.ctx,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ToolError::StaleFile(_)));
+    assert!(h.snapshots.calls().is_empty());
+}
+
+#[tokio::test]
+async fn agent_read_checks_invalid_bytes_beyond_the_page_and_respects_cancel() {
+    let h = Harness::new(AgentMode::Build);
+    let read = ReadTool::for_agent();
+    for invalid in [&[0_u8][..], &[0xff], &[0xf0, 0x9f]] {
+        let mut data = "abc\n".repeat(20000).into_bytes();
+        data.extend_from_slice(invalid);
+        let path = h.write_fixture("bad", data);
+        let result = read.execute(json!({"path":"bad","limit":1}), &h.ctx).await;
+        assert!(matches!(result, Err(ToolError::InvalidInput(_))));
+        assert!(h.tracker.get(&path).is_none());
+    }
+    let path = h.write_fixture("valid", "ok");
+    h.ctx.cancel.cancel();
+    assert!(matches!(
+        read.execute(json!({"path":"valid"}), &h.ctx).await,
+        Err(ToolError::Cancelled)
+    ));
+    assert!(h.tracker.get(&path).is_none());
+}
+
+#[tokio::test]
+async fn agent_read_directory_is_sorted_paged_and_permission_checked() {
+    let h = Harness::new(AgentMode::Plan);
+    let read = ReadTool::for_agent();
+    h.write_fixture("src/z.txt", "z");
+    h.write_fixture("src/b/child.txt", "b");
+    h.write_fixture("src/a.txt", "a");
+    let first = read
+        .execute(json!({"path":"src","limit":2}), &h.ctx)
+        .await
+        .unwrap();
+    assert_eq!(
+        first.content,
+        "a.txt\nb/\n[3 entries total. Continue with offset=3]\n"
+    );
+    assert_eq!(first.metadata["next_offset"], 3);
+    let last = read
+        .execute(json!({"path":"src","offset":3}), &h.ctx)
+        .await
+        .unwrap();
+    assert_eq!(last.content, "z.txt\n");
+    assert!(!last.truncated);
+    assert!(h.tracker.get(&h.resolve("src")).is_none());
+    assert!(matches!(
+        read.execute(json!({"path":"src","offset":-1}), &h.ctx)
+            .await,
+        Err(ToolError::InvalidInput(_))
+    ));
+    h.permissions.deny_target_containing("src");
+    assert!(matches!(
+        read.execute(json!({"path":"src"}), &h.ctx).await,
+        Err(ToolError::PermissionDenied { .. })
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agent_read_directory_never_follows_escaping_links() {
+    let h = Harness::new(AgentMode::Explore);
+    let other = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(other.path(), h.root().join("escape")).unwrap();
+    let read = ReadTool::for_agent();
+    assert!(read
+        .execute(json!({"path":"escape"}), &h.ctx)
+        .await
+        .is_err());
+    assert!(h.permissions.requests().is_empty());
+    let page = read.execute(json!({"path":"."}), &h.ctx).await.unwrap();
+    assert_eq!(page.metadata["total_entries"], 0);
+    assert!(!page.content.contains("escape"));
+}
+
+#[tokio::test]
+async fn directory_guidance_is_scoped_permission_checked_and_preserves_read_paging() {
+    use opencode_tools::read::instructions;
+    let h = Harness::new(AgentMode::Explore);
+    h.write_fixture("AGENTS.md", "ALREADY_INCLUDED");
+    h.write_fixture("pkg/AGENTS.md", "parent guidance");
+    h.write_fixture("pkg/CLAUDE.md", "LOWER_PRIORITY");
+    h.write_fixture("pkg/sub/CLAUDE.md", "specific guidance");
+    h.write_fixture("pkg/sub/src.rs", "example\n".repeat(240));
+    let mut output = ReadTool::for_agent()
+        .execute(json!({"path":"pkg/sub/src.rs"}), &h.ctx)
+        .await
+        .unwrap();
+    instructions::attach(&h.ctx, &mut output, |_| true)
+        .await
+        .unwrap();
+    let body = &output.content;
+    assert!(body.find("parent guidance").unwrap() < body.find("specific guidance").unwrap());
+    assert!(!body.contains("ALREADY_INCLUDED") && !body.contains("LOWER_PRIORITY"));
+    assert!(body.lines().count() <= 200 && body.len() <= 32768);
+    let count = body
+        .lines()
+        .filter(|line| line.ends_with(": example"))
+        .count();
+    assert_eq!(output.metadata["next_offset"], count + 1);
+    assert!(body.ends_with(&format!("offset={}]\n", count + 1)));
+    assert_eq!(h.permissions.requests().len(), 3);
+    h.permissions.deny_target_containing("pkg/AGENTS.md");
+    let mut second = ReadTool::for_agent()
+        .execute(json!({"path":"pkg/sub"}), &h.ctx)
+        .await
+        .unwrap();
+    instructions::attach(&h.ctx, &mut second, |_| true)
+        .await
+        .unwrap();
+    assert!(
+        !second.content.contains("parent guidance") && !second.content.contains("LOWER_PRIORITY")
+    );
+    assert!(second.content.contains("specific guidance"));
+    assert!(second.content.contains("src.rs"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn directory_guidance_refuses_symlinks_and_ignores_unreadable_content() {
+    let h = Harness::new(AgentMode::Plan);
+    let other = tempfile::tempdir().unwrap();
+    std::fs::write(other.path().join("outside"), "UNSAFE").unwrap();
+    h.write_fixture("pkg/sub/source", "ok");
+    std::os::unix::fs::symlink(other.path().join("outside"), h.resolve("pkg/AGENTS.md")).unwrap();
+    h.write_fixture("pkg/sub/AGENTS.md", [0xff, 0x00]);
+    let mut output = ReadTool::for_agent()
+        .execute(json!({"path":"pkg/sub/source"}), &h.ctx)
+        .await
+        .unwrap();
+    opencode_tools::read::instructions::attach(&h.ctx, &mut output, |_| true)
+        .await
+        .unwrap();
+    assert_eq!(output.content, "1: ok\n");
+    assert_eq!(h.permissions.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn context_patch_edits_moves_adds_and_deletes_in_one_snapshot() {
+    let h = Harness::new(AgentMode::Build);
+    let source = h.write_fixture("old file", "\u{feff}start\r\n  keep  \r\nold\r\nend\r\nold");
+    let dest = h.resolve("pkg/new file");
+    let gone = h.write_fixture("remove", "gone");
+    let added = h.resolve("a/code");
+    let args = json!({"patchText":r#"*** Begin Patch
+*** Update File: old file
+*** Move to: pkg/new file
+@@ start
+ keep
+-old
++updated
+@@
+-old
++final
+*** End of File
+*** Add File: a/code
++message
++
+*** Delete File: remove
+*** End Patch"#});
+    let patch = ApplyPatchTool::new();
+    let locked = patch.affected_paths(&args);
+    assert_eq!(locked.len(), 4);
+    assert!(locked[0].ends_with("old file") && locked[1].ends_with("pkg/new file"));
+    let output = patch.execute(args, &h.ctx).await.unwrap();
+    let expected = "\u{feff}start\r\n  keep  \r\nupdated\r\nend\r\nfinal";
+    assert_eq!(h.read_fixture("pkg/new file"), expected);
+    assert!(!source.exists() && !gone.exists());
+    assert_eq!(h.read_fixture("a/code"), "message\n\n");
+    let paths = vec![source.clone(), dest.clone(), added, gone];
+    assert_eq!(
+        h.permissions.requests(),
+        paths
+            .iter()
+            .map(|p| (PermissionAction::Edit, normalize_path(p)))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(h.snapshots.calls().len(), 1);
+    assert_eq!(h.snapshots.calls()[0].paths, paths);
+    assert_eq!(
+        h.tracker.get(&dest).unwrap().hash,
+        hash_of(expected.as_bytes())
+    );
+    assert!(h.tracker.get(&source).is_none());
+    assert!(output.diff.unwrap().contains("+updated"));
+}
+
+#[tokio::test]
+async fn context_patch_rejects_ambiguous_stale_and_partial_changes_before_snapshot() {
+    let h = Harness::new(AgentMode::Build);
+    let file = h.write_fixture("file", "value\nmiddle\nvalue\n");
+    h.write_fixture("existing", "keep");
+    let patch = ApplyPatchTool::new();
+    for op in [
+        "@@\n-value\n+new",
+        "@@\n-missing\n+new",
+        "*** Move to: existing",
+        "@@\n-middle\n+new\n*** End of File",
+    ] {
+        let text = format!("*** Begin Patch\n*** Add File: extra\n+added\n*** Update File: file\n{op}\n*** End Patch");
+        let err = patch
+            .execute(json!({"patch":text}), &h.ctx)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::InvalidInput(_)), "{err:?}");
+    }
+    h.tracker.record(&file, "stale");
+    let err = patch
+        .execute(
+            json!({"patch":"*** Begin Patch\n*** Delete File: file\n*** End Patch"}),
+            &h.ctx,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ToolError::StaleFile(_)));
+    assert!(h.snapshots.calls().is_empty());
+    assert_eq!(h.read_fixture("file"), "value\nmiddle\nvalue\n");
+    assert_eq!(h.read_fixture("existing"), "keep");
+    assert!(!h.exists("extra"));
+}
+
+#[tokio::test]
+async fn context_patch_refuses_bad_syntax_and_unapproved_moves_before_writing() {
+    let h = Harness::new(AgentMode::Build);
+    h.write_fixture("file", "body\n");
+    let patch = ApplyPatchTool::new();
+    for op in [
+        "*** Add File: missing\nnot prefixed",
+        "*** Update File: file\n@@",
+        "*** Delete File: file\n-value",
+        "*** Move to: new",
+        "*** Delete File: file\n*** End Patch\nextra",
+    ] {
+        let text = format!("*** Begin Patch\n{op}\n*** End Patch");
+        let err = patch
+            .execute(json!({"patch":text}), &h.ctx)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::InvalidArguments(_)), "{err:?}");
+    }
+    let mv = |name: &str| json!({"patch":format!("*** Begin Patch\n*** Update File: file\n*** Move to: {name}\n*** End Patch")});
+    assert!(patch.execute(mv("../escape"), &h.ctx).await.is_err());
+    assert!(h.permissions.requests().is_empty());
+    h.permissions.deny_target_containing("denied");
+    assert!(matches!(
+        patch.execute(mv("denied"), &h.ctx).await,
+        Err(ToolError::PermissionDenied { .. })
+    ));
+    assert_eq!(h.permissions.requests().len(), 2);
+    assert!(h.snapshots.calls().is_empty());
+    assert_eq!(h.read_fixture("file"), "body\n");
+    assert!(!h.exists("denied"));
+}
+
+#[tokio::test]
+async fn context_patch_rolls_back_a_move_if_a_later_write_fails() {
+    let h = Harness::new(AgentMode::Build);
+    h.write_fixture("src", "original");
+    h.write_fixture("blocked", "file");
+    let patch = "*** Begin Patch\n*** Update File: src\n*** Move to: dest\n*** Add File: blocked/new\n+bad\n*** End Patch";
+    let err = ApplyPatchTool::new()
+        .execute(json!({"patch":patch}), &h.ctx)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ToolError::Io(_)));
+    assert_eq!(h.read_fixture("src"), "original");
+    assert!(!h.exists("dest"));
+    assert_eq!(h.snapshots.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn read_pdf_selects_absolute_pages_after_the_default_cap_and_clamps_to_eof() {
+    let h = Harness::new(AgentMode::Plan);
+    let mut fixture = PdfFixture::new().compressed().no_media_box_page(&["bad"]);
+    for i in 2..=207 {
+        fixture = fixture.owned_text_page(vec![format!("line {i}.")]);
+    }
+    let path = h.write_fixture("book.bin", fixture.build());
+    let tool = ReadTool::for_agent();
+    let schema = tool.definition().parameters;
+    assert_eq!(schema["properties"]["pages"]["type"], "string");
+    assert_eq!(schema["properties"]["page_char"]["minimum"], 1);
+    for (range, first, last) in [
+        ("201", 201, 201),
+        ("202-204", 202, 204),
+        ("205-", 205, 207),
+        ("206-999", 206, 207),
+    ] {
+        let page = tool
+            .execute(json!({"path":"book.bin","pages":range}), &h.ctx)
+            .await
+            .unwrap();
+        assert_eq!(page.metadata["first_page"], first);
+        assert_eq!(page.metadata["last_page"], last);
+        assert_eq!(page.metadata["pages"], 207);
+        assert_eq!(page.metadata["pages_extracted"], last - first + 1);
+        assert_eq!(page.metadata["pages_failed"], json!([]));
+        assert!(page.metadata["next_pages"].is_null());
+        assert!(!page.truncated);
+        assert!(page
+            .content
+            .starts_with(&format!("--- Page {first} ---\nline {first}.")));
+        assert!(page.content.contains(&format!("line {last}.")));
+        assert!(!page.content.contains(&format!("line {}.", first - 1)));
+        assert!(!page.content.contains(&format!("line {}.", last + 1)));
+    }
+    let direct = ReadTool::new()
+        .execute(json!({"path":"book.bin","pages":"3-"}), &h.ctx)
+        .await
+        .unwrap();
+    assert_eq!(direct.metadata["next_pages"], "203-207");
+    assert_eq!(direct.metadata["pages_extracted"], 200);
+    assert!(direct.content.contains("Continue with pages=\"203-207\""));
+    assert!(direct.truncated);
+    assert!(h.tracker.get(&path).is_none());
+    assert_eq!(h.permissions.requests().len(), 5);
+}
+
+#[tokio::test]
+async fn read_pdf_agent_continuations_reconstruct_unicode_within_line_and_byte_limits() {
+    let h = Harness::new(AgentMode::Explore);
+    let lines: Vec<_> = (1..=250).map(|i| format!("Row_{i}: café")).collect();
+    let large_line = "été ".repeat(9500) + "end";
+    let fixture = PdfFixture::new()
+        .compressed()
+        .text_page(&["omit"])
+        .owned_text_page(lines)
+        .text_page(&[&large_line])
+        .text_page(&["after"]);
+    h.write_fixture("mixed.pdf", fixture.build());
+    let tool = ReadTool::for_agent();
+    for page in ["2", "3"] {
+        let reference = ReadTool::new()
+            .execute(json!({"path":"mixed.pdf","pages":page}), &h.ctx)
+            .await
+            .unwrap();
+        let body = |text: &str| {
+            text.split_once('\n')
+                .unwrap()
+                .1
+                .split_once("\n\n[PDF pages")
+                .unwrap()
+                .0
+                .to_owned()
+        };
+        let expected = body(&reference.content);
+        let mut got = String::new();
+        let mut position = 1;
+        loop {
+            let result = tool
+                .execute(
+                    json!({"path":"mixed.pdf","pages":page,"page_char":position}),
+                    &h.ctx,
+                )
+                .await
+                .unwrap();
+            assert!(result.content.len() <= opencode_core::agent::MAX_TOOL_OUTPUT_BYTES);
+            assert!(result.content.lines().count() <= opencode_core::agent::MAX_TOOL_OUTPUT_LINES);
+            got.push_str(&body(&result.content));
+            if !result.truncated {
+                break;
+            }
+            assert_eq!(result.metadata["next_pages"], page);
+            let next = result.metadata["next_page_char"].as_u64().unwrap() as usize;
+            assert!(next > position && next <= expected.chars().count());
+            assert_eq!(next, got.chars().count() + 1);
+            assert!(result.content.contains(&format!("page_char={next}")));
+            position = next;
+        }
+        assert!(position > 1, "expected at least two chunks for page {page}");
+        assert_eq!(got, expected);
+    }
+}
+
+#[tokio::test]
+async fn read_pdf_agent_paging_prefers_complete_pages_and_stops_at_the_requested_end() {
+    let h = Harness::new(AgentMode::Build);
+    let mut fixture = PdfFixture::new();
+    for i in 1..=150 {
+        fixture = fixture.owned_text_page(vec![format!("ROW_{i}")]);
+    }
+    h.write_fixture("pg.pdf", fixture.build());
+    let mut pages = "2-141".to_owned();
+    let mut seen = Vec::new();
+    loop {
+        let result = ReadTool::for_agent()
+            .execute(json!({"path":"pg.pdf","pages":pages}), &h.ctx)
+            .await
+            .unwrap();
+        assert!(result.content.lines().count() <= 200);
+        seen.extend(result.content.lines().filter_map(|line| {
+            line.strip_prefix("ROW_")
+                .map(|n| n.parse::<usize>().unwrap())
+        }));
+        if !result.truncated {
+            break;
+        }
+        assert!(seen.len() < 140);
+        assert_eq!(result.metadata["next_page_char"], 1);
+        pages = result.metadata["next_pages"].as_str().unwrap().to_owned();
+        assert_eq!(pages, format!("{}-141", seen.len() + 2));
+        assert!(result.content.contains(&format!("pages=\"{pages}\"")));
+    }
+    assert_eq!(seen, (2..=141).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn read_pdf_ranges_validate_arguments_permission_bounds_and_cancellation() {
+    let h = Harness::new(AgentMode::Explore);
+    let tool = ReadTool::for_agent();
+    h.write_fixture(
+        "book.pdf",
+        PdfFixture::new()
+            .text_page(&["abc"])
+            .raw_page(b"0 0 1 RG 72 72 200 100 re S")
+            .build(),
+    );
+    for pages in [
+        "",
+        "0",
+        "-1",
+        "5-4",
+        "2-0",
+        "1,3",
+        "2--",
+        "3.4",
+        "4294967296",
+    ] {
+        let error = tool
+            .execute(json!({"path":"book.pdf","pages":pages}), &h.ctx)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ToolError::InvalidInput(_)),
+            "{pages}: {error}"
+        );
+    }
+    for args in [
+        json!({"path":"book.pdf","page_char":2}),
+        json!({"path":"book.pdf","pages":"2","page_char":0}),
+        json!({"path":"../outside.pdf","pages":"1"}),
+    ] {
+        assert!(matches!(
+            tool.execute(args, &h.ctx).await,
+            Err(ToolError::InvalidInput(_))
+        ));
+    }
+    assert!(h.permissions.requests().is_empty());
+    h.write_fixture("notes.txt", "abc");
+    for args in [
+        json!({"path":"book.pdf","pages":"1","page_char":4}),
+        json!({"path":"book.pdf","pages":"2"}),
+        json!({"path":"book.pdf","pages":"3-"}),
+        json!({"path":"notes.txt","pages":"1"}),
+        json!({"path":".","pages":"1"}),
+    ] {
+        assert!(
+            matches!(
+                tool.execute(args.clone(), &h.ctx).await,
+                Err(ToolError::InvalidInput(_))
+            ),
+            "{args:?}"
+        );
+    }
+    let mut cancel = h.ctx.clone();
+    cancel.cancel = tokio_util::sync::CancellationToken::new();
+    cancel.cancel.cancel();
+    let args = json!({"path":"book.pdf","pages":"1"});
+    assert!(matches!(
+        tool.execute(args.clone(), &cancel).await,
+        Err(ToolError::Cancelled)
+    ));
+    h.permissions.deny_target_containing("book.pdf");
+    assert!(matches!(
+        tool.execute(args, &h.ctx).await,
+        Err(ToolError::PermissionDenied { .. })
+    ));
+}
+
+async fn missing_agent_read(h: &Harness, path: &str) -> String {
+    let error = ReadTool::for_agent()
+        .execute(json!({"path":path}), &h.ctx)
+        .await
+        .unwrap_err();
+    match error {
+        ToolError::NotFound(message) => message,
+        other => panic!("expected missing file error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn read_hints_rank_names_and_point_to_the_first_missing_directory() {
+    let h = Harness::new(AgentMode::Plan);
+    for name in [
+        "widget.ts",
+        "widget-test.js",
+        "widger.js",
+        "widge.js",
+        "unrelated.js",
+    ] {
+        h.write_fixture(&format!("src/{name}"), "PRIVATE");
+    }
+    let miss = missing_agent_read(&h, "src/widget.js").await;
+    let suggestions: Vec<_> = miss.lines().skip(2).collect();
+    assert_eq!(
+        suggestions,
+        ["src/widget.ts", "src/widget-test.js", "src/widge.js"]
+    );
+    assert!(!miss.contains("PRIVATE"));
+    let requests = h.permissions.requests();
+    assert_eq!(requests.len(), 5);
+    assert!(requests
+        .iter()
+        .all(|(action, _)| *action == PermissionAction::Read));
+    assert_eq!(requests[1].1, normalize_path(&h.resolve("src")));
+    h.write_fixture("src/engine/main.rs", "PRIVATE");
+    h.write_fixture("src/engines", "not a directory");
+    let miss = missing_agent_read(&h, "src/engne/main.rs").await;
+    assert!(miss.ends_with("src/engine/"), "{miss}");
+    assert!(!miss.contains("engines"));
+}
+
+#[tokio::test]
+async fn read_hints_hide_ignored_dotfiles_and_denied_candidates() {
+    let h = Harness::new(AgentMode::Build);
+    h.write_fixture(".gitignore", "src/notes.tmp\nprivate/\n");
+    h.write_fixture("src/.ignore", "notes.log\n");
+    for name in [
+        "notes.tmp",
+        "notes.log",
+        ".notes.txt",
+        "notes.yaml",
+        "notes.md",
+    ] {
+        h.write_fixture(&format!("src/{name}"), "SECRET");
+    }
+    h.permissions.deny_target_containing("notes.yaml");
+    let miss = missing_agent_read(&h, "src/notes.txt").await;
+    assert_eq!(miss.lines().skip(2).collect::<Vec<_>>(), ["src/notes.md"]);
+    assert!(!miss.contains("SECRET"));
+    let requests = h.permissions.requests();
+    for hidden in ["notes.tmp", "notes.log", ".notes.txt"] {
+        assert!(
+            requests.iter().all(|(_, name)| !name.ends_with(hidden)),
+            "{requests:?}"
+        );
+    }
+    h.write_fixture("private/notes.yaml", "SECRET");
+    let miss = missing_agent_read(&h, "private/notes.txt").await;
+    assert_eq!(miss, normalize_path(&h.resolve("private/notes.txt")));
+}
+
+#[tokio::test]
+async fn read_hints_do_not_disclose_candidates_before_listing_approval() {
+    struct DenyDirectory(String, Mutex<Vec<String>>);
+    #[async_trait]
+    impl PermissionRequester for DenyDirectory {
+        async fn request(
+            &self,
+            request: PermissionRequest,
+        ) -> Result<PermissionDecision, PermissionError> {
+            self.1.lock().unwrap().push(request.target.clone());
+            Ok(if request.target == self.0 {
+                PermissionDecision::Deny
+            } else {
+                PermissionDecision::Allow
+            })
+        }
+    }
+    let mut h = Harness::new(AgentMode::Explore);
+    h.write_fixture("src/password.yaml", "SECRET");
+    let directory = normalize_path(&h.resolve("src"));
+    let perms = Arc::new(DenyDirectory(directory.clone(), Mutex::new(Vec::new())));
+    h.ctx.permission_requester = perms.clone();
+    let requested = normalize_path(&h.resolve("src/password.txt"));
+    assert_eq!(missing_agent_read(&h, "src/password.txt").await, requested);
+    assert_eq!(*perms.1.lock().unwrap(), [requested, directory]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn read_hints_skip_links_and_fail_closed_on_unsafe_ignore_files() {
+    let h = Harness::new(AgentMode::Build);
+    let outside = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(outside.path(), h.root().join("notes.dir")).unwrap();
+    h.write_fixture("notes.md", "ok");
+    let miss = missing_agent_read(&h, "notes.txt").await;
+    assert!(miss.ends_with("notes.md"));
+    assert!(!miss.contains("notes.dir"));
+    std::os::unix::fs::symlink(outside.path(), h.root().join(".ignore")).unwrap();
+    assert_eq!(
+        missing_agent_read(&h, "notes.txt").await,
+        normalize_path(&h.resolve("notes.txt"))
+    );
+}
+
+#[tokio::test]
+async fn read_hints_fail_closed_on_oversized_policy_without_changing_direct_reads() {
+    let h = Harness::new(AgentMode::Build);
+    h.write_fixture("notes.md", "SECRET");
+    h.write_fixture(".gitignore", "# ignored\n".repeat(8000));
+    let expected = normalize_path(&h.resolve("notes.txt"));
+    assert_eq!(missing_agent_read(&h, "notes.txt").await, expected);
+    let count = h.permissions.requests().len();
+    let result = ReadTool::new()
+        .execute(json!({"path":"notes.txt"}), &h.ctx)
+        .await;
+    assert!(matches!(result,Err(ToolError::NotFound(miss)) if miss==expected));
+    assert_eq!(h.permissions.requests().len(), count + 1);
 }

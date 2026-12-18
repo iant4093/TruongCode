@@ -214,12 +214,26 @@ impl SteerState {
 #[derive(Debug, Default)]
 pub(crate) struct SteerChannel {
     state: Mutex<SteerState>,
+    submitted: tokio::sync::Notify,
 }
 
 impl SteerChannel {
     pub(crate) fn new() -> Self {
-        Self {
-            state: Mutex::new(SteerState::default()),
+        Self::default()
+    }
+
+    pub(crate) fn submit(&self, prompt: &str) -> Result<SteerMessage, SteerError> {
+        let accepted = self.with(|state| state.submit(prompt))?;
+        self.submitted.notify_waiters();
+        Ok(accepted)
+    }
+
+    /// Register before inspecting the queue so a concurrent steer cannot
+    /// slip between the pending check and suspension.
+    pub(crate) async fn wait_for_input(&self) {
+        let notification = self.submitted.notified();
+        if self.with(|state| state.pending()) == 0 {
+            notification.await;
         }
     }
 

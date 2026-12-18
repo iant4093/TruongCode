@@ -1,0 +1,117 @@
+import assert from 'node:assert/strict';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import test from 'node:test';
+import { mac, windows, manifest, platformKey, stage, verifyUpdater, verifyWindowsInstall } from './artifacts.mjs';
+
+function fixture(t) {
+  const bundle = mkdtempSync(join(tmpdir(), 'TruongCode release '));
+  t.after(() => rmSync(bundle, { recursive: true, force: true }));
+  const out = join(bundle, 'release-assets');
+  function put(file, body = file) {
+    const path = join(bundle, file);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, body);
+  }
+  put('dmg/TruongCode_0.1.2_aarch64.dmg');
+  put('macos/TruongCode.app.tar.gz');
+  put('macos/TruongCode.app.tar.gz.sig', 'mac-signature');
+  put('nsis/TruongCode_0.1.2_x64-setup.exe');
+  put('nsis/TruongCode_0.1.2_x64-setup.exe.sig', 'windows-signature\n');
+  put('nsis/TruongCode_0.1.1_x64-setup.exe');
+  put('nsis/TruongCode_0.1.2_arm64-setup.exe');
+  return { bundle, out, put };
+}
+
+test('explicit target determines updater platform even on a cross build', () => {
+  assert.equal(platformKey('x86_64-pc-windows-gnu', 'darwin', 'arm64'), windows);
+  assert.equal(platformKey('x86_64-pc-windows-msvc'), windows);
+  assert.equal(platformKey('aarch64-apple-darwin', 'win32', 'x64'), mac);
+  assert.equal(platformKey(null, 'win32', 'arm64'), 'windows-aarch64');
+  assert.throws(() => platformKey(null, 'linux', 'x64'), /Unsupported/);
+  assert.throws(() => platformKey('x86_64-unknown-linux-gnu'), /Unsupported/);
+});
+
+test('unsigned builds stage only the current installers', (t) => {
+  const { bundle, out } = fixture(t);
+  stage(bundle, out, mac, '0.1.2', false);
+  stage(bundle, out, windows, '0.1.2', false);
+  const exe = join(out, 'TruongCode-Windows-Setup.exe');
+  assert.equal(readFileSync(exe, 'utf8'), 'nsis/TruongCode_0.1.2_x64-setup.exe');
+  assert.ok(existsSync(join(out, 'TruongCode-macOS.dmg')));
+  assert.ok(!existsSync(exe + '.sig'));
+  assert.ok(!existsSync(join(out, 'TruongCode-macOS.app.tar.gz')));
+});
+
+test('wrong version, ambiguous payload and empty signature stop staging', (t) => {
+  const { bundle, out, put } = fixture(t);
+  assert.throws(() => stage(bundle, out, windows, '0.1.3', true), /got 0/);
+  put('nsis/TruongCode_0.1.2_x64-setup.exe.sig', '  ');
+  assert.throws(() => stage(bundle, out, windows, '0.1.2', true), /Empty updater signature/);
+  put('nsis/other_0.1.2_x64-setup.exe');
+  assert.throws(() => stage(bundle, out, windows, '0.1.2', true), /got 2/);
+});
+
+test('manifest requires both signed packages, DMG and CLI archives', (t) => {
+  const { bundle, out, put } = fixture(t);
+  const release = () => manifest(out, 'iant4093/TruongCode', '0.1.2', 'notes');
+  stage(bundle, out, mac, '0.1.2', true);
+  stage(bundle, out, windows, '0.1.2', true);
+  assert.throws(release, /TruongCode-CLI/);
+  put('release-assets/TruongCode-CLI-macOS-arm64.tar.gz');
+  put('release-assets/TruongCode-CLI-Windows-x64.zip');
+  const data = release();
+  assert.deepEqual(data.platforms[windows], {
+    url: 'https://github.com/iant4093/TruongCode/releases/download/v0.1.2/TruongCode-Windows-Setup.exe',
+    signature: 'windows-signature',
+  });
+  assert.equal(data.platforms[mac].signature, 'mac-signature');
+  assert.equal(data.notes, 'notes');
+  put('release-assets/TruongCode-macOS.dmg', '');
+  assert.throws(release, /empty asset/);
+  put('release-assets/TruongCode-macOS.dmg');
+  rmSync(join(out, 'TruongCode-Windows-Setup.exe.sig'));
+  assert.throws(release, /Setup.exe.sig/);
+});
+
+test('updater verification binds payload, key, signed comment and release version', (t) => {
+  const { bundle, put } = fixture(t);
+  const name = 'nsis/TruongCode_0.1.2_x64-setup.exe';
+  const file = join(bundle, name);
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+  const raw = Buffer.from(publicKey.export({ format: 'jwk' }).x, 'base64url');
+  const encode = (...blocks) => Buffer.concat(blocks).toString('base64');
+  const wrap = (content) => Buffer.from('untrusted comment: test\n' + content + '\n').toString('base64');
+  const key = wrap(encode(Buffer.from('Ed12345678'), raw));
+  const proof = sign(null, createHash('blake2b512').update(readFileSync(file)).digest(), privateKey);
+  const comment = 'timestamp:123\tfile:installer.exe\tversion:0.1.2';
+  const stamp = sign(null, Buffer.concat([proof, Buffer.from(comment)]), privateKey);
+  const signature = (text) => wrap([
+    encode(Buffer.from('ED12345678'), proof),
+    'trusted comment: ' + text,
+    encode(stamp),
+  ].join('\n'));
+  verifyUpdater(file, signature(comment), key, '0.1.2');
+  assert.throws(() => verifyUpdater(file, signature(comment), key, '0.1.3'), /Invalid updater/);
+  assert.throws(() => verifyUpdater(file, signature('changed ' + comment), key, '0.1.2'), /Invalid updater/);
+  const other = wrap(encode(Buffer.from('Ed12345678'), Buffer.alloc(32)));
+  assert.throws(() => verifyUpdater(file, signature(comment), other, '0.1.2'), /Invalid updater/);
+  put(name, 'different payload');
+  assert.throws(() => verifyUpdater(file, signature(comment), key, '0.1.2'), /Invalid updater/);
+});
+
+test('installer check requires the NSIS marker and protects every other byte', (t) => {
+  const { bundle, put } = fixture(t);
+  const check = () => verifyWindowsInstall(join(bundle, 'build.exe'), join(bundle, 'installed.exe'));
+  put('build.exe', 'MZ__TAURI_BUNDLE_TYPE_VAR_UNKpayload');
+  put('installed.exe', 'MZ__TAURI_BUNDLE_TYPE_VAR_NSSpayload');
+  check();
+  put('installed.exe', 'MZ__TAURI_BUNDLE_TYPE_VAR_NSSpayloAd');
+  assert.throws(check, /differs/);
+  put('installed.exe', 'MZ__TAURI_BUNDLE_TYPE_VAR_UNKpayload');
+  assert.throws(check, /differs/);
+  put('build.exe', 'MZ__TAURI_BUNDLE_TYPE_VAR_UNK__TAURI_BUNDLE_TYPE_VAR_UNK');
+  assert.throws(check, /single Tauri/);
+});

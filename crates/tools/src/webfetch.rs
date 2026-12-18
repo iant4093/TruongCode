@@ -1,13 +1,16 @@
-//! HTML-to-Markdown web fetch tool (owned by T1.B2).
+//! Permission-checked HTTP(S) retrieval of bounded textual content.
+
+mod format;
 
 use std::time::Duration;
 
 use async_trait::async_trait;
 use opencode_core::{PermissionAction, Tool, ToolContext, ToolDefinition, ToolError, ToolOutput};
-use reqwest::header::CONTENT_TYPE;
+use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use self::format::{Content, Format};
 use crate::truncate::MAX_TOOL_OUTPUT_BYTES;
 
 /// Default request timeout in milliseconds.
@@ -19,7 +22,7 @@ const MAX_RESPONSE_BYTES: usize = 5 * 1024 * 1024;
 /// Marker appended when converted content is cut to [`MAX_TOOL_OUTPUT_BYTES`].
 const TRUNCATION_MARKER: &str = "\n\n... [response truncated to 32 KiB]";
 
-/// Fetch an HTTP(S) URL and return compact text/Markdown.
+/// Fetch an HTTP(S) URL as Markdown, plain text or HTML source.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct WebfetchTool;
 
@@ -33,6 +36,8 @@ impl WebfetchTool {
 struct WebfetchArgs {
     url: String,
     #[serde(default)]
+    format: Format,
+    #[serde(default)]
     timeout_ms: Option<u64>,
 }
 
@@ -45,7 +50,7 @@ impl Tool for WebfetchTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition::new(
             self.name(),
-            "Fetch content from an HTTP or HTTPS URL. HTML is converted to compact Markdown with htmd; \
+            "Fetch an HTTP or HTTPS URL as Markdown (default), plain text or raw HTML. Binary files are rejected; \
              other text passes through. Responses are capped at 5 MB and returned output at 32 KiB. \
              Redirects are not followed; fetch the final URL directly.",
             json!({
@@ -54,6 +59,12 @@ impl Tool for WebfetchTool {
                     "url": {
                         "type": "string",
                         "description": "The HTTP or HTTPS URL to fetch."
+                    },
+                    "format": {
+                        "type": "string",
+                        "enum": ["text", "markdown", "html"],
+                        "default": "markdown",
+                        "description": "For HTML pages return plain text, Markdown with links, or raw HTML source. Other textual responses are returned as received."
                     },
                     "timeout_ms": {
                         "type": "integer",
@@ -76,16 +87,15 @@ impl Tool for WebfetchTool {
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let args: WebfetchArgs = serde_json::from_value(args)
-            .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
+            .map_err(|error| ToolError::InvalidArguments(format!("Invalid arguments: {error}")))?;
         if args.timeout_ms == Some(0) {
             return Err(ToolError::InvalidInput(
                 "timeout_ms must be greater than 0".to_owned(),
             ));
         }
 
-        let parsed = reqwest::Url::parse(&args.url).map_err(|error| {
-            ToolError::InvalidInput(format!("invalid URL `{}`: {error}", args.url))
-        })?;
+        let parsed = reqwest::Url::parse(&args.url)
+            .map_err(|error| ToolError::InvalidInput(format!("invalid URL: {error}")))?;
         match parsed.scheme() {
             "http" | "https" => {}
             scheme => {
@@ -95,16 +105,16 @@ impl Tool for WebfetchTool {
             }
         }
         if parsed.host_str().is_none() {
-            return Err(ToolError::InvalidInput(format!(
-                "URL has no host: {}",
-                args.url
-            )));
+            return Err(ToolError::InvalidInput("URL has no host".into()));
         }
 
         // The permission target is the exact URL string as supplied by the model.
         ctx.check_permission(PermissionAction::Webfetch, args.url.clone())
             .await?;
 
+        // HTTP failures must not echo URLs containing credentials, query
+        // tokens, private paths or server-supplied redirect destinations.
+        let origin = format!("{}/", parsed.origin().ascii_serialization());
         let timeout = Duration::from_millis(args.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS));
         // Redirects are never followed automatically: the permission check above
         // covers only `args.url`, and a redirect could point at a different origin
@@ -119,30 +129,23 @@ impl Tool for WebfetchTool {
 
         let mut response = client
             .get(parsed)
+            .header(ACCEPT, args.format.accept())
             .send()
             .await
-            .map_err(|error| map_request_error(&args.url, timeout, &error))?;
+            .map_err(|error| map_request_error(&origin, timeout, error))?;
 
         let status = response.status();
         if status.is_redirection() {
             let reason = status.canonical_reason().unwrap_or("Redirect");
-            let location = response
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or("(no Location header)");
             return Err(ToolError::Other(format!(
-                "request to {} was redirected (HTTP {} {reason}) to {}; redirects are not followed automatically, fetch the final URL directly so it is permission-checked",
-                args.url,
-                status.as_u16(),
-                location
+                "request to {origin} was redirected (HTTP {} {reason}); redirects are not followed automatically, fetch the final URL directly so it is permission-checked",
+                status.as_u16()
             )));
         }
         if !status.is_success() {
             let reason = status.canonical_reason().unwrap_or("Unknown Status");
             return Err(ToolError::Other(format!(
-                "request to {} failed with HTTP status {} {reason}",
-                args.url,
+                "request to {origin} failed with HTTP status {} {reason}",
                 status.as_u16()
             )));
         }
@@ -150,13 +153,15 @@ impl Tool for WebfetchTool {
         let content_type = response
             .headers()
             .get(CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or("")
+            .map(|value| value.to_str().map_err(|_| Content::unsupported()))
+            .transpose()?
+            .unwrap_or_default()
             .to_owned();
+        let kind = Content::parse(&content_type)?;
 
         if let Some(length) = response.content_length() {
             if length > MAX_RESPONSE_BYTES as u64 {
-                return Err(body_too_large(&args.url, MAX_RESPONSE_BYTES));
+                return Err(body_too_large(&origin, MAX_RESPONSE_BYTES));
             }
         }
 
@@ -164,28 +169,18 @@ impl Tool for WebfetchTool {
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|error| map_request_error(&args.url, timeout, &error))?
+            .map_err(|error| map_request_error(&origin, timeout, error))?
         {
             if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
-                return Err(body_too_large(&args.url, MAX_RESPONSE_BYTES));
+                return Err(body_too_large(&origin, MAX_RESPONSE_BYTES));
             }
             body.extend_from_slice(&chunk);
         }
 
-        let raw_text = String::from_utf8_lossy(&body).into_owned();
-        let is_html = content_type.to_ascii_lowercase().contains("html")
-            || (content_type.is_empty() && looks_like_html(&raw_text));
-        let converted = if is_html {
-            htmd::convert(raw_text.as_str()).map_err(|error| {
-                ToolError::Other(format!(
-                    "failed to convert HTML from {} to Markdown: {error}",
-                    args.url
-                ))
-            })?
-        } else {
-            raw_text
-        };
-
+        let bytes = body.len();
+        let converted = tokio::task::spawn_blocking(move || args.format.render(body, kind))
+            .await
+            .map_err(|_| ToolError::Other("Could not process the web response.".into()))??;
         let (content, truncated) = truncate_to_byte_cap(converted, MAX_TOOL_OUTPUT_BYTES);
 
         Ok(ToolOutput {
@@ -195,7 +190,8 @@ impl Tool for WebfetchTool {
                 "url": args.url,
                 "status": status.as_u16(),
                 "content_type": content_type,
-                "bytes": body.len(),
+                "bytes": bytes,
+                "format": args.format,
                 "truncated": truncated,
             }),
             truncated,
@@ -205,14 +201,14 @@ impl Tool for WebfetchTool {
 }
 
 /// Convert a response body into a readable typed error.
-fn map_request_error(url: &str, timeout: Duration, error: &reqwest::Error) -> ToolError {
+fn map_request_error(url: &str, timeout: Duration, error: reqwest::Error) -> ToolError {
     if error.is_timeout() {
         ToolError::Timeout(format!(
             "request to {url} timed out after {} ms",
             timeout.as_millis()
         ))
     } else {
-        ToolError::Other(format!("failed to fetch {url}: {error}"))
+        ToolError::Other(format!("failed to fetch {url}: {}", error.without_url()))
     }
 }
 
@@ -220,13 +216,6 @@ fn body_too_large(url: &str, limit: usize) -> ToolError {
     ToolError::Other(format!(
         "response body for {url} exceeds the 5 MB limit ({limit} bytes)"
     ))
-}
-
-/// Sniff an HTML document when the server omitted `Content-Type`.
-fn looks_like_html(text: &str) -> bool {
-    let prefix: String = text.trim_start().chars().take(64).collect();
-    let prefix = prefix.to_ascii_lowercase();
-    prefix.starts_with("<!doctype html") || prefix.starts_with("<html")
 }
 
 /// Cut `text` to at most `max_bytes` UTF-8 bytes on a char boundary, appending

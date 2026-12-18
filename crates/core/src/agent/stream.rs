@@ -19,8 +19,8 @@ use super::call::{ParsedCall, PendingCall};
 /// How a provider stream stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StreamStop {
-    /// A `Done` chunk was received: the step completed normally.
-    Done,
+    /// Provider finished streaming. Its reason determines whether calls are safe.
+    Done(super::continuation::Finish),
     /// The turn's cancellation token fired while consuming the stream.
     Cancelled,
     /// The provider yielded an error or the stream ended without `Done`.
@@ -192,7 +192,7 @@ pub(crate) async fn consume_provider_stream(
             biased;
             _ = cancel.cancelled() => return StreamStop::Cancelled,
             item = stream.next() => match item {
-                Some(Ok(StreamChunk::Done { .. })) => return StreamStop::Done,
+                Some(Ok(StreamChunk::Done { stop_reason })) => return StreamStop::Done(super::continuation::Finish::classify(&stop_reason)),
                 Some(Ok(chunk)) => accumulator.apply(chunk, session_id, message_id, events),
                 Some(Err(error)) => return StreamStop::Failed(error),
                 None => {

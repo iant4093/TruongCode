@@ -1,6 +1,7 @@
 // Pure collapsed tool-summary helper: friendly names, counts, running state,
 // errors, hidden todowrite rows and the newest diff target.
 import { describe, expect, it } from 'vitest';
+import { summarizeToolCall } from '../lib/format';
 import type { ToolStepView } from '../lib/ledger';
 import { friendlyToolName, newestDiffCallId, summarizeTools } from '../lib/toolSummary';
 
@@ -141,4 +142,51 @@ describe('summarizeTools', () => {
     expect(summary.label).toBe('Using Bash…');
     expect(summary.diffCallId).not.toBeNull();
   });
+});
+
+it('groups worker actions and shell logs without exposing tool inputs', () => {
+  const agent = (args: object) => tool({ name: 'subagent', arguments: { prompt: 'private', ...args } });
+  const result = summarizeTools([
+    agent({ thread: 'files', background: true }), agent({ action: 'steer' }),
+    agent({ action: 'list' }), agent({ action: 'wait' }), agent({ action: 'cancel' }),
+    agent({ resume: true }), tool({ name: 'bash_output', arguments: { shell_id: 'list' } }),
+    tool({ name: 'bash_output', arguments: { offset: 1 } }),
+  ]);
+  expect(result.label).toBe('Used 8 tools · Background Explore, Agent steering, Agent list, Agent wait, Stop agent, Agent follow-up, Shell jobs, Shell log');
+  expect(friendlyToolName('constructor')).toBe('Constructor');
+});
+
+it('shows a safe thread label when waiting for a worker', () => {
+  const waiting = (thread?: string) => summarizeTools([
+    tool({ name: 'subagent', status: 'running', arguments: { action: 'wait', thread } }),
+  ]).label;
+  expect(waiting('parser')).toBe('Waiting for parser…');
+  expect(waiting()).toBe('Waiting for an agent…');
+  expect(waiting('secret / path')).toBe('Waiting for an agent…');
+});
+
+it('describes active shell and agent actions without printing the command or prompt', () => {
+  const active = (name: string, args: object) => summarizeTools([
+    tool({ name, status: 'running', arguments: args }),
+  ]).label;
+  expect(active('bash_kill', { command: 'secret' })).toBe('Stopping shell…');
+  expect(active('bash_output', { shell_id: 'list' })).toBe('Listing shells…');
+  expect(active('subagent', { action: 'steer', thread: 'audit', prompt: 'secret' })).toBe('Steering audit…');
+  expect(active('subagent', { resume: true, thread: 'audit' })).toBe('Resuming audit…');
+  expect(active('subagent', { background: true, thread: 'audit' })).toBe('Starting audit…');
+});
+
+it('distinguishes background roles, mixed waiting, catalog discovery and session navigation', () => {
+  const summarize = (name: string, args: object, running = false) => summarizeTools([
+    tool({ name, status: running ? 'running' : 'completed', arguments: args }),
+  ]).label;
+  expect(summarize('subagent', { background: true, agent: 'general' })).toContain('Background General');
+  expect(summarize('subagent', { background: true, agent: 'writer' })).toContain('Background agent');
+  expect(summarize('subagent', { action: 'wait', include_shells: true }, true)).toBe('Waiting for a job…');
+  expect(summarize('subagent', { action: 'models' }, true)).toBe('Listing agent models…');
+  expect(summarize('bash', { yield_ms: 500, command: 'private' }, true)).toBe('Running command…');
+  expect(summarize('cd', { path: 'example' }, true)).toBe('Changing directory…');
+  expect(summarizeToolCall('cd', { path: null })).toBe('Workspace root');
+  expect(summarizeToolCall('subagent', { description: 'Short label', prompt: 'private' })).toBe('Short label');
+  expect(summarizeToolCall('subagent', { action: 'cancel', thread: 'parser' })).toBe('cancel · parser');
 });

@@ -7,6 +7,7 @@
 //! * `enable_raw_mode` -> `disable_raw_mode`
 //! * `EnterAlternateScreen` -> `LeaveAlternateScreen`
 //! * `EnableMouseCapture` -> `DisableMouseCapture`
+//! * EnableBracketedPaste -> DisableBracketedPaste
 //! * `Hide` -> `Show`
 //!
 //! [`install_panic_hook`] chains a hook that calls [`restore_terminal`] *before*
@@ -21,7 +22,9 @@
 use std::io::{self, Stdout, Write};
 
 use crossterm::cursor::{Hide, Show};
-use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
+use crossterm::event::{
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -76,7 +79,13 @@ impl Drop for TerminalGuard {
 pub fn restore_terminal() {
     let _ = disable_raw_mode();
     let mut stdout = io::stdout();
-    let _ = execute!(stdout, LeaveAlternateScreen, DisableMouseCapture, Show);
+    let _ = execute!(
+        stdout,
+        DisableBracketedPaste,
+        DisableMouseCapture,
+        LeaveAlternateScreen,
+        Show
+    );
     let _ = stdout.flush();
 }
 
@@ -104,7 +113,13 @@ pub fn enter_terminal() -> io::Result<(TerminalGuard, TuiTerminal)> {
     enable_raw_mode()?;
     let guard = TerminalGuard::new(restore_terminal);
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture, Hide)?;
+    execute!(
+        stdout,
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        EnableBracketedPaste,
+        Hide
+    )?;
     stdout.flush()?;
     let backend = CrosstermBackend::new(stdout);
     let terminal = Terminal::new(backend)?;

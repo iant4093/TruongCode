@@ -1268,3 +1268,61 @@ fn tool_result_image_parts_round_trip_without_a_migration_change() {
         "no schema migration was added for tool-result images"
     );
 }
+
+#[test]
+fn simultaneous_turn_runtimes_persist_every_message_in_sequence() {
+    let (_dir, path, db) = open_temp_repository();
+    let session = db
+        .create_session(&NewSession::new("/project", "model"))
+        .unwrap();
+    let start = std::sync::Arc::new(std::sync::Barrier::new(4));
+    let connections: Vec<_> = (0..4)
+        .map(|_| SqliteRepository::open(&path).unwrap())
+        .collect();
+    let writers: Vec<_> = connections
+        .into_iter()
+        .enumerate()
+        .map(|(worker, repo)| {
+            let start = start.clone();
+            std::thread::spawn(move || -> Result<Vec<(i64, Uuid)>, StorageError> {
+                start.wait();
+                let mut written = Vec::new();
+                for step in 0..16 {
+                    let prompt = Message::text(
+                        session.id,
+                        Role::User,
+                        format!("worker {worker} step {step}"),
+                        now_millis(),
+                    );
+                    let seq = repo.append_message(&prompt)?;
+                    written.push((seq, prompt.id));
+                    let reply = Message::text(session.id, Role::Assistant, "answer", now_millis());
+                    let seq = repo.save_message(&reply)?;
+                    assert_eq!(repo.save_message(&reply)?, seq);
+                    written.push((seq, reply.id));
+                    repo.update_session_title(session.id, format!("step {step}"))?;
+                }
+                Ok(written)
+            })
+        })
+        .collect();
+    let results: Vec<_> = writers
+        .into_iter()
+        .map(|writer| writer.join().unwrap())
+        .collect();
+    let mut rows: Vec<_> = results
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .into_iter()
+        .flatten()
+        .collect();
+    rows.sort();
+    let history = db.load_messages(session.id).unwrap();
+    assert_eq!(history.len(), 128);
+    assert_eq!(rows.len(), history.len());
+    for ((seq, id), (index, message)) in rows.iter().zip(history.iter().enumerate()) {
+        assert_eq!(*seq, index as i64);
+        assert_eq!(*id, message.id);
+    }
+}

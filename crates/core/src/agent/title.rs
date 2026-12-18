@@ -1,13 +1,13 @@
-//! Detached asynchronous session titling.
+//! Session titling. Interactive hosts detach the task.
 //!
 //! After the first successful (`Completed`) turn of a still-untitled session,
-//! [`AgentRunner::run_turn`](super::AgentRunner::run_turn) spawns a **detached**
+//! Interactive [`AgentRunner::run_turn`](super::AgentRunner::run_turn) spawns a **detached**
 //! `tokio::spawn` task (never awaited, so the UI is never blocked) that asks
 //! the configured cheap/explore model for a short title, persists it through
 //! [`MessageStore::update_session_title`](super::MessageStore::update_session_title)
 //! and publishes [`AgentEvent::SessionUpdated`].
 //!
-//! The title task always sets a non-empty title:
+//! The title task only names sessions that still exist and are still blank.
 //!
 //! * a generated title is collapsed to a single line and cut to
 //!   [`TITLE_MAX_CHARS`] characters; common prefixes (`Title:`) and wrapping
@@ -168,21 +168,19 @@ async fn collect_title(provider: Arc<dyn Provider>, request: CompletionRequest) 
     loop {
         match stream.next().await {
             Some(Ok(StreamChunk::TextDelta(delta))) => text.push_str(&delta),
-            Some(Ok(StreamChunk::Done { .. })) => return Some(text),
+            Some(Ok(StreamChunk::Done { stop_reason })) => {
+                use super::continuation::Finish;
+                return (Finish::classify(&stop_reason) == Finish::Complete).then_some(text);
+            }
             Some(Ok(_)) => {}
             Some(Err(_)) | None => return None,
         }
     }
 }
 
-/// Spawn the detached titling task for `session_id`.
-///
-/// `cheap` is the configured explore provider/model (taken from
-/// [`super::SubagentConfig`]); when `None` the task skips the model call and
-/// uses the prompt fallback. The task is detached: nothing awaits its
-/// `JoinHandle`, and persistence failures only publish a non-fatal
-/// [`AgentEvent::Error`].
-pub(crate) fn spawn_title_task(
+/// Name an untitled session from the provider or a bounded local fallback.
+/// Interactive hosts detach this future. Short-lived hosts finish it before exit.
+pub(crate) async fn finish_title(
     session_id: Uuid,
     first_prompt: String,
     cheap: Option<(Arc<dyn Provider>, ModelSpec)>,
@@ -190,31 +188,43 @@ pub(crate) fn spawn_title_task(
     store: Arc<dyn MessageStore>,
     events: EventBus,
 ) {
-    tokio::spawn(async move {
-        let generated = match cheap {
-            Some((provider, model)) => {
-                request_title(provider, &model, &first_prompt, session_id, timeout).await
-            }
-            None => None,
-        };
-        let title = generated.unwrap_or_else(|| fallback_title(&first_prompt));
-        match store.update_session_title(session_id, &title) {
-            Ok(()) => {
-                events.publish(AgentEvent::SessionUpdated {
-                    session_id,
-                    title: Some(title),
-                    updated_at: now_millis(),
-                });
-            }
-            Err(error) => {
-                events.publish(AgentEvent::Error {
-                    session_id: Some(session_id),
-                    message: format!("failed to persist session title: {error}"),
-                    fatal: false,
-                });
-            }
+    let generated = match cheap {
+        Some((provider, model)) => {
+            request_title(provider, &model, &first_prompt, session_id, timeout).await
         }
-    });
+        None => None,
+    };
+    let title = generated.unwrap_or_else(|| fallback_title(&first_prompt));
+    // The user may have named or deleted the session while the title
+    // provider was streaming. Never apply a stale response or fallback.
+    match store.session_title(session_id) {
+        Ok(Some(current)) if current.trim().is_empty() => {}
+        Ok(_) => return,
+        Err(error) => {
+            events.publish(AgentEvent::Error {
+                session_id: Some(session_id),
+                message: format!("failed to recheck session title: {error}"),
+                fatal: false,
+            });
+            return;
+        }
+    }
+    match store.update_session_title(session_id, &title) {
+        Ok(()) => {
+            events.publish(AgentEvent::SessionUpdated {
+                session_id,
+                title: Some(title),
+                updated_at: now_millis(),
+            });
+        }
+        Err(error) => {
+            events.publish(AgentEvent::Error {
+                session_id: Some(session_id),
+                message: format!("failed to persist session title: {error}"),
+                fatal: false,
+            });
+        }
+    }
 }
 
 #[cfg(test)]

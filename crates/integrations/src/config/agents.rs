@@ -83,6 +83,7 @@ use opencode_core::permission::{
 
 use super::error::ConfigError;
 use super::frontmatter;
+use super::fs_util::{guard_discovery_parent, read_definition};
 use super::instructions::ConfigScope;
 use super::paths::ConfigPaths;
 
@@ -277,6 +278,9 @@ pub fn load_custom_agents(paths: &ConfigPaths) -> Result<LoadedCustomAgents, Con
         (&paths.project_agents_dir, ConfigScope::Project),
     ];
     for (directory, scope) in directories {
+        if scope == ConfigScope::Project {
+            guard_discovery_parent(&paths.workspace_root, directory)?;
+        }
         load_directory(directory, scope, &mut loaded)?;
     }
     Ok(loaded)
@@ -481,7 +485,7 @@ fn parse_agent_file(
             metadata.len()
         ));
     }
-    let source = match fs::read_to_string(path) {
+    let source = match read_definition(path, scope, CUSTOM_AGENT_MAX_BYTES as u64) {
         Ok(source) => source,
         Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
             return Err(format!("`{}`: file is not valid UTF-8", path.display()))
@@ -1111,6 +1115,9 @@ pub fn load_custom_agent_manager(
         (&paths.project_agents_dir, ConfigScope::Project, false),
     ];
     for (directory, scope, alias) in directories {
+        if scope == ConfigScope::Project {
+            guard_discovery_parent(&paths.workspace_root, directory)?;
+        }
         collect_agent_rows(directory, scope, alias, &mut candidates, &mut notices)?;
     }
 

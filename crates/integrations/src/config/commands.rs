@@ -39,6 +39,7 @@ use thiserror::Error;
 
 use super::error::ConfigError;
 use super::frontmatter;
+use super::fs_util::{guard_discovery_parent, project_path, read_definition, PROJECT_FILE_LIMIT};
 use super::instructions::ConfigScope;
 use super::paths::ConfigPaths;
 
@@ -115,11 +116,13 @@ pub fn load_commands(
 ) -> Result<BTreeMap<String, CommandDefinition>, ConfigError> {
     let mut commands = BTreeMap::new();
     load_directory(
+        &paths.workspace_root,
         &paths.global_commands_dir,
         ConfigScope::Global,
         &mut commands,
     )?;
     load_directory(
+        &paths.workspace_root,
         &paths.project_commands_dir,
         ConfigScope::Project,
         &mut commands,
@@ -127,11 +130,25 @@ pub fn load_commands(
     Ok(commands)
 }
 
+fn is_command_file(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| {
+        if cfg!(windows) {
+            ext.eq_ignore_ascii_case("md")
+        } else {
+            ext == "md"
+        }
+    })
+}
+
 fn load_directory(
+    workspace: &Path,
     directory: &Path,
     scope: ConfigScope,
     commands: &mut BTreeMap<String, CommandDefinition>,
 ) -> Result<(), ConfigError> {
+    if scope == ConfigScope::Project && project_path(workspace, directory)?.is_none() {
+        return Ok(());
+    }
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -150,8 +167,11 @@ fn load_directory(
             source,
         })?;
         let path = entry.path();
-        if path.extension().and_then(|extension| extension.to_str()) != Some("md") {
+        if !is_command_file(&path) {
             continue;
+        }
+        if scope == ConfigScope::Project {
+            project_path(workspace, &path)?;
         }
         if !path.is_file() {
             continue;
@@ -161,13 +181,17 @@ fn load_directory(
     paths.sort();
 
     for path in paths {
-        let command = parse_command(&path, scope)?;
+        let command = parse_command(workspace, &path, scope)?;
         commands.insert(command.name.clone(), command);
     }
     Ok(())
 }
 
-fn parse_command(path: &Path, scope: ConfigScope) -> Result<CommandDefinition, ConfigError> {
+fn parse_command(
+    workspace: &Path,
+    path: &Path,
+    scope: ConfigScope,
+) -> Result<CommandDefinition, ConfigError> {
     let name = path
         .file_stem()
         .and_then(|stem| stem.to_str())
@@ -176,10 +200,7 @@ fn parse_command(path: &Path, scope: ConfigScope) -> Result<CommandDefinition, C
             path: path.to_path_buf(),
             message: "command filename is not valid UTF-8".to_owned(),
         })?;
-    let source = fs::read_to_string(path).map_err(|source| ConfigError::Read {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    let source = super::fs_util::read_discovered(workspace, path, scope)?;
     command_from_source(&name, &source, path, scope)
         .map(|(definition, _extra_fields)| definition)
         .map_err(|message| ConfigError::Parse {
@@ -403,6 +424,7 @@ pub fn load_custom_commands(paths: &ConfigPaths) -> Result<LoadedCustomCommands,
         &mut global_extra,
         &mut notices,
     )?;
+    guard_discovery_parent(&paths.workspace_root, &paths.project_commands_dir)?;
     collect_directory(
         &paths.project_commands_dir,
         ConfigScope::Project,
@@ -491,7 +513,7 @@ fn collect_directory(
             source,
         })?;
         let path = entry.path();
-        if path.extension().and_then(|extension| extension.to_str()) != Some("md") {
+        if !is_command_file(&path) {
             continue;
         }
         match fs::symlink_metadata(&path) {
@@ -526,7 +548,7 @@ fn collect_directory(
             ));
             continue;
         };
-        let source = match fs::read_to_string(&path) {
+        let source = match read_definition(&path, scope, PROJECT_FILE_LIMIT) {
             Ok(source) => source,
             Err(error) => {
                 notices.push(format!(
@@ -1083,23 +1105,10 @@ fn write_atomic(
     Ok(())
 }
 
-#[cfg(not(windows))]
+// Rust's rename replaces an existing file on Windows as well. A sharing
+// violation or other failure must leave the last saved version intact.
 fn replace_file(temp: &Path, target: &Path) -> std::io::Result<()> {
     fs::rename(temp, target)
-}
-
-#[cfg(windows)]
-fn replace_file(temp: &Path, target: &Path) -> std::io::Result<()> {
-    match fs::rename(temp, target) {
-        Ok(()) => Ok(()),
-        Err(error) if target.exists() => {
-            // Windows cannot rename over an existing file; remove it first.
-            // The temp file is complete and synced before the target is touched.
-            fs::remove_file(target)?;
-            fs::rename(temp, target).map_err(|_| error)
-        }
-        Err(error) => Err(error),
-    }
 }
 
 /// Delete one project or global custom command file (T79).
@@ -1203,13 +1212,19 @@ pub fn parse_command_draft(draft: &str) -> Option<CommandDraft<'_>> {
         });
     }
     let next = after.chars().next()?;
-    if !next.is_whitespace() {
+    if !command_whitespace(next) {
         return None;
     }
     Some(CommandDraft {
         name,
-        args_text: after.trim(),
+        args_text: after.trim_matches(command_whitespace),
     })
+}
+
+/// Match ECMAScript whitespace in the desktop and OpenCode parsers. A
+/// pasted BOM separates arguments, while the Unicode NEXT LINE does not.
+fn command_whitespace(ch: char) -> bool {
+    ch == '\u{feff}' || (ch != '\u{85}' && ch.is_whitespace())
 }
 
 /// Length in chars of a leading `[Image <digits>]` attachment marker, if any.
@@ -1230,7 +1245,7 @@ fn image_marker_len(chars: &[char]) -> Option<usize> {
     }
     let mut index = 6;
     let whitespace_start = index;
-    while index < chars.len() && chars[index].is_whitespace() {
+    while index < chars.len() && command_whitespace(chars[index]) {
         index += 1;
     }
     if index == whitespace_start {
@@ -1260,7 +1275,7 @@ pub fn parse_command_arguments(input: &str) -> Vec<String> {
     let mut index = 0usize;
     while index < chars.len() {
         let ch = chars[index];
-        if ch.is_whitespace() {
+        if command_whitespace(ch) {
             index += 1;
             continue;
         }
@@ -1282,7 +1297,7 @@ pub fn parse_command_arguments(input: &str) -> Vec<String> {
         }
         let start = index;
         while index < chars.len()
-            && !chars[index].is_whitespace()
+            && !command_whitespace(chars[index])
             && chars[index] != '"'
             && chars[index] != '\''
         {
@@ -1295,66 +1310,71 @@ pub fn parse_command_arguments(input: &str) -> Vec<String> {
     tokens
 }
 
-/// Expand a custom command template with the text typed after `/name` (T98).
+/// Read a positive, one-based position immediately following a dollar sign.
+/// An oversized position still counts as the highest placeholder, but is
+/// beyond every possible argument list.
+fn positional_placeholder(suffix: &str) -> Option<(usize, &str)> {
+    if !matches!(suffix.as_bytes().first(), Some(b'1'..=b'9')) {
+        return None;
+    }
+    let count = suffix.bytes().take_while(u8::is_ascii_digit).count();
+    let (digits, rest) = suffix.split_at(count);
+    Some((digits.parse().unwrap_or(usize::MAX), rest))
+}
+
+/// Expand a custom command template with the text typed after `/name`.
 ///
-/// Mirrors the desktop [`expandCustomCommandTemplate`]:
+/// The highest numbered placeholder gets its argument and all following
+/// arguments joined by spaces, even if repeated or out of order. Lower
+/// positions get one argument. Missing arguments expand to empty text.
+/// `$ARGUMENTS` keeps the original trimmed input, including its quotes.
 ///
-/// * `$ARGUMENTS` → the full argument text (trimmed);
-/// * `$1`, `$2`, … → positional arguments from [`parse_command_arguments`]
-///   (whitespace separated, quoted strings kept whole; missing → empty);
-/// * when the template has neither placeholder and arguments were typed, the
-///   arguments are appended after a blank line.
-///
-/// Substitution is single-pass: inserted argument text is never re-expanded,
-/// `$0`/`$99`/overflowing indices become empty, and no shell interpolation
-/// (`` !`cmd` ``) is performed. The result is trimmed.
+/// Substitution never re-expands inserted text or evaluates shell commands.
+/// `$0` and positions with leading zeros are literal. When no placeholders
+/// occur, nonempty input is appended after a blank line.
 pub fn expand_command_template(template: &str, args_text: &str) -> String {
-    const PLACEHOLDER: [char; 10] = ['$', 'A', 'R', 'G', 'U', 'M', 'E', 'N', 'T', 'S'];
-    let args = args_text.trim();
-    let positional = if args.is_empty() {
-        Vec::new()
-    } else {
+    let args = args_text.trim_matches(command_whitespace);
+    let mut parts = template.split('$');
+    let prefix = parts.next().unwrap_or_default();
+    let highest = parts
+        .clone()
+        .filter_map(|part| positional_placeholder(part).map(|(number, _)| number))
+        .max();
+    let positional = if highest.is_some() {
         parse_command_arguments(args)
+    } else {
+        Vec::new()
     };
-    let chars: Vec<char> = template.chars().collect();
+    let tail = highest
+        .and_then(|number| positional.get(number - 1..))
+        .map(|values| values.join(" "))
+        .unwrap_or_default();
+
     let mut output = String::with_capacity(template.len() + args.len());
-    let mut used = false;
-    let mut index = 0usize;
-    while index < chars.len() {
-        if chars[index] == '$' {
-            if chars.len() - index >= PLACEHOLDER.len()
-                && chars[index..index + PLACEHOLDER.len()] == PLACEHOLDER
-            {
-                used = true;
-                output.push_str(args);
-                index += PLACEHOLDER.len();
-                continue;
+    output.push_str(prefix);
+    let mut used = highest.is_some();
+    for part in parts {
+        if let Some(rest) = part.strip_prefix("ARGUMENTS") {
+            used = true;
+            output.push_str(args);
+            output.push_str(rest);
+        } else if let Some((number, rest)) = positional_placeholder(part) {
+            if Some(number) == highest {
+                output.push_str(&tail);
+            } else if let Some(value) = positional.get(number - 1) {
+                output.push_str(value);
             }
-            let mut end = index + 1;
-            while end < chars.len() && chars[end].is_ascii_digit() {
-                end += 1;
-            }
-            if end > index + 1 {
-                used = true;
-                let digits: String = chars[index + 1..end].iter().collect();
-                if let Some(position) = digits.parse::<usize>().ok().and_then(|n| n.checked_sub(1))
-                {
-                    if let Some(value) = positional.get(position) {
-                        output.push_str(value);
-                    }
-                }
-                index = end;
-                continue;
-            }
+            output.push_str(rest);
+        } else {
+            output.push('$');
+            output.push_str(part);
         }
-        output.push(chars[index]);
-        index += 1;
     }
     if !used && !args.is_empty() {
         output.push_str("\n\n");
         output.push_str(args);
     }
-    output.trim().to_owned()
+    output.trim_matches(command_whitespace).to_owned()
 }
 
 #[cfg(test)]
@@ -1364,6 +1384,15 @@ mod tests {
 
     use std::fs;
     use std::path::Path;
+
+    #[test]
+    fn failed_replacement_preserves_the_previous_version() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("existing.md");
+        fs::write(&target, "original").unwrap();
+        assert!(replace_file(&dir.path().join("missing.tmp"), &target).is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "original");
+    }
 
     struct Fixture {
         dir: TempDir,
@@ -2412,8 +2441,12 @@ mod tests {
 
         // Positional args, quoted strings kept whole, missing ones empty.
         assert_eq!(
-            expand_command_template("Compare $1 with $2", "alpha \"two words\" extra"),
+            expand_command_template("Compare $1 with $2", "alpha \"two words\""),
             "Compare alpha with two words"
+        );
+        assert_eq!(
+            expand_command_template("Compare $1 with $2", "alpha \"two words\" extra"),
+            "Compare alpha with two words extra"
         );
         assert_eq!(
             expand_command_template("First: $1 / missing: $2 / again: $1", "only"),
@@ -2426,7 +2459,50 @@ mod tests {
         );
         assert_eq!(
             expand_command_template("Zero: $0 / huge: $99999999999999999999999", "a"),
-            "Zero:  / huge:"
+            "Zero: $0 / huge:"
+        );
+    }
+
+    #[test]
+    fn highest_command_position_collects_the_tail_wherever_it_occurs() {
+        assert_eq!(
+            expand_command_template("$1 | $2", "\u{feff}one\u{feff}two\u{85}three\u{a0}four"),
+            "one | two\u{85}three four"
+        );
+        assert_eq!(
+            expand_command_template(
+                "$3 | $1 | $3",
+                "one two \"three  words\"\n\t'four five' six"
+            ),
+            "three  words four five six | one | three  words four five six"
+        );
+        assert_eq!(
+            expand_command_template("$10 / $2", "1 2 3 4 5 6 7 8 9 10 11"),
+            "10 11 / 2"
+        );
+        assert_eq!(
+            expand_command_template("$1 / $ARGUMENTS", "  'one two'  [Image 1]  $2  "),
+            "one two [Image 1] $2 / 'one two'  [Image 1]  $2"
+        );
+        assert_eq!(
+            expand_command_template("$1", "literal !`echo hi` $ARGUMENTS"),
+            "literal !`echo hi` $ARGUMENTS"
+        );
+    }
+
+    #[test]
+    fn zero_positions_stay_literal_and_oversized_positions_expand_to_empty() {
+        assert_eq!(
+            expand_command_template("$0 / $01", "one two"),
+            "$0 / $01\n\none two"
+        );
+        assert_eq!(
+            expand_command_template("$0 / $01 / $1", "one two"),
+            "$0 / $01 / one two"
+        );
+        assert_eq!(
+            expand_command_template("$1[$999999999999999999999999]", "one two"),
+            "one[]"
         );
     }
 
@@ -2462,6 +2538,33 @@ mod tests {
             expand_command_template("Cost $ or $ARGUMENTSx", "ok"),
             "Cost $ or okx"
         );
+    }
+
+    #[test]
+    fn windows_paths_in_command_arguments_are_literal_and_not_reexpanded() {
+        let paths = r#""C:\source files\O'Brien\$2\" '\\host\shared dir\%USERPROFILE%' D:\a.rs"#;
+        assert_eq!(
+            expand_command_template("$1 | $2 | $3", paths),
+            r"C:\source files\O'Brien\$2\ | \\host\shared dir\%USERPROFILE% | D:\a.rs"
+        );
+        assert_eq!(expand_command_template("$ARGUMENTS", paths), paths);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn command_loaders_both_recognize_uppercase_markdown_with_crlf() {
+        let fixture = Fixture::new();
+        let dir = &fixture.paths.project_commands_dir;
+        fs::create_dir_all(dir).unwrap();
+        fs::write(
+            dir.join("demo.MD"),
+            "---\r\ndescription: Demo\r\n---\r\nReview $1\r\n",
+        )
+        .unwrap();
+        let strict = load_commands(&fixture.paths).unwrap();
+        let manager = load_custom_commands(&fixture.paths).unwrap();
+        assert_eq!(strict["demo"].body, "Review $1");
+        assert_eq!(manager.commands["demo"].body, "Review $1");
     }
 
     #[test]

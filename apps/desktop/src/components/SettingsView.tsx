@@ -8,6 +8,7 @@
 // T18: the active tab is controlled by App so the model picker's Manage models
 // / Connect provider footer actions can deep-link to Models / Providers.
 import { useEffect, useRef } from 'react';
+import { SettingsSearch } from './SettingsSearch';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
   ArrowLeft,
@@ -40,6 +41,7 @@ import type {
   PermissionEffect,
   SettingsOverview,
   SetupInfo,
+  WebsearchProviderId,
   WorktreeList,
   WorktreeSettings,
 } from '../contract';
@@ -105,6 +107,8 @@ export function SettingsView({
   titleModelError,
   autoResumePending,
   autoResumeError,
+  websearchProviderPending,
+  websearchProviderError,
   subagentModelPending,
   subagentModelError,
   generalModelPending,
@@ -119,6 +123,7 @@ export function SettingsView({
   onSetProviderVisibility,
   onSetTitleModel,
   onSetAutoResume,
+  onSetWebsearchProvider,
   onSetSubagentModel,
   onSetGeneralModel,
   onSaveCustomCommand,
@@ -208,6 +213,8 @@ export function SettingsView({
   titleModelError: string | null;
   autoResumePending: boolean;
   autoResumeError: string | null;
+  websearchProviderPending: boolean;
+  websearchProviderError: string | null;
   subagentModelPending: boolean;
   subagentModelError: string | null;
   generalModelPending: boolean;
@@ -223,6 +230,7 @@ export function SettingsView({
   onSetProviderVisibility: (providerId: string, visible: boolean) => void;
   onSetTitleModel: (model: string | null) => void;
   onSetAutoResume: (enabled: boolean) => void;
+  onSetWebsearchProvider: (provider: WebsearchProviderId) => void;
   onSetSubagentModel: (model: string | null) => void;
   onSetGeneralModel: (model: string | null) => void;
   /** T79: save (create/edit) one custom command; resolves with the host error or null. */
@@ -404,6 +412,7 @@ export function SettingsView({
 
       <div className="settings-main">
         <header className="settings-heading">
+          <SettingsSearch activeTab={activeTab} onSelectTab={selectTab} />
           <h2>Settings</h2>
           <p className="settings-subtitle">
             {current ? `TruongCode ${current}` : 'TruongCode desktop'}
@@ -435,6 +444,18 @@ export function SettingsView({
                   : null)
               }
               onSetAutoResume={onSetAutoResume}
+              websearchProvider={overview?.websearch_provider ?? 'auto'}
+              websearchProviderReady={overview !== null}
+              websearchProviderPending={websearchProviderPending}
+              websearchProviderError={
+                websearchProviderError ??
+                (overview === null && overviewError !== null
+                  ? `Could not load the saved web search provider: ${overviewError}`
+                  : null)
+              }
+              tavilyKeySet={overview?.tavily_key_set ?? false}
+              exaKeySet={overview?.exa_key_set ?? false}
+              onSetWebsearchProvider={onSetWebsearchProvider}
               onOpenWorkspace={onOpenWorkspace}
               onOpenSetup={onOpenSetup}
               canChangeSetup={canChangeSetup}

@@ -1,0 +1,195 @@
+//! Offline usage reports over retained session history.
+use std::io::{self, Write};
+
+use clap::Args;
+use opencode_core::{normalize_path, now_millis};
+use opencode_storage::stats::{read_stats, Stats};
+use serde::Serialize;
+
+use super::{runtime, CliError, EXIT_SUCCESS};
+
+const DAY: i64 = 86_400_000;
+
+/// Select a time range, project scope and detail level for a usage report.
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct StatsArgs {
+    /// Include the last N UTC calendar days, counting today.
+    #[arg(long,conflicts_with_all=["year","all"],value_parser=clap::value_parser!(u32).range(1..))]
+    days: Option<u32>,
+    /// Select a UTC calendar year (default: current year).
+    #[arg(long,conflicts_with="all",value_parser=clap::value_parser!(u16).range(1970..=9999))]
+    year: Option<u16>,
+    /// Include all retained history for the selected scope.
+    #[arg(long)]
+    all: bool,
+    /// Include every workspace in the local database.
+    #[arg(long)]
+    all_projects: bool,
+    /// Show per-model token and step counts.
+    #[arg(long)]
+    models: bool,
+    /// Show tool invocation counts.
+    #[arg(long)]
+    tools: bool,
+    /// Show the recorded cost for each model.
+    #[arg(long)]
+    cost: bool,
+    /// Show model, tool and cost breakdowns together.
+    #[arg(long)]
+    full: bool,
+    /// Maximum rows per detail section in text output.
+    #[arg(long,default_value_t=10,value_parser=clap::value_parser!(u16).range(1..))]
+    limit: u16,
+    /// Emit the complete structured report, including all detail rows.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Serialize)]
+struct Report {
+    scope: &'static str,
+    from_ms: i64,
+    to_ms_exclusive: i64,
+    #[serde(flatten)]
+    stats: Stats,
+}
+
+/// Days before January 1, accounting for Gregorian leap years.
+fn start_of_year(year: i64) -> i64 {
+    let y = year - 1;
+    let days = 365 * y + y / 4 - y / 100 + y / 400;
+    (days - 719_162) * DAY
+}
+
+fn range(args: &StatsArgs, now: i64) -> (i64, i64) {
+    let end = now + 1;
+    if args.all {
+        return (0, end);
+    }
+    if let Some(days) = args.days {
+        return (((now / DAY - i64::from(days) + 1) * DAY).max(0), end);
+    }
+    let year = args.year.map(i64::from).unwrap_or_else(|| {
+        // Find the year from an upper bound, then account for leap days.
+        let mut year = 1970 + now / (365 * DAY);
+        while start_of_year(year) > now {
+            year -= 1;
+        }
+        year
+    });
+    let from = start_of_year(year);
+    (from, start_of_year(year + 1).min(end).max(from))
+}
+
+pub(super) fn command(args: StatsArgs) -> Result<i32, CliError> {
+    let workspace = runtime::current_workspace_root()?;
+    let path = runtime::database_path(&runtime::config_paths(&workspace)?);
+    let key = normalize_path(&workspace);
+    let (from, to) = range(&args, now_millis());
+    let report = Report {
+        scope: if args.all_projects {
+            "all projects"
+        } else {
+            "current workspace"
+        },
+        from_ms: from,
+        to_ms_exclusive: to,
+        stats: read_stats(
+            &path,
+            (!args.all_projects).then_some(key.as_str()),
+            from,
+            to,
+        )?,
+    };
+    let mut out = io::stdout().lock();
+    if args.json {
+        writeln!(out, "{}", serde_json::to_string(&report)?)?;
+    } else {
+        render(&mut out, &args, &report)?;
+    }
+    Ok(EXIT_SUCCESS)
+}
+
+fn render(out: &mut impl Write, args: &StatsArgs, report: &Report) -> io::Result<()> {
+    let stats = &report.stats;
+    let limit = usize::from(args.limit);
+    let start = super::format_utc_millis(report.from_ms);
+    let last = super::format_utc_millis((report.to_ms_exclusive - 1).max(report.from_ms));
+    writeln!(
+        out,
+        "Usage · {} · {} to {} UTC",
+        report.scope,
+        &start[..10],
+        &last[..10]
+    )?;
+    writeln!(
+        out,
+        "Sessions {} · Subagents {} · Active days {}",
+        stats.sessions, stats.subagents, stats.active_days
+    )?;
+    writeln!(
+        out,
+        "User messages {} · Assistant messages {} · Steps {} · Tool calls {}",
+        stats.user_messages, stats.assistant_messages, stats.usage.steps, stats.tool_calls
+    )?;
+    writeln!(
+        out,
+        "Tokens · {} input · {} output · {} cache read · {} cache write",
+        stats.usage.input_tokens,
+        stats.usage.output_tokens,
+        stats.usage.cache_read_tokens,
+        stats.usage.cache_write_tokens
+    )?;
+    writeln!(out, "Recorded cost · ${:.6}", stats.usage.cost_usd)?;
+    if args.models || args.cost || args.full {
+        writeln!(
+            out,
+            "\nModels · showing {} of {}",
+            limit.min(stats.models.len()),
+            stats.models.len()
+        )?;
+        for model in stats.models.iter().take(limit) {
+            let usage = &model.usage;
+            write!(out, "  {} · {} steps", model.model_id, usage.steps)?;
+            if args.models || args.full {
+                write!(
+                    out,
+                    " · {} in · {} out · {} cache read · {} cache write",
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    usage.cache_read_tokens,
+                    usage.cache_write_tokens
+                )?;
+            }
+            if args.cost || args.full {
+                write!(out, " · ${:.6}", usage.cost_usd)?;
+            }
+            writeln!(out)?;
+        }
+    }
+    if args.tools || args.full {
+        writeln!(
+            out,
+            "\nTools · showing {} of {}",
+            limit.min(stats.tools.len()),
+            stats.tools.len()
+        )?;
+        for tool in stats.tools.iter().take(limit) {
+            writeln!(out, "  {} · {}", tool.name, tool.calls)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utc_year_windows_account_for_century_and_leap_days() {
+        assert_eq!(start_of_year(1970), 0);
+        assert_eq!(start_of_year(2000), 946_684_800_000);
+        assert_eq!(start_of_year(2001) - start_of_year(2000), 366 * DAY);
+        assert_eq!(start_of_year(2101) - start_of_year(2100), 365 * DAY);
+    }
+}

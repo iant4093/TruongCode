@@ -74,7 +74,8 @@ pub(crate) fn set_agent(
     agent_id: Option<&str>,
 ) -> Result<Option<String>, StorageError> {
     ensure_table(connection)?;
-    let transaction = connection.transaction()?;
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let exists = transaction
         .query_row(
             "SELECT 1 FROM sessions WHERE id = ?1",
