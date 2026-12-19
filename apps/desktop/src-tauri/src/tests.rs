@@ -12338,11 +12338,11 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
 
     // `get_settings_overview` (no args): config path + auto_resume + 3
     // model-role settings + custom agents/commands/skills rows/notices + 9
-    // permissions + global MCP servers + formatter preferences.
+    // permissions + global MCP servers + formatter and tool preferences.
     let overview = invoke_ipc(&webview, "get_settings_overview", json!({}))
         .expect("get_settings_overview IPC ok");
     let object = overview.as_object().expect("overview object");
-    assert_eq!(object.len(), 20, "exact overview keys: {object:?}");
+    assert_eq!(object.len(), 22, "exact overview keys: {object:?}");
     assert_eq!(overview["local_artifacts"], false);
     assert_eq!(overview["openai_decisions"], false);
     assert_eq!(overview["decisions_blocked"], false);

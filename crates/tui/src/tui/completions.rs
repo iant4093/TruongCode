@@ -1256,7 +1256,8 @@ mod tests {
         assert!(redo.contains(&4));
         let agent = filter_slash_commands(&palette, "agent");
         assert_eq!(agent, vec![8]);
-        assert_eq!(filter_slash_commands(&palette, "").len(), 34);
+        assert_eq!(filter_slash_commands(&palette, "").len(), 35);
+        assert_eq!(filter_slash_commands(&palette, "export").first(), Some(&34));
         assert_eq!(
             filter_slash_commands(&palette, "diagnostics").first(),
             Some(&33)

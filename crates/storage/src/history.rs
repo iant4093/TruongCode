@@ -685,7 +685,7 @@ mod tests {
 
     /// Two complete turns with a tool call/result pair and a compaction pointer:
     /// `u1 a1(tool_call) u1-tool-result u2 a2`.
-    fn seed_two_turns(repo: &SqliteRepository, session_id: Uuid) -> Vec<Message> {
+    fn two_turns(session_id: Uuid) -> Vec<Message> {
         let u1 = message(
             session_id,
             Role::User,
@@ -740,7 +740,11 @@ mod tests {
             vec![text("second answer")],
             1_700_000_004_000,
         );
-        let all = vec![u1, a1, tool1, u2, a2];
+        vec![u1, a1, tool1, u2, a2]
+    }
+
+    fn seed_two_turns(repo: &SqliteRepository, session_id: Uuid) -> Vec<Message> {
+        let all = two_turns(session_id);
         for message in &all {
             repo.save_message(message).expect("seed message");
         }
@@ -861,11 +865,18 @@ mod tests {
     fn reviewed_fork_excludes_the_chosen_turn_and_keeps_only_prior_directories() {
         let repo = SqliteRepository::open_in_memory().unwrap();
         let id = new_session(&repo, "source").id;
-        let original = seed_two_turns(&repo, id);
+        let original = two_turns(id);
         repo.set_session_agent(id, Some("guide")).unwrap();
+        // A directory change must arrive while its assistant is current.
+        for message in &original[..3] {
+            repo.save_message(message).unwrap();
+        }
         assert!(repo
             .set_session_directory(id, original[1].id, "/tmp/ws", "earlier")
             .unwrap());
+        for message in &original[3..] {
+            repo.save_message(message).unwrap();
+        }
         assert!(repo
             .set_session_directory(id, original[4].id, "/tmp/ws", "latest")
             .unwrap());
@@ -930,8 +941,11 @@ mod tests {
             Err(HistoryError::StaleFork)
         ));
         repo.set_session_agent(id, None).unwrap();
+        assert!(!repo
+            .set_session_directory(id, original[1].id, "/tmp/ws", "too-late")
+            .unwrap());
         assert!(repo
-            .set_session_directory(id, original[1].id, "/tmp/ws", "changed")
+            .set_session_directory(id, original[4].id, "/tmp/ws", "changed")
             .unwrap());
         assert!(matches!(
             repo.fork_session_copy_before(&review, None, "bad"),
