@@ -37,12 +37,8 @@ pub const MAX_WORKSPACE_FILES: usize = 200;
 /// representation in the `@` menu.
 pub const MAX_WORKSPACE_CANDIDATES: usize = 4096;
 
-/// Wall-clock safety net for one workspace walk. A 50k-file workspace is
-/// capped by this budget instead of walking every file; it also stops very
-/// slow (network) filesystems from stalling the caller.
-// Kept comfortably above the time a few thousand small files take on slow CI
-// and Windows runners so menu indexes for normal repositories are complete and
-// deterministic; it is still a hard cap for million-file monorepos.
+/// Normal per-worker time budget for the menu index. Slow workers get a
+/// bounded initial sample (see `WalkDeadline`) before returning partial data.
 pub const WORKSPACE_WALK_TIME_BUDGET: Duration = Duration::from_millis(120);
 
 /// Per-directory-bucket candidate quota used by [`list_workspace_files`].
@@ -60,8 +56,42 @@ const WORKSPACE_BUCKET_QUOTA: usize = 16;
 /// not use bucket quotas and walks the whole tree when it fits the budget.
 pub const MAX_SEARCH_CANDIDATES: usize = 65536;
 
-/// Wall-clock safety net for [`search_workspace_files`].
+/// Normal per-worker time budget for [`search_workspace_files`].
 pub const SEARCH_WALK_TIME_BUDGET: Duration = Duration::from_millis(50);
+
+/// Opening a directory and loading ignore rules can consume most of a
+/// worker's time slice on Windows. Keep its first small batch together, but
+/// stop even an unproductive walk after four slices. Count *visited entries*
+/// so a tree with few eligible files can't extend its budget indefinitely.
+struct WalkDeadline {
+    normal: Instant,
+    hard: Instant,
+    visited: usize,
+}
+
+impl WalkDeadline {
+    const INITIAL_BATCH: usize = 1024;
+
+    fn new(start: Instant, budget: Duration) -> Self {
+        Self {
+            normal: start + budget,
+            hard: start + budget * 4,
+            visited: 0,
+        }
+    }
+
+    fn expired(&self, now: Instant) -> bool {
+        now >= self.hard || (now >= self.normal && self.visited >= Self::INITIAL_BATCH)
+    }
+
+    fn visit(&mut self) -> bool {
+        if self.expired(Instant::now()) {
+            return false;
+        }
+        self.visited += 1;
+        true
+    }
+}
 
 /// Directory-bucket key of a normalized directory path: its first up to two
 /// components (the empty string for the workspace root).
@@ -618,7 +648,7 @@ pub fn filter_slash_commands(commands: &[SlashCommand], query: &str) -> Vec<usiz
 /// spread across the directory tree for `@file` completion.
 ///
 /// The walk is bounded: at most [`MAX_WORKSPACE_CANDIDATES`] candidate paths
-/// are collected (and at most [`WORKSPACE_WALK_TIME_BUDGET`] is spent) using
+/// are collected within a bounded per-worker time budget using
 /// the parallel `ignore` walker, so a monorepo with tens of thousands of files
 /// costs a few milliseconds instead of a full-tree sort. Selection is then
 /// round-robin across the directory tree: root files first, then one file from
@@ -787,20 +817,21 @@ fn collect_bucketed_candidates(
                     // Start the budget when this worker actually runs. Starting
                     // it before thread scheduling let slow/loaded CI runners
                     // expire the budget before reading even a tiny workspace.
-                    let deadline = Instant::now() + time_budget;
+                    let mut deadline = WalkDeadline::new(Instant::now(), time_budget);
                     loop {
                         let index = next_dir.fetch_add(1, Ordering::Relaxed);
                         let Some(dir) = dirs.get(index) else {
                             break;
                         };
-                        if total.load(Ordering::Relaxed) >= budget || Instant::now() >= deadline {
+                        if total.load(Ordering::Relaxed) >= budget
+                            || deadline.expired(Instant::now())
+                        {
                             break;
                         }
                         let mut buckets: HashMap<String, Vec<String>> = HashMap::new();
                         let builder = workspace_walk_builder(dir);
                         for entry in builder.build() {
-                            if Instant::now() >= deadline || total.load(Ordering::Relaxed) >= budget
-                            {
+                            if !deadline.visit() || total.load(Ordering::Relaxed) >= budget {
                                 break;
                             }
                             let entry = match entry {
@@ -861,9 +892,9 @@ fn collect_flat_candidates(root: &Path, budget: usize, time_budget: Duration) ->
         let candidates = Arc::clone(&shared_candidates);
         let stop = Arc::clone(&shared_stop);
         // Per-worker deadline: see collect_bucketed_candidates.
-        let deadline = Instant::now() + time_budget;
+        let mut deadline = WalkDeadline::new(Instant::now(), time_budget);
         Box::new(move |entry| {
-            if stop.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            if stop.load(Ordering::Relaxed) || !deadline.visit() {
                 stop.store(true, Ordering::Relaxed);
                 return ignore::WalkState::Quit;
             }
@@ -1288,6 +1319,22 @@ mod tests {
         unique.dedup();
         assert_eq!(unique.len(), first.len(), "no duplicate paths: {first:?}");
         assert!(first.len() <= MAX_WORKSPACE_FILES);
+    }
+
+    #[test]
+    fn slow_workspace_walk_can_finish_one_batch_but_never_exceed_the_hard_deadline() {
+        let start = Instant::now();
+        for budget in [WORKSPACE_WALK_TIME_BUDGET, SEARCH_WALK_TIME_BUDGET] {
+            let mut clock = WalkDeadline::new(start, budget);
+            assert!(!clock.expired(start + budget));
+            clock.visited = WalkDeadline::INITIAL_BATCH - 1;
+            assert!(!clock.expired(start + budget * 3));
+            assert!(clock.expired(start + budget * 4));
+            clock.visited += 1;
+            assert!(!clock.expired(start + budget / 2));
+            assert!(clock.expired(start + budget));
+        }
+        assert!(WalkDeadline::new(start, Duration::ZERO).expired(start));
     }
 
     #[test]
