@@ -51,6 +51,8 @@ jobs:
           echo "version=${base}.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
       - run: node --test scripts/artifacts.test.mjs
       - run: npm ci
+      - name: Verify CLI signing with a disposable key
+        run: node --test scripts/artifacts.signing.test.mjs
       - run: npm run check
       - run: npm test
       - run: npm run build

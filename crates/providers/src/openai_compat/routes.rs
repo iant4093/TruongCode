@@ -150,7 +150,6 @@ fn tag(anchor: [u8; 32], blocks: &[Value], parts: &[MessagePart]) -> Option<blak
 
 /// Mirror only the assistant parts needed to authenticate a completed
 /// message. Capture can fail independently of ordinary text and tool output.
-
 pub(super) struct Transcript {
     anchor: [u8; 32],
     visible: Vec<MessagePart>,
