@@ -91,6 +91,7 @@ export type KeymapActionId =
   | 'reverseCycleAgent'
   | PresetAction
   | 'toggleTerminal'
+  | 'togglePromptMode'
   | 'focusComposer';
 
 /** Maximum chords bound to one action (defaults use at most two). */
@@ -235,6 +236,13 @@ export const KEYMAP_ACTIONS: readonly KeymapAction[] = [
     description: 'Jump to the prompt from any view',
     // OpenCode `input.focus`: ctrl+l on every platform (Ctrl stays Control on macOS).
     defaults: { mac: ['Ctrl+L'], other: ['Ctrl+L'] },
+  },
+  {
+    id: 'togglePromptMode',
+    group: 'general',
+    label: 'Toggle prompt mode',
+    description: 'Switch between a chat draft and a local shell command',
+    defaults: { mac: ['Mod+Shift+X'], other: ['Mod+Shift+X'] },
   },
   {
     id: 'newSession',

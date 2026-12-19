@@ -688,6 +688,30 @@ pub async fn set_reasoning_effort(
     state.inner().set_reasoning_effort(effort.as_deref()).await
 }
 
+/// Run a one-shot local command without sending it to a model.
+#[tauri::command]
+pub async fn run_session_shell(
+    state: State<'_, Arc<AppRuntime>>,
+    session_id: String,
+    workspace: String,
+    command: String,
+    request_id: uuid::Uuid,
+) -> Result<opencode_tui::runtime::user_shell::ShellResult, String> {
+    state
+        .inner()
+        .run_session_shell(&session_id, &workspace, command, request_id)
+        .await
+}
+
+/// Stop just the command matching the caller's request.
+#[tauri::command]
+pub async fn cancel_session_shell(
+    state: State<'_, Arc<AppRuntime>>,
+    request_id: uuid::Uuid,
+) -> Result<bool, String> {
+    Ok(state.inner().cancel_session_shell(request_id).await)
+}
+
 /// Set the active chat's local working directory, or reset it with null.
 #[tauri::command]
 pub async fn change_session_directory(

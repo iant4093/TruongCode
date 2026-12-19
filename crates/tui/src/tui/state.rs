@@ -47,7 +47,7 @@ use crate::tui::sessions::{
 /// How long the second Esc / Ctrl+C press may follow the first to quit.
 pub const INTERRUPT_WINDOW: Duration = Duration::from_millis(900);
 
-/// Lines scrolled per PageUp / PageDown press.
+/// Fallback page size until the first interactive render.
 pub const PAGE_LINES: usize = 10;
 
 /// Lines scrolled per mouse-wheel notch.
@@ -145,6 +145,8 @@ pub enum Effect {
     ChangeDirectory { session: Uuid, path: Option<String> },
     /// Query the active runner rather than the default catalog model.
     OpenVariants,
+    /// Load skill metadata for the local picker.
+    OpenSkills(String),
     /// Set an in-memory reasoning preference for this chat.
     SetVariant(Option<ReasoningEffort>),
     /// Move the active runner to its next supported effort, including Default.
@@ -1020,6 +1022,13 @@ pub enum Overlay {
         /// A second deliberate delete is required to discard a draft.
         deleting: bool,
     },
+    /// Search skill IDs and short labels only. Bodies stay behind the skill tool.
+    Skills {
+        rows: Vec<(String, String)>,
+        query: String,
+        matches: Vec<usize>,
+        selected: usize,
+    },
     /// Search the displayed conversation, newest first.
     Navigation {
         /// Restrict results to submitted prompts.
@@ -1057,6 +1066,7 @@ impl Overlay {
                 | Overlay::Variants { .. }
                 | Overlay::ConfirmExit
                 | Overlay::Stash { .. }
+                | Overlay::Skills { .. }
                 | Overlay::Navigation { .. }
                 | Overlay::Help
         )
@@ -1141,6 +1151,10 @@ pub struct AppState {
     pub(super) help_offset: usize,
     /// Lines scrolled above the latest line when `follow_latest` is false.
     pub scroll_back: usize,
+    /// Height of the last interactive transcript after composer layout.
+    pub(super) viewport_rows: usize,
+    /// Repeated Enter must never send a draft just restored or populated.
+    pub(super) suppress_repeat: bool,
     /// Selected tool-card ordinal, if any.
     pub selected_tool: Option<usize>,
     /// Active popup/overlay.
@@ -1229,6 +1243,8 @@ impl AppState {
             navigation_cursor: None,
             help_offset: 0,
             scroll_back: 0,
+            viewport_rows: PAGE_LINES,
+            suppress_repeat: false,
             selected_tool: None,
             overlay: Overlay::None,
             pending_permission: None,
@@ -2042,14 +2058,14 @@ impl AppState {
         }
     }
 
-    /// Page up by [`PAGE_LINES`].
+    /// Page up by one transcript viewport.
     pub fn scroll_page_up(&mut self) {
-        self.scroll_up(PAGE_LINES);
+        self.scroll_up(self.viewport_rows);
     }
 
-    /// Page down by [`PAGE_LINES`].
+    /// Page down by one transcript viewport.
     pub fn scroll_page_down(&mut self) {
-        self.scroll_down(PAGE_LINES);
+        self.scroll_down(self.viewport_rows);
     }
 
     /// Re-enable follow-latest and jump to the bottom.
@@ -3140,7 +3156,10 @@ impl AppState {
             Overlay::Agent { selected } => {
                 *selected = wrap_index(*selected, agent_rows, delta);
             }
-            Overlay::Navigation {
+            Overlay::Skills {
+                selected, matches, ..
+            }
+            | Overlay::Navigation {
                 selected, matches, ..
             } => {
                 *selected = wrap_index(*selected, matches.len(), delta);
@@ -3165,6 +3184,18 @@ impl AppState {
             };
             self.overlay = Overlay::None;
             return vec![Effect::LoadSession(id)];
+        }
+        if let Overlay::Skills {
+            rows,
+            matches,
+            selected,
+            ..
+        } = &self.overlay
+        {
+            if let Some((id, _)) = matches.get(*selected).and_then(|&i| rows.get(i)) {
+                self.insert_skill(id.clone());
+            }
+            return Vec::new();
         }
         let overlay = self.overlay.clone();
         match overlay {
@@ -3204,7 +3235,7 @@ impl AppState {
                     .into_iter()
                     .collect()
             }
-            Overlay::Sessions { .. } => Vec::new(),
+            Overlay::Sessions { .. } | Overlay::Skills { .. } => Vec::new(),
             Overlay::Agent { selected } => {
                 self.overlay = Overlay::None;
                 let Some(index) = self.primary_agent_indices().get(selected).copied() else {
@@ -3284,6 +3315,7 @@ impl AppState {
                     BuiltinCommand::Status => vec![Effect::ShowStatus],
                     BuiltinCommand::Copy => vec![Effect::Copy(CopyTarget::Reply)],
                     BuiltinCommand::Variants => vec![Effect::OpenVariants],
+                    BuiltinCommand::Skills => vec![Effect::OpenSkills(String::new())],
                     BuiltinCommand::Exit => {
                         if self.busy || self.cancelling {
                             self.push_notice(

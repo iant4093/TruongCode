@@ -196,6 +196,7 @@ import {
   type ContextMenuIcon,
 } from './components/ContextMenu';
 import { Composer } from './components/Composer';
+import { ShellComposer } from './components/ShellComposer';
 import { WorkerTranscript } from './components/WorkerTranscript';
 import { workerParentId } from './lib/workerTranscript';
 import { DeleteSessionModal } from './components/DeleteSessionModal';
@@ -670,6 +671,7 @@ interface AppState {
   /** Re-opened onboarding from Settings while the runtime is already ready. */
   setupReconfigure: boolean;
   draft: string;
+  shellMode: boolean;
   /** Prompt-history cursor: null = in-progress draft, 0 = newest sent prompt (T18). */
   historyCursor: number | null;
   /** Composer text saved when history browsing started (restored after newest). */
@@ -1071,6 +1073,7 @@ function initialAppState(): AppState {
     startupError: '',
     setupReconfigure: false,
     draft: '',
+    shellMode: false,
     historyCursor: null,
     historyDraft: '',
     pendingAttachments: [],
@@ -1204,8 +1207,13 @@ export function App() {
   const [state, setState] = useState<AppState>(initialAppState);
   const ref = useRef<AppState>(state);
   const update = useCallback((updater: (current: AppState) => AppState) => {
-    const next = updater(ref.current);
+    let next = updater(ref.current);
     if (next === ref.current) return;
+    // A shell prompt never follows navigation into another context.
+    if (next.shellMode && (next.view !== 'workbench' || next.setupReconfigure ||
+        next.board.mode !== 'build' || !sameComposerOrigin(ref.current.board, next.board))) {
+      next = { ...next, shellMode: false };
+    }
     ref.current = next;
     setState(next);
   }, []);
@@ -8425,6 +8433,27 @@ export function App() {
     else restoreShellFocus(anchor);
   }
 
+  function shellModeBlocked(cur: AppState): string | undefined {
+    if (cur.view !== 'workbench' || !cur.board.activeSession || workerParentId(cur.board) !== null ||
+        cur.board.mode !== 'build' || cur.board.activeSession.mode !== 'build') {
+      return 'Open a primary Build chat first';
+    }
+    if (runningSessionIdsOf(cur.board).length) return 'Wait for workspace turns to finish';
+    if (navigationLocked(cur) || cur.board.busy || cur.board.cancelling ||
+        cur.questions.pending.length || cur.secretRequests.pending.length ||
+        drainingRef.current || sendInFlightRef.current) return 'Wait for this chat to become idle';
+  }
+
+  const enterShell = useCallback(() => {
+    if (shellModeBlocked(ref.current)) return false;
+    update((s) => ({ ...s, shellMode: true, focusSignal: s.focusSignal + 1 }));
+    return true;
+  }, [update]);
+
+  function exitShell() {
+    update((s) => ({ ...s, shellMode: false, focusSignal: s.focusSignal + 1 }));
+  }
+
   function runPaletteCommand(id: PaletteCommandId) {
     const cur = ref.current;
     const paletteAnchor = paletteReturnFocusRef.current;
@@ -8578,6 +8607,12 @@ export function App() {
         return;
       case 'cycle-variant':
         cycleReasoningVariant();
+        return;
+      case 'prompt-mode-toggle':
+      case 'prompt-mode-normal':
+      case 'prompt-mode-shell':
+        if (id === 'prompt-mode-normal' || (id === 'prompt-mode-toggle' && cur.shellMode)) exitShell();
+        else enterShell();
         return;
       case 'focus-composer':
         update((s) => ({
@@ -10376,6 +10411,14 @@ export function App() {
         openPalette();
         return;
       }
+      case 'togglePromptMode': {
+        if (busyGuard || cur.view !== 'workbench') return;
+        event.preventDefault();
+        if (event.repeat) return;
+        if (cur.shellMode) exitShell();
+        else if (!enterShell()) pushToast('info', shellModeBlocked(cur) ?? 'Shell unavailable');
+        return;
+      }
       case 'focusComposer': {
         // OpenCode `input.focus`: Ctrl+L brings the prompt forward from any
         // view, exactly like the palette's Focus composer command.
@@ -11248,6 +11291,8 @@ export function App() {
   const telemetry = useMemo(() => totalUsage(turns), [turns]);
   const diagnosticsCount = countDiagnostics(board.diagnostics);
   const permissionRequest = currentPermission(board.permissions);
+  const localShellRequest = state.shellMode && permissionRequest?.action === 'shell' &&
+    permissionRequest.session_id === board.activeSessionId;
   const permissionId = permissionRequest?.id ?? null;
   // T60: access mode for the displayed chat (root session; the new-thread
   // bucket when no session exists yet) and for the permission modal's chat.
@@ -11467,6 +11512,8 @@ export function App() {
     canGoForward,
     settingsLocked: navigationLocked(state),
     titleGenerationBlocked: titleGenerationBlocked(state),
+    shellMode: state.shellMode,
+    promptModeBlocked: state.shellMode ? undefined : shellModeBlocked(state),
     hints: shortcuts,
     canNavigateMessages: state.view === 'workbench' && !state.findOpen && turns.some((turn) => turn.request && !turn.steerPending),
     hasSession: board.activeSessionId !== null,
@@ -12588,7 +12635,17 @@ export function App() {
                 onSendNext={onQueueSendNextStable}
               />
             )}
-            <Composer
+            {state.shellMode && board.activeSessionId ? (
+              <ShellComposer
+                key={board.activeSessionId}
+                sessionId={board.activeSessionId}
+                workspace={board.workspacePath}
+                focusSignal={state.focusSignal}
+                locked={Boolean(shellModeBlocked(state))}
+                onExit={exitShell}
+              />
+            ) : <Composer
+              onShell={enterShell}
               value={state.draft}
               onChange={handleDraftChange}
               busy={board.busy}
@@ -12654,7 +12711,7 @@ export function App() {
               showProjectRow={emptyThread}
               spellcheck={state.preferences.spellcheck}
               hiddenModelIds={state.preferences.hiddenModels}
-            />
+            />}
           </>
         )}
       </div>
@@ -13210,7 +13267,8 @@ export function App() {
           key={permissionRequest.id}
           request={permissionRequest}
           accessMode={permissionAccessMode}
-          onAcceptAllInChat={() => handlePermissionAcceptAllInChat(permissionRequest)}
+          onceOnly={localShellRequest}
+          onAcceptAllInChat={localShellRequest ? undefined : () => handlePermissionAcceptAllInChat(permissionRequest)}
           onDecide={(decision) => handlePermissionDecision(permissionRequest, decision)}
         />
       )}

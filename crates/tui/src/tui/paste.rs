@@ -64,7 +64,10 @@ impl AppState {
             return;
         }
         if self.pending_permission.is_none()
-            && matches!(self.overlay, super::state::Overlay::Navigation { .. })
+            && matches!(
+                self.overlay,
+                super::state::Overlay::Navigation { .. } | super::state::Overlay::Skills { .. }
+            )
         {
             if text.len() <= MAX_PASTE_BYTES {
                 self.edit_navigation(Some(text));

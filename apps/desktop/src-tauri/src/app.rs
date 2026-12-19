@@ -417,6 +417,8 @@ struct Inner {
     /// turn. Sessions running in the background do not set this.
     busy: bool,
     transitioning: bool,
+    /// An explicit user command has its own runner, never the chat runner.
+    user_shell: Option<(Uuid, AgentRunner)>,
     /// T64: a display-runtime build/install for view-while-running is in
     /// progress (serializes display switches without cancelling the turn).
     display_switching: bool,
@@ -467,6 +469,7 @@ impl Inner {
             running_session_id: None,
             busy: false,
             transitioning: false,
+            user_shell: None,
             display_switching: false,
             mode,
             agent: DEFAULT_AGENT_ID.to_owned(),
@@ -2656,7 +2659,7 @@ impl AppRuntime {
         // prompt may come from any concurrent session (displayed or hidden,
         // any workspace/model). Try every running turn's engine first, then the
         // displayed runtime (idle prompts / remote callers).
-        let (running, displayed, unavailable) = {
+        let (running, displayed, unavailable, local_shell) = {
             let state = self.inner.lock().await;
             if state.retired {
                 return Err("the TruongCode runtime has been shut down".to_owned());
@@ -2669,6 +2672,7 @@ impl AppRuntime {
                     .collect::<Vec<_>>(),
                 state.runtime.clone(),
                 state.unavailable_error(),
+                state.user_shell.is_some(),
             )
         };
         for runtime in running {
@@ -2680,6 +2684,11 @@ impl AppRuntime {
             Some(runtime) => runtime,
             None => return Err(unavailable),
         };
+        // Local commands never create a durable permission containing the
+        // command text. Concurrent model turns above use their own engines.
+        if local_shell && decision == PermissionDecision::AllowAlways {
+            return Err("Local shell commands require a one-time decision.".to_owned());
+        }
         Ok(runtime.permission_engine.respond(id, decision).await)
     }
 
@@ -3230,6 +3239,71 @@ impl AppRuntime {
         drop(state);
         retire_runtime(old_bridge, old_runtime).await;
         Ok(detail)
+    }
+
+    /// Reserve the workspace through approval and execution. A local command
+    /// may edit files, so it cannot race another turn or a snapshot restore.
+    pub async fn run_session_shell(
+        &self,
+        session_id: &str,
+        workspace: &str,
+        command: String,
+        request_id: Uuid,
+    ) -> Result<opencode_tui::runtime::user_shell::ShellResult, String> {
+        let id = parse_session_id(session_id)?;
+        self.begin_workspace_idle_transition("Finish workspace turns before running a command.")
+            .await?;
+        let result = async {
+            let execute = {
+                let mut state = self.inner.lock().await;
+                let runtime = state
+                    .runtime
+                    .as_ref()
+                    .ok_or_else(|| state.unavailable_error())?;
+                let session = state.session.as_ref().ok_or("Open a chat first.")?;
+                if session.id != id
+                    || session.workspace_path != workspace
+                    || runtime.workspace_key != workspace
+                {
+                    return Err("The active chat changed. Try again.".to_owned());
+                }
+                require_primary(Some(session))?;
+                if state.mode != AgentMode::Build || session.mode != AgentMode::Build {
+                    return Err("Shell commands require Build mode.".to_owned());
+                }
+                if self.agents_dirty.load(Ordering::Acquire)
+                    || (state.agent != DEFAULT_AGENT_ID
+                        && runtime.custom_primary_agent(&state.agent).is_none())
+                {
+                    return Err("Reload the active agent before running a command.".to_owned());
+                }
+                let runner = runtime.runner_for_agent(session, Some(&state.agent));
+                let execute = runtime.prepare_user_shell(&runner, id, command)?;
+                state.user_shell = Some((request_id, runner));
+                execute
+            };
+            tokio::time::timeout(Duration::from_secs(240), execute)
+                .await
+                .map_err(|_| "Shell request timed out.")?
+                .map_err(str::to_owned)
+        }
+        .await;
+        let mut state = self.inner.lock().await;
+        state.user_shell = None;
+        state.transitioning = state.retired;
+        result
+    }
+
+    /// A late Stop must never interrupt the next turn or a different command.
+    pub async fn cancel_session_shell(&self, request_id: Uuid) -> bool {
+        let state = self.inner.lock().await;
+        if let Some((active, runner)) = &state.user_shell {
+            if *active == request_id {
+                runner.cancel();
+                return true;
+            }
+        }
+        false
     }
 
     /// Navigate inside an existing chat. Reserve the displayed session while
@@ -7341,6 +7415,9 @@ impl AppRuntime {
             }
             state.retired = true;
             state.transitioning = true;
+            if let Some((_, runner)) = state.user_shell.take() {
+                runner.cancel();
+            }
             let turns: Vec<RunningTurn> =
                 std::mem::take(&mut state.running).into_values().collect();
             for turn in &turns {

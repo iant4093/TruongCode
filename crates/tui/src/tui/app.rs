@@ -586,6 +586,7 @@ impl Host {
                 Effect::SendPrompt(_)
                     | Effect::RunShell { .. }
                     | Effect::ChangeDirectory { .. }
+                    | Effect::OpenSkills(_)
                     | Effect::OpenVariants
                     | Effect::SetVariant(_)
                     | Effect::CycleVariant
@@ -610,6 +611,7 @@ impl Host {
             Effect::SendPrompt(prompt) => self.start_turn(prompt, false),
             Effect::RunShell { session } => self.start_user_shell(session),
             Effect::ChangeDirectory { session, path } => self.start_directory_change(session, path),
+            Effect::OpenSkills(query) => self.open_skills(&query).await,
             Effect::OpenVariants => self.open_variants(),
             Effect::SetVariant(effort) => self.set_variant(effort, true),
             Effect::CycleVariant => self.cycle_variant(),
@@ -5651,6 +5653,75 @@ mod tests {
         assert!(!host.quitting);
         host_key_plain(&mut host, KeyCode::Char('y')).await;
         assert!(host.quitting);
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn terminal_skill_picker_filters_live_metadata_and_only_inserts_the_mention() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let add = |id: &str, description: &str| {
+            let path = fixture.paths.project_skills_dir.join(id);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(
+                path.join("SKILL.md"),
+                format!("---\nname: {id}\ndescription: {description}\n---\nPRIVATE BODY"),
+            )
+            .unwrap();
+        };
+        add("lint", "Quick checks");
+        add("not a token", "Unsafe directory");
+        let mut host = test_host(&fixture).await;
+        add("review", "Verify changes");
+        submit_draft(&mut host, "/skills VERIFY").await;
+        let screen = rendered_screen(&host.state);
+        assert!(
+            screen.contains("@review") && screen.contains("Verify changes"),
+            "{screen}"
+        );
+        assert!(!screen.contains("PRIVATE BODY") && !screen.contains("@lint"));
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.state.composer.text(), "@review ");
+        let mut held = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        held.kind = crossterm::event::KeyEventKind::Repeat;
+        assert!(host.state.handle_key(held, Instant::now()).is_empty());
+        host.state.composer.set_text("Résumé\n文書");
+        host_key_plain(&mut host, KeyCode::Left).await;
+        host_key_plain(&mut host, KeyCode::F(5)).await;
+        let screen = rendered_screen(&host.state);
+        assert!(screen.contains("@review") && screen.contains("@lint"));
+        assert!(!screen.contains("Unsafe directory"));
+        host.state.handle_paste("nothing");
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert!(rendered_screen(&host.state).contains("No matching skills"));
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        assert_eq!(host.state.composer.text(), "Résumé\n文書");
+        host_key_plain(&mut host, KeyCode::F(5)).await;
+        host_key_plain(&mut host, KeyCode::Down).await;
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.state.composer.text(), "Résumé\n文 @review 書");
+        host_key_plain(&mut host, KeyCode::F(5)).await;
+        host.state.handle_paste("@review");
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.state.composer.text(), "Résumé\n文 @review 書");
+        assert!(host.state.composer.history().is_empty());
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn terminal_skills_preserve_custom_commands_and_drafts_without_a_loader() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_command("skills", "---\ndescription: Custom\n---\nMy command");
+        let mut host = test_host(&fixture).await;
+        submit_draft(&mut host, "/skills").await;
+        assert_eq!(host.state.composer.text().trim(), "My command");
+        host_key_plain(&mut host, KeyCode::F(5)).await;
+        assert!(host.state.overlay.is_none());
+        assert_eq!(host.state.composer.text().trim(), "My command");
+        assert!(rendered_screen(&host.state).contains("No skills available"));
         assert!(provider.turn_requests().is_empty());
         provider.shutdown();
     }

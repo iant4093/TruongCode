@@ -1346,6 +1346,15 @@ export function changeSessionDirectory(sessionId: string, workspace: string, pat
   return invoke<string>('change_session_directory', { sessionId, workspace, path });
 }
 
+/** Interactive shell commands are scoped to this Build chat and never sent as prompts. */
+export function runSessionShell(sessionId: string, workspace: string, command: string, requestId: string) {
+  return invoke<{ success: boolean; output: string }>('run_session_shell', { sessionId, workspace, command, requestId });
+}
+
+export function cancelSessionShell(requestId: string) {
+  return invoke<boolean>('cancel_session_shell', { requestId });
+}
+
 /** Permission effects editable in Settings → Permissions (T6.3). */
 export type PermissionEffect = 'allow' | 'ask' | 'deny';
 

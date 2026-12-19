@@ -58,13 +58,14 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
 /// Resolve a jump only after the frame is laid out. The next wheel event and
 /// PageUp/PageDown can use ordinary scroll offsets regardless of wrapping.
 pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
-    if let Some(offset) = draw_frame(frame, state) {
+    if let Some((height, offset)) = draw_frame(frame, state) {
+        state.viewport_rows = height;
         state.pending_jump = None;
         state.scroll_back = offset;
     }
 }
 
-fn draw_frame(frame: &mut Frame, state: &AppState) -> Option<usize> {
+fn draw_frame(frame: &mut Frame, state: &AppState) -> Option<(usize, usize)> {
     let theme = Theme::default();
     let area = frame.area();
     if area.width == 0 || area.height == 0 {
@@ -98,12 +99,12 @@ fn draw_frame(frame: &mut Frame, state: &AppState) -> Option<usize> {
     );
 
     render_status(frame, status_area, state, &theme);
-    let jump = render_transcript(frame, transcript_area, state, &theme);
+    let offset = render_transcript(frame, transcript_area, state, &theme);
     render_composer(frame, composer_area, state, &theme);
     render_footer(frame, footer_area, state, &theme);
     render_completion_popups(frame, area, composer_area, state, &theme);
     render_modal_overlays(frame, area, state, &theme);
-    jump
+    offset.map(|offset| (usize::from(transcript_height), offset))
 }
 
 // ---------------------------------------------------------------------------
@@ -337,7 +338,9 @@ fn render_transcript(
         Paragraph::new(Text::from(visible)).style(theme.base()),
         area,
     );
-    jump.map(|_| total.saturating_sub(height.saturating_add(top)))
+    // Clamp the stored offset at the first visible line so reversing
+    // direction immediately scrolls even after holding PageUp.
+    Some(total.saturating_sub(height.saturating_add(top)))
 }
 
 /// Build the complete, already-wrapped transcript lines and the line range of
@@ -1208,8 +1211,13 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
             add_key_hint(&mut spans, "Enter", "apply", theme);
             add_key_hint(&mut spans, "Esc", "close", theme);
         }
-        Overlay::Navigation { .. } => {
-            add_key_hint(&mut spans, "Enter", "jump", theme);
+        Overlay::Navigation { .. } | Overlay::Skills { .. } => {
+            let action = if matches!(state.overlay, Overlay::Skills { .. }) {
+                "insert"
+            } else {
+                "jump"
+            };
+            add_key_hint(&mut spans, "Enter", action, theme);
             add_key_hint(&mut spans, "↑↓", "choose", theme);
             add_key_hint(&mut spans, "type", "filter", theme);
             add_key_hint(&mut spans, "Esc", "close", theme);
@@ -1627,7 +1635,9 @@ fn render_modal_overlays(frame: &mut Frame, area: Rect, state: &AppState, theme:
         Overlay::Model { selected } => render_model_picker(frame, area, state, *selected, theme),
         Overlay::Sessions { .. } => render_session_picker(frame, area, state, theme),
         Overlay::Agent { selected } => render_agent_picker(frame, area, state, *selected, theme),
-        Overlay::Navigation { .. } => render_navigation(frame, area, state, theme),
+        Overlay::Skills { .. } | Overlay::Navigation { .. } => {
+            render_navigation(frame, area, state, theme)
+        }
         Overlay::Stash { selected, deleting } if state.stash_available() => {
             render_stash(frame, area, state, *selected, *deleting, theme);
         }
@@ -2451,26 +2461,42 @@ fn render_stash(
 }
 
 fn render_navigation(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
-    let Overlay::Navigation {
-        prompts_only,
-        query,
-        matches,
-        selected,
-    } = &state.overlay
-    else {
-        return;
+    let (title, query, matches, selected, skills) = match &state.overlay {
+        Overlay::Navigation {
+            prompts_only,
+            query,
+            matches,
+            selected,
+        } => {
+            let name = if *prompts_only { "Timeline" } else { "Find" };
+            (
+                format!("{name} · {} results · newest first", matches.len()),
+                query,
+                matches,
+                selected,
+                None,
+            )
+        }
+        Overlay::Skills {
+            rows,
+            query,
+            matches,
+            selected,
+        } => (
+            format!("Skills · {} results", matches.len()),
+            query,
+            matches,
+            selected,
+            Some(rows),
+        ),
+        _ => return,
     };
-    let title = if *prompts_only { "Timeline" } else { "Find" };
     let rect = centered_rect(
         area,
         area.width.saturating_sub(2).min(94),
         area.height.saturating_sub(2).min(18),
     );
-    let block = modal_block(
-        format!("{title} · {} results · newest first", matches.len()),
-        theme.accent,
-        theme,
-    );
+    let block = modal_block(title, theme.accent, theme);
     let inner = block.inner(rect);
     frame.render_widget(Clear, rect);
     frame.render_widget(block, rect);
@@ -2480,49 +2506,52 @@ fn render_navigation(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
         Style::new().fg(theme.accent),
     )];
     if matches.is_empty() {
-        lines.push(Line::styled("No matching messages", theme.muted_style()));
+        let empty = if skills.is_some() {
+            "No matching skills"
+        } else {
+            "No matching messages"
+        };
+        lines.push(Line::styled(empty, theme.muted_style()));
     }
     let rows = usize::from(inner.height.saturating_sub(1));
     let start = visible_window(*selected, matches.len(), rows);
     for (pos, &index) in matches.iter().enumerate().skip(start).take(rows) {
-        let Some(entry) = state.transcript.get(index) else {
-            continue;
-        };
-        let (role, text) = entry.searchable_text();
         let marker = if pos == *selected { "›" } else { " " };
         let style = if pos == *selected {
             Style::new().bg(theme.selection_bg).fg(theme.text)
         } else {
             Style::new().fg(theme.text)
         };
-        let text = markdown::sanitize(text)
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        let row = format!("{marker} {:>3} {role:<7} {text}", index + 1);
+        let row = if let Some(rows) = skills {
+            let Some((id, label)) = rows.get(index) else {
+                continue;
+            };
+            format!("{marker} @{id}  {label}")
+        } else {
+            let Some(entry) = state.transcript.get(index) else {
+                continue;
+            };
+            let (role, text) = entry.searchable_text();
+            let text = markdown::sanitize(text)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("{marker} {:>3} {role:<7} {text}", index + 1)
+        };
         lines.push(Line::styled(truncate_display(&row, width), style));
     }
     frame.render_widget(Paragraph::new(Text::from(lines)), inner);
 }
 
-fn render_help(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
-    if area.width < 30 || area.height < 8 {
-        return;
-    }
-    let width = area.width.saturating_sub(6).clamp(44, 136).min(area.width);
-    let inner_width = usize::from(width.saturating_sub(2)).max(1);
-    let mut content: Vec<Line<'static>> = Vec::new();
-    content.push(Line::from(Span::styled(
-        "Keymap",
-        Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
-    )));
+// Pair short rows on wide screens. Long descriptions always get their own
+// line, preserving natural wrapping and navigation on narrow screens.
+fn append_help_rows(
+    content: &mut Vec<Line<'static>>,
+    inner_width: usize,
+    rows: impl Iterator<Item = Line<'static>>,
+) {
     let mut second_column = false;
-    for (key, action) in KEY_BINDINGS {
-        let line = Line::from(vec![
-            Span::styled(format!(" {key} "), theme.keycap()),
-            Span::raw("  "),
-            Span::styled(*action, Style::new().fg(theme.text)),
-        ]);
+    for line in rows {
         if second_column && line.width() <= inner_width / 2 {
             if let Some(previous) = content.last_mut() {
                 previous
@@ -2536,23 +2565,45 @@ fn render_help(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         second_column = line.width() + 2 <= inner_width / 2;
         content.push(line);
     }
+}
+
+fn render_help(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
+    if area.width < 30 || area.height < 8 {
+        return;
+    }
+    let width = area.width.saturating_sub(6).clamp(44, 136).min(area.width);
+    let inner_width = usize::from(width.saturating_sub(2)).max(1);
+    let mut content: Vec<Line<'static>> = Vec::new();
+    content.push(Line::from(Span::styled(
+        "Keymap",
+        Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+    )));
+    let keys = KEY_BINDINGS.iter().map(|(key, action)| {
+        Line::from(vec![
+            Span::styled(format!(" {key} "), theme.keycap()),
+            Span::raw("  "),
+            Span::styled(*action, Style::new().fg(theme.text)),
+        ])
+    });
+    append_help_rows(&mut content, inner_width, keys);
     content.push(Line::from(Span::styled(
         "Slash commands",
         Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
     )));
-    for command in &state.commands {
+    let commands = state.commands.iter().map(|command| {
         let description = match command.overrides_summary() {
             Some(summary) => format!("{} · {summary}", command.description),
             None => command.description.clone(),
         };
-        content.push(Line::from(vec![
+        Line::from(vec![
             Span::styled(
                 format!(" /{:<10}", command.name),
                 Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
             ),
             Span::styled(description, Style::new().fg(theme.muted)),
-        ]));
-    }
+        ])
+    });
+    append_help_rows(&mut content, inner_width, commands);
     content.push(Line::from(Span::styled(
         "Permission modal: y allow once · a allow always · n / Esc deny",
         Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),

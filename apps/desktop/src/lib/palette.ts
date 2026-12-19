@@ -60,6 +60,9 @@ export type PaletteCommandId =
   | 'manage-mcp'
   | 'manage-providers'
   | PresetCommand
+  | 'prompt-mode-toggle'
+  | 'prompt-mode-shell'
+  | 'prompt-mode-normal'
   | 'focus-composer';
 
 export interface PaletteCommand {
@@ -88,6 +91,8 @@ export interface PaletteCommandInput {
   canGoForward?: boolean;
   settingsLocked?: boolean;
   titleGenerationBlocked?: string;
+  shellMode?: boolean;
+  promptModeBlocked?: string;
   /** True while a turn is running. */
   busy: boolean;
   inspectorOpen: boolean;
@@ -111,6 +116,7 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
   const noSession = hasSession ? undefined : 'No active session';
   const busyReason = busy ? 'Unavailable while a turn is running' : undefined;
   const titleBlocked = noSession ?? busyReason ?? input.titleGenerationBlocked;
+  const promptBlocked = input.promptModeBlocked ?? (input.shellMode ? undefined : noSession ?? busyReason);
   const commands: PaletteCommand[] = [
     {
       id: 'new-session',
@@ -373,6 +379,23 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
       description: 'Jump to prompt',
       keywords: ['prompt', 'input', 'type', 'write', 'ask'],
       shortcut: hints.focusComposer,
+    },
+    {
+      id: 'prompt-mode-toggle',
+      label: 'Toggle prompt mode',
+      description: 'Switch between chat and local shell',
+      keywords: ['prompt.mode.toggle'],
+      shortcut: hints.togglePromptMode,
+      disabled: Boolean(promptBlocked),
+      disabledReason: promptBlocked,
+    },
+    {
+      id: input.shellMode ? 'prompt-mode-normal' : 'prompt-mode-shell',
+      label: input.shellMode ? 'Return to chat' : 'Enter shell mode',
+      description: input.shellMode ? 'Resume your chat draft' : 'Run a local command in this chat’s directory',
+      keywords: [input.shellMode ? 'prompt.mode.normal' : 'prompt.mode.shell'],
+      disabled: Boolean(promptBlocked),
+      disabledReason: promptBlocked,
     },
     {
       id: 'go-back',

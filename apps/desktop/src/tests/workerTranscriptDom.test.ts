@@ -749,3 +749,121 @@ describe('Numbered model presets', () => {
     expect(calls()).toEqual([]);
   });
 });
+
+describe('Local shell composer', () => {
+  const prompt = () => container.querySelector<HTMLTextAreaElement>('[aria-label="Local shell command"]');
+  const runs = () => bridge.invoke.mock.calls.filter(([cmd]) => cmd === 'run_session_shell');
+  async function toggle() {
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'X', code: 'KeyX', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true,
+      }));
+    });
+  }
+
+  it('keeps a chat draft separate and displays command output as transient plain text', async () => {
+    await mount(false, false, 'build');
+    await toggle();
+    expect(prompt()?.value).toBe('');
+    await typeDraft('echo local-only');
+    bridge.invoke.mockResolvedValueOnce({ success: true, output: '<b>plain text</b>' });
+    await enterDraft();
+    expect(runs()).toEqual([['run_session_shell', {
+      command: 'echo local-only', sessionId: owner.id, workspace: '/work/demo', requestId: expect.any(String),
+    }]]);
+    expect(prompt()?.value).toBe('');
+    expect(container.querySelector('.shell-output')?.textContent).toBe('<b>plain text</b>');
+    expect(container.querySelector('.shell-output b')).toBeNull();
+    expect(JSON.stringify(localStorage)).not.toContain('local-only');
+    await toggle();
+    expect(container.querySelector<HTMLTextAreaElement>('.composer-input')?.value).toBe('My parent draft');
+    expect(container.querySelector('.shell-output')).toBeNull();
+    expectNoSubmissions();
+  });
+
+  it('enters with typed ! only in an empty prompt and rejects multiline input', async () => {
+    await mount(false, false, 'build');
+    await typeDraft('!echo pasted');
+    expect(prompt()).toBeNull();
+    const input = await typeDraft('');
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: '!', shiftKey: true, bubbles: true, cancelable: true }));
+    });
+    expect(prompt()).not.toBeNull();
+    await typeDraft('echo one\necho two');
+    await enterDraft();
+    expect(runs()).toHaveLength(0);
+    expect(container.textContent).toContain('Enter a single line');
+    await typeDraft('echo safe');
+    bridge.invoke.mockRejectedValueOnce('sensitive command text');
+    await enterDraft();
+    expect(container.querySelector('.shell-output')?.textContent).toContain('Could not run');
+    expect(container.textContent).not.toContain('sensitive command text');
+    expectNoSubmissions();
+  });
+
+  it.each([
+    [false, 'plan', false], [false, 'explore', false], [true, 'build', false],
+    [false, undefined, false], [false, 'build', true],
+  ] as const)('blocks unsafe shell modes (busy %s, mode %s, draft %s)', async (busy, mode, draft) => {
+    await mount(busy, false, mode, draft);
+    await toggle();
+    expect(prompt()).toBeNull();
+    expect(runs()).toHaveLength(0);
+    expectNoSubmissions();
+  });
+
+  it('shows shell approval and routes Stop to this command without cancelling an agent', async () => {
+    await mount(false, false, 'build');
+    await toggle();
+    const input = await typeDraft('echo approved');
+    let reject!: (reason: string) => void;
+    bridge.invoke.mockReturnValueOnce(new Promise((_, fail) => { reject = fail; }));
+    await enterDraft();
+    const request = { id: 'command', session_id: owner.id, action: 'shell' as const, target: 'echo approved' };
+    await act(async () => bridge.agentEvent?.({ payload: { type: 'permission_requested', request } }));
+    expect(container.querySelector('[role=alertdialog] .permission-target')?.textContent).toBe(request.target);
+    expect(container.querySelector('[data-decision="allow_always"], [data-decision="accept-all"]')).toBeNull();
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', bubbles: true, cancelable: true }));
+    });
+    expect(bridge.invoke.mock.calls.some(([cmd]) => cmd === 'reply_permission')).toBe(false);
+    bridge.invoke.mockResolvedValueOnce(true);
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'y', bubbles: true, cancelable: true }));
+    });
+    expect(bridge.invoke).toHaveBeenCalledWith('reply_permission', { requestId: request.id, decision: 'allow' });
+    await act(async () => bridge.agentEvent?.({
+      payload: { type: 'permission_resolved', request_id: request.id, decision: 'allow' },
+    }));
+    bridge.invoke.mockResolvedValueOnce(true);
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(bridge.invoke).toHaveBeenCalledWith('cancel_session_shell', { requestId: runs()[0]![1].requestId });
+    expect(bridge.invoke.mock.calls.some(([command]) => command === 'cancel_turn')).toBe(false);
+    await act(async () => reject('Shell command cancelled.'));
+    expect(container.querySelector('.shell-output')?.textContent).toContain('Shell command cancelled.');
+    expectNoSubmissions();
+  });
+
+  it('prevents duplicate runs and cancels only its shell request on exit', async () => {
+    await mount(false, false, 'build');
+    await toggle();
+    await typeDraft('echo waiting');
+    let finish!: () => void;
+    bridge.invoke.mockReturnValueOnce(new Promise((resolve) => {
+      finish = () => resolve({ success: true, output: 'late output' });
+    }));
+    await enterDraft();
+    await enterDraft();
+    expect(runs()).toHaveLength(1);
+    const requestId = runs()[0]![1].requestId;
+    bridge.invoke.mockResolvedValueOnce(true);
+    await toggle();
+    expect(bridge.invoke).toHaveBeenCalledWith('cancel_session_shell', { requestId });
+    await act(async () => finish());
+    expect(container.textContent).not.toContain('late output');
+    expectNoSubmissions();
+  });
+});

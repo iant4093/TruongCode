@@ -2097,6 +2097,32 @@ html[data-reduce-motion='true'] .tool-result-image-loading {
   box-shadow: none;
 }
 
+.shell-composer .composer-input,
+.shell-output {
+  font-family: var(--font-mono);
+}
+
+.shell-output {
+  max-height: min(24vh, 216px);
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 0;
+  padding: 6px 0;
+  user-select: text;
+  border-bottom: 1px solid var(--border-strong);
+}
+
+.shell-output,
+.shell-composer .composer-toolbar-main {
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.shell-hint {
+  color: var(--text-secondary);
+}
+
 .composer-input::placeholder {
   color: var(--text-muted);
 }

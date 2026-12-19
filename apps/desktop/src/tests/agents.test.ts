@@ -124,9 +124,9 @@ describe('agent cycle keymap actions (T65)', () => {
     expect(cycle?.defaults).toEqual({ mac: ['Mod+.'], other: ['Mod+.'] });
     expect(reverse?.group).toBe('models');
     expect(reverse?.defaults).toEqual({ mac: ['Mod+Shift+.'], other: ['Mod+Shift+.'] });
-    // 46 editable / 14 fixed after T285. Agent cycle rows appear in Models.
+    // 47 editable / 14 fixed after T306. Agent cycle rows appear in Models.
     const groups = shortcutGroups(true);
-    expect(shortcutRowCounts(groups)).toEqual({ editable: 46, fixed: 14 });
+    expect(shortcutRowCounts(groups)).toEqual({ editable: 47, fixed: 14 });
     const models = groups.find((group) => group.id === 'models');
     const actions = (models?.rows ?? [])
       .filter((row) => row.kind === 'action')

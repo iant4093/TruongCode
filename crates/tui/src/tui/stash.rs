@@ -21,7 +21,6 @@ struct Draft {
 #[derive(Default)]
 pub(super) struct Stash {
     entries: VecDeque<Draft>,
-    restored: bool,
 }
 
 impl fmt::Debug for Stash {
@@ -165,13 +164,7 @@ impl AppState {
         self.composer.set_text(&draft.text);
         self.composer.cursor = draft.cursor;
         self.pending_files = draft.files;
-        self.stash.restored = true;
-    }
-
-    /// Holding Enter on the picker must not submit the freshly restored draft.
-    pub(in crate::tui) fn suppress_stash_repeat(&mut self, repeat: bool) -> bool {
-        self.stash.restored &= repeat;
-        self.stash.restored
+        self.suppress_repeat = true;
     }
 
     pub(in crate::tui) fn delete_stashed(&mut self) {

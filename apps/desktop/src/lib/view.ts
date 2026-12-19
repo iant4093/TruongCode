@@ -50,6 +50,7 @@ export interface ShortcutHints {
   modelPicker: string;
   /** ctrl+l — focus the composer prompt (OpenCode `input.focus`). */
   focusComposer: string;
+  togglePromptMode: string;
   /** mod+shift+d — cycle the active model's reasoning variant. */
   cycleVariant: string;
   /** mod+. — cycle to the next primary agent (Build ↔ custom primaries; no-op when none). */
@@ -121,6 +122,7 @@ export function shortcutHints(isMac: boolean, overrides: KeymapOverrides = {}): 
     palette: label('commandPalette'),
     modelPicker: label('pickModel'),
     focusComposer: label('focusComposer'),
+    togglePromptMode: label('togglePromptMode'),
     cycleVariant: label('cycleVariant'),
     cycleAgent: label('cycleAgent'),
     reverseCycleAgent: label('reverseCycleAgent'),

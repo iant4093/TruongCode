@@ -136,6 +136,7 @@ const MAC_KEYS: Record<KeymapActionId, string[]> = {
   openSettings: ['⌘,'],
   openProject: ['⌘O', '⇧⌘O'],
   focusComposer: ['⌃L'],
+  togglePromptMode: ['⇧⌘X'],
   newSession: ['⌘T', '⌘N'],
   closeTab: ['⌘W'],
   reopenClosedTab: ['⇧⌘T'],
@@ -185,6 +186,7 @@ const OTHER_KEYS: Record<KeymapActionId, string[]> = {
   openSettings: ['Ctrl+,'],
   openProject: ['Ctrl+O', 'Ctrl+Shift+O'],
   focusComposer: ['Ctrl+L'],
+  togglePromptMode: ['Ctrl+Shift+X'],
   newSession: ['Ctrl+T', 'Ctrl+N'],
   closeTab: ['Ctrl+W'],
   reopenClosedTab: ['Ctrl+Shift+T'],
@@ -258,6 +260,7 @@ describe('action registry', () => {
       'renameSession',
       'archiveSession',
       'focusComposer',
+      'togglePromptMode',
     ] as KeymapActionId[]) {
       expect(ACTION_IDS).toContain(id);
     }
@@ -269,7 +272,7 @@ describe('action registry', () => {
     // T271: Add selection to chat from a source file.
     // T278: Back, Forward, MCP servers and Providers.
     // T285: nine independently rebindable model presets.
-    expect(ACTION_IDS).toHaveLength(46);
+    expect(ACTION_IDS).toHaveLength(47);
     expect(KEYMAP_GROUPS.map((group) => group.title)).toEqual([
       'General',
       'Tabs',
@@ -1396,7 +1399,7 @@ describe('Settings → Shortcuts model', () => {
       'Models',
       'Terminal',
     ]);
-    expect(shortcutRowCounts(mac)).toEqual({ editable: 46, fixed: 14 });
+    expect(shortcutRowCounts(mac)).toEqual({ editable: 47, fixed: 14 });
     for (const group of mac) {
       for (const row of group.rows) {
         if (row.kind === 'action') {
@@ -1410,7 +1413,7 @@ describe('Settings → Shortcuts model', () => {
       }
     }
     const other = shortcutGroups(false);
-    expect(shortcutRowCounts(other)).toEqual({ editable: 46, fixed: 14 });
+    expect(shortcutRowCounts(other)).toEqual({ editable: 47, fixed: 14 });
     for (const group of other) {
       for (const row of group.rows) {
         if (row.kind === 'action') expect(row.keys, row.action.id).toEqual(OTHER_KEYS[row.action.id]);

@@ -8,6 +8,65 @@ pub(super) struct VariantDefaults {
 }
 
 impl Host {
+    pub(super) async fn open_skills(&mut self, query: &str) {
+        use opencode_integrations::config::{load_skills, validate_skill_id_format};
+
+        if !self
+            .runner
+            .config()
+            .tools
+            .iter()
+            .any(|tool| tool.name() == "skill")
+        {
+            self.state.push_notice(
+                NoticeKind::Info,
+                "No skills available for this agent. Add .opencode/skills/<id>/SKILL.md and restart.",
+            );
+            return;
+        }
+
+        // Match LiveSkillTool's global/project precedence and last-known-good fallback.
+        let paths = self.runtime.loaded.paths.clone();
+        let live = tokio::task::spawn_blocking(move || load_skills(&paths)).await;
+        let registry = match &live {
+            Ok(Ok(skills)) => skills,
+            _ => &self.runtime.loaded.skills,
+        };
+        let rows = registry
+            .values()
+            .filter_map(|skill| {
+                // Handwritten directory names do not pass through the manager's
+                // slug validation. Never paste arbitrary filenames into a prompt.
+                validate_skill_id_format(&skill.id).ok()?;
+                let label = [
+                    &skill.name[..],
+                    skill.description.as_deref().unwrap_or_default(),
+                ]
+                .into_iter()
+                .filter(|field| !field.is_empty() && *field != skill.id)
+                .collect::<Vec<_>>()
+                .join(" · ")
+                .chars()
+                .filter(|ch| !ch.is_control())
+                .take(256)
+                .collect();
+                Some((skill.id.clone(), label))
+            })
+            .collect::<Vec<_>>();
+        if rows.is_empty() {
+            self.state
+                .push_notice(NoticeKind::Info, "No skills with mentionable IDs found.");
+            return;
+        }
+        self.state.overlay = Overlay::Skills {
+            rows,
+            query: String::new(),
+            matches: Vec::new(),
+            selected: 0,
+        };
+        self.state.edit_navigation(Some(query));
+    }
+
     /// Cycle the valid recent choices in a stable order. Promoting the target
     /// on each keypress would just alternate between the two newest models.
     pub(super) async fn cycle_model(&mut self, reverse: bool) {

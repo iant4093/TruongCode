@@ -72,7 +72,7 @@ jobs:
     timeout-minutes: 90
     env:
       VERSION: ${{ needs.checks.outputs.version }}
-      SIGNED: ${{ github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main' }}
+      SIGNED: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish)) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -183,8 +183,11 @@ jobs:
     needs: [checks, build]
     env:
       VERSION: ${{ needs.checks.outputs.version }}
-    # Ordinary pushes produce test artifacts. Publishing is explicit after desktop acceptance testing.
-    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+    # Build in parallel, serialize only the final update to the public feed.
+    concurrency:
+      group: desktop-release
+      cancel-in-progress: false
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish))
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -243,9 +246,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # A slower build may finish after a newer version has shipped.
+          export CURRENT_TAG
+          CURRENT_TAG=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          latest=$(node --input-type=module <<'NODE'
+          import { shouldPromote } from './apps/desktop/scripts/artifacts.mjs';
+          console.log(shouldPromote(process.env.VERSION, process.env.CURRENT_TAG));
+          NODE
+          )
           gh release create "v${VERSION}" release-assets/* \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
             --title "TruongCode ${VERSION}" \
             --notes-file release-body.md \
-            --latest
+            --latest="$latest"

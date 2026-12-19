@@ -75,15 +75,19 @@ const targetTriple = extractFlag(args, '--target', '-t', false);
 
 const platKey = platformKey(targetTriple);
 const env = { ...process.env };
-if (!env.TAURI_SIGNING_PRIVATE_KEY && !env.TAURI_SIGNING_PRIVATE_KEY_PATH) {
-  const keyFile = join(homedir(), '.tauri', `${APP_SLUG}.key`);
+if (!env.TAURI_SIGNING_PRIVATE_KEY) {
+  const keyFile = env.TAURI_SIGNING_PRIVATE_KEY_PATH
+    ? resolve(env.TAURI_SIGNING_PRIVATE_KEY_PATH)
+    : join(homedir(), '.tauri', `${APP_SLUG}.key`);
   if (!existsSync(keyFile)) {
     console.error(
       `[release] Supply the private key matching plugins.updater.pubkey through TAURI_SIGNING_PRIVATE_KEY, TAURI_SIGNING_PRIVATE_KEY_PATH or ~/.tauri/${APP_SLUG}.key. For a separate test build, pass --config with the matching test public key and its own updater endpoint.`,
     );
     process.exit(1);
   }
-  env.TAURI_SIGNING_PRIVATE_KEY = readFileSync(keyFile, 'utf8');
+  // The Tauri bundler reads the literal key or its path from this variable.
+  // Pass the absolute path so the frontend build never inherits the key bytes.
+  env.TAURI_SIGNING_PRIVATE_KEY = keyFile;
 }
 env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD ??= '';
 

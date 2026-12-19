@@ -99,6 +99,12 @@ impl AppState {
                 self.composer.clear();
                 return Some(vec![Effect::Copy(target)]);
             }
+            "skills" if self.worker_parent.is_some() => self.worker_notice(),
+            "skills" => {
+                self.composer.clear();
+                self.overlay = Overlay::None;
+                return Some(vec![Effect::OpenSkills(args.trim().to_owned())]);
+            }
             "find" | "timeline" => {
                 self.composer.clear();
                 self.open_navigation(name.eq_ignore_ascii_case("timeline"), args.trim());
@@ -204,21 +210,76 @@ impl AppState {
     }
 
     pub(super) fn edit_navigation(&mut self, input: Option<&str>) {
-        let Overlay::Navigation {
-            prompts_only,
-            query,
-            ..
-        } = &self.overlay
-        else {
-            return;
+        let query = match &mut self.overlay {
+            Overlay::Navigation { query, .. } | Overlay::Skills { query, .. } => query,
+            _ => return,
         };
-        let mut next = query.clone();
         if let Some(text) = input {
-            next.extend(text.chars().filter(|ch| !ch.is_control()).take(QUERY_LIMIT));
+            let remaining = QUERY_LIMIT.saturating_sub(query.chars().count());
+            query.extend(text.chars().filter(|ch| !ch.is_control()).take(remaining));
         } else {
-            next.pop();
+            query.pop();
         }
-        self.open_navigation(*prompts_only, &next);
+        match &mut self.overlay {
+            Overlay::Navigation {
+                prompts_only,
+                query,
+                ..
+            } => {
+                let args = (*prompts_only, query.clone());
+                self.open_navigation(args.0, &args.1);
+            }
+            Overlay::Skills {
+                rows,
+                query,
+                matches,
+                selected,
+            } => {
+                let needle = query.trim().trim_start_matches('@').to_lowercase();
+                matches.clear();
+                *selected = 0;
+                for (index, (id, label)) in rows.iter().enumerate() {
+                    if id.contains(&needle) || label.to_lowercase().contains(&needle) {
+                        matches.push(index);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn insert_skill(&mut self, id: String) {
+        self.close_overlay();
+        self.suppress_repeat = true;
+        if self.worker_parent.is_some()
+            || opencode_integrations::config::validate_skill_id_format(&id).is_err()
+        {
+            return;
+        }
+        let mention = format!("@{id}");
+        if self
+            .composer
+            .text()
+            .split_whitespace()
+            .any(|token| token == mention)
+        {
+            self.push_notice(NoticeKind::Info, format!("{mention} already in draft."));
+            return;
+        }
+        let cursor = self.composer.cursor();
+        let chars = self.composer.chars();
+        let before = if cursor > 0 && !chars[cursor - 1].is_whitespace() {
+            " "
+        } else {
+            ""
+        };
+        let after = if chars.get(cursor).is_some_and(|ch| ch.is_whitespace()) {
+            ""
+        } else {
+            " "
+        };
+        self.composer
+            .insert_str(&format!("{before}{mention}{after}"));
     }
 
     pub(super) fn jump_to_entry(&mut self, index: usize) {

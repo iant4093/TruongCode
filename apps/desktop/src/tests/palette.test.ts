@@ -89,12 +89,14 @@ describe('paletteCommands', () => {
       'open-model',
       'cycle-variant',
       'focus-composer',
+      'prompt-mode-toggle',
+      'prompt-mode-shell',
       'go-back',
       'go-forward',
       'manage-mcp',
       'manage-providers',
     ]);
-    expect(commands).toHaveLength(37);
+    expect(commands).toHaveLength(39);
     const byId = Object.fromEntries(commands.map((c) => [c.id, c]));
     expect(byId['new-session']?.label).toBe('New session');
     expect(byId['new-session']?.shortcut).toBe('⌘T');
@@ -379,11 +381,15 @@ describe('filterPaletteCommands', () => {
     expect(filterPaletteCommands(commands, 'quick').map((c) => c.id)).toEqual(['open-file']);
     expect(filterPaletteCommands(commands, 'transcript').map((c) => c.id)).toEqual(['find-in-session']);
     expect(filterPaletteCommands(commands, 'terminal').map((c) => c.id)).toEqual(['toggle-terminal']);
-    expect(filterPaletteCommands(commands, 'shell').map((c) => c.id)).toEqual(['toggle-terminal']);
+    expect(filterPaletteCommands(commands, 'shell').map((c) => c.id)).toEqual([
+      'toggle-terminal', 'prompt-mode-toggle', 'prompt-mode-shell',
+    ]);
     expect(filterPaletteCommands(commands, 'mode').map((c) => c.id)).toEqual([
       'settings',
       'open-model',
       'cycle-variant',
+      'prompt-mode-toggle',
+      'prompt-mode-shell',
     ]);
     expect(filterPaletteCommands(commands, 'project').map((c) => c.id)).toEqual([
       'home',
@@ -482,13 +488,13 @@ describe('paletteResults + keyboard navigation', () => {
 
   it('orders matching commands first, then sessions, and keys entries stably', () => {
     const all = paletteResults(commands, sessions, '');
-    expect(all.commands).toHaveLength(37);
+    expect(all.commands).toHaveLength(39);
     expect(all.sessions).toHaveLength(2);
-    expect(all.entries).toHaveLength(39);
+    expect(all.entries).toHaveLength(41);
     expect(all.entries[0]?.kind).toBe('command');
-    expect(all.entries[37]?.kind).toBe('session');
+    expect(all.entries[39]?.kind).toBe('session');
     expect(paletteEntryKey(all.entries[0] as PaletteEntry)).toBe('command:new-session');
-    expect(paletteEntryKey(all.entries[37] as PaletteEntry)).toBe('session:tc-1');
+    expect(paletteEntryKey(all.entries[39] as PaletteEntry)).toBe('session:tc-1');
 
     const filtered = paletteResults(commands, sessions, 'session');
     expect(filtered.commands.map((c) => c.id)).toEqual([

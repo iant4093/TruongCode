@@ -196,11 +196,13 @@ pub enum BuiltinCommand {
     Exit,
     /// Copy visible conversation text or the current chat ID.
     Copy,
+    /// Browse and insert a skill mention into the composer.
+    Skills,
 }
 
 impl BuiltinCommand {
     /// Every built-in command in palette order.
-    pub const ALL: [BuiltinCommand; 22] = [
+    pub const ALL: [BuiltinCommand; 23] = [
         BuiltinCommand::Plan,
         BuiltinCommand::Build,
         BuiltinCommand::Compact,
@@ -223,6 +225,7 @@ impl BuiltinCommand {
         BuiltinCommand::Status,
         BuiltinCommand::Exit,
         BuiltinCommand::Copy,
+        BuiltinCommand::Skills,
     ];
 
     fn yields_to_custom(self) -> bool {
@@ -238,6 +241,7 @@ impl BuiltinCommand {
                 | Self::Status
                 | Self::Exit
                 | Self::Copy
+                | Self::Skills
         )
     }
 
@@ -266,6 +270,7 @@ impl BuiltinCommand {
             BuiltinCommand::Status => "status",
             BuiltinCommand::Exit => "exit",
             BuiltinCommand::Copy => "copy",
+            BuiltinCommand::Skills => "skills",
         }
     }
 
@@ -292,6 +297,7 @@ impl BuiltinCommand {
             BuiltinCommand::Variants => "Choose reasoning effort · /effort or /thinking",
             BuiltinCommand::Status => "Show session status and token usage · /usage",
             BuiltinCommand::Exit => "Confirm exit · /quit or /q",
+            BuiltinCommand::Skills => "Insert a skill mention · F5 or /skills filter",
             BuiltinCommand::Copy => "Copy last reply · /copy id or /copy chat for visible text",
             BuiltinCommand::Fork => "Copy this chat or use /fork N through turn N (starts at 1)",
         }
@@ -1106,7 +1112,7 @@ mod tests {
             vec![
                 "plan", "build", "compact", "undo", "redo", "clear", "model", "sessions", "agent",
                 "attach", "detach", "fork", "timeline", "find", "rename", "parent", "help", "cd",
-                "variants", "status", "exit", "copy"
+                "variants", "status", "exit", "copy", "skills"
             ]
         );
         assert!(palette.iter().all(SlashCommand::is_builtin));
@@ -1130,7 +1136,7 @@ mod tests {
         assert!(redo.contains(&4));
         let agent = filter_slash_commands(&palette, "agent");
         assert_eq!(agent, vec![8]);
-        assert_eq!(filter_slash_commands(&palette, "").len(), 22);
+        assert_eq!(filter_slash_commands(&palette, "").len(), 23);
         assert!(
             filter_slash_commands(&builtin_commands(), "agent").is_empty(),
             "the shared menu has no /agent row"

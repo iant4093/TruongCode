@@ -115,6 +115,7 @@ pub(crate) mod cd;
 mod child_models;
 mod history;
 mod outputs;
+pub mod user_shell;
 mod workspace_read;
 use opencode_tools::todowrite::TodoWriteTool;
 use opencode_tools::webfetch::WebfetchTool;

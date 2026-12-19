@@ -218,6 +218,7 @@ function ComposerImpl({
   onMenuOpen,
   onAttachError,
   ariaShortcuts,
+  onShell,
   onSend,
   onQueue,
   onSteer,
@@ -336,6 +337,7 @@ function ComposerImpl({
   onAttachError: (message: string) => void;
   /** T50: effective `aria-keyshortcuts` per editable action (unbound omitted). */
   ariaShortcuts?: ShortcutAria;
+  onShell?: () => boolean;
   onSend: () => void;
   /** Queue the current draft as a follow-up (busy Enter / Alt+Enter / Queue). */
   onQueue: () => void;
@@ -1203,6 +1205,14 @@ function ComposerImpl({
   }
 
   function handleKeydown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    // Only a typed ! in an empty prompt is a shortcut. Pasted text, drafts,
+    // recalled prompts, attachments and quotes always stay in chat mode.
+    if (event.key === '!' && !event.repeat && !event.nativeEvent.isComposing && event.keyCode !== 229 &&
+        !event.ctrlKey && !event.metaKey && !event.altKey && !value && !quotes.length &&
+        !attachments.length && !attachmentBusy && !plusBusy && onShell?.()) {
+      event.preventDefault();
+      return;
+    }
     if (popupOpen && (items.length > 0 || event.key === 'Escape')) {
       if (items.length === 0) {
         // Mention empty state: only Escape closes it; arrows/Enter fall

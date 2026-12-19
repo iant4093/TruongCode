@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
-import { mac, windows, manifest, platformKey, stage, verifyUpdater, verifyWindowsInstall } from './artifacts.mjs';
+import { mac, windows, manifest, platformKey, shouldPromote, stage, verifyUpdater, verifyWindowsInstall } from './artifacts.mjs';
 
 function fixture(t) {
   const bundle = mkdtempSync(join(tmpdir(), 'TruongCode release '));
@@ -114,4 +114,14 @@ test('installer check requires the NSIS marker and protects every other byte', (
   assert.throws(check, /differs/);
   put('build.exe', 'MZ__TAURI_BUNDLE_TYPE_VAR_UNK__TAURI_BUNDLE_TYPE_VAR_UNK');
   assert.throws(check, /single Tauri/);
+});
+
+test('delayed releases cannot roll back the updater feed', () => {
+  assert.equal(shouldPromote('0.1.120', 'v0.1.97'), true);
+  assert.equal(shouldPromote('0.1.99', 'v0.1.120'), false);
+  assert.equal(shouldPromote('0.1.120', 'v0.1.120'), false);
+  assert.equal(shouldPromote('0.2.1', 'v0.1.120'), true);
+  assert.equal(shouldPromote('0.2.121', 'v1.0.0'), false);
+  assert.throws(() => shouldPromote('0.1.120', 'unknown'), /Cannot compare/);
+  assert.throws(() => shouldPromote('0.1', 'v0.1.97'), /Cannot compare/);
 });

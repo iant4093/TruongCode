@@ -12,6 +12,20 @@ const desktop = {
 const dmg = 'TruongCode-macOS.dmg';
 const cli = ['TruongCode-CLI-macOS-arm64.tar.gz', 'TruongCode-CLI-Windows-x64.zip'];
 
+// The run number is the patch version. Compare numerically across rollovers
+// so out-of-order jobs can still ship without moving the updater back.
+export function shouldPromote(version, currentTag) {
+  if (!/^v\d+\.\d+\.\d+$/.test(currentTag) || !/^\d+\.\d+\.\d+$/.test(version)) {
+    throw new Error('Cannot compare release versions');
+  }
+  const current = currentTag.slice(1).split('.').map(Number);
+  const next = version.split('.').map(Number);
+  for (const [i, part] of next.entries()) {
+    if (part !== current[i]) return part > current[i];
+  }
+  return false;
+}
+
 export function platformKey(target, os = process.platform, arch = process.arch) {
   if (target) {
     const match = /^(aarch64|x86_64)-(apple-darwin|pc-windows-(?:gnu|msvc|gnullvm))$/.exec(target);

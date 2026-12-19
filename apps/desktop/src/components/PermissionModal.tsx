@@ -36,10 +36,12 @@ function choiceClass(tone: PermissionTone): string {
 export function PermissionModal({
   request,
   onDecide,
+  onceOnly = false,
   accessMode,
   onAcceptAllInChat,
 }: {
   request: PermissionRequest;
+  onceOnly?: boolean;
   onDecide: (
     decision: PermissionDecision,
   ) => Promise<{ ok: boolean; message?: string }>;
@@ -167,6 +169,7 @@ export function PermissionModal({
       if (choice) {
         event.preventDefault();
         event.stopPropagation();
+        if (onceOnly && choice.decision === 'allow_always') return;
         void decide(choice.decision);
         return;
       }
@@ -181,7 +184,7 @@ export function PermissionModal({
     // `decide` / `decideAcceptAllInChat` close over the current
     // submitting/awaiting flags and the host callbacks.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [submitting, awaiting, onDecide, onAcceptAllInChat]);
+  }, [submitting, awaiting, onDecide, onAcceptAllInChat, onceOnly]);
 
   // Keep focus inside the dialog while every button is disabled awaiting the
   // runtime; land back on Allow once when an error re-enables the choices.
@@ -251,6 +254,7 @@ export function PermissionModal({
 
         <div className="permission-choices" role="group" aria-label="Permission decision">
           {PERMISSION_CHOICES.map((choice) => {
+            if (onceOnly && choice.decision === 'allow_always') return null;
             const pendingChoice = chosen === choice.decision && (submitting || awaiting);
             return (
               <Fragment key={choice.decision}>
@@ -319,9 +323,11 @@ export function PermissionModal({
           <span>
             <kbd className="keycap">Y</kbd> allow once
           </span>
-          <span>
-            <kbd className="keycap">A</kbd> always allow
-          </span>
+          {!onceOnly && (
+            <span>
+              <kbd className="keycap">A</kbd> always allow
+            </span>
+          )}
           {onAcceptAllInChat !== undefined && (
             <span>
               <kbd className="keycap">{ACCEPT_ALL_IN_CHAT_HINT}</kbd> accept all in chat

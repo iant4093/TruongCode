@@ -92,6 +92,11 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
         "PgUp / PgDn",
         "Scroll the transcript; PgDn at the bottom follows latest",
     ),
+    ("Ctrl+Alt+Y / E", "Scroll up / down one line"),
+    ("Ctrl+Alt+U / D", "Scroll up / down half a page"),
+    ("Ctrl+Alt+B / F", "Scroll up / down one page"),
+    ("Alt+End", "Jump to last prompt"),
+    ("F5 or /skills", "Search and insert a skill at the cursor"),
     ("Mouse wheel", "Scroll the transcript"),
     ("F2 / Shift+F2", "Next / previous recent model"),
     ("F6", "Hide or show thinking"),
@@ -156,7 +161,8 @@ impl AppState {
         if key.kind == KeyEventKind::Release {
             return Vec::new();
         }
-        if self.suppress_stash_repeat(key.kind == KeyEventKind::Repeat) {
+        self.suppress_repeat &= key.kind == KeyEventKind::Repeat;
+        if self.suppress_repeat {
             return Vec::new();
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -261,6 +267,13 @@ impl AppState {
                     }
                     return Vec::new();
                 }
+                KeyCode::F(5) if !shift => {
+                    if self.worker_parent.is_some() {
+                        self.worker_notice();
+                        return Vec::new();
+                    }
+                    return vec![Effect::OpenSkills(String::new())];
+                }
                 KeyCode::F(6) if !shift => {
                     self.hide_thinking = !self.hide_thinking;
                     return Vec::new();
@@ -283,6 +296,30 @@ impl AppState {
                 }
                 _ => {}
             }
+        }
+
+        // Check modified navigation before Ctrl+U (undo) and Ctrl+E (end).
+        if ctrl && alt {
+            let half = (self.viewport_rows / 2).max(1);
+            match key.code {
+                KeyCode::Char('y' | 'Y') => self.scroll_up(1),
+                KeyCode::Char('e' | 'E') => self.scroll_down(1),
+                KeyCode::Char('u' | 'U') => self.scroll_up(half),
+                KeyCode::Char('d' | 'D') => self.scroll_down(half),
+                KeyCode::Char('b' | 'B') => self.scroll_page_up(),
+                KeyCode::Char('f' | 'F') => self.scroll_page_down(),
+                KeyCode::Char('g' | 'G') => {
+                    self.selected_tool = None;
+                    self.follow_latest();
+                }
+                _ => {}
+            }
+            return Vec::new();
+        }
+        if alt && key.code == KeyCode::End {
+            self.navigation_cursor = None;
+            self.adjacent_prompt(false);
+            return Vec::new();
         }
 
         // F8 also works on terminals that intercept Ctrl+Q for flow control.
@@ -326,7 +363,7 @@ impl AppState {
                     self.open_navigation(false, "");
                     return Vec::new();
                 }
-                KeyCode::Home => {
+                KeyCode::Home | KeyCode::Char('g' | 'G') => {
                     self.jump_to_entry(0);
                     return Vec::new();
                 }
@@ -866,12 +903,14 @@ impl AppState {
                 }
                 Vec::new()
             }
-            Overlay::Navigation { .. } if !ctrl && !alt => {
+            Overlay::Skills { .. } | Overlay::Navigation { .. } if !ctrl && !alt => {
                 match key.code {
                     KeyCode::Esc => self.overlay = Overlay::None,
                     KeyCode::Up => self.move_overlay_selection(-1),
                     KeyCode::Down => self.move_overlay_selection(1),
-                    KeyCode::Enter => return self.accept_overlay_selection(),
+                    KeyCode::Enter if key.kind == KeyEventKind::Press => {
+                        return self.accept_overlay_selection()
+                    }
                     KeyCode::Backspace => self.edit_navigation(None),
                     KeyCode::Char(ch) if !ch.is_control() => {
                         self.edit_navigation(Some(&ch.to_string()))
@@ -1313,6 +1352,66 @@ mod tests {
         AppState::new("/tmp/demo-workspace")
             .with_model("test-model")
             .with_commands(tui_builtin_commands())
+    }
+
+    #[test]
+    fn transcript_shortcuts_use_visible_rows_and_do_not_trigger_undo_or_edit() {
+        use crate::tui::{render, state::TranscriptEntry};
+        let mut state = state();
+        let now = Instant::now();
+        for i in 0..100 {
+            state.transcript.push(TranscriptEntry::User {
+                text: format!("message {i}"),
+            });
+        }
+        state.composer.set_text("keep");
+        state.composer.move_left();
+        let draw = |state: &mut AppState, height| {
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, height)).unwrap();
+            terminal
+                .draw(|frame| render::draw_interactive(frame, state))
+                .unwrap();
+        };
+        let shortcut = |key| {
+            press_mod(
+                KeyCode::Char(key),
+                KeyModifiers::CONTROL | KeyModifiers::ALT,
+            )
+        };
+        draw(&mut state, 25);
+        assert_eq!(state.viewport_rows, 20);
+        for (key, offset) in [
+            ('y', 1),
+            ('u', 11),
+            ('b', 31),
+            ('e', 30),
+            ('d', 20),
+            ('f', 0),
+        ] {
+            assert!(state.handle_key(shortcut(key), now).is_empty());
+            draw(&mut state, 25);
+            assert_eq!(state.scroll_back, offset);
+            assert_eq!(state.follow_latest, offset == 0);
+        }
+        draw(&mut state, 17);
+        state.handle_key(shortcut('u'), now);
+        assert_eq!(state.scroll_back, 6);
+        state.scroll_up(usize::MAX);
+        draw(&mut state, 17);
+        let max = state.scroll_back;
+        assert!(max > 0 && max < usize::MAX);
+        state.handle_key(shortcut('e'), now);
+        draw(&mut state, 17);
+        assert_eq!(state.scroll_back, max - 1);
+        state.handle_key(press_mod(KeyCode::Char('g'), KeyModifiers::CONTROL), now);
+        assert_eq!(state.pending_jump, Some(0));
+        state.handle_key(press_mod(KeyCode::End, KeyModifiers::ALT), now);
+        assert_eq!(state.pending_jump, Some(99));
+        state.handle_key(shortcut('g'), now);
+        assert!(state.follow_latest);
+        assert_eq!(state.composer.text(), "keep");
+        assert_eq!(state.composer.cursor(), 3);
     }
 
     #[test]

@@ -35014,3 +35014,143 @@ async fn manual_directory_approval_protects_state_and_rejects_competing_turns() 
     runtime.shutdown().await;
     provider.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_shell_ipc_guards_scope_mode_and_secrets_and_never_sends_a_prompt() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    std::fs::create_dir_all(fixture.paths.global_config.parent().unwrap()).unwrap();
+    std::fs::write(
+        &fixture.paths.global_config,
+        "[permissions]\nread = \"allow\"\nshell = \"allow\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir(fixture.workspace.join("sub")).unwrap();
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    app.manage(Arc::clone(&runtime));
+    let view = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let id = runtime.new_session().await.unwrap().session.id;
+    let key = runtime.bootstrap().await.unwrap().workspace_path;
+    let run = |workspace: &str, command: &str| {
+        invoke_ipc(
+            &view,
+            "run_session_shell",
+            json!({"sessionId":id, "workspace":workspace, "command":command, "requestId":Uuid::new_v4()}),
+        )
+    };
+    opencode_integrations::env_secrets::EnvSecretStore::from_paths(&fixture.paths)
+        .set(
+            &fixture.workspace,
+            "SHELL_TEST_KEY",
+            "shell-private-654",
+            opencode_integrations::env_secrets::EnvSecretScope::Project,
+        )
+        .unwrap();
+    assert!(run(&key, "echo shell-private-654").is_err());
+    assert!(run(&key, "echo hello\necho again").is_err());
+    assert!(run("wrong", "echo wrong").is_err());
+    runtime.switch_mode(AgentMode::Plan).await.unwrap();
+    assert!(run(&key, "echo forbidden").is_err());
+    runtime.switch_mode(AgentMode::Build).await.unwrap();
+    runtime
+        .change_session_directory(&id.to_string(), &key, Some("sub".into()))
+        .await
+        .unwrap();
+    let result = run(&key, "echo marker > result.txt").unwrap();
+    assert_eq!(result["success"], true, "{result}");
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace.join("sub/result.txt"))
+            .unwrap()
+            .trim(),
+        "marker"
+    );
+    #[cfg(unix)]
+    let probe = "echo $SHELL_TEST_KEY";
+    #[cfg(windows)]
+    let probe = "echo %SHELL_TEST_KEY%";
+    let result = run(&key, probe).unwrap();
+    let output = result["output"].as_str().unwrap();
+    assert!(output.contains("***"));
+    assert!(!output.contains("shell-private-654"));
+    let repo = opencode_storage::repository::SqliteRepository::open(
+        opencode_tui::runtime::database_path(&fixture.paths),
+    )
+    .unwrap();
+    assert!(repo.load_messages(id).unwrap().is_empty());
+    runtime.new_session().await.unwrap();
+    assert!(run(&key, "echo stale").is_err());
+    assert_eq!(provider.request_count(), 0);
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_shell_cancellation_is_scoped_and_withdraws_approval() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    std::fs::create_dir_all(fixture.paths.global_config.parent().unwrap()).unwrap();
+    std::fs::write(
+        &fixture.paths.global_config,
+        "[permissions]\nshell = \"ask\"\n",
+    )
+    .unwrap();
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    let id = runtime.new_session().await.unwrap().session.id;
+    let key = runtime.bootstrap().await.unwrap().workspace_path;
+    let launch = |request| {
+        let host = Arc::clone(&runtime);
+        let key = key.clone();
+        tokio::spawn(async move {
+            host.run_session_shell(
+                &id.to_string(),
+                &key,
+                "echo forbidden > blocked.txt".to_string(),
+                request,
+            )
+            .await
+        })
+    };
+    let first = Uuid::new_v4();
+    let task = launch(first);
+    let req = wait_for_pending_permission(&runtime).await;
+    assert_eq!(req.session_id, id);
+    assert_eq!(req.action, PermissionAction::Shell);
+    assert!(!runtime.cancel_session_shell(Uuid::new_v4()).await);
+    assert!(runtime.send_prompt("must wait").await.is_err());
+    assert!(launch(Uuid::new_v4()).await.unwrap().is_err());
+    assert!(runtime
+        .reply_permission(&req.id.to_string(), PermissionDecision::AllowAlways)
+        .await
+        .is_err());
+    assert!(runtime.cancel_session_shell(first).await);
+    assert!(task.await.unwrap().unwrap_err().contains("cancelled"));
+    assert!(!runtime
+        .reply_permission(&req.id.to_string(), PermissionDecision::Allow)
+        .await
+        .unwrap());
+    let deadline = Instant::now() + EVENT_TIMEOUT;
+    while !runtime.pending_permissions().await.is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "cancelled approval remained visible"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let task = launch(Uuid::new_v4());
+    let req = wait_for_pending_permission(&runtime).await;
+    assert!(!runtime.cancel_session_shell(first).await);
+    assert!(runtime
+        .reply_permission(&req.id.to_string(), PermissionDecision::Deny)
+        .await
+        .unwrap());
+    assert!(task.await.unwrap().unwrap_err().contains("denied"));
+    assert!(!fixture.workspace.join("blocked.txt").exists());
+    assert_eq!(provider.request_count(), 0);
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
