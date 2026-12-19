@@ -1550,8 +1550,8 @@ async fn anthropic_refuses_redirects_without_forwarding_custom_auth_or_conversat
 
 fn private_attachment_requests() -> Vec<CompletionRequest> {
     let tool_image = opencode_core::ToolResultImage::new(
-        "image/png".into(),
-        "iVBORw0KGgo=".into(),
+        "image/png",
+        "iVBORw0KGgo=",
         Some("PRIVATE.png".into()),
     );
     [

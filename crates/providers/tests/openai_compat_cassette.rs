@@ -2232,11 +2232,8 @@ async fn encrypted_rejections_obey_veto_and_omit_provider_echoes_without_masking
 fn media_request(tool: bool) -> CompletionRequest {
     let mut request = base_request();
     if tool {
-        let screenshot = ToolResultImage::new(
-            "image/png".into(),
-            "iVBORw0KGgo=".into(),
-            Some("PRIVATE.png".into()),
-        );
+        let screenshot =
+            ToolResultImage::new("image/png", "iVBORw0KGgo=", Some("PRIVATE.png".into()));
         request.messages.push(Message::new(
             Uuid::nil(),
             Role::Tool,

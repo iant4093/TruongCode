@@ -2918,7 +2918,7 @@ impl BrowserManager {
     /// T75 — capture `tab_id` (or the active tab) as a native PNG screenshot.
     ///
     /// macOS only: the tab's `WKWebView` is asked for a snapshot through
-    /// [`crate::browser_snapshot::start_snapshot`] from inside
+    /// `crate::browser_snapshot::start_snapshot` from inside
     /// `Webview::with_webview` (main thread). The image is encoded to PNG in
     /// the completion handler and delivered over a oneshot channel; the whole
     /// operation is bounded by `timeout` and by
@@ -2961,7 +2961,7 @@ impl BrowserManager {
     ///
     /// The planner in [`crate::browser_screenshot`] already scrolled the target
     /// into view and converted CSS pixels to view points; `clip` is validated
-    /// again by [`crate::browser_snapshot::start_snapshot`] before it reaches
+    /// again by `crate::browser_snapshot::start_snapshot` before it reaches
     /// WebKit. `snapshot_width_points` is `Some(1024)` only when the clip is
     /// wider than the 1024 pt cap (output is scaled down, never up).
     pub async fn screenshot_clip_in(
@@ -3133,7 +3133,7 @@ impl BrowserManager {
     /// captures from the document's left edge), waiting a short settle plus a
     /// bounded wait for images that are loading in the tile, and taking one
     /// native snapshot. The tile PNGs are stitched on the main thread by
-    /// [`crate::browser_snapshot::stitch_full_page_tiles`] using the pure
+    /// `crate::browser_snapshot::stitch_full_page_tiles` using the pure
     /// [`crate::browser_screenshot::plan_stitch`] seam plan.
     ///
     /// A `FullPageCaptureGuard` suspends frame sync for the tab and restores

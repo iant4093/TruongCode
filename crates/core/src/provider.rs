@@ -232,6 +232,13 @@ pub trait Provider: Send + Sync {
     /// silently; mid-stream failures surface as `Err` stream items.
     async fn stream(&self, request: CompletionRequest) -> Result<ProviderStream, ProviderError>;
 
+    /// Whether this route uses the named provider's public, direct pricing.
+    /// A compatible protocol or model name alone cannot establish billing.
+    /// Unknown routes use their configured catalog estimates.
+    fn uses_direct_pricing(&self, _provider: &str) -> bool {
+        false
+    }
+
     /// True only for a verified endpoint, provider and model combination.
     fn supports_fast_mode(&self, _model: &str) -> bool {
         false

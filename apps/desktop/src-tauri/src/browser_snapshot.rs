@@ -18,7 +18,7 @@
 //! and sends plain `Send` data back to the async caller through a oneshot
 //! channel; the caller applies the timeout and caps.
 //!
-//! T106 adds [`stitch_full_page_tiles`]: long full pages are captured as
+//! T106 adds `stitch_full_page_tiles`: long full pages are captured as
 //! overlapping native tile snapshots and stitched here. The geometry (which
 //! rows of each tile land where) is the pure
 //! [`crate::browser_screenshot::plan_stitch`] plan; this module only decodes
