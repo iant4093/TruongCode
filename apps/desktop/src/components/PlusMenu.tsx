@@ -10,6 +10,8 @@ import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { AtSign, FileText, ImagePlus, Paperclip, Terminal } from 'lucide-react';
 import { placePopover } from '../lib/popover';
+import type { InputMedia } from '../contract';
+import { mediaHints } from '../lib/inputMedia';
 
 export type PlusMenuAction = 'commands' | 'context' | 'attach' | 'attach-image' | 'attach-pdf';
 
@@ -61,11 +63,13 @@ const ITEMS: ReadonlyArray<{
 
 export function PlusMenu({
   anchor,
+  media,
   attaching,
   onSelect,
   onClose,
 }: {
   anchor: HTMLElement;
+  media?: InputMedia;
   /** Which native picker is currently open (that item shows a busy state). */
   attaching: PlusMenuAction | null;
   onSelect: (action: PlusMenuAction) => void;
@@ -77,6 +81,7 @@ export function PlusMenu({
   const callbacks = useRef({ onClose });
   callbacks.current.onClose = onClose;
   const [position, setPosition] = useState<CSSProperties>({});
+  const hints = mediaHints(media);
 
   useLayoutEffect(() => {
     const place = () => {
@@ -180,6 +185,8 @@ export function PlusMenu({
       </div>
       {ITEMS.map((item, index) => {
         const Icon = item.icon;
+        const description = (item.id === 'attach-image' ? hints.images
+          : item.id === 'attach-pdf' ? hints.pdf : '') || item.description;
         const busyItem = item.id === attaching;
         const busyLabel =
           item.id === 'attach-image'
@@ -196,7 +203,7 @@ export function PlusMenu({
             type="button"
             role="menuitem"
             className="project-menu-item plus-menu-item"
-            title={item.description}
+            title={description}
             tabIndex={-1}
             disabled={busyItem}
             onClick={() => onSelect(item.id)}
@@ -206,7 +213,7 @@ export function PlusMenu({
             </span>
             <span className="project-menu-item-copy">
               <span className="project-menu-name">{busyItem ? busyLabel : item.label}</span>
-              <span className="project-menu-path">{item.description}</span>
+              <span className="project-menu-path">{description}</span>
             </span>
             {item.hint !== null && (
               <kbd className="plus-menu-hint" aria-hidden="true">

@@ -12,12 +12,14 @@
 // keeps showing the active label; the picker simply omits the row).
 
 import type { ModelDto } from '../contract';
+import { mediaSearchTerms } from './inputMedia';
 import { formatContextWindow, modelDisplayName } from './format';
 import { providerLabel } from './view';
 
 export const MODEL_PICKER_FAVOURITES_TITLE = 'Favourites';
 
 export interface ModelPickerRow {
+  input_media?: ModelDto['input_media'];
   /** Raw catalog id (`set_model` value). */
   id: string;
   /** Friendly display name (`OpenRouter / Muse Ember 1.1 Free` row → `Muse Ember 1.1 Free`). */
@@ -86,12 +88,13 @@ export function modelSearchTokens(query: string): string[] {
 }
 
 /** Lower-cased haystack for one model: friendly name, raw id + provider labels. */
-export function modelSearchHaystack(model: Pick<ModelDto, 'id' | 'provider'>): string {
+export function modelSearchHaystack(model: Pick<ModelDto, 'id' | 'provider' | 'input_media'>): string {
   return [
     modelDisplayName(model.id),
     model.id,
     model.provider,
     providerLabel(model.provider),
+    mediaSearchTerms(model.input_media),
   ]
     .join(' ')
     .toLowerCase();
@@ -127,6 +130,7 @@ export function buildModelPicker(
 
   const makeRow = (model: ModelDto): ModelPickerRow => ({
     id: model.id,
+    ...(model.input_media && { input_media: model.input_media }),
     name: modelDisplayName(model.id),
     provider: model.provider,
     contextLabel: formatContextWindow(model.context_window),

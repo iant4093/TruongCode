@@ -1,0 +1,570 @@
+//! The command palette opens local pickers without borrowing the composer.
+//! Actions that can launch a process, charge for a turn or change files are
+//! prepared as visible slash commands for separate review.
+use std::fmt;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use opencode_integrations::config::validate_command_name_format;
+use uuid::Uuid;
+
+use super::{
+    completions::{fuzzy_match, BuiltinCommand as Builtin, SlashCommandKind},
+    display::Setting,
+    queue::QueueAction,
+    state::{AppState, Effect, Overlay, RelativeSession, TabAction},
+    workspace::WorkspaceList,
+};
+
+const QUERY_LIMIT: usize = 128;
+const RESULT_LIMIT: usize = 256;
+pub(super) const INVALID: &str = "Use one line of up to 128 characters.";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Native(Builtin),
+    Custom(usize),
+    Setting(usize),
+    Locate(Uuid),
+    Stash,
+    Latest,
+    Previous,
+    Next,
+    Unread,
+    Reopen,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Row {
+    action: Action,
+    pub(super) title: String,
+    pub(super) group: &'static str,
+    pub(super) key: &'static str,
+    pub(super) command: String,
+}
+
+impl Row {
+    fn new(action: Action, title: &str, group: &'static str, key: &'static str) -> Self {
+        Self {
+            action,
+            title: title.to_owned(),
+            group,
+            key,
+            command: String::new(),
+        }
+    }
+
+    fn native(command: Builtin) -> Self {
+        use Builtin::*;
+        let (title, group, key) = match command {
+            Sessions => ("Switch session", "Session", "Ctrl+L"),
+            Clear => ("New chat", "Session", "Ctrl+N"),
+            Tabs => ("Browse open tabs", "Session", "Ctrl+X T"),
+            Timeline => ("Jump to a prompt", "Session", ""),
+            Find => ("Find messages", "Session", "Ctrl+F"),
+            Rename => ("Rename this chat", "Session", ""),
+            Parent => ("Go to parent chat", "Session", "Ctrl+X ↑"),
+            Child => ("Inspect a worker", "Session", "Ctrl+X ↓"),
+            Fork => ("Fork conversation", "Session", ""),
+            Open => ("Open a project", "Workspace", "Ctrl+X P"),
+            Worktrees => ("Browse Git worktrees", "Workspace", "Ctrl+X W"),
+            Cd => ("Change working directory", "Workspace", ""),
+            Reload => ("Reload workspace", "Workspace", "Ctrl+X R"),
+            Undo => ("Undo changes", "Workspace", "Ctrl+U"),
+            Redo => ("Redo changes", "Workspace", ""),
+            Diagnostics => ("Inspect diagnostics", "Workspace", "Ctrl+X L"),
+            Model => ("Choose a model", "Assistant", "Ctrl+X M"),
+            Agent => ("Choose an agent", "Assistant", ""),
+            Variants => ("Choose reasoning effort", "Assistant", ""),
+            Plan => ("Switch to Plan", "Assistant", ""),
+            Build => ("Switch to Build", "Assistant", ""),
+            Compact => ("Compact conversation", "Assistant", ""),
+            Queue => ("Review queued prompts", "Prompt", "Ctrl+X Q"),
+            Skills => ("Insert a skill", "Prompt", "F5"),
+            Attach => ("Attach an image or PDF", "Prompt", ""),
+            Detach => ("Remove an attachment", "Prompt", ""),
+            Media => ("Browse images and PDFs", "Prompt", "Ctrl+X I"),
+            Editor => ("Edit in external editor", "Prompt", "Ctrl+X E"),
+            Fast => ("Review one Fast turn · est. 2×", "Prompt", "Ctrl+X F"),
+            Copy => ("Copy reply or chat", "Session", ""),
+            Status => ("Show usage and status", "Session", ""),
+            View => ("Display and input settings", "System", "F3"),
+            Help => ("Keyboard shortcuts and help", "System", "F1"),
+            Exit => ("Exit TruongCode", "System", "Esc ×2"),
+        };
+        let mut row = Self::new(Action::Native(command), title, group, key);
+        row.command = command.name().to_owned();
+        row
+    }
+
+    pub(super) fn prepare(&self) -> bool {
+        use Builtin::*;
+        matches!(
+            self.action,
+            Action::Custom(_)
+                | Action::Native(
+                    Undo | Redo
+                        | Rename
+                        | Plan
+                        | Build
+                        | Attach
+                        | Detach
+                        | Cd
+                        | Reload
+                        | Copy
+                        | Fork
+                        | Compact
+                        | Editor
+                        | Exit
+                )
+        )
+    }
+
+    fn score(&self, query: &str, canonical: &str) -> Option<i64> {
+        use Builtin::*;
+        if query.is_empty() {
+            return match self.action {
+                Action::Native(Sessions) => Some(100),
+                Action::Native(Clear) => Some(90),
+                Action::Native(Model) => Some(80),
+                Action::Native(Find) => Some(70),
+                Action::Native(View) => Some(60),
+                Action::Setting(_) => None,
+                _ => Some(0),
+            };
+        }
+        if !self.command.is_empty() && self.command.eq_ignore_ascii_case(canonical) {
+            return Some(10_000);
+        }
+        let title = self.title.to_lowercase();
+        if title == query {
+            return Some(9_000);
+        }
+        if title.starts_with(query) || self.command.starts_with(query) {
+            return Some(8_000);
+        }
+        let search = format!("{} {title} {} {}", self.command, self.group, self.key).to_lowercase();
+        if query.split_whitespace().all(|term| search.contains(term)) {
+            return Some(5_000);
+        }
+        fuzzy_match(query, &title)
+            .or_else(|| fuzzy_match(query, &self.command))
+            .map(|m| m.score.min(4_999))
+    }
+
+    pub(super) fn blocked(&self, state: &AppState) -> Option<&'static str> {
+        use Builtin::*;
+        if !state.prompt_available() {
+            return Some("Finish the pending decision first.");
+        }
+        if state.busy
+            && !matches!(
+                self.action,
+                Action::Latest
+                    | Action::Next
+                    | Action::Previous
+                    | Action::Setting(_)
+                    | Action::Native(Help | Find | Timeline | View | Diagnostics | Queue | Status)
+            )
+        {
+            return Some("Wait for the active turn to finish.");
+        }
+        if state.worker_parent.is_some()
+            && !matches!(
+                self.action,
+                Action::Latest
+                    | Action::Next
+                    | Action::Previous
+                    | Action::Setting(_)
+                    | Action::Unread
+                    | Action::Reopen
+                    | Action::Locate(_)
+                    | Action::Native(
+                        Sessions
+                            | Clear
+                            | Tabs
+                            | Help
+                            | Find
+                            | Timeline
+                            | View
+                            | Diagnostics
+                            | Media
+                            | Parent
+                            | Child
+                            | Status
+                    )
+            )
+        {
+            return Some("Available in a primary chat.");
+        }
+        match self.action {
+            Action::Custom(index)
+                if state.commands.get(index).is_none_or(|entry| {
+                    entry.name != self.command || entry.kind != SlashCommandKind::Custom
+                }) =>
+            {
+                return Some("Commands changed. Reopen the palette.");
+            }
+            Action::Native(expected)
+                if !state
+                    .commands
+                    .iter()
+                    .any(|entry| entry.kind == SlashCommandKind::Builtin(expected)) =>
+            {
+                return Some("Commands changed. Reopen the palette.");
+            }
+            _ => {}
+        }
+        if self.prepare()
+            && (!state.composer.is_empty()
+                || state.composer.has_recall_draft()
+                || state.has_files() && !matches!(self.action, Action::Native(Attach | Detach)))
+        {
+            return Some("Draft kept. Finish editing or use F9 to stash first.");
+        }
+        None
+    }
+
+    pub(super) fn hint(&self) -> &'static str {
+        match self.action {
+            Action::Setting(_) => "Open the setting without changing it.",
+            Action::Locate(_) => "Find this exact session ID in the current workspace.",
+            Action::Native(Builtin::Fast) => {
+                "Review price and eligibility. A separate confirmation is required."
+            }
+            Action::Native(Builtin::Queue) => "Opening the queue pauses waiting prompts.",
+            _ if self.prepare() => {
+                "Prepare a slash command. Review it in the composer before running."
+            }
+            _ => "Use this action and keep your draft.",
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub struct Palette {
+    session: Uuid,
+    pub(super) query: String,
+    pub(super) rows: Vec<Row>,
+    pub(super) selected: usize,
+    pub(super) page: usize,
+    pub(super) invalid: bool,
+    pub(super) limited: bool,
+    completion: Option<usize>,
+}
+
+impl fmt::Debug for Palette {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Palette")
+            .field("rows", &self.rows.len())
+            .finish_non_exhaustive()
+    }
+}
+
+pub(super) fn shortcut(key: KeyEvent) -> bool {
+    (matches!(key.code, KeyCode::Char('p' | 'P'))
+        && (key.modifiers == KeyModifiers::CONTROL
+            || key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT)))
+        || (matches!(key.code, KeyCode::Char('k' | 'K')) && key.modifiers == KeyModifiers::SUPER)
+}
+
+fn unsafe_character(c: char) -> bool {
+    c.is_control()
+        || matches!(c,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
+}
+
+impl AppState {
+    pub(super) fn open_palette(&mut self) {
+        let Some(session) = self.session_id else {
+            return;
+        };
+        if self.overlay.is_modal() || !self.prompt_available() {
+            return;
+        }
+        let completion = match self.overlay {
+            Overlay::Slash { selected, .. } | Overlay::Files { selected, .. } => Some(selected),
+            _ => None,
+        };
+        self.reset_interrupt();
+        self.suppress_repeat = true;
+        self.overlay = Overlay::Palette(Palette {
+            session,
+            query: String::new(),
+            rows: Vec::new(),
+            selected: 0,
+            page: 8,
+            invalid: false,
+            limited: false,
+            completion,
+        });
+        self.filter_palette();
+    }
+
+    fn filter_palette(&mut self) {
+        let Overlay::Palette(menu) = &self.overlay else {
+            return;
+        };
+        let query = menu.query.trim().trim_start_matches('/').to_lowercase();
+        let canonical = self.local_alias(&query).unwrap_or(&query);
+        let mut ranked = Vec::new();
+        let mut limited = false;
+        let mut add = |row: Row| {
+            if let Some(score) = row.score(&query, canonical) {
+                ranked.push((score, row));
+                // Keep the highest ranked entries even if hundreds of
+                // custom commands are installed after the suggested rows.
+                if ranked.len() == RESULT_LIMIT * 2 {
+                    ranked.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+                    ranked.truncate(RESULT_LIMIT);
+                    limited = true;
+                }
+            }
+        };
+        for (index, entry) in self.commands.iter().enumerate() {
+            match entry.kind {
+                SlashCommandKind::Builtin(command) => add(Row::native(command)),
+                SlashCommandKind::Custom
+                    if entry.name.len() <= 32
+                        && validate_command_name_format(&entry.name.to_ascii_lowercase())
+                            .is_ok() =>
+                {
+                    let mut row = Row::new(
+                        Action::Custom(index),
+                        &format!("/{}", entry.name),
+                        "Custom",
+                        "",
+                    );
+                    row.command.clone_from(&entry.name);
+                    add(row);
+                }
+                _ => {}
+            }
+        }
+        for (action, title, key) in [
+            (Action::Stash, "Browse stashed drafts", "F10"),
+            (Action::Latest, "Follow latest message", "Ctrl+End"),
+            (Action::Previous, "Previous prompt", "Alt+↑"),
+            (Action::Next, "Next prompt", "Alt+↓"),
+            (Action::Unread, "Next unread tab", "Alt+Shift+↓"),
+            (Action::Reopen, "Reopen closed tab", "Ctrl+X U"),
+        ] {
+            add(Row::new(action, title, "Session", key));
+        }
+        if !query.is_empty() {
+            for (index, setting) in Setting::ALL.iter().enumerate() {
+                add(Row::new(
+                    Action::Setting(index),
+                    setting.label(),
+                    "Settings",
+                    "F3",
+                ));
+            }
+            if let Ok(id) = Uuid::parse_str(menu.query.trim()) {
+                ranked.push((
+                    20_000,
+                    Row::new(Action::Locate(id), "Find session by ID", "Session", ""),
+                ));
+            }
+        }
+        ranked.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+        if let Overlay::Palette(menu) = &mut self.overlay {
+            menu.limited = limited || ranked.len() > RESULT_LIMIT;
+            menu.rows = ranked
+                .into_iter()
+                .take(RESULT_LIMIT)
+                .map(|(_, row)| row)
+                .collect();
+            menu.selected = 0;
+            menu.invalid = false;
+        }
+    }
+
+    pub(super) fn edit_palette_query(&mut self, text: Option<&str>) {
+        let Overlay::Palette(menu) = &mut self.overlay else {
+            return;
+        };
+        if let Some(text) = text {
+            if text.len() > QUERY_LIMIT * 4
+                || text.chars().any(unsafe_character)
+                || text.chars().count() + menu.query.chars().count() > QUERY_LIMIT
+            {
+                menu.invalid = true;
+                return;
+            }
+            menu.query.push_str(text);
+        } else {
+            menu.query.pop();
+        }
+        self.filter_palette();
+    }
+
+    pub(super) fn close_palette(&mut self) {
+        let Overlay::Palette(menu) = &self.overlay else {
+            return;
+        };
+        let saved = menu.completion;
+        self.close_overlay();
+        self.suppress_repeat = true;
+        if let Some(index) = saved {
+            self.refresh_completion_overlay();
+            match &mut self.overlay {
+                Overlay::Files {
+                    selected, matches, ..
+                } => *selected = index.min(matches.len().saturating_sub(1)),
+                Overlay::Slash {
+                    selected, matches, ..
+                } => *selected = index.min(matches.len().saturating_sub(1)),
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) fn handle_palette_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let Overlay::Palette(menu) = &mut self.overlay else {
+            return Vec::new();
+        };
+        let plain = key.modifiers.is_empty();
+        let ctrl = key.modifiers == KeyModifiers::CONTROL;
+        let press = key.kind == KeyEventKind::Press;
+        if (plain && key.code == KeyCode::Esc)
+            || (ctrl && matches!(key.code, KeyCode::Char('c' | 'C')))
+            || (press && shortcut(key))
+        {
+            self.close_palette();
+            return Vec::new();
+        }
+        if ctrl && matches!(key.code, KeyCode::Char('u' | 'U')) {
+            menu.query.clear();
+            self.filter_palette();
+            return Vec::new();
+        }
+        if plain {
+            let last = menu.rows.len().saturating_sub(1);
+            match key.code {
+                KeyCode::Up => self.move_overlay_selection(-1),
+                KeyCode::Down | KeyCode::Tab => self.move_overlay_selection(1),
+                KeyCode::Home => menu.selected = 0,
+                KeyCode::End => menu.selected = last,
+                KeyCode::PageUp => menu.selected = menu.selected.saturating_sub(menu.page),
+                KeyCode::PageDown => {
+                    menu.selected = menu.selected.saturating_add(menu.page).min(last)
+                }
+                KeyCode::Enter if press => return self.accept_palette(),
+                KeyCode::Backspace => self.edit_palette_query(None),
+                KeyCode::Char(c) if !c.is_control() => {
+                    self.edit_palette_query(Some(&c.to_string()))
+                }
+                _ => {}
+            }
+        } else if key.modifiers == KeyModifiers::SHIFT {
+            match key.code {
+                KeyCode::BackTab | KeyCode::Tab => self.move_overlay_selection(-1),
+                KeyCode::Char(c) if !c.is_control() => {
+                    self.edit_palette_query(Some(&c.to_string()))
+                }
+                _ => {}
+            }
+        }
+        Vec::new()
+    }
+
+    pub(super) fn accept_palette(&mut self) -> Vec<Effect> {
+        use Builtin::*;
+        let Overlay::Palette(menu) = &self.overlay else {
+            return Vec::new();
+        };
+        if Some(menu.session) != self.session_id || !self.prompt_available() {
+            self.close_overlay();
+            self.suppress_repeat = true;
+            return Vec::new();
+        }
+        let Some(row) = menu.rows.get(menu.selected) else {
+            return Vec::new();
+        };
+        if menu.invalid || row.blocked(self).is_some() {
+            return Vec::new();
+        }
+        let row = row.clone();
+        let session = menu.session;
+        self.close_overlay();
+        self.suppress_repeat = true;
+        if row.prepare() {
+            let arguments = matches!(
+                row.action,
+                Action::Custom(_) | Action::Native(Cd | Rename | Attach | Detach)
+            );
+            self.composer.set_text(&format!(
+                "/{}{}",
+                row.command,
+                if arguments { " " } else { "" }
+            ));
+            self.refresh_completion_overlay();
+            return Vec::new();
+        }
+        match row.action {
+            Action::Native(native) => match native {
+                Model => self.open_models(),
+                Agent => self.open_agents(),
+                Help => self.open_help(),
+                View => self.open_view(),
+                Find | Timeline => self.open_navigation(native == Timeline, ""),
+                Diagnostics => self.open_diagnostics("", false),
+                Clear => return vec![Effect::NewSession],
+                Sessions => return vec![Effect::OpenSessions],
+                Status => return vec![Effect::ShowStatus],
+                Skills => return vec![Effect::OpenSkills(String::new())],
+                Variants => return vec![Effect::OpenVariants],
+                Media => return self.request_media(false),
+                Queue => return self.queue_request(QueueAction::Inspect { slash: false }),
+                Tabs => {
+                    return self.tab_request(
+                        TabAction::Browse {
+                            query: String::new(),
+                            focus: self.session_id,
+                        },
+                        false,
+                    )
+                }
+                Open | Worktrees => {
+                    return self.workspace_command(
+                        Some(if native == Open {
+                            WorkspaceList::Projects
+                        } else {
+                            WorkspaceList::Worktrees
+                        }),
+                        String::new(),
+                        false,
+                    )
+                }
+                Parent | Child => {
+                    return self.open_relative(if native == Parent {
+                        RelativeSession::Parent
+                    } else {
+                        RelativeSession::FirstChild
+                    })
+                }
+                Fast => return self.review_fast(false),
+                _ => {}
+            },
+            Action::Setting(selected) => self.overlay = Overlay::Transcript { selected },
+            Action::Locate(id) => return vec![Effect::FindSession { session, id }],
+            Action::Stash => self.open_stash(),
+            Action::Latest => {
+                self.selected_tool = None;
+                self.follow_latest();
+            }
+            Action::Previous | Action::Next => self.adjacent_prompt(row.action == Action::Next),
+            Action::Unread => {
+                return self.tab_request(
+                    TabAction::Cycle {
+                        reverse: false,
+                        unread: true,
+                    },
+                    false,
+                )
+            }
+            Action::Reopen => return self.tab_request(TabAction::Reopen, false),
+            Action::Custom(_) => {}
+        }
+        Vec::new()
+    }
+}

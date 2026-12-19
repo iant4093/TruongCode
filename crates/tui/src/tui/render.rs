@@ -46,8 +46,11 @@ use crate::tui::state::{
 };
 use crate::tui::theme::Theme;
 
+mod diagnostics;
+mod excerpt;
 mod media;
 mod models;
+mod palette;
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const MAX_TOOL_OUTPUT_LINES: usize = 40;
@@ -61,6 +64,46 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
 /// Resolve a jump only after the frame is laid out. The next wheel event and
 /// PageUp/PageDown can use ordinary scroll offsets regardless of wrapping.
 pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
+    if let Overlay::Excerpt(review) = &mut state.overlay {
+        let clear = state.pending_question.is_none() && state.pending_secret.is_none();
+        excerpt::prepare(
+            frame.area(),
+            review,
+            clear && state.pending_permission.is_none(),
+        );
+        review.grant_visible = state
+            .pending_permission
+            .as_ref()
+            .filter(|modal| {
+                let area = frame.area();
+                let width = area.width.saturating_sub(6).clamp(40, 82).min(area.width);
+                clear
+                    && matches!(review.phase, super::excerpt::Phase::Reading)
+                    && modal.request.action == PermissionAction::Read
+                    && modal.request.session_id == review.ticket.session
+                    && area.width >= 26
+                    && area.height >= 8
+                    && modal.answered.is_none()
+                    && permission_content(
+                        &modal.request,
+                        None,
+                        usize::from(width.saturating_sub(2)),
+                        false,
+                        &Theme::default(),
+                    )
+                    .len()
+                        <= usize::from(area.height.saturating_sub(4))
+            })
+            .map(|modal| modal.request.id);
+    }
+    if let Overlay::Palette(menu) = &mut state.overlay {
+        menu.page = palette::page(frame.area());
+    }
+    if let Overlay::Diagnostics(menu) = &mut state.overlay {
+        let (rect, page) = diagnostics::layout(frame.area(), menu.expanded);
+        menu.width = usize::from(rect.width.saturating_sub(2));
+        menu.page = page;
+    }
     if let Overlay::Media(menu) = &mut state.overlay {
         menu.confirmation_visible = menu.removing()
             && media::fits(frame.area())
@@ -112,12 +155,12 @@ fn draw_frame(frame: &mut Frame, state: &AppState) -> Option<Viewport> {
 
     let status_height = 1u16.min(area.height);
     let tabs_height = u16::from(
-        state.tabs.open.len() > 1
+        state.view.tabs_visible(state.tabs.open.len())
             && state.mini_replay.is_none()
             && area.height >= 12
             && area.width >= 30,
     );
-    let footer_height = if area.height > status_height { 1 } else { 0 };
+    let footer_height = u16::from(area.height > status_height && show_footer(state));
     let remaining = area
         .height
         .saturating_sub(status_height)
@@ -262,7 +305,11 @@ fn render_status(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme)
         let total: usize = state.diagnostics.values().sum();
         if total > 0 {
             left.push(Span::styled(
-                format!("   ⚠ {total}"),
+                if area.width >= 100 {
+                    format!("   ⚠ {total} · Ctrl+X L")
+                } else {
+                    format!("   ⚠ {total}")
+                },
                 Style::new().fg(theme.warning).bg(theme.surface),
             ));
         }
@@ -270,6 +317,15 @@ fn render_status(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme)
 
     let (glyph, label, glyph_style) = status_glyph(state, theme);
     let mut right: Vec<Span<'static>> = Vec::new();
+    if state.auto_approve {
+        right.push(Span::styled(
+            " AUTO ",
+            Style::new()
+                .fg(theme.surface)
+                .bg(theme.warning)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
     if state.stash_len() != 0 && state.stash_available() {
         right.push(Span::styled(
             format!("F10 · {} stashed  ", state.stash_len()),
@@ -314,9 +370,17 @@ fn render_status(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme)
     }
 }
 
+fn activity_glyph(state: &AppState) -> &'static str {
+    if state.view.animations {
+        SPINNER[(state.tick % SPINNER.len() as u64) as usize]
+    } else {
+        "⋯"
+    }
+}
+
 fn status_glyph(state: &AppState, theme: &Theme) -> (String, String, Style) {
     if state.busy {
-        let glyph = SPINNER[(state.tick % SPINNER.len() as u64) as usize];
+        let glyph = activity_glyph(state);
         if state.cancelling {
             (
                 glyph.to_owned(),
@@ -698,7 +762,7 @@ fn render_tool_card(
     let now = Instant::now();
     let (glyph, glyph_style) = match card.status {
         ToolStatus::Running => (
-            SPINNER[(state.tick % SPINNER.len() as u64) as usize].to_owned(),
+            activity_glyph(state).to_owned(),
             Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
         ),
         ToolStatus::Completed => (
@@ -903,7 +967,7 @@ fn welcome_lines(state: &AppState, theme: &Theme) -> Vec<Line<'static>> {
         ("/model", "choose a model"),
         ("/sessions", "filter, rename or delete saved sessions"),
         ("/view", "adjust transcript display · F3"),
-        ("@file", "fuzzy-insert a workspace file"),
+        ("@file", "insert path · add #2-8 to preview lines"),
         ("?", "show the full keymap"),
     ] {
         out.push(Line::from(vec![
@@ -1218,6 +1282,21 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Them
 // Footer
 // ---------------------------------------------------------------------------
 
+/// Only the idle shortcut row is optional. Never hide a decision, a
+/// confirmation, an exit warning or the controls for a running turn.
+fn show_footer(state: &AppState) -> bool {
+    state.view.prompt_hints
+        || !state.overlay.is_none()
+        || state.pending_permission.is_some()
+        || state.pending_question.is_some()
+        || state.pending_secret.is_some()
+        || state.user_shell != UserShell::Off
+        || state.worker_parent.is_some()
+        || state.busy
+        || state.quit_armed
+        || state.has_fast_prefix()
+}
+
 fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     if area.height == 0 || area.width == 0 {
         return;
@@ -1229,6 +1308,9 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme)
 /// Concise key hints for the current state (modal hints replace the normal
 /// keymap; a busy turn shows cancel/scroll hints instead of send).
 pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
+    if !show_footer(state) {
+        return Line::default();
+    }
     let mut spans: Vec<Span<'static>> = Vec::new();
     // If both a question form and a secret prompt are somehow pending, the
     // question form owns the keys first (see `handle_key`), so its hints win.
@@ -1262,8 +1344,12 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
         return Line::from(spans);
     }
     if state.pending_permission.is_some() {
+        if matches!(&state.overlay,Overlay::Excerpt(review) if review.grant_visible.is_none()) {
+            add_key_hint(&mut spans, "Esc", "deny · enlarge to review", theme);
+            return Line::from(spans);
+        }
         add_key_hint(&mut spans, "y", "allow once", theme);
-        if state.user_shell != UserShell::Running {
+        if state.user_shell != UserShell::Running && !matches!(state.overlay, Overlay::Excerpt(_)) {
             add_key_hint(&mut spans, "a", "allow always", theme);
         }
         add_key_hint(&mut spans, "n / Esc", "deny", theme);
@@ -1275,10 +1361,43 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
             add_key_hint(&mut spans, "Enter / Tab", "run", theme);
             add_key_hint(&mut spans, "Esc", "close", theme);
         }
-        Overlay::Files { .. } => {
+        Overlay::Files {
+            query,
+            selected,
+            matches,
+            ..
+        } => {
             add_key_hint(&mut spans, "↑ ↓", "select", theme);
-            add_key_hint(&mut spans, "Enter / Tab", "insert path", theme);
+            let ranged = super::excerpt::parse(query).1.is_some()
+                && matches
+                    .get(*selected)
+                    .is_some_and(|file| file.path != *query);
+            add_key_hint(
+                &mut spans,
+                "Enter / Tab",
+                if ranged {
+                    "review lines"
+                } else {
+                    "insert path"
+                },
+                theme,
+            );
             add_key_hint(&mut spans, "Esc", "close", theme);
+            if !ranged {
+                add_key_hint(&mut spans, "#2-8", "choose lines", theme);
+            }
+        }
+        Overlay::Excerpt(review) => {
+            use super::excerpt::Phase;
+            match review.phase {
+                Phase::Confirm => add_key_hint(&mut spans, "Enter", "read for preview", theme),
+                Phase::Preview(_) => {
+                    add_key_hint(&mut spans, "Ctrl+Y", "insert text", theme);
+                    add_key_hint(&mut spans, "PgUp/Dn", "read", theme);
+                }
+                _ => {}
+            }
+            add_key_hint(&mut spans, "Esc", "keep draft", theme);
         }
         Overlay::Model { .. } => {
             add_key_hint(&mut spans, "↑ ↓", "choose", theme);
@@ -1349,6 +1468,34 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
             add_key_hint(&mut spans, "Enter", "apply", theme);
             add_key_hint(&mut spans, "Esc", "close", theme);
         }
+        Overlay::Palette(menu) => {
+            let action = if menu
+                .rows
+                .get(menu.selected)
+                .is_some_and(|row| row.prepare())
+            {
+                "prepare"
+            } else {
+                "select"
+            };
+            add_key_hint(&mut spans, "↑↓", "choose", theme);
+            add_key_hint(&mut spans, "Enter", action, theme);
+            add_key_hint(&mut spans, "Esc", "close", theme);
+            add_key_hint(&mut spans, "Ctrl+U", "clear filter", theme);
+            add_key_hint(&mut spans, "PgUp/Dn", "page", theme);
+        }
+        Overlay::Diagnostics(menu) => {
+            if menu.expanded {
+                add_key_hint(&mut spans, "↑↓", "scroll", theme);
+                add_key_hint(&mut spans, "Esc", "back", theme);
+            } else {
+                add_key_hint(&mut spans, "↑↓", "select", theme);
+                add_key_hint(&mut spans, "Tab", "severity", theme);
+                add_key_hint(&mut spans, "Enter", "details", theme);
+                add_key_hint(&mut spans, "Esc", "close", theme);
+            }
+            add_key_hint(&mut spans, "PgUp/Dn", "page", theme);
+        }
         Overlay::Media(menu) => {
             if menu.removing() {
                 add_key_hint(&mut spans, "Del", "confirm removal", theme);
@@ -1413,6 +1560,7 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
             add_key_hint(&mut spans, "←→", "change", theme);
             add_key_hint(&mut spans, "R", "reset", theme);
             add_key_hint(&mut spans, "Esc", "done", theme);
+            add_key_hint(&mut spans, "PgUp/Dn", "page", theme);
         }
         Overlay::Help => {
             add_key_hint(&mut spans, "PgUp / PgDn", "scroll", theme);
@@ -1464,19 +1612,20 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
                 add_key_hint(&mut spans, "Tab", "mode", theme);
                 add_key_hint(&mut spans, "Enter", "send", theme);
                 add_key_hint(&mut spans, "?", "help", theme);
+                add_key_hint(&mut spans, "Ctrl+P", "commands", theme);
                 add_key_hint(&mut spans, "Esc ×2", "quit", theme);
-                if state.composer.is_empty() && !state.has_files() && !state.mode.is_read_only() {
-                    add_key_hint(&mut spans, "!", "shell", theme);
-                }
+                add_key_hint(&mut spans, "Shift+Enter", "newline", theme);
                 add_key_hint(&mut spans, "Ctrl+N", "new", theme);
                 add_key_hint(&mut spans, "Ctrl+L", "sessions", theme);
                 add_key_hint(&mut spans, "Ctrl+U", "undo", theme);
+                if state.composer.is_empty() && !state.has_files() && !state.mode.is_read_only() {
+                    add_key_hint(&mut spans, "!", "shell", theme);
+                }
                 if state.composer.is_empty() && !state.has_files() && state.tool_count() > 0 {
                     add_key_hint(&mut spans, "t", "latest card", theme);
                 } else {
                     add_key_hint(&mut spans, "↑ ↓", "history", theme);
                 }
-                add_key_hint(&mut spans, "Shift+Enter", "newline", theme);
                 add_key_hint(&mut spans, "F3", "view", theme);
             }
         }
@@ -1884,6 +2033,9 @@ fn render_modal_overlays(frame: &mut Frame, area: Rect, state: &AppState, theme:
         Overlay::Tabs { .. } => render_tab_picker(frame, area, state, theme),
         Overlay::Queue(menu) => render_queue(frame, area, state, menu, theme),
         Overlay::Media(menu) => media::render_browser(frame, area, menu, theme),
+        Overlay::Diagnostics(menu) => diagnostics::draw(frame, area, menu, &state.problems, theme),
+        Overlay::Palette(menu) => palette::draw(frame, area, state, menu, theme),
+        Overlay::Excerpt(review) => excerpt::draw(frame, area, review, theme),
         Overlay::Fast(review) => render_fast_review(frame, area, review, theme),
         Overlay::Agent { selected } => render_agent_picker(frame, area, state, *selected, theme),
         Overlay::Skills { .. } | Overlay::Navigation { .. } => {
@@ -1942,7 +2094,7 @@ fn render_modal_overlays(frame: &mut Frame, area: Rect, state: &AppState, theme:
             area,
             modal,
             state.session_id != Some(modal.request.session_id),
-            state.user_shell != UserShell::Running,
+            state.user_shell != UserShell::Running && !matches!(state.overlay, Overlay::Excerpt(_)),
             theme,
         );
     }

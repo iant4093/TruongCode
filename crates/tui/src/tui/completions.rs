@@ -218,11 +218,13 @@ pub enum BuiltinCommand {
     Queue,
     /// View staged and visible attachments.
     Media,
+    /// Inspect the latest in-memory language-server results.
+    Diagnostics,
 }
 
 impl BuiltinCommand {
     /// Every built-in command in palette order.
-    pub const ALL: [BuiltinCommand; 33] = [
+    pub const ALL: [BuiltinCommand; 34] = [
         BuiltinCommand::Plan,
         BuiltinCommand::Build,
         BuiltinCommand::Compact,
@@ -256,6 +258,7 @@ impl BuiltinCommand {
         BuiltinCommand::Tabs,
         BuiltinCommand::Queue,
         BuiltinCommand::Media,
+        BuiltinCommand::Diagnostics,
     ];
 
     pub(super) fn yields_to_custom(self) -> bool {
@@ -282,6 +285,7 @@ impl BuiltinCommand {
                 | Self::Tabs
                 | Self::Queue
                 | Self::Media
+                | Self::Diagnostics
         )
     }
 
@@ -321,6 +325,7 @@ impl BuiltinCommand {
             BuiltinCommand::Tabs => "tabs",
             BuiltinCommand::Queue => "queue",
             BuiltinCommand::Media => "media",
+            BuiltinCommand::Diagnostics => "diagnostics",
         }
     }
 
@@ -349,7 +354,7 @@ impl BuiltinCommand {
             BuiltinCommand::Exit => "Confirm exit · /quit or /q",
             BuiltinCommand::Editor => "Edit a draft in VISUAL or EDITOR · Ctrl+X E",
             BuiltinCommand::Child => "First worker · /child next or prev for siblings",
-            BuiltinCommand::View => "Transcript detail, grouping, scrollbar and diffs · F3",
+            BuiltinCommand::View => "Display, scrolling and input · F3 or /settings",
             BuiltinCommand::Open => "Recent projects · /projects or /open <folder>",
             BuiltinCommand::Worktrees => "Browse Git worktrees · Ctrl+X W",
             BuiltinCommand::Reload => "Reload config, prompts, skills and tools · Ctrl+X R",
@@ -357,6 +362,7 @@ impl BuiltinCommand {
             BuiltinCommand::Tabs => "Browse open chats · Ctrl+X T · /tabs reopen",
             BuiltinCommand::Queue => "Pause and edit waiting prompts · Ctrl+X Q",
             BuiltinCommand::Media => "Browse images and PDFs · Ctrl+X I",
+            BuiltinCommand::Diagnostics => "Search language-server issues · Ctrl+X L or /problems",
             BuiltinCommand::Skills => "Insert a skill mention · F5 or /skills filter",
             BuiltinCommand::Copy => "Copy last reply · /copy id or /copy chat for visible text",
             BuiltinCommand::Fork => "Copy this chat or use /fork N through turn N (starts at 1)",
@@ -828,6 +834,18 @@ fn collect_workspace_candidates(
     }
 }
 
+/// Never index a lossy spelling as another real file. In particular, a
+/// literal Unix backslash is not a path separator.
+fn indexed_name(relative: &Path) -> String {
+    if relative
+        .to_str()
+        .is_none_or(|raw| raw.chars().any(char::is_control) || (cfg!(unix) && raw.contains('\\')))
+    {
+        return String::new();
+    }
+    opencode_core::normalize_path(relative)
+}
+
 /// Enumerate the top-level files and directories of `root`, honouring the same
 /// hidden/ignore rules as the full walk.
 fn walk_top_level(root: &Path) -> (Vec<String>, Vec<PathBuf>) {
@@ -852,7 +870,7 @@ fn walk_top_level(root: &Path) -> (Vec<String>, Vec<PathBuf>) {
         if entry.file_type().is_some_and(|kind| kind.is_dir()) {
             dirs.push(entry.path().to_path_buf());
         } else if entry.file_type().is_some_and(|kind| kind.is_file()) {
-            let normalized = opencode_core::normalize_path(relative);
+            let normalized = indexed_name(relative);
             if !normalized.is_empty() {
                 files.push(normalized);
             }
@@ -920,7 +938,7 @@ fn collect_bucketed_candidates(
                             let Ok(relative) = entry.path().strip_prefix(root) else {
                                 continue;
                             };
-                            let normalized = opencode_core::normalize_path(relative);
+                            let normalized = indexed_name(relative);
                             if normalized.is_empty() {
                                 continue;
                             }
@@ -981,7 +999,7 @@ fn collect_flat_candidates(root: &Path, budget: usize, time_budget: Duration) ->
             let Ok(relative) = entry.path().strip_prefix(root) else {
                 return ignore::WalkState::Continue;
             };
-            let normalized = opencode_core::normalize_path(relative);
+            let normalized = indexed_name(relative);
             if normalized.is_empty() {
                 return ignore::WalkState::Continue;
             }
@@ -1206,7 +1224,8 @@ mod tests {
                 "fast",
                 "tabs",
                 "queue",
-                "media"
+                "media",
+                "diagnostics"
             ]
         );
         assert!(palette.iter().all(SlashCommand::is_builtin));
@@ -1230,7 +1249,11 @@ mod tests {
         assert!(redo.contains(&4));
         let agent = filter_slash_commands(&palette, "agent");
         assert_eq!(agent, vec![8]);
-        assert_eq!(filter_slash_commands(&palette, "").len(), 33);
+        assert_eq!(filter_slash_commands(&palette, "").len(), 34);
+        assert_eq!(
+            filter_slash_commands(&palette, "diagnostics").first(),
+            Some(&33)
+        );
         assert_eq!(filter_slash_commands(&palette, "media").first(), Some(&32));
         assert_eq!(filter_slash_commands(&palette, "queue").first(), Some(&31));
         assert_eq!(filter_slash_commands(&palette, "tabs").first(), Some(&30));

@@ -245,6 +245,7 @@ mod tests {
     const ROUTER: &str = "https://openrouter.ai/api/v1";
     const MODEL: &str = "anthropic/claude-fable-5.2";
     const KEY: &str = "test-credential";
+    const DEEPSEEK: &str = "https://api.deepseek.com/v1";
 
     fn client(provider: &str, url: &str, key: &str) -> OpenAiCompatProvider {
         OpenAiCompatProvider::new(OpenAiCompatConfig {
@@ -282,6 +283,237 @@ mod tests {
         let mut state = ResponseState::new(Box::pin(futures::stream::empty()), KEY.into());
         state.set_protocol(protocol);
         state
+    }
+
+    fn deepseek_history(model: &str) -> CompletionRequest {
+        let provider = client("deepseek", DEEPSEEK, KEY);
+        let mut req = request(model);
+        req.tools.push(opencode_core::ToolDefinition::new(
+            "read",
+            "read a file",
+            json!({"type":"object"}),
+        ));
+        req.reasoning_effort = Some(ReasoningEffort::High);
+        for with_call in [false, true] {
+            let mut state = stream(&provider, &req);
+            let mut frames = vec![json!({"reasoning_content":"first "})];
+            if with_call {
+                frames.push(json!({"tool_calls":[{"index":0,"id":"callX","function":{"name":"read","arguments":"{}"}}]}));
+            } else {
+                frames.push(json!({"content":"First "}));
+            }
+            frames.push(json!({"reasoning_content":"second."}));
+            if !with_call {
+                frames.push(json!({"content":"answer."}));
+            }
+            for delta in frames {
+                state.handle_json(&json!({"choices":[{"delta":delta}]}));
+            }
+            let finish = if with_call { "tool_calls" } else { "stop" };
+            state.handle_json(&json!({"choices":[{"finish_reason":finish}]}));
+            state.finalize_on_eof();
+            let mut parts = Vec::new();
+            for item in state.queue {
+                match item.unwrap() {
+                    StreamChunk::ProviderReplay(record) => {
+                        let raw = record.data.to_string();
+                        assert!(
+                            !raw.contains("first ")
+                                && !raw.contains("second.")
+                                && !raw.contains(KEY)
+                        );
+                        parts.push(MessagePart::ProviderReplay(record));
+                    }
+                    StreamChunk::ReasoningDelta(text) => {
+                        parts.push(MessagePart::reasoning(text, None))
+                    }
+                    StreamChunk::TextDelta(text) => parts.push(MessagePart::text(text)),
+                    StreamChunk::ToolCallStart { call_id, name } => {
+                        parts.push(MessagePart::tool_call(call_id, name, json!({})))
+                    }
+                    StreamChunk::ToolCallArgsDelta { delta, .. } => assert_eq!(delta, "{}"),
+                    StreamChunk::Done { stop_reason } => assert_eq!(stop_reason, finish),
+                    _ => panic!("unexpected output"),
+                }
+            }
+            assert!(
+                matches!(parts.last(),Some(MessagePart::ProviderReplay(record)) if record.provider == "deepseek_chat")
+            );
+            parts.push(MessagePart::step_meta(model, 12, 8, 0, 0, 0.0));
+            if with_call {
+                req.messages.push(message(4, Role::Assistant, parts));
+                req.messages.push(message(
+                    5,
+                    Role::Tool,
+                    vec![MessagePart::tool_result(
+                        "callX", "read", "file", false, false,
+                    )],
+                ));
+            } else {
+                req.messages.push(message(2, Role::Assistant, parts));
+                req.messages.push(message(
+                    3,
+                    Role::User,
+                    vec![MessagePart::text("Use a tool")],
+                ));
+            }
+        }
+        serde_json::from_value(serde_json::to_value(req).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn deepseek_keeps_all_native_reasoning_in_order_only_when_tools_are_enabled() {
+        for model in ["deepseek-flash", "deepseek-v4-flash", "deepseek-v4-pro"] {
+            let mut req = deepseek_history(model);
+            let provider = client("deepseek", DEEPSEEK, KEY);
+            let (_, protocol, body) = provider.prepare(&req, false).unwrap();
+            assert!(matches!(
+                protocol.private_history(&body),
+                Some(PrivateHistory::DeepSeek)
+            ));
+            assert_eq!(body["thinking"], json!({"type":"enabled"}));
+            assert_eq!(body["reasoning_effort"], "high");
+            assert!(body.get("reasoning").is_none());
+            let rows = body["messages"].as_array().unwrap();
+            assert_eq!(rows.len(), 6);
+            assert_eq!(rows[2]["content"], "First answer.");
+            assert_eq!(rows[2]["reasoning_content"], "first second.");
+            assert_eq!(rows[4]["reasoning_content"], "first second.");
+            assert_eq!(rows[4]["tool_calls"][0]["id"], rows[5]["tool_call_id"]);
+            assert!(rows[4]["content"].is_null());
+            assert!(rows[3].get("reasoning_content").is_none());
+            assert!(rows[5].get("reasoning_content").is_none());
+            req.tools.clear();
+            req.reasoning_effort = None;
+            let (_, protocol, body) = provider.prepare(&req, false).unwrap();
+            assert!(protocol.private_history(&body).is_none());
+            assert!(body.get("tools").is_none() && body.get("thinking").is_none());
+            assert!(!body.to_string().contains("reasoning_content"));
+            assert!(!body.to_string().contains("first second."));
+        }
+    }
+
+    #[test]
+    fn deepseek_rejects_forged_records_and_does_not_send_traces_across_routes() {
+        let req = deepseek_history("deepseek-flash");
+        for (id, endpoint, key, model) in [
+            ("deepseek", DEEPSEEK, KEY, "deepseek-v4-pro"),
+            ("other", DEEPSEEK, KEY, "deepseek-flash"),
+            ("deepseek", DEEPSEEK, "rotated", "deepseek-flash"),
+            ("deepseek", DEEPSEEK, "", "deepseek-flash"),
+            (
+                "deepseek",
+                "https://api.deepseek.com",
+                KEY,
+                "deepseek-flash",
+            ),
+            (
+                "deepseek",
+                "https://api.deepseek.com.invalid/v1",
+                KEY,
+                "deepseek-flash",
+            ),
+            (
+                "deepseek",
+                "https://api.deepseek.com/v1/responses",
+                KEY,
+                "deepseek-flash",
+            ),
+            ("deepseek", DEEPSEEK, KEY, "deepseek-flash-custom"),
+            (
+                "openrouter",
+                ROUTER,
+                KEY,
+                "deepseek/deepseek-v4.1-flash-1214",
+            ),
+        ] {
+            let mut variant = req.clone();
+            variant.model_id = model.into();
+            let (_, protocol, body) = client(id, endpoint, key).prepare(&variant, false).unwrap();
+            assert!(protocol.private_history(&body).is_none());
+            let wire = body.to_string();
+            assert!(
+                !wire.contains("first ")
+                    && !wire.contains("second.")
+                    && !wire.contains("deepseek_chat")
+            );
+            assert!(wire.contains("callX"));
+            if matches!(protocol, Protocol::Chat) {
+                assert!(body.get("thinking").is_none());
+                assert_eq!(body["reasoning_effort"], "high");
+            }
+        }
+        for case in 0..5 {
+            let mut changed = req.clone();
+            match case {
+                0 => changed.messages[2].parts[0] = MessagePart::text("Changed"),
+                1 => changed.messages[3].parts[1] = MessagePart::reasoning("forged", None),
+                2 => {
+                    changed.messages[3].parts[2] =
+                        MessagePart::tool_call("callX", "edit", json!({}))
+                }
+                3 => {
+                    let message = &mut changed.messages[3];
+                    let index = message.parts.len() - 2;
+                    let MessagePart::ProviderReplay(record) = &mut message.parts[index] else {
+                        panic!()
+                    };
+                    record.data["tag"] = "forged".into();
+                }
+                _ => changed.messages[3].session_id = Uuid::from_u128(999),
+            }
+            let (_, _, body) = client("deepseek", DEEPSEEK, KEY)
+                .prepare(&changed, false)
+                .unwrap();
+            assert_eq!(body["messages"][4]["reasoning_content"], "");
+            assert_eq!(body["messages"][4]["tool_calls"][0]["id"], "callX");
+            assert!(!body.to_string().contains("forged"));
+        }
+    }
+
+    #[test]
+    fn deepseek_keeps_imported_and_non_native_traces_display_only() {
+        let provider = client("deepseek", DEEPSEEK, KEY);
+        let mut req = request("deepseek-v4-pro");
+        req.tools.push(opencode_core::ToolDefinition::new(
+            "read",
+            "read",
+            json!({}),
+        ));
+        let StreamChunk::ProviderReplay(origin) = content::origin() else {
+            panic!()
+        };
+        req.messages.push(message(
+            2,
+            Role::Assistant,
+            vec![
+                MessagePart::ProviderReplay(origin),
+                MessagePart::reasoning("private-import", None),
+                MessagePart::text("Visible."),
+            ],
+        ));
+        let (_, _, body) = provider.prepare(&req, false).unwrap();
+        assert_eq!(body["messages"][2]["reasoning_content"], "");
+        assert_eq!(body["messages"][2]["content"], "Visible.");
+        for delta in [
+            json!({"reasoning_text":"Visible summary."}),
+            json!({"content":[{"type":"thinking","thinking":"Visible summary."}]}),
+            json!({"reasoning_details":[{"type":"reasoning.summary","summary":"Visible summary."}]}),
+        ] {
+            let mut state = stream(&provider, &req);
+            state.handle_json(&json!({"choices":[{"delta":delta,"finish_reason":"stop"}]}));
+            state.finalize_on_eof();
+            assert_eq!(state.queue.pop_front(), Some(Ok(content::origin())));
+            assert_eq!(
+                state.queue.pop_front(),
+                Some(Ok(StreamChunk::ReasoningDelta("Visible summary.".into())))
+            );
+            assert!(matches!(
+                state.queue.pop_front(),
+                Some(Ok(StreamChunk::Done { .. }))
+            ));
+            assert!(state.queue.is_empty());
+        }
     }
 
     #[test]

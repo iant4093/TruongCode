@@ -3,6 +3,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   findMatches,
+  findSnippet,
   findStatusLabel,
   splitFindSegments,
   stepFindIndex,
@@ -26,6 +27,29 @@ describe('T17 find helpers', () => {
     expect(findMatches('anything', '')).toEqual([]);
     expect(findMatches('anything', '   ')).toEqual([]);
     expect(findMatches('abc', 'zzz')).toEqual([]);
+  });
+
+  it('keeps UTF-16 ranges in the original transcript through folded and expanded characters', () => {
+    expect(findMatches('İX', ' x ')).toEqual([{ start: 1, end: 2 }]);
+    const text = '👩‍💻 Straße café cafe\u0301 Đường';
+    const matched = (query: string) => findMatches(text, query).map(({ start, end }) => text.slice(start, end));
+    expect(matched('strasse')).toEqual(['Straße']);
+    expect(matched('cafe')).toEqual(['café', 'cafe\u0301']);
+    expect(matched('Duong')).toEqual(['Đường']);
+    expect(matched('👩‍💻')).toEqual(['👩‍💻']);
+    expect(findMatches('ßß', 's')).toEqual([{ start: 0, end: 1 }, { start: 1, end: 2 }]);
+  });
+
+  it('truncates snippets without tearing emoji, accents or long combining sequences', () => {
+    const left = '👩‍💻'.repeat(25);
+    const right = 'a\u0301'.repeat(40);
+    const match = 'abc'.repeat(50);
+    const result = findSnippet(left + match + right, left.length, left.length + match.length);
+    expect(result.before).toBe('…' + '👩‍💻'.repeat(8));
+    expect(result.match).toBe('abc'.repeat(24) + '…');
+    expect(result.after).toBe('a\u0301'.repeat(26) + '…');
+    const long = 'a' + '\u0301'.repeat(500);
+    expect(findSnippet(long, 0, long.length).match).toBe('…');
   });
 
   it('wraps next/previous match indices and handles empty results', () => {

@@ -148,6 +148,7 @@ mod dispatch;
 mod error;
 mod input_limit;
 mod media;
+mod mixed_cancel;
 mod mixed_wait;
 mod request;
 mod runner;
@@ -170,6 +171,7 @@ pub use compaction::{
 pub use continuation::provider_interruption;
 pub use error::AgentError;
 pub use input_limit::InputLimit;
+pub use media::validate_model_attachments;
 pub use request::compute_cost_usd;
 pub use runner::{
     AgentRunner, AgentRunnerConfig, DocumentAttachment, ImageAttachment, TurnOutcome,

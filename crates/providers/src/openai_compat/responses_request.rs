@@ -119,19 +119,27 @@ pub(super) fn private_error(
     // Preserve pre-stream recovery signals without disclosing any
     // provider-supplied text, even if a relay has no structured error code.
     if repair_allowed {
-        if let Some(limit) = opencode_core::agent::InputLimit::classify(status, text) {
+        if let Some(limit) = crate::response_error::input_limit(status, text) {
             return limit.diagnostic();
         }
+    }
+    if let Some(reason) = crate::response_error::rejection(status, text) {
+        return reason;
     }
     if super::is_free_usage_limit(status, text) {
         return "FreeUsageLimitError";
     }
     match status {
         401 | 403 => "Authentication failed. Check the provider profile and API key.",
+        429 if private == PrivateHistory::Media => "Provider rate limit reached.",
         429 if private == PrivateHistory::Google => "Google Chat rate limit reached.",
         429 if private == PrivateHistory::Mistral => "Mistral Chat rate limit reached.",
         429 if private == PrivateHistory::OpenRouter => "OpenRouter rate limit reached.",
+        429 if private == PrivateHistory::DeepSeek => "DeepSeek Chat rate limit reached.",
         429 => "Responses rate limit reached.",
+        _ if private == PrivateHistory::Media => {
+            "Provider request failed. Error details omitted to protect attachments."
+        }
         _ if private == PrivateHistory::Google => {
             "Google Chat request failed. Error details omitted to protect private history."
         }
@@ -140,6 +148,9 @@ pub(super) fn private_error(
         }
         _ if private == PrivateHistory::OpenRouter => {
             "OpenRouter request failed. Error details omitted to protect private history."
+        }
+        _ if private == PrivateHistory::DeepSeek => {
+            "DeepSeek Chat request failed. Error details omitted to protect private history."
         }
         _ => "Responses request failed. Error details omitted to protect private history.",
     }
@@ -156,6 +167,7 @@ mod tests {
             PrivateHistory::Google,
             PrivateHistory::Mistral,
             PrivateHistory::OpenRouter,
+            PrivateHistory::DeepSeek,
         ] {
             for (status, code, message, expected) in [
                 (

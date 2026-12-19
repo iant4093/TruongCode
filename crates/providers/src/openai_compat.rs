@@ -9,6 +9,7 @@
 use crate::replay_key;
 
 mod content;
+mod deepseek;
 mod google;
 mod mistral;
 mod openrouter;
@@ -17,6 +18,7 @@ mod responses_stream;
 mod routes;
 use responses_stream::replay::Scope;
 
+use crate::response_error::{self, Media};
 use crate::timeout::{
     http_client, response_retry_after, retry_veto, should_retry, ProviderTimeouts,
 };
@@ -41,21 +43,35 @@ const ERROR_EXCERPT_CHARS: usize = 512;
 
 enum Protocol {
     Chat,
+    DeepSeek(deepseek::Scope),
     Google(google::Scope),
     Mistral(mistral::Scope),
     OpenRouter(openrouter::Scope),
     Responses { scope: Scope, report_tier: bool },
 }
 
+/// Request projection is separate from stream handling. Some Mistral
+/// models use the same tool/media protocol without verified effort flags.
+#[derive(Clone, Copy)]
+enum ChatWire<'a> {
+    DeepSeek(&'a deepseek::Scope),
+    Google(&'a google::Scope),
+    Mistral(Option<&'a mistral::Scope>),
+    OpenRouter(&'a openrouter::Scope),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PrivateHistory {
+    DeepSeek,
     Google,
+    Media,
     Mistral,
     OpenRouter,
     Responses,
 }
 
 enum ChatCapture {
+    DeepSeek(deepseek::Capture),
     Mistral(mistral::Capture),
     OpenRouter(openrouter::Capture),
 }
@@ -63,6 +79,7 @@ enum ChatCapture {
 impl ChatCapture {
     fn observe(&mut self, chunk: &StreamChunk) -> Option<()> {
         match self {
+            Self::DeepSeek(capture) => capture.observe(chunk),
             Self::Mistral(capture) => capture.observe(chunk),
             Self::OpenRouter(capture) => capture.observe(chunk),
         }
@@ -70,6 +87,7 @@ impl ChatCapture {
 
     fn finish(self) -> Option<StreamChunk> {
         match self {
+            Self::DeepSeek(capture) => capture.finish(),
             Self::Mistral(capture) => capture.finish(),
             Self::OpenRouter(capture) => capture.finish(),
         }
@@ -78,13 +96,15 @@ impl ChatCapture {
 
 impl Protocol {
     fn encode(&self, request: &CompletionRequest, endpoint: &str) -> Result<Value, ProviderError> {
-        match self {
-            Self::Chat => encode_for_endpoint(request, endpoint, None),
-            Self::Google(_) | Self::Mistral(_) | Self::OpenRouter(_) => {
-                encode_for_endpoint(request, endpoint, Some(self))
-            }
-            Self::Responses { scope, .. } => Ok(responses_request::encode(request, scope)),
-        }
+        let wire = match self {
+            Self::Chat => None,
+            Self::DeepSeek(scope) => Some(ChatWire::DeepSeek(scope)),
+            Self::Google(scope) => Some(ChatWire::Google(scope)),
+            Self::Mistral(scope) => Some(ChatWire::Mistral(Some(scope))),
+            Self::OpenRouter(scope) => Some(ChatWire::OpenRouter(scope)),
+            Self::Responses { scope, .. } => return Ok(responses_request::encode(request, scope)),
+        };
+        encode_for_endpoint(request, endpoint, wire)
     }
 
     fn private_history(&self, body: &Value) -> Option<PrivateHistory> {
@@ -94,6 +114,15 @@ impl Protocol {
                 .iter()
                 .any(|item| item["type"] == "reasoning" && item["encrypted_content"].is_string())
                 .then_some(PrivateHistory::Responses),
+            Self::DeepSeek(_) => body["messages"]
+                .as_array()?
+                .iter()
+                .any(|msg| {
+                    msg["reasoning_content"]
+                        .as_str()
+                        .is_some_and(|text| !text.is_empty())
+                })
+                .then_some(PrivateHistory::DeepSeek),
             Self::Google(_) => body["messages"]
                 .as_array()?
                 .iter()
@@ -111,7 +140,11 @@ impl Protocol {
             Self::OpenRouter(_) => body["messages"]
                 .as_array()?
                 .iter()
-                .any(|msg| msg["reasoning_details"].is_array() || msg["reasoning"].is_string())
+                .any(|msg| {
+                    msg["reasoning_details"].is_array()
+                        || msg["reasoning"].is_string()
+                        || msg["annotations"].is_array()
+                })
                 .then_some(PrivateHistory::OpenRouter),
             Self::Chat => None,
         }
@@ -232,6 +265,11 @@ impl OpenAiCompatProvider {
             };
         }
         if let Some(scope) =
+            deepseek::Scope::new(&self.provider_id, endpoint, model, &self.config.api_key)
+        {
+            return Protocol::DeepSeek(scope);
+        }
+        if let Some(scope) =
             openrouter::Scope::new(&self.provider_id, endpoint, model, &self.config.api_key)
         {
             return Protocol::OpenRouter(scope);
@@ -275,29 +313,66 @@ impl OpenAiCompatProvider {
         &self,
         response: reqwest::Response,
         private: Option<PrivateHistory>,
-    ) -> ProviderError {
+        media: Media,
+        may_parse_pdf: bool,
+    ) -> (ProviderError, bool) {
         let status = response.status().as_u16();
         if response.status().is_redirection() {
-            return ProviderError::Http {
-                status,
-                message: "Provider redirect refused. Configure the final API endpoint directly."
-                    .into(),
-                retry_after: None,
-            };
+            return (
+                ProviderError::Http {
+                    status,
+                    message:
+                        "Provider redirect refused. Configure the final API endpoint directly."
+                            .into(),
+                    retry_after: None,
+                },
+                true,
+            );
         }
         let retry_after = response_retry_after(response.headers());
-        let repair_allowed =
-            !retry_veto(response.headers()) && retry_after.is_none_or(|d| d.is_zero());
-        let excerpt = self
+        let veto = retry_veto(response.headers());
+        if may_parse_pdf && response.status().is_server_error() {
+            // OCR can finish before inference fails, even when no response
+            // body arrives. Keep the original status but never resubmit it.
+            return (
+                ProviderError::Http {
+                    status,
+                    message: response_error::PARSING_NOTICE.into(),
+                    retry_after,
+                },
+                true,
+            );
+        }
+        let body = self
             .timeouts
-            .read_error(self.read_error_excerpt(response, private, repair_allowed))
+            .read_error(Self::read_error_body(response))
             .await;
+        let parsed = media == Media::Document && response_error::parsed_document(&body);
+        let repair_allowed = !veto && !parsed && retry_after.is_none_or(|d| d.is_zero());
+        let excerpt = if parsed {
+            if let Some(limit) = response_error::input_limit(status, &body) {
+                // A plain 413 is enough to trigger the runner's recovery.
+                return (
+                    ProviderError::Other(format!(
+                        "HTTP {status}: {}. {}",
+                        limit.diagnostic(),
+                        response_error::PARSING_NOTICE
+                    )),
+                    true,
+                );
+            }
+            response_error::PARSING_NOTICE.to_owned()
+        } else if let Some(private) = private {
+            responses_request::private_error(private, status, &body, repair_allowed).to_owned()
+        } else {
+            redact_secret(&bounded_excerpt(&body), &self.config.api_key)
+        };
         let message = if excerpt.is_empty() {
             "empty response body".to_string()
         } else {
             friendly_error_message(status, &excerpt)
         };
-        if matches!(status, 401 | 403) {
+        let error = if matches!(status, 401 | 403) {
             ProviderError::Auth { message }
         } else if status == 429 {
             if is_free_usage_limit(status, &excerpt) {
@@ -317,16 +392,11 @@ impl OpenAiCompatProvider {
                 message,
                 retry_after,
             }
-        }
+        };
+        (error, veto || parsed)
     }
 
-    async fn read_error_excerpt(
-        &self,
-        response: reqwest::Response,
-        private: Option<PrivateHistory>,
-        repair_allowed: bool,
-    ) -> String {
-        let status = response.status().as_u16();
+    async fn read_error_body(response: reqwest::Response) -> String {
         let mut stream = response.bytes_stream();
         let mut buffer: Vec<u8> = Vec::new();
         while buffer.len() < ERROR_BODY_LIMIT {
@@ -342,12 +412,7 @@ impl OpenAiCompatProvider {
                 Some(Err(_)) | None => break,
             }
         }
-        let text = String::from_utf8_lossy(&buffer);
-        if let Some(private) = private {
-            return responses_request::private_error(private, status, &text, repair_allowed)
-                .to_owned();
-        }
-        redact_secret(bounded_excerpt(&text).as_str(), &self.config.api_key)
+        String::from_utf8_lossy(&buffer).into_owned()
     }
 
     async fn sleep_before_retry(&self, attempt: u32, error: &ProviderError) {
@@ -375,7 +440,12 @@ impl OpenAiCompatProvider {
         Duration::from_nanos(nanos)
     }
 
-    fn response_stream(&self, response: reqwest::Response, protocol: Protocol) -> ProviderStream {
+    fn response_stream(
+        &self,
+        response: reqwest::Response,
+        protocol: Protocol,
+        media: Media,
+    ) -> ProviderStream {
         // `bytes_stream` yields `bytes::Bytes`, which is not a direct dependency
         // of this crate; convert each chunk to `Vec<u8>` without naming it.
         let body = response
@@ -383,6 +453,7 @@ impl OpenAiCompatProvider {
             .map(|item| item.map(|chunk| chunk.to_vec()));
         let mut state = ResponseState::new(Box::pin(body), self.config.api_key.clone());
         state.set_protocol(protocol);
+        state.private_errors |= media != Media::None;
         Box::pin(futures::stream::unfold(state, |mut state| async move {
             let item = state.next_item().await?;
             Some((item, state))
@@ -434,6 +505,7 @@ impl OpenAiCompatProvider {
         };
         let mut protocol = self.protocol(&url, &request.model_id);
         match &mut protocol {
+            Protocol::DeepSeek(scope) => scope.bind(request),
             Protocol::Mistral(scope) => scope.bind(request),
             Protocol::OpenRouter(scope) => scope.bind(request),
             _ => {}
@@ -447,7 +519,13 @@ impl OpenAiCompatProvider {
                 }
             ))?;
         }
-        let mut body = protocol.encode(request, &url)?;
+        let mut body = if matches!(protocol, Protocol::Chat)
+            && mistral::history_only(&self.provider_id, &url, &request.model_id)
+        {
+            encode_for_endpoint(request, &url, Some(ChatWire::Mistral(None)))?
+        } else {
+            protocol.encode(request, &url)?
+        };
         if fast {
             body["service_tier"] = Value::String("fast".to_owned());
         }
@@ -461,28 +539,41 @@ impl OpenAiCompatProvider {
     ) -> Result<ProviderStream, ProviderError> {
         let (url, protocol, body) = self.prepare(&request, fast)?;
         let client = self.client.as_ref().map_err(Clone::clone)?;
-        let private = protocol.private_history(&body);
+        let media = Media::in_request(&request);
+        let may_parse_pdf = media.may_parse_pdf(&self.provider_id, &url);
+        let private = protocol
+            .private_history(&body)
+            .or((media != Media::None).then_some(PrivateHistory::Media));
         let mut attempt: u32 = 0;
         loop {
             let error = match self
                 .timeouts
                 .wait_for_headers(self.send_attempt(client, &url, &body))
-                .await?
+                .await
             {
-                Ok(response) if response.status().is_success() => {
-                    return Ok(self
-                        .timeouts
-                        .guard_stream(self.response_stream(response, protocol)));
+                Ok(Ok(response)) if response.status().is_success() => {
+                    let stream = self.response_stream(response, protocol, media);
+                    return Ok(self.timeouts.guard_stream(stream));
                 }
-                Ok(response) => {
-                    let veto = retry_veto(response.headers());
-                    let error = self.classify_http_error(response, private).await;
+                Ok(Ok(response)) => {
+                    let (error, veto) = self
+                        .classify_http_error(response, private, media, may_parse_pdf)
+                        .await;
                     if veto {
                         return Err(crate::timeout::veto_repair(error));
                     }
                     error
                 }
-                Err(error) => error,
+                Err(_) | Ok(Err(_)) if may_parse_pdf => {
+                    return Err(ProviderError::Transport {
+                        message: response_error::PARSING_NOTICE.into(),
+                    });
+                }
+                Err(timeout) => return Err(timeout),
+                Ok(Err(_)) if private.is_some() => ProviderError::Transport {
+                    message: "Provider request failed before a response was received.".into(),
+                },
+                Ok(Err(error)) => error,
             };
             if !should_retry(&error) || attempt >= self.retry.max_retries {
                 return Err(error);
@@ -502,16 +593,29 @@ impl OpenAiCompatProvider {
 fn encode_for_endpoint(
     request: &CompletionRequest,
     endpoint: &str,
-    protocol: Option<&Protocol>,
+    protocol: Option<ChatWire<'_>>,
 ) -> Result<Value, ProviderError> {
-    let mut body =
-        serde_json::to_value(build_request_body(request, protocol)).map_err(|error| {
-            ProviderError::Other(format!("failed to encode completion request: {error}"))
-        })?;
-    if let Some(Protocol::Mistral(scope)) = protocol {
+    let mut prepared = build_request_body(request, protocol);
+    if matches!(protocol, Some(ChatWire::Mistral(_))) {
+        mistral::project(&mut prepared.messages)?;
+    }
+    let mut body = serde_json::to_value(prepared).map_err(|error| {
+        ProviderError::Other(format!("failed to encode completion request: {error}"))
+    })?;
+    if let Some(ChatWire::Mistral(Some(scope))) = protocol {
         scope.options(request.reasoning_effort, &mut body)?;
     }
-    if let Some(Protocol::OpenRouter(_)) = protocol {
+    if let Some(ChatWire::DeepSeek(_)) = protocol {
+        if request.reasoning_effort.is_some() {
+            body["thinking"] = serde_json::json!({"type":"enabled"});
+        }
+        if request.tools.is_empty() {
+            if let Some(object) = body.as_object_mut() {
+                object.remove("tools");
+            }
+        }
+    }
+    if let Some(ChatWire::OpenRouter(_)) = protocol {
         if let Some(effort) = body
             .as_object_mut()
             .and_then(|body| body.remove("reasoning_effort"))
@@ -634,7 +738,7 @@ struct WireToolFunction {
 
 fn build_request_body<'a>(
     request: &'a CompletionRequest,
-    protocol: Option<&Protocol>,
+    protocol: Option<ChatWire<'_>>,
 ) -> ChatRequestBody<'a> {
     let tools = request
         .tools
@@ -659,7 +763,7 @@ fn build_request_body<'a>(
         },
         temperature: request.temperature,
         reasoning_effort: request.reasoning_effort.map(|effort| match protocol {
-            Some(Protocol::Google(scope)) => scope.effort(effort),
+            Some(ChatWire::Google(scope)) => scope.effort(effort),
             _ => effort,
         }),
     }
@@ -739,7 +843,10 @@ fn flush_tool_result_images(
     });
 }
 
-fn convert_messages(request: &CompletionRequest, protocol: Option<&Protocol>) -> Vec<WireMessage> {
+fn convert_messages(
+    request: &CompletionRequest,
+    protocol: Option<ChatWire<'_>>,
+) -> Vec<WireMessage> {
     let mut wire = Vec::new();
     // `system_prompt` is always the leading system message.
     wire.push(WireMessage {
@@ -754,7 +861,11 @@ fn convert_messages(request: &CompletionRequest, protocol: Option<&Protocol>) ->
     wire
 }
 
-fn append_messages(wire: &mut Vec<WireMessage>, messages: &[Message], protocol: Option<&Protocol>) {
+fn append_messages(
+    wire: &mut Vec<WireMessage>,
+    messages: &[Message],
+    protocol: Option<ChatWire<'_>>,
+) {
     // T75: tool-result images are deferred until the contiguous run of
     // tool-result messages ends, so every `tool` message stays adjacent to the
     // assistant `tool_calls` message and no user message is interleaved
@@ -783,7 +894,7 @@ fn convert_message(
     message: &Message,
     out: &mut Vec<WireMessage>,
     pending_images: &mut Vec<WireContentPart>,
-    protocol: Option<&Protocol>,
+    protocol: Option<ChatWire<'_>>,
     previous: Option<&Message>,
 ) {
     let role = match message.role {
@@ -800,19 +911,19 @@ fn convert_message(
     let is_user = matches!(message.role, Role::User);
     let mut aggregate = PendingWireMessage::new(role, is_assistant);
     let signatures = match protocol {
-        Some(Protocol::Google(scope)) if message.parts.iter().any(content::is_origin) => {
+        Some(ChatWire::Google(scope)) if message.parts.iter().any(content::is_origin) => {
             // The origin record has no signature material. Keep the native
             // Google verifier's single-record invariant for typed streams.
             let mut original = message.clone();
             original.parts.retain(|part| !content::is_origin(part));
             scope.restore(&original)
         }
-        Some(Protocol::Google(scope)) => scope.restore(message),
+        Some(ChatWire::Google(scope)) => scope.restore(message),
         _ => None,
     };
     let scoped = matches!(
         protocol,
-        Some(Protocol::Mistral(_) | Protocol::OpenRouter(_))
+        Some(ChatWire::Mistral(_) | ChatWire::OpenRouter(_) | ChatWire::DeepSeek(_))
     );
     let native_replay = message
         .parts
@@ -887,10 +998,14 @@ fn convert_message(
                 if let Some(wire) = aggregate.take() {
                     out.push(wire);
                 }
-                let content = append_tool_result_images(output, images, pending_images);
+                let content = if matches!(protocol, Some(ChatWire::Mistral(_))) {
+                    mistral::tool_content(output, images)
+                } else {
+                    WireContent::Text(append_tool_result_images(output, images, pending_images))
+                };
                 out.push(WireMessage {
                     role: "tool",
-                    content: Some(WireContent::Text(content)),
+                    content: Some(content),
                     reasoning_content: None,
                     router: None,
                     tool_calls: Vec::new(),
@@ -899,7 +1014,7 @@ fn convert_message(
             }
         }
     }
-    if let (Some(Protocol::Mistral(scope)), Some(previous)) = (protocol, previous) {
+    if let (Some(ChatWire::Mistral(Some(scope))), Some(previous)) = (protocol, previous) {
         if let Some(content) = scope.restore(previous, message) {
             out.push(WireMessage {
                 role,
@@ -913,17 +1028,26 @@ fn convert_message(
         }
     }
     let router = match (protocol, previous) {
-        (Some(Protocol::OpenRouter(scope)), Some(previous)) => scope.restore(previous, message),
+        (Some(ChatWire::OpenRouter(scope)), Some(previous)) => scope.restore(previous, message),
         _ => None,
     };
+    let trace = match protocol {
+        Some(ChatWire::DeepSeek(scope)) => scope.restore(previous, message),
+        _ => None,
+    };
+    if trace.as_ref().is_some_and(|text| !text.is_empty()) && aggregate.text.len() > 1 {
+        // Reasoning can arrive between text fragments of one native reply.
+        aggregate.text = vec![aggregate.text.concat()];
+    }
     if let Some(mut wire) = aggregate.take() {
         wire.router = router;
+        wire.reasoning_content = trace.or(wire.reasoning_content);
         out.push(wire);
-    } else if router.is_some() {
+    } else if router.is_some() || trace.as_ref().is_some_and(|text| !text.is_empty()) {
         out.push(WireMessage {
             role,
             content: Some(WireContent::Text(String::new())),
-            reasoning_content: None,
+            reasoning_content: trace,
             router,
             tool_calls: vec![],
             tool_call_id: None,
@@ -1119,6 +1243,10 @@ impl ResponseState {
                 self.native_chat = Some(PrivateHistory::Mistral);
                 self.capture = mistral::Capture::new(scope).map(ChatCapture::Mistral);
             }
+            Protocol::DeepSeek(scope) => {
+                self.native_chat = Some(PrivateHistory::DeepSeek);
+                self.capture = deepseek::Capture::new(scope).map(ChatCapture::DeepSeek);
+            }
             Protocol::OpenRouter(scope) => {
                 self.native_chat = Some(PrivateHistory::OpenRouter);
                 self.capture = openrouter::Capture::new(scope).map(ChatCapture::OpenRouter);
@@ -1145,6 +1273,9 @@ impl ResponseState {
             }
             match self.body.next().await {
                 Some(Ok(chunk)) => self.buffer.extend_from_slice(&chunk),
+                Some(Err(_)) if self.private_errors => {
+                    self.fail_stream("Stream failed while reading the response body.".into());
+                }
                 Some(Err(error)) => {
                     let message = redact_secret(
                         &format!(
@@ -1259,6 +1390,7 @@ impl ResponseState {
                 "Responses"
             } else {
                 match self.native_chat {
+                    Some(PrivateHistory::DeepSeek) => "DeepSeek Chat",
                     Some(PrivateHistory::Google) => "Google Chat",
                     Some(PrivateHistory::Mistral) => "Mistral Chat",
                     Some(PrivateHistory::OpenRouter) => "OpenRouter Chat",
@@ -1294,10 +1426,14 @@ impl ResponseState {
         let value: Value = match serde_json::from_str(trimmed) {
             Ok(value) => value,
             Err(error) => {
-                let message = redact_secret(
-                    &format!("malformed JSON in SSE data: {error}"),
-                    &self.api_key,
-                );
+                let message = if self.private_errors {
+                    "Malformed JSON in provider stream.".to_owned()
+                } else {
+                    redact_secret(
+                        &format!("malformed JSON in SSE data: {error}"),
+                        &self.api_key,
+                    )
+                };
                 self.queue.push_back(Err(ProviderError::Decode { message }));
                 self.terminal = true;
                 return;
@@ -1342,6 +1478,9 @@ impl ResponseState {
             );
             self.fail_stream(message);
             return;
+        }
+        if let Some(ChatCapture::OpenRouter(capture)) = &mut self.capture {
+            capture.annotations(value, self.finish_reason.is_some());
         }
         let Some(choices) = object.get("choices").and_then(Value::as_array) else {
             return;
@@ -1423,6 +1562,11 @@ impl ResponseState {
             .map(|parts| content::fragments(parts))
             .unwrap_or_default();
         let alias = content::reasoning_alias(delta, &fragments, &mut self.scalar_reasoning_seen);
+        if matches!(self.capture, Some(ChatCapture::DeepSeek(_)))
+            && !deepseek::Capture::accepts(delta, alias.as_deref())
+        {
+            self.capture = None;
+        }
         if let (Some(ChatCapture::OpenRouter(capture)), Some(details)) = (
             &mut self.capture,
             delta
@@ -1443,7 +1587,9 @@ impl ResponseState {
             }
             if matches!(
                 self.native_chat,
-                Some(PrivateHistory::OpenRouter | PrivateHistory::Mistral)
+                Some(
+                    PrivateHistory::OpenRouter | PrivateHistory::Mistral | PrivateHistory::DeepSeek
+                )
             ) && !self.thinking_open
             {
                 self.queue_content(content::origin());
@@ -1460,9 +1606,12 @@ impl ResponseState {
                 content::Fragment::Text(text) => self.emit_text(text, false),
                 content::Fragment::Thinking { part, units } => {
                     self.private_errors = true;
-                    // OpenRouter details are a separate dialect. Never
-                    // promote typed Mistral content into router metadata.
-                    if matches!(self.capture, Some(ChatCapture::OpenRouter(_))) {
+                    // Mistral's typed content cannot authorize another
+                    // protocol's scalar or structured replay.
+                    if matches!(
+                        self.capture,
+                        Some(ChatCapture::OpenRouter(_) | ChatCapture::DeepSeek(_))
+                    ) {
                         self.capture = None;
                     }
                     let boundary = matches!(&self.capture, Some(ChatCapture::Mistral(capture))
@@ -2779,6 +2928,7 @@ mod refusal_tests {
     fn chat_terminal_aliases_keep_late_usage_and_never_rebind_partial_calls() {
         for (reason, expected) in [
             ("model_context_window_exceeded", Some("length")),
+            ("model_length", Some("length")),
             ("truncated", Some("length")),
             ("max_tokens", Some("length")),
             ("max_output_tokens", Some("length")),

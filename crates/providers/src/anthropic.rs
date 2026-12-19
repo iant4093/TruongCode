@@ -46,6 +46,7 @@
 
 mod redacted;
 
+use crate::response_error::{self, Media};
 #[cfg(test)]
 use crate::timeout::parse_retry_after;
 use crate::timeout::{
@@ -224,9 +225,13 @@ impl AnthropicProvider {
                     let detail = if private || excerpt.contains("redacted_thinking") {
                         // Keep input-limit classification without echoing a
                         // fragment of the body or opaque block in diagnostics.
-                        opencode_core::agent::InputLimit::classify(status, &excerpt)
-                            .map_or("Anthropic rejected the request.", |limit| {
-                                limit.diagnostic()
+                        response_error::input_limit(status, &excerpt)
+                            .map(|limit| limit.diagnostic())
+                            .or_else(|| response_error::rejection(status, &excerpt))
+                            .unwrap_or(match status {
+                                401 | 403 => "Check the Anthropic profile and API key.",
+                                429 => "Anthropic rate limit reached.",
+                                _ => "Anthropic rejected the request.",
                             })
                     } else {
                         &excerpt
@@ -237,6 +242,9 @@ impl AnthropicProvider {
                     }
                     error
                 }
+                Err(_) if private => ProviderError::Transport {
+                    message: "Anthropic request failed before a response was received.".into(),
+                },
                 Err(error) => ProviderError::Transport {
                     message: redact_secret(
                         &transport_message(&error.without_url()),
@@ -458,7 +466,9 @@ impl PreparedRequest {
         let base_url = config.base_url.trim_end_matches('/');
         Ok(Self {
             scope,
-            private,
+            // Media also protects the first request and nested tool images.
+            // It must never enable the interleaved thinking beta by itself.
+            private: private || Media::in_request(request) != Media::None,
             url: format!("{base_url}{MESSAGES_PATH}"),
             beta_header,
             body: WireRequest {

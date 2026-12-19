@@ -27,7 +27,7 @@
 //! # Runtime seam
 //!
 //! 1. [`TuiOptions::runtime_options`] builds [`RuntimeOptions`] with
-//!    `PermissionMode::Interactive` (same workspace/mode/model, optional
+//!    `PermissionMode::Interactive` by default (same workspace/mode/model, optional
 //!    explicit config paths and snapshot state root for tests/embeds).
 //! 2. `Runtime::build` wires providers, tools, permissions, SQLite, snapshots,
 //!    LSP and MCP; MCP `Failed`/`Disabled` outcomes are printed as short stderr
@@ -75,14 +75,17 @@ pub mod workspace;
 pub(crate) mod app;
 mod attachments;
 mod clipboard;
+mod diagnostics;
 mod display;
 mod editor;
+mod excerpt;
 mod favorites;
 mod followups;
 mod fork;
 mod media;
 mod models;
 mod navigation;
+mod palette;
 mod paste;
 mod queue;
 mod tabs;
@@ -99,6 +102,8 @@ pub struct TuiOptions {
     pub model: Option<String>,
     /// Compact layout, with this many replayed messages (zero hides history).
     pub(crate) mini_replay: Option<usize>,
+    /// Root --auto is launch-local and is cleared when leaving this workspace.
+    pub(crate) auto_approve: bool,
     /// Explicit config/auth roots (tests and embedders). `None` resolves them
     /// from the process environment.
     paths: Option<ConfigPaths>,
@@ -115,6 +120,7 @@ impl TuiOptions {
             mode: AgentMode::Build,
             model: None,
             mini_replay: None,
+            auto_approve: false,
             paths: None,
             state_root: None,
         }
@@ -144,13 +150,16 @@ impl TuiOptions {
         self
     }
 
-    /// Runtime options for an interactive session: same workspace/mode/model,
-    /// but [`PermissionMode::Interactive`] so `Ask` prompts reach the UI modal
-    /// instead of being denied.
+    /// Ask prompts reach the UI unless the user explicitly started this
+    /// workspace with `--auto`. Both modes respect explicit denials.
     pub fn runtime_options(&self) -> RuntimeOptions {
         let mut options = RuntimeOptions::new(self.workspace_root.clone())
             .with_mode(self.mode)
-            .with_permission_mode(PermissionMode::Interactive);
+            .with_permission_mode(if self.auto_approve {
+                PermissionMode::AutoApprove
+            } else {
+                PermissionMode::Interactive
+            });
         if let Some(model) = &self.model {
             options = options.with_model(model.clone());
         }

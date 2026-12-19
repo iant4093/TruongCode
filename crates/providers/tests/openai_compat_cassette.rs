@@ -2228,3 +2228,231 @@ async fn encrypted_rejections_obey_veto_and_omit_provider_echoes_without_masking
     }
     assert_eq!(server.requests().len(), 1 + cases.len());
 }
+
+fn media_request(tool: bool) -> CompletionRequest {
+    let mut request = base_request();
+    if tool {
+        let screenshot = ToolResultImage::new(
+            "image/png".into(),
+            "iVBORw0KGgo=".into(),
+            Some("PRIVATE.png".into()),
+        );
+        request.messages.push(Message::new(
+            Uuid::nil(),
+            Role::Tool,
+            vec![MessagePart::tool_result_with_images(
+                "call",
+                "screenshot",
+                "",
+                false,
+                false,
+                vec![screenshot],
+            )],
+            1001,
+        ));
+    } else {
+        request.messages[0].parts.push(MessagePart::document(
+            "application/pdf",
+            "JVBERi0xLjQK",
+            Some("PRIVATE.pdf".into()),
+        ));
+    }
+    request
+}
+
+async fn media_failure(
+    provider: &OpenAiCompatProvider,
+    request: CompletionRequest,
+) -> ProviderError {
+    let Err(error) = provider.stream(request).await else {
+        panic!("expected a pre-stream rejection");
+    };
+    assert!(!format!("{error:?} {error}").contains("PRIVATE"));
+    error
+}
+
+#[tokio::test]
+async fn first_media_turn_hides_http_echoes_and_keeps_only_actionable_limits() {
+    for (status, body, expected) in [
+        (400, "too many images PRIVATE", "Too many images"),
+        (422, "too many PDFs PRIVATE", "Too many documents"),
+        (413, "PRIVATE", "Request body too large"),
+        (401, "PRIVATE", "Authentication failed"),
+        (402, "PRIVATE", "Payment required"),
+        (415, "PRIVATE", "attachment format"),
+        (
+            400,
+            "max_tokens must be less than PRIVATE",
+            "output token budget",
+        ),
+        (400, "password-protected PRIVATE", "password-protected"),
+        (
+            400,
+            "context_length_exceeded PRIVATE",
+            "context_length_exceeded",
+        ),
+        (
+            400,
+            r#"{"input":"context_length_exceeded PRIVATE"#,
+            "attachments",
+        ),
+        (400, "PRIVATE", "attachments"),
+    ] {
+        let turn = CassetteTurn {
+            status,
+            headers: HashMap::from([("X-Provider-Details".into(), "PRIVATE".into())]),
+            sse_frames: vec![body.into()],
+        };
+        let server = MockServer::start(vec![turn.clone(), turn]).await;
+        for (suffix, tool) in [("", false), ("/responses", true)] {
+            let client = provider(&format!("{}{suffix}", server.base_url));
+            let error = media_failure(&client, media_request(tool)).await;
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+        assert_eq!(server.requests().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn private_media_preserves_explicit_veto_and_does_not_enable_reasoning_repairs() {
+    let server = MockServer::start(vec![
+        CassetteTurn {
+            status: 413,
+            headers: HashMap::from([("X-Should-Retry".into(), "false".into())]),
+            sse_frames: vec!["PRIVATE".into()],
+        },
+        CassetteTurn {
+            status: 400,
+            headers: HashMap::new(),
+            sse_frames: vec![json!({"error":{
+                "code":"invalid_encrypted_content","message":"PRIVATE"
+            }})
+            .to_string()],
+        },
+    ])
+    .await;
+    let client = provider(&format!("{}/responses", server.base_url));
+    let veto = media_failure(&client, media_request(false)).await;
+    assert!(matches!(veto, ProviderError::Other(_)));
+    assert!(veto.to_string().contains("HTTP 413"));
+    let unrelated = media_failure(&client, media_request(false)).await;
+    assert_eq!(unrelated.status(), Some(400));
+    assert!(!unrelated.to_string().contains("invalid_encrypted_content"));
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn paid_pdf_ambiguity_never_retries_and_hides_parsed_annotations() {
+    let annotated = json!({"error":{
+        "message":"PRIVATE",
+        "metadata":{"file_annotations":[{"type":"file","file":{"content":"PRIVATE"}}]}
+    }})
+    .to_string();
+    for (id, status, body) in [
+        ("openrouter", 502, annotated.as_str()),
+        ("openrouter", 503, "PRIVATE"),
+        ("mistral", 500, ""),
+        ("custom-relay", 529, annotated.as_str()),
+        (
+            "custom-relay",
+            502,
+            r#"{"error":{"metadata":{"file_annotations":"PRIVATE"#,
+        ),
+        ("custom-relay", 429, annotated.as_str()),
+    ] {
+        let server = MockServer::start(vec![CassetteTurn {
+            status,
+            headers: HashMap::from([("X-Should-Retry".into(), "true".into())]),
+            sse_frames: vec![body.into()],
+        }])
+        .await;
+        let client = provider(&server.base_url).with_provider_id(id);
+        let err = media_failure(&client, media_request(false)).await;
+        assert_eq!(err.status(), Some(status));
+        assert!(err.to_string().contains("billed"));
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    let server = MockServer::start(vec![CassetteTurn {
+        status: 413,
+        headers: HashMap::new(),
+        sse_frames: vec![annotated],
+    }])
+    .await;
+    let err = media_failure(&provider(&server.base_url), media_request(false)).await;
+    assert!(matches!(err, ProviderError::Other(_)));
+    assert!(err.to_string().contains("HTTP 413"));
+    assert!(err.to_string().contains("billed"));
+}
+
+#[tokio::test]
+async fn interrupted_document_upload_avoids_implicit_ocr_replay() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (finish, mut finished) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        let mut submissions = 0;
+        loop {
+            let mut socket = tokio::select! {
+                _ = &mut finished => break,
+                accepted = listener.accept() => accepted.unwrap().0,
+            };
+            if read_request(&mut socket).await.is_some() {
+                submissions += 1;
+            }
+            // Close after the body arrives, before sending response headers.
+        }
+        submissions
+    });
+    let client = provider(&format!("http://{address}")).with_provider_id("openrouter");
+    let err = media_failure(&client, media_request(false)).await;
+    finish.send(()).unwrap();
+    assert_eq!(task.await.unwrap(), 1);
+    assert!(matches!(err, ProviderError::Transport { .. }));
+    assert!(err.to_string().contains("billed"));
+}
+
+#[tokio::test]
+async fn ordinary_image_and_custom_document_failures_keep_normal_bounded_retries() {
+    for (id, tool) in [("openrouter", true), ("openrouter-proxy", false)] {
+        let server = MockServer::start(vec![
+            CassetteTurn {
+                status: 502,
+                headers: HashMap::new(),
+                sse_frames: vec!["PRIVATE".into()],
+            },
+            CassetteTurn {
+                status: 400,
+                headers: HashMap::new(),
+                sse_frames: vec!["PRIVATE".into()],
+            },
+        ])
+        .await;
+        let client = provider(&server.base_url).with_provider_id(id);
+        let err = media_failure(&client, media_request(tool)).await;
+        assert_eq!(err.status(), Some(400));
+        assert_eq!(server.requests().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn media_stream_errors_never_echo_sse_fields_or_bad_json() {
+    for (suffix, tool, frame) in [
+        ("", false, "event: error\ndata: PRIVATE\n\n"),
+        ("", true, "data: {\"error\":{\"message\":\"PRIVATE\"}}\n\n"),
+        ("", false, "data: {\"error\":\"PRIVATE\"\n\n"),
+        ("/responses", true, "event: error\ndata: PRIVATE\n\n"),
+    ] {
+        let server = MockServer::start(vec![CassetteTurn {
+            status: 200,
+            headers: HashMap::new(),
+            sse_frames: vec![frame.to_owned()],
+        }])
+        .await;
+        let client = provider(&format!("{}{suffix}", server.base_url));
+        let items = collect_chunks(&client, media_request(tool)).await;
+        assert!(matches!(items.as_slice(), [Err(_)]), "{items:?}");
+        assert!(!format!("{items:?}").contains("PRIVATE"));
+        assert_eq!(server.requests().len(), 1);
+    }
+}

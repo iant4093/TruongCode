@@ -39,6 +39,7 @@ fn default_model() -> ModelSpec {
         supports_thinking: false,
         reasoning_efforts: None,
         retired_replacement: None,
+        input_media: None,
         supports_caching: false,
         input_cost_per_mtok: 3.0,
         output_cost_per_mtok: 15.0,

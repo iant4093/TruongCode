@@ -635,6 +635,7 @@ fn default_model() -> ModelSpec {
         supports_thinking: false,
         reasoning_efforts: None,
         retired_replacement: None,
+        input_media: None,
         supports_caching: false,
         input_cost_per_mtok: 3.0,
         output_cost_per_mtok: 15.0,
@@ -3915,30 +3916,32 @@ mod provider_limits {
 
     #[tokio::test]
     async fn provider_context_limit_discards_the_entire_tool_batch_before_retrying() {
-        let (tool, calls) =
-            mock_tool_with_output("write", false, Vec::new(), ToolOutput::text("ok"));
-        let mut h = harness(
-            Options::new(vec![
-                Script::ok(vec![
-                    call_start("cut", "write"),
-                    call_args("cut", r#"{"path":"file"}"#),
-                    usage(100, 6),
-                    stop("model_context_window_exceeded"),
-                ]),
-                Script::ok(vec![text("recovered"), stop("end")]),
-            ])
-            .with_tools(vec![tool]),
-        );
-        let out = h.run("write").await.unwrap();
-        assert_eq!(out.final_text.as_deref(), Some("recovered"));
-        assert_eq!(out.steps, 2);
-        assert!(calls.lock().unwrap().is_empty());
-        assert!(tool_started(h.events()).is_empty());
-        assert_eq!(step_finished(h.events())[0].usage.input_tokens, 100);
-        let messages = h.messages();
-        assert_tool_calls_paired(&messages);
-        assert!(tool_result_of(&messages[2]).3);
-        assert_eq!(h.requests()[1].messages, messages[..4]);
+        for reason in ["model_context_window_exceeded", "model_length"] {
+            let (tool, calls) =
+                mock_tool_with_output("write", false, Vec::new(), ToolOutput::text("ok"));
+            let mut h = harness(
+                Options::new(vec![
+                    Script::ok(vec![
+                        call_start("cut", "write"),
+                        call_args("cut", r#"{"path":"file"}"#),
+                        usage(100, 6),
+                        stop(reason),
+                    ]),
+                    Script::ok(vec![text("recovered"), stop("end")]),
+                ])
+                .with_tools(vec![tool]),
+            );
+            let out = h.run("write").await.unwrap();
+            assert_eq!(out.final_text.as_deref(), Some("recovered"));
+            assert_eq!(out.steps, 2);
+            assert!(calls.lock().unwrap().is_empty());
+            assert!(tool_started(h.events()).is_empty());
+            assert_eq!(step_finished(h.events())[0].usage.input_tokens, 100);
+            let messages = h.messages();
+            assert_tool_calls_paired(&messages);
+            assert!(tool_result_of(&messages[2]).3);
+            assert_eq!(h.requests()[1].messages, messages[..4]);
+        }
     }
 
     #[tokio::test]
@@ -4016,6 +4019,7 @@ mod provider_limits {
     async fn truncated_or_filtered_compaction_never_replaces_full_history() {
         for reason in [
             "max_tokens",
+            "model_length",
             "content_filter",
             "truncated",
             "model_context_window_exceeded",
@@ -4096,6 +4100,63 @@ async fn independent_runners_serialize_existing_and_new_files_through_workspace_
         assert_eq!(recorder.entries().len(), 2);
         assert_eq!(recorder.max_active(), 1);
     }
+}
+
+fn pdf_replay(provider: &str) -> StreamChunk {
+    StreamChunk::ProviderReplay(opencode_core::ProviderReplay {
+        provider: provider.into(),
+        data: json!("test-only-record"),
+    })
+}
+
+fn has_replay(messages: &[Message], name: &str) -> bool {
+    messages
+        .iter()
+        .flat_map(|m| &m.parts)
+        .any(|part| matches!(part,MessagePart::ProviderReplay(row) if row.provider == name))
+}
+
+#[tokio::test]
+async fn terminal_pdf_cache_requires_a_confirmed_completion_but_keeps_origin_markers() {
+    for (terminal, success) in [
+        (Some("stop"), true),
+        (Some("content_filter"), false),
+        (Some("unknown"), false),
+        (None, false),
+    ] {
+        let mut chunks = vec![
+            pdf_replay("reasoning_origin"),
+            text("shown"),
+            pdf_replay("openrouter_pdf_chat"),
+        ];
+        if let Some(reason) = terminal {
+            chunks.push(StreamChunk::Done {
+                stop_reason: reason.into(),
+            });
+        }
+        let mut h = harness(Options::new(vec![Script::ok(chunks)]));
+        assert_eq!(h.run("file").await.is_ok(), success);
+        let saved = h.messages();
+        assert!(has_replay(&saved, "reasoning_origin"));
+        assert_eq!(has_replay(&saved, "openrouter_pdf_chat"), success);
+    }
+}
+
+#[tokio::test]
+async fn cancelling_between_private_pdf_record_and_done_cannot_authorize_replay() {
+    let mut h = harness(Options::new(vec![Script::stall(vec![
+        pdf_replay("openrouter_pdf_chat"),
+        text("partial"),
+    ])]));
+    let runner = h.runner.clone();
+    let task = tokio::spawn(async move { runner.run_turn("cancel").await });
+    h.wait_for(|event| matches!(event,AgentEvent::TextDelta{delta,..} if delta=="partial"))
+        .await;
+    h.cancel.cancel();
+    let outcome = task.await.unwrap().unwrap();
+    assert!(outcome.is_cancelled());
+    assert_eq!(outcome.final_text.as_deref(), Some("partial"));
+    assert!(!has_replay(&h.messages(), "openrouter_pdf_chat"));
 }
 
 fn replay_record(value: &str) -> opencode_core::ProviderReplay {
@@ -4240,4 +4301,239 @@ async fn replay_recovery_needs_a_specific_pre_stream_rejection_and_a_remaining_s
         assert_eq!(h.requests().len(), attempts);
         assert_eq!(h.provider.remaining_scripts(), 3 - attempts);
     }
+}
+
+#[tokio::test]
+async fn incompatible_new_media_rejects_without_persisting_or_prompting_the_provider() {
+    use opencode_core::agent::{DocumentAttachment, UserAttachment};
+    use opencode_core::{ImageInput, InputMedia, PdfInput};
+    let image = |mime: &str| {
+        UserAttachment::Image(ImageAttachment {
+            media_type: mime.into(),
+            data: "private-data".into(),
+            name: Some("private-name".into()),
+        })
+    };
+    let pdf = UserAttachment::Document(DocumentAttachment {
+        media_type: "application/pdf".into(),
+        data: "private-document".into(),
+        name: Some("secret.pdf".into()),
+    });
+    for (rules, files, expected) in [
+        (
+            InputMedia {
+                images: Some(Default::default()),
+                ..Default::default()
+            },
+            vec![image("image/jpeg")],
+            "cannot accept images",
+        ),
+        (
+            InputMedia {
+                images: Some([ImageInput::Jpeg, ImageInput::Png].into()),
+                ..Default::default()
+            },
+            vec![image("image/gif")],
+            "image format",
+        ),
+        (
+            InputMedia {
+                max_images: std::num::NonZeroUsize::new(1),
+                ..Default::default()
+            },
+            vec![image("image/jpeg"), image("image/png")],
+            "Too many images",
+        ),
+        (
+            InputMedia {
+                max_encoded_image_bytes: std::num::NonZeroUsize::new(23),
+                ..Default::default()
+            },
+            vec![image("image/jpeg"), image("image/png")],
+            "size limit",
+        ),
+        (
+            InputMedia {
+                pdf: Some(PdfInput::Unsupported),
+                ..Default::default()
+            },
+            vec![pdf],
+            "inline PDF",
+        ),
+    ] {
+        let model = ModelSpec {
+            input_media: Some(rules),
+            ..default_model()
+        };
+        let mut h = harness(Options::new(Vec::new()).with_model(model));
+        let error = h
+            .runner
+            .run_turn_with_attachments("private draft", files)
+            .await
+            .unwrap_err()
+            .to_string();
+        h.drain_events();
+        assert!(error.contains(expected), "{error}");
+        assert!(!error.contains("private") && !error.contains("secret"));
+        assert!(h.requests().is_empty());
+        assert!(h.messages().is_empty());
+        assert_single_turn_finished(h.events(), 0, TurnStopReason::Error);
+    }
+}
+
+#[tokio::test]
+async fn route_media_projection_reserves_the_current_prompt_and_keeps_tool_pairs_and_original_history(
+) {
+    use opencode_core::{ImageInput, InputMedia, PdfInput};
+    let model = ModelSpec {
+        input_media: Some(InputMedia {
+            images: Some([ImageInput::Png].into()),
+            pdf: Some(PdfInput::Unsupported),
+            max_images: std::num::NonZeroUsize::new(2),
+            max_encoded_image_bytes: std::num::NonZeroUsize::new(2 * SHOT_PNG_B64.len()),
+        }),
+        ..model_with(true, false)
+    };
+    let mut h = harness(Options::new(vec![Script::ok(vec![text("ok"), done()])]).with_model(model));
+    let id = h.session_id;
+    let previous = [
+        Message::new(
+            id,
+            Role::User,
+            vec![
+                MessagePart::text("context"),
+                MessagePart::image("image/png", SHOT_PNG_B64, Some("old.png".into())),
+                MessagePart::document("application/pdf", "old-pdf", None),
+            ],
+            1,
+        ),
+        Message::new(
+            id,
+            Role::Assistant,
+            vec![MessagePart::tool_call("c", "read", json!({}))],
+            2,
+        ),
+        Message::new(
+            id,
+            Role::Tool,
+            vec![MessagePart::tool_result_with_images(
+                "c",
+                "read",
+                "read ok",
+                false,
+                false,
+                vec![
+                    ToolResultImage::new("image/webp", "not-for-this-model", None),
+                    shot_image(Some("tool.png")),
+                ],
+            )],
+            3,
+        ),
+    ];
+    h.seed(&previous);
+    h.run_with_images(
+        "now",
+        vec![ImageAttachment {
+            media_type: "image/png".into(),
+            data: SHOT_PNG_B64.into(),
+            name: Some("now.png".into()),
+        }],
+    )
+    .await
+    .unwrap();
+
+    let stored = h.messages();
+    assert_eq!(&stored[..3], &previous);
+    let calls = h.requests();
+    assert_eq!(calls.len(), 1);
+    let sent = &calls[0].messages;
+    assert_tool_calls_paired(sent);
+    assert_eq!(sent[3], stored[3]);
+    assert_eq!(sent[0].parts[0], MessagePart::text("context"));
+    assert!(
+        matches!(&sent[0].parts[1],MessagePart::Text{text} if text.contains("Earlier image omitted"))
+    );
+    assert!(
+        matches!(&sent[0].parts[2],MessagePart::Text{text} if text.contains("Earlier PDF omitted"))
+    );
+    assert!(
+        matches!(&sent[2].parts[0],MessagePart::ToolResult{output,images,..}
+        if images==&[shot_image(Some("tool.png"))] && output.starts_with("read ok") && output.contains("Tool images omitted"))
+    );
+    assert_eq!(h.events().iter().filter(|e|matches!(e,AgentEvent::Error{fatal:false,message,..} if message.contains("remain in the saved chat"))).count(),1);
+}
+
+#[tokio::test]
+async fn omitted_media_refreshes_cache_breakpoints_without_changing_saved_documents() {
+    use opencode_core::{InputMedia, PdfInput, PromptCacheBreakpoint};
+    let model = ModelSpec {
+        input_media: Some(InputMedia {
+            pdf: Some(PdfInput::Unsupported),
+            ..Default::default()
+        }),
+        ..model_with(true, false)
+    };
+    let mut h =
+        harness(Options::new(vec![Script::ok(vec![text("fine"), done()])]).with_model(model));
+    let before = Message::new(
+        h.session_id,
+        Role::User,
+        vec![MessagePart::document("application/pdf", "unchanged", None)],
+        1,
+    );
+    h.seed(std::slice::from_ref(&before));
+    h.run("Continue").await.unwrap();
+    let calls = h.requests();
+    assert!(calls[0]
+        .prompt_cache_breakpoints
+        .contains(&PromptCacheBreakpoint::Message {
+            message_id: before.id,
+            part_index: 0
+        }));
+    assert_eq!(h.messages()[0], before);
+}
+
+#[tokio::test]
+async fn unsupported_live_tool_images_are_replaced_only_on_the_outbound_request() {
+    use opencode_core::InputMedia;
+    let model = ModelSpec {
+        input_media: Some(InputMedia {
+            images: Some(Default::default()),
+            ..Default::default()
+        }),
+        ..default_model()
+    };
+    let (tool, _) = mock_tool_with_output(
+        "read",
+        true,
+        Vec::new(),
+        ToolOutput::text("loaded").with_images(vec![shot_image(None)]),
+    );
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![
+                call_start("photo", "read"),
+                call_args("photo", "{}"),
+                done(),
+            ]),
+            Script::ok(vec![text("complete"), done()]),
+        ])
+        .with_model(model)
+        .with_tools(vec![tool]),
+    );
+    h.run("Check").await.unwrap();
+    let calls = h.requests();
+    assert_eq!(calls.len(), 2);
+    let sent = &calls[1].messages;
+    assert_tool_calls_paired(sent);
+    assert!(sent.iter().flat_map(|m|&m.parts).any(|p|matches!(p,MessagePart::ToolResult{images,output,..} if images.is_empty() && output.contains("Tool images omitted"))));
+    assert!(h
+        .messages()
+        .iter()
+        .flat_map(|m| &m.parts)
+        .any(|p| matches!(p,MessagePart::ToolResult{images,..} if images==&[shot_image(None)])));
+    assert!(h
+        .events()
+        .iter()
+        .any(|e| matches!(e,AgentEvent::ToolCallCompleted{images,..} if images.len()==1)));
 }

@@ -1305,3 +1305,24 @@ async fn grep_enforces_preview_width_before_asking_for_permission() {
     }
     assert!(permissions.requests().is_empty());
 }
+
+#[tokio::test]
+async fn literal_search_preserves_pipes_while_regex_allows_alternation() {
+    let temp = TempDir::new().unwrap();
+    let ctx = context(temp.path(), Permissions::allowing());
+    write_file(temp.path(), "hay.txt", "foo\nbar\nfoo|bar\nneither\n");
+    let grep = GrepTool::new();
+    let regex = grep
+        .execute(json!({"pattern": "foo|bar"}), &ctx)
+        .await
+        .unwrap();
+    let literal = grep
+        .execute(json!({"pattern": "foo|bar","literal": true}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(
+        regex.content,
+        "hay.txt:1: foo\nhay.txt:2: bar\nhay.txt:3: foo|bar"
+    );
+    assert_eq!(literal.content, "hay.txt:3: foo|bar");
+}

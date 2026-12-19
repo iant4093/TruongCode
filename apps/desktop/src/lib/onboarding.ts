@@ -7,6 +7,7 @@
 // workspace exists; these helpers only choose what to show and what to send.
 
 import type { CustomProviderInput, SetupInfo, SetupModel, SetupProvider } from '../contract';
+import { mediaSearchTerms } from './inputMedia';
 
 /** The onboarding flow: provider browser → connect/model → workspace (or custom provider). */
 export type OnboardingStep = 'provider' | 'connect' | 'workspace' | 'custom';
@@ -169,7 +170,7 @@ export function filterModels(provider: SetupProvider, query: string): SetupModel
     return provider.models;
   }
   return provider.models.filter((model) =>
-    `${model.label} ${model.id}`.toLowerCase().includes(needle),
+    `${model.label} ${model.id} ${mediaSearchTerms(model.input_media)}`.toLowerCase().includes(needle),
   );
 }
 

@@ -79,6 +79,8 @@ import {
   type ReasoningEffort,
   type ReasoningVariant,
 } from '../contract';
+import type { AttachmentRead } from '../lib/sendRecovery';
+import type { MediaReview } from '../lib/inputMedia';
 import {
   ATTACHMENT_ERRORS,
   IMAGE_ACCEPT,
@@ -240,6 +242,8 @@ function ComposerImpl({
   hiddenModelIds = [],
   attachments,
   onAttachmentsChange,
+  onBeginAttachmentRead,
+  media,
   quotes,
   onRemoveQuote,
   onClearQuotes,
@@ -382,6 +386,8 @@ function ComposerImpl({
   attachments: readonly PendingAttachment[];
   /** Replace the staged attachment list (remove, picker, paste, drop, send-clear). */
   onAttachmentsChange: (next: PendingAttachment[]) => void;
+  onBeginAttachmentRead?: () => AttachmentRead | null;
+  media?: MediaReview;
   /** T46: quote cards attached to this composer (in-memory, per session). */
   quotes: readonly MessageQuote[];
   /** Remove one quote card by id. */
@@ -435,6 +441,7 @@ function ComposerImpl({
   const accessTriggerRef = useRef<HTMLButtonElement>(null);
   const accessMenuId = useId();
   const listId = useId();
+  const mediaId = useId();
   const appliedSignal = useRef(-1);
   const pendingCaret = useRef<number | null>(null);
   const [caret, setCaret] = useState(value.length);
@@ -906,13 +913,39 @@ function ComposerImpl({
 
   // Use the same insertion path from the plus menu, shortcut and palette.
   // A native file picker can return after the user switched chats or projects.
-  const attachOrigin = useRef(0);
-  useLayoutEffect(() => () => { attachOrigin.current++; }, [sessionId, workspacePath]);
+  const reader = useRef<AttachmentRead | null>(null);
+  useLayoutEffect(() => {
+    setAttachmentBusy(null);
+    setPlusBusy(null);
+    return () => {
+      reader.current?.release();
+      reader.current = null;
+    };
+  }, [sessionId, workspacePath]);
   useImperativeHandle(attachFileRef, () => attachFile);
+
+  function startRead(): AttachmentRead | null {
+    if (reader.current) return null;
+    reader.current = onBeginAttachmentRead ? onBeginAttachmentRead() : {
+      current: () => true, release: () => {},
+    };
+    return reader.current;
+  }
+
+  function stillReading(read: AttachmentRead) {
+    return reader.current === read && read.current();
+  }
+
+  function finishRead(read: AttachmentRead) {
+    if (reader.current !== read) return;
+    reader.current = null;
+    read.release();
+    setAttachmentBusy(null);
+    setPlusBusy(null);
+  }
 
   async function attachFile() {
     if (plusBusy !== null || attachmentBusy || locked) return;
-    const origin = attachOrigin.current;
     setPlusOpen(false);
     if (!isTauri()) {
       // Plain browser preview: no native picker; open the @ context menu instead.
@@ -920,18 +953,20 @@ function ComposerImpl({
       applyInsert(start, end, `${spaceBefore(base, start)}@`, base);
       return;
     }
+    const read = startRead();
+    if (!read) return;
     setPlusBusy('attach');
     try {
       const picked = await pickWorkspaceFile();
-      if (picked === null || picked.trim().length === 0 || origin !== attachOrigin.current) return;
+      if (picked === null || picked.trim().length === 0 || !stillReading(read)) return;
       const relative = await workspaceRelativePath(picked);
-      if (origin !== attachOrigin.current) return;
+      if (!stillReading(read)) return;
       const { start, end, base } = caretSpan();
       applyInsert(start, end, `${spaceBefore(base, start)}@${relative} `, base);
     } catch (reason) {
-      if (origin === attachOrigin.current) onAttachError(`Could not attach the file: ${describeError(reason)}`);
+      if (stillReading(read)) onAttachError(`Could not attach the file: ${describeError(reason)}`);
     } finally {
-      setPlusBusy(null);
+      finishRead(read);
     }
   }
 
@@ -951,14 +986,16 @@ function ComposerImpl({
   /** Read browser `File`s (drop, paste, browser-preview picker) and stage them. */
   async function addAttachmentFiles(files: readonly File[]): Promise<void> {
     if (files.length === 0 || locked || attachmentBusy) return;
+    const read = startRead();
+    if (!read) return;
     setAttachmentBusy(files.some(isPdfFile) ? 'document' : 'image');
     try {
       const result = await stageAttachmentFiles(attachmentsRef.current, files, nextAttachmentId);
-      applyAttachmentResult(result);
+      if (stillReading(read)) applyAttachmentResult(result);
     } catch (reason) {
-      onAttachError(`Could not attach the file: ${describeError(reason)}`);
+      if (stillReading(read)) onAttachError(`Could not attach the file: ${describeError(reason)}`);
     } finally {
-      setAttachmentBusy(null);
+      finishRead(read);
     }
   }
 
@@ -974,14 +1011,17 @@ function ComposerImpl({
       (pdf ? pdfInputRef : fileInputRef).current?.click();
       return;
     }
+    const read = startRead();
+    if (!read) return;
     setPlusBusy(pdf ? 'attach-pdf' : 'attach-image');
     setAttachmentBusy(kind);
     try {
       const paths = await (pdf ? pickPdfFiles() : pickImageFiles());
-      if (!paths.length) return;
+      if (!stillReading(read) || !paths.length) return;
       let staged = attachmentsRef.current.slice();
       const errors: string[] = [];
       for (const path of paths) {
+        if (!stillReading(read)) return;
         if (staged.length >= MAX_ATTACHMENT_COUNT) {
           errors.push(ATTACHMENT_ERRORS.tooMany);
           break;
@@ -996,12 +1036,11 @@ function ComposerImpl({
           errors.push(describeError(reason));
         }
       }
-      applyAttachmentResult({ attachments: staged, errors: uniqueErrors(errors) });
+      if (stillReading(read)) applyAttachmentResult({ attachments: staged, errors: uniqueErrors(errors) });
     } catch (reason) {
-      onAttachError(describeError(reason));
+      if (stillReading(read)) onAttachError(describeError(reason));
     } finally {
-      setAttachmentBusy(null);
-      setPlusBusy(null);
+      finishRead(read);
     }
   }
 
@@ -1340,7 +1379,7 @@ function ComposerImpl({
       followUpBehavior,
     });
     if (action === 'newline' || action === 'ignore') return;
-    if (attachmentBusy) {
+    if (attachmentBusy || reader.current || media?.blocked) {
       event.preventDefault();
       return;
     }
@@ -1388,7 +1427,7 @@ function ComposerImpl({
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!busy && !locked && canSend && !attachmentBusy) {
+    if (!busy && !locked && canSend && !attachmentBusy && !reader.current && !media?.blocked) {
       onSend();
     }
   }
@@ -1513,6 +1552,7 @@ function ComposerImpl({
       {plusOpen && plusRef.current && (
         <PlusMenu
           anchor={plusRef.current}
+          media={media?.input}
           attaching={plusBusy}
           onSelect={selectPlusAction}
           onClose={(restoreFocus) => closePlus(restoreFocus)}
@@ -1773,9 +1813,24 @@ function ComposerImpl({
             </span>
           </div>
         )}
+        {media && (media.blocked || media.warning) && (
+          <div id={mediaId} className="composer-media-review" role={media.blocked ? 'alert' : 'status'}>
+            <div>
+              {media.blocked && <span className="composer-media-conflict">{media.blocked}</span>}
+              {media.warning && <span className="composer-media-warning">{media.warning}</span>}
+            </div>
+            {!media.command && visibleModels.length > 1 && (
+              <button type="button" className="button button-quiet"
+                disabled={busy || locked || modelBusy || modelPickerOpen} onClick={onOpenModelPicker}>
+                Change model
+              </button>
+            )}
+          </div>
+        )}
         <textarea
           ref={textareaRef}
           className="composer-input"
+          aria-describedby={media?.blocked || media?.warning ? mediaId : undefined}
           rows={1}
           placeholder={placeholder}
           aria-label="Prompt"
@@ -2074,7 +2129,7 @@ function ComposerImpl({
                     type="button"
                     className="button composer-queue composer-steer"
                     onClick={onSteer}
-                    disabled={locked || !hasText}
+                    disabled={locked || !hasText || !!attachmentBusy || !!plusBusy}
                     aria-label="Steer the running turn"
                     title={
                       attachments.length > 0
@@ -2090,7 +2145,7 @@ function ComposerImpl({
                     type="button"
                     className="button composer-queue"
                     onClick={onQueue}
-                    disabled={locked || !hasText || queueFull}
+                    disabled={locked || !hasText || queueFull || !!attachmentBusy || !!plusBusy}
                     aria-label={queueFull ? 'Queue full' : 'Queue follow-up'}
                     title={
                       queueFull
@@ -2123,9 +2178,9 @@ function ComposerImpl({
               <button
                 type="submit"
                 className="button button-primary composer-send"
-                disabled={!canSend || locked || attachmentBusy !== null}
+                disabled={!canSend || locked || attachmentBusy !== null || !!media?.blocked}
                 aria-label="Send prompt"
-                title="Send · Enter"
+                title={media?.blocked ?? 'Send · Enter'}
               >
                 <ArrowUp size={16} strokeWidth={2.2} aria-hidden="true" />
               </button>

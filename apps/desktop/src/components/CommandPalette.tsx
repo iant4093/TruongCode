@@ -11,6 +11,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
+  Activity,
   Archive,
   ArchiveRestore,
   ArrowLeft,
@@ -108,6 +109,9 @@ const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
   'zoom-reset': RotateCcw,
   'cycle-text-rendering': Type,
   'open-artifacts': Library,
+  'inspect-diagnostics': Activity,
+  'save-diagnostics': FileDown,
+  'open-diagnostics': FileUp,
   'cycle-agent': Bot,
   'reverse-cycle-agent': Bot,
   'attach-file': Paperclip,

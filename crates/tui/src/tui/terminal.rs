@@ -81,17 +81,22 @@ pub fn restore_terminal() {
 }
 
 fn leave_screen() -> io::Result<()> {
-    let cooked = disable_raw_mode();
     let mut stdout = io::stdout();
-    execute!(
-        stdout,
-        DisableBracketedPaste,
-        DisableMouseCapture,
-        LeaveAlternateScreen,
-        Show
-    )?;
-    stdout.flush()?;
-    cooked
+    // On native Windows consoles Crossterm restores the mode captured when
+    // mouse reporting was enabled. That mode was raw. Always restore cooked
+    // input last, even if one of the display operations failed.
+    let mouse = set_mouse_capture(&mut stdout, false);
+    let screen = execute!(stdout, DisableBracketedPaste, LeaveAlternateScreen, Show);
+    let cooked = disable_raw_mode();
+    mouse.and(screen).and(cooked)
+}
+
+pub(super) fn set_mouse_capture(writer: &mut impl Write, enabled: bool) -> io::Result<()> {
+    if enabled {
+        execute!(writer, EnableMouseCapture)
+    } else {
+        execute!(writer, DisableMouseCapture)
+    }
 }
 
 /// Install a panic hook that restores the terminal before delegating to the
@@ -210,6 +215,19 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    #[cfg(unix)]
+    #[test]
+    fn mouse_capture_switches_terminal_reporting_without_altering_the_screen() {
+        use crossterm::Command;
+        let mut bytes = Vec::new();
+        set_mouse_capture(&mut bytes, true).unwrap();
+        set_mouse_capture(&mut bytes, false).unwrap();
+        let mut expected = String::new();
+        EnableMouseCapture.write_ansi(&mut expected).unwrap();
+        DisableMouseCapture.write_ansi(&mut expected).unwrap();
+        assert_eq!(bytes, expected.as_bytes());
+    }
 
     #[test]
     fn guard_runs_restore_exactly_once_on_drop() {

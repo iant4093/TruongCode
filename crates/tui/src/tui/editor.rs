@@ -8,7 +8,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use opencode_integrations::config::LoadedConfig;
+use opencode_integrations::config::{provider_key_env_aliases, AuthFile, LoadedConfig};
 use tempfile::TempDir;
 
 const LIMIT: usize = 64 * 1024;
@@ -177,36 +177,55 @@ pub(super) struct PromptEditor {
     command: Command,
     directory: TempDir,
     file: PathBuf,
-    secrets: Vec<String>,
+    secrets: ProtectedValues,
+}
+
+#[derive(Default)]
+pub(super) struct ProtectedValues {
+    credentials: AuthFile,
+    values: Vec<String>,
+}
+
+pub(super) fn protected_values(
+    config: &LoadedConfig,
+    mut secrets: Vec<String>,
+) -> Result<ProtectedValues, &'static str> {
+    let credentials = config
+        .auth_store()
+        .load()
+        .map_err(|_| "Unable to check credentials. Draft kept.")?;
+    for provider in &config.catalog.providers {
+        let names = std::iter::once(provider.api_key_env.as_str())
+            .chain(provider_key_env_aliases(&provider.id).iter().copied());
+        secrets.extend(names.filter_map(|name| std::env::var(name).ok()));
+    }
+    // Editor text and selected lines use LF even for Windows sources.
+    for value in &mut secrets {
+        if value.contains('\r') {
+            *value = value.replace("\r\n", "\n").replace('\r', "\n");
+        }
+    }
+    Ok(ProtectedValues {
+        credentials,
+        values: secrets,
+    })
 }
 
 impl PromptEditor {
     pub(super) fn prepare(
         config: &LoadedConfig,
         workspace: &Path,
-        mut secrets: Vec<String>,
+        secrets: Vec<String>,
         draft: &str,
         slash: bool,
     ) -> Result<Self, &'static str> {
         let command = editor_command(workspace)?;
-        let credentials = config
-            .auth_store()
-            .load()
-            .map_err(|_| "Unable to check credentials. Draft kept.")?;
-        secrets.extend(credentials.providers.into_values().map(|p| p.api_key));
-        secrets.extend(
-            config
-                .catalog
-                .providers
-                .iter()
-                .filter_map(|p| std::env::var(&p.api_key_env).ok()),
-        );
-        Self::stage(command, secrets, draft, slash)
+        Self::stage(command, protected_values(config, secrets)?, draft, slash)
     }
 
     fn stage(
         command: Command,
-        secrets: Vec<String>,
+        secrets: ProtectedValues,
         draft: &str,
         slash: bool,
     ) -> Result<Self, &'static str> {
@@ -262,7 +281,7 @@ impl PromptEditor {
     }
 }
 
-fn validate(text: &str, secrets: &[String]) -> Result<(), &'static str> {
+pub(super) fn validate(text: &str, secrets: &ProtectedValues) -> Result<(), &'static str> {
     if text.len() > LIMIT || text.lines().count() > 1000 {
         return Err(TOO_LARGE);
     }
@@ -272,16 +291,18 @@ fn validate(text: &str, secrets: &[String]) -> Result<(), &'static str> {
     {
         return Err("Editor text contains control characters. Your draft was kept.");
     }
-    if secrets
-        .iter()
-        .any(|value| !value.is_empty() && text.contains(value))
+    if secrets.credentials.contains_saved_key(text)
+        || secrets
+            .values
+            .iter()
+            .any(|value| !value.is_empty() && text.contains(value))
     {
         return Err(SECRET);
     }
     Ok(())
 }
 
-fn read_edit(file: &Path, secrets: &[String]) -> Result<String, &'static str> {
+fn read_edit(file: &Path, secrets: &ProtectedValues) -> Result<String, &'static str> {
     // Many editors save with an atomic rename. Reopen the new regular file,
     // never a symlink, FIFO or Windows reparse point.
     if !file.symlink_metadata().is_ok_and(|meta| meta.is_file())
@@ -423,7 +444,10 @@ mod tests {
     fn editor_readback_limits_utf8_controls_and_secrets_and_preserves_multiline_text() {
         let editor = PromptEditor::stage(
             Command::new("never-started"),
-            vec!["hidden".into()],
+            ProtectedValues {
+                values: vec!["hidden".into()],
+                ..Default::default()
+            },
             "/editor a λ",
             true,
         )
@@ -452,7 +476,10 @@ mod tests {
         assert!(matches!(
             PromptEditor::stage(
                 Command::new("never-started"),
-                vec!["hidden".into()],
+                ProtectedValues {
+                    values: vec!["hidden".into()],
+                    ..Default::default()
+                },
                 "hidden",
                 false
             ),
@@ -469,7 +496,7 @@ mod tests {
         let setup = |script: &str| {
             let mut command = Command::new("/bin/sh");
             command.args(["-c", script, "probe"]);
-            PromptEditor::stage(command, Vec::new(), "original", false).unwrap()
+            PromptEditor::stage(command, ProtectedValues::default(), "original", false).unwrap()
         };
         let editor = setup(r#"printf 'replacement\n' > saved && mv saved "$1""#);
         assert_eq!(

@@ -45,7 +45,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use opencode_core::agent::{AgentRunner, UserAttachment};
+use opencode_core::agent::{validate_model_attachments, AgentRunner, UserAttachment};
 use opencode_core::background_shells::{
     BackgroundCompletionEvent, BackgroundShells, BACKGROUND_RESUME_DEBOUNCE,
 };
@@ -2219,11 +2219,13 @@ impl AppRuntime {
                     tracing::warn!(%error, "failed to persist the subtask child agent");
                 }
             }
-            let child_runner = match turn_runtime.command_subtask_runner(
-                &child_session,
-                &child_role,
-                force_runtime_model,
-            ) {
+            let child_runner = match turn_runtime
+                .command_subtask_runner(&child_session, &child_role, force_runtime_model)
+                .and_then(|runner| {
+                    validate_model_attachments(&runner.config().model, &attachments)
+                        .map_err(|error| error.to_string())?;
+                    Ok(runner)
+                }) {
                 Ok(runner) => Arc::new(runner),
                 Err(error) => {
                     let _ = turn_runtime.repository.delete_session(child_session.id);
@@ -2404,6 +2406,18 @@ impl AppRuntime {
             turn_mode,
             force_runtime_model,
         ));
+
+        // The live runner may use an explicit command override or a fixed
+        // agent model. Return to the caller before adopting any new session
+        // so a stale WebView can keep the complete draft for another model.
+        if let Err(error) = validate_model_attachments(&runner.config().model, &attachments) {
+            if created_new {
+                let _ = turn_runtime.repository.delete_session(session.id);
+            }
+            release_reservation(&self.inner, reserved_id, pending_new).await;
+            retire_runtime(Some(turn_bridge), Some(turn_runtime)).await;
+            return Err(error.to_string());
+        }
 
         // Phase 3: commit the turn atomically and spawn its task.
         let mut state = self.inner.lock().await;
@@ -7730,6 +7744,7 @@ impl AppRuntime {
         };
         Ok(WorkspaceSnapshot {
             workspace_path: runtime.workspace_key.clone(),
+            base_model_id: runtime.model.id.clone(),
             model_id: model.id.clone(),
             mode,
             agent,

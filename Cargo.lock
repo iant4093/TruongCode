@@ -3915,6 +3915,7 @@ dependencies = [
  "lsp-types",
  "opencode-core",
  "reqwest",
+ "ring",
  "rmcp",
  "serde",
  "serde_json",
@@ -3926,6 +3927,7 @@ dependencies = [
  "toml",
  "tracing",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -3938,6 +3940,7 @@ dependencies = [
  "futures",
  "opencode-core",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "tempfile",
@@ -3945,6 +3948,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -4027,6 +4031,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "windows-sys 0.101.0",
+ "zeroize",
  "zip",
 ]
 

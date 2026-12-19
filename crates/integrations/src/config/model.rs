@@ -80,7 +80,7 @@ pub fn merge_model_catalogs(base: &ModelCatalog, overlay: &ModelCatalog) -> Mode
     }
     let mut models = base.models.clone();
     // An overlay may replace a provider without redefining its models.
-    // A proxy need not share the old route's levels or retirement dates.
+    // A proxy need not share the old route's levels, retirement dates or attachment limits.
     // Explicit model overrides below retain their own declared levels.
     for model in &mut models {
         if let (Some(old), Some(new)) = (
@@ -92,6 +92,7 @@ pub fn merge_model_catalogs(base: &ModelCatalog, overlay: &ModelCatalog) -> Mode
             {
                 model.reasoning_efforts = None;
                 model.retired_replacement = None;
+                model.input_media = None;
             }
         }
     }
@@ -131,13 +132,49 @@ fn load_user_catalog(path: &Path) -> Result<Option<ModelCatalog>, ConfigError> {
 /// exists. A malformed overlay is a clean [`ConfigError::Parse`] naming the
 /// user file; absent overlays leave the bundled catalog untouched.
 pub fn catalog_for(paths: &ConfigPaths) -> Result<ModelCatalog, ConfigError> {
-    if let Some(explicit) = paths.model_catalog.as_deref() {
-        return load_model_catalog(Some(explicit));
-    }
-    let bundled = load_model_catalog(None)?;
-    match load_user_catalog(&paths.user_model_catalog())? {
-        Some(overlay) => Ok(merge_model_catalogs(&bundled, &overlay)),
-        None => Ok(bundled),
+    let mut catalog = if let Some(explicit) = paths.model_catalog.as_deref() {
+        load_model_catalog(Some(explicit))?
+    } else {
+        let bundled = load_model_catalog(None)?;
+        match load_user_catalog(&paths.user_model_catalog())? {
+            Some(overlay) => merge_model_catalogs(&bundled, &overlay),
+            None => bundled,
+        }
+    };
+    gateway_pdf_notice(&mut catalog);
+    Ok(catalog)
+}
+
+// An alias on the same public Chat endpoint still has the gateway's
+// potential OCR fees. Do not infer them from a provider or model name.
+fn gateway_pdf_notice(catalog: &mut ModelCatalog) {
+    for provider in &catalog.providers {
+        if provider.kind != opencode_core::ProviderKind::OpenAiCompat {
+            continue;
+        }
+        let Ok(url) = reqwest::Url::parse(&provider.base_url) else {
+            continue;
+        };
+        if url.scheme() != "https"
+            || url.host_str() != Some("openrouter.ai")
+            || url.port().is_some()
+            || !matches!(
+                url.path().trim_end_matches('/'),
+                "/api/v1" | "/api/v1/chat/completions"
+            )
+        {
+            continue;
+        }
+        for model in catalog
+            .models
+            .iter_mut()
+            .filter(|model| model.provider == provider.id)
+        {
+            let media = model.input_media.get_or_insert_with(Default::default);
+            if media.pdf.is_none() {
+                media.pdf = Some(opencode_core::PdfInput::Gateway);
+            }
+        }
     }
 }
 
@@ -162,4 +199,52 @@ pub fn resolve_model<'a>(
                 provider: model.provider.clone(),
             })?;
     Ok(ResolvedModel { model, provider })
+}
+
+#[cfg(test)]
+mod media_tests {
+    use super::*;
+    use opencode_core::{InputMedia, PdfInput, ProviderKind};
+
+    #[test]
+    fn only_direct_chat_aliases_inherit_the_pdf_parser_warning() {
+        for (endpoint, expected) in [
+            ("https://openrouter.ai/api/v1/", true),
+            ("https://openrouter.ai/api/v1/chat/completions", true),
+            ("https://openrouter.ai/api/v1/responses", false),
+            ("https://openrouter.ai.invalid/api/v1", false),
+            ("https://openrouter.ai:8443/api/v1", false),
+            ("http://openrouter.ai/api/v1", false),
+        ] {
+            let provider = ProviderSpec {
+                id: "alias".into(),
+                kind: ProviderKind::OpenAiCompat,
+                base_url: endpoint.into(),
+                api_key_env: "TEST_ONLY".into(),
+            };
+            let mut model: ModelSpec = serde_json::from_value(serde_json::json!({
+                "id":"custom","provider":"alias","context_window":1024,"max_output":128
+            }))
+            .unwrap();
+            let mut catalog = ModelCatalog {
+                providers: vec![provider],
+                models: vec![model.clone()],
+            };
+            gateway_pdf_notice(&mut catalog);
+            assert_eq!(
+                catalog.models[0]
+                    .input_media
+                    .as_ref()
+                    .and_then(|media| media.pdf),
+                expected.then_some(PdfInput::Gateway)
+            );
+            model.input_media = Some(InputMedia {
+                pdf: Some(PdfInput::Unsupported),
+                ..Default::default()
+            });
+            catalog.models[0] = model.clone();
+            gateway_pdf_notice(&mut catalog);
+            assert_eq!(catalog.models[0], model);
+        }
+    }
 }

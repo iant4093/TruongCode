@@ -3,7 +3,7 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
-import type { AgentEvent, ComposerCommand, SessionDto, SettingsOverview, WorkspaceSnapshot } from '../contract';
+import type { AgentEvent, ComposerCommand, ComposerMcpPrompt, SessionDto, SettingsOverview, WorkspaceSnapshot } from '../contract';
 import { draftStorageKey, saveDrafts } from '../lib/drafts';
 import { loadAccessModes, saveAccessModes } from '../lib/accessMode';
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
@@ -16,6 +16,7 @@ const bridge = vi.hoisted(() => ({
   title: vi.fn(),
   cd: vi.fn(),
   commands: [] as ComposerCommand[],
+  prompts: [] as ComposerMcpPrompt[],
   agentEvent: null as null | ((event: { payload: AgentEvent }) => void),
 }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: bridge.invoke }));
@@ -66,6 +67,7 @@ beforeEach(() => {
   bridge.title.mockReset();
   bridge.cd.mockReset();
   bridge.commands = [];
+  bridge.prompts = [];
   bridge.agentEvent = null;
   container = document.createElement('div');
   document.body.appendChild(container);
@@ -111,7 +113,7 @@ async function mount(
         return displayed;
       case 'get_home_overview': return { workspace_path: '/work/demo', sessions: [], projects: [] };
       case 'get_composer_menu': return {
-        files: ['source files/example.rs', 'src/lib.rs'], commands: bridge.commands, skills: [], mcp_prompts: [],
+        files: ['source files/example.rs', 'src/lib.rs'], commands: bridge.commands, skills: [], mcp_prompts: bridge.prompts,
       };
       case 'list_empty_sessions':
       case 'list_projects':
@@ -727,6 +729,239 @@ describe('Selecting source in the active chat', () => {
     expect(container.querySelector('.composer-quote')?.textContent).toContain('src/main.rs:2');
     expect(container.querySelector('.composer-attachment-document')?.textContent).toContain('review.pdf');
     expectNoSubmissions();
+  });
+
+  const recovery = () => container.querySelector('.composer-recovery');
+  const restore = () => container.querySelector<HTMLButtonElement>('.composer-recovery .button')!;
+  const editor = () => container.querySelector<HTMLTextAreaElement>('.composer-input')!;
+  const staged = () => container.querySelector('.composer-attachment-document');
+  const sent = () => bridge.invoke.mock.calls.filter(([name]) => name === 'send_prompt');
+
+  async function quoteSource() {
+    await openCode();
+    act(() => container.querySelector<HTMLButtonElement>('[aria-label="Select line 2"]')!.click());
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'L', code: 'KeyL', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true,
+      }));
+    });
+    expect(container.querySelector('.composer-quote')?.textContent).toContain('let x = 2;');
+  }
+
+  async function beginPdf(name: string) {
+    const input = container.querySelector<HTMLInputElement>('[data-testid=composer-pdf-input]')!;
+    const file = new File(['%PDF-1.7\n%%EOF'], name, { type: 'application/pdf' });
+    Object.defineProperty(input, 'files', { value: [file], configurable: true });
+    const read = vi.spyOn(FileReader.prototype, 'readAsDataURL').mockImplementation(() => {});
+    let reader: FileReader;
+    try {
+      await act(async () => { input.dispatchEvent(new Event('change', { bubbles: true })); });
+      expect(read).toHaveBeenCalledOnce();
+      reader = read.mock.contexts[0] as FileReader;
+    } finally {
+      read.mockRestore();
+    }
+    return () => act(async () => {
+      Object.defineProperty(reader, 'result', { value: 'data:application/pdf;base64,' + btoa('%PDF-1.7\n%%EOF') });
+      reader.dispatchEvent(new Event('load'));
+    });
+  }
+
+  function rejectLater(command = 'send_prompt') {
+    const host = bridge.invoke.getMockImplementation()!;
+    let reject!: (error: Error) => void;
+    const pending = new Promise<never>((_, fail) => { reject = fail; });
+    let first = true;
+    bridge.invoke.mockImplementation(async (name: string, ...args: unknown[]) => {
+      if (name === command && first) {
+        first = false;
+        return pending;
+      }
+      if (name === 'send_prompt') return { session_id: owner.id };
+      if (name === 'begin_new_thread') return { ...snapshot(owner, false), session: null, messages: [] };
+      return host(name, ...args);
+    });
+    return () => act(async () => reject(new Error('no turn is running')));
+  }
+
+  const shortcut = (key: string, code: string) => act(async () => {
+    window.dispatchEvent(new KeyboardEvent('keydown', { key, code, ctrlKey: true, bubbles: true, cancelable: true }));
+  });
+
+  it('restores untouched text, PDF and source quote together and retries the same prompt exactly once', async () => {
+    await mount(false, false, 'build');
+    await quoteSource();
+    await (await beginPdf('private.pdf'))();
+    expect(staged()?.textContent).toContain('private.pdf');
+    const reject = rejectLater();
+    await enterDraft();
+    expect(sent()).toHaveLength(1);
+    expect(editor().value).toBe('');
+    expect(staged()).toBeNull();
+    await reject();
+    expect(recovery()).toBeNull();
+    expect(editor().value).toBe('My parent draft');
+    expect(staged()?.textContent).toContain('private.pdf');
+    expect(container.querySelectorAll('.composer-quote')).toHaveLength(1);
+    expect(JSON.stringify(localStorage)).not.toMatch(/private\.pdf|JVBERi|let x = 2/);
+    await enterDraft();
+    expect(sent()).toHaveLength(2);
+    expect(sent()[1]).toEqual(sent()[0]);
+    expect(sent()[1]![1].prompt.match(/let x = 2/g)).toHaveLength(1);
+  });
+
+  it.each([false, true])('keeps rejected context away from newer text (subtask %s)', async (subtask) => {
+    bridge.commands = [{ name: 'inspect', template: 'expanded $ARGUMENTS', hint: null,
+      description: 'Inspect', subtask, builtin: false }];
+    await mount(false, false, 'build');
+    await quoteSource();
+    if (!subtask) await (await beginPdf('first.pdf'))();
+    const original = subtask ? '/inspect secret' : 'original';
+    await typeDraft(original);
+    const reject = rejectLater();
+    await enterDraft();
+    expect(sent()).toHaveLength(1);
+    await typeDraft('replacement');
+    await reject();
+    expect(editor().value).toBe('replacement');
+    expect(staged()).toBeNull();
+    expect(container.querySelector('.composer-quote')).toBeNull();
+    expect(restore().disabled).toBe(true);
+    expect(JSON.stringify(localStorage)).not.toMatch(/first\.pdf|JVBERi|let x = 2|expanded secret/);
+    await typeDraft('');
+    expect(restore().disabled).toBe(false);
+    await act(async () => restore().click());
+    expect(editor().value).toBe(original);
+    expect(Boolean(staged())).toBe(!subtask);
+    expect(container.querySelector('.composer-quote')?.textContent).toContain('let x = 2;');
+    expect(recovery()).toBeNull();
+    expect(sent()).toHaveLength(1);
+  });
+
+  it('does not treat an edited then cleared draft as untouched and supports discarding the old one', async () => {
+    await mount(false, false, 'build');
+    const reject = rejectLater();
+    await enterDraft();
+    await typeDraft('later');
+    await typeDraft('');
+    await reject();
+    expect(editor().value).toBe('');
+    expect(restore().disabled).toBe(false);
+    await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Discard unsent message"]')!.click());
+    expect(recovery()).toBeNull();
+    expect(editor().value).toBe('');
+    expect(sent()).toHaveLength(1);
+  });
+
+  it('protects a pending PDF read from rollback before a staged card even exists', async () => {
+    await mount(false, false, 'build');
+    const reject = rejectLater();
+    await enterDraft();
+    const finish = await beginPdf('new.pdf');
+    await reject();
+    expect(editor().value).toBe('');
+    expect(restore().disabled).toBe(true);
+    await finish();
+    expect(staged()?.textContent).toContain('new.pdf');
+    expect(editor().value).toBe('');
+    expect(restore().disabled).toBe(true);
+    await act(async () => container.querySelector<HTMLButtonElement>('.composer-attachment-remove')!.click());
+    await act(async () => restore().click());
+    expect(editor().value).toBe('My parent draft');
+    expect(staged()).toBeNull();
+    expect(sent()).toHaveLength(1);
+  });
+
+  it('holds a background failure for the original root without copying it to a new draft', async () => {
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
+      openTabs: [{ id: 'owner-tab', sessionId: owner.id }],
+    }));
+    await mount(false, false, 'build');
+    await (await beginPdf('original.pdf'))();
+    const reject = rejectLater();
+    await enterDraft();
+    await shortcut('t', 'KeyT');
+    expect(bridge.invoke).toHaveBeenCalledWith('begin_new_thread');
+    await typeDraft('next draft');
+    await reject();
+    expect(editor().value).toBe('next draft');
+    expect(recovery()).toBeNull();
+    expect(staged()).toBeNull();
+    await shortcut('1', 'Digit1');
+    expect(bridge.invoke).toHaveBeenCalledWith('load_session', { sessionId: owner.id });
+    expect(editor().value).toBe('');
+    expect(restore().disabled).toBe(false);
+    await act(async () => restore().click());
+    expect(editor().value).toBe('My parent draft');
+    expect(staged()?.textContent).toContain('original.pdf');
+    expect(sent()).toHaveLength(1);
+  });
+
+  it('retires a pending read even after switching away and back to its original chat', async () => {
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
+      openTabs: [{ id: 'owner-tab', sessionId: owner.id }],
+    }));
+    await mount(false, false, 'build');
+    rejectLater();
+    const finish = await beginPdf('stale.pdf');
+    await enterDraft();
+    expect(sent()).toHaveLength(0);
+    await shortcut('t', 'KeyT');
+    await shortcut('1', 'Digit1');
+    expect(bridge.invoke).toHaveBeenCalledWith('load_session', { sessionId: owner.id });
+    await finish();
+    expect(staged()).toBeNull();
+    expect(editor().value).toBe('My parent draft');
+  });
+
+  it('pauses a rejected queued prompt in its original chat after switching', async () => {
+    await mount(false, false, 'build');
+    const reject = rejectLater();
+    await enterDraft(true);
+    expect(sent()).toHaveLength(1);
+    await shortcut('t', 'KeyT');
+    await typeDraft('next draft');
+    await reject();
+    expect(editor().value).toBe('next draft');
+    expect(recovery()).toBeNull();
+    expect(queueForSession(loadQueueStore(), owner.id).map((entry) => entry.text)).toEqual(['My parent draft']);
+    expect(queueForSession(loadQueueStore(), null)).toEqual([]);
+    expect(sent()).toHaveLength(1);
+  });
+
+  it.each(['send', 'queue', 'steer'])('rejects stale %s expansion when a PDF read starts', async (delivery) => {
+    bridge.prompts = [{
+      name: 'review', server: 'demo', command: 'demo:review', title: null, hint: null,
+      description: 'Review', arguments: [{ name: 'topic', required: true, description: null }],
+    }];
+    await mount(delivery === 'steer', false, 'build');
+    await typeDraft('/demo:review topic');
+    let finish!: (value: { text: string }) => void;
+    const pending = new Promise<{ text: string }>((resolve) => { finish = resolve; });
+    const host = bridge.invoke.getMockImplementation()!;
+    bridge.invoke.mockImplementation(async (name: string, ...args: unknown[]) =>
+      name === 'invoke_mcp_prompt' ? pending : host(name, ...args));
+    await enterDraft(delivery === 'queue');
+    expect(bridge.invoke.mock.calls.filter(([name]) => name === 'invoke_mcp_prompt')).toHaveLength(1);
+    const finishPdf = await beginPdf('new.pdf');
+    await act(async () => finish({ text: 'expanded prompt' }));
+    await finishPdf();
+    expectNoSubmissions();
+    expect(queueForSession(loadQueueStore(), owner.id)).toEqual([]);
+    expect(editor().value).toBe('/demo:review topic');
+    expect(staged()?.textContent).toContain('new.pdf');
+  });
+
+  it('never queues a replacement draft when a deferred steer fails', async () => {
+    await mount(true, false, 'build');
+    const reject = rejectLater('steer_prompt');
+    await enterDraft();
+    expect(bridge.invoke.mock.calls.filter(([name]) => name === 'steer_prompt')).toHaveLength(1);
+    await typeDraft('do not submit');
+    await reject();
+    expect(editor().value).toBe('do not submit');
+    expect(queueForSession(loadQueueStore(), owner.id)).toEqual([]);
+    expect(sent()).toHaveLength(0);
   });
 
   it('shows passive source in a worker transcript', async () => {

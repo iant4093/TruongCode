@@ -267,6 +267,13 @@ impl Host {
         } else {
             format!("{} · view-only", self.state.model_id)
         };
+        let model = if self.state.auto_approve {
+            format!(
+                "{model} · Auto-approval enabled for this workspace. Explicit denials still apply."
+            )
+        } else {
+            model
+        };
         let totals = &self.state.tokens;
         let usage = if self.state.mini_replay.is_some() {
             "Displayed usage"

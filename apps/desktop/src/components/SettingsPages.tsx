@@ -722,6 +722,14 @@ export function PreferencesPanel({
             </span>
           </Row>
         )}
+        <Row title="Remember panels per chat"
+          description="Restore Files or Review when returning to a chat. Leave off to share the side panel.">
+          <ToggleSwitch
+            label="Remember panels per chat"
+            checked={preferences.rememberChatPanels}
+            onChange={(rememberChatPanels) => onChangePreferences({ rememberChatPanels })}
+          />
+        </Row>
       </div>
 
       <div className="card settings-pref-card" role="group" aria-label="Composer and permission preferences">
@@ -965,6 +973,14 @@ export function TimelinePanel({
             label="Scroll to bottom on send"
             checked={preferences.scrollToBottomOnSubmit}
             onChange={(scrollToBottomOnSubmit) => onChangePreferences({ scrollToBottomOnSubmit })}
+          />
+        </Row>
+        <Row title="Find previews"
+          description="Hover or click the match count in Find to preview nearby results. Use ↑ and ↓ to browse, then Enter to jump.">
+          <ToggleSwitch
+            label="Find previews"
+            checked={preferences.findPreviews}
+            onChange={(findPreviews) => onChangePreferences({ findPreviews })}
           />
         </Row>
       </div>
@@ -2315,6 +2331,7 @@ export function AboutPanel({
   busy,
   locked,
   onCheckUpdates,
+  onInspectDiagnostics,
   onRequestInstall,
   onCancelInstall,
   onConfirmInstall,
@@ -2324,6 +2341,7 @@ export function AboutPanel({
   busy: boolean;
   locked: boolean;
   onCheckUpdates: () => void;
+  onInspectDiagnostics: (anchor: HTMLElement) => void;
   onRequestInstall: () => void;
   onCancelInstall: () => void;
   onConfirmInstall: () => void;
@@ -2389,6 +2407,16 @@ export function AboutPanel({
           Update installing — locked until relaunch.
         </p>
       )}
+      <SectionTitle>Diagnostics</SectionTitle>
+      <div className="card">
+        <Row title="Local capture"
+          description="Inspect, copy or save a snapshot of runtime counts and capabilities. Open a saved capture here to review it offline.">
+          <button type="button" className="button" disabled={locked}
+            onClick={(event) => onInspectDiagnostics(event.currentTarget)}>
+            Inspect diagnostics
+          </button>
+        </Row>
+      </div>
     </section>
   );
 }

@@ -65,6 +65,8 @@ use crate::tui::state::{
 use crate::tui::terminal::TuiTerminal;
 use crate::tui::{redo_last_snapshot, undo_last_snapshot, TuiError, TuiOptions, UndoError};
 
+#[path = "excerpt_host.rs"]
+mod excerpt_host;
 #[path = "fast.rs"]
 mod fast;
 #[path = "local_commands.rs"]
@@ -118,6 +120,10 @@ struct SubtaskOutcome {
 
 /// Results sent back from background turn / compaction tasks.
 enum Background {
+    Excerpt {
+        id: Uuid,
+        update: Result<excerpt_host::Update, &'static str>,
+    },
     Media {
         session: Uuid,
         selection: Uuid,
@@ -159,6 +165,7 @@ pub(crate) struct Host {
     bg_tx: mpsc::UnboundedSender<Background>,
     bg_rx: mpsc::UnboundedReceiver<Background>,
     active_preview: Option<Uuid>,
+    active_excerpt: Option<excerpt_host::Active>,
     job_seq: u64,
     active_job: Option<u64>,
     /// T98: session's persisted primary agent (`None` = Build).
@@ -412,6 +419,8 @@ impl Host {
                 MAX_WORKSPACE_FILES,
             ));
         state.mini_replay = options.mini_replay;
+        state.auto_approve = runtime.permission_engine.mode()
+            == opencode_core::permission::engine::PermissionMode::AutoApprove;
         state.view = super::display::TranscriptDisplay::load(&runtime.loaded.paths.data_dir);
         state.load_favorites(&runtime.loaded.paths.data_dir);
         state.begin_session(&session, &messages);
@@ -470,6 +479,7 @@ impl Host {
             bg_tx,
             bg_rx,
             active_preview: None,
+            active_excerpt: None,
             job_seq: 0,
             active_job: None,
             active_agent: agent,
@@ -574,6 +584,7 @@ impl Host {
     /// and return the exit code derived from the last turn.
     pub(crate) async fn run(mut self, mut terminal: TuiTerminal) -> Result<i32, TuiError> {
         let result = self.event_loop(&mut terminal).await;
+        self.active_excerpt = None;
         // T101: resolve any still-waiting `question` tool as cancelled before
         // shutting the runtime down.
         self.questions.cancel_all();
@@ -592,8 +603,23 @@ impl Host {
         let mut ticker = tokio::time::interval(TICK_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut dirty = true;
+        // enter_terminal enables capture on both Unix and Windows.
+        let mut mouse_capture = true;
         loop {
             if dirty {
+                if mouse_capture != self.state.view.mouse_capture {
+                    if super::terminal::set_mouse_capture(
+                        terminal.backend_mut(),
+                        self.state.view.mouse_capture,
+                    )
+                    .is_ok()
+                    {
+                        mouse_capture = self.state.view.mouse_capture;
+                    } else {
+                        self.state.view.mouse_capture = mouse_capture;
+                        self.state.push_notice(NoticeKind::Warning, "Could not change mouse capture in this terminal. Use PgUp and PgDn to scroll.");
+                    }
+                }
                 terminal
                     .draw(|frame| render::draw_interactive(frame, &mut self.state))
                     .map_err(TuiError::Io)?;
@@ -613,6 +639,9 @@ impl Host {
                                 // the parent shell while they own the input stream.
                                 drop(input);
                                 self.handoff(action, terminal)?;
+                                // The editor and job-control handoffs re-enter
+                                // the screen with Crossterm defaults.
+                                mouse_capture = true;
                                 input = EventStream::new();
                             }
                         }
@@ -660,13 +689,11 @@ impl Host {
                         dirty = true;
                     }
                 }
-                _ = ticker.tick() => {
-                    // Only animate (and redraw) while a spinner is on screen;
-                    // an idle TUI stays quiet instead of repainting 8x/second.
-                    if self.state.busy {
-                        self.state.tick = self.state.tick.wrapping_add(1);
-                        dirty = true;
-                    }
+                _ = ticker.tick(), if self.state.busy => {
+                    // Without animations, refresh elapsed tool time about
+                    // once a second. Real output always triggers a draw.
+                    self.state.tick = self.state.tick.wrapping_add(1);
+                    dirty = self.state.view.animations || self.state.tick.is_multiple_of(8);
                 }
             }
         }
@@ -704,7 +731,7 @@ impl Host {
                 );
             }
             Event::Paste(text) => self.state.handle_paste(&text),
-            Event::Mouse(mouse) => {
+            Event::Mouse(mouse) if self.state.view.mouse_capture => {
                 self.state.handle_mouse(mouse.kind);
                 self.start_preview();
             }
@@ -716,6 +743,26 @@ impl Host {
     }
 
     async fn execute_effect(&mut self, effect: Effect) {
+        if matches!(self.state.overlay, Overlay::Excerpt(_))
+            && !matches!(
+                effect,
+                Effect::Excerpt { .. }
+                    | Effect::Quit
+                    | Effect::AnswerPermission {
+                        decision: PermissionDecision::Allow | PermissionDecision::Deny,
+                        ..
+                    }
+            )
+        {
+            return;
+        }
+        if matches!(
+            self.state.overlay,
+            Overlay::Diagnostics(_) | Overlay::Palette(_)
+        ) && !matches!(effect, Effect::Quit | Effect::CancelTurn)
+        {
+            return;
+        }
         if matches!(self.state.overlay, Overlay::Media(_))
             && !matches!(
                 effect,
@@ -797,6 +844,7 @@ impl Host {
             return;
         }
         match effect {
+            Effect::Excerpt { request, action } => self.excerpt_action(request, action),
             Effect::Tab { session, action } => self.tab_action(session, action).await,
             Effect::Terminal(action) => self.terminal_action = Some(action),
             Effect::Workspace { session, action } => self.workspace_action(session, action).await,
@@ -861,7 +909,10 @@ impl Host {
                     Ok((files, result)) => {
                         self.state.pending_files = files;
                         match result {
-                            Ok(()) => self.state.composer.clear(),
+                            Ok(()) => {
+                                self.state.composer.clear();
+                                self.state.note_staged_files();
+                            }
                             Err(e) => self.state.push_notice(NoticeKind::Error, e.to_string()),
                         }
                     }
@@ -949,6 +1000,29 @@ impl Host {
                 }
             }
             Effect::OpenSessions => self.open_sessions(),
+            Effect::FindSession { session, id } => {
+                if self.session_id != session
+                    || self.state.session_id != Some(session)
+                    || !self.state.tab_idle()
+                    || !self.state.overlay.is_none()
+                    || self.active_job.is_some()
+                    || self.quitting
+                {
+                    return;
+                }
+                self.open_sessions();
+                if let Overlay::Sessions {
+                    sessions,
+                    matches,
+                    query,
+                    ..
+                } = &mut self.state.overlay
+                {
+                    *query = id.to_string();
+                    // Do not open a different session with an ID-like title.
+                    matches.retain(|&index| sessions.get(index).is_some_and(|row| row.id == id));
+                }
+            }
             Effect::LoadSession(id) => self.load_session(id).await,
             Effect::OpenRelative { session, relative } => {
                 self.open_relative(session, relative).await
@@ -984,6 +1058,23 @@ impl Host {
                 request_id,
                 decision,
             } => {
+                // A delayed approval may belong to a previous modal. Never
+                // apply it to an unread or obscured file selection.
+                let decision = match &self.state.overlay {
+                    Overlay::Excerpt(review)
+                        if decision == PermissionDecision::Allow
+                            && (review.grant_visible != Some(request_id)
+                                || !self.state.pending_permission.as_ref().is_some_and(
+                                    |modal| {
+                                        modal.request.id == request_id
+                                            && modal.answered == Some(decision)
+                                    },
+                                )) =>
+                    {
+                        PermissionDecision::Deny
+                    }
+                    _ => decision,
+                };
                 if decision == PermissionDecision::Deny {
                     self.state.followups.pause();
                 }
@@ -1132,8 +1223,7 @@ impl Host {
         match runner.steer(&draft) {
             Ok(_) => {
                 let _ = self.state.composer.take_prompt();
-                self.state.follow_latest = true;
-                self.state.scroll_back = 0;
+                self.state.on_submission();
                 self.state
                     .push_notice(NoticeKind::Info, "Steer accepted for the next step.");
             }
@@ -1213,7 +1303,14 @@ impl Host {
         if self.state.worker_parent.is_some()
             || self.state.busy
             || self.quitting
-            || matches!(self.state.overlay, Overlay::Queue(_) | Overlay::Media(_))
+            || matches!(
+                self.state.overlay,
+                Overlay::Queue(_)
+                    | Overlay::Media(_)
+                    | Overlay::Diagnostics(_)
+                    | Overlay::Palette(_)
+                    | Overlay::Excerpt(_)
+            )
         {
             return;
         }
@@ -1649,6 +1746,7 @@ impl Host {
         }
         match undo_last_snapshot(&self.runtime, self.session_id).await {
             Ok(outcome) => {
+                self.state.reset_diagnostics();
                 let list = if outcome.files.is_empty() {
                     "(no files recorded)".to_owned()
                 } else {
@@ -1682,6 +1780,7 @@ impl Host {
         }
         match redo_last_snapshot(&self.runtime, self.session_id).await {
             Ok(outcome) => {
+                self.state.reset_diagnostics();
                 let list = if outcome.files.is_empty() {
                     "(no files recorded)".to_owned()
                 } else {
@@ -1781,6 +1880,7 @@ impl Host {
         let old_runtime = std::mem::replace(&mut self.runtime, new_runtime);
         self.options = options;
         self.events = new_events;
+        self.state.reset_diagnostics();
         self.state.catalog_models = self
             .runtime
             .loaded
@@ -1825,6 +1925,7 @@ impl Host {
     /// Cancel whichever turn/subtask is active and drop the per-turn runner
     /// handles (used before creating or switching sessions).
     fn cancel_active_work(&mut self) {
+        self.active_excerpt = None;
         if self.state.busy {
             if let Some(runner) = &self.turn_runner {
                 runner.cancel();
@@ -1939,6 +2040,7 @@ impl Host {
                 "Switched to the default Build agent — applies to your next turn",
             ),
         }
+        self.state.note_staged_files();
     }
 
     // -----------------------------------------------------------------------
@@ -2091,9 +2193,7 @@ impl Host {
         self.state.last_error = None;
         self.state.last_stop = None;
         self.state.turn_finished_seen = false;
-        self.state.follow_latest = true;
-        self.state.scroll_back = 0;
-        self.state.selected_tool = None;
+        self.state.on_submission();
         self.state.overlay = Overlay::None;
         self.state.stream_assistant = None;
         self.state.stream_reasoning = None;
@@ -2365,6 +2465,8 @@ impl Host {
                     }
                     return;
                 }
+                self.active_excerpt = None;
+                self.state.exit_excerpt();
                 self.state.present_question(pending);
             }
             QuestionEvent::Resolved(resolved) => self.state.resolve_question(&resolved),
@@ -2404,6 +2506,8 @@ impl Host {
                     }
                     return;
                 }
+                self.active_excerpt = None;
+                self.state.exit_excerpt();
                 self.state.present_secret_request(pending);
             }
             SecretRequestEvent::Resolved(resolved) => {
@@ -2428,6 +2532,7 @@ impl Host {
 
     async fn handle_background(&mut self, message: Background) {
         match message {
+            Background::Excerpt { id, update } => self.excerpt_update(id, update),
             Background::Media {
                 session,
                 selection,
@@ -2697,9 +2802,13 @@ pub(crate) fn report_mcp_outcomes(runtime: &Runtime) {
 
 #[cfg(test)]
 mod tests {
+    mod diagnostics;
+    mod display;
+    mod excerpt;
     mod fast_mode;
     mod favorites;
     mod media;
+    mod palette;
     mod queue;
     mod tabs;
 
@@ -3056,6 +3165,68 @@ mod tests {
             "default_model = \"test-cheap\"\n[agents.build]\nmodel = \"test-cheap\"\n[worktree]\nstartup = \"echo never > startup-ran\"\n[mcp.servers.untrusted]\ncommand = \"project-command-must-not-run\"\n").unwrap();
         std::fs::write(path.join("AGENTS.md"), "Second project rules").unwrap();
         crate::runtime::canonicalize_workspace(&path).unwrap()
+    }
+
+    #[tokio::test]
+    async fn explicit_auto_keeps_denials_and_is_cleared_by_a_workspace_switch() {
+        use opencode_core::permission::engine::PermissionMode;
+        use opencode_core::permission::{PermissionAction, PermissionDecision, PermissionRequest};
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let target = second_workspace(&fixture);
+        fixture.write_global_config("[permissions]\nedit = \"deny\"\nshell = \"ask\"\n");
+        let mut options = fixture.options();
+        options.auto_approve = true;
+        let runtime = Runtime::build(options.runtime_options()).await.unwrap();
+        let mut host = Host::new(runtime, options).unwrap();
+        assert!(host.state.auto_approve);
+        assert!(rendered_screen(&host.state).contains(" AUTO "));
+        assert_eq!(
+            host.runtime.permission_engine.mode(),
+            PermissionMode::AutoApprove
+        );
+        for (action, decision) in [
+            (PermissionAction::Shell, PermissionDecision::Allow),
+            (PermissionAction::Edit, PermissionDecision::Deny),
+        ] {
+            let result = host
+                .runtime
+                .permission_requester
+                .request(PermissionRequest {
+                    id: Uuid::new_v4(),
+                    session_id: host.session_id,
+                    action,
+                    target: "example".into(),
+                    description: None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(result, decision);
+        }
+        submit_draft(&mut host, "/reload").await;
+        assert_eq!(
+            host.runtime.permission_engine.mode(),
+            PermissionMode::AutoApprove
+        );
+        host.switch_model("test-cheap".into(), true).await;
+        assert_eq!(
+            host.runtime.permission_engine.mode(),
+            PermissionMode::AutoApprove
+        );
+        submit_draft(&mut host, "/open ../second project").await;
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.runtime.workspace_root, target);
+        assert!(!host.state.auto_approve);
+        assert!(!host.options.auto_approve);
+        assert_eq!(
+            host.runtime.permission_engine.mode(),
+            PermissionMode::Interactive
+        );
+        assert!(!rendered_screen(&host.state).contains(" AUTO "));
+        assert!(provider.turn_requests().is_empty());
+        assert!(!target.join("startup-ran").exists());
+        host.runtime.shutdown().await;
+        provider.shutdown();
     }
 
     #[tokio::test]
@@ -3603,6 +3774,45 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect()
+    }
+
+    #[tokio::test]
+    async fn incompatible_model_preserves_staged_bytes_history_and_the_editable_prompt() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let path = fixture.paths.model_catalog.as_ref().unwrap();
+        let catalog = std::fs::read_to_string(path).unwrap().replace(
+            "max_output = 16384",
+            "max_output = 16384\ninput_media = { images = [], pdf = \"unsupported\" }",
+        );
+        std::fs::write(path, catalog).unwrap();
+        let mut host = test_host(&fixture).await;
+        fixture.write_workspace_file("notes.pdf", "%PDF-1.7\npayload\n%%EOF");
+        submit_draft(&mut host, "/attach notes.pdf").await;
+        assert!(host.state.has_files());
+        let before = host.state.composer.history().to_owned();
+        submit_draft(&mut host, "keep the prompt").await;
+        assert!(!host.state.busy);
+        assert_eq!(host.state.composer.text(), "keep the prompt");
+        assert_eq!(host.state.composer.history(), before);
+        assert_eq!(host.state.file_labels().next(), Some(("PDF", "notes.pdf")));
+        assert!(provider.turn_requests().is_empty());
+        assert!(host
+            .runtime
+            .repository
+            .load_messages(host.session_id)
+            .unwrap()
+            .is_empty());
+        std::fs::remove_file(fixture.workspace.join("notes.pdf")).unwrap();
+        host.switch_model("test-cheap".into(), true).await;
+        assert_eq!(host.state.composer.text(), "keep the prompt");
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+        assert_eq!(provider.turn_requests().len(), 1);
+        assert_eq!(host.state.composer.history(), ["keep the prompt"]);
+        assert!(!host.state.has_files());
+        host.runtime.shutdown().await;
+        provider.shutdown();
     }
 
     #[tokio::test]
@@ -4752,6 +4962,7 @@ mod tests {
             Background::Compact { .. } => panic!("expected a turn result, got compaction"),
             Background::ShellCompleted { .. } => panic!("expected a turn result, got shell wakeup"),
             Background::Media { .. } => panic!("expected a turn result, got a preview"),
+            Background::Excerpt { .. } => panic!("expected a turn result, got file lines"),
         }
     }
 
@@ -4774,6 +4985,7 @@ mod tests {
             }
             Background::Compact { .. } => panic!("expected a subtask result, got compaction"),
             Background::Media { .. } => panic!("expected a subtask result, got a preview"),
+            Background::Excerpt { .. } => panic!("expected a subtask result, got file lines"),
             Background::ShellCompleted { .. } => {
                 panic!("expected a subtask result, got shell wakeup")
             }

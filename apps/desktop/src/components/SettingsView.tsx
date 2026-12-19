@@ -156,6 +156,7 @@ export function SettingsView({
   addingProject,
   projectError,
   onCheckUpdates,
+  onInspectDiagnostics,
   onRequestInstall,
   onCancelInstall,
   onConfirmInstall,
@@ -283,6 +284,7 @@ export function SettingsView({
   addingProject: boolean;
   projectError: string | null;
   onCheckUpdates: () => void;
+  onInspectDiagnostics: (anchor: HTMLElement) => void;
   onRequestInstall: () => void;
   onCancelInstall: () => void;
   onConfirmInstall: () => void;
@@ -642,6 +644,7 @@ export function SettingsView({
               busy={board.busy}
               locked={inFlight}
               onCheckUpdates={onCheckUpdates}
+              onInspectDiagnostics={onInspectDiagnostics}
               onRequestInstall={onRequestInstall}
               onCancelInstall={onCancelInstall}
               onConfirmInstall={onConfirmInstall}

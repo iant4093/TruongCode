@@ -70,6 +70,7 @@ fn model_spec(id: &str) -> ModelSpec {
         supports_thinking: false,
         reasoning_efforts: None,
         retired_replacement: None,
+        input_media: None,
         supports_caching: false,
         input_cost_per_mtok: 1.0,
         output_cost_per_mtok: 2.0,

@@ -112,6 +112,7 @@ use crate::tui::{self, TuiError, TuiOptions};
 pub mod artifact;
 pub(crate) mod attachments;
 pub mod auth;
+mod auth_backup;
 mod context;
 pub mod debug;
 mod display;
@@ -161,6 +162,9 @@ pub struct Cli {
     /// Short alias for --version.
     #[arg(short = 'v', global = true, action = clap::ArgAction::Version, hide = true)]
     pub short_version: Option<bool>,
+    /// Automatically approve Ask rules in this launch workspace. Explicit denials still apply.
+    #[arg(long, aliases = ["yolo", "dangerously-skip-permissions"])]
+    pub auto: bool,
     /// Options for an implicit interactive launch.
     #[command(flatten)]
     pub interactive: InteractiveArgs,
@@ -322,7 +326,7 @@ pub struct RunArgs {
     #[arg(long, value_name = "NAME")]
     pub agent: Option<String>,
     /// Auto-approve `ask` permission requests (explicit `deny` rules still win).
-    #[arg(long, visible_alias = "auto")]
+    #[arg(long, visible_alias = "auto", aliases = ["yolo", "dangerously-skip-permissions"])]
     pub yes: bool,
     /// Select human-readable output (default) or newline-delimited JSON events.
     #[arg(long, value_enum, conflicts_with = "json")]
@@ -593,9 +597,26 @@ pub struct AuthArgs {
     pub command: AuthCommand,
 }
 
-/// `opencode-rs auth <set|list|remove>`.
+/// Manage stored API-key profiles and their encrypted backups.
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum AuthCommand {
+    /// Back up saved profiles to a new encrypted file. Asks for a passphrase in a terminal.
+    Export {
+        /// Catalog provider ID, or use --all to back up every saved provider.
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        provider: Option<String>,
+        /// Include every saved provider. Environment keys and keychain entries are excluded.
+        #[arg(long)]
+        all: bool,
+        /// New backup file. Does not overwrite existing files.
+        #[arg(short, long, value_name = "FILE")]
+        output: PathBuf,
+    },
+    /// Restore encrypted profiles in a terminal. Keeps existing profiles and active selections.
+    Import {
+        /// A file created by auth export.
+        file: PathBuf,
+    },
     /// Connect a catalog provider using a hidden prompt or a key on stdin.
     Login(LoginArgs),
     /// Select a saved local API-key profile. Environment variables still take precedence.
@@ -744,13 +765,15 @@ pub async fn run(cli: Cli) -> i32 {
             }
         };
     }
+    // The root launch option never grants access to a subcommand.
+    let auto = cli.auto && cli.command.is_none();
     let command = cli.command.unwrap_or(Command::Tui(cli.interactive));
     if !matches!(&command, Command::Upgrade(_) | Command::Uninstall(_)) {
         init_logging();
     }
     // A launch can construct a runtime, terminal and agent in one call.
     // Keep their state out of the platform main thread's entry future.
-    match Box::pin(dispatch(command)).await {
+    match Box::pin(dispatch(command, auto)).await {
         Ok(code) => code,
         Err(error) => {
             eprintln!("error: {}", display::prose(&error.to_string()));
@@ -764,9 +787,9 @@ pub async fn run(cli: Cli) -> i32 {
     }
 }
 
-async fn dispatch(command: Command) -> Result<i32, CliError> {
+async fn dispatch(command: Command, auto: bool) -> Result<i32, CliError> {
     match command {
-        Command::Tui(args) => Box::pin(interactive::launch(args)).await,
+        Command::Tui(args) => Box::pin(interactive::launch(args, auto)).await,
         Command::Mini(args) => Box::pin(interactive::launch_mini(args)).await,
         Command::Worktree(operation) => worktree::command(operation).await,
         Command::Run(args) => Box::pin(run_command(args)).await,
@@ -1187,7 +1210,7 @@ async fn run_with_runtime(
         eprintln!("warning: {note}");
     }
 
-    if args.fast {
+    if args.fast || !attachments.is_empty() {
         // Resolve exactly the same agent as select_session before changing
         // the session sidecar, creating a fork or falling back to a model.
         let candidate = match (args.agent.as_deref(), existing.as_ref()) {
@@ -1195,13 +1218,29 @@ async fn run_with_runtime(
             (None, Some(source)) => runtime.repository.get_session_agent(source.id)?,
             _ => None,
         };
-        let effective = runtime.exact_primary_model(candidate.as_deref().unwrap_or("build"))
-            .ok_or_else(|| CliError::Message("Fast mode requires the original agent and its model. Select --agent build or restore the missing configuration.".into()))?;
-        if model_note.is_some() || (args.model.is_some() && effective.id != runtime.model.id) {
-            return Err(CliError::Message("Fast mode requires the selected model. Resolve the model override or fallback first.".into()));
+        let name = candidate.as_deref().unwrap_or("build");
+        if !attachments.is_empty() {
+            let model = runtime.effective_model_for_agent(name);
+            opencode_core::agent::validate_model_attachments(&model, &attachments)
+                .map_err(|error| CliError::Message(error.to_string()))?;
+            if model.input_media.as_ref().and_then(|rules| rules.pdf)
+                == Some(opencode_core::PdfInput::Gateway)
+                && attachments
+                    .iter()
+                    .any(|file| matches!(file, UserAttachment::Document(_)))
+            {
+                eprintln!("warning: the gateway may charge for PDF parsing on each request.");
+            }
         }
-        if !runtime.supports_fast_model(effective) {
-            return Err(CliError::Message("Fast mode is unavailable on this model and provider. Omit --fast to use the default tier.".into()));
+        if args.fast {
+            let effective = runtime.exact_primary_model(name)
+            .ok_or_else(|| CliError::Message("Fast mode requires the original agent and its model. Select --agent build or restore the missing configuration.".into()))?;
+            if model_note.is_some() || (args.model.is_some() && effective.id != runtime.model.id) {
+                return Err(CliError::Message("Fast mode requires the selected model. Resolve the model override or fallback first.".into()));
+            }
+            if !runtime.supports_fast_model(effective) {
+                return Err(CliError::Message("Fast mode is unavailable on this model and provider. Omit --fast to use the default tier.".into()));
+            }
         }
     }
 
@@ -2665,6 +2704,12 @@ async fn login_command(args: LoginArgs) -> Result<i32, CliError> {
 
 async fn auth_command(args: AuthArgs) -> Result<i32, CliError> {
     match args.command {
+        AuthCommand::Export {
+            provider,
+            all,
+            output,
+        } => auth_backup::export(provider.as_deref(), all, &output),
+        AuthCommand::Import { file } => auth_backup::import(&file),
         AuthCommand::Login(args) => login_command(args).await,
         AuthCommand::Switch { provider, profile } => {
             auth::switch_command(&select_provider(provider, true)?, profile)
@@ -2773,7 +2818,7 @@ pub(crate) fn read_secret_line() -> io::Result<String> {
                     if character == 'c' || character == 'd' {
                         return Err(io::Error::new(
                             io::ErrorKind::Interrupted,
-                            "API key input cancelled",
+                            "Secret entry cancelled",
                         ));
                     }
                 } else {
@@ -2792,7 +2837,7 @@ pub(crate) fn read_secret_line() -> io::Result<String> {
             }) => {
                 return Err(io::Error::new(
                     io::ErrorKind::Interrupted,
-                    "API key input cancelled",
+                    "Secret entry cancelled",
                 ));
             }
             _ => {}

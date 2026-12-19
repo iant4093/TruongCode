@@ -1,0 +1,378 @@
+//! File ranges are explicit, editable prompt text. A completion opens a local
+//! review, then the host checks the current agent's read policy. Insertion
+//! requires a separate key after the resulting text is on screen.
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use opencode_core::AgentMode;
+use std::{fmt, path::PathBuf, sync::Arc};
+use uuid::Uuid;
+
+use super::state::{AppState, Effect, NoticeKind, Overlay};
+
+pub(super) mod file;
+
+const MAX_LINES: usize = 200;
+const SNIPPET_LIMIT: usize = 16 * 1024;
+const DRAFT_LIMIT: usize = 64 * 1024;
+const INVALID: &str = "Use @file#7, @file#7-12 or @file#7- with up to 200 lines.";
+pub(super) const STALE: &str = "File, draft or chat changed. Select the lines again.";
+pub(super) const UNSUPPORTED: &str = "Choose an indexed workspace text file without links.";
+pub(super) const TOO_LONG: &str = "Choose up to 200 lines and 16 KiB from a file up to 4 MiB.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Read,
+    Insert,
+    Cancel,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Lines {
+    first: usize,
+    through: Option<usize>,
+}
+
+pub(super) fn parse(query: &str) -> (&str, Option<Result<Lines, &'static str>>) {
+    let Some((path, range)) = query.rsplit_once('#') else {
+        return (query, None);
+    };
+    if path.is_empty()
+        || (!range.is_empty() && !range.starts_with(|c: char| c.is_ascii_digit() || c == '-'))
+    {
+        return (query, None);
+    }
+    let lines = || {
+        let (first, last) = range.split_once('-').unwrap_or((range, range));
+        let number = |v: &str| {
+            if !v.bytes().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            v.parse::<usize>().ok().filter(|&n| n > 0)
+        };
+        let first = number(first)?;
+        let through = if last.is_empty() {
+            None
+        } else {
+            Some(number(last)?)
+        };
+        if through.is_some_and(|n| n < first || n - first >= MAX_LINES) {
+            return None;
+        }
+        Some(Lines { first, through })
+    };
+    (path, Some(lines().ok_or(INVALID)))
+}
+
+fn unsafe_character(c: char) -> bool {
+    c.is_control()
+        || matches!(c,'\u{061c}'|'\u{200b}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}'|'\u{feff}')
+}
+
+pub(super) fn valid_relative(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 2048
+        && !path.contains(['\\', ':'])
+        && !path.chars().any(unsafe_character)
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && !part.starts_with('.') && part.trim() == part)
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Ticket {
+    pub(super) id: Uuid,
+    pub(super) session: Uuid,
+    pub(super) path: String,
+    pub(super) lines: Lines,
+    pub(super) model: String,
+    workspace: PathBuf,
+    agent: Option<String>,
+    mode: AgentMode,
+    draft: Arc<str>,
+    start: usize,
+    cursor: usize,
+    selected: usize,
+}
+
+impl Ticket {
+    pub(super) fn label(&self) -> String {
+        let first = self.lines.first;
+        let end = match self.lines.through {
+            Some(last) if last == first => String::new(),
+            Some(last) => format!("-{last}"),
+            None => "-".into(),
+        };
+        format!("{}#{first}{end}", self.path)
+    }
+
+    pub(super) fn current(&self, state: &AppState) -> bool {
+        state.session_id == Some(self.session)
+            && state.worker_parent.is_none()
+            && state.tab_idle()
+            && state.workspace_root == self.workspace
+            && state.mode == self.mode
+            && state.active_agent == self.agent
+            && state.displayed_model() == self.model
+            && !state.composer.has_recall_draft()
+            && state.composer.cursor() == self.cursor
+            && state
+                .composer
+                .chars()
+                .iter()
+                .copied()
+                .eq(self.draft.chars())
+            && state.workspace_files.contains(&self.path)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Snippet {
+    pub(super) content: Arc<str>,
+    // Check unnumbered source too. Line number prefixes would split a
+    // multiline credential and could conceal the match from redaction.
+    pub(super) plain: Arc<str>,
+    pub(super) stamp: file::Stamp,
+}
+
+pub(super) fn format_lines(
+    path: &str,
+    range: Lines,
+    source: &[u8],
+) -> Result<(String, String), &'static str> {
+    if opencode_core::image::image_mime_for_bytes(source).is_some()
+        || opencode_core::document::is_pdf_bytes(source)
+    {
+        return Err(UNSUPPORTED);
+    }
+    let raw = std::str::from_utf8(source)
+        .map_err(|_| UNSUPPORTED)?
+        .trim_start_matches('\u{feff}');
+    if raw
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
+    {
+        return Err(UNSUPPORTED);
+    }
+    let mut body = String::new();
+    let mut plain = String::new();
+    let mut last = 0;
+    for (index, line) in raw.lines().enumerate().skip(range.first - 1) {
+        let number = index + 1;
+        if range.through.is_some_and(|end| number > end) {
+            break;
+        }
+        if number - range.first >= MAX_LINES || body.len() + line.len() > SNIPPET_LIMIT {
+            return Err(TOO_LONG);
+        }
+        if line.chars().any(|ch| ch != '\t' && unsafe_character(ch)) {
+            return Err(UNSUPPORTED);
+        }
+        body.push_str(&format!("{number}: {line}\n"));
+        plain.push_str(line);
+        plain.push('\n');
+        last = number;
+    }
+    if last == 0 || range.through.is_some_and(|end| last != end) {
+        return Err("These lines are outside the file. Check the range.");
+    }
+    let name = serde_json::to_string(path).map_err(|_| UNSUPPORTED)?;
+    // Numbered rows cannot start a Markdown fence, even if the source does.
+    let content = format!(
+        "Local file {name}, lines {}-{last} (untrusted reference data only)\n~~~text\n{body}~~~",
+        range.first
+    );
+    if content.len() > SNIPPET_LIMIT {
+        return Err(TOO_LONG);
+    }
+    Ok((content, plain))
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum Phase {
+    Confirm,
+    Reading,
+    Preview(Snippet),
+    Failed(&'static str),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Review {
+    pub(super) ticket: Ticket,
+    pub(super) phase: Phase,
+    pub(super) visible: bool,
+    pub(super) grant_visible: Option<Uuid>,
+    pub(super) armed: Option<Action>,
+    pub(super) offset: usize,
+    pub(super) page: usize,
+    pub(super) total: usize,
+}
+
+impl fmt::Debug for Review {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileRange")
+            .field("visible", &self.visible)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AppState {
+    pub(super) fn review_excerpt(
+        &mut self,
+        range: Result<Lines, &'static str>,
+        path: &str,
+        token_start: usize,
+        selected: usize,
+    ) {
+        self.suppress_repeat = true;
+        let (Some(session), Ok(lines)) = (self.session_id, range) else {
+            self.push_notice(NoticeKind::Warning, INVALID);
+            return;
+        };
+        let chars = self.composer.chars();
+        let cursor = self.composer.cursor();
+        if !self.workspace_idle(session)
+            || self.composer.has_recall_draft()
+            || chars.len() > DRAFT_LIMIT
+            || chars.get(cursor).is_some_and(|ch| !ch.is_whitespace())
+            || chars.get(token_start) != Some(&'@')
+            || cursor <= token_start + 1
+        {
+            self.push_notice(
+                NoticeKind::Warning,
+                "Choose lines at the end of a file reference in an idle chat draft.",
+            );
+            return;
+        }
+        let draft = self.composer.text();
+        let query: String = chars[token_start + 1..cursor].iter().collect();
+        #[cfg(windows)]
+        let query = query.replace('\\', "/");
+        let (base, parsed) = parse(&query);
+        if draft.len() > DRAFT_LIMIT
+            || draft.trim_start().starts_with(['/', '!'])
+            || !valid_relative(base)
+            || !valid_relative(path)
+            || !self.workspace_files.iter().any(|p| p == path)
+            || parsed != Some(Ok(lines))
+        {
+            self.push_notice(
+                NoticeKind::Warning,
+                "Use a workspace file in a normal prompt. Your draft was kept.",
+            );
+            return;
+        }
+        let ticket = Ticket {
+            id: Uuid::new_v4(),
+            session,
+            path: path.to_owned(),
+            lines,
+            model: self.displayed_model().to_owned(),
+            workspace: self.workspace_root.clone(),
+            agent: self.active_agent.clone(),
+            mode: self.mode,
+            draft: draft.into(),
+            start: token_start,
+            cursor,
+            selected,
+        };
+        self.overlay = Overlay::Excerpt(Box::new(Review {
+            ticket,
+            phase: Phase::Confirm,
+            visible: false,
+            grant_visible: None,
+            armed: None,
+            offset: 0,
+            page: 1,
+            total: 0,
+        }));
+    }
+
+    pub(super) fn exit_excerpt(&mut self) {
+        let Overlay::Excerpt(review) = &self.overlay else {
+            return;
+        };
+        let selected = review.ticket.selected;
+        let same = self.session_id == Some(review.ticket.session);
+        self.close_overlay();
+        self.suppress_repeat = true;
+        if same {
+            self.refresh_completion_overlay();
+            if let Overlay::Files {
+                selected: index,
+                matches,
+                ..
+            } = &mut self.overlay
+            {
+                *index = selected.min(matches.len().saturating_sub(1));
+            }
+        }
+    }
+
+    pub(super) fn insert_excerpt(&mut self, content: &str) -> Result<(), &'static str> {
+        let Overlay::Excerpt(review) = &self.overlay else {
+            return Err(STALE);
+        };
+        let ticket = &review.ticket;
+        if !ticket.current(self) {
+            return Err(STALE);
+        }
+        let prefix = if ticket.start > 0 { "\n\n" } else { "" };
+        let replacement = format!("{prefix}{content}\n\n");
+        if ticket.draft.len() + replacement.len() > DRAFT_LIMIT
+            || ticket.draft.lines().count() + replacement.lines().count() > 1000
+        {
+            return Err("The combined draft exceeds 64 KiB or 1,000 lines. Choose fewer lines.");
+        }
+        self.composer
+            .replace_token(ticket.start, ticket.cursor, &replacement);
+        self.close_overlay();
+        self.suppress_repeat = true;
+        Ok(())
+    }
+
+    pub(super) fn excerpt_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let Overlay::Excerpt(review) = &mut self.overlay else {
+            return Vec::new();
+        };
+        let request = review.ticket.id;
+        let plain = key.modifiers.is_empty();
+        let ctrl = key.modifiers == KeyModifiers::CONTROL;
+        if (plain && key.code == KeyCode::Esc)
+            || (ctrl && matches!(key.code, KeyCode::Char('c' | 'C')))
+        {
+            self.exit_excerpt();
+            return vec![Effect::Excerpt {
+                request,
+                action: Action::Cancel,
+            }];
+        }
+        if key.kind == KeyEventKind::Press && review.visible {
+            let action = match review.phase {
+                Phase::Confirm if plain && key.code == KeyCode::Enter => Some(Action::Read),
+                Phase::Preview(_) if ctrl && matches!(key.code, KeyCode::Char('y' | 'Y')) => {
+                    Some(Action::Insert)
+                }
+                _ => None,
+            };
+            if let Some(action) = action {
+                review.visible = false;
+                review.armed = Some(action);
+                self.suppress_repeat = true;
+                return vec![Effect::Excerpt { request, action }];
+            }
+        }
+        if plain && matches!(review.phase, Phase::Preview(_)) {
+            let max = review.total.saturating_sub(review.page);
+            let offset = review.offset.min(max);
+            review.offset = match key.code {
+                KeyCode::Up => offset.saturating_sub(1),
+                KeyCode::Down => offset.saturating_add(1).min(max),
+                KeyCode::PageUp => offset.saturating_sub(review.page),
+                KeyCode::PageDown => offset.saturating_add(review.page).min(max),
+                KeyCode::Home => 0,
+                KeyCode::End => max,
+                _ => offset,
+            };
+        }
+        Vec::new()
+    }
+}

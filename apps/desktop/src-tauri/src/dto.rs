@@ -941,6 +941,9 @@ pub fn reasoning_variants(model: &ModelSpec) -> Vec<ReasoningVariantDto> {
 /// One entry of the loaded model catalog.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelDto {
+    /// Verified input capabilities at this model's configured endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_media: Option<opencode_core::InputMedia>,
     /// True only when the registered native provider can opt in to Fast.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub supports_fast: bool,
@@ -967,6 +970,7 @@ pub struct ModelDto {
 impl From<&ModelSpec> for ModelDto {
     fn from(model: &ModelSpec) -> Self {
         Self {
+            input_media: model.input_media.clone(),
             supports_fast: false,
             id: model.id.clone(),
             provider: model.provider.clone(),
@@ -1001,7 +1005,10 @@ pub struct FastTarget {
 pub struct WorkspaceSnapshot {
     /// Normalized (`/`) canonical workspace path (also the session workspace key).
     pub workspace_path: String,
-    /// Currently selected model id.
+    /// Chat model selected for Build, before a custom agent override.
+    #[serde(default)]
+    pub base_model_id: String,
+    /// Effective model of the selected primary agent.
     pub model_id: String,
     /// Effective mode for the active session or the next created session.
     pub mode: AgentMode,
@@ -1393,6 +1400,7 @@ mod tests {
             supports_thinking: true,
             reasoning_efforts: None,
             retired_replacement: None,
+            input_media: None,
             supports_caching: true,
             input_cost_per_mtok: 0.5,
             output_cost_per_mtok: 1.0,
@@ -1455,11 +1463,13 @@ mod tests {
             supports_thinking: true,
             reasoning_efforts: None,
             retired_replacement: None,
+            input_media: None,
             supports_caching: true,
             input_cost_per_mtok: 3.0,
             output_cost_per_mtok: 15.0,
         });
         let snapshot = WorkspaceSnapshot {
+            base_model_id: "claude-sonnet-4-5".to_owned(),
             workspace_path: "/work/demo".to_owned(),
             model_id: "claude-sonnet-4-5".to_owned(),
             mode: AgentMode::Plan,
@@ -1480,6 +1490,7 @@ mod tests {
         let value = serde_json::to_value(&snapshot).expect("serialize snapshot");
         for key in [
             "workspace_path",
+            "base_model_id",
             "model_id",
             "mode",
             "agent",

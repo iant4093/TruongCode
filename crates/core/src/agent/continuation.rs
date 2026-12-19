@@ -11,6 +11,7 @@ use uuid::Uuid;
 pub fn provider_interruption(reason: &str) -> Result<Option<&'static str>, &'static str> {
     match reason.trim().to_ascii_lowercase().as_str() {
         "length"
+        | "model_length"
         | "max_tokens"
         | "max_output_tokens"
         | "model_context_window_exceeded"

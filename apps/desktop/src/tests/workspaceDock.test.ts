@@ -8,6 +8,8 @@
 // width/tab preferences (read/write/validation).
 import { describe, expect, it } from 'vitest';
 import {
+  CHAT_DOCKS_KEY,
+  CHAT_DOCK_LIMIT,
   CLOSED_WORKSPACE_DOCK,
   DEFAULT_WORKSPACE_DOCK_WIDTH,
   MAX_WORKSPACE_DOCK_WIDTH,
@@ -18,6 +20,8 @@ import {
   WORKSPACE_DOCK_WIDTH_STEP,
   WORKSPACE_DOCK_WIDTH_STEP_LARGE,
   WORKSPACE_DOCK_WIDTH_STORAGE_KEY,
+  adoptDraftDock,
+  chatDockOwner,
   clampWorkspaceDockWidth,
   closeWorkspaceDock,
   closeWorkspaceDockTab,
@@ -31,16 +35,21 @@ import {
   maxWorkspaceDockWidth,
   openWorkspaceDockTab,
   parseWorkspaceDockWidth,
+  readChatDocks,
+  recordChatDock,
+  restoreChatDock,
   readWorkspaceDockTab,
   readWorkspaceDockWidth,
   setWorkspaceDockExpanded,
   stepWorkspaceDockWidth,
   toggleWorkspaceDock,
   toggleWorkspaceDockTab,
+  writeChatDocks,
   writeWorkspaceDockTab,
   writeWorkspaceDockWidth,
   type WorkspaceDockStorage,
   type WorkspaceDockTab,
+  type ChatDock,
 } from '../lib/workspaceDock';
 
 function memoryStorage(initial: Record<string, string> = {}): WorkspaceDockStorage & {
@@ -64,6 +73,80 @@ const brokenStorage: WorkspaceDockStorage = {
     throw new Error('blocked');
   },
 };
+
+describe('Per-chat panel recall', () => {
+  const origin = { workspace: '/work', session: 'a' };
+  const other = { workspace: '/other', session: 'a' };
+  const worker = { workspace: '/work', session: 'child' };
+  const draft = { workspace: '/work', session: null };
+  const files = { open: true, tab: 'files', expanded: false } as const;
+  const review = { open: true, tab: 'review', expanded: true } as const;
+
+  it('requires a matching active chat and never substitutes a worker parent or other project', () => {
+    const board = { activeSessionId: 'child', workspacePath: '/work', activeSession: { id: 'child' } };
+    expect(chatDockOwner(board)).toEqual(worker);
+    expect(chatDockOwner({ ...board, activeSession: null })).toBeNull();
+    expect(chatDockOwner({ ...board, activeSessionId: 'a' })).toBeNull();
+    expect(chatDockOwner({ ...board, activeSessionId: null })).toBeNull();
+    expect(chatDockOwner({ ...board, workspacePath: '' })).toBeNull();
+    expect(chatDockOwner({ ...board, activeSessionId: null, activeSession: null })).toEqual(draft);
+    let memory = recordChatDock([], origin, review);
+    expect(restoreChatDock(memory, worker)).toBe(CLOSED_WORKSPACE_DOCK);
+    expect(restoreChatDock(memory, other)).toBe(CLOSED_WORKSPACE_DOCK);
+    memory = recordChatDock(memory, worker, files);
+    memory = recordChatDock(memory, other, { ...files, open: false });
+    expect(restoreChatDock(memory, worker)).toEqual(files);
+    expect(restoreChatDock(memory, origin)).toEqual({ ...review, expanded: false });
+    expect(restoreChatDock(memory, other)).toEqual({ ...files, open: false });
+  });
+
+  it('closes a remembered safe tab when switching to a browser or a selected tool', () => {
+    for (const tab of ['browser', 'inspector'] as const) {
+      const unsafe = { open: true, tab, expanded: false };
+      expect(recordChatDock([], origin, unsafe)).toEqual([]);
+      const memory = recordChatDock(recordChatDock([], origin, files), origin, unsafe);
+      expect(restoreChatDock(memory, origin)).toEqual({ ...files, open: false });
+      expect(JSON.stringify(memory)).not.toContain(tab);
+    }
+  });
+
+  it('keeps drafts in memory and migrates only the intended project without replacing a prior choice', () => {
+    const store = memoryStorage();
+    const memory = recordChatDock([], draft, files);
+    writeChatDocks(memory, store);
+    expect(readChatDocks(store)).toEqual([]);
+    expect(adoptDraftDock(memory, other.workspace, other.session)).toBe(memory);
+    const adopted = adoptDraftDock(memory, origin.workspace, origin.session);
+    expect(restoreChatDock(adopted, origin)).toEqual(files);
+    expect(restoreChatDock(adopted, draft)).toBe(CLOSED_WORKSPACE_DOCK);
+    const prior = recordChatDock(memory, origin, review);
+    const preserved = adoptDraftDock(prior, origin.workspace, origin.session);
+    expect(restoreChatDock(preserved, origin)).toEqual({ ...review, expanded: false });
+    expect(restoreChatDock(preserved, draft)).toBe(CLOSED_WORKSPACE_DOCK);
+  });
+
+  it('bounds and defensively validates storage, excluding transient and unknown fields', () => {
+    const store = memoryStorage({ [CHAT_DOCKS_KEY]: JSON.stringify([
+      { ...origin, ...files, url: 'secret', path: 'secret', expanded: true },
+      { ...origin, ...review }, { ...worker, ...files, tab: 'browser' },
+      { ...other, ...files, tab: 'inspector' }, { ...other, ...files, tab: 'terminal' },
+      { ...other, ...files, open: 'true' }, { ...draft, ...files }, { ...files, workspace: '', session: 'a' },
+    ]) });
+    const stored = readChatDocks(store);
+    expect(stored).toEqual([{ ...origin, tab: 'files', open: true }]);
+    writeChatDocks(stored, store);
+    expect(store.data.get(CHAT_DOCKS_KEY)).not.toContain('secret');
+    expect(readChatDocks(brokenStorage)).toEqual([]);
+    expect(readChatDocks(memoryStorage({ [CHAT_DOCKS_KEY]: '!' }))).toEqual([]);
+    expect(() => writeChatDocks(stored, brokenStorage)).not.toThrow();
+    let recent: ChatDock[] = [];
+    for (let i = 0; i < CHAT_DOCK_LIMIT + 3; i++) {
+      recent = recordChatDock(recent, { ...origin, session: String(i) }, files);
+    }
+    expect(recent).toHaveLength(CHAT_DOCK_LIMIT);
+    expect(recent.at(-1)?.session).toBe('3');
+  });
+});
 
 describe('Workspace dock — tabs, labels and initial state', () => {
   it('orders the four workbench tools Files · Review · Browser · Inspector', () => {

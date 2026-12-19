@@ -11,6 +11,7 @@
 // and opens the workspace in one call, without a restart.
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
+import { mediaLabel } from '../lib/inputMedia';
 import {
   ArrowLeft,
   ArrowRight,
@@ -251,6 +252,7 @@ function ModelOption({
   onSelect: () => void;
 }) {
   const context = formatContextWindow(model.context_window);
+  const media = mediaLabel(model.input_media);
   return (
     <button
       type="button"
@@ -266,6 +268,7 @@ function ModelOption({
       <span className="onboarding-model-copy">
         <span className="onboarding-model-name">{model.label}</span>
         {model.id !== model.label && <span className="onboarding-model-id mono">{model.id}</span>}
+        {media && <span className="model-media-label" title={media}>{media}</span>}
       </span>
       <span className="onboarding-model-badges">
         {recommended && <span className="badge provider-badge">Recommended</span>}

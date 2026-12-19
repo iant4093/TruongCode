@@ -5247,6 +5247,7 @@ async fn reasoning_minimal_and_default_follow_the_selected_agent_even_on_a_plain
     runtime.set_model("gpt-test").await.unwrap();
     let agent = runtime.set_agent("coach").await.unwrap();
     assert_eq!(agent.model_id, "muse-test");
+    assert_eq!(agent.base_model_id, "gpt-test");
     assert_eq!(
         agent
             .reasoning_variants
@@ -35719,4 +35720,66 @@ async fn native_fast_capability_is_listed_for_supported_model_only_offline() {
     assert!(models[0].get("supports_fast").is_none());
     assert_eq!(models[1]["supports_fast"], true);
     runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn guarded_media_rejection_releases_draft_and_subtask_slots_before_submission() {
+    let provider = MockProvider::start(vec![ScriptedTurn::new(text_turn("accepted"))]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let path = fixture.paths.model_catalog.as_ref().unwrap();
+    let catalog = std::fs::read_to_string(path).unwrap().replace(
+        "max_output = 16384",
+        "max_output = 16384\ninput_media = { images = [], pdf = \"unsupported\" }",
+    );
+    std::fs::write(path, catalog).unwrap();
+    let (runtime, _) = start_runtime(&fixture).await;
+    let repo = opencode_storage::repository::SqliteRepository::open(
+        opencode_tui::runtime::database_path(&fixture.paths),
+    )
+    .unwrap();
+    let boot = runtime.bootstrap().await.unwrap();
+    let choice = boot
+        .models
+        .iter()
+        .find(|entry| entry.id == TEST_MODEL)
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(choice).unwrap()["input_media"],
+        json!({"images":[],"pdf":"unsupported"})
+    );
+    let image = || crate::attachments::AttachmentInput {
+        media_type: "image/png".to_owned(),
+        data: TEST_PNG_BASE64.to_owned(),
+        name: Some("private-name.png".into()),
+    };
+    for command in [
+        None,
+        Some(t91_overrides(Some("build"), Some(TEST_MODEL), true)),
+    ] {
+        let error = runtime
+            .send_prompt_command("draft", vec![image()], command)
+            .await
+            .unwrap_err();
+        assert!(error.contains("cannot accept images"), "{error}");
+        assert!(!error.contains("private-name"));
+        let boot = runtime.bootstrap().await.unwrap();
+        assert!(!boot.busy && boot.session.is_none());
+        assert!(repo.list_sessions().unwrap().is_empty());
+        assert!(provider.requests().is_empty());
+    }
+    runtime
+        .send_prompt_command(
+            "now send",
+            vec![image()],
+            Some(t91_overrides(Some("build"), Some(CHEAP_MODEL), false)),
+        )
+        .await
+        .unwrap();
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    let requests = non_title_requests(&provider);
+    assert_eq!(requests.len(), 1);
+    assert_eq!(request_model(&requests[0]), CHEAP_MODEL);
+    assert_eq!(repo.list_sessions().unwrap().len(), 1);
+    runtime.shutdown().await;
+    provider.shutdown().await;
 }

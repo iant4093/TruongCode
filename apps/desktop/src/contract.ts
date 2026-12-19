@@ -7,6 +7,8 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { getVersion } from '@tauri-apps/api/app';
 import { isTauri } from './lib/tauri';
+import type { ImageMime } from './lib/attachments';
+import { captureJson, checkedCapture, type DiagnosticCapture } from './lib/diagnostics';
 import { normalizeUpdateFeed, normalizeUpdateProgress } from './lib/update';
 
 /** Tauri event name carrying every `AgentEvent` emitted by the runtime event bus. */
@@ -452,7 +454,18 @@ export interface MessageDto {
   created_at: number;
 }
 
+/** Optional limits for this exact route. Missing fields leave legacy catalogs
+ * unrestricted within the normal attachment caps. An empty images list
+ * explicitly forbids images. Limits include the boundary itself. */
+export interface InputMedia {
+  images?: ImageMime[];
+  pdf?: 'native' | 'parsed' | 'gateway' | 'unsupported';
+  max_images?: number;
+  max_encoded_image_bytes?: number;
+}
+
 export interface ModelDto {
+  input_media?: InputMedia;
   supports_fast?: boolean;
   id: string;
   provider: string;
@@ -476,6 +489,8 @@ export interface WorkspaceSnapshot {
   workspace_path: string;
   /** Currently selected model id. */
   model_id: string;
+  /** Model before primary agent overrides, including an unsent chat. */
+  base_model_id?: string;
   /** Effective agent mode for the active/next session. */
   mode: AgentMode;
   /**
@@ -821,6 +836,7 @@ export type KeySource = 'environment' | 'stored' | 'missing';
 
 /** One model offered by a provider in the onboarding model picker. */
 export interface SetupModel {
+  input_media?: InputMedia;
   id: string;
   label: string;
   context_window: number;
@@ -2082,6 +2098,22 @@ export function setAutoResume(enabled: boolean): Promise<SettingsOverview> {
 
 export function setFormatOnEdit(enabled: boolean): Promise<SettingsOverview> {
   return invoke<SettingsOverview>('set_format_on_edit', { enabled });
+}
+
+/** The host owns both pickers. No file path or unvalidated file content
+ * crosses this boundary. The native writer decodes and re-encodes the
+ * fixed schema after checking the serialized size. */
+export async function saveDiagnosticsCapture(capture: DiagnosticCapture): Promise<boolean> {
+  if (!isTauri()) throw new Error('Saving diagnostics requires the desktop app.');
+  const saved = await invoke<unknown>('save_diagnostics_capture', { capture: captureJson(capture) });
+  if (typeof saved !== 'boolean') throw new Error('Could not save diagnostics.');
+  return saved;
+}
+
+export async function openDiagnosticsCapture(): Promise<DiagnosticCapture | null> {
+  if (!isTauri()) throw new Error('Opening diagnostics requires the desktop app.');
+  const capture = await invoke<unknown>('open_diagnostics_capture');
+  return capture === null ? null : checkedCapture(capture);
 }
 
 export interface ArtifactInfo {

@@ -112,3 +112,78 @@ supports_thinking = true
     assert_eq!(declared.reasoning_efforts(), [Minimal, High, XHigh]);
     assert!(parse(r#"reasoning_efforts = ["guess"]"#).is_err());
 }
+
+#[test]
+fn route_media_constraints_are_specific_to_verified_inputs() {
+    use opencode_core::PdfInput;
+    let catalog: ModelCatalog =
+        toml::from_str(include_str!("../../../config/models.toml")).unwrap();
+    let entries: Vec<_> = catalog
+        .models
+        .iter()
+        .filter_map(|model| model.input_media.as_ref())
+        .collect();
+    assert_eq!(entries.len(), 81);
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| entry.images.as_ref().is_some_and(|types| types.is_empty()))
+            .count(),
+        7
+    );
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| entry.pdf == Some(PdfInput::Unsupported))
+            .count(),
+        9
+    );
+    let route = |id: &str| catalog.model(id).unwrap().input_media.as_ref().unwrap();
+    let text = route("deepseek-v4-pro");
+    assert!(!text.permits_image("image/png"));
+    assert_eq!(text.pdf, Some(PdfInput::Unsupported));
+    assert!(route("deepseek-v4-flash").permits_image("image/png"));
+    assert_eq!(route("qwen/qwen3.8-27b").max_images.unwrap().get(), 3);
+    assert!(route("inkling-2-small").permits_image("image/jpeg"));
+    assert!(!route("inkling-2-small").permits_image("image/gif"));
+    let fireworks = route("accounts/fireworks/models/inkling-2-small");
+    assert!(fireworks.permits_image("image/gif"));
+    assert!(!fireworks.permits_image("image/webp"));
+    assert_eq!(fireworks.max_encoded_image_bytes.unwrap().get(), 9_999_999);
+    assert_eq!(route("openrouter/free").pdf, Some(PdfInput::Gateway));
+    assert_eq!(route("claude-fable-5-2").pdf, Some(PdfInput::Native));
+    assert!(catalog.model("big-pickle").unwrap().input_media.is_none());
+}
+
+#[test]
+fn custom_media_rules_round_trip_and_reject_unknown_formats_or_zero_limits() {
+    use opencode_core::{ImageInput, InputMedia, PdfInput};
+    let media = toml::from_str::<InputMedia>(
+        r#"images = ["image/jpeg", "image/png", "image/png"]
+pdf = "parsed"
+max_images = 2"#,
+    )
+    .unwrap();
+    assert_eq!(media.images.as_ref().unwrap().len(), 2);
+    assert_eq!(media.pdf, Some(PdfInput::Parsed));
+    assert!(media.permits_image(ImageInput::Png.mime()));
+    assert!(!media.permits_image(ImageInput::Webp.mime()));
+    let text = toml::to_string(&media).unwrap();
+    assert_eq!(toml::from_str::<InputMedia>(&text).unwrap(), media);
+    assert!(!text.contains("max_encoded_image_bytes"));
+    for malformed in [
+        "max_images = 0",
+        "max_encoded_image_bytes = 0",
+        r#"images = ["image/svg+xml"]"#,
+        r#"pdf = "upload""#,
+        "unverified_flag = 1",
+    ] {
+        assert!(
+            toml::from_str::<InputMedia>(malformed).is_err(),
+            "{malformed}"
+        );
+    }
+    let legacy: InputMedia = toml::from_str("").unwrap();
+    assert!(legacy.permits_image("image/jpeg"));
+    assert_eq!(legacy.pdf, None);
+}

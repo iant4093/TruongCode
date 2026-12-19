@@ -37,6 +37,7 @@ pub mod browser_snapshot;
 pub mod browser_tools;
 pub mod clipboard;
 pub mod commands;
+mod diagnostics_capture;
 pub mod dto;
 pub mod export_file;
 pub mod mcp_auth;
@@ -355,6 +356,8 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             export_session_json,
             export_sanitized_session_json,
             write_session_export,
+            diagnostics_capture::save_diagnostics_capture,
+            diagnostics_capture::open_diagnostics_capture,
             import_session_file,
             set_reasoning_effort,
             fork_session,

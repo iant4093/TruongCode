@@ -992,6 +992,7 @@ impl AgentRunner {
                     locks: locks.clone(),
                     directory: directory.clone(),
                     shell_wait: config.tools.iter().any(|t| t.name() == "bash_wait"),
+                    shell_kill: config.tools.iter().any(|t| t.name() == "bash_kill"),
                     explore,
                     general,
                     custom,
@@ -1327,6 +1328,9 @@ impl AgentRunner {
                 AgentError::Provider(crate::ProviderError::Unsupported { message }),
             ));
         }
+        if let Err(error) = super::validate_model_attachments(&config.model, &attachments) {
+            return Err(self.abort_turn(0, AgentError::Provider(error)));
+        }
         let supports_fast = self.supports_fast_mode();
         if fast && attachments.is_empty() && prompt.is_none_or(|s| s.trim().is_empty()) {
             return Err(self.abort_turn(
@@ -1518,7 +1522,14 @@ impl AgentRunner {
                 && request.messages.iter().any(|message| {
                     message.role == Role::Assistant && message.parts.iter().any(responses_replay)
                 });
-            let visible_media = media.prepare(&mut request, &config.model);
+            let (visible_media, omitted) = media.prepare(&mut request, &config.model);
+            if omitted {
+                self.emit(AgentEvent::Error {
+                    session_id: Some(session_id),
+                    message: "Some history or tool attachments were left out for this model’s input limits. They remain in the saved chat.".into(),
+                    fatal: false,
+                });
+            }
             let header = super::budget::fit_step(
                 &mut request,
                 &config.model,
@@ -1632,6 +1643,17 @@ impl AgentRunner {
             .await;
             // Dropping the stream ends the in-flight provider request.
             drop(stream);
+            // The adapter can emit its document cache entry just before
+            // Done. Cancellation or failure in that gap must not authorize
+            // a later replay. Keep display-only reasoning origin markers.
+            if !matches!(&stop, StreamStop::Done(Finish::Complete)) {
+                accumulator.parts.retain(|part| {
+                    !matches!(
+                        part,
+                        MessagePart::ProviderReplay(row) if row.provider == "openrouter_pdf_chat"
+                    )
+                });
+            }
             let usage = accumulator.usage;
             let cost_usd = if supports_fast {
                 let tier = accumulator.service_tier.unwrap_or(if fast {

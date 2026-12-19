@@ -210,6 +210,7 @@ mod tests {
             supports_thinking,
             reasoning_efforts: None,
             retired_replacement: None,
+            input_media: None,
             supports_caching,
             input_cost_per_mtok: 3.0,
             output_cost_per_mtok: 15.0,

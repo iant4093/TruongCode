@@ -43,6 +43,18 @@ import {
   type CustomProviderDraft,
 } from '../lib/onboarding';
 
+it('discovers only explicitly supported PDF and image models during setup', () => {
+  const provider = anthropic({ models: [
+    { id: 'one', label: 'One', context_window: 1024, reasoning: false,
+      input_media: { images: [], pdf: 'unsupported' } },
+    { id: 'two', label: 'Two', context_window: 1024, reasoning: false,
+      input_media: { images: ['image/png'], pdf: 'gateway' } },
+  ] });
+  expect(filterModels(provider, 'PDF').map((item) => item.id)).toEqual(['two']);
+  expect(filterModels(provider, 'png').map((item) => item.id)).toEqual(['two']);
+  expect(filterModels(provider, 'ocr').map((item) => item.id)).toEqual(['two']);
+});
+
 function anthropic(overrides: Partial<SetupProvider> = {}): SetupProvider {
   return {
     id: 'anthropic',

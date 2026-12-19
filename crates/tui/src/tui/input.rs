@@ -44,7 +44,7 @@
 //! In `/sessions`, all printable keys filter. F2 edits the selected title,
 //! Delete asks for confirmation, and F5 or Ctrl+R reloads saved sessions.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
 
@@ -58,13 +58,14 @@ use crate::tui::queue::QueueAction;
 use crate::tui::sessions::SessionAction;
 use crate::tui::state::{
     AppState, CustomCommandSubmit, Effect, NoticeKind, Overlay, QuestionModal, RelativeSession,
-    TabAction, UserShell, INTERRUPT_WINDOW, MOUSE_SCROLL_LINES,
+    TabAction, UserShell, INTERRUPT_WINDOW,
 };
 
 /// Full keymap shown in the help overlay (key, action).
 pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("!", "Open a local shell in an empty prompt (Build only). Enter runs once, Esc clears and exits."),
     ("Tab", "Toggle BUILD / PLAN mode (or accept a completion)"),
+    ("Ctrl+P / Ctrl+Shift+P / Super+K", "Search commands and settings"),
     ("Shift+Tab / F4", "Next / previous primary agent"),
     ("Ctrl+T", "Cycle reasoning effort, including Default"),
     ("Ctrl+B", "Move running bash commands to the background"),
@@ -121,20 +122,22 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("F2 / Shift+F2", "Next / previous recent model"),
     ("Ctrl+X M or /model", "Find a model · Ctrl+F to favorite it"),
     ("Ctrl+X I or /media", "View attachments · ← / → to browse"),
+    ("Ctrl+X L or /problems", "Filter live diagnostics · Tab by severity"),
     ("Ctrl+X . or Ctrl+F2", "Next favorite model"),
     ("Ctrl+X , or Ctrl+Shift+F2", "Previous favorite model"),
-    ("F3 or /view", "Verbosity, scrollbar, groups, summaries & diffs"),
+    ("F3 or /view", "Display and input settings · also /settings"),
     ("F6", "Hide or show thinking"),
     ("F7", "Hide or restore tool details"),
     ("F9 / Shift+F9 / F10", "Stash / restore / list drafts in memory"),
     ("Ctrl+F", "Find messages in this chat"),
     ("Alt+↑ / ↓", "Previous or next prompt"),
+    ("Super+Alt+[ / ]", "Previous or next prompt in enhanced terminals"),
     ("Alt+PgUp / PgDn", "Previous or next message"),
     ("Ctrl+Home / End", "First message or follow latest"),
     ("?", "Open this help (empty composer)"),
     ("F1", "Open this help from anywhere"),
     ("/", "Slash command palette at the start of the composer"),
-    ("@", "Fuzzy workspace file completion at the current token"),
+    ("@", "Insert path · @file#2-8 previews lines · Ctrl+Y inserts"),
     (
         "Sessions: F2 / Delete",
         "Rename / confirm deletion",
@@ -181,8 +184,8 @@ impl AppState {
     /// Translate one terminal key event into state changes and host effects.
     ///
     /// Release events (sent by some terminals under the Kitty keyboard
-    /// protocol) are ignored. `now` is used only for the idle double-tap quit
-    /// window so tests can advance time deterministically.
+    /// protocol) are ignored. The clock controls both the Ctrl+X shortcut
+    /// timeout and the idle double-tap quit window.
     pub fn handle_key(&mut self, key: KeyEvent, now: Instant) -> Vec<Effect> {
         if key.kind == KeyEventKind::Release {
             return Vec::new();
@@ -195,6 +198,15 @@ impl AppState {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+
+        // A shortcut must never end up in a masked value, a form or a
+        // shell draft, including the Super+K variant on enhanced terminals.
+        if super::palette::shortcut(key) && !matches!(self.overlay, Overlay::Palette(_)) {
+            if key.kind == KeyEventKind::Press {
+                self.open_palette();
+            }
+            return Vec::new();
+        }
 
         // 1. The T101 ask-user question form owns every key while it is open
         // (it is drawn above the permission modal if both are pending).
@@ -297,8 +309,9 @@ impl AppState {
             }
             let leader = !ctrl
                 && !alt
-                && prefix
-                    .is_some_and(|at| now.saturating_duration_since(at) <= Duration::from_secs(1));
+                && prefix.is_some_and(|at| {
+                    now.saturating_duration_since(at) < self.view.leader_window()
+                });
             if let Some(action) = self.tab_shortcut(key, leader) {
                 return self.tab_request(action, false);
             }
@@ -310,6 +323,10 @@ impl AppState {
                 match key.code {
                     KeyCode::Char('f' | 'F') => return self.review_fast(false),
                     KeyCode::Char('i' | 'I') => return self.request_media(false),
+                    KeyCode::Char('l' | 'L') => {
+                        self.open_diagnostics("", false);
+                        return Vec::new();
+                    }
                     KeyCode::Char('m' | 'M') => {
                         self.suppress_repeat = true;
                         self.open_models();
@@ -477,6 +494,14 @@ impl AppState {
                     self.follow_latest();
                 }
                 _ => {}
+            }
+            return Vec::new();
+        }
+        if key.modifiers == (KeyModifiers::SUPER | KeyModifiers::ALT)
+            && matches!(key.code, KeyCode::Char('[' | ']'))
+        {
+            if self.overlay.is_none() {
+                self.adjacent_prompt(key.code == KeyCode::Char(']'));
             }
             return Vec::new();
         }
@@ -678,9 +703,7 @@ impl AppState {
                 CustomCommandSubmit::Run(invocation) => {
                     self.composer.clear();
                     self.overlay = Overlay::None;
-                    self.follow_latest = true;
-                    self.scroll_back = 0;
-                    self.selected_tool = None;
+                    self.on_submission();
                     self.busy = true;
                     self.cancelling = false;
                     self.last_error = None;
@@ -806,6 +829,9 @@ impl AppState {
     // Shared by ordinary Enter and a confirmed Fast turn. Capture history
     // and file markers only after the host has accepted the paid request.
     pub(super) fn take_direct_prompt(&mut self) -> Option<String> {
+        if !self.files_compatible() {
+            return None;
+        }
         let prompt = match self.composer.take_prompt() {
             Some(value) => value,
             None if self.has_files() => {
@@ -815,9 +841,7 @@ impl AppState {
             None => return None,
         };
         self.overlay = Overlay::None;
-        self.follow_latest = true;
-        self.scroll_back = 0;
-        self.selected_tool = None;
+        self.on_submission();
         self.busy = true;
         self.cancelling = false;
         self.last_error = None;
@@ -838,16 +862,35 @@ impl AppState {
     /// Translate a mouse wheel event into transcript scrolling. Other mouse
     /// events (clicks, drags) are intentionally ignored.
     pub fn handle_mouse(&mut self, kind: MouseEventKind) {
-        if self.pending_question.is_some()
+        if !self.view.mouse_capture
+            || self.pending_question.is_some()
             || self.pending_permission.is_some()
             || self.pending_secret.is_some()
         {
+            return;
+        }
+        if matches!(kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
+            self.leader_at = None;
+        }
+        if matches!(self.overlay, Overlay::Diagnostics(_) | Overlay::Excerpt(_)) {
+            let code = match kind {
+                MouseEventKind::ScrollUp => KeyCode::Up,
+                MouseEventKind::ScrollDown => KeyCode::Down,
+                _ => return,
+            };
+            let key = KeyEvent::new(code, KeyModifiers::NONE);
+            if matches!(self.overlay, Overlay::Excerpt(_)) {
+                self.excerpt_key(key);
+            } else {
+                self.handle_diagnostic_key(key);
+            }
             return;
         }
         if matches!(
             self.overlay,
             Overlay::Transcript { .. }
                 | Overlay::Model { .. }
+                | Overlay::Palette(_)
                 | Overlay::Workspaces(_)
                 | Overlay::Tabs { .. }
                 | Overlay::Queue(_)
@@ -860,10 +903,19 @@ impl AppState {
             }
             return;
         }
-        match kind {
-            MouseEventKind::ScrollUp => self.scroll_up(MOUSE_SCROLL_LINES),
-            MouseEventKind::ScrollDown => self.scroll_down(MOUSE_SCROLL_LINES),
-            _ => {}
+        let up = match kind {
+            MouseEventKind::ScrollUp => true,
+            MouseEventKind::ScrollDown => false,
+            _ => return,
+        };
+        let lines = self.wheel.lines(self.view, up, Instant::now());
+        if lines == 0 {
+            return;
+        }
+        if up {
+            self.scroll_up(lines);
+        } else {
+            self.scroll_down(lines);
         }
     }
 
@@ -961,24 +1013,34 @@ impl AppState {
 
     fn handle_permission_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         self.reset_interrupt();
+        let excerpt = matches!(self.overlay, Overlay::Excerpt(_));
+        let hidden = matches!(&self.overlay,Overlay::Excerpt(review)
+            if review.grant_visible != self.pending_permission.as_ref().map(|modal| modal.request.id));
+        let cancel = excerpt
+            && key.modifiers == KeyModifiers::CONTROL
+            && matches!(key.code, KeyCode::Char('c' | 'C'));
         let modifier = key.modifiers.contains(KeyModifiers::CONTROL)
             || key.modifiers.contains(KeyModifiers::ALT);
         let Some(modal) = self.pending_permission.as_mut() else {
             return Vec::new();
         };
-        if modal.answered.is_some() || modifier {
+        if modal.answered.is_some()
+            || (modifier && !cancel)
+            || (excerpt && key.kind != KeyEventKind::Press)
+        {
             return Vec::new();
         }
         let decision = match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') => {
+            KeyCode::Char('y' | 'Y') if !hidden => {
                 Some(opencode_core::permission::PermissionDecision::Allow)
             }
-            KeyCode::Char('a' | 'A') if self.user_shell != UserShell::Running => {
+            KeyCode::Char('a' | 'A') if self.user_shell != UserShell::Running && !excerpt => {
                 Some(opencode_core::permission::PermissionDecision::AllowAlways)
             }
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
                 Some(opencode_core::permission::PermissionDecision::Deny)
             }
+            _ if cancel => Some(opencode_core::permission::PermissionDecision::Deny),
             _ => None,
         };
         let Some(decision) = decision else {
@@ -1118,6 +1180,16 @@ impl AppState {
 
     fn handle_overlay_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         self.reset_interrupt();
+        if matches!(self.overlay, Overlay::Excerpt(_)) {
+            return self.excerpt_key(key);
+        }
+        if matches!(self.overlay, Overlay::Palette(_)) {
+            return self.handle_palette_key(key);
+        }
+        if matches!(self.overlay, Overlay::Diagnostics(_)) {
+            self.handle_diagnostic_key(key);
+            return Vec::new();
+        }
         if matches!(self.overlay, Overlay::Media(_)) {
             return self.handle_media_key(key);
         }
@@ -1139,6 +1211,17 @@ impl AppState {
                     }
                     KeyCode::Up => self.move_overlay_selection(-1),
                     KeyCode::Down => self.move_overlay_selection(1),
+                    KeyCode::Home | KeyCode::End | KeyCode::PageUp | KeyCode::PageDown => {
+                        let last = Setting::ALL.len() - 1;
+                        let page = Setting::ALL.len() / 2;
+                        let selected = match key.code {
+                            KeyCode::Home => 0,
+                            KeyCode::End => last,
+                            KeyCode::PageUp => selected.saturating_sub(page),
+                            _ => selected.saturating_add(page).min(last),
+                        };
+                        self.overlay = Overlay::Transcript { selected };
+                    }
                     KeyCode::Left if key.kind == KeyEventKind::Press => {
                         if let Some(&option) = Setting::ALL.get(*selected) {
                             self.change_view(option, true);
@@ -1796,7 +1879,7 @@ mod tests {
         assert!(state.handle_key(held, now).is_empty());
         assert!(state.handle_key(prefix, now).is_empty());
         assert!(state
-            .handle_key(edit, now + Duration::from_secs(2))
+            .handle_key(edit, now + std::time::Duration::from_secs(2))
             .is_empty());
         assert_eq!(state.composer.text(), "a eλ");
         state.busy = true;
@@ -2203,6 +2286,7 @@ mod tests {
                     supports_thinking: false,
                     reasoning_efforts: None,
                     retired_replacement: None,
+                    input_media: None,
                     supports_caching: false,
                     input_cost_per_mtok: 0.0,
                     output_cost_per_mtok: 0.0,
@@ -2215,6 +2299,7 @@ mod tests {
                     supports_thinking: false,
                     reasoning_efforts: None,
                     retired_replacement: None,
+                    input_media: None,
                     supports_caching: false,
                     input_cost_per_mtok: 0.0,
                     output_cost_per_mtok: 0.0,

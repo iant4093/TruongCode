@@ -1,10 +1,11 @@
-//! Transcript preferences are local presentation state. The on-disk format
-//! intentionally holds only switches and enums, never session or prompt data.
+//! Presentation and input preferences are local. Only switches, enums and
+//! bounded numbers are persisted, never session or prompt data.
 
 use super::state::{AppState, Overlay, ToolStatus, TranscriptEntry};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 const SETTINGS: &str = "tui-view.json";
 const MAX_SETTINGS_BYTES: u64 = 4096;
@@ -37,6 +38,15 @@ enum Summaries {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum TabStrip {
+    #[default]
+    Auto,
+    Always,
+    Hidden,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct TranscriptDisplay {
     verbosity: Verbosity,
@@ -47,6 +57,37 @@ pub(super) struct TranscriptDisplay {
     pub hide_tool_details: bool,
     pub markdown_source: bool,
     pub diff_wrap: DiffWrap,
+    pub keep_position: bool,
+    pub animations: bool,
+    pub prompt_hints: bool,
+    tab_strip: TabStrip,
+    pub mouse_capture: bool,
+    wheel_quarters: u8,
+    acceleration: bool,
+    leader_ms: u16,
+}
+
+impl Default for TranscriptDisplay {
+    fn default() -> Self {
+        Self {
+            verbosity: Verbosity::default(),
+            scrollbar: false,
+            separate_exploration: false,
+            summaries: Summaries::default(),
+            hide_thinking: false,
+            hide_tool_details: false,
+            markdown_source: false,
+            diff_wrap: DiffWrap::default(),
+            keep_position: false,
+            animations: true,
+            prompt_hints: true,
+            tab_strip: TabStrip::default(),
+            mouse_capture: true,
+            wheel_quarters: (super::state::MOUSE_SCROLL_LINES * 4) as u8,
+            acceleration: false,
+            leader_ms: 2_000,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,10 +100,18 @@ pub(super) enum Setting {
     Tools,
     Markdown,
     Diffs,
+    OnSend,
+    Animations,
+    Hints,
+    Tabs,
+    Mouse,
+    Speed,
+    Acceleration,
+    Leader,
 }
 
 impl Setting {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 16] = [
         Self::Verbosity,
         Self::Scrollbar,
         Self::Exploration,
@@ -71,6 +120,14 @@ impl Setting {
         Self::Tools,
         Self::Markdown,
         Self::Diffs,
+        Self::OnSend,
+        Self::Animations,
+        Self::Hints,
+        Self::Tabs,
+        Self::Mouse,
+        Self::Speed,
+        Self::Acceleration,
+        Self::Leader,
     ];
 
     pub fn label(self) -> &'static str {
@@ -83,6 +140,14 @@ impl Setting {
             Self::Tools => "Tool details · F7",
             Self::Markdown => "Markdown",
             Self::Diffs => "Diff wrapping",
+            Self::OnSend => "Scroll on send",
+            Self::Animations => "Animations",
+            Self::Hints => "Shortcut hints",
+            Self::Tabs => "Tab strip",
+            Self::Mouse => "Mouse capture",
+            Self::Speed => "Scroll speed",
+            Self::Acceleration => "Scroll acceleration",
+            Self::Leader => "Ctrl+X timeout",
         }
     }
 
@@ -100,6 +165,14 @@ impl Setting {
             Self::Tools => "Hide tool arguments, diffs and results together.",
             Self::Markdown => "Switch replies between rendered Markdown and source.",
             Self::Diffs => "Wrap at words or columns, or clip lines with an ellipsis.",
+            Self::OnSend => "Keep your place while reading older replies, or jump to the latest. Ctrl+End resumes following.",
+            Self::Animations => "Turn off moving spinners. Progress and elapsed time still update.",
+            Self::Hints => "Hide idle prompt shortcuts. F1 opens help. Prompts for approval and busy controls stay visible.",
+            Self::Tabs => "Auto shows two or more open tabs. Ctrl+X T still works with the strip hidden.",
+            Self::Mouse => "Turn off mouse capture to select text in your terminal. PgUp and PgDn still scroll.",
+            Self::Speed => "Lines per wheel tick, from 0.25 to 10. Fractions accumulate until a full line is reached.",
+            Self::Acceleration => "Quick wheel gestures scroll farther. Pickers still move one item at a time.",
+            Self::Leader => "Wait 250 to 10000 milliseconds for a shortcut after Ctrl+X.",
         }
     }
 }
@@ -118,7 +191,14 @@ impl TranscriptDisplay {
                 .take(MAX_SETTINGS_BYTES + 1)
                 .read_to_end(&mut bytes)
                 .ok()?;
-            serde_json::from_slice(&bytes).ok()
+            if bytes.len() as u64 > MAX_SETTINGS_BYTES {
+                return None;
+            }
+            let view = serde_json::from_slice::<Self>(&bytes).ok()?;
+            ((1..=40).contains(&view.wheel_quarters)
+                && (250..=10_000).contains(&view.leader_ms)
+                && view.leader_ms.is_multiple_of(250))
+            .then_some(view)
         };
         read().unwrap_or_default()
     }
@@ -134,7 +214,8 @@ impl TranscriptDisplay {
         Ok(())
     }
 
-    pub fn value(self, option: Setting) -> &'static str {
+    pub fn value(self, option: Setting) -> String {
+        let toggle = |on: bool| if on { "On" } else { "Off" };
         match option {
             Setting::Verbosity => match self.verbosity {
                 Verbosity::Low => "Low",
@@ -186,7 +267,38 @@ impl TranscriptDisplay {
                 DiffWrap::Column => "Column",
                 DiffWrap::Off => "Off",
             },
+            Setting::OnSend => {
+                if self.keep_position {
+                    "Keep position"
+                } else {
+                    "Jump to latest"
+                }
+            }
+            Setting::Animations => toggle(self.animations),
+            Setting::Hints => toggle(self.prompt_hints),
+            Setting::Tabs => match self.tab_strip {
+                TabStrip::Auto => "Auto",
+                TabStrip::Always => "Always",
+                TabStrip::Hidden => "Hidden",
+            },
+            Setting::Mouse => toggle(self.mouse_capture),
+            Setting::Speed => return format!("{:.2} lines", f32::from(self.wheel_quarters) / 4.0),
+            Setting::Acceleration => toggle(self.acceleration),
+            Setting::Leader => return format!("{} ms", self.leader_ms),
         }
+        .to_owned()
+    }
+
+    pub fn tabs_visible(self, count: usize) -> bool {
+        match self.tab_strip {
+            TabStrip::Auto => count > 1,
+            TabStrip::Always => count > 0,
+            TabStrip::Hidden => false,
+        }
+    }
+
+    pub fn leader_window(self) -> Duration {
+        Duration::from_millis(u64::from(self.leader_ms))
     }
 
     fn change(&mut self, setting: Setting, reverse: bool) {
@@ -218,6 +330,30 @@ impl TranscriptDisplay {
                 [DiffWrap::Word, DiffWrap::Column, DiffWrap::Off],
                 reverse,
             ),
+            Setting::OnSend => self.keep_position = !self.keep_position,
+            Setting::Animations => self.animations = !self.animations,
+            Setting::Hints => self.prompt_hints = !self.prompt_hints,
+            Setting::Tabs => cycle(
+                &mut self.tab_strip,
+                [TabStrip::Auto, TabStrip::Always, TabStrip::Hidden],
+                reverse,
+            ),
+            Setting::Mouse => self.mouse_capture = !self.mouse_capture,
+            Setting::Speed => {
+                self.wheel_quarters = if reverse {
+                    self.wheel_quarters.saturating_sub(1).max(1)
+                } else {
+                    self.wheel_quarters.saturating_add(1).min(40)
+                };
+            }
+            Setting::Acceleration => self.acceleration = !self.acceleration,
+            Setting::Leader => {
+                self.leader_ms = if reverse {
+                    self.leader_ms.saturating_sub(250).max(250)
+                } else {
+                    self.leader_ms.saturating_add(250).min(10_000)
+                };
+            }
         }
     }
 
@@ -235,7 +371,53 @@ impl TranscriptDisplay {
     }
 }
 
+/// Wheel input is transient. Neither acceleration nor partial lines carry
+/// between chats or through the next keyboard interaction.
+#[derive(Debug, Default)]
+pub(super) struct Wheel {
+    at: Option<Instant>,
+    up: bool,
+    burst: usize,
+    remainder: usize,
+}
+
+impl Wheel {
+    pub(super) fn lines(&mut self, view: TranscriptDisplay, up: bool, now: Instant) -> usize {
+        if self.up != up {
+            *self = Self::default();
+            self.up = up;
+        }
+        let recent = self
+            .at
+            .and_then(|at| now.checked_duration_since(at))
+            .is_some_and(|age| age < Duration::from_millis(90));
+        self.burst = if view.acceleration && recent {
+            (self.burst + 1).min(6)
+        } else {
+            0
+        };
+        self.at = Some(now);
+        let quarter_lines =
+            usize::from(view.wheel_quarters) * (1 + self.burst / 2) + self.remainder;
+        self.remainder = quarter_lines % 4;
+        quarter_lines / 4
+    }
+}
+
 impl AppState {
+    /// Respect an existing scroll anchor. Once already at the bottom,
+    /// continue following new replies in either mode.
+    pub(super) fn on_submission(&mut self) {
+        if self.view.keep_position
+            && (!self.follow_latest || (self.selected_tool.is_some() && self.scroll_back != 0))
+        {
+            self.follow_latest = false;
+        } else {
+            self.follow_latest();
+        }
+        self.selected_tool = None;
+    }
+
     pub(super) fn open_view(&mut self) {
         self.reset_interrupt();
         self.overlay = Overlay::Transcript { selected: 0 };
@@ -246,7 +428,19 @@ impl AppState {
             self.folded_summaries.clear();
         }
         self.view.change(option, reverse);
-        self.reanchor_view();
+        if matches!(
+            option,
+            Setting::Verbosity
+                | Setting::Scrollbar
+                | Setting::Exploration
+                | Setting::Summaries
+                | Setting::Thinking
+                | Setting::Tools
+                | Setting::Markdown
+                | Setting::Diffs
+        ) {
+            self.reanchor_view();
+        }
     }
 
     pub(super) fn summary_folded(&self, index: usize) -> bool {
@@ -367,6 +561,9 @@ pub(super) struct Activity {
     pub summary: String,
     pub low: bool,
 }
+
+#[cfg(test)]
+mod preferences;
 
 #[cfg(test)]
 mod tests {

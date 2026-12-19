@@ -89,6 +89,9 @@ pub struct SetupModel {
     /// Kept in the raw catalog for diagnostics and historical lookups.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retired_replacement: Option<String>,
+    /// Known file support at the active endpoint, omitted for custom routes without rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_media: Option<opencode_core::InputMedia>,
     /// Context window size in tokens.
     pub context_window: u32,
     /// Whether this model exposes reasoning variants (badge in the picker).
@@ -488,6 +491,7 @@ where
                 id: model.id.clone(),
                 label: model_label(&model.id),
                 retired_replacement: model.retired_replacement.clone(),
+                input_media: model.input_media.clone(),
                 context_window: model.context_window,
                 reasoning: model.supports_reasoning_effort(),
                 // OpenCode's zero-cost catalog entries are only free inside
@@ -936,6 +940,7 @@ pub fn prepare_custom_provider(
             supports_thinking: false,
             reasoning_efforts: None,
             retired_replacement: None,
+            input_media: None,
             supports_caching: false,
             input_cost_per_mtok: 0.0,
             output_cost_per_mtok: 0.0,

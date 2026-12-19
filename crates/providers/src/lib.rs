@@ -9,6 +9,7 @@
 pub mod anthropic;
 mod fast;
 pub mod openai_compat;
+mod response_error;
 mod timeout;
 
 pub use fast::supports_fast_mode;

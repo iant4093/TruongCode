@@ -199,6 +199,7 @@ impl Host {
                 self.refresh_agent_choices();
                 self.state
                     .push_notice(NoticeKind::Success, format!("Model switched to {model_id}"));
+                self.state.note_staged_files();
             }
             Err(error) => self.state.push_notice(
                 NoticeKind::Error,

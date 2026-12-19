@@ -372,6 +372,7 @@ pub(crate) struct SubagentRuntime {
     pub(super) directory: super::cwd::DirectorySource,
     pub(super) locks: Arc<super::dispatch::MutationLocks>,
     pub(super) shell_wait: bool,
+    pub(super) shell_kill: bool,
     pub(crate) explore: ExploreRuntime,
     pub(crate) general: Option<GeneralRuntime>,
     /// Custom agents sorted by name (deterministic schema order).
@@ -791,6 +792,7 @@ struct SubagentArgs {
     allow_writes: bool,
     #[serde(default)]
     include_shells: bool,
+    ids: Option<Vec<String>>,
     timeout_ms: Option<u64>,
     query: Option<String>,
     limit: Option<usize>,
@@ -857,6 +859,7 @@ impl Tool for SubagentTool {
                     "allow_writes":{"type":"boolean","description":"Required with background=true for general or other write-capable roles in Build. Assign disjoint paths. The normal tool permission checks still apply."},
                     "model":{"type":"string","description":"Only when explicitly requested by the user. Choose a catalog ID from action=models, optionally with #variant. Repeat the same model on resume."},
                     "include_shells":{"type":"boolean","description":"With action=wait and no thread, wait for the first background shell or worker in this session. Requires Build and bash_wait."},
+                    "ids":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"string"},"description":"With action=cancel in Build, stop selected background threads or shell IDs in this session. Use ids instead of thread. Prefix a thread that looks like a shell ID with thread:. Stopping shells requires bash_kill."},
                     "timeout_ms":{"type":"integer","minimum":1,"description":"Bound a wait in milliseconds, up to 120000. Mixed waits default to 30000."},
                     "prompt": {
                         "type": "string",
@@ -911,6 +914,11 @@ impl Tool for SubagentTool {
         }) {
             return Err(ToolError::InvalidArguments(
                 "invalid subagent thread name".into(),
+            ));
+        }
+        if args.ids.is_some() && (args.action != Action::Cancel || args.thread.is_some()) {
+            return Err(ToolError::InvalidArguments(
+                "Use ids only with action=cancel and no thread selector.".into(),
             ));
         }
         if args.action != Action::Models
@@ -1104,6 +1112,12 @@ impl SubagentTool {
         }
         if ctx.cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
+        }
+        if let Some(ids) = args.ids {
+            return self
+                .delegation
+                .cancel_mixed(ctx, &ids, self.runtime.shell_kill)
+                .await;
         }
         if matches!(args.action, Action::List | Action::Models) {
             if args.thread.is_some() {

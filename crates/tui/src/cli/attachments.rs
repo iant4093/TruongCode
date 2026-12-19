@@ -161,6 +161,16 @@ pub(super) fn read_bounded(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
             return Err(io::Error::other("selected file changed while opening"));
         }
     }
+    read_opened(&file, limit)
+}
+
+/// Read from an already verified handle. Callers opening workspace files
+/// must guard the target and apply read permissions before accessing bytes.
+pub(crate) fn read_opened(file: &File, limit: usize) -> io::Result<Vec<u8>> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::other("expected a regular file"));
+    }
     let too_large = || io::Error::other(format!("file too large (up to {limit} bytes available)"));
     if metadata.len() > limit as u64 {
         return Err(too_large());

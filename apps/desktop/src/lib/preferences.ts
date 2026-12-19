@@ -126,6 +126,7 @@ export interface UiPreferences {
   wrapFileLines: boolean;
   foldUserMessages: boolean;
   scrollToBottomOnSubmit: boolean;
+  findPreviews: boolean;
   /** Dark (default), Light, or System (follows prefers-color-scheme live). */
   colorScheme: ColorSchemePref;
   /** Curated dark-scheme palette (T40): default / midnight / graphite / warm. Light uses Daylight. */
@@ -181,6 +182,8 @@ export interface UiPreferences {
   interfaceLayout: InterfaceLayout;
   /** T22 sidebar visibility in Side tabs (toggled with ⇧⌘B; persists). Inbox always keeps its sidebar. */
   sidebarVisible: boolean;
+  /** Opt in to remembering the safe side panel in each workspace chat. */
+  rememberChatPanels: boolean;
   /** T22 open session tabs (id + sessionId; duplicates share a sessionId), max 15. */
   openTabs: OpenTab[];
   /** T22 active tab id (must reference an open tab, else null). */
@@ -213,6 +216,7 @@ export const DEFAULT_PREFERENCES: UiPreferences = {
   wrapFileLines: false,
   foldUserMessages: false,
   scrollToBottomOnSubmit: true,
+  findPreviews: false,
   colorScheme: 'dark',
   themePreset: DEFAULT_THEME_PRESET,
   zoom: 100,
@@ -240,6 +244,7 @@ export const DEFAULT_PREFERENCES: UiPreferences = {
   modelPresets: [],
   interfaceLayout: 'side',
   sidebarVisible: true,
+  rememberChatPanels: false,
   openTabs: [],
   activeTabId: null,
   keymapOverrides: {},
@@ -450,6 +455,7 @@ export function parsePreferences(raw: unknown, isMac = detectMacForPreferences()
     wrapFileLines: boolOr(raw.wrapFileLines, DEFAULT_PREFERENCES.wrapFileLines),
     foldUserMessages: boolOr(raw.foldUserMessages, DEFAULT_PREFERENCES.foldUserMessages),
     scrollToBottomOnSubmit: boolOr(raw.scrollToBottomOnSubmit, DEFAULT_PREFERENCES.scrollToBottomOnSubmit),
+    findPreviews: boolOr(raw.findPreviews, DEFAULT_PREFERENCES.findPreviews),
     colorScheme: schemeOk ? (raw.colorScheme as ColorSchemePref) : DEFAULT_PREFERENCES.colorScheme,
     // T40: unknown/corrupt presets & packs fall back to Default; volume clamps to 0–100.
     themePreset: normalizeThemePreset(raw.themePreset),
@@ -485,6 +491,7 @@ export function parsePreferences(raw: unknown, isMac = detectMacForPreferences()
     modelPresets: normalizePresets(raw.modelPresets),
     interfaceLayout: layoutOk ? (raw.interfaceLayout as InterfaceLayout) : DEFAULT_PREFERENCES.interfaceLayout,
     sidebarVisible: boolOr(raw.sidebarVisible, DEFAULT_PREFERENCES.sidebarVisible),
+    rememberChatPanels: boolOr(raw.rememberChatPanels, DEFAULT_PREFERENCES.rememberChatPanels),
     openTabs,
     activeTabId,
     keymapOverrides: sanitizeKeymapOverrides(raw.keymapOverrides, isMac),

@@ -24,6 +24,8 @@
 //! not preserved when the file is rewritten by [`AuthStore::save_api_key`] or
 //! [`AuthStore::remove_api_key`].
 
+mod backup;
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, OpenOptions};
@@ -117,6 +119,19 @@ pub struct AuthFile {
     /// Provider entries keyed by provider id.
     #[serde(default)]
     pub providers: BTreeMap<String, AuthProvider>,
+}
+
+impl AuthFile {
+    /// Whether a proposed export contains any saved provider key, including
+    /// inactive profiles. Only the decision leaves the store.
+    pub fn contains_saved_key(&self, text: &str) -> bool {
+        self.providers.values().any(|provider| {
+            std::iter::once(&provider.api_key)
+                .chain(provider.inactive_profiles.values())
+                .map(|value| value.trim())
+                .any(|key| !key.is_empty() && text.contains(key))
+        })
+    }
 }
 
 /// Handle to an auth file plus its resolution policy.

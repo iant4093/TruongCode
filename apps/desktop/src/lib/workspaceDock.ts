@@ -45,7 +45,7 @@ export const CLOSED_WORKSPACE_DOCK: WorkspaceDockState = {
 
 // --- width preference -------------------------------------------------------
 
-/** Persisted width preference (px). The only dock value that survives a reload. */
+/** Persisted width preference (px), shared across all workspaces. */
 export const WORKSPACE_DOCK_WIDTH_STORAGE_KEY = 'truongcode.ui.workspaceDockWidth.v1';
 /** Last shown tab, remembered so the dock toggle reopens where the user left off. */
 export const WORKSPACE_DOCK_TAB_STORAGE_KEY = 'truongcode.ui.workspaceDockTab.v1';
@@ -237,6 +237,92 @@ export function initialWorkspaceDockState(
   storage: WorkspaceDockStorage | null = defaultStorage(),
 ): WorkspaceDockState {
   return { open: false, tab: readWorkspaceDockTab(storage), expanded: false };
+}
+
+// Optional per-chat state. Only Files and the session's own Review can be
+// recalled. Explicitly omit browser, inspector, selections and expanded state.
+export const CHAT_DOCKS_KEY = 'truongcode.ui.chatDocks.v1';
+export const CHAT_DOCK_LIMIT = 48;
+type ChatDockOwner = { workspace: string; session: string | null };
+export type ChatDock = ChatDockOwner & { tab: 'files' | 'review'; open: boolean };
+
+function validId(value: unknown, max: number): value is string {
+  return typeof value === 'string' && value.length <= max && value.trim().length > 0 &&
+    !/[\u0000-\u001f\u007f]/.test(value);
+}
+
+/** Exact workspace and chat identity. A worker has a separate slot, and
+ * an unknown session or inconsistent snapshot cannot recover a panel. */
+export function chatDockOwner(board: {
+  workspacePath: string;
+  activeSessionId: string | null;
+  activeSession: { id: string } | null;
+}): ChatDockOwner | null {
+  const { workspacePath: workspace, activeSessionId: session, activeSession } = board;
+  if (!validId(workspace, 4096)) return null;
+  if (session === null ? activeSession !== null : !validId(session, 128) || activeSession?.id !== session) return null;
+  return { workspace, session };
+}
+
+function sameChat(a: ChatDockOwner, b: ChatDockOwner): boolean {
+  return a.session === b.session && a.workspace === b.workspace;
+}
+
+export function recordChatDock(all: ChatDock[], owner: ChatDockOwner, dock: WorkspaceDockState): ChatDock[] {
+  const existing = all.find((entry) => sameChat(entry, owner));
+  const safe = dock.tab === 'files' || dock.tab === 'review';
+  // Leaving a safe tab for a browser page or tool closes the remembered
+  // panel. A manual toggle can recover the last safe choice.
+  const tab = safe ? dock.tab : existing?.tab;
+  const open = safe && dock.open;
+  if ((tab !== 'files' && tab !== 'review') || (existing?.tab === tab && existing.open === open)) return all;
+  const entry: ChatDock = { workspace: owner.workspace, session: owner.session, tab, open };
+  return [entry, ...all.filter((row) => !sameChat(row, owner))].slice(0, CHAT_DOCK_LIMIT);
+}
+
+export function restoreChatDock(all: ChatDock[], owner: ChatDockOwner): WorkspaceDockState {
+  const match = all.find((entry) => sameChat(entry, owner));
+  return match ? { open: match.open, tab: match.tab, expanded: false } : CLOSED_WORKSPACE_DOCK;
+}
+
+/** Called only by the originating send's verified new-session reply. */
+export function adoptDraftDock(all: ChatDock[], workspace: string, session: string): ChatDock[] {
+  const draft = all.find((entry) => entry.workspace === workspace && entry.session === null);
+  if (!draft || !validId(session, 128)) return all;
+  const rest = all.filter((entry) => entry !== draft);
+  if (rest.some((entry) => sameChat(entry, { workspace, session }))) return rest;
+  return [{ ...draft, session }, ...rest];
+}
+
+function persistedDocks(value: unknown): ChatDock[] {
+  if (!Array.isArray(value)) return [];
+  const result: ChatDock[] = [];
+  for (const row of value.slice(0, CHAT_DOCK_LIMIT)) {
+    if (!row || typeof row !== 'object') continue;
+    const { workspace, session, tab, open } = row;
+    if (!validId(workspace, 4096) || !validId(session, 128) || typeof open !== 'boolean' ||
+        (tab !== 'files' && tab !== 'review') || result.some((entry) => sameChat(entry, row))) continue;
+    result.push({ workspace, session, tab, open });
+  }
+  return result;
+}
+
+export function readChatDocks(storage: WorkspaceDockStorage | null = defaultStorage()): ChatDock[] {
+  try {
+    const raw = storage?.getItem(CHAT_DOCKS_KEY);
+    return raw && raw.length <= 512 * 1024 ? persistedDocks(JSON.parse(raw)) : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Draft entries are memory-only and can never be loaded from disk. */
+export function writeChatDocks(all: ChatDock[], storage: WorkspaceDockStorage | null = defaultStorage()): void {
+  try {
+    storage?.setItem(CHAT_DOCKS_KEY, JSON.stringify(persistedDocks(all)));
+  } catch {
+    // Keep the current window usable with restricted or full local storage.
+  }
 }
 
 // --- state transitions ------------------------------------------------------

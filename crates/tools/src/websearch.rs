@@ -417,6 +417,7 @@ impl WebsearchError {
             WebsearchError::Redirect { status, .. } => {
                 format!("redirected the request (HTTP {status})")
             }
+            WebsearchError::Http { status: 402, .. } => "requires payment (HTTP 402)".to_owned(),
             WebsearchError::Http { status, .. } => format!("returned HTTP {status}"),
             WebsearchError::Timeout { seconds, .. } => format!("timed out after {seconds}s"),
             WebsearchError::Network { .. } => "connection failed".to_owned(),
@@ -1729,6 +1730,9 @@ fn single_failure(provider: WebsearchProvider, error: &WebsearchError) -> ToolEr
         )),
         WebsearchError::Redirect { status, .. } => ToolError::Other(format!(
             "Web search failed: {name} redirected the request (HTTP {status}); redirects are not followed."
+        )),
+        WebsearchError::Http { status: 402, .. } => ToolError::Other(format!(
+            "Web search via {name} requires payment (HTTP 402). Check your search credits or choose another search provider."
         )),
         WebsearchError::Http { status, .. } => {
             ToolError::Other(format!("Web search failed: {name} returned HTTP {status}."))

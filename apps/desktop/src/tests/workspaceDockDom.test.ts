@@ -14,6 +14,10 @@
 import { act, createElement, useEffect, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { App } from '../App';
+import { PREFS_STORAGE_KEY } from '../lib/preferences';
+import { paletteSettings } from '../lib/settingsSearch';
+import { CHILD_SESSION_ID, SESSION_ID_2, session, snapshot, userMessage } from './fixtures';
 import { BrowserPanel } from '../components/BrowserPanel';
 import { FilesPanel } from '../components/FilesPanel';
 import { Inspector } from '../components/Inspector';
@@ -22,16 +26,23 @@ import { WorkspaceDock } from '../components/WorkspaceDock';
 import {
   closeWorkspaceDock,
   openWorkspaceDockTab,
+  readChatDocks,
   readWorkspaceDockTab,
   setWorkspaceDockExpanded,
   toggleWorkspaceDock,
   toggleWorkspaceDockTab,
+  writeChatDocks,
   writeWorkspaceDockTab,
   type WorkspaceDockState,
   type WorkspaceDockTab,
 } from '../lib/workspaceDock';
 import type { SessionReview } from '../contract';
 
+const native = vi.hoisted(() => ({ invoke: vi.fn() }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: native.invoke }));
+vi.mock('@tauri-apps/api/app', () => ({ getVersion: async () => '1.0.0' }));
+vi.mock('@tauri-apps/api/event', () => ({ listen: async () => () => {} }));
+vi.mock('../components/TerminalPanel', () => ({ TerminalPanel: () => null }));
 vi.mock('../contract', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../contract')>();
   return { ...actual, reviewChanges: vi.fn(), listWorkspaceTree: vi.fn() };
@@ -307,6 +318,173 @@ afterEach(() => {
   container.remove();
   window.localStorage.clear();
   vi.clearAllMocks();
+});
+
+describe('App remembers safe panels only with explicit per-chat recall', () => {
+  const originalScroll = Element.prototype.scrollIntoView;
+  const workspace = '/work/demo';
+  const fresh = '44444444-4444-4444-8444-444444444444';
+  const roots = [session(), session({ id: SESSION_ID_2, title: 'Second chat' })];
+  const child = session({ id: CHILD_SESSION_ID, parent_id: SESSION_ID, title: 'Worker' });
+  const element = (selector: string) => container.querySelector<HTMLElement>(selector)!;
+  const activate = (selector: string) => act(async () => element(selector).click());
+  const choose = (id: string) => activate('.session-row[data-session-id="' + id + '"]');
+  const state = () => [dockEl().dataset.workspaceDock, dockEl().dataset.dockTab, dockEl().dataset.dockExpanded];
+  const shortcut = (key: string, code: string) => act(async () => {
+    window.dispatchEvent(new KeyboardEvent('keydown', { key, code, ctrlKey: true, bubbles: true, cancelable: true }));
+  });
+
+  beforeEach(() => {
+    vi.stubGlobal('matchMedia', () => ({
+      matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn(),
+    }));
+    Element.prototype.scrollIntoView = vi.fn();
+    vi.mocked(reviewChanges).mockImplementation(async (_source, _base, id) => ({
+      ...REVIEW, session_id: id ?? SESSION_ID,
+      files: [{ ...REVIEW.files[0]!, path: id === SESSION_ID_2 ? 'src/second.ts' : 'src/first.ts' }],
+    }));
+  });
+  afterEach(() => {
+    Element.prototype.scrollIntoView = originalScroll;
+    vi.unstubAllGlobals();
+  });
+
+  async function mount(enabled: boolean, initial: string | null = SESSION_ID, createdWorkspace = workspace) {
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ rememberChatPanels: enabled }));
+    function display(id: string | null) {
+      const active = [...roots, child].find((row) => row.id === id) ?? null;
+      return snapshot({
+        session: active, sessions: [...roots, child], workspace_path: workspace,
+        messages: active ? [userMessage('request', 'Inspect this file', 1, active.id)] : [],
+      });
+    }
+    let shown = display(initial);
+    native.invoke.mockReset().mockImplementation(async (name: string, args: { sessionId: string }) => {
+      switch (name) {
+        case 'bootstrap': return shown;
+        case 'load_session':
+        case 'open_session_anywhere':
+          shown = display(args.sessionId);
+          return shown;
+        case 'send_prompt': return { session_id: fresh, created_workspace: createdWorkspace };
+        case 'get_home_overview': return { workspace_path: workspace, projects: [], sessions: [] };
+        case 'get_composer_menu': return { files: [], commands: [], skills: [], mcp_prompts: [] };
+        case 'list_empty_sessions':
+        case 'list_projects':
+        case 'pending_questions':
+        case 'pending_secret_requests': return [];
+        default: throw new Error('Unexpected request ' + name);
+      }
+    });
+    await act(async () => root.render(createElement(App)));
+  }
+
+  it('keeps the shared Files tab and ignores old per-chat preferences by default', async () => {
+    writeChatDocks([{ workspace, session: SESSION_ID_2, tab: 'review', open: true }]);
+    await mount(false);
+    await activate('.dock-trigger[aria-label="Open Files tab"]');
+    await choose(SESSION_ID_2);
+    expect(state()).toEqual(['open', 'files', 'false']);
+    expect(reviewChanges).not.toHaveBeenCalled();
+    expect(readWorkspaceDockTab()).toBe('files');
+  });
+
+  it('restores each panel on Back and Forward, resetting expansion without taking keyboard focus', async () => {
+    await mount(true);
+    await activate('.dock-trigger[aria-label="Open Files tab"]');
+    await choose(SESSION_ID_2);
+    expect(state()).toEqual(['closed', '', 'false']);
+    await activate('.dock-trigger[aria-label="Open Review tab"]');
+    await activate('[data-testid="review-expand-action"]');
+    expect(state()).toEqual(['open', 'review', 'true']);
+    await shortcut('[', 'BracketLeft');
+    expect(state()).toEqual(['open', 'files', 'false']);
+    await shortcut(']', 'BracketRight');
+    await flushTimer();
+    expect(state()).toEqual(['open', 'review', 'false']);
+    expect(document.activeElement === tabButton('review')).toBe(false);
+    expect(element('.review-diff-path').textContent).toContain('src/second.ts');
+    press(tabButton('review'), 'ArrowLeft');
+    await settle();
+    expect(document.activeElement === tabButton('files')).toBe(true);
+    press(tabButton('files'), 'Escape');
+    await settle();
+    await choose(SESSION_ID);
+    expect(state()).toEqual(['open', 'files', 'false']);
+    await choose(SESSION_ID_2);
+    expect(state()).toEqual(['closed', 'files', 'false']);
+  });
+
+  it.each(['browser', 'inspector'] as const)('never brings a %s back from another chat', async (tab) => {
+    writeWorkspaceDockTab('browser');
+    await mount(true);
+    expect(state()).toEqual(['closed', '', 'false']);
+    await activate('.dock-toggle');
+    await activate('#dock-tab-' + tab);
+    expect(state()[1]).toBe(tab);
+    await choose(SESSION_ID_2);
+    await choose(SESSION_ID);
+    expect(state()).toEqual(['closed', 'files', 'false']);
+    expect(readChatDocks()).toEqual([{ workspace, session: SESSION_ID, tab: 'files', open: false }]);
+    expect(readWorkspaceDockTab()).toBe('browser');
+  });
+
+  it('isolates workers and projects even if a chat id repeats', async () => {
+    writeChatDocks([
+      { workspace, session: SESSION_ID, tab: 'review', open: true },
+      { workspace: '/another', session: CHILD_SESSION_ID, tab: 'files', open: true },
+    ]);
+    await mount(true, CHILD_SESSION_ID);
+    expect(state()).toEqual(['closed', '', 'false']);
+    expect(reviewChanges).not.toHaveBeenCalled();
+    expect(listWorkspaceTree).not.toHaveBeenCalled();
+  });
+
+  it('ignores a stale Review response after restoring a different session', async () => {
+    let finish!: (review: SessionReview) => void;
+    vi.mocked(reviewChanges).mockReturnValueOnce(new Promise((done) => { finish = done; }));
+    writeChatDocks(roots.map(({ id }) => ({ workspace, session: id, tab: 'review', open: true })));
+    await mount(true);
+    await choose(SESSION_ID_2);
+    expect(element('.review-diff-path').textContent).toContain('src/second.ts');
+    await act(async () => finish(REVIEW));
+    expect(element('.review-diff-path').textContent).toContain('src/second.ts');
+    expect(container.textContent).not.toContain('src/app.tsx');
+  });
+
+  it.each([true, false])('adopts a draft only after matching native creation (confirmed %s)', async (confirmed) => {
+    await mount(true, null, confirmed ? workspace : '/other');
+    await activate('.dock-trigger[aria-label="Open Files tab"]');
+    expect(readChatDocks()).toEqual([]);
+    const input = element('.composer-input');
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, 'Start a chat');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => { input.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'Enter', bubbles: true, cancelable: true,
+    })); });
+    expect(native.invoke).toHaveBeenCalledWith('send_prompt', { prompt: 'Start a chat' });
+    expect(readChatDocks()).toEqual(confirmed ? [{ workspace, session: fresh, tab: 'files', open: true }] : []);
+  });
+
+  it('finds the opt-in through settings search and clears per-chat storage on opt-out', async () => {
+    expect(paletteSettings('shared side panel')[0]?.label).toBe('Remember panels per chat');
+    writeChatDocks([{ workspace, session: SESSION_ID, tab: 'files', open: true }]);
+    await mount(true);
+    await shortcut('o', 'KeyO');
+    const input = element('.palette-search-input');
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'shared side panel');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await activate('.palette-setting-row[aria-label="Remember panels per chat"]');
+    const setting = '[role="switch"][aria-label="Remember panels per chat"]';
+    expect(element(setting).getAttribute('aria-checked')).toBe('true');
+    await activate(setting);
+    expect(element(setting).getAttribute('aria-checked')).toBe('false');
+    expect(readChatDocks()).toEqual([]);
+  });
 });
 
 describe('WorkspaceDock — one panel, real tabs, real tab bodies', () => {

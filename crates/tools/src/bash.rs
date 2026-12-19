@@ -269,7 +269,7 @@ impl Tool for BashTool {
                     },
                     "background": {
                         "type": "boolean",
-                        "description": "Run the command in the background and return immediately with a shell id, PID and status running (useful for dev servers and long-running builds). Default false (foreground: wait for exit). You will be notified when the background shell exits; use bash_output to read its output tail, bash_wait to block for the final result, or bash_kill to stop it. Do not poll or sleep while waiting."
+                        "description": "Run the command in the background and return immediately with a shell id, PID and status running (useful for dev servers and long-running builds). Default false (foreground: wait for exit). You will be notified when the background shell exits; use bash_output to read its output tail, bash_wait to block for the final result, or bash_kill to stop it. Stop temporary jobs you started once the task no longer needs them. Leave requested services running. Do not poll or sleep while waiting."
                     }
                 },
                 "required": ["command"]

@@ -1,3 +1,5 @@
+import { compileLiteralSearch } from './textSearch';
+
 // T17 in-session find helpers (pure): match indexing, wrap-around navigation
 // and status labels. DOM scanning/highlighting lives in findDom.ts; the find
 // bar UI in components/FindBar.tsx.
@@ -13,17 +15,8 @@ export interface FindRange {
  * Empty/whitespace-only queries return no matches.
  */
 export function findMatches(text: string, query: string): FindRange[] {
-  const needle = query.trim().toLowerCase();
-  if (needle.length === 0 || text.length === 0) return [];
-  const haystack = text.toLowerCase();
   const ranges: FindRange[] = [];
-  let from = 0;
-  while (from <= haystack.length - needle.length) {
-    const at = haystack.indexOf(needle, from);
-    if (at < 0) break;
-    ranges.push({ start: at, end: at + needle.length });
-    from = at + needle.length;
-  }
+  compileLiteralSearch(query.trim())(text, (start, end) => ranges.push({ start, end }));
   return ranges;
 }
 
@@ -61,4 +54,32 @@ export function splitFindSegments(text: string, ranges: readonly FindRange[]): F
   });
   if (cursor < text.length) segments.push({ text: text.slice(cursor), match: false, matchIndex: -1 });
   return segments;
+}
+
+const graphemes = typeof Intl.Segmenter === 'function'
+  ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : null;
+
+/** Bound the surrounding context and the match itself. Keep graphemes whole,
+ * including a pathological sequence that is larger than the entire excerpt. */
+export function findSnippet(text: string, start: number, end: number) {
+  const parts = graphemes?.segment(text);
+  function boundary(at: number, right: boolean) {
+    if (at <= 0 || at >= text.length) return Math.max(0, Math.min(at, text.length));
+    const part = parts?.containing(at);
+    if (part) {
+      return part.index === at || !right ? part.index : part.index + part.segment.length;
+    }
+    const unit = text.charCodeAt(at);
+    if (unit >= 0xdc00 && unit <= 0xdfff) return right ? at + 1 : at - 1;
+    return at;
+  }
+  const left = boundary(start - 44, true);
+  const right = boundary(end + 52, false);
+  const markEnd = boundary(Math.min(start + 72, end), false);
+  const read = (a: number, b: number) => text.slice(a, b).replace(/\s+/gu, ' ');
+  return {
+    before: (left > 0 ? '…' : '') + read(left, start),
+    match: read(start, markEnd) + (markEnd < end ? '…' : ''),
+    after: read(end, right) + (right < text.length ? '…' : ''),
+  };
 }

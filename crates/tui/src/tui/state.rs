@@ -50,7 +50,7 @@ pub const INTERRUPT_WINDOW: Duration = Duration::from_millis(900);
 /// Fallback page size until the first interactive render.
 pub const PAGE_LINES: usize = 10;
 
-/// Lines scrolled per mouse-wheel notch.
+/// Default lines scrolled per mouse-wheel notch.
 pub const MOUSE_SCROLL_LINES: usize = 3;
 
 /// Maximum number of composer rows kept visible before scrolling internally.
@@ -225,6 +225,13 @@ pub enum Effect {
     },
     /// Load the session list and open the manager overlay.
     OpenSessions,
+    /// Open the workspace session picker at an exact ID without switching.
+    FindSession { session: Uuid, id: Uuid },
+    /// Continue only the visible review of the current file selection.
+    Excerpt {
+        request: Uuid,
+        action: super::excerpt::Action,
+    },
     /// Switch to an existing session and load its messages.
     LoadSession(Uuid),
     /// Inspect a relative of the displayed session without abandoning work.
@@ -1131,6 +1138,12 @@ pub enum Overlay {
     Queue(super::queue::QueueMenu),
     /// Visible attachments only, with a local first-frame thumbnail.
     Media(super::media::MediaViewer),
+    /// Search current-session diagnostics without changing the draft.
+    Diagnostics(super::diagnostics::DiagnosticsMenu),
+    /// Search local actions without placing the filter into the draft.
+    Palette(super::palette::Palette),
+    /// Review a workspace file range before reading it and before insertion.
+    Excerpt(Box<super::excerpt::Review>),
     /// Slash-command palette filtered by `query`.
     Slash {
         /// Text typed after the leading `/`.
@@ -1244,6 +1257,9 @@ impl Overlay {
                 | Overlay::Tabs { .. }
                 | Overlay::Queue(_)
                 | Overlay::Media(_)
+                | Overlay::Diagnostics(_)
+                | Overlay::Palette(_)
+                | Overlay::Excerpt(_)
                 | Overlay::Fast(_)
                 | Overlay::Sessions { .. }
                 | Overlay::Agent { .. }
@@ -1291,6 +1307,8 @@ pub struct AppState {
     pub session_title: String,
     /// Live agent mode for the active runner.
     pub mode: AgentMode,
+    /// Mirror the active runtime. This flag cannot grant permissions.
+    pub(super) auto_approve: bool,
     /// Active model catalog id.
     pub model_id: String,
     /// All catalog models offered by the `/model` picker.
@@ -1301,6 +1319,7 @@ pub struct AppState {
     pub(super) model_menu: super::models::ModelMenu,
     /// Display controls only, independent from model effort and tool execution.
     pub(super) view: super::display::TranscriptDisplay,
+    pub(super) wheel: super::display::Wheel,
     /// Per-entry overrides belong to this replay only, never to settings.
     pub(super) folded_summaries: HashMap<usize, bool>,
     /// Slash-command palette (built-ins + loaded custom commands).
@@ -1370,8 +1389,9 @@ pub struct AppState {
     pub secret_backlog: VecDeque<PendingSecretRequest>,
     /// Latest todo list from `TodoListUpdated`.
     pub todos: Vec<TodoItem>,
-    /// Diagnostic counts per normalized path from `DiagnosticsUpdated`.
+    /// Recent diagnostic counts by normalized workspace-relative path.
     pub diagnostics: BTreeMap<String, usize>,
+    pub(super) problems: super::diagnostics::Problems,
     /// Multi-line prompt composer.
     pub composer: Composer,
     /// Each fork has its own recall list. None stores ordinary chat history.
@@ -1435,12 +1455,14 @@ impl AppState {
             worker_parent: None,
             session_title: String::new(),
             mode: AgentMode::Build,
+            auto_approve: false,
             model_id: String::new(),
             catalog_models: Vec::new(),
             recent_models: Vec::new(),
             favorites: Default::default(),
             model_menu: Default::default(),
             view: Default::default(),
+            wheel: Default::default(),
             folded_summaries: HashMap::new(),
             commands: tui_builtin_commands(),
             agents: Vec::new(),
@@ -1476,6 +1498,7 @@ impl AppState {
             secret_backlog: VecDeque::new(),
             todos: Vec::new(),
             diagnostics: BTreeMap::new(),
+            problems: Default::default(),
             composer: Composer::default(),
             tabs: Default::default(),
             followups: Default::default(),
@@ -1684,7 +1707,8 @@ impl AppState {
         self.pending_secret = None;
         self.secret_backlog.clear();
         self.todos.clear();
-        self.diagnostics.clear();
+        self.reset_diagnostics();
+        self.wheel = Default::default();
         self.stream_assistant = None;
         self.stream_reasoning = None;
         self.leader_at = None;
@@ -1984,9 +2008,11 @@ impl AppState {
                 }
             }
             AgentEvent::DiagnosticsUpdated {
-                path, diagnostics, ..
+                session_id,
+                path,
+                diagnostics,
             } => {
-                self.diagnostics.insert(path.clone(), diagnostics.len());
+                self.update_diagnostics(*session_id, path, diagnostics);
             }
             AgentEvent::ContextCompacted { summary, .. } => {
                 self.transcript.push(TranscriptEntry::Compaction {
@@ -3139,11 +3165,7 @@ impl AppState {
         self.last_error = None;
         self.last_stop = None;
         self.turn_finished_seen = false;
-        self.pending_jump = None;
-        self.navigation_cursor = None;
-        self.follow_latest = true;
-        self.scroll_back = 0;
-        self.selected_tool = None;
+        self.on_submission();
         self.stream_assistant = None;
         self.stream_reasoning = None;
         let mut card = ToolCard::new(call_id, "subtask", arguments);
@@ -3216,6 +3238,14 @@ impl AppState {
     fn interrupt_review(&mut self) {
         self.interrupt_queue();
         self.model_menu.invalidate();
+        if matches!(self.overlay, Overlay::Palette(_)) {
+            self.close_palette();
+        }
+        if matches!(self.overlay, Overlay::Diagnostics(_)) {
+            self.close_overlay();
+            self.suppress_repeat = true;
+            self.refresh_completion_overlay();
+        }
         if matches!(self.overlay, Overlay::Media(_)) {
             self.close_media();
         }
@@ -3399,6 +3429,7 @@ impl AppState {
 
     /// Clear the idle double-tap state.
     pub fn reset_interrupt(&mut self) {
+        self.wheel = Default::default();
         self.leader_at = None;
         self.last_interrupt_at = None;
         self.quit_armed = false;
@@ -3444,6 +3475,12 @@ impl AppState {
             Overlay::Media(menu) => {
                 menu.select(wrap_index(menu.selected, menu.rows.len(), delta));
             }
+            Overlay::Diagnostics(menu) => {
+                menu.select(wrap_index(menu.selected, menu.matches.len(), delta));
+            }
+            Overlay::Palette(menu) => {
+                menu.selected = wrap_index(menu.selected, menu.rows.len(), delta);
+            }
             Overlay::Tabs {
                 selected, matches, ..
             } => {
@@ -3471,7 +3508,11 @@ impl AppState {
             Overlay::Transcript { selected } => {
                 *selected = wrap_index(*selected, super::display::Setting::ALL.len(), delta);
             }
-            Overlay::Help | Overlay::None | Overlay::ConfirmExit | Overlay::Fast(_) => {}
+            Overlay::Help
+            | Overlay::None
+            | Overlay::ConfirmExit
+            | Overlay::Fast(_)
+            | Overlay::Excerpt(_) => {}
         }
     }
 
@@ -3479,6 +3520,9 @@ impl AppState {
     /// it triggers (running a command, switching model/session, inserting a
     /// completed file path).
     pub fn accept_overlay_selection(&mut self) -> Vec<Effect> {
+        if matches!(self.overlay, Overlay::Palette(_)) {
+            return self.accept_palette();
+        }
         if matches!(self.overlay, Overlay::Queue(_)) {
             return self.queue_request(super::queue::QueueAction::Restore);
         }
@@ -3540,14 +3584,20 @@ impl AppState {
                 None => Vec::new(),
             },
             Overlay::Files {
+                query,
                 selected,
                 matches,
                 token_start,
-                ..
             } => {
                 let Some(file) = matches.get(selected) else {
                     return Vec::new();
                 };
+                if query != file.path {
+                    if let Some(lines) = super::excerpt::parse(&query).1 {
+                        self.review_excerpt(lines, &file.path, token_start, selected);
+                        return Vec::new();
+                    }
+                }
                 let replacement = format!("{} ", file.path);
                 let end = self.composer.cursor().min(self.composer.chars().len());
                 self.composer
@@ -3572,6 +3622,9 @@ impl AppState {
             | Overlay::Workspaces(_)
             | Overlay::Queue(_)
             | Overlay::Media(_)
+            | Overlay::Diagnostics(_)
+            | Overlay::Palette(_)
+            | Overlay::Excerpt(_)
             | Overlay::Tabs { .. } => Vec::new(),
             Overlay::Agent { selected } => {
                 self.overlay = Overlay::None;
@@ -3626,6 +3679,7 @@ impl AppState {
                         | BuiltinCommand::Sessions
                         | BuiltinCommand::Tabs
                         | BuiltinCommand::Media
+                        | BuiltinCommand::Diagnostics
                         | BuiltinCommand::Timeline
                         | BuiltinCommand::Find
                         | BuiltinCommand::Parent
@@ -3647,6 +3701,7 @@ impl AppState {
                     builtin,
                     BuiltinCommand::Fork
                         | BuiltinCommand::Editor
+                        | BuiltinCommand::View
                         | BuiltinCommand::Open
                         | BuiltinCommand::Worktrees
                         | BuiltinCommand::Reload
@@ -3654,6 +3709,7 @@ impl AppState {
                         | BuiltinCommand::Tabs
                         | BuiltinCommand::Queue
                         | BuiltinCommand::Media
+                        | BuiltinCommand::Diagnostics
                 ) {
                     self.composer.clear();
                 }
@@ -3668,7 +3724,19 @@ impl AppState {
                     BuiltinCommand::Parent => self.open_relative(RelativeSession::Parent),
                     BuiltinCommand::Child => self.open_relative(RelativeSession::FirstChild),
                     BuiltinCommand::View => {
-                        self.open_view();
+                        if self.composer.has_recall_draft()
+                            || self.composer.cursor() != self.composer.chars().len()
+                            || self.composer.chars().iter().any(|ch| ch.is_control())
+                        {
+                            self.push_notice(
+                                NoticeKind::Warning,
+                                "Press F3 to view settings without changing your draft.",
+                            );
+                            self.refresh_completion_overlay();
+                        } else {
+                            self.composer.clear();
+                            self.open_view();
+                        }
                         Vec::new()
                     }
                     BuiltinCommand::Open => self.workspace_command(
@@ -3688,6 +3756,10 @@ impl AppState {
                         self.queue_request(super::queue::QueueAction::Inspect { slash: true })
                     }
                     BuiltinCommand::Media => self.request_media(true),
+                    BuiltinCommand::Diagnostics => {
+                        self.open_diagnostics("", true);
+                        Vec::new()
+                    }
                     BuiltinCommand::Help => {
                         self.open_help();
                         Vec::new()
@@ -3857,7 +3929,33 @@ impl AppState {
             return None;
         }
         let query: String = chars[start + 1..cursor].iter().collect();
-        let matches = filter_files(&self.workspace_files, &query, MAX_COMPLETION_ITEMS);
+        #[cfg(windows)]
+        let query = query.replace('\\', "/");
+        let (base, lines) = super::excerpt::parse(&query);
+        // Preserve a literal filename containing a numeric hash suffix.
+        let lookup = if lines.is_some() && !self.workspace_files.contains(&query) {
+            base
+        } else {
+            &query
+        };
+        let mut matches = filter_files(&self.workspace_files, lookup, MAX_COMPLETION_ITEMS);
+        if lines.is_some() {
+            matches.retain(|row| super::excerpt::valid_relative(&row.path));
+            if super::excerpt::valid_relative(lookup)
+                && self.workspace_files.iter().any(|path| path == lookup)
+            {
+                matches.retain(|row| row.path != lookup);
+                matches.insert(
+                    0,
+                    FileMatch {
+                        path: lookup.to_owned(),
+                        score: i64::MAX,
+                        indices: (0..lookup.chars().count()).collect(),
+                    },
+                );
+                matches.truncate(MAX_COMPLETION_ITEMS);
+            }
+        }
         Some((start, query, matches))
     }
 }

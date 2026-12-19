@@ -55,6 +55,8 @@ export interface WorkspaceDockProps {
   tab: WorkspaceDockTab | null;
   /** T61: Review fills the whole workbench body. */
   expanded?: boolean;
+  /** A recalled panel must not take focus from the destination chat. */
+  chatScope?: string;
   /** Changed-file count shown as a quiet badge on the Review tab. */
   reviewCount?: number | null;
   /** A tool/diff is selected and the Inspector tab is not the active one (dot). */
@@ -76,6 +78,7 @@ export function WorkspaceDock({
   open,
   tab,
   expanded = false,
+  chatScope,
   reviewCount = null,
   inspectorReady = false,
   tabTitles,
@@ -121,15 +124,18 @@ export function WorkspaceDock({
   // never move focus out of the tab strip (the panels do not auto-focus), so
   // arrow navigation keeps working.
   const wasOpenRef = useRef(open);
+  const previousScope = useRef(chatScope);
   useEffect(() => {
     const wasOpen = wasOpenRef.current;
     wasOpenRef.current = open;
-    if (!open || wasOpen || tab === null) return undefined;
+    const recalled = previousScope.current !== chatScope;
+    previousScope.current = chatScope;
+    if (!open || wasOpen || tab === null || recalled) return undefined;
     const timer = window.setTimeout(() => {
       tabRefs.current.get(tab)?.focus();
     }, 0);
     return () => window.clearTimeout(timer);
-  }, [open, tab]);
+  }, [open, tab, chatScope]);
 
   // The workbench shell's `margin-right` reads `--workspace-dock-width` from
   // `.workspace-body`, so the single dock margin follows the same variable as

@@ -59,6 +59,8 @@ import {
 export interface WorkbenchState {
   workspacePath: string;
   modelId: string;
+  /** Pending chat selection before the active primary agent's override. */
+  draftModelId?: string;
   mode: AgentMode;
   /**
    * T65: selected primary agent for the active chat (`'build'` or a custom
@@ -701,7 +703,7 @@ export function adoptSentSession(
     parent_id: null,
     title: '',
     mode: state.mode,
-    model_id: state.modelId,
+    model_id: state.draftModelId ?? state.modelId,
     created_at,
     updated_at: now,
   };
@@ -805,14 +807,16 @@ export function stateFromSnapshot(
   }
 
   // The rail can lag the displayed chat. Keep its title and ordering, but
-  // use the displayed mode and never promote a worker to a root if either
-  // record identifies a parent. This also protects one-turn Fast consent.
+  // use the displayed mode and recorded model. Never promote a worker to a
+  // root if either record identifies a parent. This also protects one-turn
+  // Fast consent and command-specific attachment checks.
   const displayed = snapshot.session;
   const sessions = sortSessionsNewestFirst(snapshot.sessions.map((listed) => {
     if (!displayed || displayed.id !== listed.id) return listed;
     const parent_id = displayed.parent_id ?? listed.parent_id;
-    if (listed.parent_id === parent_id && listed.mode === displayed.mode) return listed;
-    return { ...listed, parent_id, mode: displayed.mode };
+    if (listed.parent_id === parent_id && listed.mode === displayed.mode &&
+        listed.model_id === displayed.model_id) return listed;
+    return { ...listed, parent_id, mode: displayed.mode, model_id: displayed.model_id };
   }));
   const activeSession = snapshot.session
     ? (sessions.find((session) => session.id === snapshot.session?.id) ?? snapshot.session)
@@ -822,6 +826,7 @@ export function stateFromSnapshot(
   return {
     workspacePath: snapshot.workspace_path,
     modelId: snapshot.model_id,
+    draftModelId: snapshot.session ? undefined : snapshot.base_model_id,
     mode: snapshot.mode,
     agent: snapshot.agent ?? 'build',
     agents: snapshot.agents ?? [],
@@ -906,6 +911,7 @@ export function stateFromSessionDetail(
     ...state,
     activeSessionId: session.id,
     activeSession: session,
+    draftModelId: undefined,
     sessions: upsertSession(state.sessions, session),
     mode: detail.mode,
     modelId: detail.model_id,
@@ -959,6 +965,7 @@ function applySessionCreated(
     sessions,
     activeSessionId: event.session_id,
     activeSession: session,
+    draftModelId: undefined,
     mode: event.mode,
     modelId: event.model_id,
   };

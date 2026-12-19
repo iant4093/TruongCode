@@ -7,6 +7,7 @@ const sections: Record<SettingsTabId, readonly Section[]> = {
   preferences: [
     ['Interface layout', 'side tabs top tabs inbox navigation'],
     ['Sidebar', 'visible toggle navigation'],
+    ['Remember panels per chat', 'shared side panel right dock files review separate sessions tabs restore'],
     ['Follow-up behavior', 'composer steer queue follow up messages'],
     ['Submit question answers with', 'enter keyboard return shortcut'],
     ['Spellcheck', 'spelling editor'],
@@ -30,6 +31,7 @@ const sections: Record<SettingsTabId, readonly Section[]> = {
     ['Wrap code blocks', 'lines horizontal scroll long line wrapping snippets markdown'],
     ['Wrap file lines', 'source viewer editor files horizontal scrolling long text word wrapping'],
     ['Collapse long messages', 'fold user prompts requests read more expand show less'],
+    ['Find previews', 'in session search match snippets hover transcript timeline'],
     ['Scroll to bottom on send', 'auto scroll submit jump latest follow stay in place'],
   ],
   appearance: [
@@ -64,7 +66,11 @@ const sections: Record<SettingsTabId, readonly Section[]> = {
     ['New worktree', 'create git branch'],
     ['Startup script', 'setup commands worktree initialization'],
   ],
-  about: [['About', 'version release license github'], ['Updates', 'check install upgrade updater']],
+  about: [
+    ['About', 'version release license github'],
+    ['Updates', 'check install upgrade updater'],
+    ['Diagnostics', 'inspect open save copy offline capture tcdiag troubleshooting runtime'],
+  ],
   server: [['Server', 'connection local runtime status']],
   permissions: [['Permissions', 'allow deny ask approval rules glob read edit bash shell webfetch browser mcp']],
   mcp: [['MCP servers', 'model context protocol remote local stdio oauth resources tools import']],

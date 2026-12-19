@@ -36,6 +36,8 @@ impl AppState {
             "tab" => "tabs",
             "queued-prompts" => "queue",
             "images" => "media",
+            "problems" => "diagnostics",
+            "settings" => "view",
             "thinking" | "effort" => "variants",
             "usage" => "status",
             "quit" | "q" => "exit",
@@ -99,6 +101,10 @@ impl AppState {
         match name.to_ascii_lowercase().as_str() {
             "fast" => return Some(self.review_fast(true)),
             "tabs" => return Some(self.tab_command(args)),
+            "diagnostics" => {
+                self.open_diagnostics(args.trim(), true);
+                return Some(Vec::new());
+            }
             "queue" => {
                 return Some(self.queue_request(super::queue::QueueAction::Inspect { slash: true }))
             }

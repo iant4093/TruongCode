@@ -169,9 +169,7 @@ impl AppState {
         self.transcript.push(TranscriptEntry::User {
             text: prompt.clone(),
         });
-        self.selected_tool = None;
-        self.follow_latest = true;
-        self.scroll_back = 0;
+        self.on_submission();
         Some(prompt)
     }
 }

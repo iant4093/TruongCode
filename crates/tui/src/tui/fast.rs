@@ -118,6 +118,9 @@ impl Host {
             self.state.push_notice(NoticeKind::Info, "Write a prompt, then use Ctrl+X F to review one Fast turn at an estimated 2× token cost.");
             return;
         }
+        if !self.state.files_compatible() {
+            return;
+        }
         if slash {
             self.state.composer.set_text(body);
         }

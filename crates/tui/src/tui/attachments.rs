@@ -14,6 +14,49 @@ impl AppState {
         })
     }
 
+    /// Check the active agent's effective model before taking any text or
+    /// showing optimistic transcript entries. Staged bytes survive a switch.
+    pub(super) fn files_compatible(&mut self) -> bool {
+        if !self.has_files() {
+            return true;
+        }
+        let Some(model) = self
+            .catalog_models
+            .iter()
+            .find(|model| model.id == self.displayed_model())
+        else {
+            return true;
+        };
+        if let Err(error) =
+            opencode_core::agent::validate_model_attachments(model, self.pending_files.iter())
+        {
+            self.push_notice(NoticeKind::Warning, error.to_string());
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn note_staged_files(&mut self) {
+        if !self.files_compatible() {
+            return;
+        }
+        let parsing = self
+            .catalog_models
+            .iter()
+            .find(|model| model.id == self.displayed_model())
+            .and_then(|model| model.input_media.as_ref())
+            .and_then(|rules| rules.pdf);
+        if parsing == Some(opencode_core::PdfInput::Gateway)
+            && self
+                .pending_files
+                .iter()
+                .any(|file| matches!(file, UserAttachment::Document(_)))
+        {
+            self.push_notice(NoticeKind::Warning,
+                "The gateway may charge for PDF parsing on each request. Use /detach to remove the file before sending.");
+        }
+    }
+
     pub(super) fn warn_files_with_command(&mut self) {
         self.push_notice(NoticeKind::Warning,"Send the staged files in a regular prompt or use /detach all before running a custom command.");
     }

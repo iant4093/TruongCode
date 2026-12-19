@@ -63,6 +63,24 @@ impl AppState {
             form.error = None;
             return;
         }
+        if let super::state::Overlay::Excerpt(review) = &mut self.overlay {
+            review.armed = None;
+            review.visible = false;
+            review.grant_visible = None;
+            return;
+        }
+        if matches!(self.overlay, super::state::Overlay::Palette(_)) {
+            if self.pending_permission.is_none() {
+                self.edit_palette_query(Some(text));
+            }
+            return;
+        }
+        if matches!(self.overlay, super::state::Overlay::Diagnostics(_)) {
+            if self.pending_permission.is_none() {
+                self.edit_diagnostic_query(Some(text));
+            }
+            return;
+        }
         if let super::state::Overlay::Media(menu) = &mut self.overlay {
             menu.cancel_remove();
             return;

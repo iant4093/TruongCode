@@ -1,0 +1,282 @@
+use super::*;
+use crate::tui::render::{draw_interactive, footer_line};
+use crate::tui::state::{ToolCard, UserShell};
+use crate::tui::theme::Theme;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEventKind};
+use opencode_core::permission::{PermissionAction, PermissionRequest};
+use ratatui::{backend::TestBackend, Terminal};
+use uuid::Uuid;
+
+fn screen(state: &mut AppState, width: u16, height: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal
+        .draw(|frame| draw_interactive(frame, state))
+        .unwrap();
+    terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect()
+}
+
+#[test]
+fn old_preference_files_gain_defaults_and_invalid_numeric_values_are_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(SETTINGS);
+    std::fs::write(&path, r#"{"scrollbar":true,"markdown_source":true}"#).unwrap();
+    let defaults = TranscriptDisplay::default();
+    let mut view = TranscriptDisplay::load(dir.path());
+    assert!(
+        view.scrollbar
+            && view.markdown_source
+            && view.prompt_hints
+            && view.mouse_capture
+            && view.animations
+    );
+    assert_eq!(view.value(Setting::Speed), "3.00 lines");
+    assert_eq!(view.value(Setting::Leader), "2000 ms");
+    for reverse in [false, true] {
+        for _ in 0..50 {
+            view.change(Setting::Speed, reverse);
+            view.change(Setting::Leader, reverse);
+        }
+        assert_eq!(view.wheel_quarters, if reverse { 1 } else { 40 });
+        assert_eq!(view.leader_ms, if reverse { 250 } else { 10_000 });
+        view.save(dir.path()).unwrap();
+        assert_eq!(TranscriptDisplay::load(dir.path()), view);
+    }
+    for bad in [
+        r#"{"scrollbar":true,"wheel_quarters":0}"#,
+        r#"{"scrollbar":true,"wheel_quarters":41}"#,
+        r#"{"scrollbar":true,"leader_ms":10250}"#,
+        r#"{"scrollbar":true,"leader_ms":0}"#,
+        r#"{"scrollbar":true,"leader_ms":555}"#,
+        r#"{"scrollbar":true,"prompt":"must not load"}"#,
+    ] {
+        std::fs::write(&path, bad).unwrap();
+        assert_eq!(TranscriptDisplay::load(dir.path()), defaults);
+    }
+}
+
+#[test]
+fn wheel_distance_fractions_direction_and_acceleration_are_bounded() {
+    let mut wheel = Wheel::default();
+    let mut view = TranscriptDisplay {
+        wheel_quarters: 1,
+        ..Default::default()
+    };
+    let now = Instant::now();
+    for expected in [0, 0, 0, 1, 0, 0] {
+        assert_eq!(wheel.lines(view, true, now), expected);
+    }
+    // A reversal discards the half-line left over from scrolling up.
+    for expected in [0, 0, 0, 1] {
+        assert_eq!(wheel.lines(view, false, now), expected);
+    }
+    view.wheel_quarters = 40;
+    for _ in 0..20 {
+        assert_eq!(wheel.lines(view, true, now), 10);
+    }
+    view.acceleration = true;
+    for expected in [10, 10, 20, 20, 30, 30, 40, 40, 40] {
+        assert_eq!(wheel.lines(view, false, now), expected);
+    }
+    assert_eq!(wheel.lines(view, false, now + Duration::from_secs(1)), 10);
+    assert_eq!(wheel.lines(view, true, now + Duration::from_secs(1)), 10);
+}
+
+#[test]
+fn mouse_off_and_modals_never_scroll_the_transcript_or_skip_choices() {
+    let mut state = AppState::new(".");
+    state.view.acceleration = true;
+    state.view.wheel_quarters = 1;
+    state.handle_mouse(MouseEventKind::ScrollUp);
+    assert!(state.follow_latest);
+    state.open_view();
+    for i in 1..=5 {
+        state.handle_mouse(MouseEventKind::ScrollDown);
+        assert_eq!(state.overlay, Overlay::Transcript { selected: i });
+    }
+    state.change_view(Setting::Mouse, false);
+    state.handle_mouse(MouseEventKind::ScrollDown);
+    assert_eq!(state.overlay, Overlay::Transcript { selected: 5 });
+    state.close_overlay();
+    state.handle_mouse(MouseEventKind::ScrollUp);
+    assert!(state.follow_latest);
+    state.handle_key(
+        KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
+        Instant::now(),
+    );
+    assert!(!state.follow_latest);
+    state.follow_latest();
+    state.change_view(Setting::Mouse, false);
+    state.view.acceleration = false;
+    for _ in 0..3 {
+        state.handle_mouse(MouseEventKind::ScrollUp);
+    }
+    assert!(state.follow_latest);
+    state.handle_mouse(MouseEventKind::ScrollUp);
+    assert_eq!(state.scroll_back, 1);
+}
+
+#[test]
+fn keep_position_preserves_wrapped_rows_on_submit_and_following_still_works_at_the_bottom() {
+    let mut state = AppState::new(".");
+    state.transcript.push(TranscriptEntry::Assistant {
+        message_id: Uuid::new_v4(),
+        text: "long line stretching across several columns ".repeat(100),
+    });
+    screen(&mut state, 54, 17);
+    state.scroll_up(20);
+    screen(&mut state, 54, 17);
+    let anchor = (state.viewport_entry, state.viewport_line);
+    assert!(anchor.1 > 0);
+    state.change_view(Setting::OnSend, false);
+    state.composer.set_text("add a test for this");
+    assert_eq!(
+        state.take_direct_prompt().as_deref(),
+        Some("add a test for this")
+    );
+    state.transcript.push(TranscriptEntry::Assistant {
+        message_id: Uuid::new_v4(),
+        text: "New material ".repeat(250),
+    });
+    screen(&mut state, 54, 17);
+    assert!(!state.follow_latest && state.scroll_back > 20);
+    assert_eq!((state.viewport_entry, state.viewport_line), anchor);
+    state.follow_latest();
+    state.on_submission();
+    assert!(state.follow_latest);
+    state.scroll_up(1);
+    state.change_view(Setting::OnSend, false);
+    state.on_submission();
+    assert!(state.follow_latest && state.scroll_back == 0);
+}
+
+#[test]
+fn queued_and_child_prompts_preserve_an_explicit_scroll_anchor() {
+    let mut state = AppState::new(".");
+    let id = Uuid::new_v4();
+    state.session_id = Some(id);
+    state.view.keep_position = true;
+    state.transcript.push(TranscriptEntry::User {
+        text: "earlier".into(),
+    });
+    state.jump_to_entry(0);
+    state.followups.begin(id, 1, false);
+    state.composer.set_text("follow up");
+    state.queue_draft(id, 1);
+    assert_eq!(
+        state.finish_followups(id, 1, true).as_deref(),
+        Some("follow up")
+    );
+    assert_eq!(state.pending_jump, Some(0));
+    assert!(!state.follow_latest);
+    state.begin_subtask("one", serde_json::json!({}));
+    assert_eq!(state.pending_jump, Some(0));
+    assert!(!state.follow_latest);
+}
+
+#[test]
+fn timeout_applies_only_to_the_second_key_and_never_runs_a_delayed_action() {
+    let mut state = AppState::new(".");
+    state.session_id = Some(Uuid::new_v4());
+    state.view.leader_ms = 250;
+    let prefix = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+    let second = KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE);
+    let now = Instant::now();
+    state.handle_key(prefix, now);
+    assert!(state
+        .handle_key(second, now + Duration::from_millis(250))
+        .is_empty());
+    assert_eq!(state.composer.text(), "l");
+    state.handle_key(prefix, now);
+    state.handle_key(second, now + Duration::from_millis(249));
+    assert!(matches!(state.overlay, Overlay::Diagnostics(_)));
+    state.close_overlay();
+    state.handle_key(prefix, now);
+    state.handle_mouse(MouseEventKind::ScrollUp);
+    state.handle_key(second, now + Duration::from_millis(20));
+    assert_eq!(state.composer.text(), "ll");
+}
+
+#[test]
+fn hiding_prompt_hints_still_shows_decision_and_cancellation_controls() {
+    let mut state = AppState::new(".");
+    let footer = |state: &AppState| footer_line(state, &Theme::default()).to_string();
+    screen(&mut state, 96, 22);
+    let before = state.viewport_rows;
+    state.change_view(Setting::Hints, false);
+    screen(&mut state, 96, 22);
+    assert_eq!(state.viewport_rows, before + 1);
+    assert!(footer(&state).is_empty());
+    state.user_shell = UserShell::Editing;
+    assert!(footer(&state).contains("run locally"));
+    state.user_shell = UserShell::Off;
+    state.busy = true;
+    assert!(footer(&state).contains("cancel turn"));
+    state.busy = false;
+    state.open_view();
+    assert!(footer(&state).contains("change"));
+    state.close_overlay();
+    state.present_permission(PermissionRequest {
+        id: Uuid::new_v4(),
+        session_id: Uuid::new_v4(),
+        action: PermissionAction::Read,
+        target: "demo".into(),
+        description: None,
+    });
+    assert!(footer(&state).contains("allow once"));
+}
+
+#[test]
+fn static_activity_indicators_stay_still_in_the_header_and_tool_rows() {
+    let mut state = AppState::new(".");
+    state.busy = true;
+    state
+        .transcript
+        .push(TranscriptEntry::Tool(Box::new(ToolCard::new(
+            "call",
+            "read",
+            serde_json::json!({}),
+        ))));
+    let initial = screen(&mut state, 118, 25);
+    state.tick = 4;
+    assert_ne!(screen(&mut state, 118, 25), initial);
+    state.change_view(Setting::Animations, false);
+    let still = screen(&mut state, 118, 25);
+    assert!(still.matches('⋯').count() >= 2, "{still}");
+    state.tick = 8;
+    assert_eq!(screen(&mut state, 118, 25), still);
+}
+
+#[test]
+fn enhanced_terminal_navigation_skips_non_user_rows_and_never_edits_the_draft() {
+    let mut state = AppState::new(".");
+    state.transcript = vec![
+        TranscriptEntry::User {
+            text: "alpha".into(),
+        },
+        TranscriptEntry::Assistant {
+            message_id: Uuid::new_v4(),
+            text: "reply".into(),
+        },
+        TranscriptEntry::User {
+            text: "beta".into(),
+        },
+    ];
+    state.composer.set_text("draft");
+    for (key, index) in [('[', 2), ('[', 0), (']', 2)] {
+        assert!(state
+            .handle_key(
+                KeyEvent::new(KeyCode::Char(key), KeyModifiers::SUPER | KeyModifiers::ALT),
+                Instant::now()
+            )
+            .is_empty());
+        assert_eq!(state.navigation_cursor, Some(index));
+    }
+    assert_eq!(state.composer.text(), "draft");
+    assert!(state.composer.history().is_empty());
+}

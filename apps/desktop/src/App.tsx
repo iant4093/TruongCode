@@ -8,7 +8,7 @@
 // template shell (208px sidebar + 51px header + content viewport + slide-over
 // inspector drawer) with the React 19 stack used by the other Truong apps.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   AppWindow,
@@ -191,6 +191,8 @@ import {
 } from './contract';
 import { BrandWordmark } from './components/BrandWordmark';
 import { ArtifactLibrary, type ArtifactOwner } from './components/ArtifactLibrary';
+import { DiagnosticsDialog } from './components/DiagnosticsDialog';
+import { createDiagnosticCapture, type DiagnosticAction, type DiagnosticCapture } from './lib/diagnostics';
 import { FastModeDialog } from './components/FastModeDialog';
 import { fastTarget, sameFastTarget, type FastChoice } from './lib/fast';
 import { BrowserPanel } from './components/BrowserPanel';
@@ -317,6 +319,9 @@ import {
 import { sameProjectPath, shellBreadcrumb } from './lib/projects';
 import { normalizeWebsearchProvider, websearchProviderLabel } from './lib/websearch';
 import {
+  CLOSED_WORKSPACE_DOCK,
+  adoptDraftDock,
+  chatDockOwner,
   closeWorkspaceDock,
   closeWorkspaceDockTab,
   closeWorkspaceDockTabs,
@@ -325,10 +330,15 @@ import {
   dockTriggerLabel,
   initialWorkspaceDockState,
   openWorkspaceDockTab,
+  readChatDocks,
+  recordChatDock,
+  restoreChatDock,
   setWorkspaceDockExpanded,
   toggleWorkspaceDock,
   toggleWorkspaceDockTab,
+  writeChatDocks,
   writeWorkspaceDockTab,
+  type ChatDock,
   type WorkspaceDockState,
   type WorkspaceDockTab,
 } from './lib/workspaceDock';
@@ -379,7 +389,7 @@ import {
   type SecretRequestsState,
 } from './lib/secretPrompt';
 import { stepFindIndex } from './lib/find';
-import { scanTranscriptFind, type FindOverlayRect } from './lib/findDom';
+import { createTranscriptScanner, type FindOverlayRect, type FindPreview } from './lib/findDom';
 import {
   MAX_CLOSED_TABS,
   activateTab,
@@ -517,6 +527,11 @@ import {
   sameComposerOrigin,
   type PendingAttachment,
 } from './lib/attachments';
+import {
+  changedInputs, composerEmpty, keepRejectedDraft, ownsRejectedDraft, rejectedDraft, sameSubmission,
+  type AttachmentRead, type RejectedDraft,
+} from './lib/sendRecovery';
+import { reviewMedia, stagedMedia } from './lib/inputMedia';
 import {
   defaultSessionExportPath,
   sessionExportSavedToast,
@@ -712,6 +727,11 @@ interface AppState {
    * rejects (mirroring the text draft).
    */
   pendingAttachments: PendingAttachment[];
+  attachmentRead: symbol | null;
+  composerOwner: number;
+  composerRevision: number;
+  /** One complete failed submission, held in this window only. */
+  rejected: RejectedDraft | null;
   /**
    * T63: optimistic turn whose `send_prompt` request (carrying attachments) is
    * still in flight. The turn card shows `Sending image…` until the host
@@ -848,6 +868,7 @@ interface AppState {
    * can reopen it. `expanded` is the T61 Review full-width state.
    */
   workspaceDock: WorkspaceDockState;
+  chatDocks: ChatDock[];
   /** T72: changed-file count for the Review dock tab badge (null = unknown/empty). */
   reviewChangedFiles: number | null;
   /** T30: read-only session-wide Review + its refresh trigger. */
@@ -914,6 +935,7 @@ interface AppState {
   mcpPickerOpen: boolean;
   messageNavSession: string | null;
   artifactLibrary: ArtifactOwner | null;
+  diagnostics: { action: DiagnosticAction; capture: DiagnosticCapture } | null;
   messageNavAnnouncement: { sessionId: string; turnId?: string; text: string } | null;
   /** T17 in-session find (⌘F): query, active match, total + overlay rectangles. */
   findOpen: boolean;
@@ -921,6 +943,7 @@ interface AppState {
   findIndex: number;
   findTotal: number;
   findRects: FindOverlayRect[];
+  findPreviewRows: FindPreview[];
   /** T28 integrated terminal panel visibility (shells persist while hidden). */
   terminalOpen: boolean;
   /** T32 installed open-in editors (`system` fallback until the host answers). */
@@ -1100,6 +1123,16 @@ function followAfterSubmit(s: AppState) {
   return s.preferences.scrollToBottomOnSubmit ? { followLatest: true, showJump: false } : {};
 }
 
+function diagnosticsBlocked(s: AppState): string | undefined {
+  if (s.phase !== 'ready' || s.setupReconfigure || s.workspaceOpen || s.workspaceBusy ||
+      s.pendingSessionId || s.navigating || s.importing || s.deleting || s.moving || s.resyncing ||
+      s.fast?.status === 'confirming' || s.artifactLibrary || s.messageNavSession || s.modelPickerOpen ||
+      s.quickOpenOpen || s.fileViewerOpen || s.mcpPickerOpen || s.renameOpen ||
+      s.deleteTarget || s.rewindTarget || s.moveTarget || s.secretRequests.pending.length ||
+      s.questions.pending.length || currentPermission(s.board.permissions) ||
+      isUpdateInFlight(s.update.phase)) return 'Another action is in progress';
+}
+
 /** Saved artifacts stay readable when creation is disabled. Never borrow a
  * parent's files in a child transcript or during a pending workspace switch. */
 function artifactsBlocked(s: AppState): string | undefined {
@@ -1136,6 +1169,42 @@ function fastUnavailable(s: AppState): string | undefined {
       isUpdateInFlight(s.update.phase)) return 'Another action is in progress';
 }
 
+/** Resolve the next panel before React can paint the previous chat's
+ * contents. Keep shared mode unchanged and avoid storage work on stream
+ * updates, which normally change neither the owner nor the dock. */
+function reconcileChatDock(previous: AppState, next: AppState): AppState {
+  const wasEnabled = previous.preferences.rememberChatPanels;
+  if (!next.preferences.rememberChatPanels) {
+    return wasEnabled
+      ? { ...next, workspaceDock: initialWorkspaceDockState(), chatDocks: [], reviewChangedFiles: null }
+      : next;
+  }
+  const same = sameComposerOrigin(previous.board, next.board) &&
+    previous.board.activeSession?.id === next.board.activeSession?.id;
+  const here = next.phase === 'ready' && next.view === 'workbench' && !next.setupReconfigure;
+  const wasHere = previous.phase === 'ready' && previous.view === 'workbench' && !previous.setupReconfigure;
+  const changed = next.workspaceDock !== previous.workspaceDock;
+  if (wasEnabled && same && here === wasHere && !changed) return next;
+
+  const owner = chatDockOwner(next.board);
+  let memory = next.chatDocks;
+  // The unsent draft can be revisited within its own project only.
+  if (previous.board.workspacePath !== next.board.workspacePath) {
+    if (memory.some((item) => item.session === null)) memory = memory.filter((item) => item.session !== null);
+  }
+  if (!wasEnabled && owner) memory = recordChatDock([], owner, next.workspaceDock);
+  if (!here || !owner) {
+    return { ...next, workspaceDock: CLOSED_WORKSPACE_DOCK, chatDocks: memory, reviewChangedFiles: null };
+  }
+  // A Files/Review command from Home or Settings is an explicit opening.
+  const explicit = same && !wasHere && changed && next.workspaceDock.open;
+  if (!explicit && (!same || !wasEnabled || !wasHere)) {
+    return { ...next, workspaceDock: restoreChatDock(memory, owner), chatDocks: memory, reviewChangedFiles: null };
+  }
+  const chatDocks = recordChatDock(memory, owner, next.workspaceDock);
+  return chatDocks === next.chatDocks ? next : { ...next, chatDocks };
+}
+
 function initialAppState(): AppState {
   const narrow = initialNarrow();
   // Load + apply UI preferences synchronously so zoom / reduce-motion / colour
@@ -1157,6 +1226,10 @@ function initialAppState(): AppState {
     historyCursor: null,
     historyDraft: '',
     pendingAttachments: [],
+    attachmentRead: null,
+    composerOwner: 0,
+    composerRevision: 0,
+    rejected: null,
     sendingTurnId: null,
     quotes: [],
     historyNavSignal: 0,
@@ -1226,7 +1299,8 @@ function initialAppState(): AppState {
     modelPickerOpen: false,
     settingsTab: 'preferences',
     compacting: false,
-    workspaceDock: initialWorkspaceDockState(),
+    workspaceDock: preferences.rememberChatPanels ? CLOSED_WORKSPACE_DOCK : initialWorkspaceDockState(),
+    chatDocks: preferences.rememberChatPanels ? readChatDocks() : [],
     reviewChangedFiles: null,
     reviewRefreshKey: 0,
     narrow,
@@ -1267,12 +1341,14 @@ function initialAppState(): AppState {
     mcpPickerOpen: false,
     messageNavSession: null,
     artifactLibrary: null,
+    diagnostics: null,
     messageNavAnnouncement: null,
     findOpen: false,
     findQuery: '',
     findIndex: 0,
     findTotal: 0,
     findRects: [],
+    findPreviewRows: [],
     terminalOpen: false,
     openInEditors: [...FALLBACK_OPEN_IN_EDITORS],
     quickOpenOpen: false,
@@ -1308,6 +1384,9 @@ export function App() {
       // choices and content must never be migrated by that earlier reply.
       first.replaced = true;
       clearNewThreadIntent();
+      if (next.chatDocks.some((entry) => entry.session === null)) {
+        next = { ...next, chatDocks: next.chatDocks.filter((entry) => entry.session !== null) };
+      }
       if (next.accessModes[NEW_CHAT_ACCESS_KEY] !== undefined) {
         const accessModes = { ...next.accessModes };
         delete accessModes[NEW_CHAT_ACCESS_KEY];
@@ -1324,6 +1403,11 @@ export function App() {
           next.artifactLibrary || next.messageNavSession || next.mcpPickerOpen || next.renameOpen ||
           next.fileViewerOpen || next.quickOpenOpen)))) {
       next = { ...next, fast: null };
+    }
+    // A permission, question or secret prompt always takes priority. Closing
+    // the inspector also abandons any pending result from its native picker.
+    if (next.diagnostics && (next.paletteOpen || diagnosticsBlocked(next))) {
+      next = { ...next, diagnostics: null };
     }
     if (next.artifactLibrary && (next.artifactLibrary.sessionId !== next.board.activeSessionId ||
         next.artifactLibrary.workspace !== next.board.workspacePath || next.paletteOpen || artifactsBlocked(next))) {
@@ -1348,6 +1432,41 @@ export function App() {
         next.board.mode !== 'build' || !sameComposerOrigin(ref.current.board, next.board))) {
       next = { ...next, shellMode: false };
     }
+    // Retire old attachment reads and context before rendering the new
+    // composer. Identity alone misses a switch away and back, or edits the
+    // user has since erased while a send was awaiting the host.
+    const previous = ref.current;
+    const changedOwner = !sameComposerOrigin(previous.board, next.board) ||
+      workerParentId(previous.board) !== workerParentId(next.board) ||
+      next.phase !== previous.phase || next.setupReconfigure !== previous.setupReconfigure;
+    if (next.findOpen && (changedOwner || next.view !== 'workbench' || next.phase !== 'ready' ||
+        next.setupReconfigure || next.questions.pending.length || next.secretRequests.pending.length ||
+        currentPermission(next.board.permissions))) {
+      next = {
+        ...next, findOpen: false, findQuery: '', findIndex: 0, findTotal: 0, findRects: [], findPreviewRows: [],
+      };
+    }
+    if (changedOwner) {
+      next = {
+        ...next, composerOwner: previous.composerOwner + 1, attachmentRead: null,
+        pendingAttachments: [], quotes: [],
+        renameOpen: false, renameSuggestion: null, renameBusy: false,
+      };
+    }
+    if (changedOwner || changedInputs(previous, next) ||
+        previous.board.modelId !== next.board.modelId || previous.board.agent !== next.board.agent ||
+        previous.board.reasoningEffort !== next.board.reasoningEffort || previous.board.mode !== next.board.mode ||
+        previous.view !== next.view || previous.shellMode !== next.shellMode ||
+        previous.workspaceBusy !== next.workspaceBusy || previous.pendingSessionId !== next.pendingSessionId) {
+      next = { ...next, composerRevision: previous.composerRevision + 1 };
+    }
+    if (next.rejected && (next.rejected.activeSessionId === null
+      ? !ownsRejectedDraft(next, next.rejected)
+      : next.pendingDelete?.hiddenIds.includes(next.rejected.activeSessionId) ||
+        workerParentId(next.board, next.rejected.activeSessionId) !== null)) {
+      next = { ...next, rejected: null };
+    }
+    next = reconcileChatDock(previous, next);
     ref.current = next;
     setState(next);
   }, []);
@@ -1377,18 +1496,6 @@ export function App() {
   // memory only. Switching sessions/tabs clears them so an image staged for
   // one thread can never be sent into another; a reload loses them by design.
   const attachFileRef = useRef<(() => Promise<void>) | null>(null);
-  const attachmentsOriginRef = useRef({
-    activeSessionId: state.board.activeSessionId,
-    workspacePath: state.board.workspacePath,
-  });
-  useEffect(() => {
-    const { activeSessionId, workspacePath } = state.board;
-    if (sameComposerOrigin(attachmentsOriginRef.current, state.board)) return;
-    attachmentsOriginRef.current = { activeSessionId, workspacePath };
-    update((s) => s.pendingAttachments.length || s.renameOpen
-      ? { ...s, pendingAttachments: [], renameOpen: false, renameSuggestion: null, renameBusy: false }
-      : s);
-  }, [state.board.activeSessionId, state.board.workspacePath, update]);
 
   const titleTarget = state.renameSuggestion;
   const staleTitle = titleTarget && (titleTarget.session_id !== state.board.activeSessionId ||
@@ -1404,17 +1511,7 @@ export function App() {
   // memory only (same per-session containment as pending attachments). Switching
   // sessions/tabs clears them so a quote can never ride along into another
   // thread; a reload loses the cards by design while the raw draft persists.
-  const quotesSessionRef = useRef({
-    activeSessionId: state.board.activeSessionId,
-    workspacePath: state.board.workspacePath,
-  });
   const quoteSeqRef = useRef(0);
-  useEffect(() => {
-    if (sameComposerOrigin(quotesSessionRef.current, state.board)) return;
-    const { activeSessionId, workspacePath } = state.board;
-    quotesSessionRef.current = { activeSessionId, workspacePath };
-    update((s) => (s.quotes.length > 0 ? { ...s, quotes: [] } : s));
-  }, [state.board.activeSessionId, state.board.workspacePath, update]);
 
   const savedFileTabs = useRef(state.fileTabs);
   useEffect(() => {
@@ -1594,7 +1691,11 @@ export function App() {
         if (first.mode && ref.current.accessModes[id] === undefined) applyAccessMode(id, first.mode);
         return { ...result, migrated: 0 };
       }
-      update((s) => ({ ...s, board: adoptSentSession(s.board, id) }));
+      update((s) => ({
+        ...s,
+        board: adoptSentSession(s.board, id),
+        chatDocks: adoptDraftDock(s.chatDocks, first.workspace, id),
+      }));
       const migrated = migrateNewThreadData(id);
       // Only the confirmed root's early stream may fill this turn. An early
       // permission was already shown and is never auto-approved retroactively.
@@ -1621,6 +1722,7 @@ export function App() {
   const promptCursor = useRef<PromptCursor | null>(null);
   const messageNavFocus = useRef<HTMLElement | null>(null);
   const artifactFocus = useRef<HTMLElement | null>(null);
+  const diagnosticsFocus = useRef<HTMLElement | null>(null);
   const scrollContentRef = useRef<HTMLDivElement>(null);
   // T17 find / Quick Open / file viewer focus + request bookkeeping.
   const findInputRef = useRef<HTMLInputElement>(null);
@@ -2172,6 +2274,26 @@ export function App() {
       }
       clearDrainTimer();
       const before = ref.current;
+      // A late rejection must never roll back a different chat's turn,
+      // clear its pending drain or resurrect a superseded new-thread queue.
+      const handleHiddenFailure = (turnId: string | null) => {
+        const now = ref.current;
+        if (now.composerOwner === before.composerOwner) return false;
+        if (!targetSessionId || now.pendingDelete?.hiddenIds.includes(targetSessionId) ||
+            workerParentId(now.board, targetSessionId) !== null) {
+          pushToast('error', 'A message in a previous draft could not be sent.');
+          return true;
+        }
+        const cached = hiddenRunningRef.current.get(targetSessionId);
+        if (cached?.workspacePath === before.board.workspacePath &&
+            turnId && cached.board.streamingTurnId === turnId) {
+          hiddenRunningRef.current.delete(targetSessionId);
+        }
+        heldQueuesRef.current.add(expectedKey);
+        commitQueues(restoreQueuedPrompt(queuesRef.current, targetSessionId, current));
+        pushToast('error', 'A queued message failed. It is paused in its original chat.');
+        return true;
+      };
       // T70: starting a queued turn supersedes the older hidden cache for THAT
       // displayed session only; other background sessions keep their caches.
       if (before.board.activeSessionId !== null) {
@@ -2203,6 +2325,7 @@ export function App() {
           );
           void resync();
         } catch (reason) {
+          if (handleHiddenFailure(null)) return;
           const message = describeError(reason);
           commitQueues(restoreQueuedPrompt(queuesRef.current, targetSessionId, current));
           pendingDrainRef.current = null;
@@ -2237,9 +2360,10 @@ export function App() {
         // first-turn-finished race settles once the session is adopted.
         afterSessionAdopted(result.session_id, result.migrated);
       } catch (reason) {
+        if (handleHiddenFailure(turnId)) return;
         const message = describeError(reason);
         let next = ref.current.board;
-        if (turnId !== null) next = rollbackOptimisticTurn(next, turnId);
+        if (turnId !== null && next.streamingTurnId === turnId) next = rollbackOptimisticTurn(next, turnId);
         next = commandFailed(next, message);
         update((s) => ({ ...s, board: next }));
         // Keep the failed prompt at the head of its queue; auto-drain stops so
@@ -2282,6 +2406,13 @@ export function App() {
     }
   }
 
+  function validSubmission(start: AppState) {
+    const now = ref.current;
+    return sameSubmission(start, now) && now.view === 'workbench' && !now.shellMode &&
+      !navigationLocked(now) && workerParentId(now.board) === null &&
+      !now.secretRequests.pending.length && !now.questions.pending.length;
+  }
+
   /**
    * Queue the composer draft as a follow-up (busy Enter, Alt+Enter, or the
    * Queue button). The draft is cleared only after a successful enqueue and
@@ -2291,6 +2422,7 @@ export function App() {
   async function handleQueueDraft() {
     flushPendingDeltas();
     const cur = ref.current;
+    if (cur.attachmentRead) return;
     if (workerParentId(cur.board) !== null || cur.fast?.status === 'confirming' || consumeSpeedCommand(cur)) return;
     clearFast();
     if (consumeDirectoryCommand(cur)) return;
@@ -2315,7 +2447,7 @@ export function App() {
     // T57: queue the expanded MCP prompt text (arguments validated first); on
     // error the raw command draft, quotes and queue stay untouched.
     const expanded = await expandCommandDraft(cur.draft);
-    if (ref.current.pendingSessionId !== null || workerParentId(ref.current.board) !== null) return;
+    if (!validSubmission(cur)) return;
     if (expanded !== null && 'busy' in expanded) return;
     if (expanded !== null && 'error' in expanded) {
       pushToast('error', expanded.error);
@@ -2385,6 +2517,7 @@ export function App() {
   async function handleSteerDraft() {
     flushPendingDeltas();
     const cur = ref.current;
+    if (cur.attachmentRead) return;
     if (workerParentId(cur.board) !== null || cur.fast?.status === 'confirming' || consumeSpeedCommand(cur)) return;
     clearFast();
     if (consumeDirectoryCommand(cur)) return;
@@ -2397,7 +2530,7 @@ export function App() {
     // T57: steer carries the expanded MCP prompt text; a validation/transport
     // error leaves the raw command draft in place and toasts.
     const expanded = await expandCommandDraft(cur.draft);
-    if (ref.current.pendingSessionId !== null || workerParentId(ref.current.board) !== null) return;
+    if (!validSubmission(cur)) return;
     if (expanded !== null && 'busy' in expanded) return;
     if (expanded !== null && 'error' in expanded) {
       pushToast('error', expanded.error);
@@ -2418,11 +2551,15 @@ export function App() {
       return;
     }
     const composed = composePromptWithQuotes(expanded?.text ?? cur.draft, cur.quotes);
-    const draftSnapshot = cur.draft;
     let result: SteerPromptResult;
     try {
       result = await steerPrompt(composed);
     } catch (reason) {
+      // A deferred steer must never enqueue the new contents of the editor.
+      if (!validSubmission(cur)) {
+        pushToast('warning', 'The earlier message could not steer the run. Nothing was queued.');
+        return;
+      }
       const message = describeError(reason);
       if (classifySteerFailure(message) === 'defer') {
         // No text loss: the normal queue path handles the turn-ended race,
@@ -2441,7 +2578,7 @@ export function App() {
     update((s) => {
       // A session switch during the await leaves the optimistic card out; the
       // persisted message still shows up in its own session's transcript.
-      if (s.board.activeSessionId !== null && s.board.activeSessionId !== result.session_id) {
+      if (s.composerOwner !== cur.composerOwner || s.board.activeSessionId !== result.session_id) {
         return s;
       }
       const board = beginSteerTurn(
@@ -2449,20 +2586,22 @@ export function App() {
         { messageId: result.message_id, text: composed },
         Date.now(),
       );
-      const cleared = s.draft === draftSnapshot;
+      const cleared = sameSubmission(cur, s);
+      if (!cleared) return { ...s, board };
       return {
         ...s,
         board,
-        draft: cleared ? '' : s.draft,
-        quotes: cleared ? [] : s.quotes,
+        draft: '',
+        quotes: [],
         historyCursor: null,
         historyDraft: '',
         ...followAfterSubmit(s),
         focusSignal: s.focusSignal + 1,
       };
     });
-    if (ref.current.draft.length === 0) {
-      persistDraftForSession(ref.current.board.activeSessionId, '');
+    if (ref.current.composerOwner === cur.composerOwner &&
+        ref.current.board.activeSessionId === result.session_id && !ref.current.draft.length) {
+      persistDraftForSession(result.session_id, '');
     }
   }
 
@@ -2903,6 +3042,7 @@ export function App() {
   function updatePreferences(patch: Partial<UiPreferences>) {
     const prev = ref.current.preferences;
     const next: UiPreferences = { ...prev, ...patch };
+    if (prev.rememberChatPanels && !next.rememberChatPanels) writeChatDocks([]);
     const enablingDesktopNotification =
       (patch.notifyAgent === true && !prev.notifyAgent) ||
       (patch.notifyPermissions === true && !prev.notifyPermissions) ||
@@ -4143,6 +4283,7 @@ export function App() {
     const cur = ref.current;
     const modalOpenNow =
       cur.fast?.status === 'confirming' ||
+      cur.diagnostics !== null ||
       cur.artifactLibrary !== null ||
       cur.mcpPickerOpen ||
       cur.messageNavSession !== null ||
@@ -5207,9 +5348,95 @@ export function App() {
   }
 
   // --- Commands ------------------------------------------------------------
+  function canRestoreDraft(s: AppState, failed: RejectedDraft) {
+    return ownsRejectedDraft(s, failed) && composerEmpty(s) && !s.board.busy &&
+      s.view === 'workbench' && !s.shellMode && !settingsActionLocked(s) &&
+      !s.fast && workerParentId(s.board) === null &&
+      (failed.activeSessionId === null || (s.board.activeSession?.id === failed.activeSessionId &&
+        !s.pendingDelete?.hiddenIds.includes(failed.activeSessionId)));
+  }
+
+  function restoreDraft(s: AppState, failed: RejectedDraft): AppState {
+    return {
+      ...s, draft: failed.draft, pendingAttachments: failed.pendingAttachments, quotes: failed.quotes,
+      fast: null, historyCursor: null, historyDraft: '', focusSignal: s.focusSignal + 1,
+      rejected: s.rejected === failed ? null : s.rejected,
+    };
+  }
+
+  function resolveRejectedDraft(failed: RejectedDraft, restore: boolean) {
+    const cur = ref.current;
+    if (cur.rejected !== failed || !ownsRejectedDraft(cur, failed)) return;
+    if (!restore) {
+      update((s) => ({ ...s, rejected: null }));
+      return;
+    }
+    if (sendInFlightRef.current || !canRestoreDraft(cur, failed)) return;
+    persistDraftForSession(failed.activeSessionId, failed.draft);
+    update((s) => restoreDraft(s, failed));
+  }
+
+  function rejectSubmission(
+    failed: RejectedDraft, clearedRevision: number, turnId: string | null, reason: unknown,
+  ) {
+    const cur = ref.current;
+    const id = failed.activeSessionId;
+    const here = ownsRejectedDraft(cur, failed);
+    const original = here && cur.composerOwner === failed.composerOwner;
+    const cached = id && hiddenRunningRef.current.get(id);
+    if (id && cached && cached.workspacePath === failed.workspacePath &&
+        turnId && cached.board.streamingTurnId === turnId) {
+      hiddenRunningRef.current.delete(id);
+    }
+    let next = cur;
+    if (original) {
+      const board = turnId && cur.board.streamingTurnId === turnId
+        ? rollbackOptimisticTurn(cur.board, turnId) : cur.board;
+      next = { ...cur, board: commandFailed(board, describeError(reason)) };
+    }
+    // Never fill isolated fields. Any intervening change (even a canceled
+    // read or a draft edited back to empty) requires an explicit restore.
+    const restore = original && cur.composerRevision === clearedRevision && canRestoreDraft(next, failed);
+    if (restore) {
+      persistDraftForSession(id, failed.draft);
+      next = restoreDraft(next, failed);
+    } else if ((id !== null || here) && keepRejectedDraft(failed) &&
+        (!id || (!cur.pendingDelete?.hiddenIds.includes(id) && workerParentId(cur.board, id) === null))) {
+      next = { ...next, rejected: failed };
+    }
+    update(() => next);
+    if (!here) {
+      pushToast('error', next.rejected === failed
+        ? 'A message failed in another chat. Return there to restore it.'
+        : 'A message failed in another chat and could not be restored.');
+    } else if (!restore && next.rejected !== failed) {
+      pushToast('error', 'The earlier message could not be recovered. Your current draft is unchanged.');
+    } else if (original && !turnId) {
+      pushToast('error', describeError(reason));
+    }
+    if (next.rejected === failed && cur.rejected) {
+      pushToast('warning', 'Only the latest unsent message is kept in this window.');
+    }
+    if (original && turnId && !cur.pendingSessionId && !cur.workspaceBusy) void resync();
+  }
+
+  function draftMedia(s: AppState, files: ReturnType<typeof stagedMedia>) {
+    const match = matchCustomCommandDraft(s.draft, s.composerMenu?.commands ?? []);
+    const overrides = match ? commandOverridesForMatch(match) : null;
+    const review = reviewMedia(s.board, files, overrides);
+    // Local composer actions consume no attachments. A custom command with
+    // the same spelling takes precedence and does require validation.
+    if (!match && (directoryArgument(s.draft) !== undefined ||
+        (/^\/(fast|speed)$/i.test(s.draft.trim()) && fastTarget(s.board)))) {
+      return { ...review, blocked: null };
+    }
+    return review;
+  }
+
   async function handleSend(source?: 'queue-fallback') {
     flushPendingDeltas();
     const cur = ref.current;
+    if (cur.attachmentRead || cur.switchingModel || cur.switchingAgent) return;
     if (workerParentId(cur.board) !== null || cur.fast?.status === 'confirming' || consumeSpeedCommand(cur)) return;
     const speed = source !== 'queue-fallback' && !cur.draft.trimStart().startsWith('/') ? cur.fast : null;
     if (!speed) clearFast();
@@ -5225,6 +5452,14 @@ export function App() {
       // required (the same pure rule drives Composer's Send/Enter and canSend).
       !hasSendablePrompt(cur.draft, cur.pendingAttachments.length)
     ) {
+      return;
+    }
+    // Validate before an MCP prompt can run, preserving text, media, quotes
+    // and the selected model when the current request cannot be accepted.
+    const files = stagedMedia(cur.pendingAttachments);
+    const initial = draftMedia(cur, files);
+    if (initial.blocked) {
+      pushToast('error', initial.blocked);
       return;
     }
     // T63: `board.busy` only flips when the optimistic turn is committed below;
@@ -5249,10 +5484,7 @@ export function App() {
       pushToast('info', 'The Fast mode target changed. Nothing was sent.');
       return;
     }
-    if (workerParentId(current.board) !== null || !sameComposerOrigin(cur.board, current.board) ||
-        current.pendingSessionId !== null ||
-        current.board.busy || current.draft !== cur.draft ||
-        current.pendingAttachments !== cur.pendingAttachments || current.quotes !== cur.quotes) {
+    if (!validSubmission(cur) || current.board.busy) {
       sendInFlightRef.current = false;
       pushToast('info', 'The conversation or draft changed. Nothing was sent.');
       return;
@@ -5276,29 +5508,19 @@ export function App() {
     const rawDraft = cur.draft;
     const rawPrompt = expanded?.text ?? rawDraft;
     const prompt = composePromptWithQuotes(rawPrompt, cur.quotes);
-    const quotes = cur.quotes;
     // T34: snapshot the staged attachments for this send. They are cleared
     // optimistically below (like the draft) and restored if `send_prompt`
     // rejects; the host re-validates every image regardless.
     const attachments = cur.pendingAttachments;
     // A different tab can be active by the time the native send resolves.
     const startingSessionId = cur.board.activeSessionId;
-    function failedInAnotherChat(reason: unknown): boolean {
-      if (sameComposerOrigin(cur.board, ref.current.board)) return false;
-      if (startingSessionId !== null && !draftForSession(startingSessionId)) {
-        persistDraftForSession(startingSessionId, rawDraft);
-      }
-      pushToast('error', describeError(reason));
-      return true;
-    }
+    const submitted = rejectedDraft(cur);
     // T91: per-invocation overrides from the typed custom command's
     // frontmatter (`null` for every other draft, keeping old payloads intact).
     const overrides = expanded?.overrides ?? null;
-    if (overrides?.subtask === true && attachments.length > 0) {
-      pushToast(
-        'error',
-        'Subtask commands are text-only — remove the staged attachments or turn off Run as subtask.',
-      );
+    const finalMedia = reviewMedia(current.board, files, overrides);
+    if (finalMedia.blocked || (finalMedia.warning && !initial.warning)) {
+      pushToast('error', finalMedia.blocked ?? 'PDF processing changed. Review any fees before sending again.');
       sendInFlightRef.current = false;
       return;
     }
@@ -5333,6 +5555,7 @@ export function App() {
         historyDraft: '',
         focusSignal: s.focusSignal + 1,
       }));
+      const clearedRevision = ref.current.composerRevision;
       try {
         const result = await sendDisplayed(cur.board, prompt, undefined, overrides);
         const nextHistory = recordPrompt(promptHistoryRef.current, prompt);
@@ -5347,20 +5570,7 @@ export function App() {
         );
         void resync();
       } catch (reason) {
-        if (failedInAnotherChat(reason)) return;
-        const message = describeError(reason);
-        if (ref.current.draft.length === 0) {
-          persistDraftForSession(ref.current.board.activeSessionId, rawDraft);
-        }
-        update((s) => ({
-          ...s,
-          board: commandFailed(s.board, message),
-          draft: s.draft.length === 0 ? rawDraft : s.draft,
-          quotes: s.quotes.length === 0 ? quotes : s.quotes,
-          historyCursor: null,
-          historyDraft: '',
-        }));
-        pushToast('error', message);
+        rejectSubmission(submitted, clearedRevision, null, reason);
       } finally {
         sendInFlightRef.current = false;
       }
@@ -5389,6 +5599,7 @@ export function App() {
       ...followAfterSubmit(s),
       focusSignal: s.focusSignal + 1,
     }));
+    const clearedRevision = ref.current.composerRevision;
     try {
       // Image-only sends pass an empty prompt plus attachments; text-only
       // sends keep the exact historical `sendPrompt(prompt)` payload.
@@ -5404,34 +5615,7 @@ export function App() {
       afterSessionAdopted(result.session_id, result.migrated);
       lastResyncAtRef.current = Date.now();
     } catch (reason) {
-      if (failedInAnotherChat(reason)) return;
-      let next = ref.current.board;
-      if (turnId) {
-        next = rollbackOptimisticTurn(next, turnId);
-      }
-      next = commandFailed(next, describeError(reason));
-      // Keep the user's text: restore the raw draft when the composer is still
-      // empty so a failed send can be retried without retyping (and persist it
-      // again). The raw text — not the composed prompt — is restored, so the
-      // retry recomposes the quotes exactly once and re-invokes an MCP prompt.
-      if (ref.current.draft.length === 0) {
-        persistDraftForSession(ref.current.board.activeSessionId, rawDraft);
-      }
-      update((s) => ({
-        ...s,
-        board: next,
-        draft: s.draft.length === 0 ? rawDraft : s.draft,
-        // Failed send keeps the staged attachments so the user can retry without
-        // re-attaching. If new attachments were staged while the send was in
-        // flight, keep those instead (never merge beyond the caps).
-        pendingAttachments: s.pendingAttachments.length === 0 ? attachments : s.pendingAttachments,
-        // T46: same restore rule for quote cards — the failed send's cards
-        // come back unless the user already staged new ones in flight.
-        quotes: s.quotes.length === 0 ? quotes : s.quotes,
-        historyCursor: null,
-        historyDraft: '',
-      }));
-      void resync();
+      rejectSubmission(submitted, clearedRevision, turnId, reason);
     } finally {
       // T63: the host has accepted or rejected the payload (or the turn ended
       // first). Clear the in-flight guard and the `Sending image…` status; the
@@ -6983,6 +7167,7 @@ export function App() {
         ...s,
         closedTabs: excludeSessionTabs(s.closedTabs, removedIds),
         fileTabs: s.fileTabs.filter((group) => !group.root || !removedIds.has(group.root)),
+        chatDocks: s.chatDocks.filter((item) => !item.session || !removedIds.has(item.session)),
         navigation: pruneNavigation(s.navigation, s.preferences.openTabs, s.board.workspacePath, removedIds),
       }));
       if (nextTabs.length !== prefsNow.openTabs.length) {
@@ -7619,6 +7804,7 @@ export function App() {
     const cur = ref.current;
     if (
       cur.fast?.status === 'confirming' ||
+      cur.diagnostics !== null ||
       cur.artifactLibrary !== null ||
       cur.phase !== 'ready' ||
       cur.setupReconfigure ||
@@ -8348,6 +8534,7 @@ export function App() {
     return (
       cur.phase === 'ready' &&
       cur.view === 'workbench' &&
+      !cur.diagnostics &&
       !cur.artifactLibrary &&
       cur.fast?.status !== 'confirming' &&
       !cur.setupReconfigure &&
@@ -8368,6 +8555,38 @@ export function App() {
     if (!input) return;
     input.focus();
     if (select) input.select();
+  }
+
+  function snapshotDiagnostics() {
+    const cur = ref.current;
+    return createDiagnosticCapture(cur.board, {
+      appVersion: cur.appVersion, platform: PLATFORM, desktop: isTauri(), narrow: cur.narrow,
+      running: runningSessionIdsOf(cur.board).length,
+    });
+  }
+
+  function openDiagnostics(action: DiagnosticAction, anchor: HTMLElement | null) {
+    const cur = ref.current;
+    if (cur.diagnostics || cur.paletteOpen || diagnosticsBlocked(cur) ||
+        (action !== 'inspect' && !isTauri())) return;
+    diagnosticsFocus.current = anchor;
+    const capture = snapshotDiagnostics();
+    update((s) => ({
+      ...s, diagnostics: { action, capture },
+      projectMenuAnchor: null, sessionMenu: null, worktreeMenuAnchor: null,
+    }));
+  }
+
+  function closeDiagnostics() {
+    if (!ref.current.diagnostics) return;
+    const anchor = diagnosticsFocus.current;
+    diagnosticsFocus.current = null;
+    update((s) => ({ ...s, diagnostics: null }));
+    requestAnimationFrame(() => {
+      const cur = ref.current;
+      if (cur.diagnostics || cur.paletteOpen || diagnosticsBlocked(cur)) return;
+      (anchor?.isConnected ? anchor : scrollerRef.current)?.focus({ preventScroll: true });
+    });
   }
 
   function openArtifacts(anchor: HTMLElement | null) {
@@ -8462,6 +8681,7 @@ export function App() {
       findIndex: 0,
       findTotal: 0,
       findRects: [],
+      findPreviewRows: [],
       projectMenuAnchor: null,
       worktreeMenuAnchor: null,
       worktreeCreateError: null,
@@ -8483,12 +8703,20 @@ export function App() {
       findIndex: 0,
       findTotal: 0,
       findRects: [],
+      findPreviewRows: [],
     }));
     restoreShellFocus(anchor);
   }
 
   function handleFindQuery(query: string) {
-    update((s) => (s.findOpen ? { ...s, findQuery: query, findIndex: 0 } : s));
+    update((s) => !s.findOpen || s.findQuery === query ? s : {
+      ...s, findQuery: query, findIndex: 0, findTotal: 0, findRects: [], findPreviewRows: [],
+    });
+  }
+
+  function pickFindPreview(row: FindPreview) {
+    update((s) => s.findOpen && s.preferences.findPreviews && s.findPreviewRows.includes(row)
+      ? { ...s, findIndex: row.index } : s);
   }
 
   function stepFind(delta: 1 | -1) {
@@ -8898,6 +9126,7 @@ export function App() {
           findIndex: 0,
           findTotal: 0,
           findRects: [],
+          findPreviewRows: [],
         }));
         return;
       }
@@ -8990,6 +9219,14 @@ export function App() {
       }
       case 'open-artifacts':
         openArtifacts(paletteAnchor);
+        return;
+      case 'inspect-diagnostics':
+      case 'open-diagnostics':
+      case 'save-diagnostics':
+        if (cur.paletteOpen) openDiagnostics(
+          id === 'open-diagnostics' ? 'open' : id === 'save-diagnostics' ? 'save' : 'inspect',
+          paletteAnchor,
+        );
         return;
       case 'cycle-agent':
       case 'reverse-cycle-agent':
@@ -9870,12 +10107,26 @@ export function App() {
    * Replace the staged attachment list (composer picker/paste/drop/remove).
    * In-memory only: nothing is written to localStorage.
    */
-  // An asynchronous picker or file read may finish after a session switch.
-  // Only accept the result in the workspace and session that initiated it.
+  // A picker may open synchronously between Enter and promise settlement,
+  // before React can render a disabled button. Token identity also prevents
+  // an old read's finally block from releasing a newer operation.
+  const beginAttachmentRead = useCallback((): AttachmentRead | null => {
+    const cur = ref.current;
+    if (cur.attachmentRead || cur.composerOwner !== state.composerOwner ||
+        cur.phase !== 'ready' || cur.view !== 'workbench' || cur.shellMode || cur.pendingSessionId ||
+        workerParentId(cur.board) !== null) return null;
+    const token = Symbol();
+    update((s) => ({ ...s, attachmentRead: token }));
+    return {
+      current: () => ref.current.attachmentRead === token,
+      release: () => update((s) => s.attachmentRead === token ? { ...s, attachmentRead: null } : s),
+    };
+  }, [state.composerOwner, update]);
+
   const handleAttachmentsChange = useCallback((next: PendingAttachment[]) => {
-    update((s) => !sameComposerOrigin(state.board, s.board) || s.pendingAttachments === next
+    update((s) => state.composerOwner !== s.composerOwner || s.pendingAttachments === next
       ? s : { ...s, pendingAttachments: next });
-  }, [update, state.board.activeSessionId, state.board.workspacePath]);
+  }, [update, state.composerOwner]);
 
   /**
    * T46: capture a selection or whole message into the composer's quote cards.
@@ -10492,7 +10743,7 @@ export function App() {
     const keymap = effectiveKeymap(cur.preferences.keymapOverrides, IS_MAC_PLATFORM);
     const action = resolveKeymapAction(event, keymap, IS_MAC_PLATFORM);
 
-    if (cur.artifactLibrary || cur.fast?.status === 'confirming') {
+    if (cur.diagnostics || cur.artifactLibrary || cur.fast?.status === 'confirming') {
       if (mod && !['a', 'c'].includes(key)) event.preventDefault();
       return;
     }
@@ -11410,13 +11661,14 @@ export function App() {
     })();
   }, [state.phase, state.setupReconfigure]);
 
-  // T72: remember the last dock tab (persisted) so the single dock toggle
-  // reopens where the user left off after a reload / workspace switch. The
-  // open state itself is transient: a fresh load always starts with the dock
-  // closed so the transcript stays quiet until a tool is asked for.
+  // T72 shared mode still starts closed. Per-chat recall has a separate
+  // store and never replaces the last shared tab with a chat's choice.
   useEffect(() => {
-    writeWorkspaceDockTab(state.workspaceDock.tab);
-  }, [state.workspaceDock.tab]);
+    if (!state.preferences.rememberChatPanels) writeWorkspaceDockTab(state.workspaceDock.tab);
+  }, [state.workspaceDock.tab, state.preferences.rememberChatPanels]);
+  useEffect(() => {
+    if (state.preferences.rememberChatPanels) writeChatDocks(state.chatDocks);
+  }, [state.chatDocks, state.preferences.rememberChatPanels]);
 
   // T22: keep persisted tabs/active tab in step with the live backend session.
   // Explicit tab actions set activeTabId first; this effect adds/reuses tabs
@@ -11970,8 +12222,12 @@ export function App() {
   useEffect(() => {
     if (!state.artifactLibrary) artifactFocus.current = null;
   }, [state.artifactLibrary]);
+  useEffect(() => {
+    if (!state.diagnostics) diagnosticsFocus.current = null;
+  }, [state.diagnostics]);
   const modalOpen =
     state.fast?.status === 'confirming' ||
+    state.diagnostics !== null ||
     state.artifactLibrary !== null ||
     showMcpPicker ||
     messageNavOpen ||
@@ -12105,6 +12361,8 @@ export function App() {
   const paletteCommandList = state.paletteOpen ? paletteCommands({
     fast: offersFast ? { armed: state.fast?.status === 'armed', blocked: speedBlocked } : undefined,
     artifactsBlocked: artifactsBlocked(state),
+    diagnosticsBlocked: diagnosticsBlocked(state),
+    diagnosticsFiles: isTauri(),
     textRenderingBlocked: settingsActionLocked(state) ? 'Another action is in progress'
       : !resolveTextRendering(state.preferences.textRendering).next ? 'Only Default is supported here' : undefined,
     modelPresets: presetChoices,
@@ -12157,8 +12415,15 @@ export function App() {
   // T46: quote cards never satisfy the send rule; `hasSendablePrompt` is the
   // shared pure predicate (raw prompt text or image attachments), used by
   // Composer's Send/Enter/Queue enablement and App's handleSend guard too.
+  const staged = useMemo(() => stagedMedia(state.pendingAttachments), [state.pendingAttachments]);
+  const checked = draftMedia(state, staged);
+  // Streaming turns should not invalidate the memoized composer while its
+  // compatibility, limits and warnings stay unchanged.
+  const media = useMemo(() => checked, [checked.input, checked.blocked, checked.warning, checked.command]);
   const canSend =
     workerParent === null &&
+    !media.blocked && !state.switchingModel && !state.switchingAgent &&
+    !state.attachmentRead &&
     state.phase === 'ready' &&
     !board.busy &&
     !state.resyncing &&
@@ -12225,79 +12490,77 @@ export function App() {
   useEffect(() => {
     if (state.findOpen) {
       findInputRef.current?.focus();
+    } else {
+      findReturnFocusRef.current = null;
     }
   }, [state.findOpen]);
 
-  // Rescan transcript matches whenever the query, transcript, session layout or
-  // panel width changes. Scanning is non-destructive (Range rects only), so
-  // React/markdown/code rendering is never mutated.
-  useEffect(() => {
-    if (!state.findOpen) return;
+  // The query cache is local to an open Find in a single composer. Text
+  // mutations are coalesced once per frame, including streamed Markdown and
+  // details toggled without a transcript event. The overlay is a sibling of
+  // content, so painting highlights cannot request another scan.
+  const findScan = useMemo(
+    () => state.findOpen && state.findQuery.trim() ? createTranscriptScanner(state.findQuery) : null,
+    [state.findOpen, state.findQuery, state.composerOwner],
+  );
+  const hasTranscript = turns.length > 0 || workerParent !== null;
+  useLayoutEffect(() => {
     const content = scrollContentRef.current;
     const scroller = scrollerRef.current;
-    if (!content || !scroller) {
-      update((s) =>
-        s.findTotal === 0 && s.findRects.length === 0 ? s : { ...s, findTotal: 0, findRects: [] },
-      );
+    if (!findScan || !content || !scroller) {
+      if (state.findOpen && state.findTotal) {
+        update((s) => ({ ...s, findTotal: 0, findIndex: 0, findRects: [], findPreviewRows: [] }));
+      }
       return;
     }
-    const scan = scanTranscriptFind(content, scroller, state.findQuery);
-    update((s) => {
-      if (!s.findOpen) return s;
-      const nextIndex = scan.total === 0 ? 0 : Math.min(Math.max(0, s.findIndex), scan.total - 1);
-      return { ...s, findTotal: scan.total, findRects: scan.rects, findIndex: nextIndex };
-    });
-  }, [
-    state.findOpen,
-    state.findQuery,
-    state.board.activeSessionId,
-    state.workspaceDock,
-    state.preferences.zoom,
-    contentRevision,
-  ]);
-
-  // Keep highlights aligned on window resize / panel reflow (inspector,
-  // sidebar narrow mode) without rescanning on every scroll tick.
-  useEffect(() => {
-    if (!state.findOpen) return;
+    const refresh = () => {
+      const cur = ref.current;
+      if (cur.composerOwner !== state.composerOwner || !cur.findOpen ||
+          cur.findQuery !== state.findQuery || content !== scrollContentRef.current) return;
+      const scan = findScan(content, scroller, cur.findIndex, cur.preferences.findPreviews);
+      update((s) => ({
+        ...s, findTotal: scan.total, findRects: scan.rects, findPreviewRows: scan.previews,
+        findIndex: Math.max(0, Math.min(scan.total - 1, s.findIndex)),
+      }));
+    };
+    refresh();
     let frame = 0;
-    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(rescan);
-    function rescan() {
-      cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(() => {
-        const content = scrollContentRef.current;
-        const scroller = scrollerRef.current;
-        if (!content || !scroller) return;
-        const scan = scanTranscriptFind(content, scroller, ref.current.findQuery);
-        update((s) =>
-          s.findOpen
-            ? {
-                ...s,
-                findTotal: scan.total,
-                findRects: scan.rects,
-                findIndex:
-                  scan.total === 0 ? 0 : Math.min(Math.max(0, s.findIndex), scan.total - 1),
-              }
-            : s,
-        );
-      });
-    }
-    if (observer && scrollerRef.current) observer.observe(scrollerRef.current);
-    window.addEventListener('resize', rescan);
+    const schedule = () => {
+      if (frame) return;
+      frame = requestAnimationFrame(() => { frame = 0; refresh(); });
+    };
+    const mutations = new MutationObserver(schedule);
+    mutations.observe(content, {
+      childList: true, subtree: true, characterData: true, attributes: true,
+      attributeFilter: ['hidden', 'aria-hidden', 'open'],
+    });
+    const resize = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(schedule);
+    resize?.observe(scroller);
+    resize?.observe(content);
+    window.addEventListener('resize', schedule);
     return () => {
-      observer?.disconnect();
-      window.removeEventListener('resize', rescan);
+      mutations.disconnect();
+      resize?.disconnect();
+      window.removeEventListener('resize', schedule);
       cancelAnimationFrame(frame);
     };
-  }, [state.findOpen]);
+  }, [findScan, hasTranscript, state.findIndex, state.preferences.findPreviews, state.preferences.zoom,
+    state.workspaceDock, update]);
 
   // Bring the active match into view (centered in the transcript scroller).
+  const centeredFind = useRef<string | null>(null);
   useEffect(() => {
-    if (!state.findOpen || state.findTotal === 0 || state.findQuery.trim().length === 0) return;
+    if (!state.findOpen || state.findTotal === 0 || state.findQuery.trim().length === 0) {
+      centeredFind.current = null;
+      return;
+    }
     const scroller = scrollerRef.current;
     if (!scroller) return;
     const current = state.findRects.find((rect) => rect.index === state.findIndex);
     if (!current) return;
+    const targetKey = JSON.stringify([state.findQuery, state.findIndex, current.top, current.height, scroller.clientHeight]);
+    if (centeredFind.current === targetKey) return;
+    centeredFind.current = targetKey;
     const max = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
     const target = Math.min(
       max,
@@ -12351,6 +12614,13 @@ export function App() {
   const reviewDockActive = dockTabOpen(state.workspaceDock, 'review');
   const browserDockActive = dockTabOpen(state.workspaceDock, 'browser');
   const inspectorDockActive = dockTabOpen(state.workspaceDock, 'inspector');
+  const dockScope = state.preferences.rememberChatPanels
+    ? JSON.stringify([board.workspacePath, board.activeSessionId, board.activeSession?.id]) : undefined;
+  useEffect(() => {
+    if (dockScope === undefined) return;
+    reviewReturnFocusRef.current = null;
+    browserReturnFocusRef.current = null;
+  }, [dockScope]);
   const workbenchActionsVisible =
     state.phase === 'ready' && state.view === 'workbench' && !state.setupReconfigure;
 
@@ -13151,6 +13421,7 @@ export function App() {
         onRemoteTailscaleEnable={handleRemoteTailscaleEnable}
         onRemoteTailscaleDisable={handleRemoteTailscaleDisable}
         onCheckUpdates={() => void handleCheckUpdates()}
+        onInspectDiagnostics={(anchor) => openDiagnostics('inspect', anchor)}
         onRequestInstall={handleRequestInstall}
         onCancelInstall={handleCancelInstall}
         onConfirmInstall={() => void handleConfirmInstall()}
@@ -13216,6 +13487,9 @@ export function App() {
     ) : null;
 
   const emptyThread = turns.length === 0 && workerParent === null;
+  const recovery = state.rejected && ownsRejectedDraft(state, state.rejected) && !state.shellMode
+    ? state.rejected : null;
+  const restoreBlocked = recovery && !canRestoreDraft(state, recovery);
 
   const composerDock = (
     <div className="composer-dock">
@@ -13248,6 +13522,24 @@ export function App() {
           />
         ) : (
           <>
+            {recovery && (
+              <div className="composer-recovery">
+                <div role="status">
+                  <strong>Unsent message</strong>
+                  <span className="muted">{state.fast ? 'Turn off Fast mode before restoring.' : restoreBlocked
+                    ? 'Finish or clear the current draft before restoring.'
+                    : 'Restore the earlier draft and its context to review before sending.'}</span>
+                </div>
+                <button className="button" type="button" disabled={!!restoreBlocked}
+                  onClick={() => resolveRejectedDraft(recovery, true)}>
+                  <RotateCcw size={13} aria-hidden="true" /> Restore
+                </button>
+                <button className="icon-button" type="button" aria-label="Discard unsent message"
+                  title="Discard unsent message" onClick={() => resolveRejectedDraft(recovery, false)}>
+                  <X size={14} aria-hidden="true" />
+                </button>
+              </div>
+            )}
             {activeQueue.length > 0 && (
               <QueuedFollowUps
                 items={activeQueue}
@@ -13312,6 +13604,8 @@ export function App() {
               onAttachError={onAttachErrorStable}
               attachments={state.pendingAttachments}
               onAttachmentsChange={handleAttachmentsChange}
+              onBeginAttachmentRead={beginAttachmentRead}
+              media={media}
               quotes={state.quotes}
               onRemoveQuote={handleRemoveQuote}
               onClearQuotes={handleClearQuotes}
@@ -13420,6 +13714,8 @@ export function App() {
                   query={state.findQuery}
                   current={state.findIndex}
                   total={state.findTotal}
+                  previews={state.findPreviewRows}
+                  onPick={pickFindPreview}
                   inputRef={findInputRef}
                   onQueryChange={handleFindQuery}
                   onNext={() => stepFind(1)}
@@ -13444,6 +13740,8 @@ export function App() {
                     query={state.findQuery}
                     current={state.findIndex}
                     total={state.findTotal}
+                    previews={state.findPreviewRows}
+                    onPick={pickFindPreview}
                     inputRef={findInputRef}
                     onQueryChange={handleFindQuery}
                     onNext={() => stepFind(1)}
@@ -13527,6 +13825,7 @@ export function App() {
           mounted (hidden while inactive): the Browser keeps receiving backend
           state and each panel's own open/reset semantics are unchanged. */}
       <WorkspaceDock
+        chatScope={dockScope}
         open={state.workspaceDock.open}
         tab={state.workspaceDock.tab}
         expanded={state.workspaceDock.expanded}
@@ -13542,6 +13841,7 @@ export function App() {
         onClose={() => closeDock(true)}
       >
         <FilesPanel
+          key={dockScope && 'files-' + dockScope}
           open={filesDockActive}
           workspacePath={board.workspacePath}
           activePath={state.fileViewerOpen ? state.fileViewerPath : null}
@@ -13564,6 +13864,7 @@ export function App() {
         />
 
         <ReviewPanel
+          key={dockScope && 'review-' + dockScope}
           open={reviewDockActive}
           navigation={fileNavigation}
           sessionId={board.activeSessionId}
@@ -14050,6 +14351,13 @@ export function App() {
           onConfirm={() => finishFastChoice(state.fast, true)}
         />
       )}
+      {state.diagnostics && (
+        <DiagnosticsDialog
+          {...state.diagnostics}
+          onRefresh={snapshotDiagnostics}
+          onClose={closeDiagnostics}
+        />
+      )}
       {state.artifactLibrary && (
         <ArtifactLibrary
           {...state.artifactLibrary}
@@ -14104,6 +14412,7 @@ export function App() {
       {state.modelPickerOpen && state.phase === 'ready' && !state.setupReconfigure && (
         <ModelPickerDialog
           models={board.models}
+          staged={state.pendingAttachments.length && !media.command ? staged : undefined}
           presets={workerParent === null ? {
             choices: presetChoices,
             currentLabel: currentProfile ? presetLabel(currentProfile) : 'Choose an available model first.',

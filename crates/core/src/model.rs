@@ -5,6 +5,7 @@
 
 use crate::provider::ReasoningEffort;
 use serde::{Deserialize, Serialize};
+use std::{collections::BTreeSet, num::NonZeroUsize};
 
 /// Provider implementation kind for a `[[providers]]` catalog entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -22,6 +23,73 @@ pub struct ProviderSpec {
     pub kind: ProviderKind,
     pub base_url: String,
     pub api_key_env: String,
+}
+
+/// Allowed image formats on one exact model route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum ImageInput {
+    #[serde(rename = "image/png")]
+    Png,
+    #[serde(rename = "image/jpeg")]
+    Jpeg,
+    #[serde(rename = "image/gif")]
+    Gif,
+    #[serde(rename = "image/webp")]
+    Webp,
+}
+
+impl ImageInput {
+    /// Canonical MIME type used for wire data and UI filtering.
+    pub const fn mime(self) -> &'static str {
+        match self {
+            Self::Png => "image/png",
+            Self::Jpeg => "image/jpeg",
+            Self::Gif => "image/gif",
+            Self::Webp => "image/webp",
+        }
+    }
+}
+
+/// How the configured route accepts inline PDF documents. No mode
+/// authorizes uploading a file to a separate storage endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PdfInput {
+    /// The selected model takes inline documents.
+    Native,
+    /// A direct provider extracts document content before generation.
+    Parsed,
+    /// A gateway may use a separate paid parser.
+    Gateway,
+    /// This route does not accept inline documents.
+    Unsupported,
+}
+
+/// Optional, route-specific limits. Absent values leave older or custom
+/// catalogs unrestricted within the harness's own safety limits.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct InputMedia {
+    /// Empty explicitly disables images. An absent list leaves support unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub images: Option<BTreeSet<ImageInput>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pdf: Option<PdfInput>,
+    /// Maximum image count across user and tool messages in a single request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_images: Option<NonZeroUsize>,
+    /// Inclusive upper bound for the sum of base64 image lengths.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_encoded_image_bytes: Option<NonZeroUsize>,
+}
+
+impl InputMedia {
+    /// Does the catalog permit a supported, already-validated image format?
+    pub fn permits_image(&self, mime: &str) -> bool {
+        self.images
+            .as_ref()
+            .is_none_or(|allowed| allowed.iter().any(|format| format.mime() == mime))
+    }
 }
 
 /// One `[[models]]` entry from `config/models.toml`.
@@ -42,6 +110,9 @@ pub struct ModelSpec {
     /// and must never be substituted automatically.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retired_replacement: Option<String>,
+    /// File support at the configured provider endpoint, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_media: Option<InputMedia>,
     #[serde(default)]
     pub supports_caching: bool,
     #[serde(default)]

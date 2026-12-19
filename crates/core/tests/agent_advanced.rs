@@ -269,6 +269,7 @@ fn cheap_model() -> ModelSpec {
         supports_thinking: false,
         reasoning_efforts: None,
         retired_replacement: None,
+        input_media: None,
         supports_caching: false,
         input_cost_per_mtok: 0.5,
         output_cost_per_mtok: 1.5,
@@ -284,6 +285,7 @@ fn general_model() -> ModelSpec {
         supports_thinking: false,
         reasoning_efforts: None,
         retired_replacement: None,
+        input_media: None,
         supports_caching: false,
         input_cost_per_mtok: 1.0,
         output_cost_per_mtok: 4.0,
@@ -299,6 +301,7 @@ fn custom_model() -> ModelSpec {
         supports_thinking: false,
         reasoning_efforts: None,
         retired_replacement: None,
+        input_media: None,
         supports_caching: false,
         input_cost_per_mtok: 2.0,
         output_cost_per_mtok: 8.0,
@@ -314,6 +317,7 @@ fn default_model() -> ModelSpec {
         supports_thinking: false,
         reasoning_efforts: None,
         retired_replacement: None,
+        input_media: None,
         supports_caching: false,
         input_cost_per_mtok: 3.0,
         output_cost_per_mtok: 15.0,
@@ -5638,6 +5642,67 @@ mod background_explore {
         assert_eq!(results[5].output, "Explore thread alpha\nlater summary");
         assert!(results[6].is_error);
         assert!(results[..6].iter().all(|r| !r.is_error));
+    }
+
+    #[tokio::test]
+    async fn batch_cancellation_stops_only_requested_workers_and_rejects_ambiguous_arguments() {
+        let gate = Arc::new(Gate::default());
+        let child = Arc::new(ScriptedProvider::new(vec![
+            call("hold1", "gate", json!({})),
+            call("hold2", "gate", json!({})),
+            call("hold3", "gate", json!({})),
+            answer("sibling kept"),
+        ]));
+        let mut h = harness(
+            Options::new(vec![
+                start("alpha"),
+                call("ready1", "gate", json!({})),
+                start("beta"),
+                call("ready2", "gate", json!({})),
+                start("gamma"),
+                call("ready3", "gate", json!({})),
+                call(
+                    "wrong",
+                    "subagent",
+                    json!({"action":"wait","ids":["alpha"]}),
+                ),
+                call(
+                    "both",
+                    "subagent",
+                    json!({"action":"cancel","ids":["beta"],"thread":"alpha"}),
+                ),
+                call(
+                    "missing",
+                    "subagent",
+                    json!({"action":"cancel","ids":["alpha","other"]}),
+                ),
+                call(
+                    "stop",
+                    "subagent",
+                    json!({"action":"cancel","ids":["alpha","beta","thread:alpha"]}),
+                ),
+                call("release", "gate", json!({"release":true})),
+                action("collect", "gamma", "wait"),
+                answer("parent answer"),
+            ])
+            .with_tools(vec![gate.clone()])
+            .with_subagent(SubagentConfig::new(child, cheap_model())),
+        );
+        let results = finish(&mut h).await;
+        assert!(results[6..9].iter().all(|r| r.is_error));
+        assert!(!results[9].is_error);
+        assert_eq!(
+            results[9].output,
+            "Cancelled thread alpha.\nCancelled thread beta."
+        );
+        assert_eq!(results[11].output, "sibling kept");
+        assert!(gate
+            .children
+            .lock()
+            .unwrap()
+            .iter()
+            .take(2)
+            .all(CancellationToken::is_cancelled));
     }
 
     #[tokio::test]

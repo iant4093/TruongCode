@@ -74,8 +74,8 @@ fn prompt(raw: &str) -> Result<String, String> {
     Ok(normalized)
 }
 
-pub(super) async fn launch(args: InteractiveArgs) -> Result<i32, CliError> {
-    Box::pin(launch_with_layout(args, None)).await
+pub(super) async fn launch(args: InteractiveArgs, auto: bool) -> Result<i32, CliError> {
+    Box::pin(launch_with_layout(args, None, auto)).await
 }
 
 pub(super) async fn launch_mini(args: MiniArgs) -> Result<i32, CliError> {
@@ -84,10 +84,14 @@ pub(super) async fn launch_mini(args: MiniArgs) -> Result<i32, CliError> {
     } else {
         args.replay_limit.get()
     };
-    Box::pin(launch_with_layout(args.interactive, Some(limit))).await
+    Box::pin(launch_with_layout(args.interactive, Some(limit), false)).await
 }
 
-async fn launch_with_layout(args: InteractiveArgs, mini: Option<usize>) -> Result<i32, CliError> {
+async fn launch_with_layout(
+    args: InteractiveArgs,
+    mini: Option<usize>,
+    auto: bool,
+) -> Result<i32, CliError> {
     let root = match args.directory {
         Some(dir) => dir,
         None => runtime::current_workspace_root()?,
@@ -115,6 +119,7 @@ async fn launch_with_layout(args: InteractiveArgs, mini: Option<usize>) -> Resul
         .with_paths(paths.clone())
         .with_mode(mode);
     options.mini_replay = mini;
+    options.auto_approve = auto;
     let runtime_options = options.runtime_options().with_repository(repository);
     tui::terminal::install_panic_hook();
     let mut variant_defaults = None;

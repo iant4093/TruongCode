@@ -2,6 +2,8 @@
 //! `reasoning_details` for encrypted and signed tool continuations.
 //! <https://openrouter.ai/docs/guides/best-practices/reasoning-tokens>
 
+mod files;
+
 use super::{
     routes::{Binding, Transcript, MAX_PARTS},
     CompletionRequest, Message, MessagePart, StreamChunk,
@@ -12,7 +14,10 @@ use serde_json::{json, Value};
 const ENDPOINT: &str = "https://openrouter.ai/api/v1/chat/completions";
 const PROVIDER: &str = "openrouter_chat";
 
-pub(super) struct Scope(Option<Binding>);
+pub(super) struct Scope {
+    binding: Option<Binding>,
+    files: Option<Box<files::Scope>>,
+}
 
 impl Scope {
     pub(super) fn new(provider: &str, endpoint: &str, model: &str, key: &str) -> Option<Self> {
@@ -22,25 +27,48 @@ impl Scope {
         // A router or moving alias can choose a different upstream model on
         // each turn. Keep the normal request controls, with no private replay.
         let fixed = !model.starts_with("openrouter/") && !model.starts_with('~');
-        Some(Self(fixed.then(|| {
-            Binding::new(
-                "TruongCode OpenRouter reasoning details key v1",
-                provider,
-                endpoint,
-                model,
-                key,
-            )
-        })))
+        Some(Self {
+            binding: fixed.then(|| {
+                Binding::new(
+                    "TruongCode OpenRouter reasoning details key v1",
+                    provider,
+                    endpoint,
+                    model,
+                    key,
+                )
+            }),
+            files: if fixed {
+                files::Scope::for_model(model, key)
+            } else {
+                None
+            },
+        })
     }
 
     pub(super) fn bind(&mut self, request: &CompletionRequest) {
-        if let Some(binding) = &mut self.0 {
+        if let Some(binding) = &mut self.binding {
             binding.bind(request);
+        }
+        if self
+            .files
+            .as_mut()
+            .is_some_and(|files| files.bind(request).is_none())
+        {
+            self.files = None;
         }
     }
 
     pub(super) fn restore(&self, previous: &Message, message: &Message) -> Option<History> {
-        let (parts, records) = self.0.as_ref()?.restore(PROVIDER, previous, message)?;
+        let binding = self.binding.as_ref()?;
+        let (parts, records, annotations) =
+            if let Some((parts, records)) = binding.restore(files::PROVIDER, previous, message) {
+                let (sealed, details) = records.split_last()?;
+                let annotations = self.files.as_ref()?.restore(previous, message, sealed)?;
+                (parts, details, annotations)
+            } else {
+                let (parts, records) = binding.restore(PROVIDER, previous, message)?;
+                (parts, records, Vec::new())
+            };
         let reasoning = parts
             .iter()
             .filter_map(|part| match part {
@@ -53,6 +81,11 @@ impl Scope {
             .collect::<String>();
         let mut details = Vec::with_capacity(records.len());
         for record in records {
+            // The record discriminator may have been edited independently.
+            // Never serialize a sealed PDF record as a reasoning detail.
+            if text_field(record).is_none() && record["type"] != "reasoning.encrypted" {
+                return None;
+            }
             let mut detail = record.clone();
             if let Some(field) = text_field(record) {
                 if let Some(range) = record.get(field) {
@@ -66,6 +99,7 @@ impl Scope {
         Some(History {
             reasoning,
             reasoning_details: details,
+            annotations,
         })
     }
 }
@@ -76,6 +110,8 @@ pub(super) struct History {
     reasoning: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     reasoning_details: Vec<Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    annotations: Vec<Value>,
 }
 
 fn text_field(detail: &Value) -> Option<&'static str> {
@@ -90,23 +126,40 @@ pub(super) struct Capture {
     transcript: Transcript,
     details: Vec<Value>,
     visible_bytes: usize,
+    files: Option<Box<files::Capture>>,
+    has_answer: bool,
 }
 
 impl Capture {
     pub(super) fn new(scope: Scope) -> Option<Self> {
         Some(Self {
-            transcript: Transcript::new(scope.0?)?,
+            transcript: Transcript::new(scope.binding?)?,
             details: Vec::new(),
             visible_bytes: 0,
+            files: scope.files.and_then(|files| files.capture()),
+            has_answer: false,
         })
     }
 
     pub(super) fn observe(&mut self, chunk: &StreamChunk) -> Option<()> {
         self.transcript.observe(chunk)?;
+        self.has_answer |= matches!(chunk, StreamChunk::ToolCallStart { .. })
+            || matches!(chunk, StreamChunk::TextDelta(text) if !text.trim().is_empty());
         if let StreamChunk::ReasoningDelta(delta) = chunk {
             self.visible_bytes = self.visible_bytes.checked_add(delta.len())?;
         }
         Some(())
+    }
+
+    pub(super) fn annotations(&mut self, frame: &Value, after_finish: bool) {
+        if self
+            .files
+            .as_mut()
+            .is_some_and(|files| files.observe(frame, after_finish).is_none())
+        {
+            // Annotation failures do not corrupt independent signed reasoning.
+            self.files = None;
+        }
     }
 
     /// Store only byte ranges into displayed reasoning, and never expose
@@ -165,7 +218,15 @@ impl Capture {
         Some(())
     }
 
-    pub(super) fn finish(self) -> Option<StreamChunk> {
+    pub(super) fn finish(mut self) -> Option<StreamChunk> {
+        if self.has_answer && self.details.len() < MAX_PARTS {
+            if let Some(sealed) = self.files.and_then(|files| files.finish()) {
+                if sealed.len() <= self.transcript.bytes {
+                    self.details.push(json!({"file_v1":sealed}));
+                    return self.transcript.finish(files::PROVIDER, self.details);
+                }
+            }
+        }
         if self.visible_bytes == 0 && self.details.is_empty() {
             return None;
         }

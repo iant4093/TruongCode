@@ -2278,14 +2278,18 @@ fn custom_provider_routes_do_not_inherit_endpoint_specific_effort_controls() {
     custom.providers[0].base_url = "https://example.invalid/v1".into();
     let merged = merge_model_catalogs(&bundled, &custom);
     assert_eq!(merged.model(id).unwrap().reasoning_efforts, None);
+    assert!(bundled.model(id).unwrap().input_media.is_some());
+    assert_eq!(merged.model(id).unwrap().input_media, None);
     assert_eq!(
         merged.model("muse-ember-1.1"),
         bundled.model("muse-ember-1.1")
     );
     let mut model = bundled.model(id).unwrap().clone();
     model.reasoning_efforts = Some(vec![ReasoningEffort::Minimal]);
+    let declared = model.input_media.clone();
     custom.models.push(model);
     let merged = merge_model_catalogs(&bundled, &custom);
+    assert_eq!(merged.model(id).unwrap().input_media, declared);
     assert_eq!(
         merged.model(id).unwrap().reasoning_efforts(),
         [ReasoningEffort::Minimal]

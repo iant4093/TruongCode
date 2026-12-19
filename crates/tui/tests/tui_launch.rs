@@ -163,3 +163,23 @@ fn mini_replay_defaults_and_flags_preserve_interactive_launch_validation() {
         );
     }
 }
+
+#[test]
+fn auto_is_explicit_on_the_root_or_run_and_cannot_leak_to_other_subcommands() {
+    assert!(!Cli::try_parse_from(["opencode-rs"]).unwrap().auto);
+    for flag in ["--auto", "--yolo", "--dangerously-skip-permissions"] {
+        let root = Cli::try_parse_from(["opencode-rs", flag, "-p", "ask"]).unwrap();
+        assert!(root.command.is_none() && root.auto);
+        assert_eq!(root.interactive.prompt.as_deref(), Some("ask"));
+        let run = Cli::try_parse_from(["opencode-rs", "run", flag, "ask"]).unwrap();
+        assert!(!run.auto);
+        assert!(matches!(run.command,Some(Command::Run(options)) if options.yes));
+        for args in [
+            ["opencode-rs", "mini", flag],
+            ["opencode-rs", "tui", flag],
+            ["opencode-rs", flag, "models"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err());
+        }
+    }
+}

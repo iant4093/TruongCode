@@ -6,14 +6,125 @@ use super::{
     content,
     routes::{Binding, Transcript, MAX_BYTES},
     CompletionRequest, Message, MessagePart, ProviderError, ReasoningEffort, StreamChunk,
-    WireContent,
+    ToolResultImage, WireContent, WireContentPart, WireMessage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 
 const ENDPOINT: &str = "https://api.mistral.ai/v1/chat/completions";
 const PROVIDER: &str = "mistral_chat";
 const MAX_UNITS: usize = 65_536;
+
+/// These other bundled models use the same Chat transport. Their effort
+/// controls and stream handling stay on the compatible provider defaults.
+pub(super) fn history_only(provider: &str, endpoint: &str, model: &str) -> bool {
+    provider == "mistral"
+        && endpoint == ENDPOINT
+        && matches!(
+            model,
+            "mistral-medium-2604" | "zai-glm-5-4" | "deepseek-v4-1-flash-1017"
+        )
+}
+
+/// Mistral accepts images inside tool messages. Keep them on the tool
+/// result instead of manufacturing an extra user turn with filenames.
+pub(super) fn tool_content(output: &str, images: &[ToolResultImage]) -> WireContent {
+    if images.is_empty() {
+        return WireContent::Text(output.into());
+    }
+    let mut content = Vec::with_capacity(images.len() + 1);
+    if !output.is_empty() {
+        content.push(json!({"type":"text","text":output}));
+    }
+    content.extend(images.iter().map(|image| {
+        json!({"type":"image_url","image_url":format!("data:{};base64,{}", image.media_type, image.data)})
+    }));
+    WireContent::Mistral(content)
+}
+
+// https://github.com/mistralai/mistral-common/blob/main/src/mistral_common/protocol/instruct/validator.py
+fn valid_id(id: &str) -> bool {
+    id.len() == 9 && id.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
+fn candidate(id: &str, offset: u64) -> String {
+    const ALPHABET: &[u8; 62] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let digest = blake3::derive_key("TruongCode Mistral tool call ID v1", id.as_bytes());
+    let mut prefix = [0; 8];
+    prefix.copy_from_slice(&digest[..8]);
+    let mut number = u64::from_le_bytes(prefix).wrapping_add(offset);
+    let mut output = String::with_capacity(9);
+    for _ in 0..9 {
+        output.push(char::from(ALPHABET[(number % 62) as usize]));
+        number /= 62;
+    }
+    output
+}
+
+/// Normalize only outgoing IDs after authentication. Reserve the complete
+/// set of valid IDs first so an earlier imported call cannot take a later
+/// native call's ID. Calls and results share the same projection.
+pub(super) fn project(messages: &mut [WireMessage]) -> Result<(), ProviderError> {
+    let mut reserved: HashSet<String> = messages
+        .iter()
+        .flat_map(|row| {
+            row.tool_calls
+                .iter()
+                .map(|call| &call.id)
+                .chain(row.tool_call_id.iter())
+        })
+        .filter(|id| valid_id(id))
+        .cloned()
+        .collect();
+    let mut mapped = HashMap::<String, String>::new();
+    for row in messages {
+        for id in row
+            .tool_calls
+            .iter_mut()
+            .map(|call| &mut call.id)
+            .chain(row.tool_call_id.iter_mut())
+        {
+            if valid_id(id) {
+                continue;
+            }
+            if id.trim().is_empty() {
+                return Err(ProviderError::Unsupported {
+                    message: "Mistral requires a nonempty tool call ID.".into(),
+                });
+            }
+            if let Some(prior) = mapped.get(id) {
+                id.clone_from(prior);
+                continue;
+            }
+            let output = (0..=reserved.len() as u64)
+                .map(|offset| candidate(id, offset))
+                .find(|proposed| !reserved.contains(proposed))
+                .ok_or_else(|| ProviderError::Unsupported {
+                    message: "Unable to assign a unique Mistral tool call ID.".into(),
+                })?;
+            reserved.insert(output.clone());
+            mapped.insert(std::mem::replace(id, output.clone()), output);
+        }
+        // https://docs.mistral.ai/studio/document-processing/document-qna
+        if let Some(WireContent::Parts(parts)) = &mut row.content {
+            let projected = std::mem::take(parts)
+                .into_iter()
+                .map(|part| match part {
+                    WireContentPart::Text { text } => json!({"type":"text","text":text}),
+                    WireContentPart::ImageUrl { image_url } => {
+                        json!({"type":"image_url","image_url":image_url.url})
+                    }
+                    WireContentPart::File { file } => {
+                        json!({"type":"document_url","document_url":file.file_data})
+                    }
+                })
+                .collect();
+            row.content = Some(WireContent::Mistral(projected));
+        }
+    }
+    Ok(())
+}
 
 enum Model {
     Large,
@@ -348,6 +459,161 @@ mod tests {
             assert_eq!(body["reasoning_effort"], "max");
             assert_eq!(body["stream_options"]["include_usage"], true);
         }
+    }
+
+    const BUNDLED: [&str; 6] = [
+        MODEL,
+        "mistral-small-2603",
+        "mistral-medium-2604",
+        "magistral-medium-latest",
+        "zai-glm-5-4",
+        "deepseek-v4-1-flash-1017",
+    ];
+
+    #[test]
+    fn stable_projected_ids_reserve_later_native_ids_and_match_reordered_results() {
+        let imported = "toolu_imported";
+        let reserved = candidate(imported, 0);
+        let mut req = request();
+        req.messages.push(message(
+            Role::Assistant,
+            vec![
+                MessagePart::tool_call(imported, "read", json!({"path":"unchanged"})),
+                MessagePart::tool_call(&reserved, "list", json!({})),
+                MessagePart::tool_call("other_λ", "read", json!({})),
+            ],
+        ));
+        req.messages.push(message(
+            Role::Tool,
+            vec![
+                MessagePart::tool_result("other_λ", "read", "third", false, false),
+                MessagePart::tool_result(imported, "read", "first", false, false),
+                MessagePart::tool_result(&reserved, "list", "second", false, false),
+            ],
+        ));
+        let saved = req.messages.clone();
+        for model in BUNDLED {
+            req.model_id = model.into();
+            let (_, _, body) = direct().prepare(&req, false).unwrap();
+            let messages = &body["messages"];
+            let calls = &messages[2]["tool_calls"];
+            let ids = calls
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|call| call["id"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(ids.len(), 3);
+            assert!(ids.iter().all(|id| valid_id(id)));
+            assert_eq!(ids.iter().collect::<HashSet<_>>().len(), 3);
+            assert_eq!(ids[1], reserved);
+            assert_eq!(ids[0], candidate(imported, 1));
+            assert_eq!(messages[3]["tool_call_id"], ids[2]);
+            assert_eq!(messages[4]["tool_call_id"], ids[0]);
+            assert_eq!(messages[5]["tool_call_id"], ids[1]);
+            assert_eq!(calls[0]["function"]["arguments"], r#"{"path":"unchanged"}"#);
+            assert_eq!(direct().prepare(&req, false).unwrap().2, body);
+            assert_eq!(req.messages, saved);
+        }
+        req.model_id = MODEL.into();
+        let (_, _, raw) = client("mistral", "https://relay.invalid/v1", KEY)
+            .prepare(&req, false)
+            .unwrap();
+        assert_eq!(raw["messages"][2]["tool_calls"][0]["id"], imported);
+        assert_eq!(raw["messages"][4]["tool_call_id"], imported);
+    }
+
+    #[test]
+    fn mistral_projects_pdf_and_image_urls_in_place_and_keeps_tool_images_on_tool_role() {
+        let mut req = request();
+        req.messages[0].parts = vec![
+            MessagePart::text("Check."),
+            MessagePart::image("image/png", "AA==", None),
+            MessagePart::document(
+                "application/pdf",
+                "JVBERi0=",
+                Some("private-name.pdf".into()),
+            ),
+            MessagePart::text("End."),
+        ];
+        req.messages.push(message(
+            Role::Assistant,
+            vec![MessagePart::tool_call("ab1234567", "read", json!({}))],
+        ));
+        req.messages.push(message(
+            Role::Tool,
+            vec![MessagePart::tool_result_with_images(
+                "ab1234567",
+                "read",
+                "preview",
+                false,
+                false,
+                vec![ToolResultImage::new(
+                    "image/png",
+                    "AQ==",
+                    Some("private-name.png".into()),
+                )],
+            )],
+        ));
+        req.messages
+            .push(message(Role::User, vec![MessagePart::text("Continue.")]));
+        for model in BUNDLED {
+            req.model_id = model.into();
+            let (_, _, body) = direct().prepare(&req, false).unwrap();
+            let rows = body["messages"].as_array().unwrap();
+            assert_eq!(rows.len(), 5);
+            assert_eq!(
+                rows[1]["content"],
+                json!([
+                    {"type":"text","text":"Check."},
+                    {"type":"image_url","image_url":"data:image/png;base64,AA=="},
+                    {"type":"document_url","document_url":"data:application/pdf;base64,JVBERi0="},
+                    {"type":"text","text":"End."},
+                ])
+            );
+            assert_eq!(
+                rows[3],
+                json!({
+                    "role":"tool","tool_call_id":"ab1234567","content":[
+                        {"type":"text","text":"preview"},
+                        {"type":"image_url","image_url":"data:image/png;base64,AQ=="}
+                    ]
+                })
+            );
+            assert_eq!(rows[4]["content"], "Continue.");
+            assert!(!body.to_string().contains("private-name"));
+        }
+        for (id, url, model) in [
+            ("other", ENDPOINT, MODEL),
+            ("mistral", "https://relay.invalid/v1", MODEL),
+            ("mistral", ENDPOINT, "unknown"),
+        ] {
+            req.model_id = model.into();
+            let (_, _, body) = client(id, url, KEY).prepare(&req, false).unwrap();
+            let rows = &body["messages"];
+            assert_eq!(
+                rows[1]["content"][1]["image_url"]["url"],
+                "data:image/png;base64,AA=="
+            );
+            assert_eq!(rows[1]["content"][2]["type"], "file");
+            assert_eq!(rows[4]["role"], "user");
+            assert_eq!(rows[5]["content"], "Continue.");
+        }
+    }
+
+    #[test]
+    fn empty_mistral_call_ids_are_not_replaced_with_synthetic_calls() {
+        let mut req = request();
+        req.messages.push(message(
+            Role::Assistant,
+            vec![MessagePart::tool_call(
+                " ",
+                "edit",
+                json!({"value":"PRIVATE"}),
+            )],
+        ));
+        assert!(matches!(direct().prepare(&req,false),
+            Err(ProviderError::Unsupported{ message }) if !message.contains("PRIVATE")));
     }
 
     fn captured() -> CompletionRequest {

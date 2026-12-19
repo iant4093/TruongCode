@@ -61,6 +61,15 @@ function models(ids: string[]): ModelDto[] {
 }
 
 describe('UI preference defaults', () => {
+  it('opts into panel recall only for a saved true value', () => {
+    for (const bad of [undefined, null, 'true', 1, false]) {
+      expect(parsePreferences({ rememberChatPanels: bad }).rememberChatPanels).toBe(false);
+    }
+    const storage = memoryStorage();
+    savePreferences(parsePreferences({ rememberChatPanels: true, sidebarVisible: false }), storage);
+    expect(loadPreferences(storage)).toMatchObject({ rememberChatPanels: true, sidebarVisible: false });
+  });
+
   it('keeps source line wrapping independent of wrapped transcript code', () => {
     const storage = memoryStorage();
     expect(parsePreferences({ wrapFileLines: 'yes', wrapCodeBlocks: true })).toMatchObject({
@@ -74,13 +83,15 @@ describe('UI preference defaults', () => {
     const storage = memoryStorage();
     const settings = {
       timelineWidth: 'wide', wrapCodeBlocks: true, foldUserMessages: true, scrollToBottomOnSubmit: false,
+      findPreviews: true,
       zoom: 110, spellcheck: false,
     };
     savePreferences(parsePreferences(settings), storage);
     expect(loadPreferences(storage)).toMatchObject(settings);
     expect(parsePreferences({ ...settings, timelineWidth: 'full', foldUserMessages: 'yes',
-      wrapCodeBlocks: 1, scrollToBottomOnSubmit: 0 })).toMatchObject({
+      wrapCodeBlocks: 1, scrollToBottomOnSubmit: 0, findPreviews: 'yes' })).toMatchObject({
       timelineWidth: 'comfortable', foldUserMessages: false, wrapCodeBlocks: false, scrollToBottomOnSubmit: true,
+      findPreviews: false,
       zoom: 110, spellcheck: false,
     });
     expect(parsePreferences({ timelineWidth: 'focused' }).timelineWidth).toBe('focused');
@@ -97,6 +108,7 @@ describe('UI preference defaults', () => {
       wrapFileLines: false,
       foldUserMessages: false,
       scrollToBottomOnSubmit: true,
+      findPreviews: false,
       colorScheme: 'dark',
       themePreset: 'default',
       zoom: 100,
@@ -124,6 +136,7 @@ describe('UI preference defaults', () => {
       modelPresets: [],
       interfaceLayout: 'side',
       sidebarVisible: true,
+      rememberChatPanels: false,
       openTabs: [],
       activeTabId: null,
       keymapOverrides: {},

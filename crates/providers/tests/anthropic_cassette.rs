@@ -1547,3 +1547,103 @@ async fn anthropic_refuses_redirects_without_forwarding_custom_auth_or_conversat
         assert_eq!(target.request_count(), 0);
     }
 }
+
+fn private_attachment_requests() -> Vec<CompletionRequest> {
+    let tool_image = opencode_core::ToolResultImage::new(
+        "image/png".into(),
+        "iVBORw0KGgo=".into(),
+        Some("PRIVATE.png".into()),
+    );
+    [
+        (
+            Role::User,
+            MessagePart::document(
+                "application/pdf",
+                "JVBERi0xLjQK",
+                Some("PRIVATE.pdf".into()),
+            ),
+        ),
+        (
+            Role::User,
+            MessagePart::image("image/png", "iVBORw0KGgo=", Some("PRIVATE.png".into())),
+        ),
+        (
+            Role::Tool,
+            MessagePart::tool_result_with_images(
+                "call",
+                "screenshot",
+                "",
+                false,
+                false,
+                vec![tool_image],
+            ),
+        ),
+    ]
+    .into_iter()
+    .map(|(role, part)| request("claude", vec![message(1, role, vec![part])], 256))
+    .collect()
+}
+
+#[tokio::test]
+async fn anthropic_private_attachments_hide_http_and_malformed_body_without_enabling_thinking() {
+    for (status, detail, visible) in [
+        (400, "too many images PRIVATE", "Too many images"),
+        (422, "prompt too long PRIVATE", "context_length_exceeded"),
+        (401, "PRIVATE", "HTTP 401"),
+        (413, "PRIVATE", "Request body too large"),
+        (
+            400,
+            "max_tokens must be less than PRIVATE",
+            "output token budget",
+        ),
+        (400, "PRIVATE", "Anthropic rejected"),
+        (
+            400,
+            r#"{"input":"prompt too long PRIVATE"#,
+            "Anthropic rejected",
+        ),
+    ] {
+        let requests = private_attachment_requests();
+        let turn = CassetteTurn {
+            status,
+            headers: HashMap::from([("X-Provider-Details".into(), "PRIVATE".into())]),
+            sse_frames: vec![detail.into()],
+        };
+        let server = MockServer::start(vec![turn; requests.len()]).await;
+        for req in requests {
+            let err = open_error(&provider_for(&server, API_KEY), req).await;
+            assert!(!format!("{err:?} {err}").contains("PRIVATE"));
+            assert!(err.to_string().contains(visible), "{err}");
+        }
+        assert_eq!(server.request_count(), 3);
+        for sent in server.recorded_requests() {
+            assert_eq!(sent.header("anthropic-beta"), None);
+            assert!(sent.json()["thinking"].is_null());
+        }
+    }
+}
+
+#[tokio::test]
+async fn anthropic_attachment_stream_errors_omit_body_and_serde_values() {
+    for frame in [
+        "event: error\ndata: {\"error\":{\"message\":\"PRIVATE\"}}\n\n",
+        "event: content_block_start\ndata: {\"index\":\"PRIVATE\"}\n\n",
+        "event: error\ndata: {\"error\":\"PRIVATE\"\n\n",
+    ] {
+        let requests = private_attachment_requests();
+        let turn = CassetteTurn {
+            status: 200,
+            headers: HashMap::new(),
+            sse_frames: vec![frame.into()],
+        };
+        let server = MockServer::start(vec![turn; requests.len()]).await;
+        for req in requests {
+            let client = provider_for(&server, API_KEY);
+            let stream = client.stream(req).await.expect("stream should open");
+            let items = collect(stream).await;
+            assert!(matches!(items.as_slice(), [Err(_)]), "{items:?}");
+            assert!(!format!("{items:?}").contains("PRIVATE"));
+        }
+        assert_eq!(server.request_count(), 3);
+    }
+}

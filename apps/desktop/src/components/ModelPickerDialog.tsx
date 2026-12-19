@@ -11,6 +11,7 @@ import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { ArrowLeft, Boxes, Check, ListOrdered, Plug, Search, Star, X } from 'lucide-react';
 import { MODEL_SLOTS, type ModelPresetChoice, type ModelSlot } from '../lib/modelPresets';
 import type { ModelDto } from '../contract';
+import { mediaConflict, mediaLabel, type StagedMedia } from '../lib/inputMedia';
 import {
   buildModelPicker,
   edgeModelPickerIndex,
@@ -36,6 +37,7 @@ function focusableIn(root: HTMLElement): HTMLElement[] {
 
 export function ModelPickerDialog({
   models,
+  staged,
   currentModelId,
   favouriteIds,
   hiddenModelIds,
@@ -47,6 +49,7 @@ export function ModelPickerDialog({
   presets,
 }: {
   models: readonly ModelDto[];
+  staged?: StagedMedia;
   currentModelId: string;
   favouriteIds: readonly string[];
   hiddenModelIds: readonly string[];
@@ -413,6 +416,9 @@ export function ModelPickerDialog({
                     const index = rowIndexById.get(row.id) ?? -1;
                     const active = index === activeIndex;
                     const optionId = optionDomId(index);
+                    const conflict = staged ? mediaConflict(row.input_media, staged) : null;
+                    const media = mediaLabel(row.input_media);
+                    const description = conflict ? 'Incompatible files · ' + conflict : media;
                     return (
                       <div
                         key={row.id}
@@ -421,7 +427,7 @@ export function ModelPickerDialog({
                         aria-selected={active}
                         aria-label={`${row.name} — ${row.id}${row.free ? ' — Free' : ''}${
                           row.current ? ' — current model' : ''
-                        }`}
+                        }${description ? ' — ' + description : ''}`}
                         className={`model-picker-row${active ? ' is-active' : ''}${
                           row.current ? ' is-current' : ''
                         }`}
@@ -434,6 +440,8 @@ export function ModelPickerDialog({
                         <span className="model-picker-row-main">
                           <span className="model-picker-row-name">{row.name}</span>
                           <span className="model-picker-row-id mono">{row.id}</span>
+                          {description && <span className="model-media-label" data-conflict={!!conflict || undefined}
+                            title={conflict ? description + ' ' + media : media}>{description}</span>}
                         </span>
                         <span className="model-picker-row-meta">
                           {row.free && (

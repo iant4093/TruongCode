@@ -1,9 +1,85 @@
 //! Retry a rejected request with historical binary content omitted from the
 //! wire projection. All original parts stay in the store for replay/export.
 use super::request::prompt_cache_breakpoints;
-use crate::{CompletionRequest, Message, MessagePart, ModelSpec, ProviderError};
+use super::UserAttachment;
+use crate::{
+    CompletionRequest, InputMedia, Message, MessagePart, ModelSpec, PdfInput, ProviderError,
+};
 use std::collections::HashSet;
 use uuid::Uuid;
+
+/// Check the route before submitting a draft. Callers have already checked
+/// file signatures, decoded lengths and the global attachment limits.
+pub fn validate_model_attachments<'a>(
+    model: &ModelSpec,
+    files: impl IntoIterator<Item = &'a UserAttachment>,
+) -> Result<(), ProviderError> {
+    let Some(rules) = &model.input_media else {
+        return Ok(());
+    };
+    let mut budget = ImageBudget::new(rules);
+    for file in files {
+        let problem = match file {
+            UserAttachment::Image(image) => {
+                budget.accept(&image.media_type, image.data.len()).err()
+            }
+            UserAttachment::Document(_) if rules.pdf == Some(PdfInput::Unsupported) => Some(
+                "This model cannot accept inline PDF documents. Remove the PDF or switch models.",
+            ),
+            UserAttachment::Document(_) => None,
+        };
+        if let Some(message) = problem {
+            return Err(ProviderError::Unsupported {
+                message: message.into(),
+            });
+        }
+    }
+    Ok(())
+}
+
+struct ImageBudget<'a> {
+    rules: &'a InputMedia,
+    slots: usize,
+    bytes: usize,
+}
+
+impl<'a> ImageBudget<'a> {
+    fn new(rules: &'a InputMedia) -> Self {
+        Self {
+            rules,
+            slots: rules.max_images.map_or(usize::MAX, |v| v.get()),
+            bytes: rules
+                .max_encoded_image_bytes
+                .map_or(usize::MAX, |v| v.get()),
+        }
+    }
+
+    fn accept(&mut self, mime: &str, bytes: usize) -> Result<(), &'static str> {
+        if !self.rules.permits_image(mime) {
+            return Err(
+                if self
+                    .rules
+                    .images
+                    .as_ref()
+                    .is_some_and(|allowed| allowed.is_empty())
+                {
+                    "This model cannot accept images. Remove the images or switch models."
+                } else {
+                    "This model cannot accept that image format. Convert the image or switch models."
+                },
+            );
+        }
+        if self.slots == 0 {
+            return Err("Too many images for this model. Remove an image or switch models.");
+        }
+        if bytes > self.bytes {
+            return Err("Encoded images exceed this model’s size limit. Use smaller images or switch models.");
+        }
+        self.slots -= 1;
+        self.bytes -= bytes;
+        Ok(())
+    }
+}
 
 #[derive(Default, Clone, Copy)]
 pub(super) struct Kinds {
@@ -31,6 +107,7 @@ impl Kinds {
 pub(super) struct MediaWindow {
     previous: HashSet<Uuid>,
     reduced: Option<Kinds>,
+    notified: bool,
 }
 
 impl MediaWindow {
@@ -49,6 +126,7 @@ impl MediaWindow {
         Self {
             previous,
             reduced: None,
+            notified: false,
         }
     }
 
@@ -61,11 +139,76 @@ impl MediaWindow {
         self.reduced.is_some()
     }
 
-    pub(super) fn prepare(&self, request: &mut CompletionRequest, model: &ModelSpec) -> Kinds {
-        let mut visible = Kinds::default();
-        if self.previous.is_empty() {
-            return visible;
+    /// Reserve space for the explicit current prompt before considering
+    /// newer tool results and history. The original transcript is untouched.
+    fn project(&self, messages: &mut [Message], rules: &InputMedia) -> bool {
+        let mut budget = ImageBudget::new(rules);
+        for message in messages
+            .iter()
+            .filter(|message| !self.previous.contains(&message.id))
+        {
+            for part in &message.parts {
+                if let MessagePart::Image {
+                    media_type, data, ..
+                } = part
+                {
+                    // New user images passed preflight together. A current
+                    // attachment is never silently removed for an older one.
+                    let _ = budget.accept(media_type, data.len());
+                }
+            }
         }
+        let mut changed = false;
+        for message in messages.iter_mut().rev() {
+            let earlier = self.previous.contains(&message.id);
+            for part in &mut message.parts {
+                match part {
+                    MessagePart::Image {
+                        media_type, data, ..
+                    } if earlier && budget.accept(media_type, data.len()).is_err() => {
+                        *part = MessagePart::text(
+                            "[Earlier image omitted for this model’s input limits]",
+                        );
+                        changed = true;
+                    }
+                    MessagePart::Document { .. }
+                        if earlier && rules.pdf == Some(PdfInput::Unsupported) =>
+                    {
+                        *part = MessagePart::text(
+                            "[Earlier PDF omitted because this model cannot accept inline PDFs]",
+                        );
+                        changed = true;
+                    }
+                    MessagePart::ToolResult { images, output, .. } if !images.is_empty() => {
+                        let before = images.len();
+                        images.retain(|image| {
+                            budget.accept(&image.media_type, image.data.len()).is_ok()
+                        });
+                        if before != images.len() {
+                            output
+                                .push_str("\n[Tool images omitted for this model’s input limits]");
+                            changed = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        changed
+    }
+
+    pub(super) fn prepare(
+        &mut self,
+        request: &mut CompletionRequest,
+        model: &ModelSpec,
+    ) -> (Kinds, bool) {
+        let changed = model
+            .input_media
+            .as_ref()
+            .is_some_and(|rules| self.project(&mut request.messages, rules));
+        let notify = changed && !self.notified;
+        self.notified |= changed;
+        let mut visible = Kinds::default();
         let remove = self.reduced.unwrap_or_default();
         for message in &mut request.messages {
             if !self.previous.contains(&message.id) {
@@ -95,11 +238,11 @@ impl MediaWindow {
                 }
             }
         }
-        if self.reduced.is_some() {
+        if changed || self.reduced.is_some() {
             request.prompt_cache_breakpoints =
                 prompt_cache_breakpoints(model, request.tools.len(), &request.messages);
         }
-        visible
+        (visible, notify)
     }
 }
 

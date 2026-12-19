@@ -91,6 +91,9 @@ export type PaletteCommandId =
   | 'zoom-reset'
   | 'cycle-text-rendering'
   | 'open-artifacts'
+  | 'inspect-diagnostics'
+  | 'save-diagnostics'
+  | 'open-diagnostics'
   | 'cycle-agent'
   | 'reverse-cycle-agent'
   | 'attach-file'
@@ -126,6 +129,8 @@ export interface PaletteCommandInput {
   settingsLocked?: boolean;
   textRenderingBlocked?: string;
   artifactsBlocked?: string;
+  diagnosticsBlocked?: string;
+  diagnosticsFiles?: boolean;
   fast?: { armed: boolean; blocked?: string };
   archived?: boolean;
   worker?: boolean;
@@ -539,6 +544,14 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
     ['text-rendering.cycle', 'font rendering'], undefined, locked ?? input.textRenderingBlocked);
   add('open-artifacts', 'Open chat artifacts', 'Browse local files and versions for this chat',
     ['artifact library', 'revisions', 'outputs'], undefined, input.artifactsBlocked ?? primaryOnly ?? locked);
+  const diagnostics = locked ?? input.diagnosticsBlocked;
+  const files = diagnostics ?? (input.diagnosticsFiles ? undefined : 'Requires the desktop app');
+  add('inspect-diagnostics', 'Inspect diagnostics', 'Review a private snapshot of runtime counts and capabilities',
+    ['diag.inspect_capture', 'inspect live capture', 'troubleshooting'], undefined, diagnostics);
+  add('save-diagnostics', 'Save diagnostics…', 'Save a redacted capture to a new .tcdiag file',
+    ['diag.save_capture', 'save capture'], undefined, files);
+  add('open-diagnostics', 'Open diagnostics…', 'Inspect a .tcdiag capture offline',
+    ['diag.open_capture', 'open capture'], undefined, files);
   add('cycle-agent', 'Next agent', 'Cycle primary agents', ['agent.cycle'], hints.cycleAgent, agentBlocked);
   add('reverse-cycle-agent', 'Previous agent', 'Cycle primary agents in reverse', ['agent.cycle.reverse'], hints.reverseCycleAgent, agentBlocked);
   add('attach-file', 'Attach file…', 'Insert a workspace file into the draft', ['file.attach', 'context'], hints.attachFile,

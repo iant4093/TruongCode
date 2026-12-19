@@ -438,6 +438,9 @@ impl Host {
             None
         };
         let mut options = self.options.clone();
+        // Reloading the same canonical project retains the explicit launch
+        // choice. A project or worktree switch never inherits that authority.
+        options.auto_approve &= reload && target.path == self.runtime.workspace_root;
         options.workspace_root = target.path.clone();
         options.mode = chat.as_ref().map_or(self.state.mode, |s| s.mode);
         options.paths = Some(if reload {
@@ -505,6 +508,7 @@ impl Host {
             // Preserve the actual in-memory transcript, scroll position, token
             // totals and every unsent input. Only catalogs come from disk.
             std::mem::swap(&mut next.state, &mut self.state);
+            next.state.reset_diagnostics();
             next.state.commands = std::mem::take(&mut self.state.commands);
             next.state.agents = std::mem::take(&mut self.state.agents);
             next.state.catalog_models = std::mem::take(&mut self.state.catalog_models);

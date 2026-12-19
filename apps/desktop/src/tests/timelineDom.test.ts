@@ -92,12 +92,12 @@ const type = (selector: string, text: string) => act(async () => {
   field.dispatchEvent(new Event('input', { bubbles: true }));
 });
 
-it('opens Timeline from the switcher and saves all four controls without touching the composer draft', async () => {
+it('opens Timeline from the switcher and saves its controls without touching the composer draft', async () => {
   await mount();
   expect(get('.workbench-shell').dataset.timelineWidth).toBe('comfortable');
   expect(get('.workbench-shell').hasAttribute('data-wrap-code')).toBe(false);
   expect(get('.turn-fold-toggle')).toBeNull();
-  for (const term of ['timeline', 'wide', 'wrap code', 'fold user', 'scroll on send']) {
+  for (const term of ['timeline', 'wide', 'wrap code', 'fold user', 'scroll on send', 'find previews']) {
     expect(paletteSettings(term)[0]?.tab).toBe('timeline');
   }
   await type('.composer-input', 'Keep me');
@@ -106,11 +106,12 @@ it('opens Timeline from the switcher and saves all four controls without touchin
   await click('.palette-setting-row[aria-label="Wrap code blocks"]');
   expect(get('#settings-tab-timeline').getAttribute('aria-selected')).toBe('true');
   await click('[aria-label="Timeline width"] button:last-child');
-  for (const label of ['Wrap code blocks', 'Collapse long messages', 'Scroll to bottom on send']) {
+  for (const label of ['Wrap code blocks', 'Collapse long messages', 'Scroll to bottom on send', 'Find previews']) {
     await click('[role="switch"][aria-label="' + label + '"]');
   }
   expect(loadPreferences()).toMatchObject({
     timelineWidth: 'wide', wrapCodeBlocks: true, foldUserMessages: true, scrollToBottomOnSubmit: false,
+    findPreviews: true,
   });
   await click('.settings-back-link');
   expect(get('.workbench-shell').dataset.timelineWidth).toBe('wide');
@@ -118,6 +119,72 @@ it('opens Timeline from the switcher and saves all four controls without touchin
   expect(get('.md-code-body code').textContent).toContain('let value = 42;');
   expect(get('.turn-fold-toggle').getAttribute('aria-expanded')).toBe('false');
   expect((get('.composer-input') as HTMLTextAreaElement).value).toBe('Keep me');
+});
+
+it('keeps session previews opt-in and leaves Enter and Shift+Enter navigation intact', async () => {
+  await mount({}, { text: 'İX one İX two' });
+  await key('f', { code: 'KeyF', ctrlKey: true });
+  const input = get('.find-input');
+  await type('.find-input', 'İx');
+  expect(get('[data-find-status]').textContent).toBe('1 of 2');
+  expect(get('.find-preview-trigger')).toBeNull();
+  await key('Enter', {}, input);
+  expect(get('[data-find-status]').textContent).toBe('2 of 2');
+  await key('Enter', { shiftKey: true }, input);
+  expect(get('[data-find-status]').textContent).toBe('1 of 2');
+  await key('Escape', {}, input);
+  expect(get('.find-bar')).toBeNull();
+});
+
+it('previews results on hover or by keyboard, commits with Enter and dismisses previews before Find', async () => {
+  await mount({ findPreviews: true }, { text: 'needle <img src="x"> another needle' });
+  await key('f', { code: 'KeyF', ctrlKey: true });
+  const input = get('.find-input');
+  await type('.find-input', 'needle');
+  expect(get('.find-previews')).toBeNull();
+  await act(async () => {
+    get('.find-preview-trigger').dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+  });
+  expect(get('.find-previews').textContent).toContain('needle');
+  expect(get('.find-previews img')).toBeNull();
+  expect(container.querySelectorAll('.find-previews [role=option]')).toHaveLength(2);
+  await key('Escape', {}, input);
+  expect(get('.find-previews')).toBeNull();
+  expect(document.activeElement).toBe(input);
+  await key('ArrowDown', {}, input);
+  expect(get('[data-find-status]').textContent).toBe('1 of 2');
+  expect(input.getAttribute('aria-activedescendant')).toBe(get('.find-previews [aria-posinset="2"]').id);
+  await key('Enter', { isComposing: true }, input);
+  expect(get('[data-find-status]').textContent).toBe('1 of 2');
+  await key('Enter', {}, input);
+  expect(get('[data-find-status]').textContent).toBe('2 of 2');
+  expect(get('.find-previews')).toBeNull();
+  await click('.find-preview-trigger');
+  await click('.find-previews [aria-posinset="1"]');
+  expect(get('[data-find-status]').textContent).toBe('1 of 2');
+  await key('Escape', {}, input);
+  expect(get('.find-bar')).toBeNull();
+});
+
+it('updates a streaming search and drops its preview before presenting a permission prompt', async () => {
+  await mount({ findPreviews: true }, { busy: true, text: 'needle' });
+  await key('f', { code: 'KeyF', ctrlKey: true });
+  await type('.find-input', 'needle');
+  expect(get('[data-find-status]').textContent).toBe('1 of 1');
+  await click('.find-preview-trigger');
+  const frame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+  await act(async () => {
+    bridge.agent?.({ payload: { type: 'text_delta', session_id: SESSION_ID, message_id: 'answer', delta: 'needle' } });
+    await frame();
+  });
+  await act(frame);
+  expect(get('[data-find-status]').textContent).toBe('1 of 2');
+  expect(container.querySelectorAll('.find-previews [role=option]')).toHaveLength(2);
+  const request = { id: 'test', action: 'read' as const, target: 'workspace.txt', session_id: SESSION_ID };
+  await act(async () => bridge.agent?.({ payload: { type: 'permission_requested', request } }));
+  expect(get('.find-bar')).toBeNull();
+  expect(get('[role=alertdialog] .permission-target')?.textContent).toBe('workspace.txt');
+  expect(bridge.invoke.mock.calls.some(([name]) => name === 'cancel_turn')).toBe(false);
 });
 
 it('keeps a 12-line prompt visible without a disclosure', async () => {

@@ -2078,3 +2078,22 @@ async fn exa_cooldown_reports_skipped_fallback_only_if_needed() {
     tavily.shutdown();
     exa.shutdown();
 }
+
+#[tokio::test]
+async fn payment_required_explains_next_step_without_leaking_provider_details() {
+    let tavily = MockServer::start(vec![MockResponse::json(402, "private-body")]).await;
+    let exa = MockServer::start(vec![]).await;
+    let tool = WebsearchTool::new()
+        .with_endpoints(tavily.search_url(), exa.mcp_url())
+        .with_keys(Some("private-api-key"), None);
+    let (_temp, ctx, _permissions) = allowing_context(AgentMode::Build);
+    let error = tool
+        .execute(json!({"query":"forced","provider":"tavily"}), &ctx)
+        .await
+        .expect_err("forced 402");
+    assert_eq!(error.to_string(),"Web search via Tavily requires payment (HTTP 402). Check your search credits or choose another search provider.");
+    assert_eq!(tavily.request_count(), 1);
+    assert_eq!(exa.request_count(), 0);
+    tavily.shutdown();
+    exa.shutdown();
+}
