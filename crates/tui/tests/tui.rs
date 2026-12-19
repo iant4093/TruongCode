@@ -3876,6 +3876,40 @@ fn terminal_timeline_and_find_jump_in_wrapped_history_without_sending() {
 }
 
 #[test]
+fn safety_shortcuts_remain_visible_above_a_long_custom_command_list() {
+    let mut commands = tui_builtin_commands();
+    for index in 0..120 {
+        commands.push(SlashCommand::custom(
+            format!("review-{index}"),
+            "Inspect this file",
+            "Check the file",
+        ));
+    }
+    let mut state = dashboard_state().with_commands(commands);
+    state.open_help();
+    let top = question_text(&state, 140, 56);
+    assert_contains(
+        &top,
+        &[
+            "Secret prompt: type the value",
+            "Permission modal: y allow once",
+            "Question form:",
+            "Slash commands",
+        ],
+        "safety shortcuts",
+    );
+    for _ in 0..20 {
+        state.handle_key(press(KeyCode::PageDown), Instant::now());
+    }
+    let bottom = question_text(&state, 140, 56);
+    assert_contains(
+        &bottom,
+        &["Ctrl+X shortcuts", "Ctrl+X E", "Ctrl+X I", "/review-119"],
+        "leader keys",
+    );
+}
+
+#[test]
 fn terminal_help_can_scroll_and_close_on_narrow_screens() {
     let now = Instant::now();
     let mut state = dashboard_state();

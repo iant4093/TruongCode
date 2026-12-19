@@ -748,7 +748,9 @@ pub async fn run(cli: Cli) -> i32 {
     if !matches!(&command, Command::Upgrade(_) | Command::Uninstall(_)) {
         init_logging();
     }
-    match dispatch(command).await {
+    // A launch can construct a runtime, terminal and agent in one call.
+    // Keep their state out of the platform main thread's entry future.
+    match Box::pin(dispatch(command)).await {
         Ok(code) => code,
         Err(error) => {
             eprintln!("error: {}", display::prose(&error.to_string()));
@@ -764,10 +766,10 @@ pub async fn run(cli: Cli) -> i32 {
 
 async fn dispatch(command: Command) -> Result<i32, CliError> {
     match command {
-        Command::Tui(args) => interactive::launch(args).await,
-        Command::Mini(args) => interactive::launch_mini(args).await,
+        Command::Tui(args) => Box::pin(interactive::launch(args)).await,
+        Command::Mini(args) => Box::pin(interactive::launch_mini(args)).await,
         Command::Worktree(operation) => worktree::command(operation).await,
-        Command::Run(args) => run_command(args).await,
+        Command::Run(args) => Box::pin(run_command(args)).await,
         Command::Sessions(args) => sessions_command(args, false).await,
         Command::Session(args) => session::command(args).await,
         Command::Artifact(args) => artifact::command(args),
@@ -933,7 +935,7 @@ async fn run_command(mut args: RunArgs) -> Result<i32, CliError> {
         (runtime, note, None)
     };
 
-    let result = run_with_runtime(
+    let result = Box::pin(run_with_runtime(
         &mut runtime,
         &args,
         existing,
@@ -941,7 +943,7 @@ async fn run_command(mut args: RunArgs) -> Result<i32, CliError> {
         model_note,
         variant,
         attachments,
-    )
+    ))
     .await;
     // T81: a one-shot `run` exits after its turn; stop any background shell the
     // turn left running so no process group outlives the CLI invocation.
@@ -1223,7 +1225,7 @@ async fn run_with_runtime(
     } else if let Some(variant) = variant {
         variant.apply(runtime);
     }
-    execute_run(runtime, existing, agent, args, attachments).await
+    Box::pin(execute_run(runtime, existing, agent, args, attachments)).await
 }
 
 /// Run one turn, render its events, and return the exit code.
@@ -1309,9 +1311,9 @@ async fn execute_run(
     let turn = async {
         let prompt = args.prompt.join(" ");
         let result = if args.fast {
-            runner.run_turn_with_fast_mode(&prompt, attachments).await
+            Box::pin(runner.run_turn_with_fast_mode(&prompt, attachments)).await
         } else {
-            runner.run_turn_with_attachments(&prompt, attachments).await
+            Box::pin(runner.run_turn_with_attachments(&prompt, attachments)).await
         };
         turn_done.notify_one();
         result
@@ -2802,6 +2804,21 @@ pub(crate) fn read_secret_line() -> io::Result<String> {
 #[cfg(test)]
 mod event_tests {
     use super::*;
+
+    #[test]
+    fn cli_entry_state_stays_small_on_the_default_windows_stack() {
+        // Construction only. No config, network or terminal access.
+        for args in [
+            vec![BIN_NAME],
+            vec![BIN_NAME, "mini"],
+            vec![BIN_NAME, "run", "test"],
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            let future = run(cli);
+            let bytes = std::mem::size_of_val(&future);
+            assert!(bytes < 32 * 1024, "entry future uses {bytes} bytes");
+        }
+    }
 
     #[test]
     fn human_cli_does_not_stream_worker_text_or_injected_table_rows() {

@@ -3170,14 +3170,32 @@ fn render_help(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         "Keymap",
         Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
     )));
-    let keys = KEY_BINDINGS.iter().map(|(key, action)| {
-        Line::from(vec![
-            Span::styled(format!(" {key} "), theme.keycap()),
-            Span::raw("  "),
-            Span::styled(*action, Style::new().fg(theme.text)),
-        ])
-    });
-    append_help_rows(&mut content, inner_width, keys);
+    let keys = |leader: bool| {
+        KEY_BINDINGS
+            .iter()
+            .filter(move |(key, _)| key.starts_with("Ctrl+X ") == leader)
+            .map(|(key, action)| {
+                Line::from(vec![
+                    Span::styled(format!(" {key} "), theme.keycap()),
+                    Span::raw("  "),
+                    Span::styled(*action, Style::new().fg(theme.text)),
+                ])
+            })
+    };
+    append_help_rows(&mut content, inner_width, keys(false));
+    // Show the safety controls before the extensible list of commands.
+    content.push(Line::from(Span::styled(
+        "Permission modal: y allow once · a allow always · n / Esc deny",
+        Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
+    )));
+    content.push(Line::from(Span::styled(
+        "Question form: ↑↓ highlight · Space select/toggle · Enter submit · Esc skip · Ctrl+C cancel turn (Esc in Other… goes back)",
+        Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
+    )));
+    content.push(Line::from(Span::styled(
+        "Secret prompt: type the value (shown as • per character) · Tab/←→ project/global scope · Enter save · Esc skip · Ctrl+C cancel turn",
+        Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
+    )));
     content.push(Line::from(Span::styled(
         "Slash commands",
         Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
@@ -3197,17 +3215,10 @@ fn render_help(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     });
     append_help_rows(&mut content, inner_width, commands);
     content.push(Line::from(Span::styled(
-        "Permission modal: y allow once · a allow always · n / Esc deny",
-        Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
+        "Ctrl+X shortcuts",
+        Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
     )));
-    content.push(Line::from(Span::styled(
-        "Question form: ↑↓ highlight · Space select/toggle · Enter submit · Esc skip · Ctrl+C cancel turn (Esc in Other… goes back)",
-        Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
-    )));
-    content.push(Line::from(Span::styled(
-        "Secret prompt: type the value (shown as • per character) · Tab/←→ project/global scope · Enter save · Esc skip · Ctrl+C cancel turn",
-        Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
-    )));
+    append_help_rows(&mut content, inner_width, keys(true));
     let wrapped: Vec<Line<'static>> = content
         .into_iter()
         .flat_map(|line| {

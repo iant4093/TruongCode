@@ -7705,7 +7705,9 @@ impl AppRuntime {
             .loaded
             .config
             .reasoning_effort
-            .filter(|_| reasoning_effort.is_none())
+            // A global preference is dormant on plain chat models. Warn
+            // only when the model has controls but lacks this saved level.
+            .filter(|_| model.supports_reasoning_effort() && reasoning_effort.is_none())
         {
             warnings.push(format!(
                 "Model `{}` does not support the saved `{}` effort. Using the provider default.",

@@ -5269,6 +5269,51 @@ async fn reasoning_minimal_and_default_follow_the_selected_agent_even_on_a_plain
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn saved_effort_is_dormant_on_plain_models_and_warns_only_on_restricted_choices() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    enable_reasoning_catalog(&fixture, &provider.base_url);
+    let path = fixture.paths.model_catalog.as_ref().unwrap();
+    let catalog = std::fs::read_to_string(path).unwrap().replacen(
+        "max_output = 16384",
+        "max_output = 16384\nreasoning_efforts = ['low']",
+        1,
+    );
+    std::fs::write(path, catalog).unwrap();
+    let global = &fixture.paths.global_config;
+    std::fs::create_dir_all(global.parent().unwrap()).unwrap();
+    let setting = "reasoning_effort = 'high'\n";
+    std::fs::write(global, setting).unwrap();
+    write_custom_agent(
+        &fixture,
+        "plain",
+        "---\ndescription: Plain\nmode: primary\nmodel: gpt-test\n---\nUse the default settings.\n",
+    );
+    write_custom_agent(&fixture, "focused", &format!("---\ndescription: Focused\nmode: primary\nmodel: {CHEAP_MODEL}\n---\nFocus on the prompt.\n"));
+    let (runtime, _) = start_runtime(&fixture).await;
+    let restricted = runtime.bootstrap().await.unwrap();
+    assert_eq!(restricted.reasoning_effort, None);
+    assert!(restricted
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("saved `high`")));
+    let plain = runtime.set_agent("plain").await.unwrap();
+    assert_eq!(plain.model_id, "gpt-test");
+    assert_eq!(plain.reasoning_effort, None);
+    assert!(!plain
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("effort")));
+    let supported = runtime.set_agent("focused").await.unwrap();
+    assert_eq!(supported.model_id, CHEAP_MODEL);
+    assert_eq!(supported.reasoning_effort, Some(ReasoningEffort::High));
+    assert_eq!(std::fs::read_to_string(global).unwrap(), setting);
+    assert!(provider.requests().is_empty());
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retired_session_model_is_readable_and_requires_an_explicit_supported_selection() {
     let provider = MockProvider::start(Vec::new()).await;
     let fixture = WorkspaceFixture::new(&provider.base_url);

@@ -75,7 +75,7 @@ fn prompt(raw: &str) -> Result<String, String> {
 }
 
 pub(super) async fn launch(args: InteractiveArgs) -> Result<i32, CliError> {
-    launch_with_layout(args, None).await
+    Box::pin(launch_with_layout(args, None)).await
 }
 
 pub(super) async fn launch_mini(args: MiniArgs) -> Result<i32, CliError> {
@@ -84,7 +84,7 @@ pub(super) async fn launch_mini(args: MiniArgs) -> Result<i32, CliError> {
     } else {
         args.replay_limit.get()
     };
-    launch_with_layout(args.interactive, Some(limit)).await
+    Box::pin(launch_with_layout(args.interactive, Some(limit))).await
 }
 
 async fn launch_with_layout(args: InteractiveArgs, mini: Option<usize>) -> Result<i32, CliError> {
@@ -165,9 +165,9 @@ async fn launch_with_layout(args: InteractiveArgs, mini: Option<usize>) -> Resul
         host.remember_launch_variant(effort, config);
     }
     if let Some(text) = args.prompt {
-        host.submit_initial(&text).await;
+        Box::pin(host.submit_initial(&text)).await;
     }
-    let result = host.run(terminal).await;
+    let result = Box::pin(host.run(terminal)).await;
     drop(guard);
     Ok(result?)
 }
