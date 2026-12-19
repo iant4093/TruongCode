@@ -7,6 +7,7 @@ pub mod apply_patch;
 pub mod artifact;
 pub mod background;
 pub mod bash;
+pub mod classify;
 pub mod edit;
 pub mod env_secrets;
 pub mod file_tracker;

@@ -236,6 +236,39 @@ describe('enqueue', () => {
   });
 });
 
+describe('queue priority', () => {
+  it('prepends only to the selected bucket, keeps command metadata and leaves scroll intent out of storage', () => {
+    const store = { ...storeWith('one', item('tail', 'old')), ...storeWith('two', item('keep', 'other')) };
+    const overrides = { agent: 'build', model: null, subtask: false };
+    const result = enqueuePrompt(store, 'one', ' before ', {
+      id: 'head', position: 'first', inPlace: true, now: 123, overrides,
+    });
+    expect(result.ok).toBe(true);
+    expect(ids(result.store, 'one')).toEqual(['head', 'tail']);
+    expect(ids(store, 'one')).toEqual(['tail']);
+    expect(result.store['session:two']).toBe(store['session:two']);
+    const head = queueForSession(result.store, 'one')[0]!;
+    expect(head).toMatchObject({ text: 'before', createdAt: 123, overrides, inPlace: true });
+    const pending = removeQueuedPrompt(result.store, 'one', head.id);
+    expect(restoreQueuedPrompt(pending, 'one', head)).toEqual(result.store);
+    const storage = memoryStorage();
+    expect(saveQueueStore(result.store, storage)).toBe(true);
+    const saved = queueForSession(loadQueueStore(storage), 'one');
+    expect(saved.map((entry) => entry.id)).toEqual(['head', 'tail']);
+    expect(saved[0]?.overrides).toEqual(overrides);
+    expect(saved[0]?.inPlace).toBeUndefined();
+  });
+
+  it('keeps every pending item if a priority request cannot be admitted', () => {
+    const store = storeWith('full', ...Array.from({ length: MAX_QUEUE_ITEMS }, (_, i) => item(String(i), 'saved')));
+    for (const [text, reason] of [['new', 'full'], ['  ', 'empty'], ['a'.repeat(MAX_QUEUE_PROMPT_LENGTH + 1), 'too-long']]) {
+      const result = enqueuePrompt(store, 'full', text, { position: 'first' });
+      expect(result).toMatchObject({ ok: false, reason });
+      expect(result.store).toBe(store);
+    }
+  });
+});
+
 describe('remove, clear and restore', () => {
   it('removes one prompt by id, preserving order and other sessions', () => {
     const store: QueueStore = {

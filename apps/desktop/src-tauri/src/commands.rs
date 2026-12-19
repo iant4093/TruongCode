@@ -445,6 +445,15 @@ pub async fn set_auto_resume(
     state.inner().set_auto_resume(enabled).await
 }
 
+/// Opt in to separate, paid classification requests on direct OpenAI routes.
+#[tauri::command]
+pub async fn set_openai_decisions(
+    state: State<'_, Arc<AppRuntime>>,
+    enabled: bool,
+) -> Result<SettingsOverview, String> {
+    state.inner().set_openai_decisions(enabled).await
+}
+
 /// Save the global format-on-edit preference and refresh the idle runtime.
 #[tauri::command]
 pub async fn set_format_on_edit(

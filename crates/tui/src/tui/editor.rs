@@ -281,6 +281,16 @@ impl PromptEditor {
     }
 }
 
+impl ProtectedValues {
+    pub(super) fn contains(&self, text: &str) -> bool {
+        self.credentials.contains_saved_key(text)
+            || self
+                .values
+                .iter()
+                .any(|value| !value.is_empty() && text.contains(value))
+    }
+}
+
 pub(super) fn validate(text: &str, secrets: &ProtectedValues) -> Result<(), &'static str> {
     if text.len() > LIMIT || text.lines().count() > 1000 {
         return Err(TOO_LARGE);
@@ -291,12 +301,7 @@ pub(super) fn validate(text: &str, secrets: &ProtectedValues) -> Result<(), &'st
     {
         return Err("Editor text contains control characters. Your draft was kept.");
     }
-    if secrets.credentials.contains_saved_key(text)
-        || secrets
-            .values
-            .iter()
-            .any(|value| !value.is_empty() && text.contains(value))
-    {
+    if secrets.contains(text) {
         return Err(SECRET);
     }
     Ok(())

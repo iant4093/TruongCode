@@ -80,7 +80,7 @@ pub fn merge_model_catalogs(base: &ModelCatalog, overlay: &ModelCatalog) -> Mode
     }
     let mut models = base.models.clone();
     // An overlay may replace a provider without redefining its models.
-    // A proxy need not share the old route's levels, retirement dates or attachment limits.
+    // A proxy may use different models, tool formats, reasoning levels or media limits.
     // Explicit model overrides below retain their own declared levels.
     for model in &mut models {
         if let (Some(old), Some(new)) = (
@@ -93,6 +93,7 @@ pub fn merge_model_catalogs(base: &ModelCatalog, overlay: &ModelCatalog) -> Mode
                 model.reasoning_efforts = None;
                 model.retired_replacement = None;
                 model.input_media = None;
+                model.edit_tools = None;
             }
         }
     }

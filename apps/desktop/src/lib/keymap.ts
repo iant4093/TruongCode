@@ -22,8 +22,8 @@
 //    next / previous while the find bar is open.
 //  * Mod+= / Mod+- / Mod+0 — interface zoom.
 //  * Mod+1…Mod+9 — switch to tab 1–9.
-//  * Composer-local keys: Enter, Shift+Enter, Mod+Enter, Alt+Enter, `/`, `@`
-//    and Esc. They belong to the composer and are never global bindings.
+//  * Composer-local send and newline keys are editable. They never fire as
+//    global bindings. Slash, @ and Esc remain fixed within their menus.
 //  * Terminal-local copy/paste chords (⌘C/⌘V on macOS, Ctrl+Shift+C/V
 //    elsewhere); the terminal owns the keyboard while focused.
 //  * OS/WebView-reserved chords (quit, hide, minimize, app switcher, reload on
@@ -53,7 +53,16 @@ import { MODEL_SLOTS, presetAction, type PresetAction } from './modelPresets';
 
 export type KeymapGroupId = 'general' | 'tabs' | 'sessions' | 'composer' | 'models' | 'terminal';
 
+export type ComposerActionId = 'composerSend' | 'composerNewline' | 'composerSendMod' | 'composerQueue'
+  | 'composerQueueFirst' | 'composerInPlace';
+
+export function isComposerAction(id?: string): id is ComposerActionId {
+  return id === 'composerSend' || id === 'composerNewline' || id === 'composerSendMod' || id === 'composerQueue' ||
+    id === 'composerQueueFirst' || id === 'composerInPlace';
+}
+
 export type KeymapActionId =
+  | ComposerActionId
   | 'commandPalette'
   | 'searchCommands'
   | 'selectProject'
@@ -97,7 +106,7 @@ export type KeymapActionId =
   | 'togglePromptMode'
   | 'focusComposer';
 
-/** Maximum chords bound to one action (defaults use at most two). */
+/** Maximum chords bound to one action. */
 export const MAX_CHORDS_PER_ACTION = 4;
 
 export interface KeymapAction {
@@ -392,6 +401,53 @@ export const KEYMAP_ACTIONS: readonly KeymapAction[] = [
     defaults: { mac: ['Mod+Shift+A'], other: ['Mod+Shift+A'] },
   },
   {
+    id: 'composerSend',
+    group: 'composer',
+    label: 'Send prompt',
+    description: 'Send now or use your follow-up preference while a turn is running',
+    defaults: { mac: ['Enter'], other: ['Enter'] },
+  },
+  {
+    id: 'composerNewline',
+    group: 'composer',
+    label: 'Insert newline',
+    description: 'Insert a line break at the cursor or replace the selection',
+    defaults: { mac: ['Shift+Enter'], other: ['Shift+Enter'] },
+  },
+  {
+    id: 'composerSendMod',
+    group: 'composer',
+    label: 'Additional send shortcuts',
+    description: 'Send with the same follow-up behavior as Send prompt',
+    // Preserve the existing Control and Command variants on macOS, including
+    // Shift. Listing each one lets users remove otherwise implicit sends.
+    defaults: {
+      mac: ['Mod+Enter', 'Mod+Shift+Enter', 'Ctrl+Enter', 'Ctrl+Shift+Enter'],
+      other: ['Mod+Enter', 'Mod+Shift+Enter'],
+    },
+  },
+  {
+    id: 'composerQueue',
+    group: 'composer',
+    label: 'Alternate follow-up',
+    description: 'Swap Steer and Queue while busy. When idle, queue and send at standard speed.',
+    defaults: { mac: ['Alt+Enter', 'Alt+Shift+Enter'], other: ['Alt+Enter', 'Alt+Shift+Enter'] },
+  },
+  {
+    id: 'composerQueueFirst',
+    group: 'composer',
+    label: 'Queue first',
+    description: 'Place a follow-up first while busy. When idle, send now at standard speed.',
+    defaults: { mac: [], other: [] },
+  },
+  {
+    id: 'composerInPlace',
+    group: 'composer',
+    label: 'Send in place',
+    description: 'Keep your place in the chat when sending. You can also Shift-click Send.',
+    defaults: { mac: [], other: [] },
+  },
+  {
     id: 'pickModel',
     group: 'models',
     label: 'Model picker',
@@ -460,7 +516,7 @@ export interface KeymapGroup {
   note?: string;
 }
 
-/** Display groups, in Settings order (composer has fixed rows only). */
+/** Display groups, in Settings order. */
 export const KEYMAP_GROUPS: readonly KeymapGroup[] = [
   { id: 'general', title: 'General' },
   { id: 'tabs', title: 'Tabs' },
@@ -468,7 +524,7 @@ export const KEYMAP_GROUPS: readonly KeymapGroup[] = [
   {
     id: 'composer',
     title: 'Composer',
-    note: 'Composer keys are context-local and fixed — they are not editable here.',
+    note: 'Only active in the chat prompt. Unbind a key before moving it to another action. Menu keys stay fixed.',
   },
   {
     id: 'models',
@@ -1035,7 +1091,7 @@ const TAB_DIGITS: readonly string[] = ['1', '2', '3', '4', '5', '6', '7', '8', '
 function buildReservedEntries(isMac: boolean): Map<string, string> {
   const pairs: Array<[string, string]> = [
     ['Mod+Q', 'the system uses it to quit the app.'],
-    ['Mod+H', 'the system uses it to hide the app.'],
+    ['Mod+H', isMac ? 'the system uses it to hide the app.' : 'it searches recently closed tabs (fixed).'],
     ['Mod+M', 'the system uses it to minimize the window.'],
     ['Meta+Tab', 'it switches apps at the OS level.'],
     ['Alt+Tab', 'it switches apps at the OS level.'],
@@ -1047,8 +1103,8 @@ function buildReservedEntries(isMac: boolean): Map<string, string> {
     ['Mod+-', 'it is a fixed zoom shortcut.'],
     ['Mod+Shift+-', 'it is a fixed zoom shortcut.'],
     ['Mod+0', 'it is a fixed zoom shortcut.'],
-    ['Mod+Enter', 'sending from the composer is fixed.'],
-    ['Alt+Enter', 'queueing a follow-up is fixed.'],
+    ['Mod+Enter', 'edit this key under Composer.'],
+    ['Alt+Enter', 'edit this key under Composer.'],
   ];
   for (const digit of TAB_DIGITS) {
     pairs.push([`Mod+${digit}`, 'it is a fixed tab shortcut (switch to tab 1–9).']);
@@ -1097,6 +1153,7 @@ function modifierMessage(isMac: boolean): string {
     : 'Global shortcuts need a modifier (Ctrl or Alt) or an F-key.';
 }
 const UNRECOGNIZED_MESSAGE = 'Unrecognized key combination. Use a modifier plus a key, or an F-key.';
+const EDITING_RESERVED = 'This shortcut is reserved for text editing or the operating system.';
 
 /** Validate a modifier-less/F-key rule for a chord independent of other actions. */
 function basicChordMessage(physical: PhysicalChord, isMac: boolean): string | null {
@@ -1112,7 +1169,7 @@ function basicChordMessage(physical: PhysicalChord, isMac: boolean): string | nu
  * physical modifier, fixed/reserved key), or `null` when it is structurally
  * usable. Cross-action conflicts are checked by `checkKeymapChord`.
  */
-export function validateChordForBinding(raw: string, isMac: boolean): string | null {
+export function validateChordForBinding(raw: string, isMac: boolean, actionId?: KeymapActionId): string | null {
   const parsed = parseChord(raw);
   if (parsed === null) return UNRECOGNIZED_MESSAGE;
   const physical = physicalFromParsed(parsed, isMac);
@@ -1121,6 +1178,19 @@ export function validateChordForBinding(raw: string, isMac: boolean): string | n
   // Esc is special: captured Escape always cancels the recorder.
   if (physical.key === 'escape') {
     return 'Esc is reserved for closing overlays, stopping a turn and cancelling recording.';
+  }
+  if (isComposerAction(actionId)) {
+    // Bare Enter and Shift+Enter are valid only here. Leave Windows-key
+    // actions, AltGr, dead keys, text navigation, clipboard and undo alone.
+    const { key, ctrl, meta, alt, shift } = physical;
+    if ((!isMac && meta) || (ctrl && alt) || (ctrl && meta)) return EDITING_RESERVED;
+    if (key === 'enter') return null;
+    if (/^f([1-9]|1[0-2])$/.test(key)) {
+      if (['f5', 'f6', 'f10', 'f11', 'f12'].includes(key)) return EDITING_RESERVED;
+    } else if (!/^[a-z0-9]$/.test(key) || alt || (isMac && ctrl) ||
+               'acvxyz'.includes(key) || (!isMac && shift && key === 'u')) {
+      return EDITING_RESERVED;
+    }
   }
   const reserved = reservedChordMessage(canonical, isMac);
   if (reserved !== null) return reserved;
@@ -1185,7 +1255,7 @@ export interface EffectiveKeymap {
  * duplicates or more than `MAX_CHORDS_PER_ACTION` entries. An empty array is
  * valid and means "explicitly unbound".
  */
-function normalizeOverrideList(value: unknown, isMac: boolean): string[] | null {
+function normalizeOverrideList(value: unknown, isMac: boolean, actionId: KeymapActionId): string[] | null {
   if (!Array.isArray(value) || value.length > MAX_CHORDS_PER_ACTION) return null;
   if (value.length === 0) return [];
   const result: string[] = [];
@@ -1193,11 +1263,24 @@ function normalizeOverrideList(value: unknown, isMac: boolean): string[] | null 
     if (typeof item !== 'string') return null;
     const canonical = canonicalChord(item, isMac);
     if (canonical === null) return null;
-    if (validateChordForBinding(canonical, isMac) !== null) return null;
+    if (validateChordForBinding(canonical, isMac, actionId) !== null) return null;
     if (result.includes(canonical)) return null;
     result.push(canonical);
   }
   return result;
+}
+
+/** A previous version allowed global overrides on some modified Enter
+ * variants. Keep those explicit assignments ahead of new local defaults. */
+function preserveGlobalBindings(overrides: KeymapOverrides, isMac: boolean) {
+  const claimed = new Set(Object.entries(overrides).flatMap(([id, list]) => isComposerAction(id) ? [] : list));
+  if (!claimed.size) return;
+  for (const { id } of KEYMAP_ACTIONS) {
+    if (!isComposerAction(id) || overrides[id] !== undefined) continue;
+    const defaults = defaultsFor(id, isMac);
+    const available = defaults.filter((key) => !claimed.has(key));
+    if (available.length !== defaults.length) overrides[id] = available;
+  }
 }
 
 /**
@@ -1217,9 +1300,10 @@ export function effectiveKeymap(overrides: KeymapOverrides, isMac: boolean): Eff
   for (const action of KEYMAP_ACTIONS) {
     const raw = (overrides as Record<string, unknown>)[action.id];
     if (raw === undefined) continue;
-    const normalized = normalizeOverrideList(raw, isMac);
+    const normalized = normalizeOverrideList(raw, isMac, action.id);
     if (normalized !== null) acceptedOverride[action.id] = normalized;
   }
+  preserveGlobalBindings(acceptedOverride, isMac);
 
   // 2) Resolve cross-action conflicts. Each pass can only invalidate overrides,
   //    so the loop always terminates. Overrides conflicting with a default of
@@ -1277,7 +1361,8 @@ export function resolveKeymapAction(
 ): KeymapActionId | null {
   const chord = chordFromEvent(event, isMac);
   if (chord === null) return null;
-  return keymap.byChord[chord] ?? null;
+  const id = keymap.byChord[chord];
+  return isComposerAction(id) ? null : id ?? null;
 }
 
 // ---------------------------------------------------------------------------
@@ -1325,6 +1410,11 @@ export function matchesFixedFindPrevious(event: KeyEventLike, isMac: boolean): b
   return chord === 'Mod+Shift+G' || chord === 'Ctrl+Shift+G';
 }
 
+/** macOS owns Cmd+H (Hide) and Ctrl+H (delete backward). */
+export function matchesClosedSearch(event: KeyEventLike, isMac: boolean): boolean {
+  return !isMac && chordFromEvent(event, false) === 'Mod+H';
+}
+
 /** Fixed stop-turn chord: Ctrl+G on macOS, Mod+G (Ctrl+G) elsewhere. */
 export function matchesFixedStopTurn(event: KeyEventLike, isMac: boolean): boolean {
   const chord = chordFromEvent(event, isMac);
@@ -1359,6 +1449,7 @@ function buildDefaultSwallow(isMac: boolean): Set<string> {
     // Arrow navigation defaults stay native when unbound so text selection and
     // caret movement keep working in inputs.
     if (
+      isComposerAction(action.id) ||
       action.id.startsWith('modelPreset') ||
       action.id === 'addFileSelection' ||
       action.id === 'previousMessage' ||
@@ -1425,12 +1516,12 @@ function validateCandidateChord(
     const message = 'error' in physical ? physical.error : UNRECOGNIZED_MESSAGE;
     return { issue: { kind: 'invalid', chord: null, message } };
   }
-  const reserved = reservedChordMessage(canonical, isMac);
-  if (reserved !== null) {
-    return { issue: { kind: 'reserved', chord: canonical, message: reserved } };
-  }
-  const invalid = validateChordForBinding(canonical, isMac);
+  const invalid = validateChordForBinding(canonical, isMac, actionId);
   if (invalid !== null) {
+    const reserved = reservedChordMessage(canonical, isMac);
+    if (reserved !== null || invalid === EDITING_RESERVED) {
+      return { issue: { kind: 'reserved', chord: canonical, message: reserved ?? invalid } };
+    }
     return { issue: { kind: 'invalid', chord: canonical, message: invalid } };
   }
   return { action, canonical };
@@ -1606,6 +1697,20 @@ export function unbindKeymapAction(
   return { ...overrides, [actionId]: [] };
 }
 
+/** A per-row reset must not silently replace a user's newline with a send
+ * shortcut or drop a global key. Reset all remains a separate explicit action. */
+export function keymapResetConflict(
+  overrides: KeymapOverrides, actionId: KeymapActionId, isMac: boolean,
+): string | null {
+  const { byChord } = effectiveKeymap(overrides, isMac);
+  for (const key of defaultsFor(actionId, isMac)) {
+    const owner = byChord[key];
+    if (!owner || owner === actionId || (!isComposerAction(owner) && !isComposerAction(actionId))) continue;
+    return formatChord(key, isMac) + ' is already used by “' + keymapAction(owner).label + '”. Unbind or change it first.';
+  }
+  return null;
+}
+
 /** Remove one action's override so its platform defaults apply again. */
 export function resetKeymapAction(
   overrides: KeymapOverrides,
@@ -1652,9 +1757,10 @@ export function sanitizeKeymapOverrides(raw: unknown, isMac: boolean): KeymapOve
     if (!(action.id in record)) continue;
     const value = record[action.id];
     if (value === undefined) continue;
-    const normalized = normalizeOverrideList(value, isMac);
+    const normalized = normalizeOverrideList(value, isMac, action.id);
     if (normalized !== null) candidate[action.id] = normalized;
   }
+  preserveGlobalBindings(candidate, isMac);
   // Keep assignments saved before these defaults existed. In particular,
   // Open project previously owned both Mod+O and Mod+Shift+O. Explicitly
   // unbind the new action if another saved action already uses its chord.
@@ -1716,6 +1822,13 @@ interface FixedShortcutDef {
 
 const FIXED_SHORTCUT_ROWS: readonly FixedShortcutDef[] = [
   {
+    id: 'searchClosedTabs',
+    group: 'tabs',
+    label: 'Search recently closed tabs',
+    description: 'Search tab history outside text fields and the terminal',
+    keys: { mac: [], other: ['Ctrl+H'] },
+  },
+  {
     id: 'findNextPrev',
     group: 'general',
     label: 'Find next / previous match',
@@ -1744,34 +1857,6 @@ const FIXED_SHORTCUT_ROWS: readonly FixedShortcutDef[] = [
     label: 'Switch to tab 1–9',
     description: 'Switch to tab 1–9',
     keys: { mac: ['⌘1…⌘9'], other: ['Ctrl+1…9'] },
-  },
-  {
-    id: 'composerSend',
-    group: 'composer',
-    label: 'Send prompt',
-    description: 'Send the prompt (queues while a turn is running)',
-    keys: { mac: ['Enter'], other: ['Enter'] },
-  },
-  {
-    id: 'composerNewline',
-    group: 'composer',
-    label: 'Newline',
-    description: 'Insert a newline',
-    keys: { mac: ['Shift+Enter'], other: ['Shift+Enter'] },
-  },
-  {
-    id: 'composerSendMod',
-    group: 'composer',
-    label: 'Send from composer',
-    description: 'Send the prompt from the composer',
-    keys: { mac: ['⌘Enter'], other: ['Ctrl+Enter'] },
-  },
-  {
-    id: 'composerQueue',
-    group: 'composer',
-    label: 'Queue follow-up',
-    description: 'Queue the draft as a follow-up (sends immediately when idle)',
-    keys: { mac: ['⌥Enter'], other: ['Alt+Enter'] },
   },
   {
     id: 'composerSlash',
@@ -1840,7 +1925,7 @@ export function shortcutGroups(isMac: boolean, overrides: KeymapOverrides = {}):
       });
     }
     for (const fixed of FIXED_SHORTCUT_ROWS) {
-      if (fixed.group !== group.id) continue;
+      if (fixed.group !== group.id || !(isMac ? fixed.keys.mac : fixed.keys.other).length) continue;
       rows.push({
         kind: 'fixed',
         id: fixed.id,

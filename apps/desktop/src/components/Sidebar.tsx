@@ -57,6 +57,7 @@ import {
 } from 'lucide-react';
 import type { HomeOverview, ProjectDto, SessionDto } from '../contract';
 import { BRAND_NAME, brandHomeLabel } from '../lib/brand';
+import { closedSearchTrigger, type ShowClosedSearch } from '../lib/closedTabs';
 import { layoutSessions, sessionTitle } from '../lib/sessions';
 import {
   buildSidebarModel,
@@ -179,6 +180,7 @@ function SidebarImpl({
   onOpenHome,
   onOpenSearch,
   onNewSession,
+  onSearchClosedTabs,
   onOpenSettings,
   onSelectSession,
   onOpenProjectMenu,
@@ -260,6 +262,7 @@ function SidebarImpl({
   /** Open the global Search sessions view. */
   onOpenSearch: () => void;
   onNewSession: () => void;
+  onSearchClosedTabs?: ShowClosedSearch;
   onSelectSession: (sessionId: string) => void;
   /** Open the shared recent-project/scope menu anchored to the sidebar switcher. */
   onOpenProjectMenu: (anchor: HTMLElement) => void;
@@ -888,6 +891,7 @@ function SidebarImpl({
             className="nav-item sidebar-nav-item new-session-item"
             aria-keyshortcuts={ariaShortcuts?.newSession}
             onClick={onNewSession}
+            {...closedSearchTrigger(onSearchClosedTabs)}
             disabled={!ready || pending || locked}
             title={newSessionTitle}
           >

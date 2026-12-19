@@ -189,6 +189,75 @@ it('disarms on replacement and never reuses a dismissed confirmation after a per
   expect(bridge.send).not.toHaveBeenCalled();
 });
 
+it('keeps saved submit chords local, live and subject to confirmation, IME and anti-repeat guards', async () => {
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ keymapOverrides: {
+    composerSend: ['F2'], composerSendMod: [], composerQueue: ['F4'], composerNewline: ['F3'],
+  } }));
+  await mount();
+  await type('Send it');
+  expect(input().getAttribute('aria-keyshortcuts')).toBe('F2 F4 F3');
+  expect(input().title).toContain('F2 sends · F3 newline');
+  input().setSelectionRange(4, 5);
+  await key('F3', input());
+  expect(input().value).toBe('Send\nit');
+  await key('F2', window);
+  await key('Enter', input());
+  await key('Enter', input(), { ctrlKey: true });
+  await click(speed());
+  await key('F2', input());
+  expect(dialog()).not.toBeNull();
+  await confirm();
+  await key('F2', input(), { isComposing: true });
+  await key('F2', input(), { repeat: true });
+  expect(bridge.send).not.toHaveBeenCalled();
+  await key('F2', input());
+  expect(bridge.send.mock.calls).toEqual([[{ prompt: 'Send\nit', fast: target }]]);
+});
+
+it('does not route local composer bindings through the shell or into a paid queue drain', async () => {
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ keymapOverrides: {
+    composerQueue: ['F4'], composerSend: ['F2'],
+  } }));
+  await mount();
+  await key('!', input(), { code: 'Digit1', shiftKey: true });
+  expect(container.querySelector('.shell-composer')).not.toBeNull();
+  await key('F2', input());
+  expect(bridge.send).not.toHaveBeenCalled();
+  await key('Escape', input());
+  expect(container.querySelector('.shell-composer')).toBeNull();
+  await arm();
+  await type('Standard only');
+  await key('F4', input());
+  expect(bridge.send.mock.calls).toEqual([[{ prompt: 'Standard only' }]]);
+  expect(speed().getAttribute('aria-pressed')).toBe('false');
+});
+
+it('sends idle Queue first directly at standard speed and never consumes consent on an empty keypress', async () => {
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ keymapOverrides: { composerQueueFirst: ['F2'] } }));
+  await mount();
+  await arm();
+  await key('F2', input());
+  expect(bridge.send).not.toHaveBeenCalled();
+  expect(speed().getAttribute('aria-pressed')).toBe('true');
+  await type('Queue first while idle');
+  await key('F2', input());
+  expect(bridge.send.mock.calls).toEqual([[{ prompt: 'Queue first while idle' }]]);
+  expect(speed().getAttribute('aria-pressed')).toBe('false');
+});
+
+it('keeps in-place a one-turn display choice without bypassing Fast confirmation', async () => {
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ keymapOverrides: { composerInPlace: ['F3'] } }));
+  await mount();
+  await type('Stay here');
+  await click(speed());
+  await key('F3', input());
+  expect(bridge.send).not.toHaveBeenCalled();
+  await confirm();
+  await key('F3', input());
+  expect(bridge.send.mock.calls).toEqual([[{ prompt: 'Stay here', fast: target }]]);
+  expect(speed().getAttribute('aria-pressed')).toBe('false');
+});
+
 it('keeps an idle Alt+Enter queue drain at standard speed', async () => {
   await mount();
   await arm();

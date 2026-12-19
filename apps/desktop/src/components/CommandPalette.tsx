@@ -88,6 +88,7 @@ import { formatRelativeTime } from '../lib/format';
 import { fileQueryTarget } from '../lib/files';
 import type { SettingHit } from '../lib/settingsSearch';
 import { homeSessionProject, homeSessionTitle } from '../lib/home';
+import type { ClosedHit } from '../lib/closedTabs';
 
 const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
   'search-commands': Command,
@@ -104,6 +105,7 @@ const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
   'next-tab': ChevronRight,
   'close-tab': X,
   'reopen-tab': RotateCcw,
+  'search-closed-tabs': Search,
   'zoom-in': ZoomIn,
   'zoom-out': ZoomOut,
   'zoom-reset': RotateCcw,
@@ -175,6 +177,8 @@ const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
 const LISTBOX_ID = 'command-palette-listbox';
 const optionDomId = (key: string) => `palette-option-${encodeURIComponent(key)}`;
 const MODES: Record<PaletteMode, { title: string; hint: string; empty: string }> = {
+  closed: { title: 'Recently closed tabs', hint: 'Search recently closed tabs and recent chats',
+    empty: 'Try another chat title or project name.' },
   all: { title: 'Command palette', hint: 'Search commands, files and sessions', empty: 'Try a command, file or session title.' },
   quick: { title: 'Quick switcher', hint: 'Search projects, sessions and files', empty: 'Try a folder, session title or workspace file.' },
   commands: { title: 'Commands', hint: 'Search commands', empty: 'Try a different action.' },
@@ -189,6 +193,8 @@ function fileSearchError(reason: unknown): string {
 }
 
 export function CommandPalette({
+  closedSearch,
+  onOpenHistory,
   watchTick = 0,
   onOpenSetting,
   settingsBlocked,
@@ -208,6 +214,7 @@ export function CommandPalette({
   searchFiles = searchWorkspaceFiles,
 }: {
   onOpenSetting?: (setting: SettingHit) => void;
+  onOpenHistory?: (hit: ClosedHit, query: string) => void;
   onOpenProject?: (path: string) => void;
   /**
    * T105: bumped by App (debounced) when the workspace filesystem changes
@@ -300,11 +307,11 @@ export function CommandPalette({
         trimmedQuery,
         pinnedIds,
         fileQuery ? fileResults : [],
-        { mode: currentMode, projects, projectBlocked, archived, recentFiles,
+        { mode: currentMode, projects, projectBlocked, archived, recentFiles, closedSearch,
           includeSettings, settingsBlocked },
       ),
     [commands, sessions, pinnedIds, trimmedQuery, fileQuery, fileResults, currentMode, projects, projectBlocked,
-      archived, recentFiles, includeSettings, settingsBlocked],
+      archived, recentFiles, closedSearch, includeSettings, settingsBlocked],
   );
   const entries = results.entries;
 
@@ -315,9 +322,12 @@ export function CommandPalette({
     if (activeKey !== null) {
       const found = entries.findIndex((entry) => paletteEntryKey(entry) === activeKey);
       if (found >= 0 && isPaletteEntrySelectable(entries[found]!)) return found;
+      // Never send Enter to a different tab after a background refresh.
+      // Arrow keys still select a fresh row from the updated list.
+      if (currentMode === 'closed') return -1;
     }
     return firstSelectableIndex(entries);
-  }, [entries, activeKey]);
+  }, [entries, activeKey, currentMode]);
   const activeEntry = activeIndex >= 0 ? entries[activeIndex] : undefined;
   const activeOptionId = activeEntry ? optionDomId(paletteEntryKey(activeEntry)) : undefined;
 
@@ -346,6 +356,8 @@ export function CommandPalette({
     if (!entry || !isPaletteEntrySelectable(entry)) return;
     if (entry.kind === 'command') {
       onCommand(entry.command.id);
+    } else if (entry.kind === 'closed' || entry.kind === 'recent') {
+      onOpenHistory?.(entry.hit, trimmedQuery);
     } else if (entry.kind === 'setting') {
       onOpenSetting?.(entry.setting);
     } else if (entry.kind === 'project') {
@@ -418,6 +430,8 @@ export function CommandPalette({
   // not "no matches" yet — the subtle Files loading row is shown instead.
   const nothing = entries.length === 0 && !(fileQuery && filesLoading);
   const headings: Record<PaletteGroup, string> = {
+    closed: 'Recently closed',
+    recent: 'Recent chats',
     setting: 'Settings',
     command: currentMode === 'quick' || currentMode === 'projects' ? 'Actions' : 'Commands',
     project: currentMode === 'projects' || trimmedQuery ? 'Projects' : 'Recent projects',
@@ -498,6 +512,21 @@ export function CommandPalette({
         </div>
       );
     }
+    if (entry.kind === 'closed' || entry.kind === 'recent') {
+      const { title, position, project, disabledReason } = entry.hit;
+      const label = position ? 'Closed tab ' + position : 'Recent chat';
+      const description = [label, project, disabledReason].filter(Boolean).join(' · ');
+      const Icon = entry.kind === 'closed' ? RotateCcw : MessageSquare;
+      return (
+        <div key={key} {...common} aria-label={title} aria-description={description}
+          title={title + ' — ' + description}>
+          <span className="palette-row-icon" aria-hidden="true"><Icon size={15} strokeWidth={1.7} /></span>
+          <span className="palette-row-label">{title}</span>
+          {disabled ? <span className="palette-row-reason">{disabledReason}</span>
+            : <span className="palette-row-meta">{[project, position ? '#' + position : ''].filter(Boolean).join(' · ')}</span>}
+        </div>
+      );
+    }
     const { session } = entry;
     const title = homeSessionTitle(session);
     const relative = formatRelativeTime(session.updated_at, now);
@@ -575,9 +604,10 @@ export function CommandPalette({
         >
           {nothing ? (
             <div className="palette-empty" role="status">
-              <p className="palette-empty-title">No matches</p>
+              <p className="palette-empty-title">{currentMode === 'closed' && !filtered
+                ? 'No closed tabs or recent chats' : 'No matches'}</p>
               <p className="palette-empty-hint">
-                {fileQuery && filesError !== null
+                {currentMode === 'closed' && !filtered ? 'Chats you close will appear here.' : fileQuery && filesError !== null
                   ? 'File search failed. Try a command or session title.'
                   : includeSettings ? 'Try a page, setting, file or session title.' : display.empty}
               </p>

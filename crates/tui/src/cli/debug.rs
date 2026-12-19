@@ -207,6 +207,7 @@ fn config_report(loaded: &LoadedConfig) -> Value {
         "trust": {
             "mcp_servers": "global_only",
             "formatter_commands": "global_only",
+            "openai_decisions": "global_opt_in_project_veto",
             "websearch_provider": "global_only",
             "project_permissions": "narrowing_only",
             "worktree_startup": "project_only",
@@ -230,6 +231,7 @@ fn config_report(loaded: &LoadedConfig) -> Value {
                 "project": permissions(PermissionScope::Project),
             },
             "formatters": config.formatters.len(),
+            "openai_decisions": config.openai_decisions,
             "mcp_servers": config.mcp_servers.len(),
             "enabled_mcp_servers": config.mcp_servers.values().filter(|s| s.enabled).count(),
             "providers": loaded.catalog.providers.len(),

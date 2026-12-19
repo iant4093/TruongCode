@@ -16,6 +16,7 @@ mod openrouter;
 mod responses_request;
 mod responses_stream;
 mod routes;
+mod usage;
 use responses_stream::replay::Scope;
 
 use crate::response_error::{self, Media};
@@ -29,7 +30,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use futures::{Stream, StreamExt};
 use opencode_core::document::{sanitize_document_name, PDF_MEDIA_TYPE};
-use opencode_core::message::{Message, MessagePart, Role, TokenUsage, ToolResultImage};
+use opencode_core::message::{Message, MessagePart, Role, ToolResultImage};
 use opencode_core::provider::{
     CompletionRequest, Provider, ProviderError, ProviderStream, ReasoningEffort, StreamChunk,
 };
@@ -452,6 +453,7 @@ impl OpenAiCompatProvider {
             .bytes_stream()
             .map(|item| item.map(|chunk| chunk.to_vec()));
         let mut state = ResponseState::new(Box::pin(body), self.config.api_key.clone());
+        state.usage = usage::Accumulator::for_route(self);
         state.set_protocol(protocol);
         state.private_errors |= media != Media::None;
         Box::pin(futures::stream::unfold(state, |mut state| async move {
@@ -469,6 +471,10 @@ impl Provider for OpenAiCompatProvider {
 
     async fn stream(&self, request: CompletionRequest) -> Result<ProviderStream, ProviderError> {
         self.stream_request(request, false).await
+    }
+
+    fn uses_direct_pricing(&self, provider: &str) -> bool {
+        self.provider_id == provider && usage::direct(provider, &self.config.base_url)
     }
 
     fn supports_fast_mode(&self, model: &str) -> bool {
@@ -1183,7 +1189,7 @@ struct ResponseState {
     tools: BTreeMap<u64, PendingToolCall>,
     last_tool_index: Option<u64>,
     next_free_index: u64,
-    usage: Option<TokenUsage>,
+    usage: usage::Accumulator,
     finish_reason: Option<String>,
     conflicting_finish: bool,
     late_content: bool,
@@ -1216,7 +1222,7 @@ impl ResponseState {
             tools: BTreeMap::new(),
             last_tool_index: None,
             next_free_index: 0,
-            usage: None,
+            usage: usage::Accumulator::default(),
             finish_reason: None,
             conflicting_finish: false,
             late_content: false,
@@ -1264,8 +1270,7 @@ impl ResponseState {
                 return None;
             }
             if let Err(error) = self.process_buffer() {
-                self.queue.push_back(Err(error));
-                self.terminal = true;
+                self.fail(error);
                 continue;
             }
             if !self.queue.is_empty() || self.terminal {
@@ -1284,8 +1289,7 @@ impl ResponseState {
                         ),
                         &self.api_key,
                     );
-                    self.queue.push_back(Err(ProviderError::Stream { message }));
-                    self.terminal = true;
+                    self.fail_stream(message);
                 }
                 None => self.finalize_on_eof(),
             }
@@ -1379,8 +1383,8 @@ impl ResponseState {
                 if let Some(decoder) = &self.responses {
                     self.queue
                         .extend(decoder.error_usage(&value).into_iter().map(Ok));
-                } else if let Some(usage) = parse_usage(&value["usage"]) {
-                    self.usage = Some(usage);
+                } else {
+                    self.usage.observe(&value);
                 }
             }
         }
@@ -1434,8 +1438,7 @@ impl ResponseState {
                         &self.api_key,
                     )
                 };
-                self.queue.push_back(Err(ProviderError::Decode { message }));
-                self.terminal = true;
+                self.fail(ProviderError::Decode { message });
                 return;
             }
         };
@@ -1461,10 +1464,7 @@ impl ResponseState {
             // Unknown non-object chunk shapes are ignored for forward compatibility.
             return;
         };
-        let top_usage = object.get("usage").filter(|usage| !usage.is_null());
-        if let Some(usage) = top_usage.and_then(parse_usage) {
-            self.usage = Some(usage);
-        }
+        self.usage.observe(value);
         if let Some(error) = object.get("error").filter(|error| !error.is_null()) {
             if self.private_errors {
                 self.fail_stream("Chat provider returned an error event".into());
@@ -1489,11 +1489,6 @@ impl ResponseState {
             // Usage-only chunks carry an empty `choices` array.
             return;
         };
-        if top_usage.is_none() {
-            if let Some(usage) = choice.get("usage").and_then(parse_usage) {
-                self.usage = Some(usage);
-            }
-        }
         // Account for trailing usage even after a failure, but do not add
         // content or accept a new tool after a terminal marker.
         if let Some(delta) = choice.get("delta").and_then(Value::as_object) {
@@ -1788,13 +1783,17 @@ impl ResponseState {
     }
 
     fn fail_stream(&mut self, message: String) {
+        self.fail(ProviderError::Stream { message });
+    }
+
+    fn fail(&mut self, error: ProviderError) {
         if self.terminal {
             return;
         }
         if let Some(usage) = self.usage.take() {
             self.queue.push_back(Ok(StreamChunk::Usage(usage)));
         }
-        self.queue.push_back(Err(ProviderError::Stream { message }));
+        self.queue.push_back(Err(error));
         self.terminal = true;
     }
 
@@ -1875,8 +1874,7 @@ impl ResponseState {
             return;
         }
         if let Err(error) = self.flush_pending() {
-            self.queue.push_back(Err(error));
-            self.terminal = true;
+            self.fail(error);
             return;
         }
         if self.terminal {
@@ -1889,8 +1887,7 @@ impl ResponseState {
                 "stream ended before completion (no finish_reason or [DONE])",
                 &self.api_key,
             );
-            self.queue.push_back(Err(ProviderError::Stream { message }));
-            self.terminal = true;
+            self.fail_stream(message);
         }
     }
 
@@ -1942,43 +1939,6 @@ fn merge_identity(slot: &mut Option<String>, fragment: &str) {
             }
         }
     }
-}
-
-fn parse_usage(value: &Value) -> Option<TokenUsage> {
-    let object = value.as_object()?;
-    let input = object.get("prompt_tokens").and_then(value_as_u32);
-    let output = object.get("completion_tokens").and_then(value_as_u32);
-    let prompt_details = object
-        .get("prompt_tokens_details")
-        .and_then(Value::as_object);
-    let cache_read = prompt_details
-        .and_then(|details| details.get("cached_tokens"))
-        .and_then(value_as_u32)
-        .or_else(|| object.get("prompt_cache_hit_tokens").and_then(value_as_u32))
-        .or_else(|| object.get("cached_tokens").and_then(value_as_u32))
-        .or_else(|| object.get("cache_read_input_tokens").and_then(value_as_u32));
-    let cache_write = prompt_details
-        .and_then(|details| details.get("cache_write_tokens"))
-        .and_then(value_as_u32)
-        .or_else(|| {
-            object
-                .get("cache_created_input_tokens")
-                .and_then(value_as_u32)
-        })
-        .or_else(|| {
-            object
-                .get("cache_write_input_tokens")
-                .and_then(value_as_u32)
-        });
-    if input.is_none() && output.is_none() && cache_read.is_none() && cache_write.is_none() {
-        return None;
-    }
-    Some(TokenUsage {
-        input_tokens: input.unwrap_or(0),
-        output_tokens: output.unwrap_or(0),
-        cache_read_tokens: cache_read.unwrap_or(0),
-        cache_write_tokens: cache_write.unwrap_or(0),
-    })
 }
 
 fn value_as_u64(value: &Value) -> Option<u64> {

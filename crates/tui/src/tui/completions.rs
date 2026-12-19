@@ -220,11 +220,13 @@ pub enum BuiltinCommand {
     Media,
     /// Inspect the latest in-memory language-server results.
     Diagnostics,
+    /// Review a readable local copy of the displayed transcript.
+    Export,
 }
 
 impl BuiltinCommand {
     /// Every built-in command in palette order.
-    pub const ALL: [BuiltinCommand; 34] = [
+    pub const ALL: [BuiltinCommand; 35] = [
         BuiltinCommand::Plan,
         BuiltinCommand::Build,
         BuiltinCommand::Compact,
@@ -259,6 +261,7 @@ impl BuiltinCommand {
         BuiltinCommand::Queue,
         BuiltinCommand::Media,
         BuiltinCommand::Diagnostics,
+        BuiltinCommand::Export,
     ];
 
     pub(super) fn yields_to_custom(self) -> bool {
@@ -286,6 +289,7 @@ impl BuiltinCommand {
                 | Self::Queue
                 | Self::Media
                 | Self::Diagnostics
+                | Self::Export
         )
     }
 
@@ -326,6 +330,7 @@ impl BuiltinCommand {
             BuiltinCommand::Queue => "queue",
             BuiltinCommand::Media => "media",
             BuiltinCommand::Diagnostics => "diagnostics",
+            BuiltinCommand::Export => "export",
         }
     }
 
@@ -363,9 +368,10 @@ impl BuiltinCommand {
             BuiltinCommand::Queue => "Pause and edit waiting prompts · Ctrl+X Q",
             BuiltinCommand::Media => "Browse images and PDFs · Ctrl+X I",
             BuiltinCommand::Diagnostics => "Search language-server issues · Ctrl+X L or /problems",
+            BuiltinCommand::Export => "Save visible prompts and replies · Ctrl+X X",
             BuiltinCommand::Skills => "Insert a skill mention · F5 or /skills filter",
             BuiltinCommand::Copy => "Copy last reply · /copy id or /copy chat for visible text",
-            BuiltinCommand::Fork => "Copy this chat or use /fork N through turn N (starts at 1)",
+            BuiltinCommand::Fork => "Fork before a prompt · /fork N copies through turn N",
         }
     }
 }
@@ -1225,7 +1231,8 @@ mod tests {
                 "tabs",
                 "queue",
                 "media",
-                "diagnostics"
+                "diagnostics",
+                "export"
             ]
         );
         assert!(palette.iter().all(SlashCommand::is_builtin));

@@ -97,6 +97,25 @@ const menuItem = (label: string) =>
   );
 
 describe('SessionTabsStrip — compact Side-layout tab strip (T73)', () => {
+  it('offers closed search on the New tab context trigger and in Tab actions even with only recent chats', () => {
+    const onSearchClosedTabs = vi.fn();
+    const props = renderStrip({ canReopen: false, onSearchClosedTabs });
+    const button = container.querySelector<HTMLButtonElement>('.session-tabs-add')!;
+    expect(button.getAttribute('aria-description')).toContain('Shift+F10');
+    act(() => {
+      button.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+      button.dispatchEvent(new KeyboardEvent('keydown', { key: 'ContextMenu', bubbles: true }));
+      button.dispatchEvent(new KeyboardEvent('keydown', { key: 'F10', shiftKey: true, bubbles: true }));
+    });
+    expect(onSearchClosedTabs).toHaveBeenCalledTimes(3);
+    expect(onSearchClosedTabs).toHaveBeenLastCalledWith(button);
+    act(() => menuTrigger().click());
+    act(() => menuItem('Search recently closed…')!.click());
+    expect(onSearchClosedTabs).toHaveBeenLastCalledWith(menuTrigger());
+    expect(props.onNewTab).not.toHaveBeenCalled();
+    expect(props.onReopenTab).not.toHaveBeenCalled();
+  });
+
   it('renders nothing with zero open tabs (the new-thread stage stays clean)', () => {
     renderStrip({ tabs: [] });
     expect(container.querySelector('[data-testid="session-tabs-strip"]')).toBeNull();
@@ -341,6 +360,16 @@ function topProps(overrides: Partial<TopProps> = {}): TopProps {
 }
 
 describe('TopTabsBar — shared auto-managed marks + policy note (T73)', () => {
+  it('provides the same secondary click on the top tab strip', () => {
+    const onSearchClosedTabs = vi.fn();
+    const props = topProps({ onSearchClosedTabs });
+    act(() => root.render(createElement(TopTabsBar, props)));
+    const plus = container.querySelector<HTMLButtonElement>('[aria-label="New tab"]')!;
+    act(() => { plus.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })); });
+    expect(onSearchClosedTabs).toHaveBeenCalledWith(plus);
+    expect(props.onNewTab).not.toHaveBeenCalled();
+  });
+
   it('renders busy/unread/pinned marks with marked titles and the policy note in Tab actions', () => {
     const props = topProps();
     act(() => {

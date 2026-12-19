@@ -92,6 +92,17 @@ impl InputMedia {
     }
 }
 
+/// Which editing interface to present when all built-in editing tools are
+/// available. Custom agent tool restrictions take precedence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EditTools {
+    /// One structured or unified patch for creation, updates and deletion.
+    Patch,
+    /// Separate targeted edit and whole-file write calls.
+    EditWrite,
+}
+
 /// One `[[models]]` entry from `config/models.toml`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelSpec {
@@ -113,6 +124,9 @@ pub struct ModelSpec {
     /// File support at the configured provider endpoint, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_media: Option<InputMedia>,
+    /// Omission keeps the full registered tool set for custom model routes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_tools: Option<EditTools>,
     #[serde(default)]
     pub supports_caching: bool,
     #[serde(default)]

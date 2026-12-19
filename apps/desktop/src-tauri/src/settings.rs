@@ -1500,6 +1500,9 @@ pub fn build_settings_overview(config_path: &Path, table: &toml::Table) -> Setti
         auto_resume: auto_resume_setting(table),
         format_on_edit: opencode_integrations::config::format_on_edit_setting(table),
         local_artifacts: table.get("local_artifacts").and_then(toml::Value::as_bool) == Some(true),
+        openai_decisions: table.get("openai_decisions").and_then(toml::Value::as_bool)
+            == Some(true),
+        decisions_blocked: false,
         formatter_count: 0,
         subagent_model: subagent_model_setting(table),
         general_model: general_model_setting(table),

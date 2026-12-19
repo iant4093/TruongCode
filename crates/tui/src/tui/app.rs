@@ -67,8 +67,12 @@ use crate::tui::{redo_last_snapshot, undo_last_snapshot, TuiError, TuiOptions, U
 
 #[path = "excerpt_host.rs"]
 mod excerpt_host;
+#[path = "export_host.rs"]
+mod export_host;
 #[path = "fast.rs"]
 mod fast;
+#[path = "fork_host.rs"]
+mod fork_host;
 #[path = "local_commands.rs"]
 mod local_commands;
 #[path = "media_host.rs"]
@@ -80,7 +84,7 @@ mod tab_host;
 #[path = "user_shell.rs"]
 mod user_shell;
 #[path = "workspace_host.rs"]
-mod workspace_host;
+pub(super) mod workspace_host;
 
 /// Tick interval for the spinner animation while a turn is active.
 const TICK_INTERVAL: Duration = Duration::from_millis(120);
@@ -743,6 +747,16 @@ impl Host {
     }
 
     async fn execute_effect(&mut self, effect: Effect) {
+        if matches!(self.state.overlay, Overlay::Fork(_))
+            && !matches!(effect, Effect::ForkPicker { .. } | Effect::Quit)
+        {
+            return;
+        }
+        if matches!(self.state.overlay, Overlay::Export(_))
+            && !matches!(effect, Effect::Export { .. } | Effect::Quit)
+        {
+            return;
+        }
         if matches!(self.state.overlay, Overlay::Excerpt(_))
             && !matches!(
                 effect,
@@ -801,6 +815,9 @@ impl Host {
             if matches!(
                 effect,
                 Effect::Queue(_)
+                    | Effect::ForkPicker { .. }
+                    | Effect::Fork { .. }
+                    | Effect::Export { .. }
                     | Effect::Media { .. }
                     | Effect::FavoriteModel(_)
                     | Effect::CycleFavorite { .. }
@@ -824,6 +841,7 @@ impl Host {
                     | Effect::SetVariant(_)
                     | Effect::CycleVariant
                     | Effect::Fork { .. }
+                    | Effect::ForkPicker { .. }
                     | Effect::SendCommand(_)
                     | Effect::AttachFile { .. }
                     | Effect::Queue(_)
@@ -845,6 +863,10 @@ impl Host {
         }
         match effect {
             Effect::Excerpt { request, action } => self.excerpt_action(request, action),
+            Effect::Export { session, action } => self.export_action(session, action),
+            Effect::ForkPicker { session, action } => {
+                self.fork_picker_action(session, action).await
+            }
             Effect::Tab { session, action } => self.tab_action(session, action).await,
             Effect::Terminal(action) => self.terminal_action = Some(action),
             Effect::Workspace { session, action } => self.workspace_action(session, action).await,
@@ -969,7 +991,10 @@ impl Host {
             }
             Effect::NewSession => self.new_session(),
             Effect::Fork { session, through } => {
-                if self.active_job.is_some()
+                if !self.state.current_fork_command(through)
+                    || !self.state.workspace_idle(session)
+                    || self.prompt_owner(session).is_none()
+                    || self.active_job.is_some()
                     || self.state.busy
                     || self.state.cancelling
                     || self.session_id != session
@@ -1310,6 +1335,8 @@ impl Host {
                     | Overlay::Diagnostics(_)
                     | Overlay::Palette(_)
                     | Overlay::Excerpt(_)
+                    | Overlay::Export(_)
+                    | Overlay::Fork(_)
             )
         {
             return;
@@ -2805,8 +2832,10 @@ mod tests {
     mod diagnostics;
     mod display;
     mod excerpt;
+    mod export;
     mod fast_mode;
     mod favorites;
+    mod fork_picker;
     mod media;
     mod palette;
     mod queue;
@@ -6297,6 +6326,11 @@ mod tests {
             ["first request", "second request"]
         );
         submit_draft(&mut host, "/fork").await;
+        assert_eq!(host.session_id, source);
+        assert!(fork_picker::draw(&mut host, 110, 26).contains("Full session"));
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert!(fork_picker::draw(&mut host, 110, 26).contains("Fork full session?"));
+        host_key(&mut host, KeyCode::Char('y'), KeyModifiers::CONTROL).await;
         let full = host.session_id;
         assert_ne!(full, source);
         assert_ne!(full, prefix);

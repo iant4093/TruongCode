@@ -6,6 +6,7 @@
 // `CommandPalette.tsx` and `App.tsx`.
 
 import type { HomeSession, WorkspaceFileMatch } from '../contract';
+import { closedSearchRows, type ClosedSearch, type ClosedHit } from './closedTabs';
 import { homeSessionProject, homeSessionTitle, sortHomeSessions } from './home';
 import { orderPinnedFirst } from './sessionState';
 import type { SidebarProject } from './sidebarProjects';
@@ -24,7 +25,7 @@ export const PALETTE_FILE_LIMIT = 8;
 /** T69: debounce before the palette asks the host for workspace file matches. */
 export const PALETTE_FILE_DEBOUNCE_MS = 150;
 
-export type PaletteMode = 'all' | 'commands' | 'quick' | 'projects' | 'archived';
+export type PaletteMode = 'all' | 'commands' | 'quick' | 'projects' | 'archived' | 'closed';
 
 export const PALETTE_PROJECT_LIMIT = 5;
 
@@ -86,6 +87,7 @@ export type PaletteCommandId =
   | 'next-tab'
   | 'close-tab'
   | 'reopen-tab'
+  | 'search-closed-tabs'
   | 'zoom-in'
   | 'zoom-out'
   | 'zoom-reset'
@@ -139,6 +141,7 @@ export interface PaletteCommandInput {
   hasActiveTab?: boolean;
   hasOtherTabs?: boolean;
   canReopenTab?: boolean;
+  closedSearchShortcut?: string;
   canCycleAgent?: boolean;
   canToggleSidebar?: boolean;
   canAttachFile?: boolean;
@@ -537,6 +540,8 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
     locked ?? (input.hasActiveTab ? undefined : 'No active tab'));
   add('reopen-tab', 'Reopen closed tab', 'Restore the last closed tab', ['tab.reopenClosed'], hints.reopenClosedTab,
     locked ?? (input.canReopenTab ? undefined : 'No closed tab'));
+  add('search-closed-tabs', 'Search recently closed tabs…', 'Restore a tab or open a recent chat',
+    ['tab.closedSearch', 'tab history'], input.closedSearchShortcut, locked);
   add('zoom-in', 'Zoom in', 'Enlarge the interface', ['view.zoomIn'], hints.zoomIn);
   add('zoom-out', 'Zoom out', 'Shrink the interface', ['view.zoomOut'], hints.zoomOut);
   add('zoom-reset', 'Reset zoom', 'Restore the interface to 100%', ['view.resetZoom', 'actual size'], hints.zoomReset);
@@ -626,6 +631,8 @@ export function filterPaletteSessions(
 }
 
 export type PaletteEntry =
+  | { kind: 'closed'; hit: ClosedHit }
+  | { kind: 'recent'; hit: ClosedHit }
   | { kind: 'setting'; setting: SettingHit; disabledReason?: string }
   | { kind: 'project'; project: SidebarProject; disabledReason?: string }
   | { kind: 'command'; command: PaletteCommand }
@@ -634,6 +641,8 @@ export type PaletteEntry =
 
 /** Stable React key / aria option id for an entry. */
 export function paletteEntryKey(entry: PaletteEntry): string {
+  if (entry.kind === 'closed') return 'closed:' + entry.hit.tab?.id;
+  if (entry.kind === 'recent') return 'recent:' + entry.hit.sessionId;
   if (entry.kind === 'setting') return 'setting:' + entry.setting.tab + ':' + entry.setting.label;
   if (entry.kind === 'project') return `project:${entry.project.path}`;
   if (entry.kind === 'command') return `command:${entry.command.id}`;
@@ -643,6 +652,7 @@ export function paletteEntryKey(entry: PaletteEntry): string {
 
 /** Session and file rows are always selectable; commands only when enabled. */
 export function isPaletteEntrySelectable(entry: PaletteEntry): boolean {
+  if (entry.kind === 'closed' || entry.kind === 'recent') return !entry.hit.disabledReason;
   if (entry.kind === 'project' || entry.kind === 'setting') return !entry.disabledReason;
   return entry.kind !== 'command' || entry.command.disabled !== true;
 }
@@ -660,6 +670,7 @@ export function boundPaletteFiles(
 }
 
 export interface PaletteScope {
+  closedSearch?: ClosedSearch;
   includeSettings?: boolean;
   settingsBlocked?: string;
   /** Active root chat's open files, shown before a search is entered. */
@@ -693,6 +704,13 @@ export function paletteResults(
   scope: PaletteScope = {},
 ): PaletteResults {
   const { mode = 'all' } = scope;
+  if (mode === 'closed') {
+    const hits = scope.closedSearch ? closedSearchRows(sessions, query, scope.closedSearch) : [];
+    return {
+      order: ['closed', 'recent'], projects: [], commands: [], sessions: [], files: [],
+      entries: hits.map((hit): PaletteEntry => hit.tab ? { kind: 'closed', hit } : { kind: 'recent', hit }),
+    };
+  }
   const needle = query.trim().toLowerCase();
   const projects: PaletteResults['projects'] = [];
   if (mode === 'quick' || mode === 'projects') {
@@ -722,7 +740,8 @@ export function paletteResults(
   const order: PaletteGroup[] = mode === 'quick' || mode === 'projects'
     ? ['project', 'session', 'setting', 'file', 'command']
     : ['command', 'setting', 'file', 'session'];
-  const groups = { command: commandEntries, file: fileEntries, project: projects, session: sessionEntries, setting: settingEntries };
+  const groups = { command: commandEntries, file: fileEntries, project: projects, session: sessionEntries,
+    setting: settingEntries, closed: [], recent: [] };
   return {
     order,
     commands: matchedCommands,

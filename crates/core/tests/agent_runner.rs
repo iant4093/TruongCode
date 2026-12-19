@@ -8,7 +8,7 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -100,6 +100,7 @@ struct ScriptedProvider {
     scripts: Mutex<VecDeque<Script>>,
     requests: Mutex<Vec<CompletionRequest>>,
     fast_requests: AtomicUsize,
+    direct_pricing: AtomicBool,
 }
 
 impl ScriptedProvider {
@@ -108,6 +109,7 @@ impl ScriptedProvider {
             scripts: Mutex::new(scripts.into()),
             requests: Mutex::new(Vec::new()),
             fast_requests: AtomicUsize::new(0),
+            direct_pricing: AtomicBool::new(false),
         }
     }
 
@@ -122,6 +124,10 @@ impl ScriptedProvider {
 
 #[async_trait]
 impl Provider for ScriptedProvider {
+    fn uses_direct_pricing(&self, _provider: &str) -> bool {
+        self.direct_pricing.load(Ordering::SeqCst)
+    }
+
     fn supports_fast_mode(&self, model: &str) -> bool {
         model == "gpt-6.2-sol"
     }
@@ -636,6 +642,7 @@ fn default_model() -> ModelSpec {
         reasoning_efforts: None,
         retired_replacement: None,
         input_media: None,
+        edit_tools: None,
         supports_caching: false,
         input_cost_per_mtok: 3.0,
         output_cost_per_mtok: 15.0,
@@ -1230,6 +1237,103 @@ async fn fast_mode_is_per_turn_and_actual_downgrades_determine_estimated_cost() 
         })
         .collect::<Vec<_>>();
     assert_eq!(persisted, costs);
+}
+
+#[tokio::test]
+async fn non_fast_cache_costs_require_a_direct_route_and_preserve_raw_buckets() {
+    for direct in [false, true] {
+        let model = ModelSpec {
+            id: "claude-sonnet-5-5".into(),
+            provider: "anthropic".into(),
+            supports_caching: true,
+            input_cost_per_mtok: 2.0,
+            output_cost_per_mtok: 10.0,
+            ..default_model()
+        };
+        let usage = TokenUsage {
+            input_tokens: 1000,
+            output_tokens: 100,
+            cache_read_tokens: 100_000,
+            cache_write_tokens: 10_000,
+        };
+        let mut h = harness(
+            Options::new(vec![Script::ok(vec![
+                text("ok"),
+                // Even an unsolicited tier marker cannot enable Fast pricing on this model.
+                StreamChunk::ServiceTier(opencode_core::ServiceTier::Fast),
+                StreamChunk::Usage(usage),
+                done(),
+            ])])
+            .with_model(model),
+        );
+        h.provider.direct_pricing.store(direct, Ordering::SeqCst);
+        assert!(!h.runner.supports_fast_mode());
+        h.run("standard").await.unwrap();
+        let expected = if direct { 0.038 } else { 0.003 };
+        let steps = step_finished(h.events());
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].usage, usage);
+        assert_cost(steps[0].cost_usd, expected);
+        let saved = h
+            .messages()
+            .into_iter()
+            .flat_map(|message| message.parts)
+            .find_map(|part| match part {
+                MessagePart::StepMeta {
+                    input_tokens,
+                    output_tokens,
+                    cache_read_tokens,
+                    cache_write_tokens,
+                    cost_usd,
+                    ..
+                } => Some((
+                    TokenUsage {
+                        input_tokens,
+                        output_tokens,
+                        cache_read_tokens,
+                        cache_write_tokens,
+                    },
+                    cost_usd,
+                )),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(saved.0, usage);
+        assert_cost(saved.1, expected);
+    }
+}
+
+#[tokio::test]
+async fn partial_step_charges_follow_the_same_direct_cache_pricing() {
+    let model = ModelSpec {
+        id: "claude-haiku-4-5".into(),
+        provider: "anthropic".into(),
+        input_cost_per_mtok: 1.0,
+        output_cost_per_mtok: 5.0,
+        ..default_model()
+    };
+    let mut h = harness(
+        Options::new(vec![Script::Items(vec![
+            Ok(text("partial")),
+            Ok(usage_full(0, 0, 10_000, 800)),
+            Err(ProviderError::Stream {
+                message: "interrupted".into(),
+            }),
+        ])])
+        .with_model(model),
+    );
+    h.provider.direct_pricing.store(true, Ordering::SeqCst);
+    assert!(h.run("partial").await.is_err());
+    let cost = h
+        .messages()
+        .into_iter()
+        .flat_map(|message| message.parts)
+        .find_map(|part| match part {
+            MessagePart::StepMeta { cost_usd, .. } => Some(cost_usd),
+            _ => None,
+        })
+        .unwrap();
+    assert_cost(cost, 0.002);
 }
 
 #[tokio::test]

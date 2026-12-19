@@ -10,6 +10,9 @@ use std::num::NonZeroUsize;
 impl AppState {
     pub(super) fn submit_fork(&mut self, through: Option<NonZeroUsize>) -> Vec<Effect> {
         self.overlay = Overlay::None;
+        if through.is_none() {
+            return self.fork_picker(true);
+        }
         let warning = if self.busy || self.cancelling {
             "Wait for this turn to finish before forking."
         } else if self.has_files() {
@@ -23,6 +26,21 @@ impl AppState {
         };
         self.push_notice(NoticeKind::Warning, warning);
         Vec::new()
+    }
+
+    pub(super) fn current_fork_command(&self, through: Option<NonZeroUsize>) -> bool {
+        let draft = self.composer.text();
+        let mut words = draft.split_whitespace();
+        through.is_some()
+            && !self.composer.has_recall_draft()
+            && self.composer.cursor() == self.composer.chars().len()
+            && !draft.chars().any(char::is_control)
+            && words.next() == Some("/fork")
+            && words
+                .next()
+                .and_then(|number| number.parse::<NonZeroUsize>().ok())
+                == through
+            && words.next().is_none()
     }
 
     pub(super) fn new_is_alias(&self) -> bool {

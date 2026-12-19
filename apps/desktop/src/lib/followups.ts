@@ -41,6 +41,9 @@ export interface QueuedPrompt {
    * Absent for ordinary prompts and for commands without execution frontmatter.
    */
   overrides?: CommandOverrides;
+  /** Only this request should leave the current reader in place. Ephemeral,
+   * like the scroll position. Stripped from storage by cleanItem. */
+  inPlace?: true;
 }
 
 /** Bucket key (`new` or `session:<id>`) → ordered prompts, oldest first. */
@@ -66,6 +69,9 @@ export type QueueEditFailure = 'empty' | 'too-long' | 'missing';
 export type ComposerSubmitAction = 'newline' | 'queue' | 'send' | 'steer' | 'ignore';
 
 export interface EnqueueOptions {
+  /** Insert ahead of other queued messages. Does not interrupt a turn. */
+  position?: 'first' | 'last';
+  inPlace?: boolean;
   /** Deterministic id (tests / callers that already own an id). */
   id?: string;
   /** Injectable clock for deterministic createdAt values. */
@@ -254,7 +260,7 @@ function uniqueQueueId(
 }
 
 /**
- * Append one prompt to the tail of a session's queue. Empty text, oversized
+ * Append a prompt, or explicitly put it first. Empty text, oversized
  * text and a full queue (20 items) are rejected without touching the store.
  */
 export function enqueuePrompt(
@@ -281,8 +287,10 @@ export function enqueuePrompt(
     text,
     createdAt: now,
     ...(overrides !== null ? { overrides } : {}),
+    ...(options.inPlace ? { inPlace: true as const } : {}),
   };
-  return { ok: true, store: setBucket(store, key, [...current, item]), item };
+  const items = options.position === 'first' ? [item, ...current] : [...current, item];
+  return { ok: true, store: setBucket(store, key, items), item };
 }
 
 /** Remove one prompt from a session's queue (missing id is a no-op). */

@@ -267,6 +267,7 @@ describe('tabMenuSections', () => {
       'tab-close-others',
       'tab-close-all',
       'tab-reopen',
+      'tab-closed-search',
       'tab-session-actions',
     ]);
     expect(flat(sections).every((entry) => entry.enabled)).toBe(true);
@@ -278,6 +279,7 @@ describe('tabMenuSections', () => {
     expect(item(active, 'tab-close-others')?.enabled).toBe(false);
     expect(item(active, 'tab-close-all')?.enabled).toBe(true);
     expect(item(active, 'tab-reopen')?.enabled).toBe(false);
+    expect(item(active, 'tab-closed-search')?.enabled).toBe(true);
     expect(item(active, 'tab-session-actions')?.enabled).toBe(false);
     expect(item(active, 'tab-close')?.enabled).toBe(true);
     expect(item(active, 'tab-duplicate')?.enabled).toBe(true);
@@ -286,6 +288,8 @@ describe('tabMenuSections', () => {
   it('disables every tab action while a lock is active', () => {
     const locked = tabMenuSections({ ...base, canOpen: false });
     expect(item(locked, 'tab-open')?.enabled).toBe(false);
+    expect(item(locked, 'tab-closed-search')?.enabled).toBe(false);
+    expect(item(locked, 'tab-reopen')?.enabled).toBe(false);
     expect(item(locked, 'tab-duplicate')?.enabled).toBe(false);
     expect(item(locked, 'tab-close')?.enabled).toBe(false);
     expect(item(locked, 'tab-close-others')?.enabled).toBe(false);

@@ -175,6 +175,9 @@ pub struct Config {
     pub formatters: Vec<super::FormatterSetting>,
     /// Global opt-in to the session-local versioned deliverable tool.
     pub local_artifacts: bool,
+    /// Explicit opt-in to separately billed classifications on the native
+    /// OpenAI route. A workspace can veto but cannot turn this on.
+    pub openai_decisions: bool,
     /// T48: project-level worktree preferences. Only the project
     /// (`opencode.toml`) `[worktree] startup` value is loaded; the global
     /// `[worktree]` table is ignored (worktree startup is per project, like
@@ -202,6 +205,7 @@ impl Default for Config {
             mcp_servers: BTreeMap::new(),
             formatters: Vec::new(),
             local_artifacts: false,
+            openai_decisions: false,
             worktree: WorktreeConfig::default(),
             websearch_provider: WebsearchProviderSetting::Auto,
         }
@@ -349,6 +353,7 @@ struct RawConfig {
     formatter: Option<toml::Value>,
     format_on_edit: Option<toml::Value>,
     local_artifacts: Option<toml::Value>,
+    openai_decisions: Option<toml::Value>,
     /// Raw value so a non-table `worktree` or non-string `startup` is ignored
     /// tolerantly instead of failing the whole config load.
     worktree: Option<toml::Value>,
@@ -397,6 +402,7 @@ struct ConfigLayer {
     permissions: Vec<PermissionRule>,
     mcp_servers: BTreeMap<String, RawMcpServer>,
     local_artifacts: bool,
+    openai_decisions: Option<bool>,
     formatter: Option<toml::Value>,
     worktree: WorktreeConfig,
     websearch_provider: WebsearchProviderSetting,
@@ -419,6 +425,7 @@ fn load_layer(
             mcp_servers: BTreeMap::new(),
             formatter: None,
             local_artifacts: false,
+            openai_decisions: None,
             worktree: WorktreeConfig::default(),
             websearch_provider: WebsearchProviderSetting::Auto,
         });
@@ -555,6 +562,11 @@ fn parse_layer(
         agents,
         permissions,
         mcp_servers,
+        // Missing inherits global. Malformed values cannot grant the paid tool.
+        openai_decisions: raw
+            .openai_decisions
+            .as_ref()
+            .map(|value| value.as_bool() == Some(true)),
         local_artifacts: scope == PermissionScope::Global
             && raw.local_artifacts.as_ref().and_then(toml::Value::as_bool) == Some(true),
         formatter: if raw.format_on_edit.as_ref().and_then(toml::Value::as_bool) == Some(false) {
@@ -760,6 +772,8 @@ fn merge_layers(
         mcp_servers,
         formatters: super::formatter::resolve(global.formatter, project.formatter, global_path)?,
         local_artifacts: global.local_artifacts,
+        openai_decisions: global.openai_decisions == Some(true)
+            && project.openai_decisions != Some(false),
         worktree,
         websearch_provider,
     })

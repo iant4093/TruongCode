@@ -1166,3 +1166,84 @@ async fn inspecting_denies_preserves_agent_precedence_without_granting_or_prompt
     ));
     task.abort();
 }
+
+#[tokio::test]
+async fn paid_classifications_need_their_own_permission_and_explain_the_cost() {
+    let action = PermissionAction::Subagent;
+    let target = "classify:openai/gpt-6-luna";
+    let allow = |pattern| {
+        rule(
+            action,
+            pattern,
+            PermissionEffect::Allow,
+            PermissionScope::Global,
+        )
+    };
+    let (engine, mut events) = interactive(vec![allow("*")]);
+    assert_eq!(engine.evaluate(action, "explore"), PermissionEffect::Allow);
+    assert_eq!(engine.evaluate(action, target), PermissionEffect::Ask);
+    let mut answer = Box::pin(engine.request(request(action, target)));
+    assert!(futures::poll!(answer.as_mut()).is_pending());
+    let AgentEvent::PermissionRequested { request: prompt } = next_event(&mut events).await else {
+        panic!("Expected an explicit billing prompt");
+    };
+    assert!(prompt
+        .description
+        .as_deref()
+        .unwrap()
+        .contains("separately billed"));
+    assert_eq!(prompt.target, target);
+    assert!(
+        engine
+            .respond(prompt.id, PermissionDecision::AllowAlways)
+            .await
+    );
+    assert_eq!(answer.await.unwrap(), PermissionDecision::AllowAlways);
+    assert_eq!(engine.evaluate(action, target), PermissionEffect::Allow);
+    let (denied, _) = interactive(vec![
+        rule(action, "*", PermissionEffect::Deny, PermissionScope::Global),
+        allow(target),
+    ]);
+    assert_eq!(denied.evaluate(action, target), PermissionEffect::Deny);
+    for (pattern, expected) in [
+        ("classify:*", PermissionDecision::Deny),
+        (target, PermissionDecision::Allow),
+    ] {
+        let headless = PermissionEngine::new(
+            EventBus::new(8),
+            vec![allow(pattern)],
+            PermissionMode::NonInteractive,
+        )
+        .unwrap();
+        assert_eq!(
+            headless.request(request(action, target)).await.unwrap(),
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn even_trusted_agent_allows_cannot_enroll_a_project_in_paid_classification() {
+    use opencode_core::permission::engine::{AgentPermissionPolicy, AgentPermissionRequester};
+    let action = PermissionAction::Subagent;
+    let scope = PermissionScope::Global;
+    let target = "classify:openai/gpt-6-luna";
+    for effect in [PermissionEffect::Allow, PermissionEffect::Deny] {
+        let engine = PermissionEngine::new(
+            EventBus::default(),
+            [rule(action, "*", effect, scope)],
+            PermissionMode::NonInteractive,
+        )
+        .unwrap();
+        let policy = AgentPermissionPolicy::new(
+            scope,
+            [rule(action, target, PermissionEffect::Allow, scope)],
+        )
+        .unwrap();
+        let requester = AgentPermissionRequester::new(Arc::new(engine), policy);
+        assert_eq!(
+            requester.request(request(action, target)).await.unwrap(),
+            PermissionDecision::Deny
+        );
+    }
+}

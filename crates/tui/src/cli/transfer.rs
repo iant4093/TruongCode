@@ -656,7 +656,7 @@ fn sanitize_model_id(raw: Option<&str>) -> String {
 
 /// Validate and normalize attachments in place. An import can contain up
 /// to 20 MiB of media per message, so avoid copying encoded payloads.
-fn validate_parts(
+pub(super) fn validate_parts(
     position: usize,
     role: Role,
     parts: &mut [MessagePart],

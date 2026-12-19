@@ -14,6 +14,7 @@
 // and tabs beyond the small cap are LRU-evicted unless pinned, running or
 // active. Closing a tab here is a user close, so it lands on the ⇧⌘T stack.
 import { useEffect, useRef, useState } from 'react';
+import { closedSearchTrigger, type ShowClosedSearch } from '../lib/closedTabs';
 import {
   ChevronDown,
   Copy,
@@ -22,6 +23,7 @@ import {
   Pin,
   Plus,
   RotateCcw,
+  Search,
   Square,
   X,
 } from 'lucide-react';
@@ -43,6 +45,7 @@ export function SessionTabsStrip({
   canReopen,
   disabled,
   onNewTab,
+  onSearchClosedTabs,
   onSelectTab,
   onCloseTab,
   onDuplicateTab,
@@ -58,6 +61,7 @@ export function SessionTabsStrip({
   canReopen: boolean;
   disabled: boolean;
   onNewTab: () => void;
+  onSearchClosedTabs?: ShowClosedSearch;
   onSelectTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => void;
   onDuplicateTab: () => void;
@@ -224,6 +228,7 @@ export function SessionTabsStrip({
         title={shortcutTitle('New tab', hints?.newSession ?? '')}
         disabled={disabled}
         onClick={onNewTab}
+        {...closedSearchTrigger(onSearchClosedTabs)}
       >
         <Plus size={14} aria-hidden="true" />
       </button>
@@ -260,6 +265,12 @@ export function SessionTabsStrip({
             >
               <RotateCcw size={13} aria-hidden="true" /> Reopen closed tab
             </button>
+            {onSearchClosedTabs && (
+              <button type="button" role="menuitem" className="session-tabs-menu-item"
+                onClick={() => run(() => onSearchClosedTabs(menuWrapRef.current?.querySelector('button') ?? undefined))}>
+                <Search size={13} aria-hidden="true" /> Search recently closed…
+              </button>
+            )}
             <button
               type="button"
               role="menuitem"

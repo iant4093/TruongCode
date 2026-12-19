@@ -747,6 +747,8 @@ fn overview_with_custom_agents(runtime: &Runtime, raw: &toml::Table) -> Settings
     attach_mcp_capabilities(&runtime.mcp, &mut overview);
     attach_websearch_key_status(runtime, &mut overview);
     overview.formatter_count = runtime.loaded.config.formatters.len();
+    overview.decisions_blocked =
+        overview.openai_decisions && !runtime.loaded.config.openai_decisions;
     overview
 }
 
@@ -5188,6 +5190,27 @@ impl AppRuntime {
                     return Ok(false);
                 }
                 table.insert("local_artifacts".to_owned(), toml::Value::Boolean(enabled));
+                Ok(true)
+            },
+        )
+        .await
+    }
+
+    /// A project may disable this setting but cannot enable paid classifications.
+    pub async fn set_openai_decisions(&self, enabled: bool) -> Result<SettingsOverview, String> {
+        self.mutate_live_config(
+            "Finish the current turn before changing OpenAI classifications.",
+            "OpenAI classification preference",
+            |_, table| {
+                if table
+                    .get("openai_decisions")
+                    .and_then(toml::Value::as_bool)
+                    .unwrap_or(false)
+                    == enabled
+                {
+                    return Ok(false);
+                }
+                table.insert("openai_decisions".to_owned(), toml::Value::Boolean(enabled));
                 Ok(true)
             },
         )

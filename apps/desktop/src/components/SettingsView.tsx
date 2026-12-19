@@ -115,6 +115,9 @@ export function SettingsView({
   onSetFormatOnEdit,
   artifactsPending,
   artifactsError,
+  decisionsPending,
+  decisionsError,
+  onSetOpenaiDecisions,
   onSetLocalArtifacts,
   autoResumeError,
   websearchProviderPending,
@@ -228,6 +231,9 @@ export function SettingsView({
   onSetFormatOnEdit?: (enabled: boolean) => void;
   artifactsPending?: boolean;
   artifactsError?: string | null;
+  decisionsPending?: boolean;
+  decisionsError?: string | null;
+  onSetOpenaiDecisions?: (enabled: boolean) => void;
   onSetLocalArtifacts?: (enabled: boolean) => void;
   autoResumeError: string | null;
   websearchProviderPending: boolean;
@@ -466,6 +472,11 @@ export function SettingsView({
               formatterCount={overview?.formatter_count}
               formatPending={formatPending}
               onSetFormatOnEdit={onSetFormatOnEdit}
+              openaiDecisions={overview?.openai_decisions}
+              decisionsBlocked={overview?.decisions_blocked}
+              decisionsPending={decisionsPending || overviewLoading}
+              decisionsError={decisionsError}
+              onSetOpenaiDecisions={onSetOpenaiDecisions}
               localArtifacts={overview?.local_artifacts}
               artifactsPending={artifactsPending || overviewLoading}
               artifactsError={artifactsError}

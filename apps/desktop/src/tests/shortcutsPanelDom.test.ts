@@ -112,7 +112,7 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     return patch.keymapOverrides;
   }
 
-  it('renders six groups, 50 editable rows and 14 fixed rows; fixed rows have no edit controls', () => {
+  it('renders six groups, 56 editable rows and 10 fixed rows; fixed rows have no edit controls', () => {
     renderPanel();
     expect(Array.from(container.querySelectorAll('.shortcut-group-title')).map((el) => el.textContent?.trim())).toEqual([
       'General',
@@ -124,8 +124,8 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     ]);
     const editable = container.querySelectorAll('.shortcut-edit-row');
     const fixed = container.querySelectorAll('.shortcut-fixed-row');
-    expect(editable).toHaveLength(50);
-    expect(fixed).toHaveLength(14);
+    expect(editable).toHaveLength(56);
+    expect(fixed).toHaveLength(10);
     // Default palette row shows the current keycaps (⌘K + ⇧⌘P) and the action buttons.
     const palette = row('commandPalette');
     expect(palette.textContent).toContain('Command palette');
@@ -161,11 +161,42 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     const stop = row('fixed:stopTurn');
     expect(stop.textContent).toContain('Esc');
     expect(stop.textContent).toContain('Ctrl+G');
-    const composer = row('fixed:composerQueue');
+    const composer = row('composerQueue');
     expect(composer.textContent).toContain('⌥Enter');
-    expect(composer.textContent).toContain('Fixed');
+    expect(composer.querySelector('[data-shortcut-edit="composerQueue"]')).not.toBeNull();
+    expect(row('fixed:composerSlash').textContent).toContain('Fixed');
     // Fixed rows are not editable: no edit button selectors exist for them.
     expect(container.querySelector('[data-shortcut-edit="fixed:zoom"]')).toBeNull();
+  });
+
+  it('records opt-in queue priority and send in place bindings without changing normal Enter', () => {
+    renderPanel();
+    for (const action of ['composerQueueFirst', 'composerInPlace']) {
+      expect(row(action).textContent).toContain('Not bound');
+    }
+    click(button('[data-shortcut-edit="composerQueueFirst"]'));
+    press({ key: 'F2', code: 'F2' });
+    click(button('[data-shortcut-edit="composerInPlace"]'));
+    press({ key: 'F3', code: 'F3' });
+    expect(lastOverrides()).toEqual({ composerQueueFirst: ['F2'], composerInPlace: ['F3'] });
+    expect(row('composerSend').querySelector('.shortcut-key-button')?.textContent).toBe('Enter');
+  });
+
+  it('moves Enter to newline, rejects conflicts and protects the assignment from a single-row reset', () => {
+    renderPanel();
+    click(button('[data-shortcut-edit="composerNewline"]'));
+    press({ key: 'Enter', code: 'Enter' });
+    expect(row('composerNewline').textContent).toContain('Send prompt');
+    expect(lastOverrides()).toBeNull();
+    press({ key: 'Escape' });
+    click(button('[data-shortcut-unbind="composerSend"]'));
+    click(button('[data-shortcut-edit="composerNewline"]'));
+    press({ key: 'Enter', code: 'Enter' });
+    expect(lastOverrides()).toEqual({ composerSend: [], composerNewline: ['Enter'] });
+    const saved = changes.length;
+    click(button('[data-shortcut-reset="composerSend"]'));
+    expect(row('composerSend').textContent).toContain('Insert newline');
+    expect(changes).toHaveLength(saved);
   });
 
   it('records a replacement chord, saves immediately, and Reset restores the default', () => {

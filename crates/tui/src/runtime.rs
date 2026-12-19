@@ -114,6 +114,7 @@ use opencode_tools::list::ListTool;
 pub mod artifacts;
 pub(crate) mod cd;
 mod child_models;
+mod decisions;
 mod history;
 mod outputs;
 pub mod user_shell;
@@ -1036,6 +1037,10 @@ impl Runtime {
     /// manager's cache; the next [`Runtime::runner_for`] call reads this method
     /// so the new tool list is effective on the next turn without a rebuild.
     pub fn live_tools(&self) -> Vec<Arc<dyn Tool>> {
+        self.tool_inventory(None)
+    }
+
+    fn tool_inventory(&self, active: Option<&ModelSpec>) -> Vec<Arc<dyn Tool>> {
         let mut tools: Vec<Arc<dyn Tool>> = self
             .tools
             .iter()
@@ -1051,6 +1056,12 @@ impl Runtime {
             tools.push(Arc::new(ReadMcpResourceTool::new(self.mcp.clone())));
             tools.push(Arc::new(SubscribeMcpResourceTool::new(self.mcp.clone())));
             tools.push(Arc::new(UnsubscribeMcpResourceTool::new(self.mcp.clone())));
+        }
+        // Classifications are optional paid requests. Resolve the actual
+        // foreground model before registering a tool, never a default model
+        // chosen for a title, another chat, or a worker.
+        if let Some(tool) = active.and_then(|model| decisions::tool(&self.loaded, model)) {
+            tools.push(tool);
         }
         // T107: scrub configured env-secret values from **every** tool result
         // (built-ins, skill, MCP, browser, question) before it reaches the
@@ -1377,7 +1388,12 @@ impl Runtime {
         }
         // T87: the next turn reads the manager's live MCP tools/caches; the
         // current runner keeps the tool list it was built with.
-        let live_tools = self.live_tools();
+        let active = runtime_override
+            .as_ref()
+            .map(|(_, model)| model)
+            .or_else(|| primary.map(|entry| &entry.model))
+            .unwrap_or(&self.model);
+        let live_tools = self.tool_inventory(Some(active));
         let with_mcp = |prompt: String| -> String {
             match &mcp_section {
                 Some(section) => compose_system_prompt(&prompt, section),

@@ -2295,3 +2295,72 @@ fn custom_provider_routes_do_not_inherit_endpoint_specific_effort_controls() {
         [ReasoningEffort::Minimal]
     );
 }
+
+#[test]
+fn decisions_require_global_opt_in_and_allow_project_veto_only() {
+    for (global, project, enabled) in [
+        ("", "", false),
+        ("", "true", false),
+        ("false", "true", false),
+        ("'yes'", "true", false),
+        ("true", "", true),
+        ("true", "true", true),
+        ("true", "false", false),
+        ("true", "'bad'", false),
+    ] {
+        let f = Fixture::new();
+        if !global.is_empty() {
+            f.write_global(&format!("openai_decisions = {global}\n"));
+        }
+        if !project.is_empty() {
+            f.write_project(&format!("openai_decisions = {project}\n"));
+        }
+        assert_eq!(
+            load_config(&f.paths).unwrap().openai_decisions,
+            enabled,
+            "global {global:?} project {project:?}"
+        );
+    }
+}
+
+#[test]
+fn model_editing_strategy_is_route_specific_and_customizable() {
+    use opencode_core::{EditTools, ModelCatalog};
+    use opencode_integrations::config::merge_model_catalogs;
+    let base = load_model_catalog(None).unwrap();
+    for model in &base.models {
+        let modern_gpt = model.id.contains("gpt-5") || model.id.contains("gpt-6");
+        assert_eq!(
+            model.edit_tools,
+            Some(if modern_gpt {
+                EditTools::Patch
+            } else {
+                EditTools::EditWrite
+            }),
+            "{}",
+            model.id
+        );
+    }
+    let mut override_route = base.provider("openai").unwrap().clone();
+    override_route.base_url = "https://example.test/v1".into();
+    let mut overlay = ModelCatalog {
+        providers: vec![override_route],
+        models: vec![],
+    };
+    let custom = merge_model_catalogs(&base, &overlay);
+    assert_eq!(custom.model("gpt-6-luna").unwrap().edit_tools, None);
+    assert_eq!(
+        custom.model("openai/gpt-6.3-astra").unwrap().edit_tools,
+        Some(EditTools::Patch)
+    );
+    let mut explicit = custom.model("gpt-6-luna").unwrap().clone();
+    explicit.edit_tools = Some(EditTools::EditWrite);
+    overlay.models.push(explicit);
+    assert_eq!(
+        merge_model_catalogs(&base, &overlay)
+            .model("gpt-6-luna")
+            .unwrap()
+            .edit_tools,
+        Some(EditTools::EditWrite)
+    );
+}

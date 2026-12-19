@@ -64,7 +64,7 @@ impl Row {
             Rename => ("Rename this chat", "Session", ""),
             Parent => ("Go to parent chat", "Session", "Ctrl+X ↑"),
             Child => ("Inspect a worker", "Session", "Ctrl+X ↓"),
-            Fork => ("Fork conversation", "Session", ""),
+            Fork => ("Fork conversation", "Session", "Ctrl+X B"),
             Open => ("Open a project", "Workspace", "Ctrl+X P"),
             Worktrees => ("Browse Git worktrees", "Workspace", "Ctrl+X W"),
             Cd => ("Change working directory", "Workspace", ""),
@@ -86,6 +86,7 @@ impl Row {
             Editor => ("Edit in external editor", "Prompt", "Ctrl+X E"),
             Fast => ("Review one Fast turn · est. 2×", "Prompt", "Ctrl+X F"),
             Copy => ("Copy reply or chat", "Session", ""),
+            Export => ("Export visible transcript", "Session", "Ctrl+X X"),
             Status => ("Show usage and status", "Session", ""),
             View => ("Display and input settings", "System", "F3"),
             Help => ("Keyboard shortcuts and help", "System", "F1"),
@@ -232,6 +233,9 @@ impl Row {
                 "Review price and eligibility. A separate confirmation is required."
             }
             Action::Native(Builtin::Queue) => "Opening the queue pauses waiting prompts.",
+            Action::Native(Builtin::Export) => {
+                "Choose a format and review the full path before saving."
+            }
             _ if self.prepare() => {
                 "Prepare a slash command. Review it in the composer before running."
             }
@@ -514,6 +518,7 @@ impl AppState {
                 Skills => return vec![Effect::OpenSkills(String::new())],
                 Variants => return vec![Effect::OpenVariants],
                 Media => return self.request_media(false),
+                Export => return self.request_export(false),
                 Queue => return self.queue_request(QueueAction::Inspect { slash: false }),
                 Tabs => {
                     return self.tab_request(

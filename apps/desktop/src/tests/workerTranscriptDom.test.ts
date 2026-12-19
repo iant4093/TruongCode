@@ -9,7 +9,7 @@ import { loadAccessModes, saveAccessModes } from '../lib/accessMode';
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
 import { FILE_TABS_KEY } from '../lib/fileTabs';
 import { model } from './fixtures';
-import { enqueuePrompt, loadQueueStore, queueForSession, saveQueueStore } from '../lib/followups';
+import { enqueuePrompt, loadQueueStore, MAX_QUEUE_ITEMS, queueForSession, saveQueueStore } from '../lib/followups';
 
 const bridge = vi.hoisted(() => ({
   invoke: vi.fn(),
@@ -950,6 +950,90 @@ describe('Selecting source in the active chat', () => {
     expect(queueForSession(loadQueueStore(), owner.id)).toEqual([]);
     expect(editor().value).toBe('/demo:review topic');
     expect(staged()?.textContent).toContain('new.pdf');
+  });
+
+  const priorityKeys = () => localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
+    keymapOverrides: { composerQueueFirst: ['F2'], composerInPlace: ['F3'] },
+  }));
+  const pressPriority = (key = 'F2') => act(async () => {
+    editor().dispatchEvent(new KeyboardEvent('keydown', { key, code: key, bubbles: true, cancelable: true }));
+  });
+
+  it('keeps staged files intact and never queues them ahead of the running turn', async () => {
+    priorityKeys();
+    await mount(true, false, 'build');
+    await (await beginPdf('priority.pdf'))();
+    await pressPriority();
+    expect(staged()?.textContent).toContain('priority.pdf');
+    expect(editor().value).toBe('My parent draft');
+    expect(queueForSession(loadQueueStore(), owner.id)).toEqual([]);
+    expectNoSubmissions();
+  });
+
+  it('leaves the priority draft untouched when its target turn ends during MCP expansion', async () => {
+    priorityKeys();
+    bridge.prompts = [{
+      name: 'review', server: 'demo', command: 'demo:review', title: null, hint: null,
+      description: 'Review', arguments: [{ name: 'topic', required: true, description: null }],
+    }];
+    await mount(true, false, 'build');
+    await typeDraft('/demo:review notes');
+    let finish!: (value: { text: string }) => void;
+    const pending = new Promise<{ text: string }>((resolve) => { finish = resolve; });
+    const host = bridge.invoke.getMockImplementation()!;
+    bridge.invoke.mockImplementation(async (name: string, ...args: unknown[]) => {
+      if (name === 'invoke_mcp_prompt') return pending;
+      if (name === 'bootstrap') return snapshot(owner, false);
+      return host(name, ...args);
+    });
+    await pressPriority();
+    expect(bridge.invoke.mock.calls.filter(([command]) => command === 'invoke_mcp_prompt')).toHaveLength(1);
+    await act(async () => bridge.agentEvent?.({
+      payload: { type: 'turn_finished', session_id: owner.id, reason: 'completed', steps: 1 },
+    }));
+    await act(async () => finish({ text: 'expanded prompt' }));
+    expect(editor().value).toBe('/demo:review notes');
+    expect(queueForSession(loadQueueStore(), owner.id)).toEqual([]);
+    expectNoSubmissions();
+  });
+
+  it('keeps a newer draft out of an in-place steer rejected after the user edited', async () => {
+    priorityKeys();
+    await mount(true, false, 'build');
+    const reject = rejectLater('steer_prompt');
+    await pressPriority('F3');
+    expect(bridge.invoke.mock.calls.filter(([name]) => name === 'steer_prompt')).toHaveLength(1);
+    await typeDraft('Keep the replacement');
+    await reject();
+    expect(editor().value).toBe('Keep the replacement');
+    expect(queueForSession(loadQueueStore(), owner.id)).toEqual([]);
+    expect(sent()).toHaveLength(0);
+  });
+
+  it('reserves the removed queue head during admission so a failed send never evicts the tail', async () => {
+    priorityKeys();
+    let initial = loadQueueStore();
+    const waiting: string[] = [];
+    for (let n = 0; n < MAX_QUEUE_ITEMS - 1; n++) {
+      const text = 'Saved item ' + n;
+      waiting.push(text);
+      initial = enqueuePrompt(initial, owner.id, text).store;
+    }
+    saveQueueStore(initial);
+    await mount(false, false, 'build');
+    const reject = rejectLater();
+    await enterDraft(true);
+    expect(sent()).toHaveLength(1);
+    await typeDraft('My priority request');
+    await pressPriority();
+    expect(editor().value).toBe('My priority request');
+    expect(queueForSession(loadQueueStore(), owner.id).map((entry) => entry.text)).toEqual(waiting);
+    await reject();
+    expect(editor().value).toBe('My priority request');
+    expect(queueForSession(loadQueueStore(), owner.id).map((entry) => entry.text)).toEqual([
+      'My parent draft', ...waiting,
+    ]);
+    expect(sent()).toHaveLength(1);
   });
 
   it('never queues a replacement draft when a deferred steer fails', async () => {

@@ -32,6 +32,7 @@ import {
   PanelRight,
   Redo2,
   RotateCcw,
+  Search,
   Square,
   SquareX,
   Undo2,
@@ -112,6 +113,7 @@ import {
   setAutoResume,
   setFormatOnEdit,
   setLocalArtifacts,
+  setOpenaiDecisions,
   signOutMcp,
   setGeneralModel,
   setModel,
@@ -369,6 +371,7 @@ import {
   type Place,
 } from './lib/navigationHistory';
 import { paletteCommands, type PaletteCommandId, type PaletteMode } from './lib/palette';
+import { closedSearchRows, sameClosedHit, type ClosedHit, type ClosedSearch } from './lib/closedTabs';
 import {
   applyQuestionResolved,
   initialQuestionsState,
@@ -532,6 +535,7 @@ import {
   type AttachmentRead, type RejectedDraft,
 } from './lib/sendRecovery';
 import { reviewMedia, stagedMedia } from './lib/inputMedia';
+import type { DirectSubmit, QueueIntent } from './lib/composerKeys';
 import {
   defaultSessionExportPath,
   sessionExportSavedToast,
@@ -606,6 +610,7 @@ import {
   matchesFixedFindPrevious,
   matchesFixedReloadSwallow,
   matchesFixedStopTurn,
+  matchesClosedSearch,
   resolveKeymapAction,
 } from './lib/keymap';
 import {
@@ -785,6 +790,8 @@ interface AppState {
   autoResumePending: boolean;
   formatPending: boolean;
   artifactsPending: boolean;
+  decisionsPending: boolean;
+  decisionsError: string | null;
   artifactsError: string | null;
   autoResumeError: string | null;
   /** T116: default web-search provider change in flight + inline error. */
@@ -994,6 +1001,7 @@ const TAB_MENU_ICONS: Record<string, ContextMenuIcon> = {
   'tab-close-others': ListX,
   'tab-close-all': SquareX,
   'tab-reopen': RotateCcw,
+  'tab-closed-search': Search,
   'tab-session-actions': MoreHorizontal,
 };
 const PROJECT_MENU_ICONS: Record<string, ContextMenuIcon> = {
@@ -1115,12 +1123,6 @@ function initialNarrow(): boolean {
   return typeof window !== 'undefined' && typeof window.matchMedia === 'function'
     ? window.matchMedia('(max-width: 1259px)').matches
     : false;
-}
-
-/** Leave a reader's existing follow and jump controls alone when sending
- * in place. A session switch always has its own initial scroll position. */
-function followAfterSubmit(s: AppState) {
-  return s.preferences.scrollToBottomOnSubmit ? { followLatest: true, showJump: false } : {};
 }
 
 function diagnosticsBlocked(s: AppState): string | undefined {
@@ -1252,6 +1254,8 @@ function initialAppState(): AppState {
     autoResumePending: false,
     formatPending: false,
     artifactsPending: false,
+    decisionsPending: false,
+    decisionsError: null,
     artifactsError: null,
     autoResumeError: null,
     websearchProviderPending: false,
@@ -1603,8 +1607,9 @@ export function App() {
     awaitingAdoption: boolean;
   } | null>(null);
   const drainTimerRef = useRef<number | null>(null);
-  /** Re-entrancy guard for one queued send at a time. */
-  const drainingRef = useRef(false);
+  /** One queued send at a time. Reserve that bucket's removed head until
+   * admission succeeds so a failed send can never evict another prompt. */
+  const drainingRef = useRef<string | null>(null);
   /** T70: hidden sessions whose queue auto-drain RPC is in flight. */
   const hiddenDrainInFlightRef = useRef<Set<string>>(new Set());
 
@@ -1776,6 +1781,18 @@ export function App() {
   const reducedMotionRef = useRef(false);
   const lastTurnCountRef = useRef(0);
   const lastSessionKeyRef = useRef<string | null>(null);
+  /** A one-shot in-place submit has already accounted for this exact
+   * append. Advance the reader's count before the scroll effect observes
+   * the new turn. No mode survives to a later request or a different chat. */
+  function followAfterSubmit(s: AppState, inPlace = false, next: WorkbenchState = s.board) {
+    if (inPlace) {
+      if (sameComposerOrigin(s.board, next) && lastSessionKeyRef.current === (next.activeSessionId ?? '')) {
+        lastTurnCountRef.current = next.turns.length;
+      }
+      return {};
+    }
+    return s.preferences.scrollToBottomOnSubmit ? { followLatest: true, showJump: false } : {};
+  }
   const lastResyncAtRef = useRef(0);
   const resyncInFlightRef = useRef(false);
   const resyncQueuedRef = useRef(false);
@@ -2263,7 +2280,7 @@ export function App() {
     if (current === undefined) return;
     if (holdQueuedDirectory(current.text, targetSessionId)) return;
     clearFast();
-    drainingRef.current = true;
+    drainingRef.current = expectedKey;
     try {
       commitQueues(removeQueuedPrompt(queuesRef.current, targetSessionId, current.id));
       if (
@@ -2309,7 +2326,7 @@ export function App() {
           ...s,
           historyCursor: null,
           historyDraft: '',
-          ...followAfterSubmit(s),
+          ...followAfterSubmit(s, current.inPlace),
           ...(options.focus ? { focusSignal: s.focusSignal + 1 } : null),
         }));
         try {
@@ -2345,7 +2362,7 @@ export function App() {
         board: optimistic,
         historyCursor: null,
         historyDraft: '',
-        ...followAfterSubmit(s),
+        ...followAfterSubmit(s, current.inPlace, optimistic),
         ...(options.focus ? { focusSignal: s.focusSignal + 1 } : null),
       }));
       try {
@@ -2380,7 +2397,7 @@ export function App() {
         void resync();
       }
     } finally {
-      drainingRef.current = false;
+      drainingRef.current = null;
     }
   }
 
@@ -2419,13 +2436,15 @@ export function App() {
    * saved in the active session's queue. Alt+Enter is queue-first even while
    * idle: the queue then drains immediately from the head.
    */
-  async function handleQueueDraft() {
+  async function handleQueueDraft(intent?: QueueIntent) {
     flushPendingDeltas();
     const cur = ref.current;
     if (cur.attachmentRead) return;
     if (workerParentId(cur.board) !== null || cur.fast?.status === 'confirming' || consumeSpeedCommand(cur)) return;
     clearFast();
     if (consumeDirectoryCommand(cur)) return;
+    const first = intent === 'first';
+    if (first && (!cur.board.busy || cur.board.cancelling)) return;
     // T34: the queue is text-only. Never enqueue (or silently drop) a prompt
     // while attachments are staged; the composer blocks Enter/Alt+Enter/Queue with
     // the same short toast, and this is the App-side guard for any caller.
@@ -2444,6 +2463,14 @@ export function App() {
     ) {
       return;
     }
+    const sessionId = cur.board.activeSessionId;
+    const noSpace = () => {
+      const outstanding = drainingRef.current === queueStorageKey(sessionId) ? 1 : 0;
+      if (queueForSession(queuesRef.current, sessionId).length + outstanding < MAX_QUEUE_ITEMS) return false;
+      pushToast('info', `Queue is full (${MAX_QUEUE_ITEMS}). Send or remove a queued prompt first.`);
+      return true;
+    };
+    if (noSpace()) return;
     // T57: queue the expanded MCP prompt text (arguments validated first); on
     // error the raw command draft, quotes and queue stay untouched.
     const expanded = await expandCommandDraft(cur.draft);
@@ -2453,7 +2480,14 @@ export function App() {
       pushToast('error', expanded.error);
       return;
     }
-    const sessionId = cur.board.activeSessionId;
+    // Priority applies only to the run against which it was requested. An
+    // MCP prompt may finish after Stop, a replacement turn or a full queue.
+    const now = ref.current.board;
+    if (first && (!now.busy || now.cancelling || now.streamingTurnId !== cur.board.streamingTurnId)) {
+      pushToast('info', 'The running turn changed. Nothing was queued.');
+      return;
+    }
+    if (noSpace()) return;
     // T46: queue the composed prompt (quoted context + user text) so the
     // queued item and the eventual `send_prompt` carry the quotes exactly
     // once. Cards are cleared only after a successful enqueue; a rejected
@@ -2465,6 +2499,8 @@ export function App() {
     const result = enqueuePrompt(queuesRef.current, sessionId, composed, {
       now: Date.now(),
       overrides,
+      position: first ? 'first' : 'last',
+      inPlace: intent === 'in-place',
     });
     if (!result.ok) {
       if (result.reason === 'full') {
@@ -2514,7 +2550,7 @@ export function App() {
    * already-idle workspace sends it immediately). Other rejections keep the
    * draft exactly as typed and show the error.
    */
-  async function handleSteerDraft() {
+  async function handleSteerDraft(intent?: 'in-place') {
     flushPendingDeltas();
     const cur = ref.current;
     if (cur.attachmentRead) return;
@@ -2547,7 +2583,7 @@ export function App() {
         'info',
         'This command sets an agent/model or runs as a subtask — queued for the next turn.',
       );
-      await handleQueueDraft();
+      await handleQueueDraft(intent);
       return;
     }
     const composed = composePromptWithQuotes(expanded?.text ?? cur.draft, cur.quotes);
@@ -2566,7 +2602,7 @@ export function App() {
         // Stop, a spent step budget and a full pending-steer cap. When the
         // workspace is already idle it drains immediately as a direct send.
         pushToast('info', 'Couldn’t steer — queued as a follow-up.');
-        await handleQueueDraft();
+        await handleQueueDraft(intent);
       } else {
         pushToast('error', message);
       }
@@ -2587,6 +2623,7 @@ export function App() {
         Date.now(),
       );
       const cleared = sameSubmission(cur, s);
+      const landing = followAfterSubmit(s, intent === 'in-place', board);
       if (!cleared) return { ...s, board };
       return {
         ...s,
@@ -2595,7 +2632,7 @@ export function App() {
         quotes: [],
         historyCursor: null,
         historyDraft: '',
-        ...followAfterSubmit(s),
+        ...landing,
         focusSignal: s.focusSignal + 1,
       };
     });
@@ -3349,9 +3386,44 @@ export function App() {
     );
   }
 
+  async function handleSetOpenaiDecisions(enabled: boolean) {
+    const cur = ref.current;
+    if (cur.view !== 'settings' || settingsActionLocked(cur) || cur.decisionsPending ||
+        cur.artifactsPending || cur.formatPending || cur.settingsLoading ||
+        cur.board.busy || runningSessionIdsOf(cur.board).length ||
+        cur.settingsOverview?.openai_decisions === undefined ||
+        cur.settingsOverview.openai_decisions === enabled) return;
+
+    const sequence = ++settingsSeqRef.current;
+    update((s) => ({ ...s, decisionsPending: true, decisionsError: null }));
+    try {
+      const saved = await setOpenaiDecisions(enabled);
+      if (saved.openai_decisions !== enabled) throw new Error();
+      if (settingsSeqRef.current !== sequence || ref.current.board.workspacePath !== cur.board.workspacePath) {
+        // A project's veto must never appear in another workspace.
+        void refreshSettingsOverview();
+        return;
+      }
+      update((s) => ({
+        ...s,
+        settingsOverview: s.settingsOverview && {
+          ...s.settingsOverview,
+          openai_decisions: enabled,
+          decisions_blocked: saved.decisions_blocked,
+        },
+      }));
+    } catch {
+      if (ref.current.board.workspacePath === cur.board.workspacePath) {
+        update((s) => ({ ...s, decisionsError: 'Could not save OpenAI classifications. Finish any running turns and try again.' }));
+      }
+    } finally {
+      update((s) => ({ ...s, decisionsPending: false }));
+    }
+  }
+
   async function handleSetLocalArtifacts(enabled: boolean) {
     const cur = ref.current;
-    if (cur.view !== 'settings' || settingsActionLocked(cur) || cur.artifactsPending ||
+    if (cur.view !== 'settings' || settingsActionLocked(cur) || cur.artifactsPending || cur.decisionsPending ||
         cur.settingsLoading || cur.board.busy || runningSessionIdsOf(cur.board).length ||
         cur.settingsOverview?.local_artifacts === undefined ||
         cur.settingsOverview.local_artifacts === enabled) return;
@@ -3375,7 +3447,7 @@ export function App() {
 
   async function handleSetFormatOnEdit(enabled: boolean) {
     const cur = ref.current;
-    if (cur.phase !== 'ready' || cur.formatPending || cur.board.busy ||
+    if (cur.phase !== 'ready' || cur.formatPending || cur.decisionsPending || cur.board.busy ||
         cur.settingsOverview === null || cur.settingsOverview.format_on_edit === enabled ||
         isUpdateInFlight(cur.update.phase)) return;
     settingsSeqRef.current += 1;
@@ -5433,7 +5505,7 @@ export function App() {
     return review;
   }
 
-  async function handleSend(source?: 'queue-fallback') {
+  async function handleSend(source?: DirectSubmit) {
     flushPendingDeltas();
     const cur = ref.current;
     if (cur.attachmentRead || cur.switchingModel || cur.switchingAgent) return;
@@ -5596,7 +5668,7 @@ export function App() {
       quotes: [],
       historyCursor: null,
       historyDraft: '',
-      ...followAfterSubmit(s),
+      ...followAfterSubmit(s, source === 'in-place', optimistic),
       focusSignal: s.focusSignal + 1,
     }));
     const clearedRevision = ref.current.composerRevision;
@@ -7618,10 +7690,11 @@ export function App() {
   // stale rows disappear.
   async function handleOpenSession(
     sessionId: string,
-    options: { fromMention?: boolean; restoreArchived?: boolean } = {},
+    options: { fromMention?: boolean; restoreArchived?: boolean; fromHistory?: boolean } = {},
   ) {
     const fromMention = options.fromMention === true;
     let cur = ref.current;
+    const origin = cur.board;
     if (
       cur.phase !== 'ready' ||
       cur.pendingSessionId !== null ||
@@ -7645,6 +7718,11 @@ export function App() {
       await flushPendingDelete();
       cur = ref.current;
       if (cur.pendingSessionId !== null || cur.resyncing || cur.workspaceBusy) return;
+    }
+    if (options.fromHistory && (!sameComposerOrigin(cur.board, origin) || settingsActionLocked(cur) ||
+        (sessionId !== cur.board.activeSessionId && historySwitchBlocked(cur)))) {
+      pushToast('info', 'The chat or draft changed. Try again.');
+      return;
     }
     flushPendingDeltas();
     // T56/T64: keep the running session's live view when switching away so a
@@ -7721,6 +7799,9 @@ export function App() {
         // way; show the host's clean message (also for session-link chips —
         // never "unavailable") and keep the running turn + displayed session.
         pushToast('info', message);
+      } else if (options.fromHistory) {
+        pushToast('error', missing ? 'This chat was deleted. Removed from closed tabs.' :
+          'Could not open the chat. You can try again from Recently closed.');
       } else if (fromMention) {
         // T44: clickable session links surface a clean message for deleted or
         // unreachable targets instead of the raw backend error.
@@ -7800,7 +7881,7 @@ export function App() {
     if (mode === 'quick' || mode === 'projects') void refreshProjects(true);
   }
 
-  function openPalette(mode: PaletteMode = 'all') {
+  function openPalette(mode: PaletteMode = 'all', anchor?: HTMLElement) {
     const cur = ref.current;
     if (
       cur.fast?.status === 'confirming' ||
@@ -7824,7 +7905,7 @@ export function App() {
     ) {
       return;
     }
-    const active = document.activeElement;
+    const active = anchor ?? document.activeElement;
     paletteReturnFocusRef.current =
       active instanceof HTMLElement && active !== document.body ? active : null;
     update((s) => ({
@@ -7838,6 +7919,13 @@ export function App() {
     }));
     switchPalette(mode);
   }
+
+  const showClosedSearch = useCallback((anchor?: HTMLElement) => {
+    const cur = ref.current;
+    if (navigationLocked(cur) || cur.fileViewerOpen || cur.quickOpenOpen || cur.rewindTarget ||
+        cur.mcpPickerOpen || cur.messageNavSession || cur.findOpen) return;
+    openPalette('closed', anchor);
+  }, []);
 
   /** Close the palette; restore the remembered focus on dismiss (not on run). */
   function closePalette(restoreFocus = true) {
@@ -7930,7 +8018,9 @@ export function App() {
     if (records.length === 0) return;
     update((s) => ({
       ...s,
-      closedTabs: [...s.closedTabs, ...records.map((tab) => ({ ...tab }))].slice(-MAX_CLOSED_TABS),
+      closedTabs: [...s.closedTabs, ...records.map((tab) => ({
+        ...tab, worker: workerParentId(s.board, tab.sessionId) !== null,
+      }))].slice(-MAX_CLOSED_TABS),
     }));
   }
 
@@ -8116,7 +8206,50 @@ export function App() {
     }
   }
 
-  async function reopenClosedTab() {
+  function historySwitchBlocked(cur: AppState) {
+    if (cur.shellMode) return 'Leave shell mode first';
+    if (cur.attachmentRead) return 'Finish adding files first';
+    if (cur.pendingAttachments.length || cur.quotes.length) return 'Send or remove staged context first';
+    if (cur.rejected?.activeSessionId === null) return 'Recover or dismiss the failed draft first';
+    if (cur.draft && cur.draft !== draftForSession(cur.board.activeSessionId)) return 'Finish editing this draft first';
+  }
+
+  function closedSearchFor(cur: AppState): { scope: ClosedSearch; sessions: HomeSession[] } {
+    const sessions = [
+      ...(cur.overview?.sessions ?? []),
+      ...cur.board.sessions.map((row) => ({ ...row, workspace_path: cur.board.workspacePath })),
+    ];
+    return {
+      sessions,
+      scope: {
+        open: cur.preferences.openTabs,
+        closed: cur.closedTabs,
+        activeSessionId: cur.board.activeSessionId,
+        blocked: settingsActionLocked(cur) ? 'Another action is in progress' : undefined,
+        switchBlocked: historySwitchBlocked(cur),
+        excluded: new Set([
+          ...cur.sessionUi.hidden, ...cur.sessionUi.archived, ...cur.emptySessionIds,
+          ...(cur.pendingDelete?.hiddenIds ?? []),
+        ]),
+      },
+    };
+  }
+
+  function pickHistory(hit: ClosedHit, query: string) {
+    const cur = ref.current;
+    if (!cur.paletteOpen || cur.paletteMode !== 'closed' || reopeningTabRef.current ||
+        !sameComposerOrigin(state.board, cur.board)) return;
+    const fresh = closedSearchFor(cur);
+    if (!closedSearchRows(fresh.sessions, query, fresh.scope).some((row) => sameClosedHit(hit, row))) {
+      pushToast('info', 'This list changed. Choose a tab again.');
+      return;
+    }
+    closePalette(false);
+    if (hit.tab) void reopenClosedTab(hit.tab);
+    else void handleOpenSession(hit.sessionId, { fromHistory: true });
+  }
+
+  async function reopenClosedTab(chosen?: OpenTab) {
     if (ref.current.navigating) return;
     const cur = ref.current;
     if (
@@ -8124,7 +8257,8 @@ export function App() {
       cur.resyncing || cur.workspaceBusy || isUpdateInFlight(cur.update.phase) ||
       reopeningTabRef.current !== null
     ) return;
-    const last = cur.closedTabs.at(-1);
+    const last = chosen ?? cur.closedTabs.at(-1);
+    if (chosen && !cur.closedTabs.includes(chosen)) return;
     if (!last) {
       pushToast('info', 'No closed tabs.');
       return;
@@ -8133,11 +8267,19 @@ export function App() {
       pushToast('info', 'Session deleted.');
       return;
     }
+    if (settingsActionLocked(cur)) return;
+    const blocked = last.sessionId !== cur.board.activeSessionId && historySwitchBlocked(cur);
+    if (blocked) {
+      pushToast('info', blocked);
+      return;
+    }
     // A failed reopen must not consume the history item or evict a live tab.
     // Open through the global route, including for sessions moved since close.
     reopeningTabRef.current = last;
     try {
-      if (last.sessionId !== cur.board.activeSessionId) await handleOpenSession(last.sessionId);
+      if (last.sessionId !== cur.board.activeSessionId) {
+        await handleOpenSession(last.sessionId, { fromHistory: true });
+      }
       const after = ref.current;
       if (after.board.activeSessionId !== last.sessionId || !after.closedTabs.includes(last)) return;
       const reopened = reopenTabModel(
@@ -8313,6 +8455,7 @@ export function App() {
           void reopenClosedTab();
         },
       },
+      'tab-closed-search': { onSelect: () => showClosedSearch(anchor) },
       'tab-session-actions': {
         onSelect: () => {
           openSessionMenu(tab.sessionId, anchor, at, session ? { session } : undefined);
@@ -8327,7 +8470,7 @@ export function App() {
       menuId: 'tab-context-menu',
       testId: 'context-menu-tab',
       width: 232,
-      estimatedHeight: 344,
+      estimatedHeight: 382,
       anchor,
       fallbackFocus: composerFallback(),
       header: { title, meta: 'Tab' },
@@ -9087,6 +9230,7 @@ export function App() {
       case 'search-commands': return switchPalette('commands');
       case 'select-project': return switchPalette('projects');
       case 'archived-sessions': return switchPalette('archived');
+      case 'search-closed-tabs': return switchPalette('closed');
     }
     const paletteAnchor = paletteReturnFocusRef.current;
     paletteReturnFocusRef.current = null;
@@ -10729,8 +10873,7 @@ export function App() {
   // Fixed keys stay hardcoded and are labelled `Fixed` in Settings:
   // Esc (close overlays / stop turn / cancel recording) · Ctrl+G (stop turn
   // outside the find bar; ⌘G / ⇧⌘G step find while it is open) · mod+= / mod+-
-  // / mod+0 zoom · mod+1…mod+9 tab selection · composer-local Enter /
-  // Shift+Enter / mod+Enter / Alt+Enter, `/`, `@`, Esc · terminal-local
+  // / mod+0 zoom · mod+1…mod+9 tab selection · composer menu `/`, `@`, Esc · terminal-local
   // copy/paste. Mod = Meta on macOS and Ctrl elsewhere; Ctrl+R stays Control+R
   // on every platform (Cmd+R on macOS is swallowed so the WebView never reloads).
   function handleKeydown(event: KeyboardEvent) {
@@ -10764,7 +10907,8 @@ export function App() {
     // The palette is modal: only its own search field (or the fallback Esc
     // below) handles keys; no shell shortcut fires behind it.
     if (cur.paletteOpen) {
-      const mode = action === 'openProject' ? 'quick' : action === 'selectProject' ? 'projects'
+      const mode = matchesClosedSearch(event, IS_MAC_PLATFORM) ? 'closed'
+        : action === 'openProject' ? 'quick' : action === 'selectProject' ? 'projects'
         : action === 'searchCommands' ? 'commands' : action === 'commandPalette' ? 'all' : null;
       if (mode) {
         event.preventDefault();
@@ -11067,6 +11211,16 @@ export function App() {
       applyModelPreset(slot);
       return;
     }
+    if (matchesClosedSearch(event, IS_MAC_PLATFORM)) {
+      if (event.target instanceof Element && event.target.closest(
+        'input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"]',
+      )) return;
+      event.preventDefault();
+      if (event.repeat || busyGuard || cur.sessionMenu || cur.projectMenuAnchor || cur.worktreeMenuAnchor ||
+          document.querySelector('.composer-popup, .plus-menu, .composer-access-menu, .dropdown-menu, [aria-modal="true"]')) return;
+      showClosedSearch();
+      return;
+    }
     const fixedTab = fixedTabIndex(event, IS_MAC_PLATFORM);
     const zoomStep = fixedZoomStep(event, IS_MAC_PLATFORM);
     const swallowReload = matchesFixedReloadSwallow(event, IS_MAC_PLATFORM);
@@ -11165,7 +11319,7 @@ export function App() {
       }
       case 'reopenClosedTab': {
         event.preventDefault();
-        void reopenClosedTab();
+        if (!event.repeat) void reopenClosedTab();
         return;
       }
       case 'toggleSidebar': {
@@ -11441,14 +11595,14 @@ export function App() {
   const onReasoningEffortStable = useCallback((effort: ReasoningEffort | null) => {
     void handleSelectReasoningEffort(effort);
   }, []);
-  const onSendStable = useCallback((source?: 'queue-fallback') => {
+  const onSendStable = useCallback((source?: DirectSubmit) => {
     void handleSend(source);
   }, []);
-  const onQueueStable = useCallback(() => {
-    void handleQueueDraft();
+  const onQueueStable = useCallback((intent?: QueueIntent) => {
+    void handleQueueDraft(intent);
   }, []);
-  const onSteerStable = useCallback(() => {
-    void handleSteerDraft();
+  const onSteerStable = useCallback((intent?: 'in-place') => {
+    void handleSteerDraft(intent);
   }, []);
   const onQueueRemoveStable = useCallback((id: string) => {
     handleRemoveQueued(id);
@@ -12033,10 +12187,12 @@ export function App() {
       unseenIdsOf(buildInboxModel(inboxInputForState(state, draftsRef.current, hiddenEmptyIds))),
     [state, draftsRevision, hiddenEmptyIds],
   );
+  const closedHistory = state.paletteOpen && state.paletteMode === 'closed' ? closedSearchFor(state) : null;
   // Include local threads outside the bounded cross-project overview.
   // Archive search intentionally excludes hidden and pending-delete rows.
   const paletteSessions = useMemo(() => {
-    if (!state.paletteOpen || state.paletteMode === 'commands' || state.paletteMode === 'projects') {
+    if (!state.paletteOpen || state.paletteMode === 'commands' || state.paletteMode === 'projects' ||
+        state.paletteMode === 'closed') {
       return { visible: NO_SESSIONS, archived: NO_SESSIONS };
     }
     const all = new Map((state.overview?.sessions ?? NO_SESSIONS).map((row) => [row.id, row]));
@@ -12340,12 +12496,12 @@ export function App() {
     : 0;
   const canGoBack = historyTarget(state, 'back') !== null;
   const canGoForward = historyTarget(state, 'forward') !== null;
-  const presetBindings = useMemo(
-    () => effectiveKeymap(state.preferences.keymapOverrides, IS_MAC_PLATFORM).bindings,
+  const currentKeymap = useMemo(
+    () => effectiveKeymap(state.preferences.keymapOverrides, IS_MAC_PLATFORM),
     [state.preferences.keymapOverrides],
   );
   const presetShortcut = (slot: ModelSlot) => {
-    const binding = presetBindings[presetAction(slot)][0];
+    const binding = currentKeymap.bindings[presetAction(slot)][0];
     return binding ? formatChord(binding, IS_MAC_PLATFORM) : '';
   };
   const presetChoices = state.preferences.modelPresets.map((preset) => ({
@@ -12392,6 +12548,7 @@ export function App() {
     hasActiveTab: !!state.preferences.activeTabId,
     hasOtherTabs: state.preferences.openTabs.length > 1,
     canReopenTab: !!state.closedTabs.length,
+    closedSearchShortcut: IS_MAC_PLATFORM ? undefined : 'Ctrl+H',
     canToggleSidebar: state.preferences.interfaceLayout === 'side',
     canCycleAgent: workerParent === null && board.mode !== 'explore' && board.agents.length > 0,
     canAttachFile: !attachFileBlocked(state),
@@ -13367,9 +13524,13 @@ export function App() {
         titleModelPending={state.titleModelPending}
         titleModelError={state.titleModelError}
         autoResumePending={state.autoResumePending}
-        formatPending={state.formatPending}
+        formatPending={state.formatPending || state.decisionsPending}
         onSetFormatOnEdit={handleSetFormatOnEdit}
-        artifactsPending={state.artifactsPending || runningSessionIds.length > 0 || settingsActionLocked(state)}
+        decisionsPending={state.decisionsPending || state.artifactsPending || state.formatPending ||
+          runningSessionIds.length > 0 || settingsActionLocked(state)}
+        decisionsError={state.decisionsError}
+        onSetOpenaiDecisions={handleSetOpenaiDecisions}
+        artifactsPending={state.artifactsPending || state.decisionsPending || runningSessionIds.length > 0 || settingsActionLocked(state)}
         artifactsError={state.artifactsError}
         onSetLocalArtifacts={handleSetLocalArtifacts}
         autoResumeError={state.autoResumeError}
@@ -13611,6 +13772,7 @@ export function App() {
               onClearQuotes={handleClearQuotes}
               mcpPromptHint={mcpPromptHint}
               ariaShortcuts={shortcutAriaMap}
+              keymap={currentKeymap}
               workspacePath={board.workspacePath}
               projectMenuOpen={projectMenuOpen}
               projectDisabled={projectSwitchLocked}
@@ -13668,6 +13830,7 @@ export function App() {
       <div className="content-viewport workbench-viewport">
         {sideTabStripVisible && (
           <SessionTabsStrip
+            onSearchClosedTabs={showClosedSearch}
             hints={shortcuts}
             ariaShortcuts={shortcutAriaMap}
             tabs={tabViews}
@@ -13982,6 +14145,7 @@ export function App() {
         )}
         {topLayoutActive && (
           <TopTabsBar
+            onSearchClosedTabs={showClosedSearch}
             hints={shortcuts}
             ariaShortcuts={shortcutAriaMap}
             tabs={tabViews}
@@ -14005,6 +14169,7 @@ export function App() {
         )}
         {showSidebar && (
           <Sidebar
+            onSearchClosedTabs={showClosedSearch}
             hints={shortcuts}
             ariaShortcuts={shortcutAriaMap}
             view={state.view}
@@ -14053,6 +14218,7 @@ export function App() {
         )}
         {showRail && (
           <SidebarRail
+            onSearchClosedTabs={showClosedSearch}
             hints={shortcuts}
             ariaShortcuts={shortcutAriaMap}
             view={state.view}
@@ -14386,7 +14552,9 @@ export function App() {
           mode={state.paletteMode}
           watchTick={state.paletteWatchTick}
           commands={paletteCommandList}
-          sessions={paletteSessions.visible}
+          sessions={closedHistory?.sessions ?? paletteSessions.visible}
+          closedSearch={closedHistory?.scope}
+          onOpenHistory={pickHistory}
           archived={paletteSessions.archived}
           projects={sidebarProjects}
           projectBlocked={board.busy ? 'Finish the current turn' : navigationLocked(state) ? 'Workspace in use' : undefined}

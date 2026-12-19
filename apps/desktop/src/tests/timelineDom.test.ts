@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import type { AgentEvent, WorkspaceSnapshot } from '../contract';
 import { resolveQuoteSelection } from '../lib/messageQuotesDom';
+import { enqueuePrompt, loadQueueStore, queueForSession, saveQueueStore } from '../lib/followups';
 import { loadPreferences, PREFS_STORAGE_KEY, type UiPreferences } from '../lib/preferences';
 import { paletteSettings } from '../lib/settingsSearch';
 import {
@@ -276,6 +277,69 @@ it.each(['send', 'queue', 'steer'] as const)('leaves the scroll position on %s a
   expect(get('.jump-latest')).toBeTruthy();
   await act(async () => { scroll.scrollTop = 700; scroll.dispatchEvent(new Event('scroll')); });
   expect(get('.jump-latest')).toBeNull();
+});
+
+it.each(['direct', 'shift-click', 'steer', 'queue'] as const)('keeps the reader in place for one %s request', async (mode) => {
+  const busy = mode === 'steer' || mode === 'queue';
+  await mount({ keymapOverrides: { composerInPlace: ['F3'] }, scrollToBottomOnSubmit: true,
+    followUpBehavior: mode === 'queue' ? 'queue' : 'steer' }, { busy });
+  const scroll = get('.workbench-scroll');
+  Object.defineProperties(scroll, { scrollHeight: { value: 1000 }, clientHeight: { value: 300 } });
+  await act(async () => { scroll.scrollTop = 180; scroll.dispatchEvent(new Event('scroll')); });
+  const field = get('.composer-input');
+  await type('.composer-input', 'Keep this view');
+  if (mode === 'shift-click') {
+    await act(async () => {
+      get('.composer-send').dispatchEvent(new MouseEvent('click', { shiftKey: true, cancelable: true, bubbles: true }));
+    });
+  } else await key('F3', {}, field);
+  expect(document.activeElement === field).toBe(true);
+  if (mode === 'queue') {
+    expect(queueForSession(loadQueueStore(), SESSION_ID)[0]?.text).toBe('Keep this view');
+    displayed = { ...displayed, busy: false, running_session_id: null, running_session_ids: [] };
+    await act(async () => bridge.agent?.({ payload: {
+      type: 'turn_finished', session_id: SESSION_ID, reason: 'completed', steps: 1,
+    } }));
+  }
+  const command = mode === 'steer' ? 'steer_prompt' : 'send_prompt';
+  expect(bridge.invoke.mock.calls.filter(([name]) => name === command)).toHaveLength(1);
+  expect(scroll.scrollTop).toBe(180);
+  expect(get('.jump-latest')).toBeTruthy();
+  expect(loadPreferences().scrollToBottomOnSubmit).toBe(true);
+  if (mode === 'steer') {
+    await type('.composer-input', 'Normal steer');
+    bridge.invoke.mockResolvedValueOnce({ session_id: SESSION_ID, message_id: 'another-steer' });
+    await key('Enter', {}, field);
+    expect(scroll.scrollTop).toBe(1000);
+    expect(get('.jump-latest')).toBeNull();
+  }
+});
+
+it.each(['steer', 'queue'] as const)('places one busy request before existing work under the %s preference', async (preference) => {
+  saveQueueStore(enqueuePrompt({}, SESSION_ID, 'Already waiting').store);
+  await mount({ keymapOverrides: { composerQueueFirst: ['F2'] }, followUpBehavior: preference }, { busy: true });
+  await type('.composer-input', 'Do this first');
+  const field = get('.composer-input');
+  await key('F2', {}, field);
+  expect(queueForSession(loadQueueStore(), SESSION_ID).map((entry) => entry.text)).toEqual([
+    'Do this first', 'Already waiting',
+  ]);
+  expect((field as HTMLTextAreaElement).value).toBe('');
+  expect(document.activeElement === field).toBe(true);
+  expect(bridge.invoke.mock.calls.some(([name]) => name === 'send_prompt' || name === 'steer_prompt')).toBe(false);
+  displayed = { ...displayed, busy: false, running_session_id: null, running_session_ids: [] };
+  await act(async () => bridge.agent?.({ payload: { type: 'turn_finished', session_id: SESSION_ID, reason: 'completed', steps: 1 } }));
+  expect(bridge.invoke).toHaveBeenCalledWith('send_prompt', { prompt: 'Do this first' });
+  expect(queueForSession(loadQueueStore(), SESSION_ID).map((entry) => entry.text)).toEqual(['Already waiting']);
+});
+
+it('keeps worker transcripts read-only even with both local shortcuts configured', async () => {
+  await mount({ keymapOverrides: { composerQueueFirst: ['F2'], composerInPlace: ['F3'] } }, { worker: true });
+  await key('F2', {});
+  await key('F3', {});
+  expect(get('.composer-input')).toBeNull();
+  expect(queueForSession(loadQueueStore(), CHILD_SESSION_ID)).toEqual([]);
+  expect(bridge.invoke.mock.calls.some(([name]) => name === 'send_prompt' || name === 'steer_prompt')).toBe(false);
 });
 
 it('resumes following after a normal send by default', async () => {

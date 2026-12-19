@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Composer } from '../components/Composer';
 import type { AgentOption, ComposerSkill, HomeSession } from '../contract';
 import { buildDesktopCommands } from '../lib/composer';
+import { effectiveKeymap, type KeymapOverrides } from '../lib/keymap';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -92,18 +93,22 @@ describe('Composer — custom primary agent picker + @agents (T65)', () => {
     skills?: ComposerSkill[];
     sessions?: HomeSession[];
     ariaShortcuts?: Record<string, string>;
+    keys?: KeymapOverrides;
+    canSend?: boolean;
+    followUpBehavior?: 'queue' | 'steer';
   }
 
   function render(options: Options = {}) {
     const onAgent = vi.fn(options.onAgent ?? noop);
     const onChange = vi.fn(options.onChange ?? noop);
+    const onSend = vi.fn(), onQueue = vi.fn(), onSteer = vi.fn();
     const props = {
       value: options.value ?? '',
       onChange,
       busy: options.busy ?? false,
       cancelling: false,
       statusText: '',
-      canSend: false,
+      canSend: options.canSend ?? false,
       locked: options.locked ?? false,
       focusSignal: 0,
       mode: options.mode ?? 'build',
@@ -145,9 +150,11 @@ describe('Composer — custom primary agent picker + @agents (T65)', () => {
       onCommand: noop,
       onAttachError: noop,
       ariaShortcuts: options.ariaShortcuts,
-      onSend: noop,
-      onQueue: noop,
-      onSteer: noop,
+      keymap: effectiveKeymap(options.keys ?? {}, false),
+      followUpBehavior: options.followUpBehavior,
+      onSend,
+      onQueue,
+      onSteer,
       queuedCount: 0,
       onCancel: noop,
       attachments: [],
@@ -159,7 +166,7 @@ describe('Composer — custom primary agent picker + @agents (T65)', () => {
     act(() => {
       root.render(createElement(Composer, props));
     });
-    return { onAgent, onChange };
+    return { onAgent, onChange, onSend, onQueue, onSteer };
   }
 
   const trigger = () =>
@@ -427,6 +434,80 @@ describe('Composer — custom primary agent picker + @agents (T65)', () => {
     expect(String(onChange.mock.calls[0]?.[0] ?? '')).not.toContain('@co');
     expect(String(onChange.mock.calls[0]?.[0] ?? '')).toContain('explain');
     expect(container.querySelector('[role="listbox"]')).toBeNull();
+  });
+
+  function promptKey(key: string, options: KeyboardEventInit = {}) {
+    const event = new KeyboardEvent('keydown', { key, code: key, bubbles: true, cancelable: true, ...options });
+    act(() => { container.querySelector('textarea')!.dispatchEvent(event); });
+    return event;
+  }
+
+  it('keeps native Shift+Enter and inserts a custom newline over exactly the selected text', () => {
+    const { onChange, onSend } = render({ value: 'a🙂b', canSend: true,
+      keys: { composerNewline: ['Shift+Enter', 'F3'] } });
+    const input = container.querySelector('textarea')!;
+    input.setSelectionRange(1, 3);
+    expect(promptKey('Enter', { shiftKey: true }).defaultPrevented).toBe(false);
+    expect(promptKey('F3').defaultPrevented).toBe(true);
+    expect(onChange).toHaveBeenCalledExactlyOnceWith('a\nb');
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it('keeps popup selection ahead of remapped submits and ignores pending composition and repeat', () => {
+    const { onSend, onAgent } = render({ value: '@co', agents: AGENTS, canSend: true,
+      keys: { composerSend: ['F2'] } });
+    expect(promptKey('F2').defaultPrevented).toBe(true);
+    promptKey('Enter', { repeat: true });
+    promptKey('Enter', { isComposing: true });
+    expect(onAgent).not.toHaveBeenCalled();
+    promptKey('Enter');
+    expect(onAgent).toHaveBeenCalledExactlyOnceWith('coach');
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it.each(['queue', 'steer'] as const)('maps remapped submit and alternate to the %s behavior', (behavior) => {
+    const { onSend, onQueue, onSteer } = render({ value: 'Follow up', busy: true, followUpBehavior: behavior,
+      keys: { composerSend: ['F2'], composerQueue: ['F3'], composerSendMod: [] } });
+    const input = container.querySelector('textarea')!;
+    expect(input.title).toContain(behavior === 'queue' ? 'F2 queues · F3 steers' : 'F2 steers · F3 queues');
+    expect(input.getAttribute('aria-keyshortcuts')).toBe('F2 F3 Shift+Enter');
+    promptKey('Enter');
+    promptKey('Enter', { altKey: true });
+    promptKey('F2', { repeat: true });
+    expect(onQueue).not.toHaveBeenCalled();
+    expect(onSteer).not.toHaveBeenCalled();
+    promptKey('F2');
+    expect(behavior === 'queue' ? onQueue : onSteer).toHaveBeenCalledTimes(1);
+    promptKey('F3');
+    expect(onSteer).toHaveBeenCalledTimes(1);
+    expect(onQueue).toHaveBeenCalledTimes(1);
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it.each(['queue', 'steer'] as const)('prioritizes a busy follow-up independently of %s and preserves in-place delivery', (preference) => {
+    const keys = { composerQueueFirst: ['F2'], composerInPlace: ['F3'] };
+    const { onSend, onQueue, onSteer } = render({ value: 'Do this next', busy: true, followUpBehavior: preference, keys });
+    promptKey('F2', { repeat: true });
+    promptKey('F2', { isComposing: true });
+    expect(onQueue).not.toHaveBeenCalled();
+    promptKey('F2');
+    expect(onQueue).toHaveBeenCalledExactlyOnceWith('first');
+    expect(onSteer).not.toHaveBeenCalled();
+    promptKey('F3');
+    expect(preference === 'queue' ? onQueue : onSteer).toHaveBeenLastCalledWith('in-place');
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it('does not turn either opt-in shortcut into an empty or locked send', () => {
+    const keys = { composerQueueFirst: ['F2'], composerInPlace: ['F3'] };
+    for (const props of [{ value: '' }, { value: 'Pending', locked: true }, { value: 'Busy', busy: true, locked: true }]) {
+      const { onSend, onQueue, onSteer } = render({ ...props, canSend: true, keys });
+      promptKey('F2');
+      promptKey('F3');
+      expect(onSend).not.toHaveBeenCalled();
+      expect(onQueue).not.toHaveBeenCalled();
+      expect(onSteer).not.toHaveBeenCalled();
+    }
   });
 
   it('selects an @agent with Enter from the keyboard and never inserts an @token', () => {

@@ -9,6 +9,8 @@
 # `reasoning_efforts` lists distinct user-selectable levels in addition to the
 # implicit provider default. [] means no adjustable levels. Omit on routes
 # without a verified list to use the legacy thinking-model presets.
+# edit_tools selects patch or edit_write when the full editing suite is
+# available. Omit it to retain all registered tools on custom routes.
 # input_media restricts inline attachments on that exact endpoint. Omitted
 # fields are unknown. images = [] disables images. The PDF
 # gateway mode can use a separately billed document parser.
@@ -29,6 +31,7 @@ api_key_env = "ANTHROPIC_API_KEY"
 [[models]]
 id = "claude-fable-5-2"
 provider = "anthropic"
+edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "native" }
 context_window = 1000000
 max_output = 128000
@@ -41,6 +44,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh", "max"]
 [[models]]
 id = "claude-opus-5-5"
 provider = "anthropic"
+edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "native" }
 context_window = 1000000
 max_output = 128000
@@ -53,6 +57,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh", "max"]
 [[models]]
 id = "claude-sonnet-5-5"
 provider = "anthropic"
+edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "native" }
 context_window = 1000000
 max_output = 128000
@@ -65,6 +70,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh", "max"]
 [[models]]
 id = "claude-haiku-5-5"
 provider = "anthropic"
+edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "native" }
 context_window = 1000000
 max_output = 128000
@@ -77,6 +83,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh", "max"]
 [[models]]
 id = "claude-sonnet-4-5"
 provider = "anthropic"
+edit_tools = "edit_write"
 # Retired on the direct API on 2026-11-30. Keep old sessions readable.
 retired_replacement = "claude-sonnet-5-5"
 context_window = 200000
@@ -89,6 +96,7 @@ output_cost_per_mtok = 15
 [[models]]
 id = "claude-haiku-4-5"
 provider = "anthropic"
+edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "native" }
 context_window = 200000
 max_output = 64000
@@ -106,6 +114,7 @@ api_key_env = "OPENCODE_API_KEY"
 [[models]]
 id = "big-pickle"
 provider = "opencode"
+edit_tools = "edit_write"
 context_window = 200000
 max_output = 32000
 supports_thinking = false
@@ -116,6 +125,7 @@ output_cost_per_mtok = 0
 [[models]]
 id = "muse-ember-1.1-free"
 provider = "opencode"
+edit_tools = "edit_write"
 input_media = { pdf = "native" }
 context_window = 1048576
 max_output = 270000
@@ -128,6 +138,7 @@ reasoning_efforts = ["minimal", "low", "medium", "high", "xhigh", "max"]
 [[models]]
 id = "deepseek-v4.1-flash-free"
 provider = "opencode"
+edit_tools = "edit_write"
 context_window = 200000
 max_output = 32000
 supports_thinking = false
@@ -139,6 +150,7 @@ reasoning_efforts = ["low", "high", "max"]
 [[models]]
 id = "mimo-v2.6-flash-free"
 provider = "opencode"
+edit_tools = "edit_write"
 context_window = 200000
 max_output = 32000
 supports_thinking = false
@@ -149,6 +161,7 @@ output_cost_per_mtok = 0
 [[models]]
 id = "nemotron-3.5-super-vl-free"
 provider = "opencode"
+edit_tools = "edit_write"
 context_window = 1048576
 max_output = 131072
 supports_thinking = false
@@ -160,6 +173,7 @@ reasoning_efforts = ["minimal", "low", "medium", "high", "xhigh"]
 [[models]]
 id = "nemotron-3.5-lightning-free"
 provider = "opencode"
+edit_tools = "edit_write"
 context_window = 262144
 max_output = 262144
 supports_thinking = false
@@ -170,6 +184,7 @@ output_cost_per_mtok = 0
 [[models]]
 id = "iceman-free"
 provider = "opencode"
+edit_tools = "edit_write"
 context_window = 262144
 max_output = 131072
 supports_thinking = false
@@ -180,6 +195,7 @@ output_cost_per_mtok = 0
 [[models]]
 id = "subq-savant-1.4-free"
 provider = "opencode"
+edit_tools = "edit_write"
 context_window = 4194304
 max_output = 4194304
 supports_thinking = false
@@ -191,6 +207,7 @@ reasoning_efforts = ["low", "high", "max"]
 [[models]]
 id = "flint-v1.1-free"
 provider = "opencode"
+edit_tools = "edit_write"
 context_window = 262144
 max_output = 262144
 supports_thinking = false
@@ -201,6 +218,7 @@ output_cost_per_mtok = 0
 [[models]]
 id = "hy4-flash-free"
 provider = "opencode"
+edit_tools = "edit_write"
 context_window = 1048576
 max_output = 65536
 supports_thinking = false
@@ -219,6 +237,7 @@ api_key_env = "OPENAI_API_KEY"
 [[models]]
 id = "gpt-6.3-astra"
 provider = "openai"
+edit_tools = "patch"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "native" }
 context_window = 1050000
 max_output = 128000
@@ -231,6 +250,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh", "max"]
 [[models]]
 id = "gpt-6.2-sol"
 provider = "openai"
+edit_tools = "patch"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "native" }
 context_window = 1050000
 max_output = 128000
@@ -243,6 +263,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh", "max"]
 [[models]]
 id = "gpt-6.1-terra"
 provider = "openai"
+edit_tools = "patch"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "native" }
 context_window = 1050000
 max_output = 128000
@@ -255,6 +276,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh", "max"]
 [[models]]
 id = "gpt-6-luna"
 provider = "openai"
+edit_tools = "patch"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "native" }
 context_window = 1050000
 max_output = 128000
@@ -267,6 +289,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh", "max"]
 [[models]]
 id = "gpt-6-sol"
 provider = "openai"
+edit_tools = "patch"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "native" }
 context_window = 1050000
 max_output = 128000
@@ -279,6 +302,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh", "max"]
 [[models]]
 id = "gpt-5.6"
 provider = "openai"
+edit_tools = "patch"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "native" }
 context_window = 1050000
 max_output = 128000
@@ -291,6 +315,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh", "max"]
 [[models]]
 id = "gpt-4.1"
 provider = "openai"
+edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "native" }
 context_window = 1047576
 max_output = 32768
@@ -308,6 +333,7 @@ api_key_env = "GEMINI_API_KEY"
 [[models]]
 id = "gemini-4-neon"
 provider = "google"
+edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/webp"] }
 context_window = 1048576
 max_output = 65536
@@ -320,6 +346,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh"]
 [[models]]
 id = "gemini-4-hydrogen"
 provider = "google"
+edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/webp"] }
 context_window = 1048576
 max_output = 65536
@@ -332,6 +359,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh"]
 [[models]]
 id = "gemini-4-carbon"
 provider = "google"
+edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/webp"] }
 context_window = 1048576
 max_output = 32768
@@ -344,6 +372,7 @@ reasoning_efforts = ["low", "medium", "high"]
 [[models]]
 id = "gemini-4-argon"
 provider = "google"
+edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/webp"] }
 context_window = 1048576
 max_output = 32768
@@ -356,6 +385,7 @@ reasoning_efforts = ["low", "medium", "high"]
 [[models]]
 id = "gemini-3.8-flash"
 provider = "google"
+edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/webp"] }
 context_window = 1048576
 max_output = 65536
@@ -368,6 +398,7 @@ reasoning_efforts = ["low", "medium", "high"]
 [[models]]
 id = "gemini-3.5-flash"
 provider = "google"
+edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/webp"] }
 context_window = 1048576
 max_output = 65536
@@ -380,6 +411,7 @@ reasoning_efforts = ["minimal", "low", "medium", "high"]
 [[models]]
 id = "gemini-3.1-flash-lite"
 provider = "google"
+edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/webp"] }
 context_window = 1048576
 max_output = 65536
@@ -398,6 +430,7 @@ api_key_env = "OPENROUTER_API_KEY"
 [[models]]
 id = "anthropic/claude-fable-5.2"
 provider = "openrouter"
+edit_tools = "edit_write"
 input_media = { pdf = "gateway" }
 context_window = 1000000
 max_output = 128000
@@ -410,6 +443,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh", "max"]
 [[models]]
 id = "openai/gpt-6.3-astra"
 provider = "openrouter"
+edit_tools = "patch"
 input_media = { pdf = "gateway" }
 context_window = 1050000
 max_output = 128000
@@ -421,6 +455,7 @@ output_cost_per_mtok = 40
 [[models]]
 id = "google/gemini-4-neon"
 provider = "openrouter"
+edit_tools = "edit_write"
 input_media = { pdf = "gateway" }
 context_window = 1048576
 max_output = 65536
@@ -433,6 +468,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh"]
 [[models]]
 id = "meta/muse-ember-1.1:free"
 provider = "openrouter"
+edit_tools = "edit_write"
 input_media = { pdf = "gateway" }
 context_window = 1048576
 max_output = 524288
@@ -445,6 +481,7 @@ reasoning_efforts = ["minimal", "low", "medium", "high", "xhigh", "max"]
 [[models]]
 id = "deepseek/deepseek-v4.1-flash-1214"
 provider = "openrouter"
+edit_tools = "edit_write"
 input_media = { pdf = "gateway" }
 context_window = 1048576
 max_output = 393216
@@ -456,6 +493,7 @@ output_cost_per_mtok = 0.6
 [[models]]
 id = "qwen/qwen4-35b-a3b"
 provider = "openrouter"
+edit_tools = "edit_write"
 input_media = { pdf = "gateway" }
 context_window = 1048576
 max_output = 65536
@@ -468,6 +506,7 @@ reasoning_efforts = ["low", "high", "xhigh"]
 [[models]]
 id = "moonshotai/kimi-k3.1-pro"
 provider = "openrouter"
+edit_tools = "edit_write"
 input_media = { pdf = "gateway" }
 context_window = 1048576
 max_output = 770000
@@ -480,6 +519,7 @@ reasoning_efforts = ["low", "high", "max"]
 [[models]]
 id = "z-ai/glm-5.4"
 provider = "openrouter"
+edit_tools = "edit_write"
 input_media = { pdf = "gateway" }
 context_window = 1048576
 max_output = 131072
@@ -492,6 +532,7 @@ reasoning_efforts = ["low", "high", "max"]
 [[models]]
 id = "x-ai/grok-4.7"
 provider = "openrouter"
+edit_tools = "edit_write"
 input_media = { pdf = "gateway" }
 context_window = 500000
 max_output = 500000
@@ -504,6 +545,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh"]
 [[models]]
 id = "minimax/minimax-m4"
 provider = "openrouter"
+edit_tools = "edit_write"
 input_media = { pdf = "gateway" }
 context_window = 1000000
 max_output = 524288
@@ -516,6 +558,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh", "max"]
 [[models]]
 id = "openrouter/free"
 provider = "openrouter"
+edit_tools = "edit_write"
 input_media = { pdf = "gateway" }
 context_window = 200000
 max_output = 32768
@@ -527,6 +570,7 @@ output_cost_per_mtok = 0
 [[models]]
 id = "scaledown/toolcall-fast:free"
 provider = "openrouter"
+edit_tools = "edit_write"
 input_media = { pdf = "gateway" }
 context_window = 100000
 max_output = 90000
@@ -538,6 +582,7 @@ output_cost_per_mtok = 0
 [[models]]
 id = "scaledown/toolcall:free"
 provider = "openrouter"
+edit_tools = "edit_write"
 input_media = { pdf = "gateway" }
 context_window = 1000000
 max_output = 900000
@@ -549,6 +594,7 @@ output_cost_per_mtok = 0
 [[models]]
 id = "~recursive/flint-latest:free"
 provider = "openrouter"
+edit_tools = "edit_write"
 input_media = { pdf = "gateway" }
 context_window = 262144
 max_output = 235929
@@ -560,6 +606,7 @@ output_cost_per_mtok = 0
 [[models]]
 id = "recursive/flint-v1.1:free"
 provider = "openrouter"
+edit_tools = "edit_write"
 input_media = { pdf = "gateway" }
 context_window = 262144
 max_output = 235929
@@ -571,6 +618,7 @@ output_cost_per_mtok = 0
 [[models]]
 id = "liquid/lfm-3-1.7b:free"
 provider = "openrouter"
+edit_tools = "edit_write"
 input_media = { pdf = "gateway" }
 context_window = 262144
 max_output = 8192
@@ -582,6 +630,7 @@ output_cost_per_mtok = 0
 [[models]]
 id = "nvidia/nemotron-3.5-super-vl:free"
 provider = "openrouter"
+edit_tools = "edit_write"
 input_media = { pdf = "gateway" }
 context_window = 1000000
 max_output = 131072
@@ -593,6 +642,7 @@ output_cost_per_mtok = 0
 [[models]]
 id = "~z-ai/glm-latest:free"
 provider = "openrouter"
+edit_tools = "edit_write"
 input_media = { pdf = "gateway" }
 context_window = 1048576
 max_output = 943718
@@ -604,6 +654,7 @@ output_cost_per_mtok = 0
 [[models]]
 id = "z-ai/glm-5.3:free"
 provider = "openrouter"
+edit_tools = "edit_write"
 input_media = { pdf = "gateway" }
 context_window = 1048576
 max_output = 943718
@@ -615,6 +666,7 @@ output_cost_per_mtok = 0
 [[models]]
 id = "nvidia/nemotron-3.5-lightning:free"
 provider = "openrouter"
+edit_tools = "edit_write"
 input_media = { pdf = "gateway" }
 context_window = 1000000
 max_output = 65536
@@ -626,6 +678,7 @@ output_cost_per_mtok = 0
 [[models]]
 id = "nvidia/nemotron-3-ultra-550b-a55b:free"
 provider = "openrouter"
+edit_tools = "edit_write"
 input_media = { pdf = "gateway" }
 context_window = 1000000
 max_output = 65536
@@ -638,6 +691,7 @@ reasoning_efforts = ["medium", "high"]
 [[models]]
 id = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
 provider = "openrouter"
+edit_tools = "edit_write"
 input_media = { pdf = "gateway" }
 context_window = 256000
 max_output = 65536
@@ -649,6 +703,7 @@ output_cost_per_mtok = 0
 [[models]]
 id = "google/gemma-4-26b-a4b-it:free"
 provider = "openrouter"
+edit_tools = "edit_write"
 input_media = { pdf = "gateway" }
 context_window = 262144
 max_output = 32768
@@ -660,6 +715,7 @@ output_cost_per_mtok = 0
 [[models]]
 id = "google/gemma-4-31b-it:free"
 provider = "openrouter"
+edit_tools = "edit_write"
 input_media = { pdf = "gateway" }
 context_window = 262144
 max_output = 32768
@@ -677,6 +733,7 @@ api_key_env = "META_API_KEY"
 [[models]]
 id = "muse-ember-1.1"
 provider = "meta"
+edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "native" }
 context_window = 1048576
 max_output = 131072
@@ -689,6 +746,7 @@ reasoning_efforts = ["minimal", "low", "medium", "high", "xhigh", "max"]
 [[models]]
 id = "muse-wonder-1.0"
 provider = "meta"
+edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "native" }
 context_window = 1048576
 max_output = 131072
@@ -701,6 +759,7 @@ reasoning_efforts = ["minimal", "low", "medium", "high", "xhigh", "max"]
 [[models]]
 id = "muse-spark-1.3"
 provider = "meta"
+edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "native" }
 context_window = 1048576
 max_output = 131072
@@ -713,6 +772,7 @@ reasoning_efforts = ["minimal", "low", "medium", "high", "xhigh", "max"]
 [[models]]
 id = "muse-ember-1.0"
 provider = "meta"
+edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "native" }
 context_window = 1048576
 max_output = 524288
@@ -731,6 +791,7 @@ api_key_env = "DEEPSEEK_API_KEY"
 [[models]]
 id = "deepseek-v4-flash"
 provider = "deepseek"
+edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "unsupported" }
 context_window = 1048576
 max_output = 393216
@@ -743,6 +804,7 @@ reasoning_efforts = ["low", "high", "max"]
 [[models]]
 id = "deepseek-v4-pro"
 provider = "deepseek"
+edit_tools = "edit_write"
 input_media = { images = [], pdf = "unsupported" }
 context_window = 1048576
 max_output = 393216
@@ -755,6 +817,7 @@ reasoning_efforts = ["low", "high", "max"]
 [[models]]
 id = "deepseek-flash"
 provider = "deepseek"
+edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "unsupported" }
 context_window = 1048576
 max_output = 393216
@@ -773,6 +836,7 @@ api_key_env = "XAI_API_KEY"
 [[models]]
 id = "grok-4.7"
 provider = "xai"
+edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/webp"] }
 context_window = 500000
 max_output = 500000
@@ -785,6 +849,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh"]
 [[models]]
 id = "grok-4.6"
 provider = "xai"
+edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/webp"] }
 context_window = 500000
 max_output = 500000
@@ -797,6 +862,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh"]
 [[models]]
 id = "grok-4.5"
 provider = "xai"
+edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/webp"] }
 context_window = 500000
 max_output = 500000
@@ -809,6 +875,7 @@ reasoning_efforts = ["low", "medium", "high"]
 [[models]]
 id = "grok-4.3"
 provider = "xai"
+edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/webp"] }
 context_window = 1000000
 max_output = 30000
@@ -821,6 +888,7 @@ reasoning_efforts = ["low", "medium"]
 [[models]]
 id = "grok-4.20-0309-reasoning"
 provider = "xai"
+edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/webp"] }
 context_window = 1000000
 max_output = 30000
@@ -839,6 +907,7 @@ api_key_env = "GROQ_API_KEY"
 [[models]]
 id = "qwen/qwen3.8-27b"
 provider = "groq"
+edit_tools = "edit_write"
 input_media = { max_images = 3 }
 context_window = 131072
 max_output = 16384
@@ -851,6 +920,7 @@ reasoning_efforts = ["low", "medium", "high"]
 [[models]]
 id = "openai/gpt-oss-120b"
 provider = "groq"
+edit_tools = "edit_write"
 input_media = { images = [] }
 context_window = 131072
 max_output = 65536
@@ -863,6 +933,7 @@ reasoning_efforts = ["low", "medium", "high"]
 [[models]]
 id = "openai/gpt-oss-20b"
 provider = "groq"
+edit_tools = "edit_write"
 input_media = { images = [] }
 context_window = 131072
 max_output = 65536
@@ -875,6 +946,7 @@ reasoning_efforts = ["low", "medium", "high"]
 [[models]]
 id = "openai/gpt-oss-safeguard-20b"
 provider = "groq"
+edit_tools = "edit_write"
 input_media = { images = [] }
 context_window = 131072
 max_output = 65536
@@ -887,6 +959,7 @@ reasoning_efforts = ["low", "medium", "high"]
 [[models]]
 id = "llama-3.3-70b-versatile"
 provider = "groq"
+edit_tools = "edit_write"
 input_media = { images = [] }
 context_window = 131072
 max_output = 32768
@@ -898,6 +971,7 @@ output_cost_per_mtok = 0.79
 [[models]]
 id = "llama-3.1-8b-instant"
 provider = "groq"
+edit_tools = "edit_write"
 input_media = { images = [] }
 context_window = 131072
 max_output = 131072
@@ -915,6 +989,7 @@ api_key_env = "MISTRAL_API_KEY"
 [[models]]
 id = "mistral-large-4"
 provider = "mistral"
+edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "parsed" }
 context_window = 1048576
 max_output = 262144
@@ -927,6 +1002,7 @@ reasoning_efforts = ["low", "medium", "high"]
 [[models]]
 id = "mistral-medium-2604"
 provider = "mistral"
+edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "parsed" }
 context_window = 262144
 max_output = 262144
@@ -939,6 +1015,7 @@ reasoning_efforts = ["high"]
 [[models]]
 id = "mistral-small-2603"
 provider = "mistral"
+edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "parsed" }
 context_window = 262144
 max_output = 256000
@@ -951,6 +1028,7 @@ reasoning_efforts = ["high"]
 [[models]]
 id = "magistral-medium-latest"
 provider = "mistral"
+edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "parsed" }
 context_window = 262144
 max_output = 262144
@@ -963,6 +1041,7 @@ reasoning_efforts = ["high"]
 [[models]]
 id = "zai-glm-5-4"
 provider = "mistral"
+edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "parsed" }
 context_window = 1048576
 max_output = 128000
@@ -975,6 +1054,7 @@ reasoning_efforts = ["low", "high", "max"]
 [[models]]
 id = "deepseek-v4-1-flash-1017"
 provider = "mistral"
+edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "parsed" }
 context_window = 1048576
 max_output = 128000
@@ -993,6 +1073,7 @@ api_key_env = "TOGETHER_API_KEY"
 [[models]]
 id = "moonshotai/Kimi-K3.1-Pro"
 provider = "togetherai"
+edit_tools = "edit_write"
 context_window = 1048576
 max_output = 1048576
 supports_thinking = true
@@ -1004,6 +1085,7 @@ reasoning_efforts = ["low", "medium", "high", "max"]
 [[models]]
 id = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
 provider = "togetherai"
+edit_tools = "edit_write"
 context_window = 1048576
 max_output = 384000
 supports_thinking = true
@@ -1015,6 +1097,7 @@ reasoning_efforts = ["low", "high", "max"]
 [[models]]
 id = "MiniMaxAI/MiniMax-M3.1-Flash"
 provider = "togetherai"
+edit_tools = "edit_write"
 context_window = 1048576
 max_output = 524288
 supports_thinking = true
@@ -1026,6 +1109,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh", "max"]
 [[models]]
 id = "stepfun-ai/Step-5"
 provider = "togetherai"
+edit_tools = "edit_write"
 context_window = 1048576
 max_output = 65536
 supports_thinking = true
@@ -1037,6 +1121,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh", "max"]
 [[models]]
 id = "thinkingmachines/Inkling-2-Small"
 provider = "togetherai"
+edit_tools = "edit_write"
 context_window = 1048576
 max_output = 262144
 supports_thinking = true
@@ -1048,6 +1133,7 @@ reasoning_efforts = ["minimal", "low", "medium", "high", "max"]
 [[models]]
 id = "tencent/Hy4"
 provider = "togetherai"
+edit_tools = "edit_write"
 context_window = 1048576
 max_output = 65536
 supports_thinking = true
@@ -1059,6 +1145,7 @@ reasoning_efforts = ["high"]
 [[models]]
 id = "meta-models/Muse-Spark-Open-816B-A42B"
 provider = "togetherai"
+edit_tools = "edit_write"
 context_window = 1048576
 max_output = 131072
 supports_thinking = true
@@ -1076,6 +1163,7 @@ api_key_env = "FIREWORKS_API_KEY"
 [[models]]
 id = "accounts/fireworks/models/deepseek-v4p1-flash-1214"
 provider = "fireworks"
+edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif"], pdf = "unsupported", max_encoded_image_bytes = 9_999_999 }
 context_window = 1048576
 max_output = 384000
@@ -1088,6 +1176,7 @@ reasoning_efforts = ["low", "high", "max"]
 [[models]]
 id = "accounts/fireworks/models/qwen4-max"
 provider = "fireworks"
+edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif"], pdf = "unsupported", max_encoded_image_bytes = 9_999_999 }
 context_window = 262144
 max_output = 262144
@@ -1100,6 +1189,7 @@ reasoning_efforts = ["low", "high", "xhigh"]
 [[models]]
 id = "accounts/fireworks/routers/kimi-latest"
 provider = "fireworks"
+edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif"], pdf = "unsupported", max_encoded_image_bytes = 9_999_999 }
 context_window = 1048576
 max_output = 1048576
@@ -1112,6 +1202,7 @@ reasoning_efforts = ["low", "medium", "high", "max"]
 [[models]]
 id = "accounts/fireworks/models/inkling-2-small"
 provider = "fireworks"
+edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif"], pdf = "unsupported", max_encoded_image_bytes = 9_999_999 }
 context_window = 1048576
 max_output = 262144
@@ -1124,6 +1215,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh", "max"]
 [[models]]
 id = "accounts/fireworks/models/hy4-flash"
 provider = "fireworks"
+edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif"], pdf = "unsupported", max_encoded_image_bytes = 9_999_999 }
 context_window = 524288
 max_output = 65536
@@ -1136,6 +1228,7 @@ reasoning_efforts = ["high"]
 [[models]]
 id = "accounts/fireworks/models/ultramarine-1-flash-us"
 provider = "fireworks"
+edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif"], pdf = "unsupported", max_encoded_image_bytes = 9_999_999 }
 context_window = 1048576
 max_output = 131072
@@ -1154,6 +1247,7 @@ api_key_env = "CEREBRAS_API_KEY"
 [[models]]
 id = "inkling-2-small"
 provider = "cerebras"
+edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png"] }
 context_window = 262144
 max_output = 40960
@@ -1166,6 +1260,7 @@ reasoning_efforts = ["minimal", "low", "medium", "high", "xhigh", "max"]
 [[models]]
 id = "qwen-3.8-27b"
 provider = "cerebras"
+edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png"] }
 context_window = 131072
 max_output = 40960
@@ -1178,6 +1273,7 @@ reasoning_efforts = ["low", "medium", "high"]
 [[models]]
 id = "gpt-oss-120b"
 provider = "cerebras"
+edit_tools = "edit_write"
 input_media = { images = [] }
 context_window = 131072
 max_output = 40960
@@ -1196,6 +1292,7 @@ api_key_env = "AI_GATEWAY_API_KEY"
 [[models]]
 id = "anthropic/claude-fable-5.2-fast"
 provider = "vercel"
+edit_tools = "edit_write"
 input_media = { pdf = "native" }
 context_window = 1000000
 max_output = 128000
@@ -1208,6 +1305,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh", "max"]
 [[models]]
 id = "openai/gpt-6.3-astra-fast"
 provider = "vercel"
+edit_tools = "patch"
 input_media = { pdf = "native" }
 context_window = 1050000
 max_output = 128000
@@ -1219,6 +1317,7 @@ output_cost_per_mtok = 80
 [[models]]
 id = "google/gemini-4-neon-fast"
 provider = "vercel"
+edit_tools = "edit_write"
 input_media = { pdf = "native" }
 context_window = 1000000
 max_output = 65536
@@ -1231,6 +1330,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh"]
 [[models]]
 id = "meta/muse-ember-1.1"
 provider = "vercel"
+edit_tools = "edit_write"
 input_media = { pdf = "native" }
 context_window = 1048576
 max_output = 524288
@@ -1243,6 +1343,7 @@ reasoning_efforts = ["minimal", "low", "medium", "high", "xhigh", "max"]
 [[models]]
 id = "deepseek/deepseek-v4.1-flash-1017-ultrafast"
 provider = "vercel"
+edit_tools = "edit_write"
 context_window = 1048576
 max_output = 1048576
 supports_thinking = true
@@ -1254,6 +1355,7 @@ reasoning_efforts = ["low", "high", "max"]
 [[models]]
 id = "moonshotai/kimi-k3.1-pro-highspeed"
 provider = "vercel"
+edit_tools = "edit_write"
 context_window = 1048576
 max_output = 1048576
 supports_thinking = true
@@ -1265,6 +1367,7 @@ reasoning_efforts = ["low", "high", "max"]
 [[models]]
 id = "zai/glm-5.4"
 provider = "vercel"
+edit_tools = "edit_write"
 context_window = 1048576
 max_output = 262144
 supports_thinking = true
@@ -1276,6 +1379,7 @@ reasoning_efforts = ["low", "high", "max"]
 [[models]]
 id = "alibaba/qwen4-35b-a3b"
 provider = "vercel"
+edit_tools = "edit_write"
 context_window = 1000000
 max_output = 262144
 supports_thinking = true
@@ -1287,6 +1391,7 @@ reasoning_efforts = ["low", "high", "xhigh"]
 [[models]]
 id = "spacexai/grok-4.7"
 provider = "vercel"
+edit_tools = "edit_write"
 context_window = 500000
 max_output = 500000
 supports_thinking = true
@@ -1298,6 +1403,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh"]
 [[models]]
 id = "mistral/mistral-large-4"
 provider = "vercel"
+edit_tools = "edit_write"
 context_window = 1048576
 max_output = 262144
 supports_thinking = true

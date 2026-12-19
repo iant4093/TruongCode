@@ -108,9 +108,9 @@
 //! * **Temperature** — the configured value, forced to `None` when
 //!   [`crate::ModelSpec::supports_thinking`] is `true`. `reasoning_effort` is
 //!   forwarded only when configured.
-//! * **Cost** — see [`compute_cost_usd`]:
-//!   `(input_tokens * input_cost_per_mtok + output_tokens *
-//!   output_cost_per_mtok) / 1_000_000`.
+//! * **Cost** — known direct API routes account for verified cache,
+//!   service tier and long-context rates. Other routes use the configured
+//!   input and output rates alone (see [`compute_cost_usd`]).
 //! * **Modes** — every step snapshots the live mode and advertises only the
 //!   tools that mode allows: Build advertises all registered tools, Plan only
 //!   read-only tools, Explore only read-only tools and never `subagent`. A tool
@@ -150,6 +150,7 @@ mod input_limit;
 mod media;
 mod mixed_cancel;
 mod mixed_wait;
+mod pricing;
 mod request;
 mod runner;
 mod steer;

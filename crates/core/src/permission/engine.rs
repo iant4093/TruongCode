@@ -439,7 +439,13 @@ impl PermissionEngine {
         request: PermissionRequest,
     ) -> Result<PermissionDecision, PermissionError> {
         match self.mode {
-            PermissionMode::Interactive => self.enqueue_and_wait(request).await,
+            PermissionMode::Interactive => {
+                let mut request = request;
+                if is_paid_classification(request.action, &request.target) {
+                    request.description = Some("Send text or JSON to OpenAI GPT-6 Luna for a separately billed classification. Always allow covers future classifications in this project.".into());
+                }
+                self.enqueue_and_wait(request).await
+            }
             PermissionMode::AutoApprove => Ok(PermissionDecision::Allow),
             PermissionMode::NonInteractive => Ok(PermissionDecision::Deny),
         }
@@ -646,6 +652,12 @@ fn normalize_target(target: &str) -> String {
     normalize_path(Path::new(target))
 }
 
+// A local worker and a separate, paid request are different grants even
+// though both use the delegation permission channel.
+fn is_paid_classification(action: PermissionAction, target: &str) -> bool {
+    action == PermissionAction::Subagent && target == "classify:openai/gpt-6-luna"
+}
+
 /// Evaluate already-compiled rules against a normalized target.
 fn evaluate_rules(
     rules: &[CompiledRule],
@@ -668,8 +680,10 @@ fn evaluate_rules(
             last_allow_pattern = Some(&compiled.rule.pattern);
         }
     }
-    if action == PermissionAction::Read
-        && normalized_target.starts_with("history://")
+    let requires_exact_allow = (action == PermissionAction::Read
+        && normalized_target.starts_with("history://"))
+        || is_paid_classification(action, normalized_target);
+    if requires_exact_allow
         && last_match == Some(PermissionEffect::Allow)
         && last_allow_pattern != Some(normalized_target)
     {

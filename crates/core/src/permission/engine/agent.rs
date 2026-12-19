@@ -174,9 +174,13 @@ impl AgentPermissionRequester {
         {
             return Some(PermissionEffect::Deny);
         }
-        // A custom agent cannot opt a user into sharing older conversations.
+        // Custom agents can only narrow access to historical conversations
+        // and separate paid classification requests.
         let history = action == PermissionAction::Read && target.starts_with("history://");
-        let effective = if self.policy.is_narrowing_only() || history {
+        let effective = if self.policy.is_narrowing_only()
+            || history
+            || super::is_paid_classification(action, target)
+        {
             // Project agent: narrowing only. Even if a caller constructed a
             // project policy that still contained an `allow` (the constructor
             // strips them), it could never widen the base result.

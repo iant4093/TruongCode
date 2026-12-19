@@ -86,7 +86,8 @@
 //!
 //! # Cost
 //!
-//! Verified native speed tiers include cache rates and long-context pricing.
+//! Verified direct API routes include applicable cache rates, speed tiers
+//! and long-context pricing, even for models without a speed selector.
 //! Other models use
 //! `cost_usd = (input_tokens * input_cost_per_mtok + output_tokens *
 //! output_cost_per_mtok) / 1_000_000`; see [`compute_cost_usd`].
@@ -97,7 +98,8 @@
 //! [`AgentRunner::mode`] / [`AgentRunner::set_mode`]) and advertises only the
 //! tools that mode allows:
 //!
-//! * [`AgentMode::Build`] — every registered tool (including the built-in
+//! * [`AgentMode::Build`] — registered tools with the selected editing
+//!   interface (including the built-in
 //!   `subagent` tool when a [`super::SubagentConfig`] is configured);
 //! * [`AgentMode::Plan`] — read-only tools only (`Tool::is_read_only()`);
 //! * [`AgentMode::Explore`] — read-only tools only, **never** `subagent`.
@@ -353,7 +355,8 @@ pub struct AgentRunnerConfig {
     /// built-in `subagent` tool is registered when either wiring is present),
     /// the tool's `agent: "general"` option runs a real child
     /// [`AgentRunner`] in [`AgentMode::Build`] with every registered parent
-    /// tool except `subagent` (built-in read/write/edit/apply_patch/glob/grep/
+    /// tool except `subagent` and `classify` (subject to its own model editing
+    /// policy, including read/write/edit/apply_patch/glob/grep/
     /// list/bash/webfetch/todowrite, skills and MCP tools) and returns only the
     /// child's final summary. A project `[agents.general] model` becomes this
     /// provider/model. `None` (and no general wiring) keeps `agent: "general"`
@@ -869,16 +872,18 @@ impl AgentRunner {
                 .iter()
                 .any(|tool| tool.name() == SUBAGENT_TOOL_NAME);
             if !already_registered {
-                let read_only_tools: Vec<Arc<dyn Tool>> = config
-                    .tools
-                    .iter()
-                    .filter(|tool| tool.is_read_only() && tool.name() != SUBAGENT_TOOL_NAME)
-                    .cloned()
-                    .collect();
+                // Workers may have a different provider. Neither nested
+                // delegation nor a separately billed decision model should
+                // be inherited from a foreground chat.
                 let general_tools: Vec<Arc<dyn Tool>> = config
                     .tools
                     .iter()
-                    .filter(|tool| tool.name() != SUBAGENT_TOOL_NAME)
+                    .filter(|tool| !matches!(tool.name(), SUBAGENT_TOOL_NAME | "classify"))
+                    .cloned()
+                    .collect();
+                let read_only_tools: Vec<Arc<dyn Tool>> = general_tools
+                    .iter()
+                    .filter(|tool| tool.is_read_only())
                     .cloned()
                     .collect();
                 let general = config
@@ -1655,16 +1660,23 @@ impl AgentRunner {
                 });
             }
             let usage = accumulator.usage;
-            let cost_usd = if supports_fast {
-                let tier = accumulator.service_tier.unwrap_or(if fast {
-                    crate::ServiceTier::Fast
+            let cost_usd =
+                if supports_fast || config.provider.uses_direct_pricing(&config.model.provider) {
+                    // Only an eligible route can report a paid speed tier. Fall
+                    // back to the requested tier when the server omits it.
+                    let tier = if supports_fast {
+                        accumulator.service_tier.unwrap_or(if fast {
+                            crate::ServiceTier::Fast
+                        } else {
+                            crate::ServiceTier::Standard
+                        })
+                    } else {
+                        crate::ServiceTier::Standard
+                    };
+                    super::pricing::tier_cost_usd(&config.model, &usage, tier)
                 } else {
-                    crate::ServiceTier::Standard
-                });
-                super::request::tier_cost_usd(&config.model, &usage, tier)
-            } else {
-                compute_cost_usd(&config.model, &usage)
-            };
+                    compute_cost_usd(&config.model, &usage)
+                };
 
             match stop {
                 StreamStop::Cancelled => {
@@ -2023,14 +2035,13 @@ impl AgentRunner {
         Ok(())
     }
 
-    /// The tools callable and advertised under `mode`.
-    ///
-    /// * [`AgentMode::Build`] — every registered tool.
-    /// * [`AgentMode::Plan`] — only read-only tools (`Tool::is_read_only()`).
-    /// * [`AgentMode::Explore`] — only read-only tools, never `subagent` (no
-    ///   recursive spawning).
+    /// Use the same tool list for schema publication and execution. Apply
+    /// model preferences only to a full editing suite. Narrow agent policies
+    /// and custom registries must retain their explicitly selected tools.
     fn tools_for_mode(&self, mode: AgentMode) -> Vec<Arc<dyn Tool>> {
-        self.config
+        use crate::EditTools;
+        let mut tools: Vec<_> = self
+            .config
             .tools
             .iter()
             .filter(|tool| match mode {
@@ -2039,7 +2050,23 @@ impl AgentRunner {
                 AgentMode::Explore => tool.is_read_only() && tool.name() != SUBAGENT_TOOL_NAME,
             })
             .cloned()
-            .collect()
+            .collect();
+        if mode == AgentMode::Build
+            && ["edit", "write", "apply_patch"].iter().all(|name| {
+                tools
+                    .iter()
+                    .any(|tool| tool.name() == *name && !tool.is_read_only())
+            })
+        {
+            match self.config.model.edit_tools {
+                Some(EditTools::Patch) => {
+                    tools.retain(|tool| !matches!(tool.name(), "edit" | "write"))
+                }
+                Some(EditTools::EditWrite) => tools.retain(|tool| tool.name() != "apply_patch"),
+                None => {}
+            }
+        }
+        tools
     }
 
     fn title_provider(&self) -> Option<(Arc<dyn Provider>, ModelSpec)> {

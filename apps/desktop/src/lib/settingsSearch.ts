@@ -12,6 +12,7 @@ const sections: Record<SettingsTabId, readonly Section[]> = {
     ['Submit question answers with', 'enter keyboard return shortcut'],
     ['Spellcheck', 'spelling editor'],
     ['Format on edit', 'formatter auto format after changes rustfmt prettier gofmt ruff'],
+    ['OpenAI classifications', 'decisions gpt-6 luna classify tool billed permission'],
     ['Local artifacts', 'agent versioned files saved outputs library creation storage'],
     ['Auto-accept permissions by default', 'approval access allow edits'],
     ['Background shells', 'auto resume when command finishes bash'],

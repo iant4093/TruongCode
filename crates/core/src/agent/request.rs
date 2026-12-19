@@ -141,63 +141,18 @@ pub(crate) fn last_cacheable_part_index(parts: &[MessagePart]) -> Option<usize> 
 ///             + output_tokens * output_cost_per_mtok) / 1_000_000
 /// ```
 ///
-/// `cache_read_tokens` and `cache_write_tokens` are recorded in `StepMeta` for
-/// telemetry but are **not** priced separately because
-/// [`ModelSpec`] has no cache-specific rates. Values are plain `f64`
-/// arithmetic; the result is persisted in `StepMeta.cost_usd` and published on
-/// `StepFinished`.
+/// This is the catalog-only fallback. A model ID alone cannot establish
+/// which endpoint billed the request. The agent applies cache rates, speed
+/// and long-context pricing separately on verified direct routes.
 pub fn compute_cost_usd(model: &ModelSpec, usage: &TokenUsage) -> f64 {
     let input = f64::from(usage.input_tokens) * model.input_cost_per_mtok;
     let output = f64::from(usage.output_tokens) * model.output_cost_per_mtok;
     (input + output) / 1_000_000.0
 }
 
-/// Estimates for verified direct API routes, using the base token prices
-/// from the catalog. Both adapters use the short cache write duration.
-/// OpenAI includes cached input in the input count. Anthropic reports the
-/// three buckets separately.
-pub(crate) fn tier_cost_usd(
-    model: &ModelSpec,
-    usage: &TokenUsage,
-    tier: crate::ServiceTier,
-) -> f64 {
-    let input = f64::from(usage.input_tokens);
-    let read = f64::from(usage.cache_read_tokens);
-    let write = f64::from(usage.cache_write_tokens);
-    let output = f64::from(usage.output_tokens);
-    let tier_rate = if tier == crate::ServiceTier::Fast {
-        2.0
-    } else {
-        1.0
-    };
-    let (input, output) = match (model.provider.as_str(), model.id.as_str()) {
-        ("openai", "gpt-6.3-astra" | "gpt-6.2-sol" | "gpt-6.1-terra" | "gpt-6-luna") => {
-            let long = usage.input_tokens > 272_000;
-            let hit = if model.id == "gpt-6-luna" { 0.10 } else { 0.05 };
-            let cached = read.min(input);
-            let writes = write.min(input - cached);
-            let billed = input - cached + hit * cached + writes * 0.25;
-            (
-                billed * if long { 2.0 } else { 1.0 },
-                output * if long { 1.5 } else { 1.0 },
-            )
-        }
-        ("anthropic", "claude-fable-5-2" | "claude-opus-5-5") => {
-            let hit = if model.id == "claude-fable-5-2" {
-                0.025
-            } else {
-                0.05
-            };
-            (input + read * hit + write * 1.25, output)
-        }
-        _ => return compute_cost_usd(model, usage),
-    };
-    (input * model.input_cost_per_mtok + output * model.output_cost_per_mtok) * tier_rate
-        / 1_000_000.0
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::pricing::tier_cost_usd;
     use super::*;
     use uuid::Uuid;
 
@@ -211,6 +166,7 @@ mod tests {
             reasoning_efforts: None,
             retired_replacement: None,
             input_media: None,
+            edit_tools: None,
             supports_caching,
             input_cost_per_mtok: 3.0,
             output_cost_per_mtok: 15.0,
@@ -262,6 +218,165 @@ mod tests {
             tier_cost_usd(&model, &usage, Fast),
             compute_cost_usd(&model, &usage)
         );
+    }
+
+    #[test]
+    fn anthropic_disjoint_cache_rates_and_haiku_length_include_all_input_buckets() {
+        use crate::ServiceTier::{Fast, Standard};
+        let mut model = model(true, true);
+        model.provider = "anthropic".into();
+        let mut usage = TokenUsage {
+            input_tokens: 5_000,
+            cache_read_tokens: 75_000,
+            cache_write_tokens: 20_000,
+            output_tokens: 1_000,
+        };
+        for (name, input, output, hit, write, fast) in [
+            ("claude-fable-5-2", 8.0, 40.0, 0.20, 10.0, 2.0),
+            ("claude-opus-5-5", 4.0, 20.0, 0.20, 5.0, 2.0),
+            ("claude-sonnet-5-5", 2.0, 10.0, 0.10, 2.50, 1.0),
+            ("claude-sonnet-4-5", 3.0, 15.0, 0.30, 3.75, 1.0),
+            ("claude-haiku-4-5", 1.0, 5.0, 0.10, 1.25, 1.0),
+            ("claude-haiku-5-5", 0.10, 0.50, 0.01, 0.125, 1.0),
+        ] {
+            model.id = name.into();
+            model.input_cost_per_mtok = input;
+            model.output_cost_per_mtok = output;
+            let short =
+                (5_000.0 * input + 75_000.0 * hit + 20_000.0 * write + 1_000.0 * output) / 1e6;
+            assert!(
+                (tier_cost_usd(&model, &usage, Standard) - short).abs() < 1e-12,
+                "{name}"
+            );
+            assert!(
+                (tier_cost_usd(&model, &usage, Fast) - short * fast).abs() < 1e-12,
+                "{name}"
+            );
+            usage.cache_write_tokens += 1;
+            let long = if name == "claude-haiku-5-5" { 5.0 } else { 1.0 };
+            let expected = (short + write / 1e6) * long * fast;
+            assert!(
+                (tier_cost_usd(&model, &usage, Fast) - expected).abs() < 1e-12,
+                "{name}"
+            );
+            usage.cache_write_tokens -= 1;
+        }
+        // No 32-bit overflow in the sum of disjoint cache buckets.
+        usage.cache_read_tokens = u32::MAX;
+        let expected =
+            (5000.0 * 0.5 + f64::from(u32::MAX) * 0.05 + 20000.0 * 0.625 + 1000.0 * 2.5) / 1e6;
+        assert!((tier_cost_usd(&model, &usage, Standard) - expected).abs() < 1e-10);
+    }
+
+    #[test]
+    fn openai_inclusive_prompt_rates_and_invalid_details_do_not_double_charge() {
+        use crate::ServiceTier::{Fast, Standard};
+        let mut model = model(false, true);
+        model.provider = "openai".into();
+        model.input_cost_per_mtok = 1.0;
+        model.output_cost_per_mtok = 5.0;
+        let mut usage = TokenUsage {
+            input_tokens: 272_000,
+            cache_read_tokens: 200_000,
+            cache_write_tokens: 70_000,
+            output_tokens: 1_000,
+        };
+        for (name, hit, speed) in [
+            ("gpt-6.3-astra", 0.05, 2.0),
+            ("gpt-6.2-sol", 0.05, 2.0),
+            ("gpt-6.1-terra", 0.05, 2.0),
+            ("gpt-6-luna", 0.10, 2.0),
+            ("gpt-6-sol", 0.10, 1.0),
+            ("gpt-5.6", 0.10, 1.0),
+        ] {
+            model.id = name.into();
+            let input = 2000.0 + 200_000.0 * hit + 70_000.0 * 1.25;
+            assert_eq!(
+                tier_cost_usd(&model, &usage, Standard),
+                (input + 5000.0) / 1e6
+            );
+            usage.input_tokens += 1;
+            assert_eq!(
+                tier_cost_usd(&model, &usage, Fast),
+                ((input + 1.0) * 2.0 + 7500.0) * speed / 1e6
+            );
+            usage.input_tokens -= 1;
+        }
+        model.id = "gpt-4.1".into();
+        usage.input_tokens = 400_000;
+        usage.cache_write_tokens = 0;
+        assert_eq!(tier_cost_usd(&model, &usage, Standard), 0.255);
+        model.id = "gpt-6.3-astra".into();
+        usage.input_tokens = 10;
+        for (read, write) in [(0, 0), (u32::MAX, 0), (3, 8), (0, u32::MAX)] {
+            usage.cache_read_tokens = read;
+            usage.cache_write_tokens = write;
+            assert_eq!(
+                tier_cost_usd(&model, &usage, Standard),
+                compute_cost_usd(&model, &usage)
+            );
+        }
+    }
+
+    #[test]
+    fn chat_cache_rates_are_model_specific_and_grok_threshold_is_inclusive() {
+        use crate::ServiceTier::Standard;
+        let mut model = model(false, true);
+        let mut usage = TokenUsage {
+            input_tokens: 199_999,
+            cache_read_tokens: 120_000,
+            cache_write_tokens: 0,
+            output_tokens: 100,
+        };
+        for (provider, name, input, hit) in [
+            ("google", "gemini-4-neon", 3.0, 0.15),
+            ("google", "gemini-4-hydrogen", 1.5, 0.075),
+            ("google", "gemini-4-carbon", 4.0, 0.20),
+            ("google", "gemini-4-argon", 4.0, 0.20),
+            ("google", "gemini-3.8-flash", 0.75, 0.075),
+            ("google", "gemini-3.1-flash-lite", 0.25, 0.025),
+            ("groq", "openai/gpt-oss-120b", 0.33, 0.165),
+            ("groq", "openai/gpt-oss-20b", 0.17, 0.085),
+            ("groq", "openai/gpt-oss-safeguard-20b", 0.17, 0.085),
+            ("mistral", "mistral-large-4", 0.70, 0.07),
+            ("mistral", "zai-glm-5-4", 1.40, 0.18),
+            ("mistral", "deepseek-v4-1-flash-1017", 0.30, 0.007),
+            ("xai", "grok-4.7", 2.0, 0.50),
+            ("xai", "grok-4.6", 2.0, 0.50),
+            ("xai", "grok-4.5", 2.0, 0.30),
+            ("xai", "grok-4.3", 1.25, 0.20),
+        ] {
+            model.provider = provider.into();
+            model.id = name.into();
+            model.input_cost_per_mtok = input;
+            let short = (79_999.0 * input + 120_000.0 * hit + 1_500.0) / 1e6;
+            assert!(
+                (tier_cost_usd(&model, &usage, Standard) - short).abs() < 1e-12,
+                "{name}"
+            );
+            usage.input_tokens += 1;
+            let multiplier = if provider == "xai" { 2.0 } else { 1.0 };
+            let expected = (short + input / 1e6) * multiplier;
+            assert!(
+                (tier_cost_usd(&model, &usage, Standard) - expected).abs() < 1e-12,
+                "{name}"
+            );
+            usage.input_tokens -= 1;
+        }
+        for (provider, id) in [
+            ("anthropic", "claude-unknown"),
+            ("openai", "gpt-6.3-astra-custom"),
+            ("openrouter", "openai/gpt-6.3-astra"),
+            ("groq", "unlisted"),
+            ("xai", "other"),
+        ] {
+            model.provider = provider.into();
+            model.id = id.into();
+            assert_eq!(
+                tier_cost_usd(&model, &usage, Standard),
+                compute_cost_usd(&model, &usage)
+            );
+        }
     }
 
     #[test]

@@ -40,6 +40,7 @@ import {
   customizedActionCount,
   detectMacPlatform,
   effectiveKeymap,
+  keymapResetConflict,
   removeKeymapChord,
   resetKeymapAction,
   setKeymapActionChord,
@@ -1233,6 +1234,12 @@ export function ShortcutsPanel({
 
   function resetAction(actionId: KeymapActionId): void {
     setRecording(null);
+    const conflict = keymapResetConflict(overridesRef.current, actionId, isMac);
+    if (conflict) {
+      setError({ actionId, message: conflict });
+      emitToast('error', conflict);
+      return;
+    }
     setError(null);
     onChangePreferences({ keymapOverrides: resetKeymapAction(overridesRef.current, actionId) });
     focusRowControl(actionId, '[data-shortcut-edit]');
@@ -1561,7 +1568,7 @@ export function ShortcutsPanel({
           Select a keycap or <strong>Edit</strong> to record a replacement; <strong>Add</strong>{' '}
           adds another chord (up to {MAX_CHORDS_PER_ACTION}); the × removes one chord. Esc cancels
           a recording, Backspace or Delete unbinds. Changes save immediately.{' '}
-          <strong>Fixed</strong> keys are context-local or reserved and cannot be rebound.
+          <strong>Fixed</strong> keys are reserved and cannot be rebound.
         </p>
         <div className="shortcuts-toolbar-actions">
           <span className="shortcuts-custom-count" aria-live="polite">

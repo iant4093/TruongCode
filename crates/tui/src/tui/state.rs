@@ -212,6 +212,11 @@ pub enum Effect {
     ShowStatus,
     /// Copy from the current view only.
     Copy(CopyTarget),
+    /// Configure or confirm a readable transcript export for this chat.
+    Export {
+        session: Uuid,
+        action: super::export::Action,
+    },
     /// Leave the TUI (idle double-tap Esc / Ctrl+C or confirmed /exit).
     Quit,
     /// Apply a mode switch (`runner.set_mode` also persists it).
@@ -222,6 +227,11 @@ pub enum Effect {
     Fork {
         session: Uuid,
         through: Option<std::num::NonZeroUsize>,
+    },
+    /// Preview or confirm the selected boundary of a checked local fork.
+    ForkPicker {
+        session: Uuid,
+        action: super::fork_picker::Action,
     },
     /// Load the session list and open the manager overlay.
     OpenSessions,
@@ -1144,6 +1154,10 @@ pub enum Overlay {
     Palette(super::palette::Palette),
     /// Review a workspace file range before reading it and before insertion.
     Excerpt(Box<super::excerpt::Review>),
+    /// Review a local transcript file without displacing the current prompt.
+    Export(Box<super::export::Dialog>),
+    /// Copy a whole session or branch before an editable user prompt.
+    Fork(Box<super::fork_picker::Picker>),
     /// Slash-command palette filtered by `query`.
     Slash {
         /// Text typed after the leading `/`.
@@ -1260,6 +1274,8 @@ impl Overlay {
                 | Overlay::Diagnostics(_)
                 | Overlay::Palette(_)
                 | Overlay::Excerpt(_)
+                | Overlay::Export(_)
+                | Overlay::Fork(_)
                 | Overlay::Fast(_)
                 | Overlay::Sessions { .. }
                 | Overlay::Agent { .. }
@@ -3241,7 +3257,10 @@ impl AppState {
         if matches!(self.overlay, Overlay::Palette(_)) {
             self.close_palette();
         }
-        if matches!(self.overlay, Overlay::Diagnostics(_)) {
+        if matches!(
+            self.overlay,
+            Overlay::Diagnostics(_) | Overlay::Export(_) | Overlay::Fork(_)
+        ) {
             self.close_overlay();
             self.suppress_repeat = true;
             self.refresh_completion_overlay();
@@ -3512,6 +3531,8 @@ impl AppState {
             | Overlay::None
             | Overlay::ConfirmExit
             | Overlay::Fast(_)
+            | Overlay::Fork(_)
+            | Overlay::Export(_)
             | Overlay::Excerpt(_) => {}
         }
     }
@@ -3625,6 +3646,8 @@ impl AppState {
             | Overlay::Diagnostics(_)
             | Overlay::Palette(_)
             | Overlay::Excerpt(_)
+            | Overlay::Fork(_)
+            | Overlay::Export(_)
             | Overlay::Tabs { .. } => Vec::new(),
             Overlay::Agent { selected } => {
                 self.overlay = Overlay::None;
@@ -3700,6 +3723,7 @@ impl AppState {
                 if !matches!(
                     builtin,
                     BuiltinCommand::Fork
+                        | BuiltinCommand::Export
                         | BuiltinCommand::Editor
                         | BuiltinCommand::View
                         | BuiltinCommand::Open
@@ -3756,6 +3780,7 @@ impl AppState {
                         self.queue_request(super::queue::QueueAction::Inspect { slash: true })
                     }
                     BuiltinCommand::Media => self.request_media(true),
+                    BuiltinCommand::Export => self.request_export(true),
                     BuiltinCommand::Diagnostics => {
                         self.open_diagnostics("", true);
                         Vec::new()

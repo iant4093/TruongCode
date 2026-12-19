@@ -48,6 +48,8 @@ use crate::tui::theme::Theme;
 
 mod diagnostics;
 mod excerpt;
+mod export;
+mod fork;
 mod media;
 mod models;
 mod palette;
@@ -64,6 +66,24 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
 /// Resolve a jump only after the frame is laid out. The next wheel event and
 /// PageUp/PageDown can use ordinary scroll offsets regardless of wrapping.
 pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
+    if let Overlay::Fork(menu) = &mut state.overlay {
+        fork::prepare(
+            frame.area(),
+            menu,
+            state.pending_permission.is_none()
+                && state.pending_question.is_none()
+                && state.pending_secret.is_none(),
+        );
+    }
+    if let Overlay::Export(menu) = &mut state.overlay {
+        export::prepare(
+            frame.area(),
+            menu,
+            state.pending_permission.is_none()
+                && state.pending_question.is_none()
+                && state.pending_secret.is_none(),
+        );
+    }
     if let Overlay::Excerpt(review) = &mut state.overlay {
         let clear = state.pending_question.is_none() && state.pending_secret.is_none();
         excerpt::prepare(
@@ -1387,6 +1407,30 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
                 add_key_hint(&mut spans, "#2-8", "choose lines", theme);
             }
         }
+        Overlay::Fork(menu) => {
+            if menu.preview.is_some() {
+                add_key_hint(&mut spans, "Ctrl+Y", "fork", theme);
+                add_key_hint(&mut spans, "PgUp/Dn", "read", theme);
+                add_key_hint(&mut spans, "Backspace", "back", theme);
+            } else {
+                add_key_hint(&mut spans, "Enter", "preview", theme);
+                add_key_hint(&mut spans, "Ctrl+U", "clear filter", theme);
+            }
+            add_key_hint(&mut spans, "Esc", "cancel", theme);
+        }
+        Overlay::Export(menu) => {
+            use super::export::Phase;
+            match menu.phase {
+                Phase::Options => {
+                    add_key_hint(&mut spans, "Tab", "format", theme);
+                    add_key_hint(&mut spans, "Ctrl+U", "new name", theme);
+                    add_key_hint(&mut spans, "Enter", "review", theme);
+                }
+                Phase::Review(_) => add_key_hint(&mut spans, "Ctrl+Y", "save", theme),
+                Phase::Saved => {}
+            }
+            add_key_hint(&mut spans, "Esc", "close", theme);
+        }
         Overlay::Excerpt(review) => {
             use super::excerpt::Phase;
             match review.phase {
@@ -2036,6 +2080,8 @@ fn render_modal_overlays(frame: &mut Frame, area: Rect, state: &AppState, theme:
         Overlay::Diagnostics(menu) => diagnostics::draw(frame, area, menu, &state.problems, theme),
         Overlay::Palette(menu) => palette::draw(frame, area, state, menu, theme),
         Overlay::Excerpt(review) => excerpt::draw(frame, area, review, theme),
+        Overlay::Export(menu) => export::draw(frame, area, menu, theme),
+        Overlay::Fork(menu) => fork::draw(frame, area, menu, theme),
         Overlay::Fast(review) => render_fast_review(frame, area, review, theme),
         Overlay::Agent { selected } => render_agent_picker(frame, area, state, *selected, theme),
         Overlay::Skills { .. } | Overlay::Navigation { .. } => {

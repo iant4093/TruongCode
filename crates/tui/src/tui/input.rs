@@ -122,6 +122,8 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("F2 / Shift+F2", "Next / previous recent model"),
     ("Ctrl+X M or /model", "Find a model · Ctrl+F to favorite it"),
     ("Ctrl+X I or /media", "View attachments · ← / → to browse"),
+    ("Ctrl+X X or /export", "Save visible prompts and replies · Ctrl+Y confirms"),
+    ("Ctrl+X B or /fork", "Branch before a prompt · /fork N copies through N"),
     ("Ctrl+X L or /problems", "Filter live diagnostics · Tab by severity"),
     ("Ctrl+X . or Ctrl+F2", "Next favorite model"),
     ("Ctrl+X , or Ctrl+Shift+F2", "Previous favorite model"),
@@ -323,6 +325,8 @@ impl AppState {
                 match key.code {
                     KeyCode::Char('f' | 'F') => return self.review_fast(false),
                     KeyCode::Char('i' | 'I') => return self.request_media(false),
+                    KeyCode::Char('x' | 'X') => return self.request_export(false),
+                    KeyCode::Char('b' | 'B') => return self.fork_picker(false),
                     KeyCode::Char('l' | 'L') => {
                         self.open_diagnostics("", false);
                         return Vec::new();
@@ -872,14 +876,19 @@ impl AppState {
         if matches!(kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
             self.leader_at = None;
         }
-        if matches!(self.overlay, Overlay::Diagnostics(_) | Overlay::Excerpt(_)) {
+        if matches!(
+            self.overlay,
+            Overlay::Diagnostics(_) | Overlay::Excerpt(_) | Overlay::Fork(_)
+        ) {
             let code = match kind {
                 MouseEventKind::ScrollUp => KeyCode::Up,
                 MouseEventKind::ScrollDown => KeyCode::Down,
                 _ => return,
             };
             let key = KeyEvent::new(code, KeyModifiers::NONE);
-            if matches!(self.overlay, Overlay::Excerpt(_)) {
+            if let Overlay::Fork(menu) = &mut self.overlay {
+                menu.navigate(code);
+            } else if matches!(self.overlay, Overlay::Excerpt(_)) {
                 self.excerpt_key(key);
             } else {
                 self.handle_diagnostic_key(key);
@@ -895,6 +904,7 @@ impl AppState {
                 | Overlay::Tabs { .. }
                 | Overlay::Queue(_)
                 | Overlay::Media(_)
+                | Overlay::Export(_)
         ) {
             match kind {
                 MouseEventKind::ScrollUp => self.move_overlay_selection(-1),
@@ -1182,6 +1192,12 @@ impl AppState {
         self.reset_interrupt();
         if matches!(self.overlay, Overlay::Excerpt(_)) {
             return self.excerpt_key(key);
+        }
+        if matches!(self.overlay, Overlay::Export(_)) {
+            return self.export_key(key);
+        }
+        if matches!(self.overlay, Overlay::Fork(_)) {
+            return self.fork_key(key);
         }
         if matches!(self.overlay, Overlay::Palette(_)) {
             return self.handle_palette_key(key);
@@ -2287,6 +2303,7 @@ mod tests {
                     reasoning_efforts: None,
                     retired_replacement: None,
                     input_media: None,
+                    edit_tools: None,
                     supports_caching: false,
                     input_cost_per_mtok: 0.0,
                     output_cost_per_mtok: 0.0,
@@ -2300,6 +2317,7 @@ mod tests {
                     reasoning_efforts: None,
                     retired_replacement: None,
                     input_media: None,
+                    edit_tools: None,
                     supports_caching: false,
                     input_cost_per_mtok: 0.0,
                     output_cost_per_mtok: 0.0,

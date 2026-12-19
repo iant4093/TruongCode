@@ -283,6 +283,15 @@ impl Provider for AnthropicProvider {
         self.stream_request(request, false).await
     }
 
+    fn uses_direct_pricing(&self, provider: &str) -> bool {
+        provider == "anthropic"
+            && self.provider_id.as_deref() == Some(provider)
+            && matches!(
+                self.config.base_url.as_str(),
+                "https://api.anthropic.com" | "https://api.anthropic.com/"
+            )
+    }
+
     fn supports_fast_mode(&self, model: &str) -> bool {
         crate::fast::eligible(
             opencode_core::ProviderKind::Anthropic,
@@ -1716,6 +1725,27 @@ mod tests {
     use super::*;
     use opencode_core::tool::ToolDefinition;
     use serde_json::json;
+
+    #[test]
+    fn direct_cache_pricing_is_independent_of_fast_capability_and_denies_custom_routes() {
+        let client =
+            |id, url| AnthropicProvider::new(AnthropicConfig::new(url, "")).with_provider_id(id);
+        for base in ["https://api.anthropic.com", "https://api.anthropic.com/"] {
+            let direct = client("anthropic", base);
+            assert!(!direct.supports_fast_mode("claude-sonnet-5-5"));
+            assert!(direct.uses_direct_pricing("anthropic"));
+            assert!(!direct.uses_direct_pricing("child"));
+            assert!(!client("child", base).uses_direct_pricing("anthropic"));
+        }
+        for base in [
+            "http://api.anthropic.com",
+            "https://api.anthropic.com.invalid",
+            "https://api.anthropic.com/v1",
+            "https://api.anthropic.com?route=test",
+        ] {
+            assert!(!client("anthropic", base).uses_direct_pricing("anthropic"));
+        }
+    }
 
     #[tokio::test]
     async fn interrupted_native_tool_blocks_keep_their_identity_and_report_usage_first() {

@@ -12,6 +12,7 @@ use opencode_core::document::{
     MAX_MESSAGE_TOTAL_IMAGE_BYTES, PDF_MEDIA_TYPE,
 };
 use opencode_core::image::{encode_base64, image_mime_for_bytes, sanitize_image_name};
+use opencode_core::{MessagePart, Role};
 
 use super::CliError;
 
@@ -56,6 +57,72 @@ impl std::fmt::Debug for PendingFiles {
 }
 
 impl PendingFiles {
+    /// Restore stored bytes without resolving names or reopening any file.
+    /// The import validator checks every signature, base64 payload, name,
+    /// per-file cap and aggregate budget before anything becomes a draft.
+    pub(crate) fn from_stored_media(mut parts: Vec<MessagePart>) -> Result<Self, &'static str> {
+        const INVALID: &str = "A saved attachment is missing or invalid. The chat was not forked.";
+        if parts.iter().any(|part| {
+            !matches!(
+                part,
+                MessagePart::Image { .. } | MessagePart::Document { .. }
+            )
+        }) {
+            return Err(INVALID);
+        }
+        super::transfer::validate_parts(
+            1,
+            Role::User,
+            &mut parts,
+            &std::collections::HashMap::new(),
+        )
+        .map_err(|_| INVALID)?;
+        let mut files = Self::default();
+        // Strict padded base64 was already decoded by validate_parts.
+        let size = |data: &str| {
+            data.len() / 4 * 3
+                - usize::from(data.ends_with('='))
+                - usize::from(data.ends_with("=="))
+        };
+        for part in parts {
+            let (file, bytes) = match part {
+                MessagePart::Image {
+                    media_type,
+                    data,
+                    name,
+                } => {
+                    let bytes = size(&data);
+                    (
+                        UserAttachment::Image(ImageAttachment {
+                            media_type,
+                            data,
+                            name,
+                        }),
+                        bytes,
+                    )
+                }
+                MessagePart::Document {
+                    media_type,
+                    data,
+                    name,
+                } => {
+                    let bytes = size(&data);
+                    (
+                        UserAttachment::Document(DocumentAttachment {
+                            media_type,
+                            data,
+                            name,
+                        }),
+                        bytes,
+                    )
+                }
+                _ => return Err(INVALID),
+            };
+            files.0.push((file, bytes));
+        }
+        Ok(files)
+    }
+
     pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = &UserAttachment> {
         self.0.iter().map(|(file, _)| file)
     }

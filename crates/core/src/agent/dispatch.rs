@@ -241,7 +241,11 @@ impl AgentRunner {
                 .iter()
                 .any(|tool| tool.name() == call.name)
             {
-                let message = format!("Tool `{}` is not available in {mode} mode", call.name);
+                let message = if mode == AgentMode::Build {
+                    format!("Tool `{}` is unavailable for this model. Use the editing tools listed in this request.",call.name)
+                } else {
+                    format!("Tool `{}` is not available in {mode} mode", call.name)
+                };
                 return self.error_outcome(call, message);
             }
             return self.error_outcome(call, format!("Unknown tool: {}", call.name));

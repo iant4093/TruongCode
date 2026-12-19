@@ -63,6 +63,18 @@ impl AppState {
             form.error = None;
             return;
         }
+        if let super::state::Overlay::Fork(menu) = &mut self.overlay {
+            if self.pending_permission.is_none() {
+                menu.edit(Some(text));
+            }
+            return;
+        }
+        if let super::state::Overlay::Export(menu) = &mut self.overlay {
+            if self.pending_permission.is_none() {
+                menu.paste(text);
+            }
+            return;
+        }
         if let super::state::Overlay::Excerpt(review) = &mut self.overlay {
             review.armed = None;
             review.visible = false;

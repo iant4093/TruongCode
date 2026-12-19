@@ -270,6 +270,7 @@ fn cheap_model() -> ModelSpec {
         reasoning_efforts: None,
         retired_replacement: None,
         input_media: None,
+        edit_tools: None,
         supports_caching: false,
         input_cost_per_mtok: 0.5,
         output_cost_per_mtok: 1.5,
@@ -286,6 +287,7 @@ fn general_model() -> ModelSpec {
         reasoning_efforts: None,
         retired_replacement: None,
         input_media: None,
+        edit_tools: None,
         supports_caching: false,
         input_cost_per_mtok: 1.0,
         output_cost_per_mtok: 4.0,
@@ -302,6 +304,7 @@ fn custom_model() -> ModelSpec {
         reasoning_efforts: None,
         retired_replacement: None,
         input_media: None,
+        edit_tools: None,
         supports_caching: false,
         input_cost_per_mtok: 2.0,
         output_cost_per_mtok: 8.0,
@@ -318,6 +321,7 @@ fn default_model() -> ModelSpec {
         reasoning_efforts: None,
         retired_replacement: None,
         input_media: None,
+        edit_tools: None,
         supports_caching: false,
         input_cost_per_mtok: 3.0,
         output_cost_per_mtok: 15.0,
@@ -6203,4 +6207,129 @@ async fn switching_to_plan_cancels_inflight_background_writers() {
     assert!(!tool_names(h.requests().last().unwrap())
         .iter()
         .any(|tool| tool == "write"));
+}
+
+#[tokio::test]
+async fn foreground_classification_is_not_inherited_by_a_worker() {
+    let child = Arc::new(ScriptedProvider::new(vec![Script::ok(vec![
+        text("worker done"),
+        done(),
+    ])]));
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![
+                call_start("worker", "subagent"),
+                call_args("worker", r#"{"prompt":"review the project"}"#),
+                done(),
+            ]),
+            Script::ok(vec![text("done"), done()]),
+        ])
+        .with_tools(vec![
+            ProbeTool::new("probe").tool(),
+            ProbeTool::new("classify").tool(),
+        ])
+        .with_subagent(SubagentConfig::new(child.clone(), cheap_model())),
+    );
+    let outcome = h.run("look around").await.unwrap();
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+    assert_eq!(
+        tool_names(&h.requests()[0]),
+        vec!["probe", "classify", "subagent"]
+    );
+    assert_eq!(child.requests().len(), 1);
+    assert_eq!(tool_names(&child.requests()[0]), vec!["probe"]);
+}
+
+#[tokio::test]
+async fn model_editing_tools_agree_between_the_request_and_dispatch() {
+    use opencode_core::EditTools::{EditWrite, Patch};
+    for (selection, advertised, withheld) in [
+        (Patch, vec!["probe", "apply_patch"], "write"),
+        (EditWrite, vec!["probe", "edit", "write"], "apply_patch"),
+    ] {
+        let mut model = general_model();
+        model.edit_tools = Some(selection);
+        let patch = WriteTool::new("apply_patch");
+        let edit = WriteTool::new("edit");
+        let write = WriteTool::new("write");
+        let mut h = harness(
+            Options::new(vec![
+                Script::ok(vec![
+                    call_start("switch", withheld),
+                    call_args("switch", "{}"),
+                    done(),
+                ]),
+                Script::ok(vec![text("recovered"), done()]),
+            ])
+            .with_model(model)
+            .with_tools(vec![
+                ProbeTool::new("probe").tool(),
+                edit.tool(),
+                write.tool(),
+                patch.tool(),
+            ]),
+        );
+        let turn = h.run("edit a file").await.unwrap();
+        assert_eq!(turn.reason, TurnStopReason::Completed);
+        assert_eq!(h.requests().len(), 2);
+        for step in h.requests() {
+            assert_eq!(tool_names(&step), advertised);
+        }
+        let results = collect_tool_results(&h.messages(h.session_id));
+        let rejected = find_tool_result(&results, withheld);
+        assert!(rejected.is_error && rejected.output.contains("unavailable for this model"));
+        assert!(patch.calls().is_empty() && write.calls().is_empty() && edit.calls().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn model_editing_filters_do_not_remove_agent_allowlists_or_override_read_only_modes() {
+    use opencode_core::EditTools::{EditWrite, Patch};
+    for (editing, mode, available, expected) in [
+        (
+            Some(Patch),
+            AgentMode::Build,
+            vec!["edit", "write"],
+            vec!["edit", "write"],
+        ),
+        (
+            Some(EditWrite),
+            AgentMode::Build,
+            vec!["apply_patch"],
+            vec!["apply_patch"],
+        ),
+        (
+            None,
+            AgentMode::Build,
+            vec!["edit", "apply_patch", "write"],
+            vec!["edit", "apply_patch", "write"],
+        ),
+        (
+            Some(Patch),
+            AgentMode::Plan,
+            vec!["edit", "write", "apply_patch"],
+            vec![],
+        ),
+        (
+            Some(EditWrite),
+            AgentMode::Explore,
+            vec!["apply_patch", "edit", "write"],
+            vec![],
+        ),
+    ] {
+        let mut model = general_model();
+        model.edit_tools = editing;
+        let tools = available
+            .into_iter()
+            .map(|name| WriteTool::new(name).tool())
+            .collect();
+        let mut h = harness(
+            Options::new(vec![Script::ok(vec![text("ready"), done()])])
+                .with_model(model)
+                .with_mode(mode)
+                .with_tools(tools),
+        );
+        h.run("list tools").await.unwrap();
+        assert_eq!(tool_names(&h.requests()[0]), expected);
+    }
 }

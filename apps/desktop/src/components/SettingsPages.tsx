@@ -54,6 +54,8 @@ import {
   type UiPreferences,
   type ZoomPercent,
 } from '../lib/preferences';
+import { composerKeyHints } from '../lib/composerKeys';
+import { effectiveKeymap, isComposerAction } from '../lib/keymap';
 import {
   SOUND_CHOICE_OPTIONS,
   SOUND_EVENT_ROWS,
@@ -621,6 +623,11 @@ export function PreferencesPanel({
   localArtifacts,
   artifactsPending,
   artifactsError,
+  openaiDecisions,
+  decisionsBlocked,
+  decisionsPending,
+  decisionsError,
+  onSetOpenaiDecisions,
   onSetLocalArtifacts,
   websearchProvider = 'auto',
   websearchProviderReady = true,
@@ -655,6 +662,11 @@ export function PreferencesPanel({
   localArtifacts?: boolean;
   artifactsPending?: boolean;
   artifactsError?: string | null;
+  openaiDecisions?: boolean;
+  decisionsBlocked?: boolean;
+  decisionsPending?: boolean;
+  decisionsError?: string | null;
+  onSetOpenaiDecisions?: (enabled: boolean) => void;
   onSetLocalArtifacts?: (enabled: boolean) => void;
   /** T116: saved/optimistic default web-search provider preference. */
   websearchProvider?: WebsearchProviderId;
@@ -676,6 +688,11 @@ export function PreferencesPanel({
   // elsewhere); resolved per render so platform-specific tests can mock the UA.
   const isMac =
     typeof navigator !== 'undefined' && /Mac/i.test(navigator.userAgent || '');
+  const overrides = preferences.keymapOverrides ?? {};
+  const followupNote = Object.keys(overrides).some(isComposerAction)
+    ? composerKeyHints(effectiveKeymap(overrides, isMac), preferences.followUpBehavior !== 'queue').busy ||
+      'Follow-up shortcuts are unbound. Use the composer controls.'
+    : FOLLOW_UP_BEHAVIOR_NOTE;
   return (
     <section aria-labelledby="settings-preferences-title">
       <div className="settings-page-head">
@@ -733,7 +750,7 @@ export function PreferencesPanel({
       </div>
 
       <div className="card settings-pref-card" role="group" aria-label="Composer and permission preferences">
-        <Row title="Follow-up behavior" description={FOLLOW_UP_BEHAVIOR_NOTE}>
+        <Row title="Follow-up behavior" description={followupNote}>
           <SegmentedControl
             label="Follow-up behavior"
             value={preferences.followUpBehavior}
@@ -779,6 +796,24 @@ export function PreferencesPanel({
             onChange={(enabled) => onSetFormatOnEdit?.(enabled)}
           />
         </Row>
+        <Row
+          title="OpenAI classifications"
+          description={
+            'Let direct OpenAI chats send text or JSON to GPT-6 Luna for separately billed classifications. ' +
+            'Accept all can approve these requests automatically.' +
+            (openaiDecisions && decisionsBlocked ? ' This project has disabled classifications.' : '')
+          }
+        >
+          <ToggleSwitch
+            checked={openaiDecisions === true}
+            label="OpenAI classifications"
+            disabled={locked || board.busy || decisionsPending || openaiDecisions === undefined || !onSetOpenaiDecisions}
+            onChange={(enabled) => onSetOpenaiDecisions?.(enabled)}
+          />
+        </Row>
+        {decisionsError && (
+          <div className="error-banner settings-error-row" role="alert"><span>{decisionsError}</span></div>
+        )}
         <Row
           title="Local artifacts"
           description="Let the agent in Build mode read and create versioned text files stored with each chat on this device. Turning this off keeps your existing artifacts available to you."

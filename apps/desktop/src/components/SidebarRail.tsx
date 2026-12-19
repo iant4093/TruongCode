@@ -2,6 +2,7 @@
 // brand/top-left navigation visible and lets the workbench reclaim the width.
 import { Home, Menu, Plus, Search, Settings as SettingsIcon } from 'lucide-react';
 import { BRAND_NAME, brandHomeLabel } from '../lib/brand';
+import { closedSearchTrigger, type ShowClosedSearch } from '../lib/closedTabs';
 import { isTauri } from '../lib/tauri';
 import type { AppView, ShortcutAria, ShortcutHints } from '../lib/view';
 import type { ShellPhase } from './Sidebar';
@@ -17,6 +18,7 @@ export function SidebarRail({
   onOpenHome,
   onOpenSearch,
   onNewSession,
+  onSearchClosedTabs,
   onOpenSettings,
   onShowSidebar,
 }: {
@@ -30,6 +32,7 @@ export function SidebarRail({
   onOpenHome: () => void;
   onOpenSearch: () => void;
   onNewSession: () => void;
+  onSearchClosedTabs?: ShowClosedSearch;
   onOpenSettings: () => void;
   onShowSidebar: () => void;
 }) {
@@ -83,6 +86,7 @@ export function SidebarRail({
           title={hints && hints.newSession ? `New tab (${hints.newSession})` : 'New tab'}
           disabled={disabled}
           onClick={onNewSession}
+          {...closedSearchTrigger(onSearchClosedTabs)}
         >
           <Plus size={17} strokeWidth={1.8} aria-hidden="true" />
         </button>

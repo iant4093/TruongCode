@@ -12344,6 +12344,8 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
     let object = overview.as_object().expect("overview object");
     assert_eq!(object.len(), 20, "exact overview keys: {object:?}");
     assert_eq!(overview["local_artifacts"], false);
+    assert_eq!(overview["openai_decisions"], false);
+    assert_eq!(overview["decisions_blocked"], false);
     assert_eq!(overview["format_on_edit"], false);
     assert_eq!(overview["formatter_count"], 0);
     assert_eq!(overview["websearch_provider"], "auto");
@@ -35782,4 +35784,40 @@ async fn guarded_media_rejection_releases_draft_and_subtask_slots_before_submiss
     assert_eq!(repo.list_sessions().unwrap().len(), 1);
     runtime.shutdown().await;
     provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn classification_preference_is_global_and_respects_the_project_veto_without_sending() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let existing = std::fs::read_to_string(&fixture.paths.project_config).unwrap();
+    fixture.write_workspace_file(
+        "opencode.toml",
+        &format!("openai_decisions = false\n{existing}"),
+    );
+    let before = std::fs::read(&fixture.paths.project_config).unwrap();
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    app.manage(Arc::clone(&runtime));
+    let view = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let id = runtime.new_session().await.unwrap().session.id;
+    for enabled in [true, true, false] {
+        let overview =
+            invoke_ipc(&view, "set_openai_decisions", json!({"enabled":enabled})).unwrap();
+        assert_eq!(overview["openai_decisions"], enabled);
+        assert_eq!(overview["decisions_blocked"], enabled);
+        assert_eq!(runtime.bootstrap().await.unwrap().session.unwrap().id, id);
+        let config = std::fs::read_to_string(&fixture.paths.global_config).unwrap();
+        assert!(config.contains(&format!("openai_decisions = {enabled}")));
+        assert_eq!(
+            std::fs::read(&fixture.paths.project_config).unwrap(),
+            before
+        );
+    }
+    assert_eq!(provider.request_count(), 0);
+    runtime.shutdown().await;
 }

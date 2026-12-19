@@ -8,6 +8,7 @@
 // SessionTabsStrip inside the workbench instead. Both strips share the same
 // auto-managed tab model (LRU eviction, protected pinned/running/active tabs).
 import { useEffect, useRef, useState } from 'react';
+import { closedSearchTrigger, type ShowClosedSearch } from '../lib/closedTabs';
 import {
   ChevronDown,
   Copy,
@@ -44,6 +45,7 @@ export function TopTabsBar({
   onSearch,
   onSettings,
   onNewTab,
+  onSearchClosedTabs,
   onSelectTab,
   onCloseTab,
   onDuplicateTab,
@@ -66,6 +68,7 @@ export function TopTabsBar({
   onSearch: () => void;
   onSettings: () => void;
   onNewTab: () => void;
+  onSearchClosedTabs?: ShowClosedSearch;
   onSelectTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => void;
   onDuplicateTab: () => void;
@@ -238,6 +241,7 @@ export function TopTabsBar({
             title={shortcutTitle('New tab', hints?.newSession ?? '')}
             disabled={disabled}
             onClick={onNewTab}
+            {...closedSearchTrigger(onSearchClosedTabs)}
           >
             <Plus size={15} aria-hidden="true" />
           </button>
@@ -271,6 +275,12 @@ export function TopTabsBar({
               >
                 <RotateCcw size={13} aria-hidden="true" /> Reopen closed tab
               </button>
+              {onSearchClosedTabs && (
+                <button type="button" role="menuitem" className="top-tabs-menu-item"
+                  onClick={() => run(() => onSearchClosedTabs(menuWrapRef.current?.querySelector('button') ?? undefined))}>
+                  <Search size={13} aria-hidden="true" /> Search recently closed…
+                </button>
+              )}
               <button
                 type="button"
                 role="menuitem"

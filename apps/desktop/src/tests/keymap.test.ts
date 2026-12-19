@@ -26,6 +26,7 @@ import {
   formatChord,
   formatChords,
   matchesFixedFindNext,
+  matchesClosedSearch,
   matchesFixedFindPrevious,
   matchesFixedReloadSwallow,
   matchesFixedStopTurn,
@@ -43,8 +44,10 @@ import {
   type KeymapActionId,
   type KeymapOverrides,
 } from '../lib/keymap';
+import { composerKey } from '../lib/composerKeys';
 
 const ACTION_IDS = KEYMAP_ACTIONS.map((action) => action.id);
+const optional = (id: KeymapActionId) => id === 'composerQueueFirst' || id === 'composerInPlace';
 
 const CODE_BY_KEY: Readonly<Record<string, string>> = {
   '`': 'Backquote',
@@ -117,6 +120,12 @@ function eventFor(chord: string, isMac: boolean): KeyEventLike {
 }
 
 const MAC_KEYS: Record<KeymapActionId, string[]> = {
+  composerQueueFirst: [],
+  composerInPlace: [],
+  composerSend: ['Enter'],
+  composerNewline: ['⇧Enter'],
+  composerSendMod: ['⌘Enter', '⇧⌘Enter', '⌃Enter', '⌃⇧Enter'],
+  composerQueue: ['⌥Enter', '⌥⇧Enter'],
   commandPalette: ['⌘K', '⇧⌘P'],
   searchSessions: ['⇧⌘F'],
   findInSession: ['⌘F'],
@@ -170,6 +179,12 @@ const MAC_KEYS: Record<KeymapActionId, string[]> = {
 };
 
 const OTHER_KEYS: Record<KeymapActionId, string[]> = {
+  composerQueueFirst: [],
+  composerInPlace: [],
+  composerSend: ['Enter'],
+  composerNewline: ['Shift+Enter'],
+  composerSendMod: ['Ctrl+Enter', 'Ctrl+Shift+Enter'],
+  composerQueue: ['Alt+Enter', 'Alt+Shift+Enter'],
   commandPalette: ['Ctrl+K', 'Ctrl+Shift+P'],
   searchSessions: ['Ctrl+Shift+F'],
   findInSession: ['Ctrl+F'],
@@ -223,10 +238,10 @@ const OTHER_KEYS: Record<KeymapActionId, string[]> = {
 };
 
 describe('action registry', () => {
-  it('covers the real everyday actions, in groups, with unique ids and OpenCode-truth ≤2 canonical defaults', () => {
+  it('covers the real everyday actions, in groups, with unique ids and canonical defaults', () => {
     expect(new Set(ACTION_IDS).size).toBe(ACTION_IDS.length);
-    // T50: the editable ceiling is four chords per action; the shipped
-    // defaults still use at most two chords (T54 keeps the ceiling).
+    // T50: four allowed. The macOS composer preserves Control and Command
+    // with and without Shift. All other shipped defaults have at most two.
     expect(MAX_CHORDS_PER_ACTION).toBe(4);
     // at least the core everyday set from the task card is editable
     for (const id of [
@@ -281,7 +296,7 @@ describe('action registry', () => {
     // T271: Add selection to chat from a source file.
     // T278: Back, Forward, MCP servers and Providers.
     // T285: nine independently rebindable model presets.
-    expect(ACTION_IDS).toHaveLength(50);
+    expect(ACTION_IDS).toHaveLength(56);
     expect(KEYMAP_GROUPS.map((group) => group.title)).toEqual([
       'General',
       'Tabs',
@@ -297,11 +312,15 @@ describe('action registry', () => {
       expect(action.description.trim().length, action.id).toBeGreaterThan(0);
       for (const isMac of [true, false]) {
         const defaults = action.defaults[isMac ? 'mac' : 'other'];
-        expect(defaults.length, `${action.id}/${isMac}`).toBeGreaterThanOrEqual(1);
-        expect(defaults.length, `${action.id}/${isMac}`).toBeLessThanOrEqual(2);
+        if (optional(action.id)) expect(defaults).toEqual([]);
+        else expect(defaults.length, `${action.id}/${isMac}`).toBeGreaterThanOrEqual(1);
+        if (isMac && action.id === 'composerSendMod') expect(defaults).toEqual([
+          'Mod+Enter', 'Mod+Shift+Enter', 'Ctrl+Enter', 'Ctrl+Shift+Enter',
+        ]);
+        else expect(defaults.length, `${action.id}/${isMac}`).toBeLessThanOrEqual(2);
         expect(defaults.length, `${action.id}/${isMac}`).toBeLessThanOrEqual(MAX_CHORDS_PER_ACTION);
         for (const raw of defaults) {
-          expect(validateChordForBinding(raw, isMac), `${action.id} ${raw}`).toBeNull();
+          expect(validateChordForBinding(raw, isMac, action.id), `${action.id} ${raw}`).toBeNull();
           expect(canonicalChord(raw, isMac), `${action.id} ${raw}`).not.toBeNull();
         }
       }
@@ -314,7 +333,8 @@ describe('action registry', () => {
       const seen = new Map<string, KeymapActionId>();
       for (const action of KEYMAP_ACTIONS) {
         const chords = map.bindings[action.id];
-        expect(chords.length, action.id).toBeGreaterThanOrEqual(1);
+        if (optional(action.id)) expect(chords).toEqual([]);
+        else expect(chords.length, action.id).toBeGreaterThanOrEqual(1);
         for (const chord of chords) {
           expect(seen.has(chord), `${chord} duplicated by ${seen.get(chord)} and ${action.id}`).toBe(
             false,
@@ -1266,6 +1286,13 @@ describe('fixed shortcut helpers (hardcoded in App, never editable)', () => {
     expect(fixedZoomStep(eventFor('Ctrl+=', true), true)).toBeNull();
   });
 
+  it('only opens closed-tab search for Control+H outside macOS', () => {
+    expect(matchesClosedSearch(eventFor('Ctrl+H', false), false)).toBe(true);
+    expect(matchesClosedSearch(eventFor('Ctrl+Shift+H', false), false)).toBe(false);
+    expect(matchesClosedSearch(eventFor('Ctrl+H', true), true)).toBe(false);
+    expect(matchesClosedSearch(eventFor('Mod+H', true), true)).toBe(false);
+  });
+
   it('matches the fixed find next/previous chords, including the legacy macOS Ctrl+G', () => {
     expect(matchesFixedFindNext(eventFor('Mod+G', true), true)).toBe(true);
     expect(matchesFixedFindNext(eventFor('Ctrl+G', true), true)).toBe(true);
@@ -1302,6 +1329,7 @@ describe('fixed shortcut helpers (hardcoded in App, never editable)', () => {
       const swallow = defaultSwallowChords(isMac);
       for (const action of KEYMAP_ACTIONS) {
         if (
+          action.group === 'composer' ||
           action.id.startsWith('modelPreset') ||
           action.id === 'addFileSelection' ||
           action.id === 'jumpMessage' ||
@@ -1408,13 +1436,14 @@ describe('Settings → Shortcuts model', () => {
       'Models',
       'Terminal',
     ]);
-    expect(shortcutRowCounts(mac)).toEqual({ editable: 50, fixed: 14 });
+    expect(shortcutRowCounts(mac)).toEqual({ editable: 56, fixed: 10 });
     for (const group of mac) {
       for (const row of group.rows) {
         if (row.kind === 'action') {
           expect(row.keys, row.action.id).toEqual(MAC_KEYS[row.action.id]);
           expect(row.changed, row.action.id).toBe(false);
-          expect(row.bindings.length, row.action.id).toBeGreaterThan(0);
+          if (optional(row.action.id)) expect(row.bindings).toEqual([]);
+          else expect(row.bindings.length, row.action.id).toBeGreaterThan(0);
         } else {
           expect(row.keys.length, row.id).toBeGreaterThan(0);
           expect(row.description.trim().length, row.id).toBeGreaterThan(0);
@@ -1422,7 +1451,9 @@ describe('Settings → Shortcuts model', () => {
       }
     }
     const other = shortcutGroups(false);
-    expect(shortcutRowCounts(other)).toEqual({ editable: 50, fixed: 14 });
+    expect(shortcutRowCounts(other)).toEqual({ editable: 56, fixed: 11 });
+    expect(other.flatMap((group) => group.rows).find((row) =>
+      row.kind === 'fixed' && row.id === 'searchClosedTabs')?.keys).toEqual(['Ctrl+H']);
     for (const group of other) {
       for (const row of group.rows) {
         if (row.kind === 'action') expect(row.keys, row.action.id).toEqual(OTHER_KEYS[row.action.id]);
@@ -1434,9 +1465,12 @@ describe('Settings → Shortcuts model', () => {
       .flatMap((row) => (row.kind === 'action' ? [row.action.id] : []));
     expect(editableIds).toEqual(ACTION_IDS);
     expect(new Set(editableIds).size).toBe(ACTION_IDS.length);
-    // The composer group has fixed rows only (no fake editable composer rows).
     const composer = mac.find((group) => group.id === 'composer');
-    expect(composer?.rows.every((row) => row.kind === 'fixed')).toBe(true);
+    expect(composer?.rows.map((row) => row.kind === 'fixed' ? 'fixed:' + row.id : row.action.id)).toEqual([
+      'composerSend', 'composerNewline', 'composerSendMod', 'composerQueue',
+      'composerQueueFirst', 'composerInPlace',
+      'fixed:composerSlash', 'fixed:composerMention', 'fixed:composerEscape',
+    ]);
     expect(composer?.note).toMatch(/fixed/i);
   });
 
@@ -1456,10 +1490,11 @@ describe('Settings → Shortcuts model', () => {
     expect(mac.get('stopTurn')?.keys).toEqual(['Esc', 'Ctrl+G']);
     expect(mac.get('stopTurn')?.description).toMatch(/stops a running turn/i);
     expect(mac.get('tabDigits')?.keys).toEqual(['⌘1…⌘9']);
-    expect(mac.get('composerSend')?.keys).toEqual(['Enter']);
-    expect(mac.get('composerNewline')?.keys).toEqual(['Shift+Enter']);
-    expect(mac.get('composerSendMod')?.keys).toEqual(['⌘Enter']);
-    expect(mac.get('composerQueue')?.keys).toEqual(['⌥Enter']);
+    expect(mac.get('composerSlash')?.keys).toEqual(['/']);
+    expect(mac.get('composerMention')?.keys).toEqual(['@']);
+    expect(mac.get('composerEscape')?.keys).toEqual(['Esc']);
+    expect(mac.has('composerSend')).toBe(false);
+    expect(mac.has('composerQueue')).toBe(false);
     expect(mac.get('modelSlash')?.keys).toEqual(['/model']);
     expect(mac.get('terminalCopy')?.keys).toEqual(['⌘C']);
     expect(mac.get('terminalPaste')?.keys).toEqual(['⌘V']);
@@ -1468,8 +1503,8 @@ describe('Settings → Shortcuts model', () => {
     expect(other.get('zoom')?.keys).toEqual(['Ctrl+=', 'Ctrl+-', 'Ctrl+0']);
     expect(other.get('stopTurn')?.keys).toEqual(['Esc', 'Ctrl+G']);
     expect(other.get('tabDigits')?.keys).toEqual(['Ctrl+1…9']);
-    expect(other.get('composerSendMod')?.keys).toEqual(['Ctrl+Enter']);
-    expect(other.get('composerQueue')?.keys).toEqual(['Alt+Enter']);
+    expect(other.has('composerSendMod')).toBe(false);
+    expect(other.has('composerNewline')).toBe(false);
     expect(other.get('terminalCopy')?.keys).toEqual(['Ctrl+Shift+C']);
     expect(other.get('terminalPaste')?.keys).toEqual(['Ctrl+Shift+V']);
     const all = shortcutGroups(false).flatMap((group) => group.rows);
@@ -1550,6 +1585,12 @@ describe('T54 — OpenCode keymap truth (palette ⌘K, model ⌘\', browser ⌃�
       const map = effectiveKeymap({}, isMac);
       for (const action of KEYMAP_ACTIONS) {
         for (const chord of defaultBindings(action.id, isMac)) {
+          const event = eventFor(chord, isMac);
+          if (action.group === 'composer') {
+            expect(composerKey(event, map), chord).toBe(action.id);
+            expect(resolveKeymapAction(event, map), chord).toBeNull();
+            continue;
+          }
           expect(
             resolveKeymapAction(eventFor(chord, isMac), map, isMac),
             `${isMac ? 'mac' : 'other'} ${action.id} ${chord}`,

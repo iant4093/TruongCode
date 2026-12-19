@@ -401,6 +401,11 @@ pub struct SettingsOverview {
     pub format_on_edit: bool,
     /// Whether the model can save versioned files in a local chat.
     pub local_artifacts: bool,
+    /// Global user preference, independent of this workspace's veto.
+    #[serde(default)]
+    pub openai_decisions: bool,
+    #[serde(default)]
+    pub decisions_blocked: bool,
     #[serde(default)]
     pub formatter_count: usize,
     /// Global subagent (Explore) model setting (T41): the model used by
@@ -1401,6 +1406,7 @@ mod tests {
             reasoning_efforts: None,
             retired_replacement: None,
             input_media: None,
+            edit_tools: None,
             supports_caching: true,
             input_cost_per_mtok: 0.5,
             output_cost_per_mtok: 1.0,
@@ -1464,6 +1470,7 @@ mod tests {
             reasoning_efforts: None,
             retired_replacement: None,
             input_media: None,
+            edit_tools: None,
             supports_caching: true,
             input_cost_per_mtok: 3.0,
             output_cost_per_mtok: 15.0,

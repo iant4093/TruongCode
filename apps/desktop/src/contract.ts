@@ -1610,6 +1610,9 @@ export interface SettingsOverview {
   format_on_edit?: boolean;
   /** Whether the user opted in to creating local chat artifacts. */
   local_artifacts?: boolean;
+  /** User opt-in and project veto, respectively. Absent on older hosts. */
+  openai_decisions?: boolean;
+  decisions_blocked?: boolean;
   formatter_count?: number;
   /**
    * Subagent (Explore) model id (T41), read from the global
@@ -2130,6 +2133,10 @@ export interface ArtifactInfo {
 export interface ArtifactContent {
   info: ArtifactInfo;
   files: Record<string, string>;
+}
+
+export function setOpenaiDecisions(enabled: boolean): Promise<SettingsOverview> {
+  return invoke<SettingsOverview>('set_openai_decisions', { enabled });
 }
 
 export function setLocalArtifacts(enabled: boolean): Promise<SettingsOverview> {

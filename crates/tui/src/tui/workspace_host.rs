@@ -61,7 +61,7 @@ impl Workspaces {
     }
 }
 
-fn directory_id(path: &Path) -> Result<DirectoryId> {
+pub(in crate::tui) fn directory_id(path: &Path) -> Result<DirectoryId> {
     if !path.is_absolute()
         || path
             .to_str()

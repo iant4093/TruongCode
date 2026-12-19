@@ -349,7 +349,13 @@ export function tabMenuSections(options: TabMenuOptions): MenuSectionSpec[] {
         id: 'tab-reopen',
         label: 'Reopen closed tab',
         description: 'Restore the most recently closed tab',
-        enabled: options.canReopen,
+        enabled: canOpen && options.canReopen,
+      },
+      {
+        id: 'tab-closed-search',
+        label: 'Search recently closed…',
+        description: 'Find a closed tab or a recent chat',
+        enabled: canOpen,
       },
     ]),
     section('session', [

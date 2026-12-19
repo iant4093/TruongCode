@@ -81,6 +81,8 @@ import {
 } from '../contract';
 import type { AttachmentRead } from '../lib/sendRecovery';
 import type { MediaReview } from '../lib/inputMedia';
+import { composerKey, composerKeyHints, defaultComposerKeys, type DirectSubmit, type QueueIntent } from '../lib/composerKeys';
+import type { EffectiveKeymap } from '../lib/keymap';
 import {
   ATTACHMENT_ERRORS,
   IMAGE_ACCEPT,
@@ -229,6 +231,7 @@ function ComposerImpl({
   onMenuOpen,
   onAttachError,
   ariaShortcuts,
+  keymap = defaultComposerKeys,
   onShell,
   onSend,
   onQueue,
@@ -357,15 +360,16 @@ function ComposerImpl({
   onAttachError: (message: string) => void;
   /** T50: effective `aria-keyshortcuts` per editable action (unbound omitted). */
   ariaShortcuts?: ShortcutAria;
+  keymap?: EffectiveKeymap;
   onShell?: () => boolean;
-  onSend: (source?: 'queue-fallback') => void;
+  onSend: (source?: DirectSubmit) => void;
   /** Queue the current draft as a follow-up (busy Enter / Alt+Enter / Queue). */
-  onQueue: () => void;
+  onQueue: (intent?: QueueIntent) => void;
   /**
    * T55: steer the running turn with the current draft (busy Enter under the
    * default Steer preference, or Alt+Enter under the Queue preference).
    */
-  onSteer: () => void;
+  onSteer: (intent?: 'in-place') => void;
   /** Present only while the displayed turn owns a transferable shell. */
   onBackgroundShells?: () => void;
   /**
@@ -469,6 +473,7 @@ function ComposerImpl({
   const quoteWaitingForPrompt = hasQuotes && value.trim().length === 0;
   // T55: the busy Enter behavior follows the Follow-up behavior preference.
   const steerBehavior = followUpBehavior !== 'queue';
+  const keys = useMemo(() => composerKeyHints(keymap, steerBehavior), [keymap, steerBehavior]);
   const placeholder =
     locked && lockedPlaceholder !== undefined
       ? lockedPlaceholder
@@ -1270,6 +1275,14 @@ function ComposerImpl({
   }
 
   function handleKeydown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229 || locked) return;
+    const binding = composerKey(event.nativeEvent, keymap);
+    if (binding && (agentOpen || accessOpen || plusOpen || modelPickerOpen || projectMenuOpen ||
+        worktreeMenuOpen || event.currentTarget.closest('[inert]') ||
+        event.currentTarget.ownerDocument.querySelector('[aria-modal="true"]'))) {
+      event.preventDefault();
+      return;
+    }
     // Only a typed ! in an empty prompt is a shortcut. Pasted text, drafts,
     // recalled prompts, attachments and quotes always stay in chat mode.
     if (event.key === '!' && !event.repeat && !event.nativeEvent.isComposing && event.keyCode !== 229 &&
@@ -1305,19 +1318,20 @@ function ComposerImpl({
       }
       if (event.key === 'Tab' && !event.shiftKey) {
         event.preventDefault();
-        selectItem(active);
+        if (!event.repeat) selectItem(active);
         return;
       }
       // Directory suggestions complete on Tab or click. Enter always uses
       // the exact typed path, including folders missing from the index.
-      if (event.key === 'Enter' && !completingDirectory) {
-        if (event.nativeEvent.isComposing || event.keyCode === 229) return;
-        // Shift+Enter keeps its newline meaning while the menu is open; every
-        // other Enter selects the highlighted row instead of sending the
-        // slash/mention text as a prompt.
-        if (event.shiftKey) return;
+      if (event.key === 'Enter' && !completingDirectory && !event.shiftKey) {
+        // Menu navigation owns Enter even after the submit key changes.
         event.preventDefault();
-        selectItem(active);
+        if (!event.repeat) selectItem(active);
+        return;
+      }
+      if (!completingDirectory && binding && binding !== 'composerNewline') {
+        // A remapped send key must not send the partially typed menu query.
+        event.preventDefault();
         return;
       }
     }
@@ -1358,33 +1372,35 @@ function ComposerImpl({
       }
     }
 
-    if (event.key !== 'Enter') return;
-    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
-    // T23 + T55 submit semantics (pure + tested in lib/followups):
-    //  * Shift+Enter keeps its newline meaning (even while busy).
-    //  * While busy, Enter / Cmd/Ctrl+Enter follow the Follow-up behavior
-    //    preference: Steer (default) injects the draft into the running turn at
-    //    the next step boundary; Queue parks it as a follow-up. Alt+Enter always
-    //    does the other one, so both chords work under either preference.
-    //  * Alt+Enter while idle queues first (App drains immediately); plain Enter
-    //    / Cmd/Ctrl+Enter while idle still sends directly.
-    const action = resolveComposerSubmitAction({
-      key: event.key,
-      shiftKey: event.shiftKey,
-      altKey: event.altKey,
-      metaOrCtrl: event.metaKey || event.ctrlKey,
+    if (!binding) return;
+    if (binding === 'composerNewline') {
+      // Keep native textarea editing and undo for plain / Shift+Enter.
+      if (event.key === 'Enter' && !event.ctrlKey && !event.metaKey && !event.altKey) return;
+      event.preventDefault();
+      const { start, end, base } = caretSpan();
+      applyInsert(start, end, '\n', base);
+      return;
+    }
+    event.preventDefault();
+    if (binding === 'unboundEnter' || event.repeat || !hasText) return;
+    const queueFirst = binding === 'composerQueueFirst';
+    const inPlace = binding === 'composerInPlace';
+    if ((queueFirst || inPlace) && cancelling) return;
+    // Follow-up preference, queue fallback and Fast confirmation depend on
+    // the chosen action. Physical modifiers no longer decide how to send.
+    const action = queueFirst && busy ? 'queue' : resolveComposerSubmitAction({
+      key: 'Enter',
+      shiftKey: false,
+      altKey: binding === 'composerQueue',
+      metaOrCtrl: binding === 'composerSendMod',
       busy,
       locked,
       hasText,
       followUpBehavior,
     });
     if (action === 'newline' || action === 'ignore') return;
-    if (attachmentBusy || reader.current || media?.blocked) {
-      event.preventDefault();
-      return;
-    }
+    if (attachmentBusy || reader.current || media?.blocked) return;
     if (action === 'steer') {
-      event.preventDefault();
       // T55: steering is text-only in v1. Staged attachments are never silently
       // dropped: block the steer with a short toast; the attachments and the
       // draft stay in the composer until the turn finishes (Enter then sends
@@ -1393,11 +1409,11 @@ function ComposerImpl({
         onAttachError(queueErrors.steer);
         return;
       }
-      onSteer();
+      if (inPlace) onSteer('in-place');
+      else onSteer();
       return;
     }
     if (action === 'queue') {
-      event.preventDefault();
       // T23's queue is text-only. With attachments staged we never silently drop
       // them into a text queue: while a turn is running, Enter/Alt+Enter/Queue
       // are blocked with a short toast; Alt+Enter while idle sends directly
@@ -1415,14 +1431,18 @@ function ComposerImpl({
         }
         return;
       }
-      onQueue();
+      if (queueFirst) onQueue('first');
+      else if (inPlace) onQueue('in-place');
+      else onQueue();
       return;
     }
     // Direct send while idle stays guarded by the existing canSend checks
     // (syncing, pending permission, empty draft).
     if (busy || locked || !canSend) return;
-    event.preventDefault();
-    onSend();
+    // Queue First when idle is an ordinary, standard-speed direct send.
+    if (queueFirst) onSend('queue-fallback');
+    else if (inPlace) onSend('in-place');
+    else onSend();
   }
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
@@ -1840,14 +1860,8 @@ function ComposerImpl({
           aria-activedescendant={
             popupOpen && items.length > 0 ? `${listId}-option-${active}` : undefined
           }
-          aria-keyshortcuts="Enter Meta+Enter Control+Enter Alt+Enter"
-          title={
-            busy
-              ? steerBehavior
-                ? 'Enter steers · Alt+Enter queues · Shift+Enter newline'
-                : 'Enter queues · Alt+Enter steers · Shift+Enter newline'
-              : 'Enter sends · Shift+Enter newline'
-          }
+          aria-keyshortcuts={keys.aria}
+          title={busy ? keys.promptBusy : keys.promptIdle}
           spellCheck={spellcheck}
           value={value}
           onChange={(event) => {
@@ -2128,13 +2142,14 @@ function ComposerImpl({
                   <button
                     type="button"
                     className="button composer-queue composer-steer"
-                    onClick={onSteer}
+                    onClick={() => onSteer()}
                     disabled={locked || !hasText || !!attachmentBusy || !!plusBusy}
                     aria-label="Steer the running turn"
+                    aria-keyshortcuts={keys.sendAria}
                     title={
                       attachments.length > 0
                         ? queueErrors.steer
-                        : 'Steer the running turn · Enter · Alt+Enter queues'
+                        : keys.busyTitle
                     }
                   >
                     <CornerDownRight size={14} strokeWidth={1.8} aria-hidden="true" />
@@ -2144,15 +2159,16 @@ function ComposerImpl({
                   <button
                     type="button"
                     className="button composer-queue"
-                    onClick={onQueue}
+                    onClick={() => onQueue()}
                     disabled={locked || !hasText || queueFull || !!attachmentBusy || !!plusBusy}
                     aria-label={queueFull ? 'Queue full' : 'Queue follow-up'}
+                    aria-keyshortcuts={keys.sendAria}
                     title={
                       queueFull
                         ? `Queue is full (${MAX_QUEUE_ITEMS})`
                         : attachments.length > 0
                           ? queueErrors.busy
-                          : 'Queue follow-up · Enter · Alt+Enter steers'
+                          : keys.busyTitle
                     }
                   >
                     <ListPlus size={14} strokeWidth={1.8} aria-hidden="true" />
@@ -2180,7 +2196,16 @@ function ComposerImpl({
                 className="button button-primary composer-send"
                 disabled={!canSend || locked || attachmentBusy !== null || !!media?.blocked}
                 aria-label="Send prompt"
-                title={media?.blocked ?? 'Send · Enter'}
+                title={media?.blocked ?? (keys.send + ' · Shift-click to send in place')}
+                aria-description="Shift-click to keep your place in the chat"
+                aria-keyshortcuts={keys.sendAria}
+                onClick={(event) => {
+                  if (!event.shiftKey) return;
+                  event.preventDefault();
+                  if (event.button === 0 && !event.currentTarget.closest('[inert]') &&
+                      hasText && !busy && !locked && !cancelling && canSend &&
+                      !attachmentBusy && !reader.current && !media?.blocked) onSend('in-place');
+                }}
               >
                 <ArrowUp size={16} strokeWidth={2.2} aria-hidden="true" />
               </button>
@@ -2238,9 +2263,9 @@ function ComposerImpl({
               </span>
             </div>
           )}
-          {busy && !locked && (
+          {busy && !locked && keys.busy && (
             <span className="composer-hint">
-              {steerBehavior ? 'Enter steers · Alt+Enter queues' : 'Enter queues · Alt+Enter steers'}
+              {keys.busy}
             </span>
           )}
           {(busy || locked) && (

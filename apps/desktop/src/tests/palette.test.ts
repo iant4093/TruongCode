@@ -110,6 +110,7 @@ describe('paletteCommands', () => {
       'next-tab',
       'close-tab',
       'reopen-tab',
+      'search-closed-tabs',
       'zoom-in',
       'zoom-out',
       'zoom-reset',
@@ -125,7 +126,7 @@ describe('paletteCommands', () => {
       'manage-secrets',
       'toggle-auto-accept',
     ]);
-    expect(commands).toHaveLength(68);
+    expect(commands).toHaveLength(69);
     const byId = Object.fromEntries(commands.map((c) => [c.id, c]));
     expect(byId['new-session']?.label).toBe('New session');
     expect(byId['new-session']?.shortcut).toBe('⌘T');
@@ -177,7 +178,9 @@ describe('paletteCommands', () => {
       expect(command.keywords.length).toBeGreaterThan(0);
     }
     // Non-mac hints use Ctrl/Alt chords instead of glyphs.
-    const win = paletteCommands(commandInput({ hints: shortcutHints(false) }));
+    const win = paletteCommands(commandInput({ hints: shortcutHints(false), closedSearchShortcut: 'Ctrl+H' }));
+    expect(byId['search-closed-tabs']?.shortcut).toBeUndefined();
+    expect(win.find((c) => c.id === 'search-closed-tabs')?.shortcut).toBe('Ctrl+H');
     expect(win.find((c) => c.id === 'new-session')?.shortcut).toBe('Ctrl+T');
     expect(win.find((c) => c.id === 'previous-session')?.shortcut).toBe('Alt+↑');
     expect(win.find((c) => c.id === 'rename-session')?.shortcut).toBe('Ctrl+R');
@@ -553,13 +556,13 @@ describe('paletteResults + keyboard navigation', () => {
 
   it('orders matching commands first, then sessions, and keys entries stably', () => {
     const all = paletteResults(commands, sessions, '');
-    expect(all.commands).toHaveLength(68);
+    expect(all.commands).toHaveLength(69);
     expect(all.sessions).toHaveLength(2);
-    expect(all.entries).toHaveLength(70);
+    expect(all.entries).toHaveLength(71);
     expect(all.entries[0]?.kind).toBe('command');
-    expect(all.entries[68]?.kind).toBe('session');
+    expect(all.entries[69]?.kind).toBe('session');
     expect(paletteEntryKey(all.entries[0] as PaletteEntry)).toBe('command:new-session');
-    expect(paletteEntryKey(all.entries[68] as PaletteEntry)).toBe('session:tc-1');
+    expect(paletteEntryKey(all.entries[69] as PaletteEntry)).toBe('session:tc-1');
 
     const filtered = paletteResults(commands, sessions, 'session');
     expect(filtered.commands.map((c) => c.id)).toEqual([

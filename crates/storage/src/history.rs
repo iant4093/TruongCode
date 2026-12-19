@@ -70,6 +70,59 @@ pub enum HistoryError {
     /// Checked forks require the source workspace and saved agent validated by the host.
     #[error("session or agent selection changed before the fork could be created. Check the source session and try again")]
     StaleFork,
+    /// Interactive review refuses to materialize an oversized transcript.
+    #[error("this chat exceeds the interactive fork limit of 128 MiB or 100,000 parts")]
+    ForkTooLarge,
+}
+
+/// Binds an interactive selection to one primary session, its agent and the
+/// exact stored history and directory changes. No message bodies are retained.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ForkReview {
+    source: SessionRecord,
+    agent: Option<String>,
+    revision: blake3::Hash,
+}
+
+enum ForkBoundary<'a> {
+    Through(Option<Uuid>),
+    Reviewed {
+        review: &'a ForkReview,
+        before: Option<Uuid>,
+    },
+}
+
+fn review_messages(
+    db: &rusqlite::Connection,
+    session: Uuid,
+) -> Result<(blake3::Hash, Vec<Message>), HistoryError> {
+    let (parts, bytes): (i64, i64) = db.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(length(CAST(p.payload_json AS BLOB))),0)
+         FROM messages m LEFT JOIN message_parts p ON p.message_id=m.id
+         WHERE m.session_id=?1",
+        [session.to_string()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if parts > 100_000 || bytes > 128 * 1024 * 1024 {
+        return Err(HistoryError::ForkTooLarge);
+    }
+    let messages = load_messages_on(db, session)?;
+    let mut digest = blake3::Hasher::new();
+    // A message can be rewritten under the same id, even within the same
+    // millisecond. Hash the ordered content without allocating another copy.
+    serde_json::to_writer(&mut digest, &messages).map_err(StorageError::from)?;
+    let mut dirs = db.prepare(
+        "SELECT caller,workspace,directory FROM session_cwd WHERE session_id=?1
+         UNION ALL
+         SELECT '',workspace,directory FROM session_manual_cwd WHERE session_id=?1
+         ORDER BY 1,2,3",
+    )?;
+    let mut rows = dirs.query([session.to_string()])?;
+    while let Some(row) = rows.next()? {
+        let directory: [String; 3] = [row.get(0)?, row.get(1)?, row.get(2)?];
+        serde_json::to_writer(&mut digest, &directory).map_err(StorageError::from)?;
+    }
+    Ok((digest.finalize(), messages))
 }
 
 /// Inclusive range of messages that form one turn in a session's transcript.
@@ -193,7 +246,12 @@ impl SqliteRepository {
         let target = crate::repository::NewSession::new(source.workspace_path, source.model_id)
             .with_title(title)
             .with_mode(source.mode);
-        let fork = Self::copy_history(&transaction, session_id, target, Some(message_id))?;
+        let (fork, _) = Self::copy_history(
+            &transaction,
+            session_id,
+            target,
+            ForkBoundary::Through(Some(message_id)),
+        )?;
         transaction.commit()?;
         Ok(fork)
     }
@@ -212,7 +270,14 @@ impl SqliteRepository {
         if expected.parent_id.is_some() {
             return Err(HistoryError::StaleFork);
         }
-        self.fork_session_checked(expected, target, expected_agent, agent, None)
+        self.fork_session_checked(
+            expected,
+            target,
+            expected_agent,
+            agent,
+            ForkBoundary::Through(None),
+        )
+        .map(|(fork, _)| fork)
     }
 
     /// Deliberately copy a displayed transcript (including a child) into an
@@ -244,7 +309,66 @@ impl SqliteRepository {
                 .with_title(title)
                 .with_mode(expected.mode);
         let agent = expected_agent.filter(|_| keep_agent);
-        self.fork_session_checked(expected, target, expected_agent, agent, message_id.into())
+        self.fork_session_checked(
+            expected,
+            target,
+            expected_agent,
+            agent,
+            ForkBoundary::Through(message_id.into()),
+        )
+        .map(|(fork, _)| fork)
+    }
+
+    /// Read one bounded, consistent snapshot for an interactive picker.
+    /// A worker, moved project or stale agent cannot be promoted here.
+    pub fn review_fork(
+        &self,
+        expected: &SessionRecord,
+        expected_agent: Option<&str>,
+    ) -> Result<(ForkReview, Vec<Message>), HistoryError> {
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction()?;
+        if expected.parent_id.is_some()
+            || select_session(&transaction, expected.id)?.as_ref() != Some(expected)
+            || crate::session_agents::get_agent(&transaction, expected.id)?.as_deref()
+                != expected_agent
+        {
+            return Err(HistoryError::StaleFork);
+        }
+        let (revision, messages) = review_messages(&transaction, expected.id)?;
+        transaction.commit()?;
+        Ok((
+            ForkReview {
+                source: expected.clone(),
+                agent: expected_agent.map(str::to_owned),
+                revision,
+            },
+            messages,
+        ))
+    }
+
+    /// Branch immediately before an exact reviewed user prompt, leaving that
+    /// prompt out of persisted history for editing. A first prompt can produce
+    /// an empty session. None copies the whole reviewed conversation.
+    /// Returns the exact committed messages with remapped ids for local replay.
+    pub fn fork_session_copy_before(
+        &self,
+        review: &ForkReview,
+        before: Option<Uuid>,
+        title: impl Into<String>,
+    ) -> Result<(ForkedSession, Vec<Message>), HistoryError> {
+        let source = &review.source;
+        let target = crate::repository::NewSession::new(&source.workspace_path, &source.model_id)
+            .with_title(title)
+            .with_mode(source.mode);
+        let agent = review.agent.as_deref();
+        self.fork_session_checked(
+            source,
+            target,
+            agent,
+            agent,
+            ForkBoundary::Reviewed { review, before },
+        )
     }
 
     fn fork_session_checked(
@@ -253,8 +377,8 @@ impl SqliteRepository {
         target: crate::repository::NewSession,
         expected_agent: Option<&str>,
         agent: Option<&str>,
-        through: Option<Uuid>,
-    ) -> Result<ForkedSession, HistoryError> {
+        boundary: ForkBoundary<'_>,
+    ) -> Result<(ForkedSession, Vec<Message>), HistoryError> {
         let mut connection = self.lock()?;
         let transaction =
             connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -268,7 +392,7 @@ impl SqliteRepository {
         {
             return Err(HistoryError::StaleFork);
         }
-        let fork = Self::copy_history(&transaction, source.id, target, through)?;
+        let (fork, messages) = Self::copy_history(&transaction, source.id, target, boundary)?;
         if let Some(agent) = agent {
             transaction.execute(
                 "INSERT INTO session_agents (session_id, agent_id, updated_at) VALUES (?1, ?2, ?3)",
@@ -276,24 +400,44 @@ impl SqliteRepository {
             )?;
         }
         transaction.commit()?;
-        Ok(fork)
+        Ok((fork, messages))
     }
 
     fn copy_history(
         transaction: &rusqlite::Transaction<'_>,
         session_id: Uuid,
         target: crate::repository::NewSession,
-        through: Option<Uuid>,
-    ) -> Result<ForkedSession, HistoryError> {
-        let mut copied = load_messages_on(transaction, session_id)?;
-        if let Some(message_id) = through {
-            let turn =
-                locate_turn(&copied, message_id).ok_or(HistoryError::MessageNotInSession {
-                    session_id,
-                    message_id,
-                })?;
-            copied.truncate(turn.end + 1);
-        }
+        boundary: ForkBoundary<'_>,
+    ) -> Result<(ForkedSession, Vec<Message>), HistoryError> {
+        let mut copied = match boundary {
+            ForkBoundary::Through(through) => {
+                let mut messages = load_messages_on(transaction, session_id)?;
+                if let Some(message_id) = through {
+                    let turn = locate_turn(&messages, message_id).ok_or(
+                        HistoryError::MessageNotInSession {
+                            session_id,
+                            message_id,
+                        },
+                    )?;
+                    messages.truncate(turn.end + 1);
+                }
+                messages
+            }
+            ForkBoundary::Reviewed { review, before } => {
+                let (revision, mut messages) = review_messages(transaction, session_id)?;
+                if revision != review.revision {
+                    return Err(HistoryError::StaleFork);
+                }
+                if let Some(before) = before {
+                    let start = messages
+                        .iter()
+                        .position(|m| m.id == before && starts_turn(m))
+                        .ok_or(HistoryError::StaleFork)?;
+                    messages.truncate(start);
+                }
+                messages
+            }
+        };
         let now = now_millis();
         let fork = SessionRecord {
             id: Uuid::new_v4(),
@@ -358,10 +502,13 @@ impl SqliteRepository {
         if !copied.is_empty() {
             crate::working_directory::copy_directories(transaction, session_id, fork.id, &id_map)?;
         }
-        Ok(ForkedSession {
-            session: fork,
-            message_ids,
-        })
+        Ok((
+            ForkedSession {
+                session: fork,
+                message_ids,
+            },
+            copied,
+        ))
     }
 
     /// Plan a rewind to the start of the turn that contains `message_id`.
@@ -708,6 +855,131 @@ mod tests {
         assert_eq!(prefix.message_ids.len(), 2);
         let plan = repo.plan_rewind_to_message(source.id, third.id).unwrap();
         assert_eq!(plan.removed_message_ids, vec![third.id]);
+    }
+
+    #[test]
+    fn reviewed_fork_excludes_the_chosen_turn_and_keeps_only_prior_directories() {
+        let repo = SqliteRepository::open_in_memory().unwrap();
+        let id = new_session(&repo, "source").id;
+        let original = seed_two_turns(&repo, id);
+        repo.set_session_agent(id, Some("guide")).unwrap();
+        assert!(repo
+            .set_session_directory(id, original[1].id, "/tmp/ws", "earlier")
+            .unwrap());
+        assert!(repo
+            .set_session_directory(id, original[4].id, "/tmp/ws", "latest")
+            .unwrap());
+        let source = repo.get_session(id).unwrap().unwrap();
+        let (review, stored) = repo.review_fork(&source, Some("guide")).unwrap();
+        assert_eq!(stored, original);
+        for (before, count, directory) in [
+            (Some(original[0].id), 0, None),
+            (Some(original[3].id), 3, Some("earlier")),
+            (None, 5, Some("latest")),
+        ] {
+            let (fork, committed) = repo
+                .fork_session_copy_before(&review, before, "fork")
+                .unwrap();
+            let copy = repo.load_messages(fork.session.id).unwrap();
+            assert_eq!(copy, committed);
+            assert_eq!(copy.len(), count);
+            assert_eq!(
+                copy.iter().map(|m| m.id).collect::<Vec<_>>(),
+                fork.message_ids
+            );
+            assert!(copy
+                .iter()
+                .zip(&original)
+                .all(|(a, b)| a.id != b.id && a.created_at == b.created_at));
+            if count > 0 {
+                assert!(
+                    matches!(copy[1].parts.last(),Some(MessagePart::Compaction{compacted_up_to_message_id,..}) if *compacted_up_to_message_id==copy[0].id)
+                );
+            }
+            assert_eq!(
+                repo.session_directory(fork.session.id, "/tmp/ws")
+                    .unwrap()
+                    .as_deref(),
+                directory
+            );
+            assert_eq!(
+                repo.get_session_agent(fork.session.id).unwrap().as_deref(),
+                Some("guide")
+            );
+            assert_eq!(fork.session.mode, source.mode);
+        }
+        assert_eq!(repo.load_messages(id).unwrap(), original);
+    }
+
+    #[test]
+    fn reviewed_fork_rejects_stale_content_directories_agent_and_non_prompt_ids() {
+        let repo = SqliteRepository::open_in_memory().unwrap();
+        let id = new_session(&repo, "source").id;
+        let original = seed_two_turns(&repo, id);
+        let source = repo.get_session(id).unwrap().unwrap();
+        let (review, _) = repo.review_fork(&source, None).unwrap();
+        for before in [original[1].id, original[2].id, Uuid::new_v4()] {
+            assert!(matches!(
+                repo.fork_session_copy_before(&review, Some(before), "bad"),
+                Err(HistoryError::StaleFork)
+            ));
+        }
+        repo.set_session_agent(id, Some("other")).unwrap();
+        assert!(matches!(
+            repo.fork_session_copy_before(&review, None, "bad"),
+            Err(HistoryError::StaleFork)
+        ));
+        repo.set_session_agent(id, None).unwrap();
+        assert!(repo
+            .set_session_directory(id, original[1].id, "/tmp/ws", "changed")
+            .unwrap());
+        assert!(matches!(
+            repo.fork_session_copy_before(&review, None, "bad"),
+            Err(HistoryError::StaleFork)
+        ));
+        let (review, _) = repo.review_fork(&source, None).unwrap();
+        // Same session, timestamps, message and part ids. A body rewrite
+        // still invalidates even a full-session choice.
+        repo.lock()
+            .unwrap()
+            .execute(
+                "UPDATE message_parts SET payload_json=?1 WHERE message_id=?2 AND kind='text'",
+                params![
+                    serde_json::to_string(&text("rewritten")).unwrap(),
+                    original[3].id.to_string()
+                ],
+            )
+            .unwrap();
+        for before in [None, Some(original[3].id)] {
+            assert!(matches!(
+                repo.fork_session_copy_before(&review, before, "bad"),
+                Err(HistoryError::StaleFork)
+            ));
+        }
+        assert_eq!(repo.list_sessions().unwrap(), [source]);
+    }
+
+    #[test]
+    fn reviewed_first_turn_fork_rolls_back_a_failed_agent_copy() {
+        let repo = SqliteRepository::open_in_memory().unwrap();
+        let id = new_session(&repo, "source").id;
+        let original = seed_two_turns(&repo, id);
+        repo.set_session_agent(id, Some("guide")).unwrap();
+        let source = repo.get_session(id).unwrap().unwrap();
+        let (review, _) = repo.review_fork(&source, Some("guide")).unwrap();
+        repo.lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TRIGGER reject_review BEFORE INSERT ON session_agents
+             BEGIN SELECT RAISE(ABORT, 'agent sidecar failure'); END;",
+            )
+            .unwrap();
+        assert!(matches!(
+            repo.fork_session_copy_before(&review, Some(original[0].id), "bad"),
+            Err(HistoryError::Storage(_))
+        ));
+        assert_eq!(repo.list_sessions().unwrap(), [source]);
+        assert_eq!(repo.load_messages(id).unwrap(), original);
     }
 
     #[test]
