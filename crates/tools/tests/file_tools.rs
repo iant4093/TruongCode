@@ -4572,3 +4572,206 @@ async fn read_hints_fail_closed_on_oversized_policy_without_changing_direct_read
     assert!(matches!(result,Err(ToolError::NotFound(miss)) if miss==expected));
     assert_eq!(h.permissions.requests().len(), count + 1);
 }
+
+// Use this test binary as a real installed, platform-native formatter. Only
+// the explicit child invocation gets a mode and a staged draft in its cwd.
+#[test]
+fn formatter_child_process() {
+    let Some(mode) = std::env::var_os("TRUONGCODE_TEST_FORMAT") else {
+        return;
+    };
+    assert_eq!(std::env::var_os("FORMATTER_API_KEY"), None);
+    assert!(std::env::args().any(|arg| arg == "draft.txt"));
+    let draft = Path::new("draft.txt");
+    let input = std::fs::read_to_string(draft).unwrap();
+    match mode.to_str().unwrap() {
+        "uppercase" => std::fs::write(draft, input.to_ascii_uppercase()).unwrap(),
+        "empty" => std::fs::write(draft, "").unwrap(),
+        "large" => std::fs::write(draft, vec![b'q'; 4 * 1024 * 1024 + 1]).unwrap(),
+        "binary" => std::fs::write(draft, [255]).unwrap(),
+        "fail" => {
+            std::fs::write(draft, "partial").unwrap();
+            eprintln!("diagnostic from private program");
+            std::process::exit(1);
+        }
+        "wait" => std::thread::sleep(std::time::Duration::from_secs(30)),
+        "external" => {
+            // Simulate a simultaneous save by another editor during formatting.
+            let other = std::env::var_os("TRUONGCODE_TEST_EXTERNAL").unwrap();
+            std::fs::write(other, "concurrent").unwrap();
+            std::fs::write(draft, "formatted").unwrap();
+        }
+        _ => panic!("unknown mode"),
+    }
+}
+
+fn test_formatter(mode: &str) -> opencode_tools::formatter::Formatter {
+    opencode_tools::formatter::Formatter {
+        name: mode.into(),
+        extensions: vec!["txt".into()],
+        command: vec![
+            std::env::current_exe().unwrap().to_str().unwrap().into(),
+            "--exact".into(),
+            "formatter_child_process".into(),
+            "$FILE".into(),
+        ],
+        timeout: std::time::Duration::from_secs(10),
+        environment: [
+            ("TRUONGCODE_TEST_FORMAT".into(), mode.into()),
+            ("FORMATTER_API_KEY".into(), "private".into()),
+        ]
+        .into_iter()
+        .collect(),
+    }
+}
+
+#[tokio::test]
+async fn formatter_write_edit_and_patch_share_final_bytes_diff_tracker_and_diagnostics() {
+    use opencode_tools::formatter::Formatters;
+    let mut h = Harness::new(AgentMode::Build);
+    let lsp = h.enable_lsp();
+    let formats = Formatters::new(vec![test_formatter("uppercase")]);
+    let write = WriteTool::new().with_formatters(formats.clone());
+    let edit = EditTool::new().with_formatters(formats.clone());
+    let patch = ApplyPatchTool::new().with_formatters(formats);
+    let result = write
+        .execute(
+            json!({"path":"nested/a file.TXT","content":"\u{feff}alpha\r\n"}),
+            &h.ctx,
+        )
+        .await
+        .unwrap();
+    let path = h.resolve("nested/a file.TXT");
+    assert_eq!(h.read_fixture("nested/a file.TXT"), "\u{feff}ALPHA\r\n");
+    assert!(result.content.contains("Formatted 1 file with uppercase"));
+    assert!(result.diff.unwrap().contains("+\u{feff}ALPHA"));
+    assert_eq!(
+        h.tracker.get(&path).unwrap().hash,
+        hash_of("\u{feff}ALPHA\r\n".as_bytes())
+    );
+    let result = edit
+        .execute(
+            json!({"path":"nested/a file.TXT","old_string":"ALPHA","new_string":"beta"}),
+            &h.ctx,
+        )
+        .await
+        .unwrap();
+    assert!(result.diff.unwrap().contains("+\u{feff}BETA"));
+    assert_eq!(h.read_fixture("nested/a file.TXT"), "\u{feff}BETA\r\n");
+    h.write_fixture("move.src", "moved\n");
+    h.write_fixture("remove.txt", "delete me\n");
+    let text="*** Begin Patch\n*** Update File: move.src\n*** Move to: destination.txt\n*** Delete File: remove.txt\n*** Add File: other.txt\n+new\n*** Add File: untouched.md\n+same\n*** End Patch";
+    let result = patch.execute(json!({"patch": text}), &h.ctx).await.unwrap();
+    assert!(result.content.contains("Formatted 2 files with uppercase"));
+    let diff = result.diff.unwrap();
+    assert!(diff.contains("+NEW") && diff.contains("+MOVED"), "{diff}");
+    assert_eq!(h.read_fixture("other.txt"), "NEW\n");
+    assert_eq!(h.read_fixture("destination.txt"), "MOVED\n");
+    assert_eq!(h.read_fixture("untouched.md"), "same\n");
+    assert!(!h.exists("move.src") && !h.exists("remove.txt"));
+    assert_eq!(
+        h.tracker.get(&h.resolve("other.txt")).unwrap().hash,
+        hash_of(b"NEW\n")
+    );
+    assert_eq!(h.snapshots.calls().len(), 3);
+    assert!(lsp.calls().contains(&path));
+    assert_eq!(
+        h.permissions
+            .requests()
+            .iter()
+            .filter(|(a, _)| *a == PermissionAction::Shell)
+            .count(),
+        4
+    );
+}
+
+#[tokio::test]
+async fn formatter_failures_never_commit_partial_output_and_approval_denial_stops_fallback() {
+    use opencode_tools::formatter::Formatters;
+    let h = Harness::new(AgentMode::Build);
+    let mut slow = test_formatter("wait");
+    slow.timeout = std::time::Duration::from_millis(50);
+    let write = WriteTool::new().with_formatters(Formatters::new(vec![
+        test_formatter("fail"),
+        test_formatter("empty"),
+        test_formatter("binary"),
+        test_formatter("large"),
+        slow,
+    ]));
+    let output = write
+        .execute(json!({"path":"safe.txt","content":"original"}), &h.ctx)
+        .await
+        .unwrap();
+    assert!(output.content.contains("Formatting skipped"));
+    assert!(!output.content.contains("private"));
+    assert_eq!(h.read_fixture("safe.txt"), "original");
+    assert_eq!(h.permissions.requests().len(), 6);
+    let write = WriteTool::new().with_formatters(Formatters::new(vec![
+        test_formatter("fail"),
+        test_formatter("uppercase"),
+    ]));
+    write
+        .execute(json!({"path":"fallback.txt","content":"fallback"}), &h.ctx)
+        .await
+        .unwrap();
+    assert_eq!(h.read_fixture("fallback.txt"), "FALLBACK");
+    h.permissions.deny_target_containing("[formatter ");
+    let before = h.permissions.requests().len();
+    write
+        .execute(json!({"path":"denied.txt","content":"original"}), &h.ctx)
+        .await
+        .unwrap();
+    assert_eq!(h.permissions.requests().len(), before + 2);
+    let prompts = h.permissions.requests();
+    let (action, target) = prompts.last().unwrap();
+    assert_eq!(*action, PermissionAction::Shell);
+    assert!(target.contains("[formatter fail on .txt]"));
+    assert!(!target.contains("formatter_child_process"));
+    assert_eq!(h.read_fixture("denied.txt"), "original");
+}
+
+#[tokio::test]
+async fn formatter_never_overwrites_a_concurrent_save_or_runs_after_cancel() {
+    use opencode_tools::formatter::Formatters;
+    let h = Harness::new(AgentMode::Build);
+    let mut formatter = test_formatter("external");
+    let path = h.write_fixture("a.txt", "before");
+    formatter.environment.insert(
+        "TRUONGCODE_TEST_EXTERNAL".into(),
+        path.to_str().unwrap().into(),
+    );
+    let write = WriteTool::new().with_formatters(Formatters::new(vec![formatter]));
+    let changed = write
+        .execute(json!({"path":"a.txt","content":"proposal"}), &h.ctx)
+        .await
+        .unwrap_err();
+    assert!(matches!(changed, ToolError::StaleFile(_)));
+    assert_eq!(h.read_fixture("a.txt"), "concurrent");
+    let write = WriteTool::new().with_formatters(Formatters::new(vec![test_formatter("wait")]));
+    let cancel = h.ctx.cancel.clone();
+    let (result, ()) = tokio::join!(
+        write.execute(json!({"path":"cancel.txt","content":"draft"}), &h.ctx),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            cancel.cancel();
+        }
+    );
+    assert_eq!(result.unwrap_err(), ToolError::Cancelled);
+    assert!(!h.exists("cancel.txt"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn formatter_pipe_filter_round_trips_more_than_one_pipe_buffer() {
+    use opencode_tools::formatter::Formatters;
+    let h = Harness::new(AgentMode::Build);
+    let mut filter = test_formatter("pipe");
+    filter.command = vec!["/usr/bin/tr".into(), "a-z".into(), "A-Z".into()];
+    let write = WriteTool::new().with_formatters(Formatters::new(vec![filter]));
+    let input = "foo\n".repeat(48_000);
+    write
+        .execute(json!({"path":"large.txt","content":input}), &h.ctx)
+        .await
+        .unwrap();
+    assert_eq!(h.read_fixture("large.txt"), input.to_ascii_uppercase());
+}

@@ -59,8 +59,8 @@ use crate::tui::sessions::{
     session_display_title, session_subtree_ids, SESSION_DELETE_BUSY_MESSAGE,
 };
 use crate::tui::state::{
-    AgentChoice, AppState, CommandInvocation, Effect, NoticeKind, Overlay, TranscriptEntry,
-    UserShell,
+    AgentChoice, AppState, CommandInvocation, Effect, NoticeKind, Overlay, TerminalAction,
+    TranscriptEntry, UserShell,
 };
 use crate::tui::terminal::TuiTerminal;
 use crate::tui::{redo_last_snapshot, undo_last_snapshot, TuiError, TuiOptions, UndoError};
@@ -146,6 +146,7 @@ pub(crate) struct Host {
     subtask: Option<ActiveSubtask>,
     denied_at_turn_start: bool,
     quitting: bool,
+    terminal_action: Option<TerminalAction>,
     /// T90: background-shell completion listener task; aborted when the host
     /// is dropped so it never outlives the TUI.
     shell_listener: tokio::task::JoinHandle<()>,
@@ -437,6 +438,7 @@ impl Host {
             subtask: None,
             denied_at_turn_start: false,
             quitting: false,
+            terminal_action: None,
             shell_listener,
             questions,
             question_rx,
@@ -457,6 +459,69 @@ impl Host {
             KeyModifiers::NONE,
         )))
         .await;
+        // A startup prompt is not a keypress granting terminal access.
+        if self.terminal_action.take().is_some() {
+            self.state.push_notice(
+                NoticeKind::Warning,
+                "Press Ctrl+X E in the terminal to edit this draft.",
+            );
+        }
+    }
+
+    fn handoff(
+        &mut self,
+        action: TerminalAction,
+        terminal: &mut TuiTerminal,
+    ) -> Result<(), TuiError> {
+        if self.active_job.is_some()
+            || self.state.busy
+            || self.state.cancelling
+            || self.state.pending_secret.is_some()
+            || self.state.pending_permission.is_some()
+            || self.state.pending_question.is_some()
+            || self.state.user_shell != UserShell::Off
+            || self.state.overlay.is_modal()
+        {
+            return Ok(());
+        }
+        match action {
+            TerminalAction::Editor { slash } => {
+                if self.state.worker_parent.is_some()
+                    || self.state.session_id != Some(self.session_id)
+                {
+                    return Ok(());
+                }
+                let editor = self
+                    .secret_store
+                    .redaction_values(&self.runtime.workspace_root)
+                    .map_err(|_| "Unable to check saved secrets. Draft kept.")
+                    .and_then(|secrets| {
+                        super::editor::PromptEditor::prepare(
+                            &self.runtime.loaded,
+                            &self.runtime.workspace_root,
+                            secrets,
+                            &self.state.composer.text(),
+                            slash,
+                        )
+                    });
+                let result = match editor {
+                    Ok(editor) => super::terminal::handoff(terminal, || editor.run())?,
+                    Err(error) => Err(error),
+                };
+                match result {
+                    Ok(text) => self.state.composer.set_text(&text),
+                    Err(error) => self.state.push_notice(NoticeKind::Warning, error),
+                }
+            }
+            #[cfg(unix)]
+            TerminalAction::Suspend => {
+                if let Err(message) = super::terminal::handoff(terminal, super::terminal::suspend)?
+                {
+                    self.state.push_notice(NoticeKind::Warning, message);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Run the event loop until the user quits, then shut down MCP/LSP children
@@ -494,7 +559,16 @@ impl Host {
                 biased;
                 maybe_input = input.next() => {
                     match maybe_input {
-                        Some(Ok(event)) => self.handle_terminal_event(event).await,
+                        Some(Ok(event)) => {
+                            self.handle_terminal_event(event).await;
+                            if let Some(action) = self.terminal_action.take() {
+                                // Keep Crossterm's poller away from the editor and
+                                // the parent shell while they own the input stream.
+                                drop(input);
+                                self.handoff(action, terminal)?;
+                                input = EventStream::new();
+                            }
+                        }
                         Some(Err(error)) => return Err(TuiError::Io(error)),
                         None => {
                             self.state.push_notice(NoticeKind::Warning, "Terminal input stream closed; exiting");
@@ -608,6 +682,7 @@ impl Host {
             return;
         }
         match effect {
+            Effect::Terminal(action) => self.terminal_action = Some(action),
             Effect::SendPrompt(prompt) => self.start_turn(prompt, false),
             Effect::RunShell { session } => self.start_user_shell(session),
             Effect::ChangeDirectory { session, path } => self.start_directory_change(session, path),
@@ -5653,6 +5728,24 @@ mod tests {
         assert!(!host.quitting);
         host_key_plain(&mut host, KeyCode::Char('y')).await;
         assert!(host.quitting);
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn startup_editor_text_cannot_launch_a_process_or_override_custom_commands() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        host.submit_initial("/editor retained").await;
+        assert!(host.terminal_action.is_none());
+        assert_eq!(host.state.composer.text(), "/editor retained");
+        assert!(host.state.composer.history().is_empty());
+        fixture.write_command("editor", "---\ndescription: Custom\n---\nPrepare a review");
+        let mut other = test_host(&fixture).await;
+        submit_draft(&mut other, "/editor").await;
+        assert!(other.terminal_action.is_none());
+        assert_eq!(other.state.composer.text().trim(), "Prepare a review");
         assert!(provider.turn_requests().is_empty());
         provider.shutdown();
     }

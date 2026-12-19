@@ -119,9 +119,24 @@ pub enum CopyTarget {
     Chat,
 }
 
+/// Actions requiring exclusive use of the foreground terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalAction {
+    /// Edit a prompt, leaving its attachments and history in memory.
+    Editor {
+        /// Strip a leading slash command when invoked through the palette.
+        slash: bool,
+    },
+    /// Return control to the invoking shell until continued in the foreground.
+    #[cfg(unix)]
+    Suspend,
+}
+
 /// One user-visible action the async host must perform against the runtime.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
+    /// Temporarily leave the interactive screen.
+    Terminal(TerminalAction),
     /// Run a turn with the given prompt on the current runner/session.
     SendPrompt(String),
     /// Run the current shell draft locally. Keep the text out of debug events.
@@ -1155,6 +1170,8 @@ pub struct AppState {
     pub(super) viewport_rows: usize,
     /// Repeated Enter must never send a draft just restored or populated.
     pub(super) suppress_repeat: bool,
+    /// Expiring Ctrl+X key prefix for prompt actions.
+    pub(super) leader_at: Option<Instant>,
     /// Selected tool-card ordinal, if any.
     pub selected_tool: Option<usize>,
     /// Active popup/overlay.
@@ -1245,6 +1262,7 @@ impl AppState {
             scroll_back: 0,
             viewport_rows: PAGE_LINES,
             suppress_repeat: false,
+            leader_at: None,
             selected_tool: None,
             overlay: Overlay::None,
             pending_permission: None,
@@ -1421,6 +1439,7 @@ impl AppState {
         self.diagnostics.clear();
         self.stream_assistant = None;
         self.stream_reasoning = None;
+        self.leader_at = None;
         self.last_interrupt_at = None;
         self.quit_armed = false;
         self.composer.clear();
@@ -1589,7 +1608,7 @@ impl AppState {
                             // image part renders nothing in the transcript.
                             MessagePart::Image { .. } => {}
                             // T115: same for an unexpected assistant document.
-                            MessagePart::Document { .. } => {}
+                            MessagePart::Document { .. } | MessagePart::ProviderReplay(_) => {}
                         }
                     }
                 }
@@ -3118,6 +3137,7 @@ impl AppState {
 
     /// Clear the idle double-tap state.
     pub fn reset_interrupt(&mut self) {
+        self.leader_at = None;
         self.last_interrupt_at = None;
         self.quit_armed = false;
     }
@@ -3296,7 +3316,7 @@ impl AppState {
         }
         match command.kind {
             SlashCommandKind::Builtin(builtin) => {
-                if builtin != BuiltinCommand::Fork {
+                if !matches!(builtin, BuiltinCommand::Fork | BuiltinCommand::Editor) {
                     self.composer.clear();
                 }
                 match builtin {
@@ -3316,6 +3336,7 @@ impl AppState {
                     BuiltinCommand::Copy => vec![Effect::Copy(CopyTarget::Reply)],
                     BuiltinCommand::Variants => vec![Effect::OpenVariants],
                     BuiltinCommand::Skills => vec![Effect::OpenSkills(String::new())],
+                    BuiltinCommand::Editor => self.request_editor(true),
                     BuiltinCommand::Exit => {
                         if self.busy || self.cancelling {
                             self.push_notice(
@@ -3393,6 +3414,29 @@ impl AppState {
                 Vec::new()
             }
         }
+    }
+
+    /// Preserve the draft, including the original cursor, until a successful
+    /// edit. Do not surface the prompt text in an effect or error notice.
+    pub(super) fn request_editor(&mut self, slash: bool) -> Vec<Effect> {
+        if self.worker_parent.is_some() {
+            self.worker_notice();
+        } else if self.busy || self.cancelling {
+            self.push_notice(
+                NoticeKind::Warning,
+                "Wait for the current turn before opening an editor.",
+            );
+        } else if self.composer.history_pos.is_some() && !self.composer.draft.is_empty() {
+            self.push_notice(
+                NoticeKind::Warning,
+                "Return to your draft with ↓ before editing.",
+            );
+        } else if self.stash_available() && !self.overlay.is_modal() {
+            self.close_overlay();
+            self.suppress_repeat = true;
+            return vec![Effect::Terminal(TerminalAction::Editor { slash })];
+        }
+        Vec::new()
     }
 
     /// Recompute the slash / `@file` completion popup from composer text.

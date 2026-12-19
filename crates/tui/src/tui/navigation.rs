@@ -99,6 +99,7 @@ impl AppState {
                 self.composer.clear();
                 return Some(vec![Effect::Copy(target)]);
             }
+            "editor" => return Some(self.request_editor(true)),
             "skills" if self.worker_parent.is_some() => self.worker_notice(),
             "skills" => {
                 self.composer.clear();

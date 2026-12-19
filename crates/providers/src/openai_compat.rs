@@ -8,6 +8,7 @@
 
 mod responses_request;
 mod responses_stream;
+use responses_stream::replay::Scope;
 
 use crate::timeout::{
     http_client, response_retry_after, retry_veto, should_retry, ProviderTimeouts,
@@ -81,6 +82,7 @@ pub struct OpenAiCompatProvider {
     client: Result<reqwest::Client, ProviderError>,
     timeouts: ProviderTimeouts,
     config: OpenAiCompatConfig,
+    provider_id: String,
     retry: RetryPolicy,
 }
 
@@ -91,8 +93,16 @@ impl OpenAiCompatProvider {
             client: http_client(),
             timeouts: ProviderTimeouts::default(),
             config,
+            provider_id: "openai_compat".to_owned(),
             retry: RetryPolicy::default(),
         }
+    }
+
+    /// Isolate provider-specific replay data when several catalog entries
+    /// route the same model through one compatible endpoint.
+    pub fn with_provider_id(mut self, id: &str) -> Self {
+        self.provider_id = id.to_owned();
+        self
     }
 
     /// Override the response header, error body and stream inactivity limits.
@@ -148,7 +158,11 @@ impl OpenAiCompatProvider {
             })
     }
 
-    async fn classify_http_error(&self, response: reqwest::Response) -> ProviderError {
+    async fn classify_http_error(
+        &self,
+        response: reqwest::Response,
+        sent_encrypted: bool,
+    ) -> ProviderError {
         let status = response.status().as_u16();
         if response.status().is_redirection() {
             return ProviderError::Http {
@@ -159,9 +173,11 @@ impl OpenAiCompatProvider {
             };
         }
         let retry_after = response_retry_after(response.headers());
+        let repair_allowed =
+            !retry_veto(response.headers()) && retry_after.is_none_or(|d| d.is_zero());
         let excerpt = self
             .timeouts
-            .read_error(self.read_error_excerpt(response))
+            .read_error(self.read_error_excerpt(response, sent_encrypted, repair_allowed))
             .await;
         let message = if excerpt.is_empty() {
             "empty response body".to_string()
@@ -191,7 +207,13 @@ impl OpenAiCompatProvider {
         }
     }
 
-    async fn read_error_excerpt(&self, response: reqwest::Response) -> String {
+    async fn read_error_excerpt(
+        &self,
+        response: reqwest::Response,
+        sent_encrypted: bool,
+        repair_allowed: bool,
+    ) -> String {
+        let status = response.status().as_u16();
         let mut stream = response.bytes_stream();
         let mut buffer: Vec<u8> = Vec::new();
         while buffer.len() < ERROR_BODY_LIMIT {
@@ -208,6 +230,9 @@ impl OpenAiCompatProvider {
             }
         }
         let text = String::from_utf8_lossy(&buffer);
+        if sent_encrypted {
+            return responses_request::private_error(status, &text, repair_allowed).to_owned();
+        }
         redact_secret(bounded_excerpt(&text).as_str(), &self.config.api_key)
     }
 
@@ -236,16 +261,14 @@ impl OpenAiCompatProvider {
         Duration::from_nanos(nanos)
     }
 
-    fn response_stream(&self, response: reqwest::Response) -> ProviderStream {
+    fn response_stream(&self, response: reqwest::Response, scope: Option<Scope>) -> ProviderStream {
         // `bytes_stream` yields `bytes::Bytes`, which is not a direct dependency
         // of this crate; convert each chunk to `Vec<u8>` without naming it.
         let body = response
             .bytes_stream()
             .map(|item| item.map(|chunk| chunk.to_vec()));
         let mut state = ResponseState::new(Box::pin(body), self.config.api_key.clone());
-        if self.uses_responses() {
-            state.responses = Some(responses_stream::Decoder::default());
-        }
+        state.responses = scope.map(responses_stream::Decoder::new);
         Box::pin(futures::stream::unfold(state, |mut state| async move {
             let item = state.next_item().await?;
             Some((item, state))
@@ -262,11 +285,24 @@ impl Provider for OpenAiCompatProvider {
     async fn stream(&self, request: CompletionRequest) -> Result<ProviderStream, ProviderError> {
         let client = self.client.as_ref().map_err(Clone::clone)?;
         let url = self.endpoint();
-        let body = if self.uses_responses() {
-            responses_request::encode(&request)
+        let scope = self.uses_responses().then(|| {
+            Scope::new(
+                &self.provider_id,
+                &url,
+                &request.model_id,
+                &self.config.api_key,
+            )
+        });
+        let body = if let Some(scope) = &scope {
+            responses_request::encode(&request, scope)
         } else {
             encode_for_endpoint(&request, &url)?
         };
+        let sent_encrypted = body["input"].as_array().is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item["type"] == "reasoning" && item["encrypted_content"].is_string())
+        });
         let mut attempt: u32 = 0;
         loop {
             let error = match self
@@ -275,11 +311,13 @@ impl Provider for OpenAiCompatProvider {
                 .await?
             {
                 Ok(response) if response.status().is_success() => {
-                    return Ok(self.timeouts.guard_stream(self.response_stream(response)));
+                    return Ok(self
+                        .timeouts
+                        .guard_stream(self.response_stream(response, scope)));
                 }
                 Ok(response) => {
                     let veto = retry_veto(response.headers());
-                    let error = self.classify_http_error(response).await;
+                    let error = self.classify_http_error(response, sent_encrypted).await;
                     if veto {
                         return Err(error);
                     }
@@ -528,23 +566,27 @@ fn convert_messages(request: &CompletionRequest) -> Vec<WireMessage> {
         tool_calls: Vec::new(),
         tool_call_id: None,
     });
+    append_messages(&mut wire, &request.messages);
+    wire
+}
+
+fn append_messages(wire: &mut Vec<WireMessage>, messages: &[Message]) {
     // T75: tool-result images are deferred until the contiguous run of
     // tool-result messages ends, so every `tool` message stays adjacent to the
     // assistant `tool_calls` message and no user message is interleaved
     // between tool results.
     let mut pending_images: Vec<WireContentPart> = Vec::new();
-    for message in &request.messages {
+    for message in messages {
         let has_tool_results = message
             .parts
             .iter()
             .any(|part| matches!(part, MessagePart::ToolResult { .. }));
         if !has_tool_results {
-            flush_tool_result_images(&mut wire, &mut pending_images);
+            flush_tool_result_images(wire, &mut pending_images);
         }
-        convert_message(message, &mut wire, &mut pending_images);
+        convert_message(message, wire, &mut pending_images);
     }
-    flush_tool_result_images(&mut wire, &mut pending_images);
-    wire
+    flush_tool_result_images(wire, &mut pending_images);
 }
 
 fn convert_message(
@@ -565,11 +607,23 @@ fn convert_message(
     // attachments on assistant, tool and system rows.
     let is_user = matches!(message.role, Role::User);
     let mut aggregate = PendingWireMessage::new(role, is_assistant);
+    let native_replay = message
+        .parts
+        .iter()
+        .any(|p| matches!(p, MessagePart::ProviderReplay(_)));
 
     for part in &message.parts {
         match part {
             MessagePart::Text { text } => aggregate.push_text(text),
-            MessagePart::Reasoning { text, .. } => aggregate.reasoning.push(text.clone()),
+            // Signed thinking and native Responses summaries belong to
+            // their original route. Only Chat's plain reasoning is portable.
+            MessagePart::Reasoning {
+                text,
+                signature: None,
+            } if !native_replay => {
+                aggregate.reasoning.push(text.clone());
+            }
+            MessagePart::Reasoning { .. } => {}
             MessagePart::ToolCall {
                 call_id,
                 name,
@@ -608,7 +662,7 @@ fn convert_message(
                     });
                 }
             }
-            MessagePart::StepMeta { .. } => {}
+            MessagePart::StepMeta { .. } | MessagePart::ProviderReplay(_) => {}
             MessagePart::ToolResult {
                 call_id,
                 output,

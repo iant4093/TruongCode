@@ -8,6 +8,7 @@
 import type { HomeSession, WorkspaceFileMatch } from '../contract';
 import { homeSessionProject, homeSessionTitle, sortHomeSessions } from './home';
 import { orderPinnedFirst } from './sessionState';
+import type { SidebarProject } from './sidebarProjects';
 import type { ShortcutHints } from './view';
 import type { ModelPresetChoice, PresetCommand } from './modelPresets';
 
@@ -21,6 +22,10 @@ export const PALETTE_SESSION_LIMIT = 8;
 export const PALETTE_FILE_LIMIT = 8;
 /** T69: debounce before the palette asks the host for workspace file matches. */
 export const PALETTE_FILE_DEBOUNCE_MS = 150;
+
+export type PaletteMode = 'all' | 'commands' | 'quick' | 'projects' | 'archived';
+
+export const PALETTE_PROJECT_LIMIT = 5;
 
 export type PaletteCommandId =
   | 'new-session'
@@ -63,7 +68,30 @@ export type PaletteCommandId =
   | 'prompt-mode-toggle'
   | 'prompt-mode-shell'
   | 'prompt-mode-normal'
-  | 'focus-composer';
+  | 'focus-composer'
+  | 'search-commands'
+  | 'select-project'
+  | 'open-folder'
+  | 'archived-sessions'
+  | 'copy-session-id'
+  | 'copy-project'
+  | 'archive-session'
+  | 'unarchive-session'
+  | 'move-session'
+  | 'toggle-sidebar'
+  | 'previous-tab'
+  | 'next-tab'
+  | 'close-tab'
+  | 'reopen-tab'
+  | 'zoom-in'
+  | 'zoom-out'
+  | 'zoom-reset'
+  | 'cycle-agent'
+  | 'reverse-cycle-agent'
+  | 'attach-file'
+  | 'stop-prompt'
+  | 'manage-secrets'
+  | 'toggle-auto-accept';
 
 export interface PaletteCommand {
   id: PaletteCommandId;
@@ -90,6 +118,17 @@ export interface PaletteCommandInput {
   modelPresets?: readonly ModelPresetChoice[];
   canGoForward?: boolean;
   settingsLocked?: boolean;
+  archived?: boolean;
+  worker?: boolean;
+  autoAccept?: boolean;
+  hasProject?: boolean;
+  hasActiveTab?: boolean;
+  hasOtherTabs?: boolean;
+  canReopenTab?: boolean;
+  canCycleAgent?: boolean;
+  canToggleSidebar?: boolean;
+  canAttachFile?: boolean;
+  cancelling?: boolean;
   titleGenerationBlocked?: string;
   shellMode?: boolean;
   promptModeBlocked?: string;
@@ -225,9 +264,9 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
     },
     {
       id: 'open-project',
-      label: 'Open project…',
-      description: 'Switch workspace',
-      keywords: ['workspace', 'folder', 'switch', 'recent'],
+      label: 'Quick switcher…',
+      description: 'Search projects, sessions and files',
+      keywords: ['workspace', 'folder', 'switch', 'recent', 'quick.open'],
       shortcut: hints.openProject,
     },
     {
@@ -298,7 +337,7 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
       id: 'delete-session',
       label: 'Delete session…',
       description: 'Delete thread',
-      keywords: ['remove', 'trash', 'erase', 'delete', 'archive'],
+      keywords: ['remove', 'trash', 'erase', 'delete'],
       disabled: !hasSession,
       disabledReason: noSession,
     },
@@ -434,6 +473,47 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
       disabledReason: input.settingsLocked ? 'Another action is in progress' : undefined,
     },
   ];
+  const locked = input.settingsLocked ? 'Another action is in progress' : undefined;
+  const primaryOnly = noSession ?? (input.worker ? 'Open a primary chat' : undefined);
+  const agentBlocked = locked ?? busyReason ?? (input.canCycleAgent ? undefined : 'No other primary agent');
+  const tabBlocked = locked ?? (input.hasOtherTabs ? undefined : 'No other tab');
+  const add = (
+    id: PaletteCommandId, label: string, description: string, keywords: string[],
+    shortcut?: string, blocked?: string,
+  ) => commands.push({ id, label, description, keywords, shortcut, disabled: !!blocked, disabledReason: blocked });
+  add('search-commands', 'Search commands…', 'Show only actions', ['actions', 'commands.search'], hints.searchCommands);
+  add('select-project', 'Select project…', 'Search by name or path', ['workspace', 'project.select'], hints.projectSwitch, locked);
+  add('open-folder', 'Open folder…', 'Open a project from disk', ['directory', 'open project', 'project.open'], undefined, locked ?? busyReason);
+  add('archived-sessions', 'Archived sessions…', 'Open and restore an archived thread', ['sessions.archived'], undefined, locked);
+  add('copy-session-id', 'Copy session ID', 'Copy the current chat identifier', ['session.copyID', 'clipboard'], undefined, noSession);
+  add('copy-project', 'Copy project path', 'Copy the workspace folder', ['project.copyID', 'clipboard'], undefined,
+    input.hasProject === false ? 'No open project' : undefined);
+  if (input.archived) {
+    add('unarchive-session', 'Unarchive session', 'Restore the current thread', ['session.unarchive'], hints.archiveSession, primaryOnly ?? locked);
+  } else {
+    add('archive-session', 'Archive session', 'Move this thread to the archive', ['session.archive'], hints.archiveSession, primaryOnly ?? locked);
+  }
+  add('move-session', 'Move session…', 'Choose a different project or worktree', ['session.move'], undefined, primaryOnly ?? locked ?? busyReason);
+  add('toggle-sidebar', 'Toggle sidebar', 'Show or hide side tabs', ['sidebar.toggle'], hints.toggleSidebar,
+    input.canToggleSidebar === false ? 'Requires Side tabs' : undefined);
+  add('previous-tab', 'Previous tab', 'Switch to the previous open tab', ['tab.prev'], hints.prevTab, tabBlocked);
+  add('next-tab', 'Next tab', 'Switch to the next open tab', ['tab.next'], hints.nextTab, tabBlocked);
+  add('close-tab', 'Close session tab', 'Close the active tab', ['tab.close', 'tab.closeSession'], hints.closeTab,
+    locked ?? (input.hasActiveTab ? undefined : 'No active tab'));
+  add('reopen-tab', 'Reopen closed tab', 'Restore the last closed tab', ['tab.reopenClosed'], hints.reopenClosedTab,
+    locked ?? (input.canReopenTab ? undefined : 'No closed tab'));
+  add('zoom-in', 'Zoom in', 'Enlarge the interface', ['view.zoomIn'], hints.zoomIn);
+  add('zoom-out', 'Zoom out', 'Shrink the interface', ['view.zoomOut'], hints.zoomOut);
+  add('zoom-reset', 'Reset zoom', 'Restore the interface to 100%', ['view.resetZoom', 'actual size'], hints.zoomReset);
+  add('cycle-agent', 'Next agent', 'Cycle primary agents', ['agent.cycle'], hints.cycleAgent, agentBlocked);
+  add('reverse-cycle-agent', 'Previous agent', 'Cycle primary agents in reverse', ['agent.cycle.reverse'], hints.reverseCycleAgent, agentBlocked);
+  add('attach-file', 'Attach file…', 'Insert a workspace file into the draft', ['file.attach', 'context'], hints.attachFile,
+    locked ?? (input.canAttachFile ? undefined : 'Open the chat composer'));
+  add('stop-prompt', 'Stop response', 'Cancel the current turn', ['prompt.stop', 'interrupt'], 'Esc',
+    !busy || input.cancelling ? 'No active turn' : locked);
+  add('manage-secrets', 'Manage secrets', 'Add or edit environment variables', ['secret.set'], undefined, locked);
+  add('toggle-auto-accept', input.autoAccept ? 'Turn off default auto-accept' : 'Turn on default auto-accept',
+    'Change the fallback for chats without an access choice', ['permissions.autoaccept', 'auto approve'], hints.toggleAutoAccept, locked);
   for (const choice of input.modelPresets ?? []) {
     const { slot, provider, modelId } = choice.preset;
     commands.push({
@@ -495,12 +575,14 @@ export function filterPaletteSessions(
 }
 
 export type PaletteEntry =
+  | { kind: 'project'; project: SidebarProject; disabledReason?: string }
   | { kind: 'command'; command: PaletteCommand }
   | { kind: 'session'; session: HomeSession }
   | { kind: 'file'; file: WorkspaceFileMatch };
 
 /** Stable React key / aria option id for an entry. */
 export function paletteEntryKey(entry: PaletteEntry): string {
+  if (entry.kind === 'project') return `project:${entry.project.path}`;
   if (entry.kind === 'command') return `command:${entry.command.id}`;
   if (entry.kind === 'session') return `session:${entry.session.id}`;
   return `file:${entry.file.path}`;
@@ -508,6 +590,7 @@ export function paletteEntryKey(entry: PaletteEntry): string {
 
 /** Session and file rows are always selectable; commands only when enabled. */
 export function isPaletteEntrySelectable(entry: PaletteEntry): boolean {
+  if (entry.kind === 'project') return !entry.disabledReason;
   return entry.kind !== 'command' || entry.command.disabled !== true;
 }
 
@@ -523,40 +606,68 @@ export function boundPaletteFiles(
   return files.slice(0, Math.max(0, Math.trunc(limit)));
 }
 
+export interface PaletteScope {
+  mode?: PaletteMode;
+  projects?: readonly SidebarProject[];
+  projectBlocked?: string;
+  archived?: readonly HomeSession[];
+}
+
+export type PaletteGroup = PaletteEntry['kind'];
 export interface PaletteResults {
+  order: PaletteGroup[];
+  projects: Extract<PaletteEntry, { kind: 'project' }>[];
   commands: PaletteCommand[];
   sessions: HomeSession[];
   /** T69: workspace-file matches for the current query (empty for an empty query). */
   files: WorkspaceFileMatch[];
-  /** Flat keyboard order: matching commands, then files, then recent sessions. */
+  /** Flat keyboard order always follows the visible sections. */
   entries: PaletteEntry[];
 }
 
-/**
- * Compute the palette's sections (Commands → Files → Recent sessions, T69) and
- * one flat keyboard-navigation list. `files` are the host's matches for the
- * current query; they are hidden when the query is empty and capped at
- * [`PALETTE_FILE_LIMIT`], so the keyboard order always matches the DOM order.
- */
+/** Projects appear first in the quick switcher. A typed query searches
+ * every known folder, including ones outside the five most recent. */
 export function paletteResults(
   commands: readonly PaletteCommand[],
   sessions: readonly HomeSession[],
   query: string,
   pinned: readonly string[] = [],
   files: readonly WorkspaceFileMatch[] = [],
+  scope: PaletteScope = {},
 ): PaletteResults {
-  const matchedCommands = filterPaletteCommands(commands, query);
-  const matchedSessions = filterPaletteSessions(sessions, query, PALETTE_SESSION_LIMIT, pinned);
-  const matchedFiles = query.trim().length === 0 ? [] : boundPaletteFiles(files);
+  const { mode = 'all' } = scope;
+  const needle = query.trim().toLowerCase();
+  const projects: PaletteResults['projects'] = [];
+  if (mode === 'quick' || mode === 'projects') {
+    const normalized = needle.replace(/\\/g, '/');
+    for (const project of scope.projects ?? []) {
+      if (needle && !project.name.toLowerCase().includes(needle) && !project.path.toLowerCase().includes(normalized)) continue;
+      projects.push({ kind: 'project', project, disabledReason: scope.projectBlocked });
+      if (!needle && mode === 'quick' && projects.length === PALETTE_PROJECT_LIMIT) break;
+    }
+  }
+  const available = mode === 'commands' ? commands.filter((c) => c.id !== 'search-commands')
+    : mode === 'projects' || mode === 'quick' ? commands.filter((c) => c.id === 'open-folder')
+    : mode === 'archived' ? [] : commands;
+  const matchedCommands = filterPaletteCommands(available, query);
+  const matchedSessions = mode === 'commands' || mode === 'projects' ? []
+    : mode === 'archived' ? filterPaletteSessions(scope.archived ?? [], query, Number.MAX_SAFE_INTEGER)
+    : filterPaletteSessions(sessions, query, mode === 'quick' && needle ? Number.MAX_SAFE_INTEGER : PALETTE_SESSION_LIMIT, pinned);
+  const matchedFiles = needle && (mode === 'all' || mode === 'quick') ? boundPaletteFiles(files) : [];
+  const sessionEntries = matchedSessions.map((session) => ({ kind: 'session' as const, session }));
+  const fileEntries = matchedFiles.map((file) => ({ kind: 'file' as const, file }));
+  const commandEntries = matchedCommands.map((command) => ({ kind: 'command' as const, command }));
+  const order: PaletteGroup[] = mode === 'quick' || mode === 'projects'
+    ? ['project', 'session', 'file', 'command']
+    : ['command', 'file', 'session'];
+  const groups = { command: commandEntries, file: fileEntries, project: projects, session: sessionEntries };
   return {
+    order,
     commands: matchedCommands,
+    projects,
     sessions: matchedSessions,
     files: matchedFiles,
-    entries: [
-      ...matchedCommands.map((command) => ({ kind: 'command' as const, command })),
-      ...matchedFiles.map((file) => ({ kind: 'file' as const, file })),
-      ...matchedSessions.map((session) => ({ kind: 'session' as const, session })),
-    ],
+    entries: order.flatMap<PaletteEntry>((group) => groups[group]),
   };
 }
 

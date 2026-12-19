@@ -275,6 +275,7 @@ describe('Settings → Preferences — T69 question submit key', () => {
       'Follow-up behavior',
       'Submit question answers with',
       'Spellcheck',
+      'Format on edit',
       'Auto-accept permissions by default',
     ]);
     const row = rowByTitle(group, 'Submit question answers with');

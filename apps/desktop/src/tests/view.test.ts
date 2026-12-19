@@ -197,6 +197,15 @@ describe('shortcutHints', () => {
       projectSwitch: '⇧⌘O',
       openProject: '⌘O',
       palette: '⌘K',
+      searchCommands: '⇧⌘K',
+      attachFile: '⌘U',
+      archiveSession: '⇧⌘S',
+      toggleAutoAccept: '⇧⌘A',
+      prevTab: '⌥⌘←',
+      nextTab: '⌥⌘→',
+      zoomIn: '⌘=',
+      zoomOut: '⌘-',
+      zoomReset: '⌘0',
       modelPicker: "⌘'",
       focusComposer: '⌃L',
       togglePromptMode: '⇧⌘X',
@@ -237,6 +246,15 @@ describe('shortcutHints', () => {
       projectSwitch: 'Ctrl+Shift+O',
       openProject: 'Ctrl+O',
       palette: 'Ctrl+K',
+      searchCommands: 'Ctrl+Shift+K',
+      attachFile: 'Ctrl+U',
+      archiveSession: 'Ctrl+Shift+S',
+      toggleAutoAccept: 'Ctrl+Shift+A',
+      prevTab: 'Ctrl+Alt+←',
+      nextTab: 'Ctrl+Alt+→',
+      zoomIn: 'Ctrl+=',
+      zoomOut: 'Ctrl+-',
+      zoomReset: 'Ctrl+0',
       modelPicker: "Ctrl+'",
       focusComposer: 'Ctrl+L',
       togglePromptMode: 'Ctrl+Shift+X',
@@ -283,9 +301,9 @@ describe('shortcutHints with edits (T39)', () => {
     expect(custom.home).toBe('');
     // Review override keeps only the ⇧⌘R chord from the macOS default pair.
     expect(custom.review).toBe('⇧⌘R');
-    // projectSwitch falls back to the single remaining open-project chord.
+    // Project-only search keeps its own binding.
     expect(custom.openProject).toBe('⌘O');
-    expect(custom.projectSwitch).toBe('⌘O');
+    expect(custom.projectSwitch).toBe('⇧⌘O');
     // Untouched actions keep their platform defaults.
     expect(custom.quickOpen).toBe('⌘P');
     expect(custom.newSession).toBe('⌘T');
@@ -314,7 +332,10 @@ describe('shortcutAria (T50)', () => {
     expect(mac.toggleHome).toBe('Meta+B');
     expect(mac.searchSessions).toBe('Meta+Shift+F');
     expect(mac.newSession).toBe('Meta+T Meta+N');
-    expect(mac.openProject).toBe('Meta+O Meta+Shift+O');
+    expect(mac.openProject).toBe('Meta+O');
+    expect(mac.selectProject).toBe('Meta+Shift+O');
+    expect(mac.searchCommands).toBe('Meta+Shift+K');
+    expect(mac.attachFile).toBe('Meta+U');
     expect(mac.pickModel).toBe("Meta+'");
     expect(mac.commandPalette).toBe('Meta+K Meta+Shift+P');
     expect(mac.focusComposer).toBe('Control+L');

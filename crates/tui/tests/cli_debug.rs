@@ -113,6 +113,10 @@ model = "private-agent-model"
 shell = { "private-command *" = "deny" }
 [websearch]
 provider = "exa"
+[formatter.custom]
+extensions = [".txt"]
+command = ["private-program", "$FILE"]
+environment = { SECRET = "private-format-env" }
 [mcp.servers.private-server]
 transport = "stdio"
 command = "private-program"
@@ -162,6 +166,8 @@ transport = "invalid"
     assert_eq!(effective["max_steps_per_turn"], 7);
     assert_eq!(effective["reasoning_effort"], "high");
     assert_eq!(effective["websearch_provider"], "exa");
+    assert_eq!(report["trust"]["formatter_commands"], "global_only");
+    assert_eq!(effective["formatters"], 1);
     assert_eq!(effective["worktree_startup_configured"], true);
     assert_eq!(effective["mcp_servers"], 1);
     assert_eq!(effective["enabled_mcp_servers"], 1);

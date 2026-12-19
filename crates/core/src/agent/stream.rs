@@ -79,6 +79,9 @@ impl StepAccumulator {
             StreamChunk::ReasoningSignature(signature) => {
                 append_reasoning_signature(&mut self.parts, signature);
             }
+            StreamChunk::ProviderReplay(replay) => {
+                self.parts.push(MessagePart::ProviderReplay(replay));
+            }
             StreamChunk::ToolCallStart { call_id, name } => self.start_call(call_id, name)?,
             StreamChunk::ToolCallArgsDelta { call_id, delta } => {
                 let call = self
@@ -260,6 +263,40 @@ mod tests {
             vec![
                 MessagePart::reasoning("thinking", Some("sig-end".to_owned())),
                 MessagePart::text("Hello"),
+            ]
+        );
+    }
+
+    #[test]
+    fn provider_replay_is_silent_and_never_merges_with_visible_reasoning() {
+        let events = EventBus::new(16);
+        let mut rx = events.subscribe();
+        let mut accumulator = StepAccumulator::new();
+        let replay = crate::ProviderReplay {
+            provider: "adapter".into(),
+            data: serde_json::json!({"encrypted":"opaque"}),
+        };
+        apply(
+            &mut accumulator,
+            StreamChunk::ReasoningDelta("summary".into()),
+        );
+        accumulator
+            .apply(
+                StreamChunk::ProviderReplay(replay.clone()),
+                Uuid::nil(),
+                Uuid::nil(),
+                &events,
+            )
+            .unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        assert_eq!(
+            accumulator.parts,
+            vec![
+                MessagePart::reasoning("summary", None),
+                MessagePart::ProviderReplay(replay)
             ]
         );
     }

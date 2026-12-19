@@ -803,15 +803,29 @@ impl Runtime {
             });
 
         // --- built-in tools + MCP tools ---------------------------------------
+        let formatters = opencode_tools::formatter::Formatters::new(
+            loaded
+                .config
+                .formatters
+                .iter()
+                .map(|f| opencode_tools::formatter::Formatter {
+                    name: f.name.clone(),
+                    extensions: f.extensions.clone(),
+                    command: f.command.clone(),
+                    environment: f.environment.clone(),
+                    timeout: std::time::Duration::from_millis(f.timeout_ms),
+                })
+                .collect(),
+        );
         let mut tools: Vec<Arc<dyn Tool>> = vec![
             Arc::new(workspace_read::WorkspaceRead::new(
                 repository.clone(),
                 env_secret_provider.clone(),
             )),
             cd::tool(repository.clone()),
-            Arc::new(WriteTool::new()),
-            Arc::new(EditTool::new()),
-            Arc::new(ApplyPatchTool::new()),
+            Arc::new(WriteTool::new().with_formatters(formatters.clone())),
+            Arc::new(EditTool::new().with_formatters(formatters.clone())),
+            Arc::new(ApplyPatchTool::new().with_formatters(formatters)),
             Arc::new(GlobTool::new()),
             Arc::new(GrepTool::new()),
             Arc::new(ListTool::new()),
@@ -2423,10 +2437,13 @@ fn build_provider(provider: &ProviderSpec, api_key: &str) -> Arc<dyn Provider> {
             provider.base_url.clone(),
             api_key,
         ))),
-        ProviderKind::OpenAiCompat => Arc::new(OpenAiCompatProvider::new(OpenAiCompatConfig {
-            base_url: provider.base_url.clone(),
-            api_key: api_key.to_owned(),
-        })),
+        ProviderKind::OpenAiCompat => Arc::new(
+            OpenAiCompatProvider::new(OpenAiCompatConfig {
+                base_url: provider.base_url.clone(),
+                api_key: api_key.to_owned(),
+            })
+            .with_provider_id(&provider.id),
+        ),
     }
 }
 

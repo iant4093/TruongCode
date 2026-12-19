@@ -283,7 +283,7 @@ impl PreparedRequest {
             message
                 .parts
                 .iter()
-                .any(|part| matches!(part, MessagePart::Reasoning { .. }))
+                .any(|part| matches!(part, MessagePart::Reasoning { signature: Some(signature), .. } if !signature.trim().is_empty()))
         });
         let beta_header =
             (thinking.is_some() || replays_reasoning).then_some(INTERLEAVED_THINKING_BETA);
@@ -576,14 +576,20 @@ fn build_wire_messages(
                 for (index, part) in message.parts.iter().enumerate() {
                     let cache_control = is_marked(index).then_some(EPHEMERAL);
                     match part {
-                        MessagePart::Reasoning { text, signature } => {
+                        MessagePart::Reasoning {
+                            text,
+                            signature: Some(signature),
+                        } if !signature.trim().is_empty() => {
                             thinking.push(WireBlock::Thinking {
                                 thinking: text.clone(),
                                 // Replay the signature verbatim; never trim or normalize it.
-                                signature: signature.clone().unwrap_or_default(),
+                                signature: signature.clone(),
                                 cache_control,
                             });
                         }
+                        // Unfinished thinking and summaries from other
+                        // providers have no replayable Anthropic signature.
+                        MessagePart::Reasoning { .. } => {}
                         MessagePart::Text { text } => content.push(WireBlock::Text {
                             text: text.clone(),
                             cache_control,
@@ -620,7 +626,7 @@ fn build_wire_messages(
                         MessagePart::Image { .. } => {}
                         // T115: documents are valid only in user messages too.
                         MessagePart::Document { .. } => {}
-                        MessagePart::StepMeta { .. } => {}
+                        MessagePart::StepMeta { .. } | MessagePart::ProviderReplay(_) => {}
                     }
                 }
                 push_wire_message(
@@ -687,7 +693,8 @@ fn build_wire_messages(
                         // orchestration telemetry never goes on the wire.
                         MessagePart::Reasoning { .. }
                         | MessagePart::ToolCall { .. }
-                        | MessagePart::StepMeta { .. } => {}
+                        | MessagePart::StepMeta { .. }
+                        | MessagePart::ProviderReplay(_) => {}
                     }
                 }
                 push_wire_message(&mut converted, "user", content);
@@ -1471,6 +1478,32 @@ mod tests {
         request.max_tokens = 512;
         let error = PreparedRequest::build(&config(), &request).expect_err("must reject");
         assert!(matches!(error, ProviderError::Unsupported { .. }));
+    }
+
+    #[test]
+    fn unsigned_and_native_responses_history_never_becomes_anthropic_thinking() {
+        let mut request = request();
+        request.messages.push(message(
+            2,
+            Role::Assistant,
+            vec![
+                MessagePart::reasoning("private summary", None),
+                MessagePart::reasoning("partial", Some(" ".to_owned())),
+                MessagePart::ProviderReplay(opencode_core::ProviderReplay {
+                    provider: "openai_responses".into(),
+                    data: serde_json::json!({"encrypted":"private proof"}),
+                }),
+                MessagePart::text("visible response"),
+            ],
+        ));
+        let prepared = PreparedRequest::build(&config(), &request).expect("build request");
+        assert_eq!(prepared.beta_header, None);
+        let body = serde_json::to_value(&prepared.body).unwrap();
+        assert_eq!(
+            body["messages"][1]["content"],
+            serde_json::json!([{"type":"text","text":"visible response"}])
+        );
+        assert!(!body.to_string().contains("private"));
     }
 
     #[test]

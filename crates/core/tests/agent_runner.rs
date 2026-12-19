@@ -3839,3 +3839,147 @@ async fn independent_runners_serialize_existing_and_new_files_through_workspace_
         assert_eq!(recorder.max_active(), 1);
     }
 }
+
+fn replay_record(value: &str) -> opencode_core::ProviderReplay {
+    opencode_core::ProviderReplay {
+        provider: "openai_responses".into(),
+        data: json!({"opaque": value}),
+    }
+}
+
+fn replay_rejection(status: u16, message: &str) -> ProviderError {
+    ProviderError::Http {
+        status,
+        message: message.to_owned(),
+        retry_after: None,
+    }
+}
+
+#[tokio::test]
+async fn replay_recovery_uses_visible_history_and_fresh_items_after_a_tool_step() {
+    let (tool, calls) = mock_read_tool("read", "once");
+    let mut h = harness(
+        Options::new(vec![
+            Script::launch_error(replay_rejection(400, "invalid_encrypted_content")),
+            Script::ok(vec![
+                reasoning("new summary"),
+                call_start("a", "read"),
+                call_args("a", "{}"),
+                StreamChunk::ProviderReplay(replay_record("fresh")),
+                done(),
+            ]),
+            Script::ok(vec![text("recovered"), done()]),
+        ])
+        .with_tools(vec![tool])
+        .with_model(model_with(true, true)),
+    );
+    let previous = Message::new(
+        h.session_id,
+        Role::Assistant,
+        vec![
+            MessagePart::reasoning("previous summary", None),
+            MessagePart::ProviderReplay(replay_record("stale")),
+            MessagePart::text("previous answer"),
+        ],
+        1001,
+    );
+    h.seed(&[
+        Message::text(h.session_id, Role::User, "previous", 1000),
+        previous.clone(),
+    ]);
+    let outcome = h.run("continue").await.unwrap();
+    assert_eq!(outcome.steps, 3);
+    assert_eq!(outcome.final_text.as_deref(), Some("recovered"));
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    let requests = h.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].messages[1], previous);
+    let mut cleaned = previous.clone();
+    cleaned.parts.remove(1);
+    assert_eq!(requests[1].messages[1], cleaned);
+    assert_eq!(requests[2].messages[1], cleaned);
+    assert_eq!(requests[0].messages[2], requests[1].messages[2]);
+    assert!(requests[1].prompt_cache_breakpoints.contains(
+        &opencode_core::PromptCacheBreakpoint::Message {
+            message_id: previous.id,
+            part_index: 1
+        }
+    ));
+    assert!(requests[2].messages[3]
+        .parts
+        .contains(&MessagePart::ProviderReplay(replay_record("fresh"))));
+    assert_tool_calls_paired(&requests[2].messages);
+    assert_eq!(h.messages()[1], previous);
+    let notices = errors(h.events());
+    assert_eq!(notices.len(), 1);
+    assert!(!notices[0].2);
+    assert!(!notices[0].1.contains("stale"));
+}
+
+#[tokio::test]
+async fn replay_recovery_needs_a_specific_pre_stream_rejection_and_a_remaining_step() {
+    let error = || replay_rejection(400, "invalid_encrypted_content");
+    for (script, replay, limit, attempts) in [
+        (Script::launch_error(error()), false, 5, 1),
+        (Script::launch_error(error()), true, 1, 1),
+        (
+            Script::launch_error(replay_rejection(400, "invalid_request_error")),
+            true,
+            5,
+            1,
+        ),
+        (
+            Script::launch_error(replay_rejection(403, "invalid_encrypted_content")),
+            true,
+            5,
+            1,
+        ),
+        (
+            Script::launch_error(replay_rejection(
+                422,
+                "check invalid_encrypted_content field",
+            )),
+            true,
+            5,
+            1,
+        ),
+        (
+            Script::Items(vec![Ok(text("partial")), Err(error())]),
+            true,
+            5,
+            1,
+        ),
+        (
+            Script::launch_error(replay_rejection(422, "invalid_encrypted_content")),
+            true,
+            5,
+            2,
+        ),
+    ] {
+        let mut h = harness(
+            Options::new(vec![
+                script,
+                Script::launch_error(error()),
+                Script::ok(vec![text("must not run"), done()]),
+            ])
+            .with_max_steps(limit),
+        );
+        if replay {
+            h.seed(&[Message::new(
+                h.session_id,
+                Role::Assistant,
+                vec![
+                    MessagePart::text("previous"),
+                    MessagePart::ProviderReplay(replay_record("old")),
+                ],
+                1000,
+            )]);
+        }
+        assert!(matches!(
+            h.run("continue").await,
+            Err(AgentError::Provider(_))
+        ));
+        assert_eq!(h.requests().len(), attempts);
+        assert_eq!(h.provider.remaining_scripts(), 3 - attempts);
+    }
+}

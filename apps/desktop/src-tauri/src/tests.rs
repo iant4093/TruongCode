@@ -12122,11 +12122,13 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
 
     // `get_settings_overview` (no args): config path + auto_resume + 3
     // model-role settings + custom agents/commands/skills rows/notices + 9
-    // permissions + global MCP servers.
+    // permissions + global MCP servers + formatter preferences.
     let overview = invoke_ipc(&webview, "get_settings_overview", json!({}))
         .expect("get_settings_overview IPC ok");
     let object = overview.as_object().expect("overview object");
-    assert_eq!(object.len(), 17, "exact overview keys: {object:?}");
+    assert_eq!(object.len(), 19, "exact overview keys: {object:?}");
+    assert_eq!(overview["format_on_edit"], false);
+    assert_eq!(overview["formatter_count"], 0);
     assert_eq!(overview["websearch_provider"], "auto");
     assert!(overview["tavily_key_set"].is_boolean());
     assert!(overview["exa_key_set"].is_boolean());
@@ -35150,6 +35152,58 @@ async fn session_shell_cancellation_is_scoped_and_withdraws_approval() {
         .unwrap());
     assert!(task.await.unwrap().unwrap_err().contains("denied"));
     assert!(!fixture.workspace.join("blocked.txt").exists());
+    assert_eq!(provider.request_count(), 0);
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn format_on_edit_ipc_preserves_custom_commands_and_never_exposes_their_environment() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    std::fs::create_dir_all(fixture.paths.global_config.parent().unwrap()).unwrap();
+    std::fs::write(
+        &fixture.paths.global_config,
+        r#"
+        [formatter.custom]
+        command = ["local-only-command", "$FILE"]
+        extensions = [".abc"]
+        environment = { STYLE = "private-test-value" }
+        [websearch]
+        provider = "exa"
+    "#,
+    )
+    .unwrap();
+    let existing = std::fs::read_to_string(&fixture.paths.project_config).unwrap();
+    fixture.write_workspace_file(
+        "opencode.toml",
+        &format!("{existing}\n[formatter.other]\ncommand = ['unused']\nextensions = ['.abc']\n"),
+    );
+    let before = std::fs::read(&fixture.paths.project_config).unwrap();
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    app.manage(Arc::clone(&runtime));
+    let view = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let id = runtime.new_session().await.unwrap().session.id;
+    for enabled in [false, true] {
+        let overview = invoke_ipc(&view, "set_format_on_edit", json!({"enabled":enabled})).unwrap();
+        assert_eq!(overview["format_on_edit"], enabled);
+        assert_eq!(overview["formatter_count"], usize::from(enabled));
+        assert_eq!(overview["websearch_provider"], "exa");
+        assert!(!overview.to_string().contains("private-test-value"));
+        assert!(!overview.to_string().contains("local-only-command"));
+        assert_eq!(runtime.bootstrap().await.unwrap().session.unwrap().id, id);
+        let config = std::fs::read_to_string(&fixture.paths.global_config).unwrap();
+        assert!(config.contains("local-only-command") && config.contains("private-test-value"));
+        assert_eq!(
+            std::fs::read(&fixture.paths.project_config).unwrap(),
+            before
+        );
+    }
     assert_eq!(provider.request_count(), 0);
     runtime.shutdown().await;
     provider.shutdown().await;

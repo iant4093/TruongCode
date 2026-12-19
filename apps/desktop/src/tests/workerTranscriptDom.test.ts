@@ -867,3 +867,120 @@ describe('Local shell composer', () => {
     expectNoSubmissions();
   });
 });
+
+describe('Quick switcher and scoped actions', () => {
+  const input = () => container.querySelector<HTMLInputElement>('.palette-search-input');
+  const row = (label: string) => container.querySelector<HTMLElement>(`.palette-command-row[aria-label="${label}"]`);
+  const allCalls = (name: string) => bridge.invoke.mock.calls.filter(([command]) => command === name);
+  async function key(key: string, shiftKey = false) {
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', {
+        key, ctrlKey: true, shiftKey, code: 'Key' + key.toUpperCase(), bubbles: true, cancelable: true,
+      }));
+    });
+  }
+  beforeEach(() => {
+    Element.prototype.scrollIntoView = vi.fn();
+  });
+
+  it('switches modes in place and keeps command-only search independent of the host', async () => {
+    await mount(false, false, 'build');
+    bridge.invoke.mockClear();
+    await key('k', true);
+    expect(input()?.getAttribute('aria-label')).toBe('Search commands');
+    expect(row('Search commands…')).toBeNull();
+    expect(allCalls('get_home_overview')).toHaveLength(0);
+    expect(allCalls('list_projects')).toHaveLength(0);
+    expect(allCalls('search_workspace_files')).toHaveLength(0);
+    await key('o');
+    expect(input()?.getAttribute('aria-label')).toBe('Search projects, sessions and files');
+    expect(container.querySelector('.palette-project-row')?.textContent).toContain('/work/demo');
+    expect(container.querySelector('.palette-session-row')?.textContent).toContain('Main conversation');
+    expect(container.querySelector('.palette-list')?.textContent).not.toContain('Inspect files');
+    expect(row('Open folder…')).not.toBeNull();
+    await key('o', true);
+    expect(input()?.getAttribute('aria-label')).toBe('Search project names and folders');
+    expect(container.querySelector('.palette-session-row')).toBeNull();
+    await key('o', true);
+    expect(input()).toBeNull();
+    expect(container.querySelector<HTMLTextAreaElement>('.composer-input')?.value).toBe('My parent draft');
+    expectNoSubmissions();
+  });
+
+  it('opens a project in a fresh thread without submitting a prompt', async () => {
+    await mount(false, false, 'build');
+    const prev = bridge.invoke.getMockImplementation()!;
+    bridge.invoke.mockImplementation(async (name: string) => {
+      if (name === 'list_projects') return [{ path: '/work/alpha', name: 'Alpha', session_count: 2, updated_at: 33 }];
+      if (name === 'open_workspace') {
+        return { ...snapshot(owner, false), workspace_path: '/work/alpha', sessions: [], session: null, messages: [] };
+      }
+      return prev(name);
+    });
+    await key('o');
+    const project = container.querySelector<HTMLElement>('.palette-project-row[data-path="/work/alpha"]')!;
+    expect(project.textContent).toContain('Alpha');
+    await act(async () => project.click());
+    expect(bridge.invoke).toHaveBeenCalledWith('open_workspace', { path: '/work/alpha' });
+    expect(input()).toBeNull();
+    expect(container.querySelector<HTMLTextAreaElement>('.composer-input')?.value).toBe('');
+    expectNoSubmissions();
+  });
+
+  it('keeps running chats alive during project search and routes Stop to the active session', async () => {
+    await mount(true, false, 'build');
+    await key('o');
+    const project = container.querySelector<HTMLElement>('.palette-project-row')!;
+    expect(project.getAttribute('aria-disabled')).toBe('true');
+    await act(async () => project.click());
+    expect(allCalls('open_workspace')).toHaveLength(0);
+    expect(allCalls('begin_new_thread')).toHaveLength(0);
+    expect(allCalls('cancel_turn')).toHaveLength(0);
+    await key('k', true);
+    bridge.invoke.mockResolvedValueOnce(true);
+    await act(async () => row('Stop response')!.click());
+    expect(allCalls('cancel_turn')).toHaveLength(1);
+    expectNoSubmissions();
+  });
+
+  it('retains an archive after unsuccessful open and restores it only on successful navigation', async () => {
+    await mount(false, false, 'build');
+    await key('k');
+    await act(async () => row('Archive session')!.click());
+    expect(bridge.invoke).toHaveBeenCalledWith('set_session_archived', { sessionId: owner.id, archived: true });
+    const openArchives = async () => {
+      await key('k');
+      expect(row('Unarchive session')).not.toBeNull();
+      expect(container.querySelector('.palette-session-row')).toBeNull();
+      await act(async () => row('Archived sessions…')!.click());
+      expect(container.querySelector('.palette-session-row')?.textContent).toContain('Main conversation');
+    };
+    await openArchives();
+    bridge.invoke.mockRejectedValueOnce('workspace unavailable');
+    await act(async () => container.querySelector<HTMLElement>('.palette-session-row')!.click());
+    expect(allCalls('set_session_archived')).toHaveLength(1);
+    await openArchives();
+    bridge.invoke.mockResolvedValueOnce(snapshot(owner, false));
+    await act(async () => container.querySelector<HTMLElement>('.palette-session-row')!.click());
+    expect(bridge.invoke).toHaveBeenCalledWith('set_session_archived', { sessionId: owner.id, archived: false });
+    expect(allCalls('open_session_anywhere')).toHaveLength(2);
+    expectNoSubmissions();
+  });
+
+  it('uses the active composer for file context and disables it in shell mode', async () => {
+    await mount(false, false, 'build');
+    const draft = await typeDraft('review');
+    draft.setSelectionRange(6, 6);
+    await key('u');
+    // In the preview there is no native picker, so the existing attach action opens @.
+    expect(draft.value).toBe('review @');
+    await key('k', true);
+    expect(row('Attach file…')?.getAttribute('aria-disabled')).toBeNull();
+    await act(async () => row('Attach file…')!.click());
+    expect(draft.value).toBe('review @ @');
+    await key('x', true);
+    await key('k', true);
+    expect(row('Attach file…')?.getAttribute('aria-disabled')).toBe('true');
+    expectNoSubmissions();
+  });
+});

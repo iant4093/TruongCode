@@ -25,6 +25,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useImperativeHandle,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -36,6 +37,7 @@ import type {
   DragEvent as ReactDragEvent,
   FormEvent,
   KeyboardEvent,
+  Ref,
 } from 'react';
 import {
   ArrowUp,
@@ -166,6 +168,8 @@ type PopupItem =
   | MentionItem;
 
 function ComposerImpl({
+  attachFileRef,
+  sessionId,
   value,
   onChange,
   busy,
@@ -236,6 +240,8 @@ function ComposerImpl({
   mcpPromptHint = null,
 }: {
   value: string;
+  sessionId?: string | null;
+  attachFileRef?: Ref<() => Promise<void>>;
   onChange: (next: string) => void;
   busy: boolean;
   cancelling: boolean;
@@ -886,8 +892,15 @@ function ComposerImpl({
     void attachFile();
   }
 
+  // Use the same insertion path from the plus menu, shortcut and palette.
+  // A native file picker can return after the user switched chats or projects.
+  const attachOrigin = useRef(0);
+  useLayoutEffect(() => () => { attachOrigin.current++; }, [sessionId, workspacePath]);
+  useImperativeHandle(attachFileRef, () => attachFile);
+
   async function attachFile() {
-    if (plusBusy !== null) return;
+    if (plusBusy !== null || attachmentBusy || locked) return;
+    const origin = attachOrigin.current;
     setPlusOpen(false);
     if (!isTauri()) {
       // Plain browser preview: no native picker; open the @ context menu instead.
@@ -898,12 +911,13 @@ function ComposerImpl({
     setPlusBusy('attach');
     try {
       const picked = await pickWorkspaceFile();
-      if (picked === null || picked.trim().length === 0) return; // cancelled: no-op
+      if (picked === null || picked.trim().length === 0 || origin !== attachOrigin.current) return;
       const relative = await workspaceRelativePath(picked);
+      if (origin !== attachOrigin.current) return;
       const { start, end, base } = caretSpan();
       applyInsert(start, end, `${spaceBefore(base, start)}@${relative} `, base);
     } catch (reason) {
-      onAttachError(`Could not attach the file: ${describeError(reason)}`);
+      if (origin === attachOrigin.current) onAttachError(`Could not attach the file: ${describeError(reason)}`);
     } finally {
       setPlusBusy(null);
     }

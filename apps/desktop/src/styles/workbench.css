@@ -4839,6 +4839,16 @@ html[data-reduce-motion='true'] .tool-result-image-loading {
   color: var(--text-muted);
 }
 
+.palette-scope {
+  flex: none;
+  padding: 3px 7px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
 .palette-search-input {
   flex: 1 1 auto;
   min-width: 0;

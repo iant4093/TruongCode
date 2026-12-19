@@ -95,8 +95,30 @@ describe('paletteCommands', () => {
       'go-forward',
       'manage-mcp',
       'manage-providers',
+      'search-commands',
+      'select-project',
+      'open-folder',
+      'archived-sessions',
+      'copy-session-id',
+      'copy-project',
+      'archive-session',
+      'move-session',
+      'toggle-sidebar',
+      'previous-tab',
+      'next-tab',
+      'close-tab',
+      'reopen-tab',
+      'zoom-in',
+      'zoom-out',
+      'zoom-reset',
+      'cycle-agent',
+      'reverse-cycle-agent',
+      'attach-file',
+      'stop-prompt',
+      'manage-secrets',
+      'toggle-auto-accept',
     ]);
-    expect(commands).toHaveLength(39);
+    expect(commands).toHaveLength(61);
     const byId = Object.fromEntries(commands.map((c) => [c.id, c]));
     expect(byId['new-session']?.label).toBe('New session');
     expect(byId['new-session']?.shortcut).toBe('⌘T');
@@ -274,7 +296,7 @@ describe('paletteCommands', () => {
 });
 
 describe('T69 palette workspace-file results', () => {
-  const commands = paletteCommands(commandInput({ canPrevious: false, busy: false }));
+  const commands = paletteCommands(commandInput({ canPrevious: false, busy: false, hasActiveTab: true }));
   const sessions = [
     session({ id: 'aurora-1', title: 'Refactor the session store', workspace_path: '/work/aurora' }),
   ];
@@ -315,16 +337,16 @@ describe('T69 palette workspace-file results', () => {
       'src/tests/session.test.ts',
       'src/sessionStore.ts',
     ]);
-    // T66 adds Previous/Next unread session next to the pre-T69 palette rows.
-    expect(results.commands.length).toBe(14);
+    // Includes project, archive, move and tab actions.
+    expect(results.commands.length).toBe(20);
     // Files sit after matching commands and before matching sessions.
-    expect(results.entries).toHaveLength(14 + 3 + 1);
-    expect(results.entries[14]).toEqual({ kind: 'file', file: files[0] });
-    expect(results.entries[15]?.kind).toBe('file');
-    expect(results.entries[16]?.kind).toBe('file');
-    expect(results.entries[17]?.kind).toBe('session');
-    expect(paletteEntryKey(results.entries[14] as PaletteEntry)).toBe('file:src/session.ts');
-    expect(paletteEntryKey(results.entries[17] as PaletteEntry)).toBe('session:aurora-1');
+    expect(results.entries).toHaveLength(20 + 3 + 1);
+    expect(results.entries[20]).toEqual({ kind: 'file', file: files[0] });
+    expect(results.entries[21]?.kind).toBe('file');
+    expect(results.entries[22]?.kind).toBe('file');
+    expect(results.entries[23]?.kind).toBe('session');
+    expect(paletteEntryKey(results.entries[20] as PaletteEntry)).toBe('file:src/session.ts');
+    expect(paletteEntryKey(results.entries[23] as PaletteEntry)).toBe('session:aurora-1');
   });
 
   it('makes file rows selectable and lets keyboard navigation cross commands, files and sessions', () => {
@@ -332,15 +354,15 @@ describe('T69 palette workspace-file results', () => {
     for (const entry of results.entries.filter((item) => item.kind === 'file')) {
       expect(isPaletteEntrySelectable(entry)).toBe(true);
     }
-    // Last matching command (index 13) → first file → second file → session → wraps.
-    expect(results.entries[13]?.kind).toBe('command');
-    expect(movePaletteIndex(results.entries, 13, 1)).toBe(14);
-    expect(movePaletteIndex(results.entries, 14, 1)).toBe(15);
-    expect(movePaletteIndex(results.entries, 15, 1)).toBe(16);
-    expect(movePaletteIndex(results.entries, 16, 1)).toBe(17);
-    expect(movePaletteIndex(results.entries, 17, 1)).toBe(0);
-    expect(movePaletteIndex(results.entries, 17, -1)).toBe(16);
-    expect(movePaletteIndex(results.entries, 14, -1)).toBe(13);
+    // Last matching command (index 19) → first file → second file → session → wraps.
+    expect(results.entries[19]?.kind).toBe('command');
+    expect(movePaletteIndex(results.entries, 19, 1)).toBe(20);
+    expect(movePaletteIndex(results.entries, 20, 1)).toBe(21);
+    expect(movePaletteIndex(results.entries, 21, 1)).toBe(22);
+    expect(movePaletteIndex(results.entries, 22, 1)).toBe(23);
+    expect(movePaletteIndex(results.entries, 23, 1)).toBe(0);
+    expect(movePaletteIndex(results.entries, 23, -1)).toBe(22);
+    expect(movePaletteIndex(results.entries, 20, -1)).toBe(19);
   });
 
   it('falls back to file rows as the first selectable entries when only Files match', () => {
@@ -366,7 +388,7 @@ describe('filterPaletteCommands', () => {
       'generate-title',
     ]);
     expect(filterPaletteCommands(commands, 'SETTINGS').map((c) => c.id)).toEqual(['settings']);
-    expect(filterPaletteCommands(commands, 'clipboard').map((c) => c.id)).toEqual(['export-session']);
+    expect(filterPaletteCommands(commands, 'clipboard').map((c) => c.id)).toEqual(['export-session', 'copy-session-id', 'copy-project']);
     expect(filterPaletteCommands(commands, 'save').map((c) => c.id)).toEqual([
       'save-session-export',
     ]);
@@ -378,7 +400,7 @@ describe('filterPaletteCommands', () => {
       'search-sessions',
       'find-in-session',
     ]);
-    expect(filterPaletteCommands(commands, 'quick').map((c) => c.id)).toEqual(['open-file']);
+    expect(filterPaletteCommands(commands, 'quick').map((c) => c.id)).toEqual(['open-file', 'open-project']);
     expect(filterPaletteCommands(commands, 'transcript').map((c) => c.id)).toEqual(['find-in-session']);
     expect(filterPaletteCommands(commands, 'terminal').map((c) => c.id)).toEqual(['toggle-terminal']);
     expect(filterPaletteCommands(commands, 'shell').map((c) => c.id)).toEqual([
@@ -394,6 +416,10 @@ describe('filterPaletteCommands', () => {
     expect(filterPaletteCommands(commands, 'project').map((c) => c.id)).toEqual([
       'home',
       'open-project',
+      'select-project',
+      'open-folder',
+      'copy-project',
+      'move-session',
     ]);
     expect(filterPaletteCommands(commands, '').map((c) => c.id)).toEqual(commands.map((c) => c.id));
   });
@@ -488,13 +514,13 @@ describe('paletteResults + keyboard navigation', () => {
 
   it('orders matching commands first, then sessions, and keys entries stably', () => {
     const all = paletteResults(commands, sessions, '');
-    expect(all.commands).toHaveLength(39);
+    expect(all.commands).toHaveLength(61);
     expect(all.sessions).toHaveLength(2);
-    expect(all.entries).toHaveLength(41);
+    expect(all.entries).toHaveLength(63);
     expect(all.entries[0]?.kind).toBe('command');
-    expect(all.entries[39]?.kind).toBe('session');
+    expect(all.entries[61]?.kind).toBe('session');
     expect(paletteEntryKey(all.entries[0] as PaletteEntry)).toBe('command:new-session');
-    expect(paletteEntryKey(all.entries[39] as PaletteEntry)).toBe('session:tc-1');
+    expect(paletteEntryKey(all.entries[61] as PaletteEntry)).toBe('session:tc-1');
 
     const filtered = paletteResults(commands, sessions, 'session');
     expect(filtered.commands.map((c) => c.id)).toEqual([
@@ -506,17 +532,23 @@ describe('paletteResults + keyboard navigation', () => {
       'next-session',
       'previous-unseen',
       'next-unseen',
+      'open-project',
       'rename-session',
       'export-session',
       'save-session-export',
       'import-session',
       'fork-session',
       'delete-session',
+      'archived-sessions',
+      'copy-session-id',
+      'archive-session',
+      'move-session',
+      'close-tab',
     ]);
     expect(filtered.sessions.map((s) => s.id)).toEqual(['aurora-1']);
-    expect(filtered.entries).toHaveLength(15);
+    expect(filtered.entries).toHaveLength(21);
     // Commands come before recent sessions in keyboard order.
-    expect(filtered.entries[14]?.kind).toBe('session');
+    expect(filtered.entries[20]?.kind).toBe('session');
   });
 
   it('orders pinned recent sessions first in palette results', () => {
@@ -595,4 +627,72 @@ it('lists saved models under their actual preset numbers and marks a stale entry
   expect(filterPaletteCommands(commands, 'model preset')).toEqual([
     expect.objectContaining({ id: 'model-preset-7', shortcut: 'Alt+7', disabled: true }),
   ]);
+});
+
+
+describe('Project, command and archived session scopes', () => {
+  const projects = Array.from({ length: 7 }, (_, index) => ({
+    name: 'Project ' + index,
+    path: 'C:/Workspace/p' + index,
+    isCurrent: index === 0,
+    sessionCount: index,
+    updatedAt: NOW - HOUR * index,
+  }));
+  const commands = paletteCommands(commandInput());
+  const sessions = [session({ title: 'Project notes' })];
+  const files = [{ name: 'project.ts', path: 'src/project.ts', dir: 'src' }];
+
+  it('limits recent projects to five and searches every name or folder on demand', () => {
+    const recent = paletteResults(commands, sessions, '', [], [], { mode: 'quick', projects });
+    expect(recent.projects.map(({ project }) => project.path)).toEqual(projects.slice(0, 5).map(({ path }) => path));
+    expect(recent.entries.map(paletteEntryKey)).toEqual([
+      ...projects.slice(0, 5).map(({ path }) => 'project:' + path),
+      'session:' + sessions[0]!.id,
+      'command:open-folder',
+    ]);
+    const all = paletteResults(commands, sessions, 'project', [], files, { mode: 'quick', projects });
+    expect(all.projects).toHaveLength(7);
+    expect(all.entries.slice(7).map((entry) => entry.kind)).toEqual(['session', 'file', 'command']);
+    const folder = paletteResults(commands, sessions, 'C:/workspace/p6', [], files, { mode: 'projects', projects });
+    expect(folder.entries.map(paletteEntryKey)).toEqual(['project:C:/Workspace/p6']);
+    const windows = paletteResults(commands, sessions, projects[6]!.path.replaceAll('/', String.fromCharCode(92)), [], [], {
+      mode: 'projects', projects,
+    });
+    expect(windows.entries.map(paletteEntryKey)).toEqual(['project:C:/Workspace/p6']);
+  });
+
+  it('keeps command-only results local and omits the command that opened the scope', () => {
+    const only = paletteResults(commands, sessions, '', [], files, { mode: 'commands', projects });
+    expect(only.commands).toEqual(commands.filter((command) => command.id !== 'search-commands'));
+    expect(only.entries.every((row) => row.kind === 'command')).toBe(true);
+    expect(only.files).toEqual([]);
+    expect(only.sessions).toEqual([]);
+    expect(only.projects).toEqual([]);
+  });
+
+  it('does not conflate archived and ordinary conversations or include worker threads', () => {
+    const newer = session({ title: 'Newer', updated_at: NOW });
+    const older = session({ title: 'Older', updated_at: NOW - HOUR });
+    const only = paletteResults(commands, sessions, '', [older.id], files, {
+      mode: 'archived', projects, archived: [older, session({ parent_id: older.id }), newer],
+    });
+    expect(only.entries.map(paletteEntryKey)).toEqual(['session:' + newer.id, 'session:' + older.id]);
+  });
+
+  it('shows live availability for agent, tab, archive, attachment and stop actions', () => {
+    const pending = paletteCommands(commandInput({ worker: true, busy: true, cancelling: true, hasProject: false }));
+    for (const id of ['archive-session', 'move-session', 'copy-project', 'previous-tab', 'next-tab', 'close-tab',
+      'reopen-tab', 'cycle-agent', 'reverse-cycle-agent', 'open-folder', 'attach-file', 'stop-prompt']) {
+      expect(pending.find((c) => c.id === id)?.disabled, id).toBe(true);
+    }
+    const available = paletteCommands(commandInput({
+      archived: true, canCycleAgent: true, hasOtherTabs: true, hasActiveTab: true, canReopenTab: true, canAttachFile: true,
+    }));
+    expect(available.some((c) => c.id === 'archive-session')).toBe(false);
+    for (const id of ['unarchive-session', 'move-session', 'copy-project', 'previous-tab', 'next-tab', 'close-tab',
+      'reopen-tab', 'cycle-agent', 'reverse-cycle-agent', 'open-folder', 'attach-file']) {
+      expect(available.find((c) => c.id === id)?.disabled, id).toBe(false);
+    }
+    expect(paletteCommands(commandInput({ busy: true })).find((c) => c.id === 'stop-prompt')?.disabled).toBe(false);
+  });
 });

@@ -9,6 +9,7 @@ pub mod bash;
 pub mod edit;
 pub mod env_secrets;
 pub mod file_tracker;
+pub mod formatter;
 pub mod glob;
 pub mod grep;
 pub mod list;

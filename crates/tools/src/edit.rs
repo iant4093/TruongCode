@@ -90,13 +90,21 @@ struct ViewLine<'a> {
 /// freshness check → three-tier match → snapshot → write → update tracker →
 /// unified diff + LSP diagnostics. See the module docs for the matching tiers
 /// and their similarity threshold.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct EditTool;
+#[derive(Debug, Clone, Default)]
+pub struct EditTool {
+    formatters: crate::formatter::Formatters,
+}
 
 impl EditTool {
     /// Create the `edit` tool.
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Install trusted formatter commands for this runtime.
+    pub fn with_formatters(mut self, formatters: crate::formatter::Formatters) -> Self {
+        self.formatters = formatters;
+        self
     }
 }
 
@@ -208,7 +216,7 @@ impl Tool for EditTool {
             )));
         }
 
-        let (new_content, replacements) = replace_in_source(
+        let (mut new_content, replacements) = replace_in_source(
             &source,
             &args.old_string,
             &args.new_string,
@@ -230,6 +238,10 @@ impl Tool for EditTool {
             .await
             .map_err(|error| ToolError::Snapshot(error.to_string()))?;
 
+        let mut report = crate::formatter::Report::default();
+        self.formatters
+            .apply(ctx, &guarded, &mut new_content, &mut report)
+            .await?;
         let new_content = commit_text(
             ctx,
             args.path,
@@ -246,7 +258,9 @@ impl Tool for EditTool {
 
         let plural = if replacements == 1 { "" } else { "s" };
         Ok(ToolOutput {
-            content: format!("Edited {display} ({replacements} replacement{plural})"),
+            content: report.describe(format!(
+                "Edited {display} ({replacements} replacement{plural})"
+            )),
             diff: Some(diff),
             metadata: json!({
                 "path": target,

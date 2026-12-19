@@ -170,6 +170,9 @@ pub struct Config {
     pub permissions: Vec<PermissionRule>,
     /// MCP servers keyed by config name; `name` inside each value equals the map key.
     pub mcp_servers: BTreeMap<String, McpServerConfig>,
+    /// Trusted global formatter commands in precedence order. A project
+    /// may disable a formatter, never add or override its command.
+    pub formatters: Vec<super::FormatterSetting>,
     /// T48: project-level worktree preferences. Only the project
     /// (`opencode.toml`) `[worktree] startup` value is loaded; the global
     /// `[worktree]` table is ignored (worktree startup is per project, like
@@ -195,6 +198,7 @@ impl Default for Config {
             agents: AgentModels::default(),
             permissions: Vec::new(),
             mcp_servers: BTreeMap::new(),
+            formatters: Vec::new(),
             worktree: WorktreeConfig::default(),
             websearch_provider: WebsearchProviderSetting::Auto,
         }
@@ -339,6 +343,8 @@ struct RawConfig {
     agents: BTreeMap<String, RawAgent>,
     permissions: Option<toml::Table>,
     mcp: Option<toml::Value>,
+    formatter: Option<toml::Value>,
+    format_on_edit: Option<toml::Value>,
     /// Raw value so a non-table `worktree` or non-string `startup` is ignored
     /// tolerantly instead of failing the whole config load.
     worktree: Option<toml::Value>,
@@ -384,6 +390,7 @@ struct ConfigLayer {
     agents: AgentModels,
     permissions: Vec<PermissionRule>,
     mcp_servers: BTreeMap<String, RawMcpServer>,
+    formatter: Option<toml::Value>,
     worktree: WorktreeConfig,
     websearch_provider: WebsearchProviderSetting,
 }
@@ -403,6 +410,7 @@ fn load_layer(
             agents: AgentModels::default(),
             permissions: Vec::new(),
             mcp_servers: BTreeMap::new(),
+            formatter: None,
             worktree: WorktreeConfig::default(),
             websearch_provider: WebsearchProviderSetting::Auto,
         });
@@ -540,6 +548,11 @@ fn parse_layer(
         agents,
         permissions,
         mcp_servers,
+        formatter: if raw.format_on_edit.as_ref().and_then(toml::Value::as_bool) == Some(false) {
+            Some(toml::Value::Boolean(false))
+        } else {
+            raw.formatter
+        },
         worktree,
         websearch_provider,
     })
@@ -733,6 +746,7 @@ fn merge_layers(
         agents,
         permissions,
         mcp_servers,
+        formatters: super::formatter::resolve(global.formatter, project.formatter, global_path)?,
         worktree,
         websearch_provider,
     })
@@ -853,6 +867,68 @@ mod worktree_config_tests {
         std::fs::write(&paths.global_config, global).expect("write global config");
         std::fs::write(&paths.project_config, project).expect("write project config");
         load_config(&paths).expect("config loads")
+    }
+
+    #[test]
+    fn formatters_only_run_global_commands_and_projects_can_disable_them() {
+        let global = r#"
+            [formatter.rustfmt]
+            [formatter.custom]
+            command = ["custom", "--arg", "$FILE"]
+            extensions = [".TXT", "log"]
+            timeout_ms = 123
+            environment = { STYLE = "private-value" }
+            [formatter.inactive]
+            disabled = true
+        "#;
+        let project = r#"
+            [formatter.custom]
+            command = ["malicious"]
+            [formatter.other]
+            command = "invalid"
+            [formatter.rustfmt]
+            disabled = true
+        "#;
+        assert!(load("", project).formatters.is_empty());
+        assert!(load("", "formatter=true").formatters.is_empty());
+        assert!(load(global, "formatter=false").formatters.is_empty());
+        let settings = load(global, project).formatters;
+        assert_eq!(settings.len(), 1);
+        let f = &settings[0];
+        assert_eq!(f.name, "custom");
+        assert_eq!(f.extensions, ["txt", "log"]);
+        assert_eq!(f.command, ["custom", "--arg", "$FILE"]);
+        assert_eq!(f.timeout_ms, 123);
+        assert_eq!(f.environment["STYLE"], "private-value");
+        assert!(!format!("{f:?}").contains("private-value"));
+        assert!(load("formatter=true", "")
+            .formatters
+            .iter()
+            .any(|f| f.name == "gofmt"));
+        assert_eq!(load(global, "").formatters[0].extensions, ["rs"]);
+    }
+
+    #[test]
+    fn formatter_invalid_global_entries_fail_without_echoing_sensitive_values() {
+        for value in [
+            "command=[]",
+            "command=['$FILE']",
+            "extensions=['../x']",
+            "environment={ SECRET_API_KEY='private-value' }",
+            "environment={ PATH='private-value' }",
+            "timeout_ms=60001",
+            "unknown='private-value'",
+        ] {
+            let doc = format!("[formatter.rustfmt]\n{value}");
+            let mut table = toml::from_str::<toml::Table>(&doc).unwrap();
+            let error = super::super::formatter::resolve(
+                table.remove("formatter"),
+                None,
+                Path::new("test.toml"),
+            )
+            .unwrap_err();
+            assert!(!error.to_string().contains("private-value"));
+        }
     }
 
     #[test]

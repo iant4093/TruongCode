@@ -10,6 +10,7 @@ const sections: Record<SettingsTabId, readonly Section[]> = {
     ['Follow-up behavior', 'composer steer queue follow up messages'],
     ['Submit question answers with', 'enter keyboard return shortcut'],
     ['Spellcheck', 'spelling editor'],
+    ['Format on edit', 'formatter auto format after changes rustfmt prettier gofmt ruff'],
     ['Auto-accept permissions by default', 'approval access allow edits'],
     ['Background shells', 'auto resume when command finishes bash'],
     ['Web search', 'tavily exa api key default provider keyless'],

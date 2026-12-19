@@ -134,7 +134,10 @@ const MAC_KEYS: Record<KeymapActionId, string[]> = {
   toggleBrowser: ['⌃⌘B'],
   toggleHome: ['⌘B'],
   openSettings: ['⌘,'],
-  openProject: ['⌘O', '⇧⌘O'],
+  openProject: ['⌘O'],
+  selectProject: ['⇧⌘O'],
+  searchCommands: ['⇧⌘K'],
+  attachFile: ['⌘U'],
   focusComposer: ['⌃L'],
   togglePromptMode: ['⇧⌘X'],
   newSession: ['⌘T', '⌘N'],
@@ -184,7 +187,10 @@ const OTHER_KEYS: Record<KeymapActionId, string[]> = {
   toggleBrowser: ['Ctrl+Alt+B'],
   toggleHome: ['Ctrl+B'],
   openSettings: ['Ctrl+,'],
-  openProject: ['Ctrl+O', 'Ctrl+Shift+O'],
+  openProject: ['Ctrl+O'],
+  selectProject: ['Ctrl+Shift+O'],
+  searchCommands: ['Ctrl+Shift+K'],
+  attachFile: ['Ctrl+U'],
   focusComposer: ['Ctrl+L'],
   togglePromptMode: ['Ctrl+Shift+X'],
   newSession: ['Ctrl+T', 'Ctrl+N'],
@@ -230,6 +236,9 @@ describe('action registry', () => {
       'searchSessions',
       'newSession',
       'openProject',
+      'selectProject',
+      'searchCommands',
+      'attachFile',
       'openSettings',
       'findInSession',
       'goBack',
@@ -272,7 +281,7 @@ describe('action registry', () => {
     // T271: Add selection to chat from a source file.
     // T278: Back, Forward, MCP servers and Providers.
     // T285: nine independently rebindable model presets.
-    expect(ACTION_IDS).toHaveLength(47);
+    expect(ACTION_IDS).toHaveLength(50);
     expect(KEYMAP_GROUPS.map((group) => group.title)).toEqual([
       'General',
       'Tabs',
@@ -579,8 +588,8 @@ describe('conflict detection and editing helpers', () => {
     expect(conflict?.message).toContain('⌘B');
     // Conflicts check every chord of the other action, including second chords.
     const second = checkKeymapChord('Mod+Shift+O', 'commandPalette', null, {}, true);
-    expect(second).toMatchObject({ kind: 'conflict', actionId: 'openProject' });
-    expect(second?.message).toContain('Open project');
+    expect(second).toMatchObject({ kind: 'conflict', actionId: 'selectProject' });
+    expect(second?.message).toContain('Select project');
     // Non-mac names/actions use Ctrl spellings and the same detection.
     const win = checkKeymapChord('Mod+B', 'commandPalette', 0, {}, false);
     expect(win).toMatchObject({ kind: 'conflict', actionId: 'toggleHome' });
@@ -1399,7 +1408,7 @@ describe('Settings → Shortcuts model', () => {
       'Models',
       'Terminal',
     ]);
-    expect(shortcutRowCounts(mac)).toEqual({ editable: 47, fixed: 14 });
+    expect(shortcutRowCounts(mac)).toEqual({ editable: 50, fixed: 14 });
     for (const group of mac) {
       for (const row of group.rows) {
         if (row.kind === 'action') {
@@ -1413,7 +1422,7 @@ describe('Settings → Shortcuts model', () => {
       }
     }
     const other = shortcutGroups(false);
-    expect(shortcutRowCounts(other)).toEqual({ editable: 47, fixed: 14 });
+    expect(shortcutRowCounts(other)).toEqual({ editable: 50, fixed: 14 });
     for (const group of other) {
       for (const row of group.rows) {
         if (row.kind === 'action') expect(row.keys, row.action.id).toEqual(OTHER_KEYS[row.action.id]);
@@ -1477,8 +1486,11 @@ describe('Settings → Shortcuts model', () => {
     expect(text).toContain('⌃⌘B');
     expect(text).toContain('⌃`');
     expect(text).not.toContain('⇧⌘E');
-    // No fabricated shortcut for the un-wired image attach (⌘U).
-    expect(text).not.toMatch(/⌘U/);
+    // Mod+U now targets the workspace file attachment picker only.
+    const attach = shortcutGroups(true).flatMap((group) => group.rows)
+      .find((row) => row.kind === 'action' && row.action.id === 'attachFile');
+    expect(attach?.keys).toEqual(['⌘U']);
+    expect(text).not.toContain('Attach image');
   });
 
   it('renders overrides, unbinds and customization flags in the editor rows', () => {
@@ -1720,5 +1732,34 @@ describe('T66 unseen-navigation keymap actions', () => {
     expect(sanitizeKeymapOverrides({ previousUnseen: ['Alt+Shift+U'] }, false)).toEqual({
       previousUnseen: ['Alt+Shift+U'],
     });
+  });
+});
+
+
+describe('Quick switcher shortcuts', () => {
+  it('keeps the project, command and file scopes independently rebindable', () => {
+    for (const mac of [true, false]) {
+      const map = effectiveKeymap({}, mac);
+      for (const [key, action] of Object.entries({
+        'Mod+O': 'openProject', 'Mod+Shift+O': 'selectProject', 'Mod+P': 'quickOpen',
+        'Mod+K': 'commandPalette', 'Mod+Shift+K': 'searchCommands', 'Mod+U': 'attachFile',
+      })) {
+        expect(resolveKeymapAction(eventFor(key, mac), map, mac)).toBe(action);
+      }
+      const custom = effectiveKeymap({ openProject: [], selectProject: ['F6'], searchCommands: [], attachFile: ['F7'] }, mac);
+      expect(resolveKeymapAction(eventFor('Mod+O', mac), custom, mac)).toBeNull();
+      expect(resolveKeymapAction(eventFor('F6', mac), custom, mac)).toBe('selectProject');
+      expect(resolveKeymapAction(eventFor('Mod+U', mac), custom, mac)).toBeNull();
+      expect(resolveKeymapAction(eventFor('F7', mac), custom, mac)).toBe('attachFile');
+    }
+  });
+
+  it('respects older custom assignments that overlap new defaults', () => {
+    const saved = { openProject: ['Mod+Shift+O'], newSession: ['Mod+U'], quickOpen: ['Mod+Shift+K'] };
+    for (const mac of [true, false]) {
+      const migrated = sanitizeKeymapOverrides(saved, mac);
+      expect(migrated).toEqual({ ...saved, selectProject: [], searchCommands: [], attachFile: [] });
+      expect(sanitizeKeymapOverrides(migrated, mac)).toEqual(migrated);
+    }
   });
 });

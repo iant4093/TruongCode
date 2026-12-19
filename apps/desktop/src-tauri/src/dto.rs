@@ -243,7 +243,7 @@ impl From<&Message> for MessageDto {
             id: message.id,
             session_id: message.session_id,
             role: message.role,
-            parts: message.parts.clone(),
+            parts: message.public_parts().cloned().collect(),
             created_at: message.created_at,
         }
     }
@@ -392,6 +392,12 @@ pub struct SettingsOverview {
     /// `set_auto_resume`.
     #[serde(default = "default_auto_resume")]
     pub auto_resume: bool,
+    /// Global preference, distinct from project opt-outs. No formatter
+    /// commands, arguments or environment values cross the IPC boundary.
+    #[serde(default)]
+    pub format_on_edit: bool,
+    #[serde(default)]
+    pub formatter_count: usize,
     /// Global subagent (Explore) model setting (T41): the model used by
     /// Explore subagents, compaction and Automatic title generation, read from
     /// `[agents.explore] model` in the global config, or `None` for

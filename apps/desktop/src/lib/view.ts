@@ -42,10 +42,19 @@ export interface ShortcutHints {
   settings: string;
   /** mod+shift+o — recent-project switcher. */
   projectSwitch: string;
-  /** mod+o — open the recent-project switcher / folder dialog. */
+  /** mod+o — open recent projects, sessions and files. */
   openProject: string;
   /** mod+k / mod+shift+p — command palette (OpenCode `command.palette`). */
   palette: string;
+  searchCommands: string;
+  attachFile: string;
+  archiveSession: string;
+  toggleAutoAccept: string;
+  prevTab: string;
+  nextTab: string;
+  zoomIn: string;
+  zoomOut: string;
+  zoomReset: string;
   /** mod+' — open/focus the composer model picker (OpenCode `model.choose`). */
   modelPicker: string;
   /** ctrl+l — focus the composer prompt (OpenCode `input.focus`). */
@@ -117,9 +126,18 @@ export function shortcutHints(isMac: boolean, overrides: KeymapOverrides = {}): 
     newSession: label('newSession'),
     newSessionAlt: label('newSession', 1),
     settings: label('openSettings'),
-    projectSwitch: label('openProject', 1) || label('openProject'),
+    projectSwitch: label('selectProject'),
     openProject: label('openProject'),
     palette: label('commandPalette'),
+    searchCommands: label('searchCommands'),
+    attachFile: label('attachFile'),
+    archiveSession: label('archiveSession'),
+    toggleAutoAccept: label('toggleAutoAccept'),
+    prevTab: label('prevTab'),
+    nextTab: label('nextTab'),
+    zoomIn: formatChord('Mod+=', isMac),
+    zoomOut: formatChord('Mod+-', isMac),
+    zoomReset: formatChord('Mod+0', isMac),
     modelPicker: label('pickModel'),
     focusComposer: label('focusComposer'),
     togglePromptMode: label('togglePromptMode'),

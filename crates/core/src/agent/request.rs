@@ -123,6 +123,7 @@ pub(crate) fn last_cacheable_part_index(parts: &[MessagePart]) -> Option<usize> 
             | MessagePart::ToolResult { .. }
             | MessagePart::Compaction { .. } => Some(index),
             MessagePart::Reasoning { .. }
+            | MessagePart::ProviderReplay(_)
             | MessagePart::StepMeta { .. }
             | MessagePart::Image { .. }
             | MessagePart::Document { .. } => None,

@@ -609,6 +609,10 @@ export function PreferencesPanel({
   autoResumePending,
   autoResumeError,
   onSetAutoResume,
+  formatOnEdit,
+  formatterCount,
+  formatPending,
+  onSetFormatOnEdit,
   websearchProvider = 'auto',
   websearchProviderReady = true,
   websearchProviderPending = false,
@@ -635,6 +639,10 @@ export function PreferencesPanel({
   autoResumePending: boolean;
   autoResumeError: string | null;
   onSetAutoResume: (enabled: boolean) => void;
+  formatOnEdit?: boolean;
+  formatterCount?: number;
+  formatPending?: boolean;
+  onSetFormatOnEdit?: (enabled: boolean) => void;
   /** T116: saved/optimistic default web-search provider preference. */
   websearchProvider?: WebsearchProviderId;
   /** False until the settings overview has loaded provider/key presence. */
@@ -735,6 +743,19 @@ export function PreferencesPanel({
             checked={preferences.spellcheck}
             onChange={(next) => onChangePreferences({ spellcheck: next })}
             label="Spellcheck"
+          />
+        </Row>
+        <Row
+          title="Format on edit"
+          description={formatOnEdit && formatterCount === 0
+            ? 'Enabled globally. No formatting rules are active in this project.'
+            : 'Use installed formatters on files the agent changes. Formatting runs on a temporary copy and follows shell permissions.'}
+        >
+          <ToggleSwitch
+            checked={formatOnEdit ?? false}
+            label="Format on edit"
+            disabled={locked || board.busy || formatPending || formatOnEdit === undefined || !onSetFormatOnEdit}
+            onChange={(enabled) => onSetFormatOnEdit?.(enabled)}
           />
         </Row>
         <Row

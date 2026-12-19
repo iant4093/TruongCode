@@ -1776,3 +1776,254 @@ async fn responses_rejects_truncated_tool_turn_even_with_chat_done_sentinel() {
         assert_eq!(server.requests().len(), 1);
     }
 }
+
+#[tokio::test]
+async fn responses_preserve_interleaved_summaries_empty_reasoning_phases_and_call_order() {
+    let first = json!([
+        {"id":"rs_1","type":"reasoning","encrypted_content":"proof_1","summary":[
+            {"type":"summary_text","text":"Café."},{"type":"summary_text","text":" Next."}
+        ]},
+        {"id":"msg_1","type":"message","role":"assistant","phase":"commentary","status":"completed","content":[
+            {"type":"output_text","text":"Checking."}
+        ]},
+        {"id":"fc_1","type":"function_call","call_id":"call_a","name":"read","arguments":"{}","status":"completed"},
+        {"id":"rs_2","type":"reasoning","encrypted_content":"proof_2","summary":[]},
+        {"id":"fc_2","type":"function_call","call_id":"call_b","name":"read","arguments":"{}","status":"completed"}
+    ]);
+    let server = MockServer::start(vec![
+        responses_turn(vec![
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"rs_1","encrypted_content":null}}),
+            json!({"type":"response.reasoning_summary_text.delta","item_id":"rs_1","summary_index":0,"delta":"Caf"}),
+            json!({"type":"response.output_text.delta","output_index":1,"item_id":"msg_1","delta":"Checking"}),
+            json!({"type":"response.reasoning_summary_text.delta","item_id":"rs_1","summary_index":1,"delta":" Next."}),
+            json!({"type":"response.reasoning_summary_part.done","item_id":"rs_1","summary_index":0,"part":{"type":"summary_text","text":"Café."}}),
+            json!({"type":"response.output_item.done","output_index":0,"item":first[0]}),
+            json!({"type":"response.output_item.done","output_index":4,"item":first[4]}),
+            json!({"type":"response.completed","response":{"status":"completed","output":first}}),
+        ]),
+        responses_turn(vec![json!({"type":"response.completed","response":{"status":"completed","output":[]}})]),
+    ]).await;
+    let p = provider(&format!("{}/v1/responses", server.base_url));
+    let mut req = base_request();
+    let chunks = collect_chunks(&p, req.clone()).await;
+    assert!(!format!("{chunks:?}").contains("proof_"));
+    let mut parts = Vec::new();
+    let mut seen_calls = Vec::new();
+    for c in ok_chunks(&chunks) {
+        match c {
+            StreamChunk::ReasoningDelta(delta) => parts.push(MessagePart::reasoning(delta, None)),
+            StreamChunk::TextDelta(delta) => parts.push(MessagePart::text(delta)),
+            StreamChunk::ProviderReplay(meta) => {
+                let record = serde_json::to_string(&meta).unwrap();
+                for secret in ["test-key", "Checking", "Café", " Next.", &server.base_url] {
+                    assert!(!record.contains(secret));
+                }
+                parts.push(MessagePart::ProviderReplay(meta.clone()));
+            }
+            StreamChunk::ToolCallStart { call_id, .. } => seen_calls.push(call_id.as_str()),
+            StreamChunk::ReasoningSignature(_) => panic!("not an Anthropic signature"),
+            _ => {}
+        }
+    }
+    assert_eq!(seen_calls, ["call_a", "call_b"]);
+    assert_eq!(
+        parts
+            .iter()
+            .filter(|part| matches!(part, MessagePart::ProviderReplay(_)))
+            .count(),
+        1
+    );
+    let tool_call = |id: &&str| MessagePart::tool_call(*id, "read", json!({}));
+    parts.extend(seen_calls.iter().map(tool_call));
+    req.messages
+        .push(Message::new(Uuid::nil(), Role::Assistant, parts, 1001));
+    for id in seen_calls {
+        req.messages.push(Message::new(
+            Uuid::nil(),
+            Role::Tool,
+            vec![MessagePart::tool_result(id, "read", "ok", false, false)],
+            1002,
+        ));
+    }
+    ok_chunks(&collect_chunks(&p, req).await);
+    let recorded = server.requests();
+    let body = &recorded[1].body;
+    assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+    let input = body["input"].as_array().unwrap();
+    assert_eq!(&input[1..6], first.as_array().unwrap());
+    assert_eq!(input[6]["call_id"], "call_a");
+    assert_eq!(input[7]["call_id"], "call_b");
+    assert_eq!(input.len(), 8);
+}
+
+#[tokio::test]
+async fn responses_native_items_are_bound_to_route_model_credential_and_unchanged_content() {
+    let turn = responses_turn(vec![
+        json!({"type":"response.completed","response":{"output":[
+            {"id":"rs_test","type":"reasoning","encrypted_content":"private-proof","summary":[{"type":"summary_text","text":"private-summary"}]},
+            {"id":"msg_test","type":"message","phase":"final_answer","content":[{"type":"output_text","text":"visible"}]}
+        ]}}),
+    ]);
+    let server = MockServer::start(vec![turn; 9]).await;
+    let route = format!("{}/v1/responses", server.base_url);
+    let client = provider(&route);
+    let mut req = base_request();
+    let output = collect_chunks(&client, req.clone()).await;
+    let replay = ok_chunks(&output)
+        .into_iter()
+        .find_map(|c| match c {
+            StreamChunk::ProviderReplay(r) => Some(r.clone()),
+            _ => None,
+        })
+        .unwrap();
+    req.messages.push(Message::new(
+        Uuid::nil(),
+        Role::Assistant,
+        vec![
+            MessagePart::reasoning("private-summary", None),
+            MessagePart::text("visible"),
+            MessagePart::ProviderReplay(replay),
+        ],
+        1001,
+    ));
+    ok_chunks(&collect_chunks(&client, req.clone()).await);
+    let changed_model = CompletionRequest {
+        model_id: "other".to_owned(),
+        ..req.clone()
+    };
+    ok_chunks(&collect_chunks(&client, changed_model).await);
+    for other in [
+        provider(&format!("{}/another/responses", server.base_url)),
+        provider(&route).with_provider_id("other"),
+        OpenAiCompatProvider::new(OpenAiCompatConfig {
+            base_url: route,
+            api_key: "new-key".into(),
+        }),
+    ] {
+        ok_chunks(&collect_chunks(&other, req.clone()).await);
+    }
+    let mut edited = req.clone();
+    edited.messages[1].parts[1] = MessagePart::text("edited");
+    ok_chunks(&collect_chunks(&client, edited).await);
+    let mut corrupt = req.clone();
+    let MessagePart::ProviderReplay(record) = &mut corrupt.messages[1].parts[2] else {
+        panic!("missing replay record")
+    };
+    record.data["items"][0][1]["encrypted"] = json!("tamper");
+    ok_chunks(&collect_chunks(&client, corrupt).await);
+    // A Chat Completions route uses a different wire dialect. Inspect its
+    // request even though this stub sends a Responses-shaped reply.
+    let _ = collect_chunks(&provider(&server.base_url), req).await;
+    let recorded = server.requests();
+    assert_eq!(recorded.len(), 9);
+    assert_eq!(
+        recorded[1].body["input"][1]["encrypted_content"],
+        "private-proof"
+    );
+    assert_eq!(recorded[1].body["input"][2]["phase"], "final_answer");
+    for request in &recorded[2..] {
+        let raw = request.body.to_string();
+        for marker in [
+            "private-proof",
+            "private-summary",
+            "rs_test",
+            "msg_test",
+            "tamper",
+        ] {
+            assert!(!raw.contains(marker), "leaked {marker}");
+        }
+        assert!(raw.contains("visible") || raw.contains("edited"));
+    }
+    assert_eq!(recorded[6].body["input"][1]["content"], "edited");
+}
+
+#[tokio::test]
+async fn encrypted_rejections_obey_veto_and_omit_provider_echoes_without_masking_context_limits() {
+    const REJECTED: &str = "invalid_encrypted_content";
+    let first = responses_turn(vec![
+        json!({"type":"response.completed","response":{"output":[
+            {"type":"reasoning","id":"rs_1","encrypted_content":"private-proof","summary":[]},
+            {"type":"message","id":"msg_1","content":[{"type":"output_text","text":"Done."}]}
+        ]}}),
+    ]);
+    let mut turns = vec![first];
+    let cases = [
+        (REJECTED, "private-proof", None, Some(REJECTED)),
+        (
+            REJECTED,
+            "private-proof",
+            Some(("x-should-retry", "false")),
+            None,
+        ),
+        (
+            REJECTED,
+            "private-proof",
+            Some(("retry-after", "120")),
+            None,
+        ),
+        (
+            "bad_field",
+            "invalid_encrypted_content private-proof",
+            None,
+            None,
+        ),
+        (
+            "bad_field",
+            "too many images private-proof",
+            None,
+            Some("Too many images"),
+        ),
+        (
+            "context_length_exceeded",
+            "private-proof",
+            None,
+            Some("context_length_exceeded"),
+        ),
+    ];
+    for (code, message, header, _) in cases {
+        turns.push(CassetteTurn {
+            status: 400,
+            headers: header
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect(),
+            sse_frames: vec![json!({"error":{"code":code,"message":message}}).to_string()],
+        });
+    }
+    let server = MockServer::start(turns).await;
+    let client = provider(&format!("{}/responses", server.base_url));
+    let mut req = base_request();
+    let initial = collect_chunks(&client, req.clone()).await;
+    let replay = ok_chunks(&initial)
+        .into_iter()
+        .find_map(|c| match c {
+            StreamChunk::ProviderReplay(r) => Some(r.clone()),
+            _ => None,
+        })
+        .unwrap();
+    req.messages.push(Message::new(
+        Uuid::nil(),
+        Role::Assistant,
+        vec![
+            MessagePart::text("Done."),
+            MessagePart::ProviderReplay(replay),
+        ],
+        1001,
+    ));
+    for (_, _, _, expected) in cases {
+        let Err(ProviderError::Http {
+            status: 400,
+            message,
+            ..
+        }) = client.stream(req.clone()).await
+        else {
+            panic!("must surface each pre-stream rejection to the runner");
+        };
+        assert!(!message.contains("private-proof"));
+        match expected {
+            Some(expected) => assert_eq!(message, expected),
+            None => assert!(!message.contains(REJECTED)),
+        }
+    }
+    assert_eq!(server.requests().len(), 1 + cases.len());
+}

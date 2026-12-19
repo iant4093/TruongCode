@@ -13,6 +13,7 @@ import {
   PALETTE_FILE_LIMIT,
   paletteCommands,
   type PaletteCommand,
+  type PaletteScope,
   type PaletteCommandId,
 } from '../lib/palette';
 import { shortcutHints } from '../lib/view';
@@ -69,6 +70,7 @@ interface Harness {
   root: Root;
   onCommand: ReturnType<typeof vi.fn>;
   onOpenSession: ReturnType<typeof vi.fn>;
+  onOpenProject: ReturnType<typeof vi.fn>;
   onOpenFile: ReturnType<typeof vi.fn>;
   onDismiss: ReturnType<typeof vi.fn>;
   searchFiles: ReturnType<typeof vi.fn>;
@@ -82,7 +84,7 @@ interface Harness {
 const harnesses: Harness[] = [];
 
 function renderPalette(
-  overrides: {
+  overrides: PaletteScope & {
     commands?: PaletteCommand[];
     sessions?: HomeSession[];
     searchFiles?: (query: string, limit: number) => Promise<WorkspaceFileMatch[]>;
@@ -93,6 +95,7 @@ function renderPalette(
   const root = createRoot(container);
   const onCommand = vi.fn();
   const onOpenSession = vi.fn();
+  const onOpenProject = vi.fn();
   const onOpenFile = vi.fn();
   const onDismiss = vi.fn();
   const searchFiles = vi.fn(
@@ -101,6 +104,11 @@ function renderPalette(
   act(() => {
     root.render(
       createElement(CommandPalette, {
+        mode: overrides.mode,
+        projects: overrides.projects,
+        archived: overrides.archived,
+        projectBlocked: overrides.projectBlocked,
+        onOpenProject,
         commands: overrides.commands ?? COMMANDS,
         sessions: overrides.sessions ?? [SESSION],
         pinnedIds: [],
@@ -129,6 +137,7 @@ function renderPalette(
     root,
     onCommand,
     onOpenSession,
+    onOpenProject,
     onOpenFile,
     onDismiss,
     searchFiles,
@@ -425,5 +434,84 @@ describe('CommandPalette — T69 Files section', () => {
     expect(ids).not.toContain('files-search');
     expect(ids).not.toContain('search-files');
     expect(ids as PaletteCommandId[]).toContain('open-file');
+  });
+});
+
+
+describe('Scoped palette keyboard navigation', () => {
+  const projects = [
+    { path: '/work/a-b', name: 'Docs', isCurrent: true, sessionCount: 1, updatedAt: 1 },
+    { path: '/work/a/b', name: 'Docs', isCurrent: false, sessionCount: 2, updatedAt: 2 },
+  ];
+
+  it('keys same-named projects by exact path and keeps arrow navigation in visual order', async () => {
+    const h = renderPalette({ mode: 'quick', projects, searchFiles: async () => [file('src/docs.txt')] });
+    expect(headings(h.container)).toEqual(['Recent projects', 'Recent sessions']);
+    const first = h.input().getAttribute('aria-activedescendant');
+    expect(activeRow(h.container)?.dataset.path).toBe('/work/a-b');
+    h.key('ArrowDown');
+    expect(h.input().getAttribute('aria-activedescendant')).not.toBe(first);
+    expect(activeRow(h.container)?.dataset.path).toBe('/work/a/b');
+    h.key('ArrowDown');
+    expect(activeRow(h.container)?.textContent).toContain('Session notes');
+    h.key('ArrowUp');
+    h.key('Enter');
+    expect(h.onOpenProject).toHaveBeenCalledWith('/work/a/b');
+    expect(h.onOpenSession).not.toHaveBeenCalled();
+    h.type('docs');
+    await h.advance();
+    expect(headings(h.container)).toEqual(['Projects', 'Files']);
+    h.key('End');
+    h.key('Enter');
+    expect(h.onOpenFile).toHaveBeenCalledWith('src/docs.txt');
+  });
+
+  it('keeps project-only and archived scopes out of workspace file search', async () => {
+    const h = renderPalette({ mode: 'projects', projects });
+    h.type('/work/a/b');
+    h.key('Enter');
+    await h.advance();
+    expect(h.onOpenProject).toHaveBeenCalledWith('/work/a/b');
+    expect(h.searchFiles).not.toHaveBeenCalled();
+    const archived = renderPalette({ mode: 'archived', archived: [{ ...SESSION, id: 'old' }] });
+    archived.type('session');
+    archived.key('Enter');
+    await archived.advance();
+    expect(archived.onOpenSession).toHaveBeenCalledWith('old');
+    expect(archived.searchFiles).not.toHaveBeenCalled();
+    expect(headings(archived.container)).toEqual(['Archived sessions']);
+  });
+
+  it('cancels in-flight file results when switching to commands with >', async () => {
+    const request = deferred<WorkspaceFileMatch[]>();
+    const h = renderPalette({ searchFiles: () => request.promise });
+    h.type('session');
+    await h.advance();
+    h.type('>session');
+    request.resolve([file('stale/session.txt')]);
+    await h.advance();
+    expect(h.searchFiles).toHaveBeenCalledTimes(1);
+    expect(headings(h.container)).toEqual(['Commands']);
+    h.key('Enter');
+    expect(h.onCommand).toHaveBeenCalledWith('new-session');
+    expect(h.onOpenFile).not.toHaveBeenCalled();
+  });
+
+  it('skips locked projects, handles no matches and ignores composing / repeated Enter', () => {
+    const h = renderPalette({ mode: 'quick', projects, projectBlocked: 'Finish the current turn' });
+    expect(activeRow(h.container)?.textContent).toContain('Session notes');
+    const blocked = h.container.querySelector<HTMLElement>('.palette-project-row')!;
+    expect(blocked.getAttribute('aria-disabled')).toBe('true');
+    act(() => blocked.click());
+    for (const options of [{ isComposing: true }, { repeat: true }]) {
+      act(() => h.input().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, ...options })));
+    }
+    expect(h.onOpenProject).not.toHaveBeenCalled();
+    expect(h.onOpenSession).not.toHaveBeenCalled();
+    h.key('Enter');
+    expect(h.onOpenSession).toHaveBeenCalledWith(SESSION.id);
+    h.type('>nothing-here');
+    expect(h.container.querySelector('.palette-empty-hint')?.textContent).toBe('Try a different action.');
+    expect(h.input().hasAttribute('aria-activedescendant')).toBe(false);
   });
 });

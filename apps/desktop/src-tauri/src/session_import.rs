@@ -362,6 +362,9 @@ fn validate_parts(
                     *compacted_up_to_message_id = *mapped;
                 }
             }
+            MessagePart::ProviderReplay(_) => {
+                return Err("Session imports cannot contain private provider data.".into())
+            }
             MessagePart::Text { .. } | MessagePart::Reasoning { .. } => {}
         }
     }
@@ -528,6 +531,28 @@ mod tests {
             ],
             "future_unknown_field": { "tolerated": true }
         })
+    }
+
+    #[test]
+    fn provider_replay_is_private_to_local_storage_on_desktop() {
+        let mut payload = export_json();
+        let private = MessagePart::ProviderReplay(opencode_core::ProviderReplay {
+            provider: "adapter".into(),
+            data: json!({"encrypted":"opaque"}),
+        });
+        let message = opencode_core::Message::new(
+            Uuid::nil(),
+            Role::Assistant,
+            vec![private.clone(), MessagePart::text("answer")],
+            123,
+        );
+        assert_eq!(
+            crate::dto::MessageDto::from(&message).parts,
+            vec![MessagePart::text("answer")]
+        );
+        payload["messages"][1]["parts"][0] = serde_json::to_value(private).unwrap();
+        let error = parse_session_import(&payload.to_string()).unwrap_err();
+        assert!(error.contains("private provider data"));
     }
 
     #[test]

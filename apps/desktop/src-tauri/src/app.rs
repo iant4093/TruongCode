@@ -739,6 +739,7 @@ fn overview_with_custom_agents(runtime: &Runtime, raw: &toml::Table) -> Settings
     attach_custom_skills(runtime, &mut overview);
     attach_mcp_capabilities(&runtime.mcp, &mut overview);
     attach_websearch_key_status(runtime, &mut overview);
+    overview.formatter_count = runtime.loaded.config.formatters.len();
     overview
 }
 
@@ -5025,6 +5026,23 @@ impl AppRuntime {
         .await
     }
 
+    /// Toggle the global post-edit formatter selection without discarding
+    /// custom entries. A project may opt out but cannot enable a program.
+    pub async fn set_format_on_edit(&self, enabled: bool) -> Result<SettingsOverview, String> {
+        self.mutate_live_config(
+            "Finish the current turn before changing formatting.",
+            "formatting preference",
+            |_, table| {
+                if opencode_integrations::config::format_on_edit_setting(table) == enabled {
+                    return Ok(false);
+                }
+                opencode_integrations::config::apply_format_on_edit(table, enabled);
+                Ok(true)
+            },
+        )
+        .await
+    }
+
     /// Shared guarded global-config write + live runtime rebuild used by
     /// permission pattern-rule edits, MCP server mutations, the title model,
     /// the Explore subagent model and the General subagent model (T47).
@@ -5063,7 +5081,9 @@ impl AppRuntime {
                 return Ok(overview);
             }
         }
-        self.begin_transition().await?;
+        // A turn may have started after validation. Recheck idle status under
+        // the transition lock so a settings save never cancels that new turn.
+        self.begin_scoped_idle_transition(&[], busy_message).await?;
         let result: Result<(), String> = async {
             let runtime = self.require_runtime().await?;
             let paths = runtime.loaded.paths.clone();

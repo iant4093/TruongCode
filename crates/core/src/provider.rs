@@ -8,7 +8,7 @@ use futures::Stream;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::message::{Message, TokenUsage};
+use crate::message::{Message, ProviderReplay, TokenUsage};
 use crate::tool::ToolDefinition;
 
 /// HTTP statuses (and 529 overload) the provider retry policy may retry.
@@ -116,10 +116,20 @@ pub enum StreamChunk {
     TextDelta(String),
     ReasoningDelta(String),
     ReasoningSignature(String),
-    ToolCallStart { call_id: String, name: String },
-    ToolCallArgsDelta { call_id: String, delta: String },
+    /// Complete, adapter-validated local state. Never published as a delta.
+    ProviderReplay(ProviderReplay),
+    ToolCallStart {
+        call_id: String,
+        name: String,
+    },
+    ToolCallArgsDelta {
+        call_id: String,
+        delta: String,
+    },
     Usage(TokenUsage),
-    Done { stop_reason: String },
+    Done {
+        stop_reason: String,
+    },
 }
 
 /// Typed provider failures.

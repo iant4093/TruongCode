@@ -11,7 +11,25 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
+  Archive,
+  ArchiveRestore,
   ArrowLeft,
+  ArrowLeftRight,
+  Bot,
+  ChevronLeft,
+  ChevronRight,
+  Command,
+  Copy,
+  Folder,
+  FolderSearch,
+  LockKeyhole,
+  PanelLeft,
+  Paperclip,
+  RotateCcw,
+  ShieldCheck,
+  Square,
+  ZoomIn,
+  ZoomOut,
   ArrowRight,
   Plug,
   KeyRound,
@@ -56,6 +74,9 @@ import {
   paletteEntryKey,
   paletteResults,
   type PaletteCommandId,
+  type PaletteScope,
+  type PaletteMode,
+  type PaletteGroup,
   type PaletteCommand,
   type PaletteEntry,
 } from '../lib/palette';
@@ -63,6 +84,29 @@ import { formatRelativeTime } from '../lib/format';
 import { homeSessionProject, homeSessionTitle } from '../lib/home';
 
 const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
+  'search-commands': Command,
+  'select-project': FolderSearch,
+  'open-folder': FolderOpen,
+  'archived-sessions': Archive,
+  'copy-session-id': Copy,
+  'copy-project': Copy,
+  'archive-session': Archive,
+  'unarchive-session': ArchiveRestore,
+  'move-session': ArrowLeftRight,
+  'toggle-sidebar': PanelLeft,
+  'previous-tab': ChevronLeft,
+  'next-tab': ChevronRight,
+  'close-tab': X,
+  'reopen-tab': RotateCcw,
+  'zoom-in': ZoomIn,
+  'zoom-out': ZoomOut,
+  'zoom-reset': RotateCcw,
+  'cycle-agent': Bot,
+  'reverse-cycle-agent': Bot,
+  'attach-file': Paperclip,
+  'stop-prompt': Square,
+  'manage-secrets': LockKeyhole,
+  'toggle-auto-accept': ShieldCheck,
   'go-back': ArrowLeft,
   'go-forward': ArrowRight,
   'manage-mcp': Plug,
@@ -115,7 +159,14 @@ const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
 };
 
 const LISTBOX_ID = 'command-palette-listbox';
-const optionDomId = (key: string) => `palette-option-${key.replace(/[^a-zA-Z0-9_-]/g, '-')}`;
+const optionDomId = (key: string) => `palette-option-${encodeURIComponent(key)}`;
+const MODES: Record<PaletteMode, { title: string; hint: string; empty: string }> = {
+  all: { title: 'Command palette', hint: 'Search commands, files and sessions', empty: 'Try a command, file or session title.' },
+  quick: { title: 'Quick switcher', hint: 'Search projects, sessions and files', empty: 'Try a folder, session title or workspace file.' },
+  commands: { title: 'Commands', hint: 'Search commands', empty: 'Try a different action.' },
+  projects: { title: 'Projects', hint: 'Search project names and folders', empty: 'Try another project name or folder.' },
+  archived: { title: 'Archived sessions', hint: 'Choose a session to restore and open', empty: 'Only archived sessions are shown here.' },
+};
 
 function fileSearchError(reason: unknown): string {
   if (typeof reason === 'string' && reason.trim().length > 0) return reason.trim();
@@ -125,6 +176,11 @@ function fileSearchError(reason: unknown): string {
 
 export function CommandPalette({
   watchTick = 0,
+  mode = 'all',
+  projects,
+  projectBlocked,
+  archived,
+  onOpenProject,
   commands,
   sessions,
   pinnedIds = [],
@@ -134,6 +190,7 @@ export function CommandPalette({
   onOpenFile,
   searchFiles = searchWorkspaceFiles,
 }: {
+  onOpenProject?: (path: string) => void;
   /**
    * T105: bumped by App (debounced) when the workspace filesystem changes
    * while the palette is open; a non-empty query re-runs the Files search.
@@ -151,7 +208,7 @@ export function CommandPalette({
   onOpenFile: (path: string) => void;
   /** T69: workspace file search (injectable for tests); defaults to the Tauri command. */
   searchFiles?: (query: string, limit: number) => Promise<WorkspaceFileMatch[]>;
-}) {
+} & PaletteScope) {
   const [query, setQuery] = useState('');
   const [activeKey, setActiveKey] = useState<string | null>(null);
   const [now] = useState(() => Date.now());
@@ -174,7 +231,11 @@ export function CommandPalette({
     };
   }, []);
 
-  const trimmedQuery = query.trim();
+  const commandsOnly = (mode === 'all' || mode === 'quick') && query.trimStart().startsWith('>');
+  const currentMode = commandsOnly ? 'commands' : mode;
+  const display = MODES[currentMode];
+  const trimmedQuery = commandsOnly ? query.trimStart().slice(1).trim() : query.trim();
+  const fileQuery = currentMode === 'all' || currentMode === 'quick' ? trimmedQuery : '';
 
   // T69: ask the host only when there is a query; debounce typing and ignore
   // responses that arrive after the query changed or the dialog closed.
@@ -182,14 +243,14 @@ export function CommandPalette({
     const id = ++fileRequestRef.current;
     setFileResults([]);
     setFilesError(null);
-    if (trimmedQuery.length === 0) {
+    if (fileQuery.length === 0) {
       setFilesLoading(false);
       return;
     }
     setFilesLoading(true);
     const timer = window.setTimeout(() => {
       void searchFilesRef
-        .current(trimmedQuery, PALETTE_FILE_LIMIT)
+        .current(fileQuery, PALETTE_FILE_LIMIT)
         .then((rows) => {
           if (id !== fileRequestRef.current) return;
           setFileResults(boundPaletteFiles(Array.isArray(rows) ? rows : []));
@@ -202,19 +263,23 @@ export function CommandPalette({
           setFilesError(fileSearchError(reason));
         });
     }, PALETTE_FILE_DEBOUNCE_MS);
-    return () => window.clearTimeout(timer);
-  }, [trimmedQuery, watchTick]);
+    return () => {
+      window.clearTimeout(timer);
+      fileRequestRef.current++;
+    };
+  }, [fileQuery, watchTick]);
 
   const results = useMemo(
     () =>
       paletteResults(
         commands,
         sessions,
-        query,
+        trimmedQuery,
         pinnedIds,
-        trimmedQuery.length === 0 ? [] : fileResults,
+        fileQuery ? fileResults : [],
+        { mode: currentMode, projects, projectBlocked, archived },
       ),
-    [commands, sessions, query, pinnedIds, trimmedQuery, fileResults],
+    [commands, sessions, pinnedIds, trimmedQuery, fileQuery, fileResults, currentMode, projects, projectBlocked, archived],
   );
   const entries = results.entries;
 
@@ -224,7 +289,7 @@ export function CommandPalette({
     if (entries.length === 0) return -1;
     if (activeKey !== null) {
       const found = entries.findIndex((entry) => paletteEntryKey(entry) === activeKey);
-      if (found >= 0) return found;
+      if (found >= 0 && isPaletteEntrySelectable(entries[found]!)) return found;
     }
     return firstSelectableIndex(entries);
   }, [entries, activeKey]);
@@ -256,6 +321,8 @@ export function CommandPalette({
     if (!entry || !isPaletteEntrySelectable(entry)) return;
     if (entry.kind === 'command') {
       onCommand(entry.command.id);
+    } else if (entry.kind === 'project') {
+      onOpenProject?.(entry.project.path);
     } else if (entry.kind === 'file') {
       onOpenFile(entry.file.path);
     } else {
@@ -264,6 +331,7 @@ export function CommandPalette({
   }
 
   function handleInputKeydown(event: ReactKeyboardEvent<HTMLInputElement>) {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     switch (event.key) {
       case 'ArrowDown': {
         event.preventDefault();
@@ -297,7 +365,7 @@ export function CommandPalette({
       }
       case 'Enter': {
         event.preventDefault();
-        execute(activeEntry);
+        if (!event.repeat) execute(activeEntry);
         return;
       }
       case 'Escape': {
@@ -320,12 +388,86 @@ export function CommandPalette({
   const filtered = query.trim().length > 0;
   // While the first file search is in flight an empty command/session list is
   // not "no matches" yet — the subtle Files loading row is shown instead.
-  const nothing = entries.length === 0 && !filesLoading;
-  const filesSectionVisible =
-    trimmedQuery.length > 0 && (filesLoading || filesError !== null || results.files.length > 0);
-  const commandHeadingId = 'command-palette-commands-heading';
-  const filesHeadingId = 'command-palette-files-heading';
-  const sessionsHeadingId = 'command-palette-sessions-heading';
+  const nothing = entries.length === 0 && !(fileQuery && filesLoading);
+  const headings: Record<PaletteGroup, string> = {
+    command: currentMode === 'quick' || currentMode === 'projects' ? 'Actions' : 'Commands',
+    project: currentMode === 'projects' || trimmedQuery ? 'Projects' : 'Recent projects',
+    file: 'Files',
+    session: currentMode === 'archived' ? 'Archived sessions' : 'Recent sessions',
+  };
+
+  function renderRow(entry: PaletteEntry) {
+    const key = paletteEntryKey(entry);
+    const optionId = optionDomId(key);
+    const active = activeOptionId === optionId;
+    const disabled = !isPaletteEntrySelectable(entry);
+    const common = {
+      id: optionId,
+      role: 'option',
+      'aria-selected': active,
+      'aria-disabled': disabled || undefined,
+      className: `palette-row palette-${entry.kind}-row${active ? ' is-active' : ''}${disabled ? ' is-disabled' : ''}`,
+      onMouseMove: () => activateKey(key, !disabled),
+      onClick: () => execute(entry),
+    };
+    if (entry.kind === 'command') {
+      const { command } = entry;
+      const Icon = COMMAND_ICONS[command.id];
+      return (
+        <div
+          key={key}
+          {...common}
+          aria-label={command.label}
+          aria-description={disabled ? command.disabledReason : command.description}
+          title={disabled ? `${command.description} — ${command.disabledReason}` : command.description}
+        >
+          <span className="palette-row-icon" aria-hidden="true"><Icon size={15} strokeWidth={1.7} /></span>
+          <span className="palette-row-label">{command.label}</span>
+          <span className="palette-row-description">{command.description}</span>
+          {disabled ? (
+            <span className="palette-row-reason">{command.disabledReason}</span>
+          ) : command.shortcut ? (
+            <kbd className="palette-row-shortcut">{command.shortcut}</kbd>
+          ) : null}
+        </div>
+      );
+    }
+    if (entry.kind === 'project') {
+      const { project } = entry;
+      return (
+        <div key={key} {...common} title={entry.disabledReason ?? project.path} data-path={project.path}>
+          <span className="palette-row-icon" aria-hidden="true"><Folder size={15} strokeWidth={1.7} /></span>
+          <span className="palette-row-label">{project.name}</span>
+          <span className="palette-row-description">{project.path}</span>
+          {disabled ? (
+            <span className="palette-row-reason">{entry.disabledReason}</span>
+          ) : project.isCurrent ? (
+            <span className="palette-row-meta">Current</span>
+          ) : null}
+        </div>
+      );
+    }
+    if (entry.kind === 'file') {
+      const { file } = entry;
+      return (
+        <div key={key} {...common} aria-label={file.path} data-path={file.path} title={file.path}>
+          <span className="palette-row-icon" aria-hidden="true"><FileText size={15} strokeWidth={1.7} /></span>
+          <span className="palette-row-label">{file.name}</span>
+          <span className="palette-row-meta palette-file-dir">{file.dir || './'}</span>
+        </div>
+      );
+    }
+    const { session } = entry;
+    const title = homeSessionTitle(session);
+    const relative = formatRelativeTime(session.updated_at, now);
+    return (
+      <div key={key} {...common} title={`${title} — ${session.workspace_path} · ${relative}`}>
+        <span className="palette-row-icon" aria-hidden="true"><MessageSquare size={15} strokeWidth={1.7} /></span>
+        <span className="palette-row-label">{title}</span>
+        <span className="palette-row-meta">{homeSessionProject(session)} · {relative}</span>
+      </div>
+    );
+  }
 
   return (
     <div
@@ -338,22 +480,23 @@ export function CommandPalette({
         className="palette-panel"
         role="dialog"
         aria-modal="true"
-        aria-label="Command palette"
+        aria-label={display.title}
         onMouseDown={(event) => event.stopPropagation()}
       >
         <div className="palette-search">
           <Search size={16} className="palette-search-icon" aria-hidden="true" />
+          {currentMode !== 'all' && <span className="palette-scope">{display.title}</span>}
           <input
             ref={inputRef}
             type="text"
             className="palette-search-input"
             role="combobox"
-            aria-label="Search commands, files and sessions"
+            aria-label={display.hint}
             aria-expanded="true"
             aria-autocomplete="list"
             aria-controls={LISTBOX_ID}
             aria-activedescendant={activeOptionId}
-            placeholder="Search…"
+            placeholder={display.hint}
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             onKeyDown={handleInputKeydown}
@@ -387,17 +530,17 @@ export function CommandPalette({
           className="palette-list"
           id={LISTBOX_ID}
           role="listbox"
-          aria-label="Commands, files and recent sessions"
+          aria-label={display.hint}
         >
           {nothing ? (
             <div className="palette-empty" role="status">
               <p className="palette-empty-title">No matches</p>
               <p className="palette-empty-hint">
-                {filesError !== null
+                {fileQuery && filesError !== null
                   ? 'File search failed. Try a command or session title.'
-                  : 'Try a command, file or session title.'}
+                  : display.empty}
               </p>
-              <button
+              {filtered && <button
                 type="button"
                 className="button palette-empty-clear"
                 onClick={() => {
@@ -406,152 +549,27 @@ export function CommandPalette({
                 }}
               >
                 Clear search
-              </button>
+              </button>}
             </div>
-          ) : (
-            <>
-              {results.commands.length > 0 && (
-                <div
-                  className="palette-section"
-                  role="group"
-                  aria-labelledby={commandHeadingId}
-                >
-                  <div className="palette-section-heading" id={commandHeadingId}>
-                    Commands
+          ) : results.order.map((kind) => {
+            const rows = entries.filter((entry) => entry.kind === kind);
+            const searchState = kind === 'file' && fileQuery && (filesLoading || filesError !== null);
+            if (!rows.length && !searchState) return null;
+            const headingId = `command-palette-${kind}s-heading`;
+            return (
+              <div key={kind} className={`palette-section palette-${kind}s`} role="group" aria-labelledby={headingId}>
+                <div className="palette-section-heading" id={headingId}>{headings[kind]}</div>
+                {searchState && (filesLoading ? (
+                  <div className="palette-files-status" role="status">Searching files…</div>
+                ) : (
+                  <div className="palette-files-status is-error" role="status" title={filesError ?? undefined}>
+                    Couldn&apos;t search workspace files.
                   </div>
-                  {results.commands.map((command) => {
-                    const entry = { kind: 'command' as const, command };
-                    const key = paletteEntryKey(entry);
-                    const optionId = optionDomId(key);
-                    const active = activeEntry !== undefined && paletteEntryKey(activeEntry) === key;
-                    const disabled = command.disabled === true;
-                    const Icon = COMMAND_ICONS[command.id] ?? Plus;
-                    return (
-                      <div
-                        key={key}
-                        id={optionId}
-                        role="option"
-                        aria-selected={active}
-                        aria-disabled={disabled || undefined}
-                        aria-label={command.label}
-                        aria-description={
-                          disabled ? command.disabledReason : command.description
-                        }
-                        className={`palette-row palette-command-row${active ? ' is-active' : ''}${
-                          disabled ? ' is-disabled' : ''
-                        }`}
-                        title={
-                          disabled && command.disabledReason
-                            ? `${command.description} — ${command.disabledReason}`
-                            : command.description
-                        }
-                        onMouseMove={() => activateKey(key, !disabled)}
-                        onClick={() => execute(entry)}
-                      >
-                        <span className="palette-row-icon" aria-hidden="true">
-                          <Icon size={15} strokeWidth={1.7} />
-                        </span>
-                        <span className="palette-row-label">{command.label}</span>
-                        <span className="palette-row-description">{command.description}</span>
-                        {disabled ? (
-                          <span className="palette-row-reason">{command.disabledReason}</span>
-                        ) : command.shortcut ? (
-                          <kbd className="palette-row-shortcut">{command.shortcut}</kbd>
-                        ) : null}
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-
-              {filesSectionVisible && (
-                <div className="palette-section palette-files" role="group" aria-labelledby={filesHeadingId}>
-                  <div className="palette-section-heading" id={filesHeadingId}>
-                    Files
-                  </div>
-                  {filesLoading && (
-                    <div className="palette-files-status" role="status">
-                      Searching files…
-                    </div>
-                  )}
-                  {!filesLoading && filesError !== null && (
-                    <div className="palette-files-status is-error" role="status" title={filesError}>
-                      Couldn&apos;t search workspace files.
-                    </div>
-                  )}
-                  {results.files.map((file) => {
-                    const entry = { kind: 'file' as const, file };
-                    const key = paletteEntryKey(entry);
-                    const optionId = optionDomId(key);
-                    const active = activeEntry !== undefined && paletteEntryKey(activeEntry) === key;
-                    return (
-                      <div
-                        key={key}
-                        id={optionId}
-                        role="option"
-                        aria-selected={active}
-                        aria-label={file.path}
-                        data-path={file.path}
-                        className={`palette-row palette-file-row${active ? ' is-active' : ''}`}
-                        title={file.path}
-                        onMouseMove={() => activateKey(key, true)}
-                        onClick={() => execute(entry)}
-                      >
-                        <span className="palette-row-icon" aria-hidden="true">
-                          <FileText size={15} strokeWidth={1.7} />
-                        </span>
-                        <span className="palette-row-label">{file.name}</span>
-                        <span className="palette-row-meta palette-file-dir">
-                          {file.dir.length > 0 ? file.dir : './'}
-                        </span>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-
-              {results.sessions.length > 0 && (
-                <div
-                  className="palette-section palette-sessions"
-                  role="group"
-                  aria-labelledby={sessionsHeadingId}
-                >
-                  <div className="palette-section-heading" id={sessionsHeadingId}>
-                    Recent sessions
-                  </div>
-                  {results.sessions.map((session) => {
-                    const entry = { kind: 'session' as const, session };
-                    const key = paletteEntryKey(entry);
-                    const optionId = optionDomId(key);
-                    const active = activeEntry !== undefined && paletteEntryKey(activeEntry) === key;
-                    const title = homeSessionTitle(session);
-                    const project = homeSessionProject(session);
-                    const relative = formatRelativeTime(session.updated_at, now);
-                    return (
-                      <div
-                        key={key}
-                        id={optionId}
-                        role="option"
-                        aria-selected={active}
-                        className={`palette-row palette-session-row${active ? ' is-active' : ''}`}
-                        title={`${title} — ${session.workspace_path} · ${relative}`}
-                        onMouseMove={() => activateKey(key, true)}
-                        onClick={() => execute(entry)}
-                      >
-                        <span className="palette-row-icon" aria-hidden="true">
-                          <MessageSquare size={15} strokeWidth={1.7} />
-                        </span>
-                        <span className="palette-row-label">{title}</span>
-                        <span className="palette-row-meta">
-                          {project} · {relative}
-                        </span>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </>
-          )}
+                ))}
+                {rows.map(renderRow)}
+              </div>
+            );
+          })}
         </div>
 
         <div className="palette-footer" aria-hidden="true">
@@ -562,12 +580,15 @@ export function CommandPalette({
           </span>
           <span className="palette-footer-keys">
             <kbd>↵</kbd>
-            open
+            {currentMode === 'archived' ? 'restore and open' : activeEntry?.kind === 'project' ? 'new thread' : 'open'}
           </span>
           <span className="palette-footer-keys">
             <kbd>esc</kbd>
             close
           </span>
+          {(currentMode === 'all' || currentMode === 'quick') && (
+            <span className="palette-footer-keys"><kbd>&gt;</kbd> commands</span>
+          )}
           <span className="palette-footer-brand">
             <CornerDownLeft size={11} aria-hidden="true" /> TruongCode
           </span>

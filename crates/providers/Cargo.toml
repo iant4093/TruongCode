@@ -10,6 +10,7 @@ authors.workspace = true
 [dependencies]
 opencode-core = { path = "../core" }
 async-trait.workspace = true
+blake3.workspace = true
 eventsource-stream.workspace = true
 futures.workspace = true
 reqwest.workspace = true

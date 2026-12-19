@@ -210,13 +210,21 @@ pub(crate) async fn commit_text(
 /// On success the unified diff (new files diff against `/dev/null`) is
 /// returned in [`ToolOutput::diff`], the new BLAKE3 hash is recorded, and LSP
 /// diagnostics are fetched and published when a client is configured.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct WriteTool;
+#[derive(Debug, Clone, Default)]
+pub struct WriteTool {
+    formatters: crate::formatter::Formatters,
+}
 
 impl WriteTool {
     /// Create the `write` tool.
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Install trusted formatter commands for this runtime.
+    pub fn with_formatters(mut self, formatters: crate::formatter::Formatters) -> Self {
+        self.formatters = formatters;
+        self
     }
 }
 
@@ -313,8 +321,12 @@ impl Tool for WriteTool {
             }
         }
 
-        let content =
-            commit_text(ctx, args.path, guarded, existing.as_deref(), args.content).await?;
+        let mut proposal = args.content;
+        let mut report = crate::formatter::Report::default();
+        self.formatters
+            .apply(ctx, &guarded, &mut proposal, &mut report)
+            .await?;
+        let content = commit_text(ctx, args.path, guarded, existing.as_deref(), proposal).await?;
 
         let existed = existing.is_some();
         let before = existing
@@ -339,7 +351,7 @@ impl Tool for WriteTool {
             format!("Created {display} ({bytes_written} bytes)")
         };
         Ok(ToolOutput {
-            content,
+            content: report.describe(content),
             diff: Some(diff),
             metadata: json!({
                 "path": target,

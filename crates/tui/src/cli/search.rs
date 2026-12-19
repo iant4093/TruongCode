@@ -340,7 +340,9 @@ fn part_search_text<'a>(
         MessagePart::Image { name, .. } | MessagePart::Document { name, .. } => name
             .as_deref()
             .map(|name| (text_source, Cow::Borrowed(name))),
-        MessagePart::Reasoning { .. } | MessagePart::StepMeta { .. } => None,
+        MessagePart::Reasoning { .. }
+        | MessagePart::ProviderReplay(_)
+        | MessagePart::StepMeta { .. } => None,
     }
 }
 

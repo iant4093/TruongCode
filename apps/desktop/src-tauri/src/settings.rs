@@ -1468,6 +1468,8 @@ pub fn build_settings_overview(config_path: &Path, table: &toml::Table) -> Setti
         config_path: config_path.display().to_string(),
         title_model: title_model_setting(table),
         auto_resume: auto_resume_setting(table),
+        format_on_edit: opencode_integrations::config::format_on_edit_setting(table),
+        formatter_count: 0,
         subagent_model: subagent_model_setting(table),
         general_model: general_model_setting(table),
         custom_agents: Vec::new(),

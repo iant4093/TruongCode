@@ -182,6 +182,7 @@ mod agents;
 mod auth;
 mod commands;
 mod error;
+mod formatter;
 mod frontmatter;
 mod fs_util;
 mod instructions;
@@ -221,6 +222,7 @@ pub use commands::{
     COMMAND_NAME_MAX_CHARS, RESERVED_COMMAND_NAMES,
 };
 pub use error::{ConfigError, MissingApiKey};
+pub use formatter::{apply_format_on_edit, format_on_edit_setting, FormatterSetting};
 pub use instructions::{
     load_instructions, load_instructions_for, ConfigScope, InstructionFile, Instructions,
     AGENTS_FILENAME,

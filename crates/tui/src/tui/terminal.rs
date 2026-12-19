@@ -77,16 +77,21 @@ impl Drop for TerminalGuard {
 /// from a panic hook; individual errors are ignored because there is no safe
 /// way to report them during unwinding.
 pub fn restore_terminal() {
-    let _ = disable_raw_mode();
+    let _ = leave_screen();
+}
+
+fn leave_screen() -> io::Result<()> {
+    let cooked = disable_raw_mode();
     let mut stdout = io::stdout();
-    let _ = execute!(
+    execute!(
         stdout,
         DisableBracketedPaste,
         DisableMouseCapture,
         LeaveAlternateScreen,
         Show
-    );
-    let _ = stdout.flush();
+    )?;
+    stdout.flush()?;
+    cooked
 }
 
 /// Install a panic hook that restores the terminal before delegating to the
@@ -110,8 +115,15 @@ pub fn install_panic_hook() {
 /// If any setup step fails the guard created so far is dropped and the terminal
 /// is restored before the error is returned.
 pub fn enter_terminal() -> io::Result<(TerminalGuard, TuiTerminal)> {
-    enable_raw_mode()?;
     let guard = TerminalGuard::new(restore_terminal);
+    enter_screen()?;
+    let backend = CrosstermBackend::new(io::stdout());
+    let terminal = Terminal::new(backend)?;
+    Ok((guard, terminal))
+}
+
+fn enter_screen() -> io::Result<()> {
+    enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(
         stdout,
@@ -120,10 +132,77 @@ pub fn enter_terminal() -> io::Result<(TerminalGuard, TuiTerminal)> {
         EnableBracketedPaste,
         Hide
     )?;
-    stdout.flush()?;
-    let backend = CrosstermBackend::new(stdout);
-    let terminal = Terminal::new(backend)?;
-    Ok((guard, terminal))
+    stdout.flush()
+}
+
+/// Lend the cooked primary screen to a blocking operation. The caller drops
+/// its input stream first, and retains the outer guard even on errors. Reset
+/// Ratatui's previous buffer on return so the entire screen is repainted.
+pub(super) fn handoff<T>(terminal: &mut TuiTerminal, action: impl FnOnce() -> T) -> io::Result<T> {
+    // Ctrl+C in the foreground editor goes to the whole foreground process
+    // group. Let the editor handle it instead of taking our session down too.
+    #[cfg(unix)]
+    let _interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    #[cfg(windows)]
+    let _interrupt = tokio::signal::windows::ctrl_c()?;
+
+    leave_screen()?;
+    // Restore the original cooked settings even when an editor crashes
+    // after switching off echo. They become Crossterm's next restore point.
+    #[cfg(unix)]
+    let cooked = {
+        let mut attrs = std::mem::MaybeUninit::<libc::termios>::uninit();
+        // SAFETY: tcgetattr writes to a properly aligned termios and the
+        // value is read only on success.
+        if unsafe { libc::tcgetattr(libc::STDIN_FILENO, attrs.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        unsafe { attrs.assume_init() }
+    };
+    let result = action();
+    #[cfg(unix)]
+    // SAFETY: cooked was obtained from this terminal above.
+    if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &cooked) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    enter_screen()?;
+    // Fullscreen resize invalidates the entire buffer without querying
+    // cursor position. PTYs and some SSH clients never answer that query.
+    terminal.resize(terminal.size()?.into())?;
+    Ok(result)
+}
+
+/// Only stop this process. Never signal a whole process group, which can
+/// include an editor, scripts or even the shell that launched us.
+#[cfg(unix)]
+pub(super) fn suspend() -> Result<(), &'static str> {
+    const UNAVAILABLE: &str = "Suspend requires an interactive shell with job control.";
+    // SAFETY: these calls read process and terminal identifiers. No pointers
+    // are passed. The descriptor belongs to the interactive terminal.
+    let group = unsafe { libc::getpgrp() };
+    let foreground = || unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) };
+    let parent = unsafe { libc::getppid() };
+    if foreground() != group
+        || parent <= 1
+        || unsafe { libc::getpgid(parent) } == group
+        || unsafe { libc::getsid(parent) != libc::getsid(0) }
+    {
+        return Err(UNAVAILABLE);
+    }
+    // SAFETY: raise targets only this process. If the user runs bg rather
+    // than fg, stop again before touching terminal state or reading input.
+    if unsafe { libc::raise(libc::SIGTSTP) } != 0 {
+        return Err(UNAVAILABLE);
+    }
+    loop {
+        let active = foreground();
+        if active == group {
+            return Ok(());
+        }
+        if active < 0 || unsafe { libc::raise(libc::SIGSTOP) } != 0 {
+            return Err(UNAVAILABLE);
+        }
+    }
 }
 
 #[cfg(test)]

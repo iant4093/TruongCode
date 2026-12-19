@@ -110,6 +110,7 @@ import {
   sendPromptToSession,
   setAgent,
   setAutoResume,
+  setFormatOnEdit,
   signOutMcp,
   setGeneralModel,
   setModel,
@@ -344,7 +345,7 @@ import {
   type NavigationHistory,
   type Place,
 } from './lib/navigationHistory';
-import { paletteCommands, type PaletteCommandId } from './lib/palette';
+import { paletteCommands, type PaletteCommandId, type PaletteMode } from './lib/palette';
 import {
   applyQuestionResolved,
   initialQuestionsState,
@@ -734,6 +735,7 @@ interface AppState {
   titleModelError: string | null;
   /** T90: background-shell auto-resume preference change in flight + inline error. */
   autoResumePending: boolean;
+  formatPending: boolean;
   autoResumeError: string | null;
   /** T116: default web-search provider change in flight + inline error. */
   websearchProviderPending: boolean;
@@ -769,6 +771,7 @@ interface AppState {
   remoteBusy: boolean;
   /** App-wide command palette (⌘K / ⇧⌘P; Ctrl+K / Ctrl+Shift+P elsewhere). */
   paletteOpen: boolean;
+  paletteMode: PaletteMode;
   /** Rename session dialog (Ctrl+R, palette, `/rename`). */
   renameOpen: boolean;
   renameSuggestion: TitleTarget | null;
@@ -1097,6 +1100,7 @@ function initialAppState(): AppState {
     titleModelPending: false,
     titleModelError: null,
     autoResumePending: false,
+    formatPending: false,
     autoResumeError: null,
     websearchProviderPending: false,
     websearchProviderError: null,
@@ -1118,6 +1122,7 @@ function initialAppState(): AppState {
     remoteError: null,
     remoteBusy: false,
     paletteOpen: false,
+    paletteMode: 'all',
     renameOpen: false,
     renameSuggestion: null,
     renameBusy: false,
@@ -1242,6 +1247,7 @@ export function App() {
   // T34: staged attachments belong to the thread they were attached to and live in
   // memory only. Switching sessions/tabs clears them so an image staged for
   // one thread can never be sent into another; a reload loses them by design.
+  const attachFileRef = useRef<(() => Promise<void>) | null>(null);
   const attachmentsOriginRef = useRef({
     activeSessionId: state.board.activeSessionId,
     workspacePath: state.board.workspacePath,
@@ -3003,6 +3009,29 @@ export function App() {
         ? `All ${modelIds.length} ${providerLabel(providerId)} models shown.`
         : `All ${modelIds.length} ${providerLabel(providerId)} models hidden.`,
     );
+  }
+
+  async function handleSetFormatOnEdit(enabled: boolean) {
+    const cur = ref.current;
+    if (cur.phase !== 'ready' || cur.formatPending || cur.board.busy ||
+        cur.settingsOverview === null || cur.settingsOverview.format_on_edit === enabled ||
+        isUpdateInFlight(cur.update.phase)) return;
+    settingsSeqRef.current += 1;
+    update((s) => ({ ...s, formatPending: true }));
+    try {
+      const saved = await setFormatOnEdit(enabled);
+      update((s) => ({
+        ...s,
+        settingsOverview: s.settingsOverview && s.board.workspacePath === cur.board.workspacePath
+          ? { ...s.settingsOverview, format_on_edit: saved.format_on_edit, formatter_count: saved.formatter_count }
+          : s.settingsOverview,
+      }));
+      pushToast('success', enabled ? 'Format on edit enabled' : 'Format on edit disabled');
+    } catch {
+      pushToast('error', 'Could not change formatting. Wait for the current work to finish and try again.');
+    } finally {
+      update((s) => ({ ...s, formatPending: false }));
+    }
   }
 
   // Settings → Preferences: T90 background-shell auto-resume. The host
@@ -7169,7 +7198,7 @@ export function App() {
   // stale rows disappear.
   async function handleOpenSession(
     sessionId: string,
-    options: { fromMention?: boolean } = {},
+    options: { fromMention?: boolean; restoreArchived?: boolean } = {},
   ) {
     const fromMention = options.fromMention === true;
     let cur = ref.current;
@@ -7244,6 +7273,10 @@ export function App() {
         sessionMenu: null,
         worktreeMenuAnchor: null,
       }));
+      // Do not unarchive a missing session or a failed workspace switch.
+      if (options.restoreArchived && snapshot.session?.id === sessionId) {
+        handleUnarchiveSession(sessionId);
+      }
       // T31: opening a cross-workspace session marks it read too.
       clearSessionUnread(sessionId);
       clearSessionUnread(snapshot.session?.id);
@@ -7340,22 +7373,21 @@ export function App() {
     handleOpenHome();
   }
 
-  /** mod+shift+o / mod+o: open the recent-project switcher (or the folder dialog). */
-  function openProjectSwitcherFromShortcut() {
-    const anchor = document.querySelector<HTMLButtonElement>('.sidebar-project-switcher');
-    if (anchor && !anchor.disabled) {
-      openProjectMenu(anchor);
-      return;
-    }
-    openWorkspaceDialog();
+  // Keep the original focus anchor while moving between picker scopes.
+  function switchPalette(mode: PaletteMode) {
+    update((s) => ({ ...s, paletteMode: mode }));
+    if (mode !== 'commands' && mode !== 'projects') void refreshHomeOverview(true);
+    if (mode === 'quick' || mode === 'projects') void refreshProjects(true);
   }
 
-  // --- Command palette + rename/export (T5.2) ------------------------------
-  function openPalette() {
+  function openPalette(mode: PaletteMode = 'all') {
     const cur = ref.current;
     if (
       cur.phase !== 'ready' ||
       cur.setupReconfigure ||
+      cur.secretRequests.pending.length > 0 ||
+      cur.questions.pending.length > 0 ||
+      cur.workspaceBusy ||
       cur.paletteOpen ||
       cur.modelPickerOpen ||
       cur.renameOpen ||
@@ -7381,8 +7413,7 @@ export function App() {
       worktreeActionError: null,
       sessionMenu: null,
     }));
-    // Recent sessions come from the same cross-workspace overview as Home.
-    void refreshHomeOverview(true);
+    switchPalette(mode);
   }
 
   /** Close the palette; restore the remembered focus on dismiss (not on run). */
@@ -8454,8 +8485,20 @@ export function App() {
     update((s) => ({ ...s, shellMode: false, focusSignal: s.focusSignal + 1 }));
   }
 
+  function attachFileBlocked(cur: AppState) {
+    return navigationLocked(cur) || cur.view !== 'workbench' || cur.shellMode ||
+      workerParentId(cur.board) !== null || cur.questions.pending.length > 0 ||
+      cur.secretRequests.pending.length > 0;
+  }
+
   function runPaletteCommand(id: PaletteCommandId) {
     const cur = ref.current;
+    switch (id) {
+      case 'open-project': return switchPalette('quick');
+      case 'search-commands': return switchPalette('commands');
+      case 'select-project': return switchPalette('projects');
+      case 'archived-sessions': return switchPalette('archived');
+    }
     const paletteAnchor = paletteReturnFocusRef.current;
     paletteReturnFocusRef.current = null;
     closePalette(false);
@@ -8531,8 +8574,66 @@ export function App() {
       case 'next-unseen':
         navigateUnseen(id === 'previous-unseen' ? 'previous' : 'next');
         return;
-      case 'open-project':
-        openProjectSwitcherFromShortcut();
+      case 'open-folder':
+        if (!navigationLocked(cur) && !cur.board.busy) openWorkspaceDialog();
+        return;
+      case 'copy-session-id':
+        if (cur.board.activeSessionId) {
+          void copySessionValue(cur.board.activeSessionId, 'Session ID copied.', 'Could not copy the session ID to the clipboard.');
+        }
+        break;
+      case 'copy-project':
+        if (cur.board.workspacePath) {
+          void copySessionValue(cur.board.workspacePath, 'Project path copied.', 'Could not copy the project path to the clipboard.');
+        }
+        break;
+      case 'archive-session':
+      case 'unarchive-session': {
+        const active = cur.board.activeSession;
+        if (active && active.parent_id === null && !navigationLocked(cur) &&
+            isSessionArchived(cur.sessionUi, active.id) === (id === 'unarchive-session')) {
+          handleToggleArchived(active.id);
+        }
+        break;
+      }
+      case 'move-session':
+        if (cur.board.activeSession && !cur.board.activeSession.parent_id) {
+          openMoveDialog(cur.board.activeSession.id, sessionTitle(cur.board.activeSession));
+        }
+        return;
+      case 'toggle-sidebar':
+        toggleSidebar();
+        break;
+      case 'previous-tab':
+      case 'next-tab':
+        cycleOpenTabs(id === 'next-tab' ? 1 : -1);
+        return;
+      case 'close-tab':
+        if (cur.preferences.activeTabId) void closeTabById(cur.preferences.activeTabId);
+        return;
+      case 'reopen-tab':
+        void reopenClosedTab();
+        return;
+      case 'zoom-in':
+      case 'zoom-out':
+      case 'zoom-reset':
+        stepZoom(id === 'zoom-reset' ? 0 : id === 'zoom-in' ? 1 : -1);
+        break;
+      case 'cycle-agent':
+      case 'reverse-cycle-agent':
+        cycleAgent(id === 'reverse-cycle-agent');
+        break;
+      case 'attach-file':
+        if (!attachFileBlocked(cur)) void attachFileRef.current?.();
+        return;
+      case 'stop-prompt':
+        void handleCancel();
+        break;
+      case 'toggle-auto-accept':
+        toggleAutoAcceptPermissions();
+        break;
+      case 'manage-secrets':
+        openSettingsView('secrets');
         return;
       case 'settings':
         handleOpenSettings();
@@ -8625,6 +8726,7 @@ export function App() {
       default:
         return;
     }
+    restoreShellFocus(paletteAnchor);
   }
 
   function titleGenerationBlocked(cur: AppState): string | undefined {
@@ -10013,6 +10115,15 @@ export function App() {
     // The palette is modal: only its own search field (or the fallback Esc
     // below) handles keys; no shell shortcut fires behind it.
     if (cur.paletteOpen) {
+      const mode = action === 'openProject' ? 'quick' : action === 'selectProject' ? 'projects'
+        : action === 'searchCommands' ? 'commands' : action === 'commandPalette' ? 'all' : null;
+      if (mode) {
+        event.preventDefault();
+        if (event.repeat) return;
+        if (mode === cur.paletteMode) closePalette(true);
+        else switchPalette(mode);
+        return;
+      }
       if (event.key === 'Escape' && !mod && !event.altKey && !event.shiftKey) {
         event.preventDefault();
         closePalette(true);
@@ -10405,10 +10516,14 @@ export function App() {
         toggleBrowser();
         return;
       }
-      case 'commandPalette': {
-        if (busyGuard) return;
+      case 'commandPalette':
+      case 'searchCommands':
+      case 'openProject':
+      case 'selectProject': {
         event.preventDefault();
-        openPalette();
+        if (busyGuard || event.repeat) return;
+        openPalette(action === 'openProject' ? 'quick' : action === 'selectProject' ? 'projects'
+          : action === 'searchCommands' ? 'commands' : 'all');
         return;
       }
       case 'togglePromptMode': {
@@ -10438,10 +10553,10 @@ export function App() {
         handleOpenSearch('');
         return;
       }
-      case 'openProject': {
-        if (busyGuard) return;
+      case 'attachFile': {
+        if (busyGuard || attachFileBlocked(cur)) return;
         event.preventDefault();
-        openProjectSwitcherFromShortcut();
+        if (!event.repeat) void attachFileRef.current?.();
         return;
       }
       case 'toggleAutoAccept': {
@@ -11249,12 +11364,24 @@ export function App() {
       unseenIdsOf(buildInboxModel(inboxInputForState(state, draftsRef.current, hiddenEmptyIds))),
     [state, draftsRevision, hiddenEmptyIds],
   );
-  // Palette "Recent sessions": archived + hidden + pending-delete threads are
-  // hidden; pinned sort first.
-  const paletteSessions = filterHiddenEmptySessions(
-    excludeSessionOverlay(state.overview?.sessions ?? NO_SESSIONS, state.sessionUi, pendingDeletedIds),
-    hiddenEmptyIds,
-  );
+  // Include local threads outside the bounded cross-project overview.
+  // Archive search intentionally excludes hidden and pending-delete rows.
+  const paletteSessions = useMemo(() => {
+    if (!state.paletteOpen || state.paletteMode === 'commands' || state.paletteMode === 'projects') {
+      return { visible: NO_SESSIONS, archived: NO_SESSIONS };
+    }
+    const all = new Map((state.overview?.sessions ?? NO_SESSIONS).map((row) => [row.id, row]));
+    for (const row of board.sessions) {
+      if (row.parent_id === null) all.set(row.id, { ...row, workspace_path: board.workspacePath });
+    }
+    const rows = filterHiddenEmptySessions([...all.values()], hiddenEmptyIds);
+    return {
+      visible: excludeSessionOverlay(rows, state.sessionUi, pendingDeletedIds),
+      archived: rows.filter((row) => isSessionArchived(state.sessionUi, row.id) &&
+        !isSessionHidden(state.sessionUi, row.id) && !pendingDeletedIds.includes(row.id)),
+    };
+  }, [state.paletteOpen, state.paletteMode, state.overview?.sessions, state.sessionUi, board.sessions,
+    board.workspacePath, pendingDeletedIds, hiddenEmptyIds]);
   // T44: `@` mention Sessions group — recent top-level sessions across every
   // visible project (the same bounded Home overview), with archived, hidden,
   // pending-delete and the active thread omitted.
@@ -11506,7 +11633,7 @@ export function App() {
     disabledReason: presetDisabledReason(state, preset),
   }));
   const currentProfile = state.modelPickerOpen ? currentPreset(state) : null;
-  const paletteCommandList = paletteCommands({
+  const paletteCommandList = state.paletteOpen ? paletteCommands({
     modelPresets: presetChoices,
     canGoBack,
     canGoForward,
@@ -11527,7 +11654,18 @@ export function App() {
       null,
     canUnseen: unseenIds.length > 0,
     canCycleVariant: board.reasoningVariants.length > 1,
-  });
+    archived: !!board.activeSessionId && isSessionArchived(state.sessionUi, board.activeSessionId),
+    worker: workerParent !== null,
+    autoAccept: state.preferences.autoAcceptPermissions,
+    hasProject: !!board.workspacePath,
+    hasActiveTab: !!state.preferences.activeTabId,
+    hasOtherTabs: state.preferences.openTabs.length > 1,
+    canReopenTab: !!state.closedTabs.length,
+    canToggleSidebar: state.preferences.interfaceLayout === 'side',
+    canCycleAgent: workerParent === null && board.mode !== 'explore' && board.agents.length > 0,
+    canAttachFile: !attachFileBlocked(state),
+    cancelling: board.cancelling || runningSessionIdFor(board) !== board.activeSessionId,
+  }) : [];
   const projectSwitchLocked =
     state.phase !== 'ready' ||
     state.setupReconfigure ||
@@ -12476,6 +12614,8 @@ export function App() {
         titleModelPending={state.titleModelPending}
         titleModelError={state.titleModelError}
         autoResumePending={state.autoResumePending}
+        formatPending={state.formatPending}
+        onSetFormatOnEdit={handleSetFormatOnEdit}
         autoResumeError={state.autoResumeError}
         websearchProviderPending={state.websearchProviderPending}
         websearchProviderError={state.websearchProviderError}
@@ -12645,6 +12785,8 @@ export function App() {
                 onExit={exitShell}
               />
             ) : <Composer
+              attachFileRef={attachFileRef}
+              sessionId={board.activeSessionId}
               onShell={enterShell}
               value={state.draft}
               onChange={handleDraftChange}
@@ -13391,16 +13533,29 @@ export function App() {
       )}
       {state.paletteOpen && state.phase === 'ready' && !state.setupReconfigure && (
         <CommandPalette
+          key={state.paletteMode + ':' + board.workspacePath}
+          mode={state.paletteMode}
           watchTick={state.paletteWatchTick}
           commands={paletteCommandList}
-          sessions={paletteSessions}
+          sessions={paletteSessions.visible}
+          archived={paletteSessions.archived}
+          projects={sidebarProjects}
+          projectBlocked={board.busy ? 'Finish the current turn' : navigationLocked(state) ? 'Workspace in use' : undefined}
+          onOpenProject={(path) => {
+            // open_workspace cancels the displayed turn. A search must never do this.
+            const cur = ref.current;
+            if (cur.board.busy || navigationLocked(cur)) return;
+            closePalette(false);
+            if (sameProjectPath(path, cur.board.workspacePath)) void handleNewSession();
+            else handleSelectProject(path);
+          }}
           pinnedIds={state.sessionUi.pinned}
           onDismiss={() => closePalette(true)}
           onCommand={runPaletteCommand}
           onOpenFile={handlePaletteOpenFile}
           onOpenSession={(sessionId) => {
             closePalette(false);
-            void handleOpenSession(sessionId);
+            void handleOpenSession(sessionId, { restoreArchived: state.paletteMode === 'archived' });
           }}
         />
       )}

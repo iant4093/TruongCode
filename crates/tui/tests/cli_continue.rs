@@ -3960,3 +3960,191 @@ async fn responses_cli_reads_a_workspace_file_and_replays_the_call_id() {
         .flat_map(|msg| &msg.parts)
         .any(|part| matches!(part,MessagePart::Text{text} if text=="Read complete.")));
 }
+
+fn responses_completed(items: Value) -> String {
+    let completed =
+        json!({"type":"response.completed","response":{"status":"completed","output":items}});
+    json!({"status":200,"sse_frames":[format!("data: {completed}\n\n")]}).to_string()
+}
+
+fn use_responses(env: &TestEnv, server: &MockCassetteServer) {
+    env.write_models(server.base_url());
+    let catalog = std::fs::read_to_string(&env.models_path)
+        .unwrap()
+        .replace("/v1\"", "/v1/responses\"")
+        .replace("provider = \"anthropic\"", "provider = \"openai\"");
+    std::fs::write(&env.models_path, catalog).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn responses_replay_survives_restart_and_stays_out_of_events_exports_and_rotated_keys() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    env.write_workspace_file("note.txt", "read over loopback");
+    let first = json!([
+        {"type":"reasoning","id":"rs_a","encrypted_content":"opaque-state-1","summary":[]},
+        {"type":"function_call","id":"fc_a","call_id":"call_1","name":"read",
+            "arguments":json!({"path":"note.txt"}).to_string(),"status":"completed"}
+    ]);
+    let reply = json!([
+        {"type":"reasoning","id":"rs_b","encrypted_content":"opaque-state-2","summary":[
+            {"type":"summary_text","text":"Review."},{"type":"summary_text","text":" Confirm."}
+        ]},
+        {"type":"message","id":"msg_b","status":"completed","phase":"final_answer","role":"assistant",
+            "content":[{"type":"output_text","text":"Done."}]}
+    ]);
+    let next = json!([{"type":"message","id":"msg_next","role":"assistant",
+                       "content":[{"type":"output_text","text":"Next."}]}]);
+    let server = MockCassetteServer::start(write_cassette(
+        &env,
+        "responses-replay",
+        &[
+            responses_completed(first.clone()),
+            responses_completed(reply.clone()),
+            responses_completed(next.clone()),
+            responses_completed(next),
+        ],
+    ))
+    .await;
+    use_responses(&env, &server);
+    let mut session = None;
+    for (prompt, key) in [
+        ("Read the note", TEST_API_KEY),
+        ("Confirm", TEST_API_KEY),
+        ("Change profile", "changed-key"),
+    ] {
+        let mut args = vec!["run", prompt, "--json", "--yes"];
+        if session.is_none() {
+            args.extend(["--title", "Encrypted replay"]);
+        } else {
+            args.push("--continue");
+        }
+        let mut command = env.command_in(&env.workspace, &args);
+        command.env("OPENAI_API_KEY", key);
+        let output = run_child(command, "run responses replay", None).await;
+        assert_exit(&output, 0, "run responses replay");
+        let stdout = stdout_of(&output);
+        for text in [&stdout, &stderr_of(&output)] {
+            assert!(!text.contains("opaque-state"));
+            assert!(!text.contains("provider_replay"));
+        }
+        let current = first_session_id(&parse_events(&stdout));
+        assert_eq!(*session.get_or_insert(current), current);
+    }
+    let session = session.unwrap();
+    let requests = server.recorded_requests();
+    assert_eq!(requests.len(), 4);
+    let input = requests[1].json()["input"].as_array().unwrap().clone();
+    assert_eq!(&input[1..3], first.as_array().unwrap());
+    assert_eq!(input[3]["type"], "function_call_output");
+    assert_eq!(input[3]["call_id"], "call_1");
+    assert!(input[3]["output"]
+        .as_str()
+        .unwrap()
+        .contains("read over loopback"));
+    let input = requests[2].json()["input"].as_array().unwrap().clone();
+    assert_eq!(&input[1..3], first.as_array().unwrap());
+    assert_eq!(&input[4..6], reply.as_array().unwrap());
+    assert_eq!(input[6]["content"], "Confirm");
+    let changed = &requests[3].body;
+    assert!(
+        !changed.contains("opaque-state")
+            && !changed.contains("rs_a")
+            && !changed.contains("msg_b")
+    );
+    assert!(
+        changed.contains("call_1")
+            && changed.contains("read over loopback")
+            && changed.contains("Done.")
+    );
+    let history = env.repository().load_messages(session).unwrap();
+    let raw = serde_json::to_string(&history).unwrap();
+    assert!(!raw.contains(TEST_API_KEY));
+    assert!(!raw.contains(server.base_url()));
+    assert!(raw.contains("opaque-state-1") && raw.contains("opaque-state-2"));
+    let exported = env
+        .run_cli(&["export", &session.to_string()], None, None)
+        .await;
+    assert_exit(&exported, 0, "export");
+    let export = stdout_of(&exported);
+    assert!(export.contains("Done."));
+    assert!(!export.contains("opaque-state") && !export.contains("provider_replay"));
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn responses_recovers_once_from_a_rejected_item_without_repeating_the_tool() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    env.write_workspace_file("note.txt", "preserve this tool output");
+    let step = responses_completed(json!([
+        {"type":"reasoning","id":"rs_private","encrypted_content":"private-state","summary":[]},
+        {"type":"function_call","id":"fc_read","call_id":"call_read","name":"read",
+         "arguments":json!({"path":"note.txt"}).to_string()}
+    ]));
+    let error = json!({"error":{"code":"invalid_encrypted_content","message":"failed to verify private-state"}});
+    let rejected = json!({"status":400,"sse_frames":[error.to_string()]}).to_string();
+    let answer = responses_completed(json!([
+        {"type":"message","id":"msg_answer","content":[{"type":"output_text","text":"Recovered."}]}
+    ]));
+    let server = MockCassetteServer::start(write_cassette(
+        &env,
+        "rejected-replay",
+        &[step, rejected, answer],
+    ))
+    .await;
+    use_responses(&env, &server);
+    let mut command = env.command_in(
+        &env.workspace,
+        &[
+            "run",
+            "Read the note",
+            "--title",
+            "Replay repair",
+            "--json",
+            "--yes",
+        ],
+    );
+    command.env("OPENAI_API_KEY", TEST_API_KEY);
+    let output = run_child(command, "rejected replay", None).await;
+    assert_exit(&output, 0, "rejected replay");
+    let stdout = stdout_of(&output);
+    assert!(stdout.contains("Recovered."));
+    assert!(!stdout.contains("private-state") && !stderr_of(&output).contains("private-state"));
+    let events = parse_events(&stdout);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, AgentEvent::ToolCallStarted { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, AgentEvent::Error { fatal: false, .. }))
+            .count(),
+        1
+    );
+    let requests = server.recorded_requests();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[1].body.contains("private-state"));
+    assert!(!requests[2].body.contains("private-state"));
+    assert!(!requests[2].body.contains("rs_private"));
+    let input = requests[2].json()["input"].as_array().unwrap().clone();
+    assert_eq!(input[1]["type"], "function_call");
+    assert_eq!(input[2]["type"], "function_call_output");
+    assert_eq!(input[1]["call_id"], input[2]["call_id"]);
+    assert!(input[2]["output"]
+        .as_str()
+        .unwrap()
+        .contains("preserve this tool output"));
+    let saved = env
+        .repository()
+        .load_messages(first_session_id(&events))
+        .unwrap();
+    assert!(serde_json::to_string(&saved)
+        .unwrap()
+        .contains("private-state"));
+    server.shutdown().await;
+}

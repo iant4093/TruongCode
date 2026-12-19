@@ -44,7 +44,7 @@
 //! In `/sessions`, all printable keys filter. F2 edits the selected title,
 //! Delete asks for confirmation, and F5 or Ctrl+R reloads saved sessions.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
 
@@ -96,6 +96,9 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("Ctrl+Alt+U / D", "Scroll up / down half a page"),
     ("Ctrl+Alt+B / F", "Scroll up / down one page"),
     ("Alt+End", "Jump to last prompt"),
+    ("Ctrl+X E", "Edit draft in VISUAL or EDITOR"),
+    #[cfg(unix)]
+    ("Ctrl+Z", "Suspend · return with fg"),
     ("F5 or /skills", "Search and insert a skill at the cursor"),
     ("Mouse wheel", "Scroll the transcript"),
     ("F2 / Shift+F2", "Next / previous recent model"),
@@ -165,6 +168,7 @@ impl AppState {
         if self.suppress_repeat {
             return Vec::new();
         }
+        let prefix = self.leader_at.take();
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -223,6 +227,37 @@ impl AppState {
 
         // Any other key disarms a pending idle quit.
         self.reset_interrupt();
+
+        if key.kind == KeyEventKind::Press {
+            if key.modifiers == KeyModifiers::CONTROL
+                && matches!(key.code, KeyCode::Char('x' | 'X'))
+            {
+                self.leader_at = Some(now);
+                return Vec::new();
+            }
+            if !ctrl
+                && !alt
+                && matches!(key.code, KeyCode::Char('e' | 'E'))
+                && prefix
+                    .is_some_and(|at| now.saturating_duration_since(at) <= Duration::from_secs(1))
+            {
+                return self.request_editor(false);
+            }
+            #[cfg(unix)]
+            if key.modifiers == KeyModifiers::CONTROL
+                && matches!(key.code, KeyCode::Char('z' | 'Z'))
+            {
+                if self.busy || self.cancelling {
+                    self.push_notice(
+                        NoticeKind::Warning,
+                        "Wait for the turn to finish before suspending.",
+                    );
+                    return Vec::new();
+                }
+                self.suppress_repeat = true;
+                return vec![Effect::Terminal(crate::tui::state::TerminalAction::Suspend)];
+            }
+        }
 
         // Terminals report Shift+Tab as either BackTab or a modified Tab.
         // Keep ordinary Tab and the completion popup's selection independent.
@@ -1352,6 +1387,101 @@ mod tests {
         AppState::new("/tmp/demo-workspace")
             .with_model("test-model")
             .with_commands(tui_builtin_commands())
+    }
+
+    #[test]
+    fn external_editor_chord_is_idle_only_and_never_submits_the_current_draft() {
+        use crate::tui::state::TerminalAction;
+        let mut state = state();
+        let now = Instant::now();
+        let prefix = press_mod(KeyCode::Char('x'), KeyModifiers::CONTROL);
+        let edit = press(KeyCode::Char('e'));
+        state.composer.set_text("a λ");
+        state.composer.move_left();
+        assert!(state.handle_key(prefix, now).is_empty());
+        assert_eq!(
+            state.handle_key(edit, now),
+            vec![Effect::Terminal(TerminalAction::Editor { slash: false })]
+        );
+        assert_eq!(state.composer.text(), "a λ");
+        assert_eq!(state.composer.cursor(), 2);
+        assert!(state.composer.history().is_empty());
+        let mut held = press(KeyCode::Enter);
+        held.kind = KeyEventKind::Repeat;
+        assert!(state.handle_key(held, now).is_empty());
+        assert!(state.handle_key(prefix, now).is_empty());
+        assert!(state
+            .handle_key(edit, now + Duration::from_secs(2))
+            .is_empty());
+        assert_eq!(state.composer.text(), "a eλ");
+        state.busy = true;
+        state.handle_key(prefix, now);
+        assert!(state.handle_key(edit, now).is_empty());
+        state.busy = false;
+        state.worker_parent = Some(Uuid::new_v4());
+        state.handle_key(prefix, now);
+        assert!(state.handle_key(edit, now).is_empty());
+        assert_eq!(state.composer.text(), "a eλ");
+        assert!(state.composer.history().is_empty());
+    }
+
+    #[test]
+    fn editor_slash_and_leader_preserve_history_stash_and_pastes() {
+        use crate::tui::state::TerminalAction;
+        let mut state = state();
+        let now = Instant::now();
+        for prompt in ["/editor", "/editor seed text"] {
+            state.composer.set_text(prompt);
+            state.refresh_completion_overlay();
+            assert_eq!(
+                state.handle_key(press(KeyCode::Enter), now),
+                vec![Effect::Terminal(TerminalAction::Editor { slash: true })]
+            );
+            assert_eq!(state.composer.text(), prompt);
+        }
+        let prefix = press_mod(KeyCode::Char('x'), KeyModifiers::CONTROL);
+        state.composer.set_text("draft");
+        state.handle_key(prefix, now);
+        state.handle_paste("!");
+        assert!(state.handle_key(press(KeyCode::Char('e')), now).is_empty());
+        assert_eq!(state.composer.text(), "draft!e");
+        state.composer.record_prompt("earlier");
+        state.composer.history_prev();
+        state.handle_key(prefix, now);
+        assert!(state.handle_key(press(KeyCode::Char('e')), now).is_empty());
+        assert!(state.composer.history_next());
+        assert_eq!(state.composer.text(), "draft!e");
+        state.handle_key(press(KeyCode::F(9)), now);
+        state.composer.set_text("!not a command");
+        state.handle_key(prefix, now);
+        assert_eq!(
+            state.handle_key(press(KeyCode::Char('e')), now),
+            vec![Effect::Terminal(TerminalAction::Editor { slash: false })]
+        );
+        assert_eq!(state.user_shell, UserShell::Off);
+        assert_eq!(state.stash_len(), 1);
+    }
+
+    #[test]
+    fn suspend_shortcut_is_unix_only_and_disabled_during_turns_and_modal_input() {
+        let mut state = state();
+        let now = Instant::now();
+        let suspend = press_mod(KeyCode::Char('z'), KeyModifiers::CONTROL);
+        state.composer.set_text("keep");
+        let effects = state.handle_key(suspend, now);
+        #[cfg(unix)]
+        assert_eq!(
+            effects,
+            vec![Effect::Terminal(crate::tui::state::TerminalAction::Suspend)]
+        );
+        #[cfg(not(unix))]
+        assert!(effects.is_empty());
+        state.busy = true;
+        assert!(state.handle_key(suspend, now).is_empty());
+        state.busy = false;
+        state.open_help();
+        assert!(state.handle_key(suspend, now).is_empty());
+        assert_eq!(state.composer.text(), "keep");
     }
 
     #[test]

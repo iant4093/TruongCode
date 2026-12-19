@@ -1364,6 +1364,9 @@ impl AgentRunner {
         // once per turn: the turn continues with the uncompacted context.
         let mut compaction_failed = false;
         let mut overflow_retried = false;
+        // Discard only the rejected batch on the outbound view. A subsequent
+        // tool step can still use fresh reasoning from the repaired request.
+        let mut rejected_replay = HashSet::new();
         let mut continuation = Continuation::default();
 
         loop {
@@ -1456,6 +1459,23 @@ impl AgentRunner {
             );
             directory.describe(&config.workspace_root, &mut request.system_prompt);
 
+            let responses_replay = |part: &MessagePart| matches!(part, MessagePart::ProviderReplay(record) if record.provider == "openai_responses");
+            if !rejected_replay.is_empty() {
+                for message in &mut request.messages {
+                    if rejected_replay.contains(&message.id) {
+                        message.parts.retain(|part| !responses_replay(part));
+                    }
+                }
+                request.prompt_cache_breakpoints = super::request::prompt_cache_breakpoints(
+                    &config.model,
+                    request.tools.len(),
+                    &request.messages,
+                );
+            }
+            let carries_replay = rejected_replay.is_empty()
+                && request.messages.iter().any(|message| {
+                    message.role == Role::Assistant && message.parts.iter().any(responses_replay)
+                });
             let visible_media = media.prepare(&mut request, &config.model);
             // Open the provider stream, racing cancellation so a stalled
             // provider cannot delay a cancelled turn.
@@ -1473,6 +1493,28 @@ impl AgentRunner {
                     // Only pre-stream errors are safe to retry. No partial
                     // assistant message or tool execution has been produced
                     // for this step. The rejected attempt still counts.
+                    if steps < max_steps
+                        && carries_replay
+                        && matches!(&error, crate::ProviderError::Http {
+                            status: 400 | 422, message, ..
+                        } if message == "invalid_encrypted_content")
+                    {
+                        rejected_replay.extend(
+                            history
+                                .iter()
+                                .filter(|message| {
+                                    message.role == Role::Assistant
+                                        && message.parts.iter().any(responses_replay)
+                                })
+                                .map(|message| message.id),
+                        );
+                        self.emit(AgentEvent::Error {
+                            session_id: Some(session_id),
+                            message: "Provider rejected saved reasoning. Retrying with visible conversation history.".into(),
+                            fatal: false,
+                        });
+                        continue;
+                    }
                     if steps < max_steps
                         && !is_context_overflow(&error)
                         && media.recover(visible_media, &error)

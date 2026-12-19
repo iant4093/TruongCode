@@ -55,6 +55,9 @@ export type KeymapGroupId = 'general' | 'tabs' | 'sessions' | 'composer' | 'mode
 
 export type KeymapActionId =
   | 'commandPalette'
+  | 'searchCommands'
+  | 'selectProject'
+  | 'attachFile'
   | 'goBack'
   | 'goForward'
   | 'manageMcp'
@@ -121,6 +124,13 @@ export const KEYMAP_ACTIONS: readonly KeymapAction[] = [
     description: 'Open the command palette',
     // OpenCode `command.palette`: mod+k, mod+shift+p (both platforms).
     defaults: { mac: ['Mod+K', 'Mod+Shift+P'], other: ['Mod+K', 'Mod+Shift+P'] },
+  },
+  {
+    id: 'searchCommands',
+    group: 'general',
+    label: 'Search commands',
+    description: 'Search actions without querying files or sessions',
+    defaults: { mac: ['Mod+Shift+K'], other: ['Mod+Shift+K'] },
   },
   {
     id: 'goBack',
@@ -222,12 +232,23 @@ export const KEYMAP_ACTIONS: readonly KeymapAction[] = [
   {
     id: 'openProject',
     group: 'general',
-    label: 'Open project',
-    description: 'Open the recent-project switcher',
-    defaults: {
-      mac: ['Mod+O', 'Mod+Shift+O'],
-      other: ['Mod+O', 'Mod+Shift+O'],
-    },
+    label: 'Quick switcher',
+    description: 'Search recent projects, sessions and workspace files',
+    defaults: { mac: ['Mod+O'], other: ['Mod+O'] },
+  },
+  {
+    id: 'selectProject',
+    group: 'general',
+    label: 'Select project',
+    description: 'Search project names and folders',
+    defaults: { mac: ['Mod+Shift+O'], other: ['Mod+Shift+O'] },
+  },
+  {
+    id: 'attachFile',
+    group: 'general',
+    label: 'Attach file',
+    description: 'Insert a workspace file into the chat draft',
+    defaults: { mac: ['Mod+U'], other: ['Mod+U'] },
   },
   {
     id: 'focusComposer',
@@ -1633,6 +1654,15 @@ export function sanitizeKeymapOverrides(raw: unknown, isMac: boolean): KeymapOve
     if (value === undefined) continue;
     const normalized = normalizeOverrideList(value, isMac);
     if (normalized !== null) candidate[action.id] = normalized;
+  }
+  // Keep assignments saved before these defaults existed. In particular,
+  // Open project previously owned both Mod+O and Mod+Shift+O. Explicitly
+  // unbind the new action if another saved action already uses its chord.
+  for (const id of ['selectProject', 'searchCommands', 'attachFile'] as const) {
+    if (candidate[id] !== undefined) continue;
+    if (defaultsFor(id, isMac).some((key) => Object.values(candidate).some((list) => list.includes(key)))) {
+      candidate[id] = [];
+    }
   }
   const effective = effectiveKeymap(candidate, isMac);
   const clean: KeymapOverrides = {};

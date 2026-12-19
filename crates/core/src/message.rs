@@ -77,6 +77,22 @@ impl ToolResultImage {
     }
 }
 
+/// Provider-private state for continuing a response across tool steps.
+/// This is stored locally with its assistant message. It is never a prompt,
+/// transcript, export, or event payload. The originating adapter must validate
+/// the data and its binding to the active provider before replaying it.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderReplay {
+    pub provider: String,
+    pub data: Value,
+}
+
+impl fmt::Debug for ProviderReplay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProviderReplay").finish_non_exhaustive()
+    }
+}
+
 /// A typed piece of a [`Message`].
 ///
 /// Serialized JSON is internally tagged with `"type"`:
@@ -94,6 +110,8 @@ pub enum MessagePart {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         signature: Option<String>,
     },
+    /// Opaque continuity data, excluded from user-facing message views.
+    ProviderReplay(ProviderReplay),
     ToolCall {
         call_id: String,
         name: String,
@@ -164,6 +182,7 @@ impl MessagePart {
         match self {
             MessagePart::Text { .. } => "text",
             MessagePart::Reasoning { .. } => "reasoning",
+            MessagePart::ProviderReplay(_) => "provider_replay",
             MessagePart::ToolCall { .. } => "tool_call",
             MessagePart::ToolResult { .. } => "tool_result",
             MessagePart::Image { .. } => "image",
@@ -295,6 +314,14 @@ pub struct Message {
 }
 
 impl Message {
+    /// Parts safe to include in the regular transcript and portable history.
+    /// Sanitized exports still need their existing stricter content filters.
+    pub fn public_parts(&self) -> impl Iterator<Item = &MessagePart> {
+        self.parts
+            .iter()
+            .filter(|part| !matches!(part, MessagePart::ProviderReplay(_)))
+    }
+
     /// Create a message with a freshly generated UUID.
     pub fn new(session_id: Uuid, role: Role, parts: Vec<MessagePart>, created_at: i64) -> Self {
         Self {

@@ -1,6 +1,9 @@
 //! Incremental, stateless Responses SSE decoding. Display text as it arrives,
 //! but release function calls only after validating the entire completed turn.
+pub(super) mod replay;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 
 use opencode_core::message::TokenUsage;
 use opencode_core::provider::StreamChunk;
@@ -12,12 +15,20 @@ const INVALID: &str = "Malformed Responses stream event.";
 
 #[derive(Default)]
 pub(super) struct Decoder {
+    scope: Option<replay::Scope>,
+    transcript: replay::Transcript,
     response_id: String,
     // Positions determine dispatch order. Item IDs route argument deltas,
     // while call IDs alone identify calls in the next model request.
     items: BTreeMap<u64, Item>,
     indices: HashMap<String, u64>,
     terminal: bool,
+}
+
+#[derive(Default)]
+struct Output {
+    chunks: Vec<StreamChunk>,
+    transcript: replay::Transcript,
 }
 
 #[derive(Default)]
@@ -29,12 +40,17 @@ struct Item {
     call_id: String,
     args: Part,
     added: bool,
+    finalized: bool,
+    invalid_metadata: bool,
+    encrypted: Option<String>,
+    phase: Option<String>,
     incomplete: bool,
     refused: bool,
 }
 
 #[derive(Default)]
 struct Part {
+    ranges: Vec<Range<usize>>,
     value: String,
     done: bool,
 }
@@ -86,7 +102,7 @@ impl Item {
         index: u64,
         value: &str,
         snapshot: bool,
-        out: &mut Vec<StreamChunk>,
+        out: &mut Output,
     ) -> Result<(), String> {
         let summary = channel == "summary_text";
         bind(
@@ -94,9 +110,11 @@ impl Item {
             if summary { "reasoning" } else { "message" },
         )?;
         self.refused |= channel == "refusal";
-        let delta = self.parts.entry(index).or_default().push(value, snapshot)?;
+        let part = self.parts.entry(index).or_default();
+        let delta = part.push(value, snapshot)?;
         if !delta.is_empty() {
-            out.push(if summary {
+            out.transcript.append(part, delta, summary);
+            out.chunks.push(if summary {
                 StreamChunk::ReasoningDelta(delta.to_owned())
             } else {
                 StreamChunk::TextDelta(delta.to_owned())
@@ -105,12 +123,7 @@ impl Item {
         Ok(())
     }
 
-    fn content(
-        &mut self,
-        part: &Value,
-        index: u64,
-        out: &mut Vec<StreamChunk>,
-    ) -> Result<(), String> {
+    fn content(&mut self, part: &Value, index: u64, out: &mut Output) -> Result<(), String> {
         let channel = match part["type"].as_str() {
             Some(kind @ ("output_text" | "refusal" | "summary_text")) => kind,
             _ => return Ok(()),
@@ -123,12 +136,7 @@ impl Item {
         self.text(channel, index, value.as_str().ok_or(INVALID)?, true, out)
     }
 
-    fn update(
-        &mut self,
-        item: &Value,
-        added: bool,
-        out: &mut Vec<StreamChunk>,
-    ) -> Result<(), String> {
+    fn update(&mut self, item: &Value, added: bool, out: &mut Output) -> Result<(), String> {
         bind(&mut self.kind, item["type"].as_str().ok_or(INVALID)?)?;
         if !added
             && item
@@ -147,6 +155,25 @@ impl Item {
                 self.args.push(args.as_str().ok_or(INVALID)?, !added)?;
             }
         } else if matches!(self.kind.as_str(), "message" | "reasoning") {
+            if self.kind == "reasoning" {
+                if let Some(encrypted) =
+                    item["encrypted_content"].as_str().filter(|s| !s.is_empty())
+                {
+                    if encrypted.len() > replay::MAX_ENCRYPTED_BYTES
+                        || self.finalized
+                            && self
+                                .encrypted
+                                .as_deref()
+                                .is_some_and(|prior| prior != encrypted)
+                    {
+                        self.invalid_metadata = true;
+                    } else {
+                        self.encrypted = Some(encrypted.to_owned());
+                    }
+                }
+            } else if let Some(phase @ ("commentary" | "final_answer")) = item["phase"].as_str() {
+                self.phase = Some(phase.to_owned());
+            }
             let key = if self.kind == "reasoning" {
                 "summary"
             } else {
@@ -162,11 +189,19 @@ impl Item {
                 }
             }
         }
+        self.finalized |= !added;
         Ok(())
     }
 }
 
 impl Decoder {
+    pub(super) fn new(scope: replay::Scope) -> Self {
+        Self {
+            scope: Some(scope),
+            ..Self::default()
+        }
+    }
+
     fn item(&mut self, index: Option<u64>, id: Option<&str>) -> Result<&mut Item, String> {
         let known = id.and_then(|id| self.indices.get(id)).copied();
         // Some relays send item IDs without indices. Preserve encounter
@@ -197,17 +232,21 @@ impl Decoder {
         if self.terminal {
             return Err("Responses stream already ended.".into());
         }
-        let result = self.decode(value);
+        let mut out = Output {
+            transcript: std::mem::take(&mut self.transcript),
+            ..Output::default()
+        };
+        let result = self.decode(value, &mut out);
+        self.transcript = out.transcript;
         self.terminal |= result.is_err();
-        result
+        result.map(|()| out.chunks)
     }
 
-    fn decode(&mut self, value: &Value) -> Result<Vec<StreamChunk>, String> {
+    fn decode(&mut self, value: &Value, out: &mut Output) -> Result<(), String> {
         if !value["error"].is_null() || !value["response"]["error"].is_null() {
             return Err("Responses request failed.".into());
         }
         let kind = value["type"].as_str().unwrap_or_default();
-        let mut out = Vec::new();
         let done = kind.ends_with(".done");
         let route = || {
             let index = value
@@ -236,14 +275,14 @@ impl Decoder {
                 }
                 if matches!(kind, "response.completed" | "response.incomplete") {
                     self.terminal = true;
-                    self.finish(response, kind == "response.incomplete", &mut out)?;
+                    self.finish(response, kind == "response.incomplete", out)?;
                 }
             }
             "response.output_item.added" | "response.output_item.done" => {
                 let (index, id) = route()?;
                 let item = &value["item"];
                 self.item(index, item_id(item, id)?)?
-                    .update(item, !done, &mut out)?;
+                    .update(item, !done, out)?;
             }
             "response.function_call_arguments.delta" | "response.function_call_arguments.done" => {
                 let (index, id) = route()?;
@@ -274,8 +313,7 @@ impl Decoder {
                 let text = value[if done { field } else { "delta" }]
                     .as_str()
                     .ok_or(INVALID)?;
-                self.item(index, id)?
-                    .text(channel, part, text, done, &mut out)?;
+                self.item(index, id)?.text(channel, part, text, done, out)?;
             }
             "response.content_part.added" if value["part"]["type"] == "refusal" => {
                 let (index, id) = route()?;
@@ -288,19 +326,18 @@ impl Decoder {
                 } else {
                     summary
                 };
-                self.item(index, id)?
-                    .content(&value["part"], part, &mut out)?;
+                self.item(index, id)?.content(&value["part"], part, out)?;
             }
             _ => {}
         }
-        Ok(out)
+        Ok(())
     }
 
     fn finish(
         &mut self,
         response: &Value,
         incomplete: bool,
-        out: &mut Vec<StreamChunk>,
+        out: &mut Output,
     ) -> Result<(), String> {
         let expected = if incomplete {
             "incomplete"
@@ -358,27 +395,34 @@ impl Decoder {
                     return Err(INCOMPLETE.into());
                 }
                 stop = "tool_calls";
-                out.push(StreamChunk::ToolCallStart {
+                out.chunks.push(StreamChunk::ToolCallStart {
                     call_id: item.call_id.clone(),
                     name: item.name.clone(),
                 });
-                out.push(StreamChunk::ToolCallArgsDelta {
+                out.chunks.push(StreamChunk::ToolCallArgsDelta {
                     call_id: item.call_id.clone(),
                     delta: item.args.value.clone(),
                 });
+            }
+            if let Some(replay) = self
+                .scope
+                .as_ref()
+                .and_then(|scope| scope.save(self, &out.transcript))
+            {
+                out.chunks.push(replay);
             }
         }
         if let Some(usage) = response["usage"].as_object() {
             let count = |n: Option<&Value>| n.and_then(super::value_as_u32).unwrap_or_default();
             let details = usage.get("input_tokens_details");
-            out.push(StreamChunk::Usage(TokenUsage {
+            out.chunks.push(StreamChunk::Usage(TokenUsage {
                 input_tokens: count(usage.get("input_tokens")),
                 output_tokens: count(usage.get("output_tokens")),
                 cache_read_tokens: count(details.and_then(|d| d.get("cached_tokens"))),
                 cache_write_tokens: count(details.and_then(|d| d.get("cache_write_tokens"))),
             }));
         }
-        out.push(StreamChunk::Done {
+        out.chunks.push(StreamChunk::Done {
             stop_reason: stop.into(),
         });
         Ok(())
@@ -454,6 +498,34 @@ mod tests {
             ]
         );
         assert!(decoder.event(&completed(json!([]))).is_err());
+    }
+
+    #[test]
+    fn interrupted_refused_or_conflicting_metadata_cannot_create_replay_state() {
+        let reasoning = json!({"type":"reasoning","id":"rs_1","encrypted_content":"opaque"});
+        let message = json!({"type":"message","id":"msg_1","content":[{"type":"output_text","text":"visible"}]});
+        let refusal =
+            json!({"type":"message","id":"msg_1","content":[{"type":"refusal","refusal":"no"}]});
+        let mut conflict = reasoning.clone();
+        conflict["encrypted_content"] = json!("changed");
+        for event in [
+            completed(json!([reasoning])),
+            completed(json!([reasoning, refusal])),
+            completed(json!([conflict, message])),
+            json!({"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"},"output":[reasoning,message]}}),
+        ] {
+            let mut decoder = Decoder::new(replay::Scope::new(
+                "provider", "endpoint", "model", "test-key",
+            ));
+            let start = decoder
+                .event(
+                    &json!({"type":"response.output_item.done","output_index":0,"item":reasoning}),
+                )
+                .unwrap();
+            assert!(start.is_empty());
+            let chunks = decoder.event(&event).unwrap();
+            assert!(!chunks.iter().any(|item| matches!(item, ProviderReplay(_))));
+        }
     }
 
     #[test]

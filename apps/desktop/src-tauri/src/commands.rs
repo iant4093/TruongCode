@@ -420,6 +420,15 @@ pub async fn set_auto_resume(
     state.inner().set_auto_resume(enabled).await
 }
 
+/// Save the global format-on-edit preference and refresh the idle runtime.
+#[tauri::command]
+pub async fn set_format_on_edit(
+    state: State<'_, Arc<AppRuntime>>,
+    enabled: bool,
+) -> Result<SettingsOverview, String> {
+    state.inner().set_format_on_edit(enabled).await
+}
+
 /// T116: persist the default web-search provider preference (`auto` | `tavily`
 /// | `exa`) in the global config's `[websearch] provider` key. The runtime
 /// `websearch` tool and `test_websearch` read the global config live, so the

@@ -206,6 +206,7 @@ fn config_report(loaded: &LoadedConfig) -> Value {
         },
         "trust": {
             "mcp_servers": "global_only",
+            "formatter_commands": "global_only",
             "websearch_provider": "global_only",
             "project_permissions": "narrowing_only",
             "worktree_startup": "project_only",
@@ -228,6 +229,7 @@ fn config_report(loaded: &LoadedConfig) -> Value {
                 "global": permissions(PermissionScope::Global),
                 "project": permissions(PermissionScope::Project),
             },
+            "formatters": config.formatters.len(),
             "mcp_servers": config.mcp_servers.len(),
             "enabled_mcp_servers": config.mcp_servers.values().filter(|s| s.enabled).count(),
             "providers": loaded.catalog.providers.len(),

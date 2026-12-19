@@ -45,7 +45,7 @@ pub use image::{
     ImageError, SanitizedToolImages,
 };
 pub use lsp::{DiagnosticSeverity, LspClient, LspDiagnostic};
-pub use message::{Message, MessagePart, Role, TokenUsage, ToolResultImage};
+pub use message::{Message, MessagePart, ProviderReplay, Role, TokenUsage, ToolResultImage};
 pub use mode::{AgentMode, ParseAgentModeError};
 pub use model::{ModelCatalog, ModelSpec, ProviderKind, ProviderSpec};
 pub use path_util::{normalize_path, resolve_path};

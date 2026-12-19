@@ -106,6 +106,8 @@ export function SettingsView({
   titleModelPending,
   titleModelError,
   autoResumePending,
+  formatPending,
+  onSetFormatOnEdit,
   autoResumeError,
   websearchProviderPending,
   websearchProviderError,
@@ -212,6 +214,8 @@ export function SettingsView({
   titleModelPending: boolean;
   titleModelError: string | null;
   autoResumePending: boolean;
+  formatPending?: boolean;
+  onSetFormatOnEdit?: (enabled: boolean) => void;
   autoResumeError: string | null;
   websearchProviderPending: boolean;
   websearchProviderError: string | null;
@@ -444,6 +448,10 @@ export function SettingsView({
                   : null)
               }
               onSetAutoResume={onSetAutoResume}
+              formatOnEdit={overview?.format_on_edit}
+              formatterCount={overview?.formatter_count}
+              formatPending={formatPending}
+              onSetFormatOnEdit={onSetFormatOnEdit}
               websearchProvider={overview?.websearch_provider ?? 'auto'}
               websearchProviderReady={overview !== null}
               websearchProviderPending={websearchProviderPending}

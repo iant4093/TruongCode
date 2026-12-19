@@ -194,7 +194,7 @@ impl From<&Message> for ExportMessage {
             id: message.id,
             session_id: message.session_id,
             role: message.role,
-            parts: message.parts.clone(),
+            parts: message.public_parts().cloned().collect(),
             created_at: message.created_at,
         }
     }
@@ -273,8 +273,7 @@ pub fn export_sanitized_session_json(
         .map(|message| SummaryMessage {
             role: message.role,
             parts: message
-                .parts
-                .iter()
+                .public_parts()
                 .map(|part| SummaryPart { kind: part.kind() })
                 .collect(),
         })
@@ -796,6 +795,11 @@ fn validate_parts(
                     *compacted_up_to_message_id = *mapped;
                 }
             }
+            MessagePart::ProviderReplay(_) => {
+                return Err(invalid(
+                    "Session imports cannot contain private provider data.",
+                ))
+            }
             MessagePart::Text { .. } | MessagePart::Reasoning { .. } => {}
         }
 
@@ -932,6 +936,41 @@ mod tests {
     use super::*;
     use opencode_core::document::MAX_DOCUMENT_BYTES;
     use opencode_core::image::encode_base64;
+
+    #[test]
+    fn provider_replay_survives_sqlite_but_never_portable_history() {
+        let repo = SqliteRepository::open_in_memory().unwrap();
+        let session = repo
+            .create_session(&NewSession::new("/project", "test"))
+            .unwrap();
+        let private = MessagePart::ProviderReplay(opencode_core::ProviderReplay {
+            provider: "adapter".into(),
+            data: serde_json::json!({"encrypted":"local only"}),
+        });
+        let message = Message::new(
+            session.id,
+            Role::Assistant,
+            vec![MessagePart::text("answer"), private.clone()],
+            123,
+        );
+        repo.append_message(&message).unwrap();
+        assert_eq!(repo.load_messages(session.id).unwrap(), vec![message]);
+        let export = export_session_json(&repo, &session).unwrap();
+        let (sanitized, count) = export_sanitized_session_json(&repo, &session).unwrap();
+        assert_eq!(count, 1);
+        for payload in [&export, &sanitized] {
+            assert!(!payload.contains("provider_replay"));
+            assert!(!payload.contains("local only"));
+        }
+        let mut value: serde_json::Value = serde_json::from_str(&export).unwrap();
+        assert_eq!(
+            value["messages"][0]["parts"],
+            serde_json::json!([{"type":"text","text":"answer"}])
+        );
+        value["messages"][0]["parts"][0] = serde_json::to_value(private).unwrap();
+        let err = parse_session_import(&value.to_string()).unwrap_err();
+        assert!(err.to_string().contains("private provider data"));
+    }
 
     #[test]
     fn pdf_import_combined_limit_counts_decoded_bytes_across_part_types() {

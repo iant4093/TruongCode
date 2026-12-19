@@ -593,3 +593,36 @@ fn tool_output_and_error_shapes_are_serializable() {
         "Invalid arguments: missing field `path`"
     );
 }
+
+#[test]
+fn provider_replay_is_persistable_but_excluded_from_public_parts_and_debug() {
+    let replay = opencode_core::ProviderReplay {
+        provider: "adapter".into(),
+        data: json!([{"opaque":"encrypted test item"}]),
+    };
+    let chunk = StreamChunk::ProviderReplay(replay.clone());
+    let encoded = serde_json::to_string(&chunk).unwrap();
+    assert_eq!(
+        serde_json::from_str::<StreamChunk>(&encoded).unwrap(),
+        chunk
+    );
+    let part = MessagePart::ProviderReplay(replay);
+    let encoded = serde_json::to_value(&part).unwrap();
+    assert_eq!(encoded["type"], "provider_replay");
+    assert_eq!(part.kind(), "provider_replay");
+    assert_eq!(
+        serde_json::from_value::<MessagePart>(encoded).unwrap(),
+        part
+    );
+    let message = Message::new(
+        Uuid::nil(),
+        Role::Assistant,
+        vec![MessagePart::text("answer"), part],
+        0,
+    );
+    assert_eq!(
+        message.public_parts().cloned().collect::<Vec<_>>(),
+        vec![MessagePart::text("answer")]
+    );
+    assert!(!format!("{message:?} {chunk:?}").contains("encrypted test item"));
+}

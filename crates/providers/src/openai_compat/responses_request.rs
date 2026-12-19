@@ -1,14 +1,27 @@
 //! Stateless Responses input. Reuse the existing tool result grouping and
-//! media validation. Local reasoning summaries aren't signed input items.
+//! media validation while preserving the native order of authenticated items.
 
-use super::{convert_messages, CompletionRequest, WireContent, WireContentPart};
+use super::{append_messages, CompletionRequest, Message, Scope, WireContent, WireContentPart};
 use serde_json::{json, Value};
 
-pub(super) fn encode(request: &CompletionRequest) -> Value {
+pub(super) fn encode(request: &CompletionRequest, scope: &Scope) -> Value {
     let mut input = Vec::new();
-    // The first entry is always the top-level system prompt, sent as
-    // instructions below. Preserve subsequent system messages in place.
-    for message in convert_messages(request).into_iter().skip(1) {
+    let mut start = 0;
+    for (index, message) in request.messages.iter().enumerate() {
+        if let Some(items) = scope.restore(message) {
+            ordinary(&mut input, &request.messages[start..index]);
+            input.extend(items);
+            start = index + 1;
+        }
+    }
+    ordinary(&mut input, &request.messages[start..]);
+    input_body(request, input)
+}
+
+fn ordinary(input: &mut Vec<Value>, messages: &[Message]) {
+    let mut wire = Vec::new();
+    append_messages(&mut wire, messages);
+    for message in wire {
         if let Some(call_id) = message.tool_call_id {
             let output = match message.content {
                 Some(WireContent::Text(text)) => text,
@@ -34,6 +47,9 @@ pub(super) fn encode(request: &CompletionRequest) -> Value {
             }));
         }
     }
+}
+
+fn input_body(request: &CompletionRequest, input: Vec<Value>) -> Value {
     // Existing tools have optional parameters. Do not let the service infer
     // strict schemas and make every optional argument required.
     let tools: Vec<_> = request
@@ -49,6 +65,7 @@ pub(super) fn encode(request: &CompletionRequest) -> Value {
     let mut body = json!({
         "model":request.model_id, "instructions":request.system_prompt,
         "stream":true, "store":false, "max_output_tokens":request.max_tokens,
+        "include":["reasoning.encrypted_content"],
         "tools":tools
     });
     body["input"] = Value::Array(input);
@@ -69,5 +86,76 @@ fn part(item: WireContentPart) -> Value {
         WireContentPart::File { file } => json!({
             "type":"input_file", "filename":file.filename, "file_data":file.file_data
         }),
+    }
+}
+
+/// An error can echo all or part of an encrypted input. Keep only known,
+/// safe diagnostics. A changed request is eligible for runner recovery only
+/// on the server's exact JSON code, never on substrings of the message.
+pub(super) fn private_error(status: u16, text: &str, repair_allowed: bool) -> &'static str {
+    if matches!(status, 400 | 422) {
+        if let Ok(body) = serde_json::from_str::<Value>(text) {
+            match body["error"]["code"].as_str() {
+                Some("invalid_encrypted_content") if repair_allowed => {
+                    return "invalid_encrypted_content"
+                }
+                Some("invalid_encrypted_content") => {
+                    return "Provider rejected the saved reasoning. No retry permitted."
+                }
+                Some("context_length_exceeded") if repair_allowed => {
+                    return "context_length_exceeded"
+                }
+                _ => {}
+            }
+        }
+    }
+    // Preserve pre-stream recovery signals without disclosing any
+    // provider-supplied text, even if a relay has no structured error code.
+    if matches!(status, 400 | 413 | 422) && repair_allowed {
+        let lower = text.to_ascii_lowercase().replace('_', " ");
+        if [
+            "maximum context length",
+            "prompt is too long",
+            "input exceeds the context window",
+            "input is too long for the context window",
+            "context length exceeded",
+        ]
+        .iter()
+        .any(|s| lower.contains(s))
+        {
+            return "context_length_exceeded";
+        }
+        let images = [
+            "too many images",
+            "maximum number of images",
+            "image count exceeds",
+            "image limit exceeded",
+        ]
+        .iter()
+        .any(|s| lower.contains(s));
+        let docs = [
+            "too many documents",
+            "too many pdf",
+            "maximum number of documents",
+            "document count exceeds",
+            "pdf count exceeds",
+            "pdf limit exceeded",
+        ]
+        .iter()
+        .any(|s| lower.contains(s));
+        match (images, docs) {
+            (true, true) => return "Too many images and documents",
+            (true, false) => return "Too many images",
+            (false, true) => return "Too many documents",
+            _ => {}
+        }
+    }
+    if super::is_free_usage_limit(status, text) {
+        return "FreeUsageLimitError";
+    }
+    match status {
+        401 | 403 => "Authentication failed. Check the provider profile and API key.",
+        429 => "Responses rate limit reached.",
+        _ => "Responses request failed. Error details omitted to protect private history.",
     }
 }

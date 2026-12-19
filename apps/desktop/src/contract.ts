@@ -1559,6 +1559,9 @@ export interface SettingsOverview {
    * notices stay pending for the next user turn.
    */
   auto_resume: boolean;
+  /** Global formatting preference and effective rule count after project opt-outs. */
+  format_on_edit?: boolean;
+  formatter_count?: number;
   /**
    * Subagent (Explore) model id (T41), read from the global
    * `[agents.explore] model`, or `null` for Automatic (the chat model). A
@@ -2042,6 +2045,10 @@ export function setTitleModel(model: string | null): Promise<SettingsOverview> {
  */
 export function setAutoResume(enabled: boolean): Promise<SettingsOverview> {
   return invoke<SettingsOverview>('set_auto_resume', { enabled });
+}
+
+export function setFormatOnEdit(enabled: boolean): Promise<SettingsOverview> {
+  return invoke<SettingsOverview>('set_format_on_edit', { enabled });
 }
 
 /**

@@ -127,13 +127,21 @@ struct TextLine {
 /// → apply writes/deletes with rollback on failure → update tracker hashes →
 /// unified diff + diagnostics. See the module docs for the accepted patch
 /// syntax.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ApplyPatchTool;
+#[derive(Debug, Clone, Default)]
+pub struct ApplyPatchTool {
+    formatters: crate::formatter::Formatters,
+}
 
 impl ApplyPatchTool {
     /// Create the `apply_patch` tool.
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Install trusted formatter commands for this runtime.
+    pub fn with_formatters(mut self, formatters: crate::formatter::Formatters) -> Self {
+        self.formatters = formatters;
+        self
     }
 }
 
@@ -346,10 +354,28 @@ impl Tool for ApplyPatchTool {
                 states.insert(io_path, next);
             }
         }
-        let final_states: Vec<(PathBuf, Option<String>)> = io_paths
+        let mut final_states: Vec<(PathBuf, Option<String>)> = io_paths
             .iter()
             .map(|path| (path.clone(), states.get(path).cloned().flatten()))
             .collect();
+
+        // Format each final destination once, after all hunks validate. Never
+        // hand a deleted source or an intermediate body to the formatter.
+        let mut report = crate::formatter::Report::default();
+        for (index, (canonical, next)) in final_states.iter_mut().enumerate() {
+            if let Some(next) = next {
+                if originals[index].1.as_deref() == Some(next.as_bytes()) {
+                    continue;
+                }
+                let target = GuardedPath {
+                    logical: paths[index].clone(),
+                    canonical: canonical.clone(),
+                };
+                self.formatters
+                    .apply(ctx, &target, next, &mut report)
+                    .await?;
+            }
+        }
 
         // Build the returned diff and categorize files while everything is still in memory.
         let mut diff = String::new();
@@ -482,7 +508,7 @@ impl Tool for ApplyPatchTool {
         let file_count = paths.len();
         let plural = if file_count == 1 { "" } else { "s" };
         Ok(ToolOutput {
-            content: format!("Applied patch to {file_count} file{plural}"),
+            content: report.describe(format!("Applied patch to {file_count} file{plural}")),
             diff: Some(diff),
             metadata: json!({
                 "files": paths.iter().map(|path| normalize_path(path)).collect::<Vec<_>>(),

@@ -74,6 +74,7 @@ pub mod theme;
 pub(crate) mod app;
 mod attachments;
 mod clipboard;
+mod editor;
 mod followups;
 mod fork;
 mod navigation;
