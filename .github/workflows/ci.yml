@@ -15,9 +15,9 @@ permissions:
   contents: read
 
 concurrency:
-  # A queued macOS runner must not hold up Windows fixes on a later push.
+  # A queued macOS runner must not hold up Windows checks on a later revision.
   # PR updates still supersede their predecessor. Releases serialize by ref.
-  group: ci-${{ github.event_name == 'push' && github.sha || github.ref }}
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -102,6 +102,9 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked --no-fail-fast
+      - run: cargo doc --workspace --no-deps --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
 
       - name: Build and exercise standalone CLI
         shell: bash

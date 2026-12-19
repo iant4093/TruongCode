@@ -392,10 +392,10 @@ impl AppState {
             return;
         };
         if !menu.confirmation_visible
-            || !menu
+            || menu
                 .removing
                 .as_ref()
-                .is_some_and(|removal| removal.approval == approval)
+                .is_none_or(|removal| removal.approval != approval)
         {
             return;
         }
