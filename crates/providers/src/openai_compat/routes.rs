@@ -12,7 +12,7 @@ use uuid::Uuid;
 pub(super) const MAX_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const MAX_PARTS: usize = 8192;
 
-/// https://opencode.ai/docs/console/models/ lists Muse Ember Free on
+/// <https://opencode.ai/docs/console/models/> lists Muse Ember Free on
 /// Responses. Explicit endpoint overrides, including Chat, remain literal.
 pub(super) fn opencode_responses(provider: &str, base: &str, model: &str) -> bool {
     provider == "opencode"

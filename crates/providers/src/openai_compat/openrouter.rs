@@ -1,6 +1,6 @@
 //! OpenRouter Chat uses a nested reasoning object and assistant
 //! `reasoning_details` for encrypted and signed tool continuations.
-//! https://openrouter.ai/docs/guides/best-practices/reasoning-tokens
+//! <https://openrouter.ai/docs/guides/best-practices/reasoning-tokens>
 
 use super::{
     routes::{Binding, Transcript, MAX_PARTS},
