@@ -454,7 +454,10 @@ describe('App remembers safe panels only with explicit per-chat recall', () => {
 
   it.each([true, false])('adopts a draft only after matching native creation (confirmed %s)', async (confirmed) => {
     await mount(true, null, confirmed ? workspace : '/other');
-    await activate('.dock-trigger[aria-label="Open Files tab"]');
+    // An unsent thread has no session header. Open Files via its shell shortcut.
+    expect(element('.new-thread-stage')).not.toBeNull();
+    await shortcut('\\', 'Backslash');
+    expect(state()).toEqual(['open', 'files', 'false']);
     expect(readChatDocks()).toEqual([]);
     const input = element('.composer-input');
     await act(async () => {
