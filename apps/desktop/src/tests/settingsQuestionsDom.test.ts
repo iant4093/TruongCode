@@ -276,6 +276,7 @@ describe('Settings → Preferences — T69 question submit key', () => {
       'Submit question answers with',
       'Spellcheck',
       'Format on edit',
+      'OpenAI classifications',
       'Local artifacts',
       'Auto-accept permissions by default',
     ]);

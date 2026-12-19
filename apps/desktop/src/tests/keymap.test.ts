@@ -1520,7 +1520,11 @@ describe('Settings → Shortcuts model', () => {
     expect(text).toContain('⇧⌘S');
     expect(text).toContain('⌃⌘B');
     expect(text).toContain('⌃`');
-    expect(text).not.toContain('⇧⌘E');
+    // Shift+Cmd+Enter and Shift+Cmd+E share a prefix, but are distinct keys.
+    const keycaps = shortcutGroups(true).flatMap((group) => group.rows.flatMap((row) => row.keys));
+    expect(keycaps).not.toContain('⇧⌘E');
+    expect(keycaps).toContain('⇧⌘Enter');
+    expect(text).not.toContain('"Mod+Shift+E"');
     // Mod+U now targets the workspace file attachment picker only.
     const attach = shortcutGroups(true).flatMap((group) => group.rows)
       .find((row) => row.kind === 'action' && row.action.id === 'attachFile');
