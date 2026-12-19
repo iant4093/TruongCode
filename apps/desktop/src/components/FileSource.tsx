@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { WorkspaceFileContent } from '../contract';
 import { splitFileLines } from '../lib/files';
 import { MAX_FILE_CONTEXT_CHARS, MAX_QUOTE_DETAIL_CHARS, type QuoteDraft } from '../lib/messageQuotes';
@@ -31,11 +31,27 @@ function selectedRange(root: HTMLElement): SourceRange | null {
   return { anchor, focus };
 }
 
-export function FileSource({ file, context }: { file: WorkspaceFileContent; context?: FileContextActions }) {
+export function FileSource({ file, context, initialLine, suspended }: {
+  file: WorkspaceFileContent;
+  context?: FileContextActions;
+  initialLine?: number;
+  suspended?: boolean;
+}) {
   const root = useRef<HTMLDivElement>(null);
   const lines = useMemo(() => splitFileLines(file.content), [file.content]);
   const [selection, setSelection] = useState<SourceRange | null>(null);
-  const [cursor, setCursor] = useState(1);
+  const [jump, setJump] = useState(initialLine);
+  const [cursor, setCursor] = useState(initialLine && initialLine <= lines.length ? initialLine : 1);
+  const previousFile = useRef(file);
+  // Jump once on opening. A subsequent disk refresh or a selection must
+  // never move keyboard focus back to this line or silently quote it.
+  useLayoutEffect(() => {
+    if (!initialLine) return;
+    const row = root.current?.querySelector<HTMLElement>('[data-line="' + initialLine + '"]');
+    if (!row) return;
+    row.scrollIntoView?.({ block: 'center', inline: 'nearest' });
+    (row.querySelector('button') ?? row).focus({ preventScroll: true });
+  }, []);
   const start = selection ? Math.min(selection.anchor, selection.focus) : 0;
   const end = selection ? Math.max(selection.anchor, selection.focus) : 0;
   const label = start === end ? String(start) : start + '–' + end;
@@ -52,12 +68,16 @@ export function FileSource({ file, context }: { file: WorkspaceFileContent; cont
   // A refreshed file may have different line numbering. Never silently quote
   // a new range under a selection made against an older snapshot.
   useEffect(() => {
+    const previous = previousFile.current;
+    previousFile.current = file;
+    if (previous.path === file.path && previous.content === file.content) return;
+    setJump(undefined);
     setSelection(null);
     setCursor(1);
   }, [file.path, file.content]);
 
   useEffect(() => {
-    if (!interactive) return;
+    if (!interactive || suspended) return;
     const change = () => {
       if (!root.current) return;
       const next = selectedRange(root.current);
@@ -70,7 +90,7 @@ export function FileSource({ file, context }: { file: WorkspaceFileContent; cont
     };
     document.addEventListener('selectionchange', change);
     return () => document.removeEventListener('selectionchange', change);
-  }, [interactive]);
+  }, [interactive, suspended]);
 
   // App also renders while the agent streams. Reuse the source rows until
   // a line or selection changes, even if the toolbar callbacks are replaced.
@@ -83,7 +103,8 @@ export function FileSource({ file, context }: { file: WorkspaceFileContent; cont
       const number = index + 1;
       const selected = start <= number && number <= end;
       return (
-        <div className="file-viewer-line" key={number} data-line={number} data-selected={selected || undefined}>
+        <div className="file-viewer-line" key={number} data-line={number} data-selected={selected || undefined}
+          data-jump={jump === number && !selection || undefined} tabIndex={jump === number && !interactive ? -1 : undefined}>
           {interactive ? (
             <button
               type="button"
@@ -110,7 +131,7 @@ export function FileSource({ file, context }: { file: WorkspaceFileContent; cont
         </div>
       );
     });
-  }, [lines, interactive, cursor, selection, start, end]);
+  }, [lines, interactive, cursor, selection, start, end, jump]);
 
   function add() {
     if (!canAdd || !context) return;
@@ -122,7 +143,7 @@ export function FileSource({ file, context }: { file: WorkspaceFileContent; cont
   }
 
   useEffect(() => {
-    if (!context || !canAdd) return;
+    if (!context || !canAdd || suspended) return;
     function onKey(event: KeyboardEvent) {
       if (event.isComposing || event.defaultPrevented || event.repeat ||
           getContextMenuRequest() || !context?.matches(event)) return;
@@ -136,6 +157,11 @@ export function FileSource({ file, context }: { file: WorkspaceFileContent; cont
 
   return (
     <>
+      {jump !== undefined && jump > lines.length && (
+        <div className="file-viewer-notice" role="status">
+          Line {jump} is outside {file.truncated ? 'this preview' : 'this file'} ({lines.length} lines).
+        </div>
+      )}
       <div className="file-viewer-code-wrap">
         <div ref={root} className="file-viewer-code" role="region" aria-label={'Contents of ' + file.path}
           tabIndex={0} onMouseDown={(event) => {

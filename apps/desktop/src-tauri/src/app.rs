@@ -618,15 +618,23 @@ fn apply_display(
     state.mode = mode;
     state.agent = agent.to_owned();
     state.sync_running_summary();
-    session_detail_for(
-        runtime,
-        &session,
-        agent,
-        mode,
-        state.busy,
-        state.running_session_id,
-        state.running_session_ids(),
-    )
+    session_detail_for(runtime, &session, agent, mode, state)
+}
+
+/// Only expose launch identities for the displayed parent. Commands,
+/// environment and output stay in the tool transcript.
+fn displayed_foreground_shells(state: &Inner) -> Vec<(Uuid, String)> {
+    let Some(session) = state.session.as_ref().filter(|s| s.parent_id.is_none()) else {
+        return Vec::new();
+    };
+    let Some(turn) = state.running.get(&session.id).filter(|turn| {
+        turn.command_parent.is_none()
+            && !turn.runner.is_cancelled()
+            && turn.runtime.workspace_key == session.workspace_path
+    }) else {
+        return Vec::new();
+    };
+    turn.runtime.foreground_shells.running(session.id)
 }
 
 /// T70: build the `SessionDetail` for `session` displayed on `runtime`.
@@ -635,9 +643,7 @@ fn session_detail_for(
     session: &SessionRecord,
     agent: &str,
     mode: AgentMode,
-    busy: bool,
-    running_session_id: Option<Uuid>,
-    running_session_ids: Vec<String>,
+    state: &Inner,
 ) -> Result<SessionDetail, String> {
     let messages = runtime
         .repository
@@ -657,9 +663,10 @@ fn session_detail_for(
         agent: agent.to_owned(),
         reasoning_effort: effort,
         reasoning_variants: variants,
-        busy,
-        running_session_id,
-        running_session_ids,
+        busy: state.busy,
+        running_session_id: state.running_session_id,
+        running_session_ids: state.running_session_ids(),
+        foreground_shells: displayed_foreground_shells(state),
     })
 }
 
@@ -1775,6 +1782,18 @@ impl AppRuntime {
         self.send_prompt_with_attachments(prompt, Vec::new()).await
     }
 
+    /// One direct, explicitly confirmed premium turn. The target is checked
+    /// both before reserving the session and after rebuilding its runtime.
+    pub async fn send_fast_prompt(
+        &self,
+        prompt: &str,
+        attachments: Vec<AttachmentInput>,
+        fast: crate::dto::FastTarget,
+    ) -> Result<SendPromptResult, String> {
+        self.start_turn(None, Some(prompt), attachments, None, Some(fast))
+            .await
+    }
+
     /// T91: start a turn for the displayed session (or the on-demand new one)
     /// with optional per-invocation custom-command overrides. The overrides
     /// apply to this invocation only; the session's saved agent/model/mode are
@@ -1786,7 +1805,7 @@ impl AppRuntime {
         attachments: Vec<AttachmentInput>,
         overrides: Option<CommandOverridesDto>,
     ) -> Result<SendPromptResult, String> {
-        self.start_turn(None, Some(prompt), attachments, overrides)
+        self.start_turn(None, Some(prompt), attachments, overrides, None)
             .await
     }
 
@@ -1803,7 +1822,7 @@ impl AppRuntime {
         prompt: &str,
     ) -> Result<SendPromptResult, String> {
         let id = parse_session_id(session_id)?;
-        self.start_turn(Some(id), Some(prompt), Vec::new(), None)
+        self.start_turn(Some(id), Some(prompt), Vec::new(), None, None)
             .await
     }
 
@@ -1817,7 +1836,7 @@ impl AppRuntime {
         overrides: Option<CommandOverridesDto>,
     ) -> Result<SendPromptResult, String> {
         let id = parse_session_id(session_id)?;
-        self.start_turn(Some(id), Some(prompt), Vec::new(), overrides)
+        self.start_turn(Some(id), Some(prompt), Vec::new(), overrides, None)
             .await
     }
 
@@ -1847,7 +1866,8 @@ impl AppRuntime {
         prompt: &str,
         attachments: Vec<AttachmentInput>,
     ) -> Result<SendPromptResult, String> {
-        self.start_turn(None, Some(prompt), attachments, None).await
+        self.start_turn(None, Some(prompt), attachments, None, None)
+            .await
     }
 
     /// T70: shared implementation for displayed-session sends (`target = None`),
@@ -1859,7 +1879,11 @@ impl AppRuntime {
         prompt: Option<&str>,
         attachments: Vec<AttachmentInput>,
         overrides: Option<CommandOverridesDto>,
+        fast: Option<crate::dto::FastTarget>,
     ) -> Result<SendPromptResult, String> {
+        if fast.is_some() && (target.is_some() || prompt.is_none() || overrides.is_some()) {
+            return Err("Fast mode requires a direct prompt in the displayed chat.".into());
+        }
         let attachments: Vec<UserAttachment> = validate_attachments_owned(attachments)?;
         // T90: `prompt = None` is an automatic background-resume turn: no user
         // prompt is persisted; it only delivers pending shell completion
@@ -1946,6 +1970,11 @@ impl AppRuntime {
             // Covers displayed sends, explicit session queue drains, custom
             // commands, attachment-only prompts and shell auto-resume.
             require_primary(existing.as_ref())?;
+            if let Some(choice) = &fast {
+                if !choice.matches_display(&state, &runtime) {
+                    return Err("Fast mode is unavailable or the selected chat or model changed. Confirm the current model before sending.".into());
+                }
+            }
             if let Some(session) = &existing {
                 if state.running.contains_key(&session.id)
                     || state.pending_turns.contains(&session.id)
@@ -2294,6 +2323,7 @@ impl AppRuntime {
                     model_id: child_model_id.clone(),
                     created_at: child_session.created_at,
                 });
+            let finish = turn_bridge.defer_finish(child_session.id);
             state.running.insert(
                 child_session.id,
                 RunningTurn {
@@ -2357,10 +2387,12 @@ impl AppRuntime {
                     },
                 );
                 finish_running_turn(&inner, child_id, &task_runner).await;
+                drop(finish);
             });
             state.turn_tasks.insert(child_session.id, handle);
             return Ok(SendPromptResult {
                 session_id: session.id,
+                created_workspace: created_new.then_some(session.workspace_path),
             });
         }
 
@@ -2403,6 +2435,28 @@ impl AppRuntime {
                 );
             }
         };
+        if let Some(choice) = &fast {
+            if !choice.matches_display(&state, &display_runtime)
+                || choice.agent != agent
+                || turn_runtime.exact_primary_model(&agent).is_none()
+                || choice.mode != turn_mode
+                || choice.workspace != turn_runtime.workspace_key
+                || choice.model_id != runner.config().model.id
+                || choice.provider != runner.config().model.provider
+                || !runner.supports_fast_mode()
+            {
+                state.sync_running_summary();
+                drop(state);
+                if created_new {
+                    let _ = turn_runtime.repository.delete_session(session.id);
+                }
+                retire_runtime(Some(turn_bridge), Some(turn_runtime)).await;
+                return Err(
+                    "The Fast mode target changed. Confirm the current model before sending."
+                        .into(),
+                );
+            }
+        }
         // T58/T70: accepting a new turn invalidates any pending redo for that
         // session. Redo is read from the displayed runtime's snapshot history,
         // so invalidate there (the turn runtime is only for the run itself).
@@ -2442,6 +2496,7 @@ impl AppRuntime {
                 )));
             }
         }
+        let finish = turn_bridge.defer_finish(session.id);
         state.running.insert(
             session.id,
             RunningTurn {
@@ -2463,6 +2518,11 @@ impl AppRuntime {
         let handle = tokio::spawn(async move {
             // The runner emits `Error`/`TurnFinished` itself on every path.
             let result = match turn_prompt {
+                Some(prompt) if fast.is_some() => {
+                    turn_runner
+                        .run_turn_with_fast_mode(&prompt, attachments)
+                        .await
+                }
                 Some(prompt) => {
                     turn_runner
                         .run_turn_with_attachments(&prompt, attachments)
@@ -2474,10 +2534,12 @@ impl AppRuntime {
                 tracing::warn!(%error, "desktop agent turn failed");
             }
             finish_running_turn(&inner, turn_session_id, &turn_runner).await;
+            drop(finish);
         });
         state.turn_tasks.insert(session.id, handle);
         Ok(SendPromptResult {
             session_id: session.id,
+            created_workspace: created_new.then_some(session.workspace_path),
         })
     }
 
@@ -2593,6 +2655,55 @@ impl AppRuntime {
         // T111: same for a waiting `request_secret` prompt of THIS turn.
         self.secrets.cancel_for_sessions(&subtree);
         Ok(true)
+    }
+
+    /// Transfer an existing shell from the displayed parent turn to its
+    /// workspace registry. A stale request can never start a new process.
+    pub async fn background_session_shells(
+        &self,
+        session_id: &str,
+        workspace: &str,
+        message_id: Uuid,
+        call_ids: &[String],
+    ) -> Result<usize, String> {
+        let id = parse_session_id(session_id)?;
+        if call_ids.is_empty()
+            || call_ids.len() > 256
+            || call_ids
+                .iter()
+                .any(|call| call.is_empty() || call.len() > 1024)
+        {
+            return Err("Choose a running shell first.".to_owned());
+        }
+        let foreground = {
+            let state = self.inner.lock().await;
+            if state.retired || state.transitioning || state.display_switching {
+                return Err("The workspace is unavailable.".to_owned());
+            }
+            require_primary(state.session.as_ref())?;
+            if !state
+                .session
+                .as_ref()
+                .is_some_and(|session| session.id == id && session.workspace_path == workspace)
+            {
+                return Err("The active chat changed. Try again.".to_owned());
+            }
+            // Each running session has a dedicated runtime, which can outlive
+            // the display runtime while the user switches projects or chats.
+            let Some(turn) = state.running.get(&id) else {
+                return Ok(0);
+            };
+            if turn.command_parent.is_some()
+                || turn.session_id != id
+                || turn.runner.config().session_id != id
+                || turn.runtime.workspace_key != workspace
+                || turn.runner.is_cancelled()
+            {
+                return Ok(0);
+            }
+            turn.runtime.foreground_shells.clone()
+        };
+        Ok(foreground.handoff(id, message_id, call_ids).await)
     }
 
     /// T78: steer the running turn owned by `session_id` (background or
@@ -2936,15 +3047,7 @@ impl AppRuntime {
         state.mode = mode;
         state.agent = agent.clone();
         state.sync_running_summary();
-        let detail = session_detail_for(
-            &runtime,
-            &session,
-            &agent,
-            mode,
-            state.busy,
-            state.running_session_id,
-            state.running_session_ids(),
-        )?;
+        let detail = session_detail_for(&runtime, &session, &agent, mode, &state)?;
         runtime.announce_session(&session);
         Ok(detail)
     }
@@ -5026,6 +5129,57 @@ impl AppRuntime {
         .await
     }
 
+    /// Access is tied to the displayed workspace and root conversation, even
+    /// when a different session owns an in-flight turn.
+    pub(crate) async fn displayed_artifacts(
+        &self,
+        id: Uuid,
+        workspace: &str,
+    ) -> Result<opencode_tools::artifact::ArtifactStore, String> {
+        let state = self.inner.lock().await;
+        if state.retired
+            || state.transitioning
+            || state.display_switching
+            || state.pending_new_session
+        {
+            return Err("Select an existing chat first.".into());
+        }
+        let runtime = state
+            .runtime
+            .as_ref()
+            .ok_or_else(|| state.unavailable_error())?;
+        let session = state.session.as_ref().ok_or("Select a chat first.")?;
+        if session.id != id
+            || session.workspace_path != workspace
+            || runtime.workspace_key != workspace
+        {
+            return Err("The active chat changed. Try again.".into());
+        }
+        require_primary(Some(session))?;
+        Ok(runtime.artifact_store())
+    }
+
+    /// Only the user's global preference can enable model artifact creation.
+    pub async fn set_local_artifacts(&self, enabled: bool) -> Result<SettingsOverview, String> {
+        self.mutate_live_config(
+            "Finish the current turn before changing chat artifacts.",
+            "chat artifact preference",
+            |_, table| {
+                if table
+                    .get("local_artifacts")
+                    .and_then(toml::Value::as_bool)
+                    .unwrap_or(false)
+                    == enabled
+                {
+                    return Ok(false);
+                }
+                table.insert("local_artifacts".to_owned(), toml::Value::Boolean(enabled));
+                Ok(true)
+            },
+        )
+        .await
+    }
+
     /// Toggle the global post-edit formatter selection without discarding
     /// custom entries. A project may opt out but cannot enable a program.
     pub async fn set_format_on_edit(&self, enabled: bool) -> Result<SettingsOverview, String> {
@@ -5360,7 +5514,8 @@ impl AppRuntime {
             server_url,
             config.oauth_config().cloned(),
             store.clone(),
-        );
+        )
+        .with_protocol(config.protocol);
         if let Some(opener) = self.oauth_opener.clone() {
             flow = flow.with_opener(opener);
         }
@@ -7529,7 +7684,16 @@ impl AppRuntime {
                 );
             }
         }
-        let (runtime, session, mode, busy, running_session_id, running_session_ids, agent) = {
+        let (
+            runtime,
+            session,
+            mode,
+            busy,
+            running_session_id,
+            running_session_ids,
+            agent,
+            foreground_shells,
+        ) = {
             let state = self.inner.lock().await;
             let runtime = match &state.runtime {
                 Some(runtime) => Arc::clone(runtime),
@@ -7543,6 +7707,7 @@ impl AppRuntime {
                 state.running_session_id,
                 state.running_session_ids(),
                 state.agent.clone(),
+                displayed_foreground_shells(&state),
             )
         };
         // T65: report the effective model/effort/variants of the selected agent
@@ -7576,6 +7741,7 @@ impl AppRuntime {
             busy,
             running_session_id,
             running_session_ids,
+            foreground_shells,
             session: session.as_ref().map(SessionDto::from),
             sessions,
             messages: messages.iter().map(MessageDto::from).collect(),
@@ -8110,7 +8276,7 @@ impl AppRuntime {
     /// next user turn or a later completion — it never retries in a loop.
     async fn run_scheduled_auto_resume(self: &Arc<Self>, session_id: Uuid) {
         if let Err(reason) = self
-            .start_turn(Some(session_id), None, Vec::new(), None)
+            .start_turn(Some(session_id), None, Vec::new(), None, None)
             .await
         {
             tracing::debug!(
@@ -9030,6 +9196,21 @@ fn moved_session_subtree(runtime: &Runtime, root: &SessionRecord) -> Vec<Uuid> {
     moved
 }
 
+impl crate::dto::FastTarget {
+    fn matches_display(&self, state: &Inner, runtime: &Runtime) -> bool {
+        let Some(model) = runtime.exact_primary_model(&state.agent) else {
+            return false;
+        };
+        self.session_id == state.session.as_ref().map(|s| s.id)
+            && self.workspace == runtime.workspace_key
+            && self.agent == state.agent
+            && self.mode == state.mode
+            && self.provider == model.provider
+            && self.model_id == model.id
+            && runtime.supports_fast_model(model)
+    }
+}
+
 /// Every catalog model in declaration order.
 fn models(runtime: &Runtime) -> Vec<ModelDto> {
     runtime
@@ -9037,7 +9218,10 @@ fn models(runtime: &Runtime) -> Vec<ModelDto> {
         .catalog
         .models
         .iter()
-        .map(ModelDto::from)
+        .map(|model| ModelDto {
+            supports_fast: runtime.supports_fast_model(model),
+            ..ModelDto::from(model)
+        })
         .collect()
 }
 

@@ -194,7 +194,7 @@ impl HttpTransport {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let message =
             protocol::request_message(id, "initialize", Some(protocol::initialize_params()));
-        let response = self.send_post(&message, "initialize").await?;
+        let response = self.send_post(&message, "initialize", None).await?;
         let status = response.status();
         if !status.is_success() {
             let body = Self::read_error_body(response).await;
@@ -223,18 +223,32 @@ impl HttpTransport {
         if content_type.contains("text/event-stream") {
             return self.read_sse_response(response, expected_id, method).await;
         }
-        let text = response.text().await.map_err(|error| {
-            McpError::Http(format!(
-                "failed to read `{method}` response body: {}",
-                error.without_url()
-            ))
-        })?;
-        match serde_json::from_str::<Value>(&text) {
+        let limit = super::limits::response_limit(method);
+        let too_large =
+            || McpError::Protocol(format!("MCP {method} response exceeded {limit} bytes"));
+        if response.content_length().is_some_and(|n| n > limit as u64) {
+            return Err(too_large());
+        }
+        let mut body = Vec::new();
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|error| {
+                McpError::Http(format!(
+                    "failed to read `{method}` response body: {}",
+                    error.without_url()
+                ))
+            })?;
+            if chunk.len() > limit.saturating_sub(body.len()) {
+                return Err(too_large());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        match serde_json::from_slice::<Value>(&body) {
             Ok(payload) => {
                 self.dispatch_notifications(&payload);
                 protocol::take_response_from_payload(&payload, expected_id)
             }
-            Err(error) => match self.take_sse_payloads(text.as_bytes(), expected_id)? {
+            Err(error) => match self.take_sse_payloads(&body, expected_id)? {
                 Some(value) => Ok(value),
                 None => Err(McpError::Protocol(format!(
                     "invalid JSON in `{method}` response: {error}"
@@ -279,6 +293,7 @@ impl HttpTransport {
         &self,
         message: &Value,
         method: &str,
+        schema: Option<&Value>,
     ) -> Result<reqwest::Response, McpError> {
         let body = serde_json::to_vec(message).map_err(|error| {
             McpError::Protocol(format!("failed to encode `{method}` request: {error}"))
@@ -297,6 +312,9 @@ impl HttpTransport {
                 },
             };
             let mut headers = self.base_headers();
+            if super::modern::is_modern(message) {
+                super::modern::route(&mut headers, message, method, schema)?;
+            }
             if let Some(token) = token.as_deref() {
                 let value = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| {
                     McpError::AuthRequired {
@@ -515,6 +533,10 @@ impl HttpTransport {
                 while let Some(chunk) = stream.next().await {
                     match chunk {
                         Ok(chunk) => {
+                            if !decoder.can_buffer(chunk.len(), super::limits::MAX_WIRE_BYTES) {
+                                tracing::warn!("MCP notification exceeded message limit");
+                                return;
+                            }
                             decoder.push(&chunk);
                             while let Some(payload) = decoder.next_event() {
                                 let Ok(value) = serde_json::from_str::<Value>(&payload) else {
@@ -598,9 +620,15 @@ impl HttpTransport {
     ) -> Result<Value, McpError> {
         let mut decoder = SseDecoder::new();
         let mut stream = response.bytes_stream();
+        let mut remaining = super::limits::response_limit(method);
         loop {
             match stream.next().await {
                 Some(Ok(chunk)) => {
+                    remaining = remaining.checked_sub(chunk.len()).ok_or_else(|| {
+                        McpError::Protocol(format!(
+                            "MCP {method} event stream exceeded response limit"
+                        ))
+                    })?;
                     decoder.push(&chunk);
                     while let Some(payload) = decoder.next_event() {
                         if let Some(result) = self.handle_sse_payload(&payload, expected_id)? {
@@ -645,7 +673,12 @@ impl HttpTransport {
 
 #[async_trait]
 impl RpcTransport for HttpTransport {
-    async fn request(&self, method: &str, params: Option<Value>) -> Result<Value, McpError> {
+    async fn request(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        schema: Option<&Value>,
+    ) -> Result<Value, McpError> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(McpError::TransportClosed {
                 server: self.server.clone(),
@@ -654,11 +687,13 @@ impl RpcTransport for HttpTransport {
         }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let message = protocol::request_message(id, method, params);
+        let modern = super::modern::is_modern(&message);
         let mut reinitialized = false;
         loop {
-            let response = self.send_post(&message, method).await?;
+            let response = self.send_post(&message, method, schema).await?;
             let status = response.status();
             if status == StatusCode::NOT_FOUND
+                && !modern
                 && !reinitialized
                 && method != "initialize"
                 && self.session_id().is_some()
@@ -677,9 +712,34 @@ impl RpcTransport for HttpTransport {
                 reinitialized = true;
                 continue;
             }
-            self.remember_session(response.headers());
+            if !modern {
+                self.remember_session(response.headers());
+            }
             if !status.is_success() {
                 let body = Self::read_error_body(response).await;
+                if matches!(method, "server/discover" | "initialize")
+                    && matches!(status.as_u16(), 400 | 404 | 405 | 406 | 415 | 500)
+                {
+                    if let Ok(payload) = serde_json::from_str::<Value>(&body) {
+                        if let Some(Err(error)) = protocol::take_response(&payload, id) {
+                            return Err(error);
+                        }
+                        if payload["error"]["code"]
+                            .as_i64()
+                            .is_some_and(|code| (-32022..=-32020).contains(&code))
+                        {
+                            return Err(McpError::Protocol(
+                                "MCP negotiation error with a mismatched request id".into(),
+                            ));
+                        }
+                    }
+                    if method == "server/discover" {
+                        return Err(McpError::HandshakeRejected {
+                            method: "server/discover",
+                            status: status.as_u16(),
+                        });
+                    }
+                }
                 return Err(self.status_error(method, status, &body));
             }
             let result = self.read_response(response, id, method).await?;
@@ -701,7 +761,7 @@ impl RpcTransport for HttpTransport {
             });
         }
         let message = protocol::notification_message(method, params);
-        let response = self.send_post(&message, method).await?;
+        let response = self.send_post(&message, method, None).await?;
         self.remember_session(response.headers());
         let status = response.status();
         if !status.is_success() {

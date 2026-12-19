@@ -448,7 +448,7 @@ function upsertToolCallDraft(
     existing.argumentsText = prettyJson(part.arguments ?? null);
     return;
   }
-  const result = results.get(part.call_id);
+  const result = results.get(toolKey(messageId, part.call_id));
   const previous = lookupPrevious(messageId, part.call_id);
   const seq = turn.sequence;
   turn.sequence += 1;
@@ -477,7 +477,9 @@ function upsertToolResultDraft(
   part: Extract<MessageDto['parts'][number], { type: 'tool_result' }>,
   lookupPrevious: (messageId: string | null, callId: string) => ToolStepView | undefined,
 ): void {
-  const existing = turn.tools.find((tool) => tool.callId === part.call_id);
+  let index = turn.tools.length - 1;
+  while (index >= 0 && turn.tools[index].callId !== part.call_id) index--;
+  const existing = turn.tools[index];
   if (existing) {
     existing.name = part.name || existing.name;
     existing.status = part.is_error ? 'error' : 'completed';
@@ -523,12 +525,19 @@ function upsertToolResultDraft(
 export function buildTurnsFromMessages(
   messages: readonly MessageDto[],
   previousTools?: ReadonlyMap<string, ToolStepView>,
+  foregroundShells?: readonly [string, string][],
 ): TurnView[] {
   const results = new Map<string, ToolResultInfo>();
+  const owners = new Map<string, string>();
+  const reused = new Set<string>();
   for (const message of messages) {
     for (const part of message.parts) {
+      if (part.type === 'tool_call') {
+        if (owners.has(part.call_id)) reused.add(part.call_id);
+        owners.set(part.call_id, message.id);
+      }
       if (part.type === 'tool_result') {
-        results.set(part.call_id, {
+        results.set(toolKey(owners.get(part.call_id) ?? null, part.call_id), {
           name: part.name,
           output: part.output,
           isError: part.is_error,
@@ -543,11 +552,12 @@ export function buildTurnsFromMessages(
     if (!previousTools) {
       return undefined;
     }
-    return (
-      previousTools.get(toolKey(messageId, callId)) ??
-      previousTools.get(toolKey(null, callId)) ??
-      previousTools.get(callId)
-    );
+    const exact = previousTools.get(toolKey(messageId, callId));
+    if (exact) return exact;
+    // Retain live-only details when a single call was rekeyed on persistence.
+    // A bare ID is ambiguous as soon as another step has used it.
+    if (reused.has(callId)) return undefined;
+    return previousTools.get(toolKey(null, callId)) ?? previousTools.get(callId);
   };
 
   const turns: TurnView[] = [];
@@ -642,6 +652,11 @@ export function buildTurnsFromMessages(
             break;
           case 'tool_call':
             upsertToolCallDraft(turn, message.id, part, results, lookupPrevious);
+            if (part.name === 'bash' && foregroundShells?.some(([owner, call]) =>
+              owner === message.id && call === part.call_id)) {
+              const tool = turn.tools.find((row) => row.messageId === message.id && row.callId === part.call_id);
+              if (tool?.status === 'running') tool.progress = 'Running in foreground';
+            }
             break;
           case 'tool_result':
             upsertToolResultDraft(turn, part, lookupPrevious);

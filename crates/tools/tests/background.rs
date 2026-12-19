@@ -332,6 +332,23 @@ fn windows_shell_fixture() {
             pause(30000);
         }
         "long" => pause(30000),
+        "handoff" => {
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open("launches")
+                .unwrap();
+            writeln!(file, "started").unwrap();
+            write("early\nprivate-");
+            std::fs::write("ready", "").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !Path::new("release").exists() {
+                assert!(Instant::now() < deadline, "test fixture release timeout");
+                pause(10);
+            }
+            write("handoff-secret\nlate\n");
+            std::process::exit(7);
+        }
         "child" => {
             write(&format!("CHILD_START\nCHILD={}\n", std::process::id()));
             pause(30000);
@@ -2633,4 +2650,525 @@ async fn trusted_shell_is_shared_by_foreground_background_and_yield() {
         "{waited:?}"
     );
     h.cleanup().await;
+}
+
+mod handoff {
+    use super::*;
+    use opencode_core::background_shells::{ShellCompletion, ShellEntry, MAX_SHELLS_PER_SESSION};
+    use opencode_core::{AgentEvent, ToolOutput};
+    use opencode_tools::bash::with_foreground_launch;
+    use opencode_tools::env_secrets::StaticEnvSecrets;
+    use opencode_tools::handoff::ForegroundShells;
+    use tokio::task::JoinHandle;
+    use tokio::time::timeout;
+
+    const GRACE: Duration = Duration::from_secs(8);
+
+    fn gated() -> String {
+        script(
+            "echo started >> launches; echo early-$$; printf 'private-'; echo > ready; \
+             while [ ! -e release ]; do sleep 0.02; done; printf 'handoff-secret\\nlate\\n'; exit 7",
+            "handoff",
+        )
+    }
+
+    async fn ready(h: &ShellHarness) {
+        timeout(GRACE, async {
+            while !h.temp.path().join("ready").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("shell never reached its release gate");
+    }
+
+    async fn start(
+        host: &ForegroundShells,
+        ctx: &ToolContext,
+        tool: BashTool,
+        args: Value,
+    ) -> JoinHandle<Result<ToolOutput, ToolError>> {
+        let mut events = ctx.events.subscribe();
+        let context = ctx.clone();
+        let tool = tool.with_handoffs(host.clone());
+        let task = tokio::spawn(async move { tool.execute(args, &context).await });
+        let event = timeout(GRACE, events.recv()).await.unwrap().unwrap();
+        assert!(matches!(
+            event,
+            AgentEvent::ToolCallProgress { session_id, call_id, delta }
+            if session_id == ctx.session_id && call_id == ctx.call_id
+                && delta == "Running in foreground"
+        ));
+        assert!(host.is_running(ctx.session_id, ctx.message_id, &ctx.call_id));
+        task
+    }
+
+    async fn transfer(host: &ForegroundShells, ctx: &ToolContext) -> usize {
+        timeout(
+            GRACE,
+            host.handoff(
+                ctx.session_id,
+                ctx.message_id,
+                &[ctx.call_id.clone(), ctx.call_id.clone()],
+            ),
+        )
+        .await
+        .expect("handoff must respond before the gated process exits")
+    }
+
+    #[derive(Default)]
+    struct ApprovalGate {
+        requested: CancellationToken,
+        allowed: CancellationToken,
+    }
+
+    #[async_trait]
+    impl PermissionRequester for ApprovalGate {
+        async fn request(
+            &self,
+            request: PermissionRequest,
+        ) -> Result<PermissionDecision, PermissionError> {
+            assert_eq!(request.action, PermissionAction::Shell);
+            self.requested.cancel();
+            self.allowed.cancelled().await;
+            Ok(PermissionDecision::Allow)
+        }
+    }
+
+    #[tokio::test]
+    async fn no_approval_or_dropped_request_can_be_replayed_into_a_reused_call_id() {
+        let h = ShellHarness::new();
+        let mut ctx = h.ctx();
+        let gate = Arc::new(ApprovalGate::default());
+        ctx.permission_requester = gate.clone();
+        let host = ForegroundShells::default();
+        let tool = BashTool::new().with_handoffs(host.clone());
+        let mut events = ctx.events.subscribe();
+        let mut first = tool.execute(json!({"command": long_running()}), &ctx);
+        tokio::select! {
+            result = &mut first => panic!("ran without approval: {result:?}"),
+            _ = gate.requested.cancelled() => {}
+        }
+        assert!(events.try_recv().is_err());
+        assert_eq!(transfer(&host, &ctx).await, 0);
+        gate.allowed.cancel();
+        tokio::select! {
+            result = &mut first => panic!("early completion: {result:?}"),
+            _ = events.recv() => {}
+        }
+        assert!(host.is_running(ctx.session_id, ctx.message_id, &ctx.call_id));
+        let ids = [ctx.call_id.clone()];
+        let mut requested = Box::pin(host.handoff(ctx.session_id, ctx.message_id, &ids));
+        // Poll the request once without polling the tool, then simulate
+        // the runner dropping the tool future on Stop.
+        tokio::select! {
+            biased;
+            moved = &mut requested => panic!("acknowledged before adoption: {moved}"),
+            _ = std::future::ready(()) => {}
+        }
+        drop(first);
+        assert!(!host.is_running(ctx.session_id, ctx.message_id, &ctx.call_id));
+        // Even this identical key must have an entirely independent receiver.
+        let second = start(
+            &host,
+            &ctx,
+            BashTool::new(),
+            json!({"command": long_running()}),
+        )
+        .await;
+        assert_eq!(timeout(GRACE, requested).await.unwrap(), 0);
+        assert!(host.is_running(ctx.session_id, ctx.message_id, &ctx.call_id));
+        ctx.cancel.cancel();
+        assert!(!host.is_running(ctx.session_id, ctx.message_id, &ctx.call_id));
+        assert_eq!(transfer(&host, &ctx).await, 0);
+        assert!(matches!(second.await.unwrap(), Err(ToolError::Cancelled)));
+        assert!(BackgroundShells::global().is_empty(h.session));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exited_leader_is_ineligible_even_before_the_tool_collects_its_result() {
+        let h = ShellHarness::new();
+        let ctx = h.ctx();
+        let host = ForegroundShells::default();
+        let tool = BashTool::new().with_handoffs(host.clone());
+        let mut events = ctx.events.subscribe();
+        let mut executing = tool.execute(json!({"command": gated()}), &ctx);
+        tokio::select! {
+            result = &mut executing => panic!("early completion: {result:?}"),
+            _ = events.recv() => {}
+        }
+        ready(&h).await;
+        std::fs::write(h.temp.path().join("release"), "").unwrap();
+        timeout(GRACE, async {
+            while host.is_running(ctx.session_id, ctx.message_id, &ctx.call_id) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(transfer(&host, &ctx).await, 0);
+        let result = executing.await.unwrap();
+        assert_eq!(result.metadata["exit_code"], 7);
+        assert!(BackgroundShells::global().is_empty(h.session));
+    }
+
+    #[tokio::test]
+    async fn batch_snapshot_moves_only_the_requested_live_jobs_once() {
+        let h = ShellHarness::new();
+        let mut first = h.ctx();
+        first.call_id = "z-last".into();
+        let mut second = first.clone();
+        second.call_id = "second-call".into();
+        let host = ForegroundShells::default();
+        assert!(host.running(h.session).is_empty());
+        let task_a = start(
+            &host,
+            &first,
+            BashTool::new(),
+            json!({"command": long_running()}),
+        )
+        .await;
+        let task_b = start(
+            &host,
+            &second,
+            BashTool::new(),
+            json!({"command": long_running(), "yield_ms": 15000}),
+        )
+        .await;
+        assert!(host.running(Uuid::new_v4()).is_empty());
+        assert_eq!(
+            host.running(h.session),
+            vec![
+                (second.message_id, second.call_id.clone()),
+                (first.message_id, first.call_id.clone()),
+            ]
+        );
+        let ids = [
+            first.call_id.clone(),
+            second.call_id.clone(),
+            "queued".into(),
+            first.call_id.clone(),
+        ];
+        assert_eq!(
+            timeout(
+                GRACE,
+                host.handoff(first.session_id, first.message_id, &ids)
+            )
+            .await
+            .unwrap(),
+            2
+        );
+        let a = task_a.await.unwrap().unwrap();
+        let b = task_b.await.unwrap().unwrap();
+        assert_ne!(a.metadata["shell_id"], b.metadata["shell_id"]);
+        assert_eq!(BackgroundShells::global().len(h.session), 2);
+        assert_eq!(
+            host.handoff(first.session_id, first.message_id, &ids).await,
+            0
+        );
+        assert!(host.running(h.session).is_empty());
+        h.cleanup().await;
+        assert_process_dead(a.metadata["pid"].as_u64().unwrap() as u32).await;
+        assert_process_dead(b.metadata["pid"].as_u64().unwrap() as u32).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_live_launch_scoped_to_runtime_message_session_and_call() {
+        let h = ShellHarness::new();
+        let ctx = h.ctx();
+        let host = ForegroundShells::default();
+        let registry = BackgroundShells::global();
+        let logs = h.temp.path().join("logs");
+        let secret = "private-handoff-secret";
+        let tool = BashTool::with_log_root(&logs).with_env_secrets(Arc::new(
+            StaticEnvSecrets::from_pairs([("HANDOFF_SECRET", secret)]),
+        ));
+        assert_eq!(transfer(&host, &ctx).await, 0);
+        let task = start(&host, &ctx, tool, json!({"command": gated()})).await;
+        ready(&h).await;
+        assert!(!logs.exists());
+        assert!(registry.is_empty(h.session));
+        assert_eq!(transfer(&ForegroundShells::default(), &ctx).await, 0);
+        for index in 0..3 {
+            let mut stale = ctx.clone();
+            match index {
+                0 => stale.session_id = Uuid::new_v4(),
+                1 => stale.message_id = Uuid::new_v4(),
+                _ => stale.call_id = "other-call".into(),
+            }
+            assert!(!host.is_running(stale.session_id, stale.message_id, &stale.call_id));
+            assert_eq!(transfer(&host, &stale).await, 0);
+        }
+        assert!(registry.is_empty(h.session));
+        let (first, second) = tokio::join!(transfer(&host, &ctx), transfer(&host, &ctx));
+        assert_eq!(first + second, 1);
+        assert!(!host.is_running(ctx.session_id, ctx.message_id, &ctx.call_id));
+        assert_eq!(transfer(&host, &ctx).await, 0);
+        assert_eq!(h.requester.recorded().len(), 1);
+        let result = timeout(GRACE, task).await.unwrap().unwrap().unwrap();
+        assert_eq!(result.metadata["handed_off"], true);
+        assert_eq!(result.metadata["background"], true);
+        assert!(result.metadata["timeout_ms"].is_null());
+        let id = result.metadata["shell_id"].as_str().unwrap();
+        assert!(result.content.contains(id));
+        assert!(result.content.contains("Do not start another copy"));
+        assert_eq!(registry.len(h.session), 1);
+        let entry = registry.find(h.session, h.temp.path(), id).unwrap();
+        let pid = entry.pid().unwrap();
+        assert_eq!(result.metadata["pid"], pid);
+        assert!(process_alive(pid));
+        wait_for_output(&h, id, "early").await;
+        // The tool's old owner can stop now without killing the shell.
+        h.cancel.cancel();
+        std::fs::write(h.temp.path().join("release"), "").unwrap();
+        let done = timeout(GRACE, entry.wait_for_completion()).await.unwrap();
+        assert_eq!(done.status, ShellStatus::Exited);
+        assert_eq!(done.exit_code, Some(7));
+        assert_process_dead(pid).await;
+        assert_eq!(
+            std::fs::read_to_string(h.temp.path().join("launches")).unwrap(),
+            "started\n"
+        );
+        let notices = registry.take_pending_notices(h.session);
+        assert_eq!(notices.len(), 1);
+        assert!(registry.take_pending_notices(h.session).is_empty());
+        let log = std::fs::read_to_string(entry.log_path().unwrap()).unwrap();
+        for text in [&notices[0].output_tail, &log] {
+            assert_eq!(text.matches("early").count(), 1, "{text}");
+            #[cfg(unix)]
+            assert!(text.contains(&format!("early-{pid}")), "{text}");
+            assert_eq!(text.matches("late").count(), 1, "{text}");
+            assert!(text.contains("***"), "{text}");
+            assert!(!text.contains(secret), "{text}");
+        }
+        h.cleanup().await;
+        assert!(!entry.log_path().unwrap().exists());
+    }
+
+    #[tokio::test]
+    async fn explicit_deadline_still_kills_a_transferred_shell() {
+        let h = ShellHarness::new();
+        let ctx = h.ctx();
+        let host = ForegroundShells::default();
+        let task = start(
+            &host,
+            &ctx,
+            BashTool::new(),
+            json!({"command": long_running(), "timeout_ms": 1000}),
+        )
+        .await;
+        assert_eq!(transfer(&host, &ctx).await, 1);
+        let result = task.await.unwrap().unwrap();
+        assert_eq!(result.metadata["timeout_ms"], 1000);
+        let done = h
+            .wait(json!({"shell_id": result.metadata["shell_id"], "timeout_ms": 6000}))
+            .await
+            .unwrap();
+        assert_eq!(done.metadata["status"], "timed_out");
+        assert_process_dead(result.metadata["pid"].as_u64().unwrap() as u32).await;
+        assert!(BackgroundShells::global()
+            .take_pending_notices(h.session)
+            .is_empty());
+        h.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn early_handoff_of_a_yield_wait_keeps_the_one_registered_job() {
+        let h = ShellHarness::new();
+        let ctx = h.ctx();
+        let host = ForegroundShells::default();
+        let task = start(
+            &host,
+            &ctx,
+            BashTool::new(),
+            json!({"command":long_running(), "timeout_ms": 30000, "yield_ms": 15000}),
+        )
+        .await;
+        let registry = BackgroundShells::global();
+        let original = registry.list(h.session).pop().unwrap();
+        assert_eq!(transfer(&host, &ctx).await, 1);
+        let result = task.await.unwrap().unwrap();
+        assert_eq!(result.metadata["yielded"], true);
+        assert_eq!(result.metadata["handed_off"], true);
+        assert_eq!(result.metadata["timeout_ms"], 30000);
+        assert_eq!(result.metadata["shell_id"], original.id());
+        assert_eq!(registry.len(h.session), 1);
+        assert_eq!(transfer(&host, &ctx).await, 0);
+        assert_eq!(
+            h.kill(original.id()).await.unwrap().metadata["status"],
+            "killed"
+        );
+        assert_process_dead(original.pid().unwrap()).await;
+        h.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn workspace_shutdown_reaps_transferred_leader_and_descendant() {
+        let h = ShellHarness::new();
+        let ctx = h.ctx();
+        let host = ForegroundShells::default();
+        let command = script("sleep 30 & echo CHILD=$!; wait", "child");
+        let task = start(&host, &ctx, BashTool::new(), json!({"command":command})).await;
+        assert_eq!(transfer(&host, &ctx).await, 1);
+        let result = task.await.unwrap().unwrap();
+        let id = result.metadata["shell_id"].as_str().unwrap();
+        let (child, _) = wait_for_child_pid(&h, id).await;
+        let registry = BackgroundShells::global();
+        let entry = registry.find(h.session, h.temp.path(), id).unwrap();
+        assert_eq!(registry.shutdown_workspace(h.temp.path(), GRACE).await, 1);
+        assert!(registry.is_empty(h.session));
+        assert_eq!(entry.status(), ShellStatus::Killed);
+        assert_process_dead(entry.pid().unwrap()).await;
+        assert_process_dead(child).await;
+    }
+
+    #[tokio::test]
+    async fn full_registry_keeps_the_command_in_foreground_and_preserves_output() {
+        let h = ShellHarness::new();
+        let ctx = h.ctx();
+        let host = ForegroundShells::default();
+        let registry = BackgroundShells::global();
+        for _ in 0..MAX_SHELLS_PER_SESSION {
+            registry
+                .register(Arc::new(ShellEntry::new(
+                    h.session,
+                    h.temp.path(),
+                    "reserved",
+                    None,
+                )))
+                .unwrap();
+        }
+        let logs = h.temp.path().join("logs");
+        let task = start(
+            &host,
+            &ctx,
+            BashTool::with_log_root(&logs),
+            json!({"command":gated()}),
+        )
+        .await;
+        ready(&h).await;
+        assert_eq!(transfer(&host, &ctx).await, 0);
+        assert!(host.is_running(ctx.session_id, ctx.message_id, &ctx.call_id));
+        assert!(!logs.exists());
+        assert_eq!(registry.len(h.session), MAX_SHELLS_PER_SESSION);
+        std::fs::write(h.temp.path().join("release"), "").unwrap();
+        let result = timeout(GRACE, task).await.unwrap().unwrap().unwrap();
+        assert!(result.content.contains("early"));
+        assert!(result.content.contains("late"));
+        assert_eq!(result.metadata["exit_code"], 7);
+        assert!(result.metadata.get("shell_id").is_none());
+        assert!(!host.is_running(ctx.session_id, ctx.message_id, &ctx.call_id));
+        assert_eq!(transfer(&host, &ctx).await, 0);
+        for entry in registry.list(h.session) {
+            entry.finish(ShellCompletion {
+                status: ShellStatus::Exited,
+                exit_code: Some(0),
+                signal: None,
+                completed_at: opencode_core::now_millis(),
+            });
+        }
+        h.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn manual_shell_and_background_launch_never_offer_handoff() {
+        let h = ShellHarness::new();
+        let ctx = h.ctx();
+        let mut events = ctx.events.subscribe();
+        let host = ForegroundShells::default();
+        let tool = BashTool::new().with_handoffs(host.clone());
+        let started = tool
+            .execute(json!({"command":long_running(),"background":true}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(transfer(&host, &ctx).await, 0);
+        h.kill(started.metadata["shell_id"].as_str().unwrap())
+            .await
+            .unwrap();
+        let launched = CancellationToken::new();
+        let signal = launched.clone();
+        let context = ctx.clone();
+        let task = tokio::spawn(async move {
+            with_foreground_launch(
+                tool.execute(json!({"command":long_running()}), &context),
+                move || signal.cancel(),
+            )
+            .await
+        });
+        timeout(GRACE, launched.cancelled()).await.unwrap();
+        assert!(!host.is_running(ctx.session_id, ctx.message_id, &ctx.call_id));
+        assert_eq!(transfer(&host, &ctx).await, 0);
+        assert!(events.try_recv().is_err());
+        ctx.cancel.cancel();
+        assert!(matches!(task.await.unwrap(), Err(ToolError::Cancelled)));
+        h.cleanup().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn oversized_prefix_still_retains_the_newest_tail_without_a_misleading_log() {
+        use opencode_core::background_shells::BACKGROUND_OUTPUT_CAPACITY;
+        let h = ShellHarness::new();
+        let ctx = h.ctx();
+        let host = ForegroundShells::default();
+        let logs = h.temp.path().join("logs");
+        let command = "yes X | head -c 3000000; echo newest-before; echo > ready; \
+             while [ ! -e release ]; do sleep 0.02; done; echo newest-after";
+        let task = start(
+            &host,
+            &ctx,
+            BashTool::with_log_root(&logs),
+            json!({"command":command}),
+        )
+        .await;
+        ready(&h).await;
+        assert_eq!(transfer(&host, &ctx).await, 1);
+        let result = task.await.unwrap().unwrap();
+        let id = result.metadata["shell_id"].as_str().unwrap();
+        let entry = BackgroundShells::global()
+            .find(h.session, h.temp.path(), id)
+            .unwrap();
+        assert!(entry.log_path().is_none());
+        assert!(result.metadata["log_path"].is_null());
+        assert!(!logs.exists());
+        std::fs::write(h.temp.path().join("release"), "").unwrap();
+        let done = h
+            .wait(json!({"shell_id":id, "timeout_ms":6000}))
+            .await
+            .unwrap();
+        assert!(entry.total_output_bytes() > 2_000_000);
+        assert_eq!(
+            entry.output(usize::MAX).retained_bytes,
+            BACKGROUND_OUTPUT_CAPACITY
+        );
+        let output = output_body(&done.content);
+        assert!(output.contains("newest-before"), "{output}");
+        assert!(output.contains("newest-after"), "{output}");
+        h.cleanup().await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn conpty_writer_and_job_survive_the_handoff_until_kill() {
+        let h = ShellHarness::new();
+        let ctx = h.ctx();
+        let host = ForegroundShells::default();
+        let task = start(
+            &host,
+            &ctx,
+            BashTool::new(),
+            json!({"command":"echo ready & set /p input=waiting"}),
+        )
+        .await;
+        assert_eq!(transfer(&host, &ctx).await, 1);
+        let result = task.await.unwrap().unwrap();
+        let id = result.metadata["shell_id"].as_str().unwrap();
+        wait_for_output(&h, id, "ready").await;
+        let pid = result.metadata["pid"].as_u64().unwrap() as u32;
+        assert!(process_alive(pid));
+        assert_eq!(h.kill(id).await.unwrap().metadata["status"], "killed");
+        assert_process_dead(pid).await;
+        h.cleanup().await;
+    }
 }

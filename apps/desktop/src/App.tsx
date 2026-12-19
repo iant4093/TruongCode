@@ -26,6 +26,7 @@ import {
   FolderTree,
   Globe2,
   Info,
+  Library,
   ListX,
   Loader2,
   MoreHorizontal,
@@ -111,6 +112,7 @@ import {
   setAgent,
   setAutoResume,
   setFormatOnEdit,
+  setLocalArtifacts,
   signOutMcp,
   setGeneralModel,
   setModel,
@@ -125,6 +127,7 @@ import {
   skipQuestion,
   skipSecretRequest,
   startMcpOAuth,
+  backgroundSessionShells,
   steerPrompt,
   stopSessionTurn,
   enableEditing,
@@ -187,6 +190,9 @@ import {
   type WorkspaceFileMatch,
 } from './contract';
 import { BrandWordmark } from './components/BrandWordmark';
+import { ArtifactLibrary, type ArtifactOwner } from './components/ArtifactLibrary';
+import { FastModeDialog } from './components/FastModeDialog';
+import { fastTarget, sameFastTarget, type FastChoice } from './lib/fast';
 import { BrowserPanel } from './components/BrowserPanel';
 import { CommandPalette } from './components/CommandPalette';
 import {
@@ -202,6 +208,11 @@ import { WorkerTranscript } from './components/WorkerTranscript';
 import { workerParentId } from './lib/workerTranscript';
 import { DeleteSessionModal } from './components/DeleteSessionModal';
 import { FileViewer } from './components/FileViewer';
+import {
+  adoptDraftFiles, changeFileTabs, filesForBoard, loadFileTabs, putFileTabs,
+  recentFileMatches, rememberFilePosition, saveFileTabs, validTabPath,
+  type FilePosition, type FileTabAction, type FileTabs,
+} from './lib/fileTabs';
 import { FilesPanel } from './components/FilesPanel';
 import { FindBar } from './components/FindBar';
 import { McpPicker } from './components/McpPicker';
@@ -235,6 +246,8 @@ import { SearchView } from './components/SearchView';
 import { SessionTabsStrip } from './components/SessionTabsStrip';
 import { SESSION_MENU_ID, SessionMenu } from './components/SessionMenu';
 import { SettingsView } from './components/SettingsView';
+import type { SettingHit } from './lib/settingsSearch';
+import { resolveTextRendering } from './lib/textRendering';
 import { SetupView } from './components/SetupView';
 import { TerminalPanel } from './components/TerminalPanel';
 import { TerminalToggleButton } from './components/TerminalToggleButton';
@@ -405,6 +418,7 @@ import {
   effectiveAccessMode,
   loadAccessModes,
   permissionAutoApproved,
+  permissionRootFor,
   rootSessionIdFor,
   saveAccessModes,
   setChatAccessMode,
@@ -635,6 +649,7 @@ import {
   withStoppingSession,
   withoutStoppingSession,
 } from './lib/sessionStop';
+import { foregroundShells, sameShellTarget, type ShellTarget } from './lib/backgroundShells';
 import {
   DeltaCoalescer,
   applyDeltaBatch,
@@ -660,6 +675,15 @@ interface Toast {
   action?: ToastAction;
 }
 
+interface FirstSend {
+  workspace: string;
+  known: ReadonlySet<string>;
+  mode?: AccessMode;
+  replaced: boolean;
+  early: AgentEvent[];
+  overflow: boolean;
+}
+
 interface AppState {
   phase: Phase;
   view: AppView;
@@ -673,6 +697,8 @@ interface AppState {
   setupReconfigure: boolean;
   draft: string;
   shellMode: boolean;
+  /** A price confirmation or a single direct send. Never written to drafts or preferences. */
+  fast: FastChoice | null;
   /** Prompt-history cursor: null = in-progress draft, 0 = newest sent prompt (T18). */
   historyCursor: number | null;
   /** Composer text saved when history browsing started (restored after newest). */
@@ -736,6 +762,8 @@ interface AppState {
   /** T90: background-shell auto-resume preference change in flight + inline error. */
   autoResumePending: boolean;
   formatPending: boolean;
+  artifactsPending: boolean;
+  artifactsError: string | null;
   autoResumeError: string | null;
   /** T116: default web-search provider change in flight + inline error. */
   websearchProviderPending: boolean;
@@ -808,6 +836,7 @@ interface AppState {
   modelPickerOpen: boolean;
   /** Active Settings tab (controlled by App so the picker can deep-link Models/Providers). */
   settingsTab: SettingsTabId;
+  settingsReveal?: SettingHit;
   /** True while `compact_now` is summarizing the active session. */
   compacting: boolean;
   /**
@@ -882,6 +911,7 @@ interface AppState {
   navigating: boolean;
   mcpPickerOpen: boolean;
   messageNavSession: string | null;
+  artifactLibrary: ArtifactOwner | null;
   messageNavAnnouncement: { sessionId: string; turnId?: string; text: string } | null;
   /** T17 in-session find (⌘F): query, active match, total + overlay rectangles. */
   findOpen: boolean;
@@ -898,6 +928,8 @@ interface AppState {
   /** T17 read-only workspace file viewer (opened from Quick Open). */
   fileViewerOpen: boolean;
   fileViewerPath: string;
+  fileViewerLine?: number;
+  fileTabs: FileTabs[];
   fileViewerFile: WorkspaceFileContent | null;
   fileViewerLoading: boolean;
   fileViewerError: string | null;
@@ -1060,6 +1092,42 @@ function initialNarrow(): boolean {
     : false;
 }
 
+/** Saved artifacts stay readable when creation is disabled. Never borrow a
+ * parent's files in a child transcript or during a pending workspace switch. */
+function artifactsBlocked(s: AppState): string | undefined {
+  const id = s.board.activeSessionId;
+  if (!id || s.board.activeSession?.id !== id || s.board.activeSession.parent_id ||
+      s.pendingDelete?.hiddenIds.includes(id) || !s.board.workspacePath || s.view !== 'workbench') {
+    return 'Open a primary chat';
+  }
+  if (s.phase !== 'ready' || s.setupReconfigure || s.workspaceBusy || s.workspaceOpen ||
+      s.pendingSessionId || s.navigating || s.deleting || s.moving || s.importing || s.artifactsPending ||
+      s.switchingAgent || s.switchingModel || s.switchingEffort || s.enablingEditing ||
+      s.findOpen || s.quickOpenOpen || s.fileViewerOpen || s.mcpPickerOpen || s.modelPickerOpen ||
+      s.messageNavSession || s.renameOpen || s.rewindTarget || s.deleteTarget || s.moveTarget ||
+      s.secretRequests.pending.length || s.questions.pending.length || currentPermission(s.board.permissions) ||
+      isUpdateInFlight(s.update.phase)) return 'Another action is in progress';
+}
+
+/** A running turn, another screen, or a changing runtime revokes consent
+ * immediately, even if the same target is subsequently restored. */
+function fastUnavailable(s: AppState): string | undefined {
+  if (s.view !== 'workbench' || s.shellMode || workerParentId(s.board) !== null) {
+    return 'Open a primary chat or new thread';
+  }
+  if (s.board.busy || s.board.cancelling || s.sendingTurnId || s.board.runningSessionId ||
+      runningSessionIdsOf(s.board).length) {
+    return 'Wait for running turns to finish';
+  }
+  if (s.phase !== 'ready' || s.setupReconfigure || s.pendingSessionId || s.navigating ||
+      s.workspaceOpen || s.workspaceBusy || s.importing || s.deleting || s.moving ||
+      s.switchingModel || s.switchingAgent || s.switchingEffort || s.enablingEditing ||
+      s.secretRequests.pending.length || s.questions.pending.length || currentPermission(s.board.permissions) ||
+      s.deleteTarget || s.rewindTarget || s.moveTarget ||
+      (s.board.activeSessionId && s.pendingDelete?.hiddenIds.includes(s.board.activeSessionId)) ||
+      isUpdateInFlight(s.update.phase)) return 'Another action is in progress';
+}
+
 function initialAppState(): AppState {
   const narrow = initialNarrow();
   // Load + apply UI preferences synchronously so zoom / reduce-motion / colour
@@ -1077,6 +1145,7 @@ function initialAppState(): AppState {
     setupReconfigure: false,
     draft: '',
     shellMode: false,
+    fast: null,
     historyCursor: null,
     historyDraft: '',
     pendingAttachments: [],
@@ -1101,6 +1170,8 @@ function initialAppState(): AppState {
     titleModelError: null,
     autoResumePending: false,
     formatPending: false,
+    artifactsPending: false,
+    artifactsError: null,
     autoResumeError: null,
     websearchProviderPending: false,
     websearchProviderError: null,
@@ -1187,6 +1258,7 @@ function initialAppState(): AppState {
     navigating: false,
     mcpPickerOpen: false,
     messageNavSession: null,
+    artifactLibrary: null,
     messageNavAnnouncement: null,
     findOpen: false,
     findQuery: '',
@@ -1198,6 +1270,7 @@ function initialAppState(): AppState {
     quickOpenOpen: false,
     fileViewerOpen: false,
     fileViewerPath: '',
+    fileTabs: loadFileTabs(),
     fileViewerFile: null,
     fileViewerLoading: false,
     fileViewerError: null,
@@ -1211,9 +1284,57 @@ function initialAppState(): AppState {
 export function App() {
   const [state, setState] = useState<AppState>(initialAppState);
   const ref = useRef<AppState>(state);
+  // Session creation is broadcast to every listener. Only the reply to
+  // this invocation can identify which root actually received the draft.
+  const firstSendRef = useRef<FirstSend | null>(null);
   const update = useCallback((updater: (current: AppState) => AppState) => {
     let next = updater(ref.current);
     if (next === ref.current) return;
+    const first = firstSendRef.current;
+    if (first && !first.replaced && next.accessModes !== ref.current.accessModes) {
+      first.mode = next.accessModes[NEW_CHAT_ACCESS_KEY];
+    }
+    if (first && !first.replaced && (next.board.workspacePath !== first.workspace ||
+        (ref.current.board.activeSessionId !== null && next.board.activeSessionId === null))) {
+      // A new draft can be opened before the previous send returns. Its
+      // choices and content must never be migrated by that earlier reply.
+      first.replaced = true;
+      clearNewThreadIntent();
+      if (next.accessModes[NEW_CHAT_ACCESS_KEY] !== undefined) {
+        const accessModes = { ...next.accessModes };
+        delete accessModes[NEW_CHAT_ACCESS_KEY];
+        saveAccessModes(accessModes);
+        next = { ...next, accessModes };
+      }
+    }
+    // Never claim /fast or /speed using a different project's command list.
+    if (next.composerMenu && next.board.workspacePath !== ref.current.board.workspacePath) {
+      next = { ...next, composerMenu: null };
+    }
+    if (next.fast && (fastUnavailable(next) || !sameFastTarget(next.fast.target, fastTarget(next.board)) ||
+        (next.fast.status === 'confirming' && (next.paletteOpen || next.modelPickerOpen ||
+          next.artifactLibrary || next.messageNavSession || next.mcpPickerOpen || next.renameOpen ||
+          next.fileViewerOpen || next.quickOpenOpen)))) {
+      next = { ...next, fast: null };
+    }
+    if (next.artifactLibrary && (next.artifactLibrary.sessionId !== next.board.activeSessionId ||
+        next.artifactLibrary.workspace !== next.board.workspacePath || next.paletteOpen || artifactsBlocked(next))) {
+      next = { ...next, artifactLibrary: null };
+    }
+    // Never paint a previous chat's loaded snapshot in a new workspace,
+    // including the render before the origin effects have run.
+    if ((next.fileViewerOpen || next.quickOpenOpen) &&
+        (!sameComposerOrigin(ref.current.board, next.board) || next.view !== 'workbench' ||
+          next.phase !== 'ready' || next.setupReconfigure)) {
+      next = {
+        ...next, fileViewerOpen: false, quickOpenOpen: false, fileViewerPath: '',
+        fileViewerLine: undefined, fileViewerFile: null, fileViewerLoading: false,
+        fileViewerError: null,
+      };
+    }
+    if (next.quickOpenOpen && (currentPermission(next.board.permissions) || next.secretRequests.pending.length)) {
+      next = { ...next, quickOpenOpen: false };
+    }
     // A shell prompt never follows navigation into another context.
     if (next.shellMode && (next.view !== 'workbench' || next.setupReconfigure ||
         next.board.mode !== 'build' || !sameComposerOrigin(ref.current.board, next.board))) {
@@ -1285,8 +1406,14 @@ export function App() {
     const { activeSessionId, workspacePath } = state.board;
     quotesSessionRef.current = { activeSessionId, workspacePath };
     update((s) => (s.quotes.length > 0 ? { ...s, quotes: [] } : s));
-    if (ref.current.fileViewerOpen) closeFileViewer();
   }, [state.board.activeSessionId, state.board.workspacePath, update]);
+
+  const savedFileTabs = useRef(state.fileTabs);
+  useEffect(() => {
+    if (savedFileTabs.current === state.fileTabs) return;
+    savedFileTabs.current = state.fileTabs;
+    saveFileTabs(state.fileTabs);
+  }, [state.fileTabs]);
 
   // --- Composer drafts + prompt history store (T18) -----------------------
   // Loaded once synchronously at mount so the first session switch / reload
@@ -1387,7 +1514,7 @@ export function App() {
     const toDraftKey = draftStorageKey(sessionId);
     const newDraftKey = draftStorageKey(null);
     // The composer draft in memory belongs to the new thread only while no
-    // session (or this freshly created session, adopted by `session_created`)
+    // session (or this freshly created session, confirmed by `send_prompt`)
     // is active. If the user switched away meanwhile, preserve the saved `new`
     // draft from the store instead of copying another thread's draft.
     const belongsHere =
@@ -1412,7 +1539,11 @@ export function App() {
     // first adopted session (so the choice applies to that chat, and never
     // leaks to a different chat opened later).
     const adoptedAccess = adoptNewChatAccessMode(ref.current.accessModes, sessionId);
-    if (adoptedAccess.moved) {
+    if (belongsHere) {
+      const fileTabs = adoptDraftFiles(current.fileTabs, current.board.workspacePath, sessionId);
+      if (fileTabs !== current.fileTabs) update((s) => ({ ...s, fileTabs }));
+    }
+    if (adoptedAccess.modes !== ref.current.accessModes) {
       saveAccessModes(adoptedAccess.modes);
       update((s) => ({ ...s, accessModes: adoptedAccess.modes }));
     }
@@ -1420,6 +1551,53 @@ export function App() {
     // (the session row replaces the "New thread" draft row).
     clearNewThreadIntent();
     return migrated.moved;
+  }
+
+  /** All displayed sends, including queued commands, use this same ownership check. */
+  async function sendDisplayed(board: WorkbenchState, ...args: Parameters<typeof sendPrompt>) {
+    if (board.activeSessionId !== null) {
+      const result = await sendPrompt(...args);
+      // A late reply for an existing session must not adopt a newer empty draft.
+      update((s) => s.board.activeSessionId === null ? s
+        : { ...s, board: adoptSentSession(s.board, result.session_id) });
+      return { ...result, migrated: 0 };
+    }
+    if (firstSendRef.current) throw new Error('Wait for the first message to finish sending.');
+    const first: FirstSend = {
+      workspace: board.workspacePath, mode: ref.current.accessModes[NEW_CHAT_ACCESS_KEY],
+      known: new Set([...board.sessions.map((session) => session.id), ...runningSessionIdsOf(board)]),
+      replaced: false, early: [], overflow: false,
+    };
+    firstSendRef.current = first;
+    try {
+      const result = await sendPrompt(...args);
+      const id = result.session_id;
+      const confirmed = first.workspace && result.created_workspace === first.workspace &&
+        id && id !== NEW_CHAT_ACCESS_KEY && !first.known.has(id) &&
+        !ref.current.board.sessions.some((session) => session.id === id && session.parent_id !== null);
+      firstSendRef.current = null;
+      if (!confirmed) {
+        // An old host, a stale displayed session or a conflicting child id
+        // cannot authorize moving the draft's permissions. Refresh from disk.
+        void resync();
+        return { ...result, migrated: 0 };
+      }
+      if (first.replaced) {
+        if (first.mode && ref.current.accessModes[id] === undefined) applyAccessMode(id, first.mode);
+        return { ...result, migrated: 0 };
+      }
+      update((s) => ({ ...s, board: adoptSentSession(s.board, id) }));
+      const migrated = migrateNewThreadData(id);
+      // Only the confirmed root's early stream may fill this turn. An early
+      // permission was already shown and is never auto-approved retroactively.
+      for (const event of first.early) {
+        if ('session_id' in event && event.session_id === id) handleAgentEvent(event);
+      }
+      if (first.overflow) void resync();
+      return { ...result, migrated };
+    } finally {
+      if (firstSendRef.current === first) firstSendRef.current = null;
+    }
   }
 
   // --- DOM / bookkeeping refs ---------------------------------------------
@@ -1434,6 +1612,7 @@ export function App() {
   const scrollerRef = useRef<HTMLDivElement>(null);
   const promptCursor = useRef<PromptCursor | null>(null);
   const messageNavFocus = useRef<HTMLElement | null>(null);
+  const artifactFocus = useRef<HTMLElement | null>(null);
   const scrollContentRef = useRef<HTMLDivElement>(null);
   // T17 find / Quick Open / file viewer focus + request bookkeeping.
   const findInputRef = useRef<HTMLInputElement>(null);
@@ -1446,6 +1625,7 @@ export function App() {
   const browserTriggerRef = useRef<HTMLButtonElement | null>(null);
   const reviewWasBusyRef = useRef(false);
   const fileViewerRequestRef = useRef(0);
+  const filePositions = useRef(new Map<string, FilePosition>());
   // T105: debounce scheduler for `workspace-files-changed` matches. Created once;
   // the callbacks read the latest state through `ref` and re-check both the
   // workspace and that the surface is still open before bumping a signal.
@@ -1972,6 +2152,7 @@ export function App() {
     const current = queued.find((entry) => entry.id === item.id);
     if (current === undefined) return;
     if (holdQueuedDirectory(current.text, targetSessionId)) return;
+    clearFast();
     drainingRef.current = true;
     try {
       commitQueues(removeQueuedPrompt(queuesRef.current, targetSessionId, current.id));
@@ -2003,15 +2184,12 @@ export function App() {
           ...(options.focus ? { focusSignal: s.focusSignal + 1 } : null),
         }));
         try {
-          const result = await sendPrompt(current.text, undefined, queuedOverrides);
+          const result = await sendDisplayed(before.board, current.text, undefined, queuedOverrides);
           const nextHistory = recordPrompt(promptHistoryRef.current, current.text);
           promptHistoryRef.current = nextHistory;
           savePromptHistory(nextHistory);
-          const wasNewThread = targetSessionId === null;
-          update((s) => ({ ...s, board: adoptSentSession(s.board, result.session_id) }));
-          const migrated = wasNewThread ? migrateNewThreadData(result.session_id) : 0;
           lastResyncAtRef.current = Date.now();
-          afterSessionAdopted(result.session_id, migrated);
+          afterSessionAdopted(result.session_id, result.migrated);
           pushToast(
             'info',
             'Subtask started — its result will appear in this chat when it finishes.',
@@ -2042,22 +2220,16 @@ export function App() {
         ...(options.focus ? { focusSignal: s.focusSignal + 1 } : null),
       }));
       try {
-        const result = await sendPrompt(current.text, undefined, queuedOverrides);
+        const result = await sendDisplayed(before.board, current.text, undefined, queuedOverrides);
         // Prompt history records prompts when they are actually sent, never
         // when they are merely queued.
         const nextHistory = recordPrompt(promptHistoryRef.current, current.text);
         promptHistoryRef.current = nextHistory;
         savePromptHistory(nextHistory);
-        // The `session_created` event may adopt the new session before
-        // `send_prompt` resolves; the bucket we drained (`null` = new thread)
-        // still tells us whether the `new` queue must be migrated.
-        const wasNewThread = targetSessionId === null;
-        update((s) => ({ ...s, board: adoptSentSession(s.board, result.session_id) }));
-        const migrated = wasNewThread ? migrateNewThreadData(result.session_id) : 0;
         lastResyncAtRef.current = Date.now();
         // A held queue is resumed by an explicit queued send; a rare
         // first-turn-finished race settles once the session is adopted.
-        afterSessionAdopted(result.session_id, migrated);
+        afterSessionAdopted(result.session_id, result.migrated);
       } catch (reason) {
         const message = describeError(reason);
         let next = ref.current.board;
@@ -2113,7 +2285,8 @@ export function App() {
   async function handleQueueDraft() {
     flushPendingDeltas();
     const cur = ref.current;
-    if (workerParentId(cur.board) !== null) return;
+    if (workerParentId(cur.board) !== null || cur.fast?.status === 'confirming' || consumeSpeedCommand(cur)) return;
+    clearFast();
     if (consumeDirectoryCommand(cur)) return;
     // T34: the queue is text-only. Never enqueue (or silently drop) a prompt
     // while attachments are staged; the composer blocks Enter/Alt+Enter/Queue with
@@ -2206,7 +2379,8 @@ export function App() {
   async function handleSteerDraft() {
     flushPendingDeltas();
     const cur = ref.current;
-    if (workerParentId(cur.board) !== null) return;
+    if (workerParentId(cur.board) !== null || cur.fast?.status === 'confirming' || consumeSpeedCommand(cur)) return;
+    clearFast();
     if (consumeDirectoryCommand(cur)) return;
     if (cur.phase !== 'ready' || cur.resyncing || cur.pendingSessionId !== null) return;
     if (cur.pendingAttachments.length > 0) {
@@ -2369,6 +2543,20 @@ export function App() {
   }
 
   // Intercept before send, queue or steer can compose attachments or quotes.
+  function consumeSpeedCommand(cur: AppState): boolean {
+    const alias = /^\/(fast|speed)$/i.exec(cur.draft.trim())?.[1]?.toLowerCase();
+    if (!alias || !fastTarget(cur.board)) return false;
+    if (!cur.composerMenu) {
+      void refreshComposerMenu(true);
+      pushToast('info', 'Wait for workspace commands to load or use the speed control beside the model.');
+      return true;
+    }
+    const builtin = buildDesktopCommands(cur.composerMenu, true)
+      .some((item) => item.builtin && item.name === alias);
+    if (builtin) toggleFast(true);
+    return builtin;
+  }
+
   function consumeDirectoryCommand(cur: AppState): boolean {
     const path = directoryArgument(cur.draft);
     if (path === undefined || matchCustomCommandDraft(cur.draft, cur.composerMenu?.commands ?? [])) {
@@ -2399,6 +2587,7 @@ export function App() {
   // The menu is additive: when the host cannot list files (for example while
   // the runtime is unavailable) the composer keeps its local built-in commands.
   const composerMenuAtRef = useRef(0);
+  const composerMenuSequence = useRef(0);
   // T57: one MCP `prompts/get` at a time; a double Enter while the prompt is
   // being fetched must never fall through and send the raw `/server:prompt`
   // text or duplicate the turn.
@@ -2408,9 +2597,13 @@ export function App() {
     const now = Date.now();
     if (!force && now - composerMenuAtRef.current < 1500) return;
     composerMenuAtRef.current = now;
+    const sequence = ++composerMenuSequence.current;
+    const workspace = ref.current.board.workspacePath;
     try {
       const menu = await getComposerMenu();
-      update((s) => (s.phase === 'ready' ? { ...s, composerMenu: menu } : s));
+      if (sequence !== composerMenuSequence.current) return;
+      update((s) => (s.phase === 'ready' && s.board.workspacePath === workspace
+        ? { ...s, composerMenu: menu } : s));
     } catch {
       // Keep the previous menu (or the frontend fallback commands).
     }
@@ -3009,6 +3202,30 @@ export function App() {
         ? `All ${modelIds.length} ${providerLabel(providerId)} models shown.`
         : `All ${modelIds.length} ${providerLabel(providerId)} models hidden.`,
     );
+  }
+
+  async function handleSetLocalArtifacts(enabled: boolean) {
+    const cur = ref.current;
+    if (cur.view !== 'settings' || settingsActionLocked(cur) || cur.artifactsPending ||
+        cur.settingsLoading || cur.board.busy || runningSessionIdsOf(cur.board).length ||
+        cur.settingsOverview?.local_artifacts === undefined ||
+        cur.settingsOverview.local_artifacts === enabled) return;
+    const sequence = ++settingsSeqRef.current;
+    update((s) => ({ ...s, artifactsPending: true, artifactsError: null }));
+    try {
+      const saved = await setLocalArtifacts(enabled);
+      if (saved.local_artifacts !== enabled) throw new Error();
+      // Patch only this global setting. Never replace another project's
+      // model, permission, or MCP overview with an older response.
+      update((s) => ({
+        ...s, settingsOverview: s.settingsOverview && { ...s.settingsOverview, local_artifacts: enabled },
+      }));
+      if (settingsSeqRef.current !== sequence) void refreshSettingsOverview();
+    } catch {
+      update((s) => ({ ...s, artifactsError: 'Could not change local artifacts. Finish any running turns and try again.' }));
+    } finally {
+      update((s) => ({ ...s, artifactsPending: false }));
+    }
   }
 
   async function handleSetFormatOnEdit(enabled: boolean) {
@@ -3920,6 +4137,8 @@ export function App() {
   function handleWindowFocus() {
     const cur = ref.current;
     const modalOpenNow =
+      cur.fast?.status === 'confirming' ||
+      cur.artifactLibrary !== null ||
       cur.mcpPickerOpen ||
       cur.messageNavSession !== null ||
       currentPermission(cur.board.permissions) !== null ||
@@ -4417,8 +4636,41 @@ export function App() {
   }
 
   // --- Agent event folding -------------------------------------------------
+  function permissionOwner(board: WorkbenchState, sessionId: string) {
+    const running = runningSessionIdsOf(board);
+    const sessions = [...board.sessions];
+    if (board.activeSession) sessions.push(board.activeSession);
+    for (const id of running) {
+      const cache = hiddenRunningRef.current.get(id);
+      if (cache) sessions.push(...cache.board.sessions);
+    }
+    const root = permissionRootFor(sessions, sessionId, board.activeSessionId, running);
+    const first = firstSendRef.current;
+    // A racing resync may list a newly created owner before its IPC reply.
+    return first && root && !first.known.has(root) ? null : root;
+  }
+
   function handleAgentEvent(event: AgentEvent) {
     if (ref.current.phase !== 'ready') return;
+    const board = ref.current.board;
+    if (board.activeSessionId === null && 'session_id' in event && event.session_id &&
+        (event.type === 'session_created' || !runningSessionIdsOf(board).includes(event.session_id)) &&
+        event.type !== 'session_updated' &&
+        !(event.type === 'steer_injected' && board.sessions.some((session) =>
+          session.id === event.session_id && session.parent_id === null)) &&
+        !(event.type === 'session_created' && event.parent_id !== null)) {
+      // While a draft is displayed, a broadcast root creation or an early
+      // stream is not proof of ownership. Keep only a bounded pre-reply
+      // burst for the matching send. Permissions always go straight to
+      // the ownership checks below rather than waiting behind the stream.
+      const first = firstSendRef.current;
+      if (first && !first.replaced &&
+          (event.type !== 'session_created' || event.workspace_path === first.workspace)) {
+        if (first.early.length < 128) first.early.push(event);
+        else first.overflow = true;
+      }
+      return;
+    }
     if (isDeltaEvent(event)) {
       getDeltaCoalescer().push(event);
       return;
@@ -4445,6 +4697,7 @@ export function App() {
 
     if (event.type === 'permission_requested') {
       const request = event.request;
+      if (cur.board.permissions.some((pending) => pending.id === request.id)) return;
       // The release install owns the host until restart: a late prompt is
       // denied instead of stealing focus from the restart hand-off.
       if (isUpdateInFlight(cur.update.phase)) {
@@ -4481,53 +4734,20 @@ export function App() {
           }
         }
       }
-      // Subagent children of a background running session in another
-      // workspace/model are not in the displayed workspace's session list.
-      // T64/T70 heuristic: while any turn is running, accept a prompt whose
-      // session is not part of the displayed workspace's board (it belongs to
-      // a hidden running subtree); unknown prompts from the displayed workspace
-      // are still denied as abandoned.
-      const fromHiddenRunningTree =
-        runningIds.length > 0 &&
-        !cur.board.sessions.some((session) => session.id === request.session_id);
+      // Only a known inactive session is demonstrably abandoned. Unknown
+      // ownership (including an unlisted child) always requires a prompt.
       if (
         cur.board.activeSessionId !== null &&
         request.session_id !== cur.board.activeSessionId &&
         !allowedPromptSessions.has(request.session_id) &&
-        !fromHiddenRunningTree
+        cur.board.sessions.some((session) => session.id === request.session_id)
       ) {
         void replyPermission(request.id, 'deny').catch(() => undefined);
         return;
       }
-      // T60: resolve the root chat that owns this request (subagent children
-      // inherit their parent's access mode) and apply its effective access
-      // mode. `acceptAll` allows every ask; `acceptEdits` allows only `edit`;
-      // `ask` prompts. The legacy global auto-accept preference is only the
-      // fallback when the chat has no explicit choice. T70: known sessions
-      // include the hidden running caches' boards so a child of a hidden
-      // concurrent session maps to its root chat's access mode.
-      const knownSessions = [
-        ...cur.board.sessions,
-        ...Array.from(hiddenRunningRef.current.values()).flatMap(
-          (cache) => cache.board.sessions,
-        ),
-      ];
-      const requestRoot = rootSessionIdFor(knownSessions, request.session_id);
-      let requestAccess = effectiveAccessMode(
-        cur.accessModes,
-        requestRoot,
-        cur.preferences.autoAcceptPermissions,
-      );
-      // The new-thread access bucket still owns the chat in the tiny window
-      // after a first send before session adoption has been observed; never
-      // fall back to Ask and lose the user's explicit new-chat choice there.
-      if (
-        cur.accessModes[requestRoot] === undefined &&
-        cur.accessModes[NEW_CHAT_ACCESS_KEY] !== undefined &&
-        cur.board.activeSessionId === null
-      ) {
-        requestAccess = cur.accessModes[NEW_CHAT_ACCESS_KEY];
-      }
+      const requestRoot = permissionOwner(cur.board, request.session_id);
+      const requestAccess = requestRoot === null ? 'ask'
+        : effectiveAccessMode(cur.accessModes, requestRoot, cur.preferences.autoAcceptPermissions);
       if (permissionAutoApproved(requestAccess, request.action)) {
         // T74: auto-accepted actions are quiet — answer allow-once with no
         // info toast, permission chime or OS notification. The composer's
@@ -4683,18 +4903,6 @@ export function App() {
           }
         : null),
     }));
-
-    // T60: a first prompt sent from the empty new-thread composer creates its
-    // session via `session_created`. Move any access-mode choice made in that
-    // new-thread bucket onto the created chat immediately — before the first
-    // permission request can arrive — so the choice applies to this chat only.
-    if (event.type === 'session_created' && event.parent_id === null) {
-      const adopted = adoptNewChatAccessMode(ref.current.accessModes, event.session_id);
-      if (adopted.moved) {
-        saveAccessModes(adopted.modes);
-        update((s) => ({ ...s, accessModes: adopted.modes }));
-      }
-    }
 
     // Title generation (and only title generation) emits `session_updated`;
     // refresh the project menu so its relative-time/session-count metadata
@@ -4994,10 +5202,12 @@ export function App() {
   }
 
   // --- Commands ------------------------------------------------------------
-  async function handleSend() {
+  async function handleSend(source?: 'queue-fallback') {
     flushPendingDeltas();
     const cur = ref.current;
-    if (workerParentId(cur.board) !== null) return;
+    if (workerParentId(cur.board) !== null || cur.fast?.status === 'confirming' || consumeSpeedCommand(cur)) return;
+    const speed = source !== 'queue-fallback' && !cur.draft.trimStart().startsWith('/') ? cur.fast : null;
+    if (!speed) clearFast();
     if (consumeDirectoryCommand(cur)) return;
     if (
       cur.phase !== 'ready' ||
@@ -5025,6 +5235,15 @@ export function App() {
     // A prompt expansion can await an MCP server. Never send its result
     // or the original files into a newly selected chat or over a newer edit.
     const current = ref.current;
+    // Never silently retarget or downgrade a previously confirmed send. In
+    // particular, no command expansion or override can inherit Fast mode.
+    if (speed && (expanded !== null || current.fast !== speed || current.resyncing ||
+        fastUnavailable(current) || !sameFastTarget(speed.target, fastTarget(current.board)))) {
+      sendInFlightRef.current = false;
+      clearFast();
+      pushToast('info', 'The Fast mode target changed. Nothing was sent.');
+      return;
+    }
     if (workerParentId(current.board) !== null || !sameComposerOrigin(cur.board, current.board) ||
         current.pendingSessionId !== null ||
         current.board.busy || current.draft !== cur.draft ||
@@ -5057,9 +5276,7 @@ export function App() {
     // optimistically below (like the draft) and restored if `send_prompt`
     // rejects; the host re-validates every image regardless.
     const attachments = cur.pendingAttachments;
-    // Captured before the send: a `session_created` event may adopt a freshly
-    // created session while `send_prompt` is still in flight, so the board's
-    // active id at resolution time is not a reliable "was new thread" signal.
+    // A different tab can be active by the time the native send resolves.
     const startingSessionId = cur.board.activeSessionId;
     function failedInAnotherChat(reason: unknown): boolean {
       if (sameComposerOrigin(cur.board, ref.current.board)) return false;
@@ -5112,15 +5329,12 @@ export function App() {
         focusSignal: s.focusSignal + 1,
       }));
       try {
-        const result = await sendPrompt(prompt, undefined, overrides);
+        const result = await sendDisplayed(cur.board, prompt, undefined, overrides);
         const nextHistory = recordPrompt(promptHistoryRef.current, prompt);
         promptHistoryRef.current = nextHistory;
         savePromptHistory(nextHistory);
-        const wasNewThread = startingSessionId === null;
-        update((s) => ({ ...s, board: adoptSentSession(s.board, result.session_id) }));
-        const migrated = wasNewThread ? migrateNewThreadData(result.session_id) : 0;
         heldQueuesRef.current.delete(queueStorageKey(startingSessionId));
-        afterSessionAdopted(result.session_id, migrated);
+        afterSessionAdopted(result.session_id, result.migrated);
         lastResyncAtRef.current = Date.now();
         pushToast(
           'info',
@@ -5161,6 +5375,7 @@ export function App() {
       ...s,
       board: optimistic,
       sendingTurnId: turnId,
+      fast: null,
       draft: '',
       pendingAttachments: [],
       quotes: [],
@@ -5173,26 +5388,16 @@ export function App() {
     try {
       // Image-only sends pass an empty prompt plus attachments; text-only
       // sends keep the exact historical `sendPrompt(prompt)` payload.
-      const result =
-        attachments.length > 0
-          ? await sendPrompt(prompt, attachmentInputs(attachments), overrides)
-          : await sendPrompt(prompt, undefined, overrides);
+      const result = await sendDisplayed(
+        cur.board, prompt, attachments.length > 0 ? attachmentInputs(attachments) : undefined, overrides, speed?.target,
+      );
       // Remember real prompts (trimmed, newest first, consecutive duplicates
       // collapsed). Slash commands never reach handleSend.
       const nextHistory = recordPrompt(promptHistoryRef.current, prompt);
       promptHistoryRef.current = nextHistory;
       savePromptHistory(nextHistory);
-      // A first message sent from the new-thread composer may have been
-      // adopted into a freshly created session. Keep any text typed while the
-      // send was in flight under the new session's key and drop the stale
-      // `new` bucket so drafts never bleed between threads; do the same for
-      // queued follow-ups (T23). The event may already have adopted the new
-      // session, so use the bucket captured before the send.
-      const wasNewThread = startingSessionId === null;
-      update((s) => ({ ...s, board: adoptSentSession(s.board, result.session_id) }));
-      const migrated = wasNewThread ? migrateNewThreadData(result.session_id) : 0;
       heldQueuesRef.current.delete(queueStorageKey(startingSessionId));
-      afterSessionAdopted(result.session_id, migrated);
+      afterSessionAdopted(result.session_id, result.migrated);
       lastResyncAtRef.current = Date.now();
     } catch (reason) {
       if (failedInAnotherChat(reason)) return;
@@ -5229,6 +5434,31 @@ export function App() {
       // turn card then shows the normal provider wait or the restored draft.
       sendInFlightRef.current = false;
       update((s) => (s.sendingTurnId === null ? s : { ...s, sendingTurnId: null }));
+    }
+  }
+
+  function shellTarget(cur: AppState): ShellTarget | null {
+    if (cur.view !== 'workbench' || navigationLocked(cur) || cur.shellMode ||
+      cur.questions.pending.length || cur.secretRequests.pending.length) return null;
+    return foregroundShells(cur.board);
+  }
+
+  const backgroundRequest = useRef<ShellTarget | null>(null);
+  async function moveShellsToBackground(target: ShellTarget | null) {
+    if (!target || !sameShellTarget(target, shellTarget(ref.current)) ||
+      sameShellTarget(target, backgroundRequest.current)) return;
+    backgroundRequest.current = target;
+    const { sessionId, workspace, messageId, callIds } = target;
+    const visible = () => ref.current.board.activeSessionId === sessionId &&
+      ref.current.board.workspacePath === workspace;
+    try {
+      const count = await backgroundSessionShells(sessionId, workspace, messageId, callIds);
+      if (visible()) pushToast(count ? 'info' : 'warning', count === 0 ? 'No command moved. It may have finished, or all background slots are in use.'
+        : count === 1 ? 'Command moved to the background.' : `Moved ${count} commands to the background.`);
+    } catch (error) {
+      if (visible()) pushToast('error', describeError(error));
+    } finally {
+      if (backgroundRequest.current === target) backgroundRequest.current = null;
     }
   }
 
@@ -5702,7 +5932,7 @@ export function App() {
         focusSignal: s.focusSignal + 1,
       }));
       const meta = newThreadMetaRef.current;
-      if (meta !== null) await restoreNewThreadSelection(meta);
+      if (meta !== null && !firstSendRef.current?.replaced) await restoreNewThreadSelection(meta);
       void refreshProjects(true);
       void refreshHomeOverview(true);
     } catch (reason) {
@@ -6748,6 +6978,7 @@ export function App() {
       update((s) => ({
         ...s,
         closedTabs: excludeSessionTabs(s.closedTabs, removedIds),
+        fileTabs: s.fileTabs.filter((group) => !group.root || !removedIds.has(group.root)),
         navigation: pruneNavigation(s.navigation, s.preferences.openTabs, s.board.workspacePath, removedIds),
       }));
       if (nextTabs.length !== prefsNow.openTabs.length) {
@@ -7383,6 +7614,8 @@ export function App() {
   function openPalette(mode: PaletteMode = 'all') {
     const cur = ref.current;
     if (
+      cur.fast?.status === 'confirming' ||
+      cur.artifactLibrary !== null ||
       cur.phase !== 'ready' ||
       cur.setupReconfigure ||
       cur.secretRequests.pending.length > 0 ||
@@ -7442,6 +7675,7 @@ export function App() {
   /** Restore focus to a remembered element, falling back to the composer. */
   function restoreShellFocus(anchor: HTMLElement | null) {
     requestAnimationFrame(() => {
+      if (ref.current.quickOpenOpen) return;
       if (anchor && anchor.isConnected) {
         anchor.focus();
         return;
@@ -8110,6 +8344,8 @@ export function App() {
     return (
       cur.phase === 'ready' &&
       cur.view === 'workbench' &&
+      !cur.artifactLibrary &&
+      cur.fast?.status !== 'confirming' &&
       !cur.setupReconfigure &&
       !cur.paletteOpen &&
       !cur.renameOpen &&
@@ -8128,6 +8364,31 @@ export function App() {
     if (!input) return;
     input.focus();
     if (select) input.select();
+  }
+
+  function openArtifacts(anchor: HTMLElement | null) {
+    const cur = ref.current;
+    const sessionId = cur.board.activeSessionId;
+    if (!sessionId || cur.artifactLibrary || cur.paletteOpen || cur.resyncing || artifactsBlocked(cur)) return;
+    artifactFocus.current = anchor;
+    update((s) => ({
+      ...s, artifactLibrary: { sessionId, workspace: cur.board.workspacePath },
+      projectMenuAnchor: null, sessionMenu: null, worktreeMenuAnchor: null,
+    }));
+  }
+
+  function closeArtifacts() {
+    const origin = ref.current.artifactLibrary;
+    if (!origin) return;
+    const anchor = artifactFocus.current;
+    artifactFocus.current = null;
+    update((s) => ({ ...s, artifactLibrary: null }));
+    requestAnimationFrame(() => {
+      const cur = ref.current;
+      if (artifactsBlocked(cur) || cur.board.activeSessionId !== origin.sessionId ||
+          cur.board.workspacePath !== origin.workspace || !canUseWorkbenchOverlay()) return;
+      (anchor?.isConnected ? anchor : scrollerRef.current)?.focus({ preventScroll: true });
+    });
   }
 
   function openMessageNav(anchor: Element | null) {
@@ -8238,7 +8499,7 @@ export function App() {
   function openQuickOpen() {
     const cur = ref.current;
     if (cur.quickOpenOpen) return;
-    if (!canUseWorkbenchOverlay() || cur.findOpen || cur.fileViewerOpen) return;
+    if (!canUseWorkbenchOverlay() || cur.findOpen || cur.workspaceBusy) return;
     const active = document.activeElement;
     quickOpenReturnFocusRef.current =
       active instanceof HTMLElement && active !== document.body ? active : null;
@@ -8261,19 +8522,32 @@ export function App() {
     if (restoreFocus) restoreShellFocus(anchor);
   }
 
-  async function loadFileViewer(path: string) {
+  async function loadFileViewer(path: string, line?: number, changedTabs?: FileTabs) {
+    const cur = ref.current;
+    if (cur.workspaceBusy || cur.pendingSessionId !== null || cur.phase !== 'ready' ||
+        cur.view !== 'workbench') return;
+    if (!validTabPath(path)) {
+      pushToast('warning', 'Choose a valid path inside this workspace.');
+      return;
+    }
+    const tabs = changedTabs ?? changeFileTabs(filesForBoard(cur.fileTabs, cur.board), { type: 'open', path });
+    watchSchedulerRef.current?.cancelViewer();
     const token = ++fileViewerRequestRef.current;
+    const current = () => token === fileViewerRequestRef.current && ref.current.fileViewerOpen &&
+      ref.current.fileViewerPath === path && sameComposerOrigin(cur.board, ref.current.board);
     update((s) => ({
       ...s,
+      fileTabs: putFileTabs(s.fileTabs, tabs),
       fileViewerOpen: true,
       fileViewerPath: path,
+      fileViewerLine: line,
       fileViewerLoading: true,
       fileViewerError: null,
       fileViewerFile: null,
     }));
     try {
       const file = await readWorkspaceFile(path);
-      if (token !== fileViewerRequestRef.current) return;
+      if (!current()) return;
       update((s) => ({
         ...s,
         fileViewerLoading: false,
@@ -8281,7 +8555,7 @@ export function App() {
         fileViewerError: null,
       }));
     } catch (reason) {
-      if (token !== fileViewerRequestRef.current) return;
+      if (!current()) return;
       update((s) => ({
         ...s,
         fileViewerLoading: false,
@@ -8291,13 +8565,34 @@ export function App() {
     }
   }
 
-  /** Pick a Quick Open result: close the picker and open the read-only viewer. */
-  function handleQuickOpenChoose(match: WorkspaceFileMatch) {
+  function handleFileTabAction(action: FileTabAction) {
+    const cur = ref.current;
+    if (!cur.fileViewerOpen || cur.quickOpenOpen || cur.workspaceBusy || cur.pendingSessionId !== null ||
+        !sameComposerOrigin(state.board, cur.board) || state.fileViewerPath !== cur.fileViewerPath) return;
+    const before = filesForBoard(cur.fileTabs, cur.board);
+    const after = changeFileTabs(before, action);
+    if (before === after) return;
+    if (after.active !== null && after.active !== cur.fileViewerPath) {
+      void loadFileViewer(after.active, undefined, after);
+      return;
+    }
+    update((s) => ({ ...s, fileTabs: putFileTabs(s.fileTabs, after) }));
+    if (after.active === null) closeFileViewer();
+  }
+
+  /** A nested picker returns to the viewer. The viewer retains its original shell anchor. */
+  function handleQuickOpenChoose(match: Pick<WorkspaceFileMatch, 'path'>, line?: number) {
+    if (!ref.current.quickOpenOpen || !sameComposerOrigin(state.board, ref.current.board)) return;
+    if (ref.current.fileViewerOpen && match.path === ref.current.fileViewerPath &&
+        !ref.current.fileViewerError && line === undefined) {
+      closeQuickOpen(true);
+      return;
+    }
     const prior = quickOpenReturnFocusRef.current;
     quickOpenReturnFocusRef.current = null;
-    fileViewerReturnFocusRef.current = prior;
+    if (!ref.current.fileViewerOpen) fileViewerReturnFocusRef.current = prior;
     update((s) => ({ ...s, quickOpenOpen: false }));
-    void loadFileViewer(match.path);
+    void loadFileViewer(match.path, line);
   }
 
   /**
@@ -8305,17 +8600,18 @@ export function App() {
    * forward (the palette is app-wide, the viewer lives in the main panel) and
    * open the same read-only FileViewer Quick Open uses.
    */
-  function handlePaletteOpenFile(path: string) {
+  function handlePaletteOpenFile(path: string, line?: number) {
+    if (!ref.current.paletteOpen || !sameComposerOrigin(state.board, ref.current.board)) return;
     const anchor = paletteReturnFocusRef.current;
     paletteReturnFocusRef.current = null;
     fileViewerReturnFocusRef.current = anchor;
     closePalette(false);
     update((s) => ({ ...s, view: 'workbench', setupReconfigure: false }));
-    void loadFileViewer(path);
+    void loadFileViewer(path, line);
   }
 
   function retryFileViewer() {
-    if (ref.current.fileViewerPath.length > 0) void loadFileViewer(ref.current.fileViewerPath);
+    if (ref.current.fileViewerPath.length > 0) void loadFileViewer(ref.current.fileViewerPath, ref.current.fileViewerLine);
   }
 
   /**
@@ -8366,6 +8662,7 @@ export function App() {
 
   function closeFileViewer() {
     if (!ref.current.fileViewerOpen) return;
+    watchSchedulerRef.current?.cancelViewer();
     fileViewerRequestRef.current += 1;
     const anchor = fileViewerReturnFocusRef.current;
     fileViewerReturnFocusRef.current = null;
@@ -8373,6 +8670,7 @@ export function App() {
       ...s,
       fileViewerOpen: false,
       fileViewerPath: '',
+      fileViewerLine: undefined,
       fileViewerFile: null,
       fileViewerLoading: false,
       fileViewerError: null,
@@ -8464,6 +8762,54 @@ export function App() {
     else restoreShellFocus(anchor);
   }
 
+  function fastBlocked(cur: AppState, fromSlash = false): string | undefined {
+    const unavailable = fastUnavailable(cur);
+    if (unavailable) return unavailable;
+    if (cur.resyncing || cur.modelPickerOpen || cur.quickOpenOpen || cur.fileViewerOpen ||
+        cur.artifactLibrary || cur.messageNavSession || cur.mcpPickerOpen || cur.renameOpen ||
+        drainingRef.current || sendInFlightRef.current || mcpPromptBusyRef.current) {
+      return 'Wait for this chat to become idle';
+    }
+    if (!fromSlash && !cur.fast && cur.draft.trimStart().startsWith('/')) {
+      return 'Fast mode is only available for direct messages';
+    }
+  }
+
+  function clearFast() {
+    update((s) => s.fast ? { ...s, fast: null } : s);
+  }
+
+  function finishFastChoice(choice: FastChoice | null, accepted: boolean) {
+    const cur = ref.current;
+    if (choice?.status !== 'confirming' || choice !== cur.fast) return;
+    const valid = accepted && !fastBlocked(cur) && !cur.draft.trimStart().startsWith('/') &&
+      sameFastTarget(choice.target, fastTarget(cur.board));
+    update((s) => ({
+      ...s, fast: valid ? { status: 'armed', target: choice.target } : null,
+      focusSignal: s.focusSignal + 1,
+    }));
+    if (accepted && !valid) pushToast('info', 'Fast mode was not applied. Review the current chat and try again.');
+  }
+
+  const toggleFast = useCallback((fromSlash = false) => {
+    const cur = ref.current;
+    if (cur.fast?.status === 'confirming' || cur.paletteOpen) return;
+    const target = fastTarget(cur.board);
+    if (!target) return;
+    const blocked = fastBlocked(cur, fromSlash);
+    if (blocked) {
+      pushToast('info', blocked);
+      return;
+    }
+    if (fromSlash) persistDraftForSession(cur.board.activeSessionId, '');
+    update((s) => ({
+      ...s, fast: s.fast ? null : { status: 'confirming', target },
+      ...(fromSlash ? { draft: '', historyCursor: null, historyDraft: '' } : {}),
+      focusSignal: s.fast ? s.focusSignal + 1 : s.focusSignal,
+      sessionMenu: null, projectMenuAnchor: null, worktreeMenuAnchor: null,
+    }));
+  }, [update]);
+
   function shellModeBlocked(cur: AppState): string | undefined {
     if (cur.view !== 'workbench' || !cur.board.activeSession || workerParentId(cur.board) !== null ||
         cur.board.mode !== 'build' || cur.board.activeSession.mode !== 'build') {
@@ -8489,6 +8835,17 @@ export function App() {
     return navigationLocked(cur) || cur.view !== 'workbench' || cur.shellMode ||
       workerParentId(cur.board) !== null || cur.questions.pending.length > 0 ||
       cur.secretRequests.pending.length > 0;
+  }
+
+  function settingsActionLocked(cur: AppState) {
+    return navigationLocked(cur) || !!cur.questions.pending.length || !!cur.secretRequests.pending.length;
+  }
+
+  function revealPaletteSetting(setting: SettingHit) {
+    const cur = ref.current;
+    if (!cur.paletteOpen || settingsActionLocked(cur) || !sameComposerOrigin(state.board, cur.board)) return;
+    closePalette(false);
+    openSettingsView(setting.tab, setting);
   }
 
   function runPaletteCommand(id: PaletteCommandId) {
@@ -8542,7 +8899,7 @@ export function App() {
       }
       case 'open-file': {
         quickOpenReturnFocusRef.current = paletteAnchor;
-        update((s) => ({ ...s, quickOpenOpen: true }));
+        update((s) => ({ ...s, view: 'workbench', quickOpenOpen: true }));
         return;
       }
       case 'new-session':
@@ -8619,6 +8976,17 @@ export function App() {
       case 'zoom-reset':
         stepZoom(id === 'zoom-reset' ? 0 : id === 'zoom-in' ? 1 : -1);
         break;
+      case 'cycle-text-rendering': {
+        if (!cur.paletteOpen || settingsActionLocked(cur)) return;
+        const { next } = resolveTextRendering(cur.preferences.textRendering);
+        if (!next) return;
+        updatePreferences({ textRendering: next.id });
+        pushToast('info', 'Text rendering · ' + next.label);
+        break;
+      }
+      case 'open-artifacts':
+        openArtifacts(paletteAnchor);
+        return;
       case 'cycle-agent':
       case 'reverse-cycle-agent':
         cycleAgent(id === 'reverse-cycle-agent');
@@ -8628,6 +8996,9 @@ export function App() {
         return;
       case 'stop-prompt':
         void handleCancel();
+        break;
+      case 'background-shells':
+        void moveShellsToBackground(shellTarget(cur));
         break;
       case 'toggle-auto-accept':
         toggleAutoAcceptPermissions();
@@ -8708,6 +9079,10 @@ export function App() {
         return;
       case 'cycle-variant':
         cycleReasoningVariant();
+        return;
+      case 'fast-mode':
+      case 'cycle-speed':
+        toggleFast();
         return;
       case 'prompt-mode-toggle':
       case 'prompt-mode-normal':
@@ -9240,10 +9615,15 @@ export function App() {
   async function handlePermissionAcceptAllInChat(
     request: PermissionRequest,
   ): Promise<{ ok: boolean; message?: string }> {
-    const rootId = rootSessionIdFor(ref.current.board.sessions, request.session_id);
-    applyAccessMode(rootId, 'acceptAll');
+    const rootId = permissionOwner(ref.current.board, request.session_id);
+    if (!rootId || currentPermission(ref.current.board.permissions)?.id !== request.id) {
+      return { ok: false, message: 'Could not verify the chat. Allow this request once instead.' };
+    }
     const result = await handlePermissionDecision(request, 'allow');
-    if (result.ok) pushToast('success', ACCEPT_ALL_IN_CHAT_TOAST);
+    if (result.ok) {
+      applyAccessMode(rootId, 'acceptAll');
+      pushToast('success', ACCEPT_ALL_IN_CHAT_TOAST);
+    }
     return result;
   }
 
@@ -9612,6 +9992,12 @@ export function App() {
   function handleComposerCommand(command: ComposerCommand) {
     const cur = ref.current;
     if (cur.phase !== 'ready') return;
+    if (command.builtin && (command.name === 'fast' || command.name === 'speed')) {
+      if (cur.composerMenu && buildDesktopCommands(cur.composerMenu, true)
+        .some((item) => item.builtin && item.name === command.name)) toggleFast(true);
+      return;
+    }
+    clearFast();
     // T57: choosing an MCP prompt row inserts `/server:prompt ` into the draft
     // (never sends by itself). The user types positional arguments and presses
     // Enter; the send/queue/steer boundary resolves `prompts/get`.
@@ -9860,12 +10246,13 @@ export function App() {
   // Settings is controlled by App state so the model picker's footer can deep
   // link straight to Models / Providers; a normal open still starts on
   // Preferences (the pre-T18 behaviour).
-  function openSettingsView(tab: SettingsTabId) {
+  function openSettingsView(tab: SettingsTabId, reveal?: SettingHit) {
     if (isUpdateInFlight(ref.current.update.phase)) return;
     update((s) => ({
       ...s,
       view: 'settings',
       settingsTab: tab,
+      settingsReveal: reveal && { ...reveal },
       modelPickerOpen: false,
       setupReconfigure: false,
       projectMenuAnchor: null,
@@ -10098,6 +10485,10 @@ export function App() {
     const keymap = effectiveKeymap(cur.preferences.keymapOverrides, IS_MAC_PLATFORM);
     const action = resolveKeymapAction(event, keymap, IS_MAC_PLATFORM);
 
+    if (cur.artifactLibrary || cur.fast?.status === 'confirming') {
+      if (mod && !['a', 'c'].includes(key)) event.preventDefault();
+      return;
+    }
     if (cur.mcpPickerOpen) {
       if (event.key === 'Escape' || action === 'manageMcp') {
         event.preventDefault();
@@ -10225,6 +10616,20 @@ export function App() {
         event.preventDefault();
       }
       return;
+    }
+
+    // Keep macOS Cmd+B and user-assigned chords intact. On Windows, Ctrl+B
+    // returns to its usual Home action as soon as the foreground shell exits.
+    if (key === 'b' && event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey &&
+      (action === null || (action === 'toggleHome' && !cur.preferences.keymapOverrides?.toggleHome)) &&
+      !cur.findOpen && !cur.sessionMenu && !cur.projectMenuAnchor && !cur.worktreeMenuAnchor &&
+      !document.querySelector('.composer-popup, .plus-menu, .composer-access-menu, .dropdown-menu, [aria-modal="true"]')) {
+      const target = shellTarget(cur);
+      if (target) {
+        event.preventDefault();
+        if (!event.repeat) void moveShellsToBackground(target);
+        return;
+      }
     }
 
     // T72: Review is a non-modal tab of the unified dock, so it no longer
@@ -10767,7 +11172,8 @@ export function App() {
     handleHistoryNavigate(direction);
   }, []);
   const onSettingsTabStable = useCallback((tab: SettingsTabId) => {
-    update((s) => (s.settingsTab === tab ? s : { ...s, settingsTab: tab }));
+    update((s) => (s.settingsTab === tab && !s.settingsReveal ? s :
+      { ...s, settingsTab: tab, settingsReveal: undefined }));
     // The Secrets panel updates the store independently of the overview.
     if (tab === 'preferences' && !ref.current.websearchProviderPending) {
       void refreshSettingsOverview();
@@ -10777,8 +11183,8 @@ export function App() {
   const onReasoningEffortStable = useCallback((effort: ReasoningEffort | null) => {
     void handleSelectReasoningEffort(effort);
   }, []);
-  const onSendStable = useCallback(() => {
-    void handleSend();
+  const onSendStable = useCallback((source?: 'queue-fallback') => {
+    void handleSend(source);
   }, []);
   const onQueueStable = useCallback(() => {
     void handleQueueDraft();
@@ -11167,6 +11573,10 @@ export function App() {
 
   // --- Derived view state --------------------------------------------------
   const board = state.board;
+  const openFiles = useMemo(() => filesForBoard(state.fileTabs, board),
+    [state.fileTabs, board.workspacePath, board.activeSessionId, board.activeSession, board.sessions]);
+  const recentFiles = useMemo(() => recentFileMatches(openFiles), [openFiles]);
+  const filePositionKey = JSON.stringify([openFiles.workspace, openFiles.root, state.fileViewerPath]);
   // T23: queued follow-ups for the active session (the `new` bucket before any
   // session exists). The strip renders only while non-empty.
   const workerParent = workerParentId(board);
@@ -11432,14 +11842,9 @@ export function App() {
     activeAccessRootId,
     state.preferences.autoAcceptPermissions,
   );
-  const permissionAccessMode =
-    permissionRequest === null
-      ? undefined
-      : effectiveAccessMode(
-          state.accessModes,
-          rootSessionIdFor(board.sessions, permissionRequest.session_id),
-          state.preferences.autoAcceptPermissions,
-        );
+  const permissionRoot = permissionRequest ? permissionOwner(board, permissionRequest.session_id) : null;
+  const permissionAccessMode = permissionRoot === null ? 'ask'
+    : effectiveAccessMode(state.accessModes, permissionRoot, state.preferences.autoAcceptPermissions);
   // T43: the dock shows the oldest pending question; later ones surface as
   // soon as it is answered/skipped (the backend keeps them in arrival order).
   const activeQuestion = state.questions.pending[0] ?? null;
@@ -11506,7 +11911,12 @@ export function App() {
       update((s) => ({ ...s, mcpPickerOpen: false }));
     }
   }, [showMcpPicker, state.mcpPickerOpen, update]);
+  useEffect(() => {
+    if (!state.artifactLibrary) artifactFocus.current = null;
+  }, [state.artifactLibrary]);
   const modalOpen =
+    state.fast?.status === 'confirming' ||
+    state.artifactLibrary !== null ||
     showMcpPicker ||
     messageNavOpen ||
     permissionRequest !== null ||
@@ -11633,7 +12043,14 @@ export function App() {
     disabledReason: presetDisabledReason(state, preset),
   }));
   const currentProfile = state.modelPickerOpen ? currentPreset(state) : null;
+  const visibleShells = shellTarget(state);
+  const offersFast = fastTarget(board) !== null;
+  const speedBlocked = offersFast ? fastBlocked(state) : undefined;
   const paletteCommandList = state.paletteOpen ? paletteCommands({
+    fast: offersFast ? { armed: state.fast?.status === 'armed', blocked: speedBlocked } : undefined,
+    artifactsBlocked: artifactsBlocked(state),
+    textRenderingBlocked: settingsActionLocked(state) ? 'Another action is in progress'
+      : !resolveTextRendering(state.preferences.textRendering).next ? 'Only Default is supported here' : undefined,
     modelPresets: presetChoices,
     canGoBack,
     canGoForward,
@@ -11664,6 +12081,7 @@ export function App() {
     canToggleSidebar: state.preferences.interfaceLayout === 'side',
     canCycleAgent: workerParent === null && board.mode !== 'explore' && board.agents.length > 0,
     canAttachFile: !attachFileBlocked(state),
+    canBackgroundShells: !!visibleShells,
     cancelling: board.cancelling || runningSessionIdFor(board) !== board.activeSessionId,
   }) : [];
   const projectSwitchLocked =
@@ -11693,8 +12111,8 @@ export function App() {
     hasSendablePrompt(state.draft, state.pendingAttachments.length);
   const totalTokens = telemetry.inputTokens + telemetry.outputTokens;
   const composerCommands = useMemo(
-    () => buildDesktopCommands(state.composerMenu),
-    [state.composerMenu],
+    () => buildDesktopCommands(state.composerMenu, offersFast),
+    [state.composerMenu, offersFast],
   );
   // T57: when the draft starts with a connected MCP prompt command, show the
   // prompt name, usage line and any positional-argument validation error under
@@ -12408,6 +12826,14 @@ export function App() {
         )}
         {workbenchActionsVisible && (
           <div className="session-header-actions-group" role="group" aria-label="Session actions">
+            {board.activeSessionId && workerParent === null && (
+              <button type="button" className="icon-button topbar-action artifact-trigger"
+                aria-label="Open chat artifacts" title="Open chat artifacts" aria-haspopup="dialog"
+                disabled={state.resyncing || !!artifactsBlocked(state)}
+                onClick={(event) => openArtifacts(event.currentTarget)}>
+                <Library size={15} aria-hidden="true" /><span>Artifacts</span>
+              </button>
+            )}
             {/* T72: one coherent dock group — a collapse/expand toggle for the
                 remembered tab, then the four tab triggers (Files · Review ·
                 Browser · Inspector). Active = that tab is showing; clicking it
@@ -12603,6 +13029,7 @@ export function App() {
         appVersion={state.appVersion}
         phase={state.phase}
         activeTab={state.settingsTab}
+        reveal={state.settingsReveal}
         onSelectTab={onSettingsTabStable}
         board={board}
         update={state.update}
@@ -12616,6 +13043,9 @@ export function App() {
         autoResumePending={state.autoResumePending}
         formatPending={state.formatPending}
         onSetFormatOnEdit={handleSetFormatOnEdit}
+        artifactsPending={state.artifactsPending || runningSessionIds.length > 0 || settingsActionLocked(state)}
+        artifactsError={state.artifactsError}
+        onSetLocalArtifacts={handleSetLocalArtifacts}
         autoResumeError={state.autoResumeError}
         websearchProviderPending={state.websearchProviderPending}
         websearchProviderError={state.websearchProviderError}
@@ -12812,6 +13242,9 @@ export function App() {
               modelBusy={state.switchingModel}
               modelPickerOpen={state.modelPickerOpen}
               onOpenModelPicker={onOpenModelPickerStable}
+              fastArmed={state.fast?.status === 'armed'}
+              fastBlocked={speedBlocked}
+              onToggleFast={offersFast ? toggleFast : undefined}
               historyCount={promptHistoryRef.current.length}
               historyCursor={state.historyCursor}
               historySignal={state.historyNavSignal}
@@ -12847,6 +13280,7 @@ export function App() {
               onSend={onSendStable}
               onQueue={onQueueStable}
               onSteer={onSteerStable}
+              onBackgroundShells={visibleShells ? () => void moveShellsToBackground(visibleShells) : undefined}
               followUpBehavior={state.preferences.followUpBehavior}
               queuedCount={activeQueue.length}
               onCancel={onCancelStable}
@@ -13289,7 +13723,18 @@ export function App() {
           )}
           {state.fileViewerOpen && (
             <FileViewer
-              key={state.fileViewerPath}
+              key={filePositionKey + ':' + (state.fileViewerLine ?? '')}
+              suspended={modalOpen || activeSecretRequest !== null}
+              initialLine={state.fileViewerLine}
+              position={filePositions.current.get(filePositionKey)}
+              onRemember={(position) => rememberFilePosition(filePositions.current, filePositionKey, position)}
+              tabs={{
+                tabs: openFiles,
+                isMac: IS_MAC_PLATFORM,
+                overrides: state.preferences.keymapOverrides,
+                onAction: handleFileTabAction,
+                onNew: openQuickOpen,
+              }}
               path={state.fileViewerPath}
               file={state.fileViewerFile}
               loading={state.fileViewerLoading}
@@ -13322,8 +13767,8 @@ export function App() {
               onReveal={(path) => {
                 void handleRevealInFiles(path);
               }}
-              onOpenFile={(next) => {
-                void loadFileViewer(next);
+              onOpenFile={(next, line) => {
+                void loadFileViewer(next, line);
               }}
             />
           )}
@@ -13409,8 +13854,8 @@ export function App() {
           key={permissionRequest.id}
           request={permissionRequest}
           accessMode={permissionAccessMode}
-          onceOnly={localShellRequest}
-          onAcceptAllInChat={localShellRequest ? undefined : () => handlePermissionAcceptAllInChat(permissionRequest)}
+          onceOnly={localShellRequest || permissionRoot === null}
+          onAcceptAllInChat={localShellRequest || permissionRoot === null ? undefined : () => handlePermissionAcceptAllInChat(permissionRequest)}
           onDecide={(decision) => handlePermissionDecision(permissionRequest, decision)}
         />
       )}
@@ -13494,6 +13939,14 @@ export function App() {
 
       {state.quickOpenOpen && state.phase === 'ready' && !state.setupReconfigure && (
         <QuickOpen
+          recentFiles={recentFiles}
+          matchesReopen={(event) => resolveKeymapAction(event,
+            effectiveKeymap(state.preferences.keymapOverrides, IS_MAC_PLATFORM),
+            IS_MAC_PLATFORM) === 'reopenClosedTab'}
+          reopenPath={openFiles.closed[0]}
+          onReopen={() => {
+            if (openFiles.closed[0]) handleQuickOpenChoose({ path: openFiles.closed[0] });
+          }}
           watchTick={state.quickOpenWatchTick}
           onDismiss={() => closeQuickOpen(true)}
           onChoose={handleQuickOpenChoose}
@@ -13523,6 +13976,24 @@ export function App() {
           onManage={() => closeMcpPicker(true)}
         />
       )}
+      {state.fast?.status === 'confirming' && (
+        <FastModeDialog
+          target={state.fast.target}
+          onCancel={() => finishFastChoice(state.fast, false)}
+          onConfirm={() => finishFastChoice(state.fast, true)}
+        />
+      )}
+      {state.artifactLibrary && (
+        <ArtifactLibrary
+          {...state.artifactLibrary}
+          enabled={state.settingsOverview?.local_artifacts}
+          onClose={closeArtifacts}
+          onPreferences={() => {
+            closeArtifacts();
+            openSettingsView('preferences', { tab: 'preferences', group: 'Preferences', label: 'Local artifacts' });
+          }}
+        />
+      )}
       {messageNavOpen && (
         <MessageNav
           key={state.messageNavSession}
@@ -13534,6 +14005,9 @@ export function App() {
       {state.paletteOpen && state.phase === 'ready' && !state.setupReconfigure && (
         <CommandPalette
           key={state.paletteMode + ':' + board.workspacePath}
+          recentFiles={recentFiles}
+          settingsBlocked={settingsActionLocked(state) ? 'Another action is in progress' : undefined}
+          onOpenSetting={revealPaletteSetting}
           mode={state.paletteMode}
           watchTick={state.paletteWatchTick}
           commands={paletteCommandList}

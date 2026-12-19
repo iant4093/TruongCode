@@ -2,7 +2,7 @@
 #
 # `kind` selects the wire adapter:
 #   * "anthropic"      → Anthropic Messages API (T1.A1)
-#   * "openai_compat"  → OpenAI-compatible Chat Completions API (T1.A2)
+#   * "openai_compat"  → Responses for an explicit /responses URL, Chat Completions otherwise
 #
 # `api_key_env` names the environment variable checked first at runtime; the
 # fallback is ~/.local/share/opencode-rs/auth.toml (0600) or the OS keychain.
@@ -189,7 +189,8 @@ output_cost_per_mtok = 0
 [[providers]]
 id = "openai"
 kind = "openai_compat"
-base_url = "https://api.openai.com/v1"
+# Native GPT models require Responses for tool calls with reasoning enabled.
+base_url = "https://api.openai.com/v1/responses"
 api_key_env = "OPENAI_API_KEY"
 
 [[models]]
@@ -857,7 +858,7 @@ output_cost_per_mtok = 1.2
 [[providers]]
 id = "togetherai"
 kind = "openai_compat"
-base_url = "https://api.together.xyz/v1"
+base_url = "https://api.together.ai/v1"
 api_key_env = "TOGETHER_API_KEY"
 
 [[models]]

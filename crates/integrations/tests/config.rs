@@ -1780,6 +1780,52 @@ fn invalid_reasoning_effort_is_a_clean_config_error() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn bundled_openai_uses_responses_and_together_uses_current_host_without_rewriting_overlays() {
+    let fixture = Fixture::new();
+    let catalog = catalog_for(&fixture.paths).expect("bundled catalog");
+    for model in [
+        "gpt-6.3-astra",
+        "gpt-6.1-terra",
+        "gpt-6-luna",
+        "gpt-5.6",
+        "gpt-4.1",
+    ] {
+        let resolved = resolve_model(&catalog, model).expect("native OpenAI model");
+        assert_eq!(resolved.provider.id, "openai");
+        assert_eq!(
+            resolved.provider.base_url,
+            "https://api.openai.com/v1/responses"
+        );
+    }
+    assert_eq!(
+        catalog.provider("togetherai").expect("Together").base_url,
+        "https://api.together.ai/v1"
+    );
+    for url in [
+        "https://api.openai.com/v1",
+        "https://api.openai.com/v1/chat/completions",
+        "http://127.0.0.1:9/compat/v1/",
+    ] {
+        write_file(
+            &fixture.paths.user_model_catalog(),
+            &format!(
+                r#"
+[[providers]]
+id = "openai"
+kind = "openai_compat"
+base_url = "{url}"
+api_key_env = "OVERLAY_KEY"
+"#
+            ),
+        );
+        let catalog = catalog_for(&fixture.paths).expect("overlaid catalog");
+        let resolved = resolve_model(&catalog, "gpt-6-luna").expect("overlaid OpenAI model");
+        assert_eq!(resolved.provider.base_url, url);
+        assert_eq!(resolved.provider.api_key_env, "OVERLAY_KEY");
+    }
+}
+
+#[test]
 fn user_model_catalog_overlay_merges_custom_providers_and_overrides_and_resolves_through_load() {
     let fixture = Fixture::new();
     let paths = fixture.paths.clone();

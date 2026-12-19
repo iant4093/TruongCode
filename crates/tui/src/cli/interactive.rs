@@ -117,11 +117,16 @@ async fn launch_with_layout(args: InteractiveArgs, mini: Option<usize>) -> Resul
     options.mini_replay = mini;
     let runtime_options = options.runtime_options().with_repository(repository);
     tui::terminal::install_panic_hook();
+    let mut variant_defaults = None;
     let runtime = if let Some(model) = &args.model {
         let loaded = ConfigLoader::new(paths).load()?;
         let (id, variant) = model::resolve(&loaded.catalog, model)?;
         let mut runtime = Runtime::build_loaded(runtime_options.with_model(id), loaded).await?;
         if let Some(variant) = variant {
+            variant_defaults = Some((
+                runtime.reasoning_effort,
+                runtime.loaded.config.reasoning_effort,
+            ));
             variant.apply(&mut runtime);
         }
         runtime
@@ -156,6 +161,9 @@ async fn launch_with_layout(args: InteractiveArgs, mini: Option<usize>) -> Resul
         }
     };
     let mut host = tui::app::Host::open(runtime, options, session, agent)?;
+    if let Some((effort, config)) = variant_defaults {
+        host.remember_launch_variant(effort, config);
+    }
     if let Some(text) = args.prompt {
         host.submit_initial(&text).await;
     }

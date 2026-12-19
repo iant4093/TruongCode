@@ -94,9 +94,11 @@ impl Tool for McpTool {
         // individual tools (for example `"server_*" = "allow"` or `"server_echo" = "deny"`).
         ctx.check_permission(PermissionAction::Mcp, self.name.clone())
             .await?;
-        let call = self
-            .client
-            .call_tool(&self.original_name, Value::Object(arguments));
+        let call = self.client.call_tool(
+            &self.original_name,
+            Value::Object(arguments),
+            &self.parameters,
+        );
         // Per-call timeout (T57): a server that stops answering never parks the turn forever.
         let bounded = tokio::time::timeout(self.request_timeout, call);
         let outcome = tokio::select! {

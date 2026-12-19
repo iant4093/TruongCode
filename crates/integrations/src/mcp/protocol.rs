@@ -399,52 +399,65 @@ fn summarize_resource(resource: &Value) -> String {
 /// multi-line `data:` fields (joined with `\n`). Runs of consecutive events are handled in order.
 pub(crate) struct SseDecoder {
     buffer: Vec<u8>,
-    data_lines: Vec<String>,
+    start: usize,
+    scanned: usize,
+    data: Option<String>,
 }
 
 impl SseDecoder {
     pub(crate) fn new() -> Self {
         Self {
             buffer: Vec::new(),
-            data_lines: Vec::new(),
+            start: 0,
+            scanned: 0,
+            data: None,
         }
     }
 
+    pub(crate) fn can_buffer(&self, extra: usize, limit: usize) -> bool {
+        let partial = self.buffer.len() - self.start + self.data.as_ref().map_or(0, String::len);
+        partial <= limit && extra <= limit - partial
+    }
+
     pub(crate) fn push(&mut self, chunk: &[u8]) {
+        // Compact once per incoming chunk. Never shift the unread tail on
+        // every data line or repeatedly scan an incomplete line.
+        self.buffer.drain(..self.start);
+        self.scanned -= self.start;
+        self.start = 0;
         self.buffer.extend_from_slice(chunk);
     }
 
     /// Return the next complete event's `data` payload, if one is buffered.
     pub(crate) fn next_event(&mut self) -> Option<String> {
         loop {
-            let newline = self.buffer.iter().position(|byte| *byte == b'\n')?;
-            let mut line: Vec<u8> = self.buffer.drain(..=newline).collect();
-            if line.last() == Some(&b'\n') {
-                line.pop();
-            }
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            let Ok(text) = String::from_utf8(line) else {
-                // Non-UTF-8 bytes cannot be a JSON payload; drop the line and keep parsing.
+            let Some(next) = self.buffer[self.scanned..].iter().position(|b| *b == b'\n') else {
+                self.scanned = self.buffer.len();
+                return None;
+            };
+            let end = self.scanned + next;
+            let bytes = &self.buffer[self.start..end];
+            self.start = end + 1;
+            self.scanned = self.start;
+            let Ok(line) = std::str::from_utf8(bytes) else {
                 continue;
             };
+            let text = line.strip_suffix('\r').unwrap_or(line);
             if text.is_empty() {
-                if self.data_lines.is_empty() {
-                    continue;
+                if let Some(payload) = self.data.take() {
+                    return Some(payload);
                 }
-                let payload = self.data_lines.join("\n");
-                self.data_lines.clear();
-                return Some(payload);
-            }
-            if text.starts_with(':') {
                 continue;
             }
             if let Some(rest) = text.strip_prefix("data:") {
-                let rest = rest.strip_prefix(' ').unwrap_or(rest);
-                self.data_lines.push(rest.to_owned());
+                let value = rest.strip_prefix(' ').unwrap_or(rest);
+                if let Some(data) = &mut self.data {
+                    data.push('\n');
+                    data.push_str(value);
+                } else {
+                    self.data = Some(value.to_owned());
+                }
             }
-            // `event:`, `id:`, `retry:` and unknown fields are ignored.
         }
     }
 }
@@ -452,6 +465,18 @@ impl SseDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notification_limit_counts_unfinished_lines_and_multiline_data_across_chunks() {
+        let mut stream = SseDecoder::new();
+        stream.push(b"data: 1234\ndata: 56");
+        assert_eq!(stream.next_event(), None);
+        assert!(stream.can_buffer(1, 13));
+        assert!(!stream.can_buffer(2, 13));
+        stream.push(b"\n\n");
+        assert_eq!(stream.next_event().as_deref(), Some("1234\n56"));
+        assert!(stream.can_buffer(13, 13));
+    }
     use serde_json::json;
 
     #[test]

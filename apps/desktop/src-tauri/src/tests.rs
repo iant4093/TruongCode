@@ -1370,6 +1370,10 @@ async fn send_prompt_streams_agent_events_and_completes_a_turn() {
         .await
         .expect("prompt accepted");
     let session_id = accepted.session_id;
+    assert_eq!(
+        accepted.created_workspace.as_ref(),
+        Some(&initial.workspace_path)
+    );
 
     let created = wait_for_event(
         &sink,
@@ -2838,10 +2842,12 @@ async fn load_session_restores_messages_and_open_workspace_switches_projects() {
     let (runtime, sink) = start_runtime(&fixture).await;
 
     let first = runtime.new_session().await.expect("first session");
-    runtime
+    let accepted = runtime
         .send_prompt("first prompt")
         .await
         .expect("first prompt accepted");
+    assert_eq!(accepted.session_id, first.session.id);
+    assert_eq!(accepted.created_workspace, None);
     wait_for_turn_finished(&sink, first.session.id, EVENT_TIMEOUT).await;
     wait_until_idle(&runtime, EVENT_TIMEOUT).await;
 
@@ -6997,6 +7003,7 @@ fn mcp_http_input(
 ) -> McpServerInput {
     McpServerInput {
         name: name.to_owned(),
+        protocol: None,
         original_name: original_name.map(str::to_owned),
         transport: "http".to_owned(),
         command: String::new(),
@@ -12126,7 +12133,8 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
     let overview = invoke_ipc(&webview, "get_settings_overview", json!({}))
         .expect("get_settings_overview IPC ok");
     let object = overview.as_object().expect("overview object");
-    assert_eq!(object.len(), 19, "exact overview keys: {object:?}");
+    assert_eq!(object.len(), 20, "exact overview keys: {object:?}");
+    assert_eq!(overview["local_artifacts"], false);
     assert_eq!(overview["format_on_edit"], false);
     assert_eq!(overview["formatter_count"], 0);
     assert_eq!(overview["websearch_provider"], "auto");
@@ -15462,6 +15470,7 @@ async fn mcp_management_ipc_commands_are_registered_with_the_documented_wire_sha
             "input": {
                 "name": "ipc",
                 "transport": "stdio",
+                "protocol": "auto",
                 "command": "ipc-mcp",
                 "args": ["--stdio"],
                 "env": [{"key": "IPC_SECRET", "value": "ipc-secret-value"}],
@@ -15479,6 +15488,7 @@ async fn mcp_management_ipc_commands_are_registered_with_the_documented_wire_sha
         .expect("ipc row");
     assert_eq!(ipc["transport"], "stdio");
     assert_eq!(ipc["summary"], "ipc-mcp --stdio");
+    assert_eq!(ipc["protocol"], "auto");
     assert_eq!(ipc["command"], "ipc-mcp");
     assert_eq!(ipc["args"], json!(["--stdio"]));
     assert_eq!(ipc["env_keys"], json!(["IPC_SECRET"]));
@@ -15549,6 +15559,7 @@ async fn mcp_management_ipc_commands_are_registered_with_the_documented_wire_sha
         .find(|row| row["name"] == "ipc")
         .expect("ipc row");
     assert_eq!(ipc["summary"], "ipc-mcp --stdio --v2");
+    assert_eq!(ipc["protocol"], "auto", "older clients keep the protocol");
     assert_eq!(ipc["env_keys"], json!(["IPC_SECRET"]));
     let raw = read_global_config(&fixture.paths.global_config).expect("config after edit");
     assert_eq!(
@@ -15577,6 +15588,7 @@ async fn mcp_management_ipc_commands_are_registered_with_the_documented_wire_sha
         .find(|row| row["name"] == "ipc")
         .expect("ipc row");
     assert_eq!(ipc["enabled"], false);
+    assert_eq!(ipc["protocol"], "auto");
     assert_eq!(ipc["env_keys"], json!(["IPC_SECRET"]));
     let raw = read_global_config(&fixture.paths.global_config).expect("config after disable");
     let entry = mcp_servers_table(&raw)
@@ -17699,6 +17711,7 @@ enabled = false
       "remote": {
         "type": "remote",
         "url": "http://127.0.0.1:9/mcp?token=ipc-url-secret",
+        "protocol": "2026-07-28",
         "headers": { "Authorization": "Bearer ipc-header-secret" },
         "oauth": { "client_id": "ipc-oauth-client", "client_secret": "ipc-oauth-secret" },
         "disabled": true,
@@ -17773,6 +17786,7 @@ enabled = false
         .find(|row| row["name"] == "remote")
         .expect("remote row");
     assert_eq!(remote["kind"], "remote");
+    assert_eq!(remote["protocol"], "2026-07-28");
     assert_eq!(
         remote["summary"], "http://127.0.0.1:9/mcp",
         "query token stripped"
@@ -17937,6 +17951,7 @@ enabled = false
         "the edit form still receives the exact URL"
     );
     assert_eq!(remote_row["header_keys"], json!(["Authorization"]));
+    assert_eq!(remote_row["protocol"], "2026-07-28");
     // T67: non-secret OAuth fields appear in the overview; the client secret
     // and tokens never do.
     assert_eq!(remote_row["oauth"]["client_id"], "ipc-oauth-client");
@@ -18013,6 +18028,7 @@ enabled = false
         .get("remote")
         .and_then(toml::Value::as_table)
         .expect("remote entry");
+    assert_eq!(remote_entry["protocol"].as_str(), Some("2026-07-28"));
     assert_eq!(
         remote_entry.get("url").and_then(toml::Value::as_str),
         Some("http://127.0.0.1:9/mcp?token=ipc-url-secret"),
@@ -30042,6 +30058,50 @@ async fn hidden_session_auto_resume_runs_without_switching_display_and_finishes_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn finished_event_allows_immediate_followup_even_when_host_cleanup_is_delayed() {
+    let (first, release) = ScriptedTurn::gated(text_turn("first answer"));
+    let provider =
+        MockProvider::start(vec![first, ScriptedTurn::new(text_turn("second answer"))]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, sink) = start_runtime(&fixture).await;
+    let session_id = runtime.send_prompt("first").await.unwrap().session_id;
+    wait_for_turn_requests(&provider, 1, EVENT_TIMEOUT).await;
+    {
+        let _busy = runtime.hold_completion_dispatch().await;
+        release.send(()).unwrap();
+        wait_for_event(
+            &sink,
+            |event| matches!(event, AgentEvent::StepFinished { session_id: id, .. } if *id == session_id),
+            EVENT_TIMEOUT,
+        ).await.expect("step remains visible while host state is held");
+        assert!(!sink.events().iter().any(|event|
+            matches!(event, AgentEvent::TurnFinished { session_id: id, .. } if *id == session_id)
+        ));
+    }
+    wait_for_turn_finished(&sink, session_id, EVENT_TIMEOUT).await;
+    let mark = sink.events().len();
+    let accepted = runtime
+        .send_prompt("second")
+        .await
+        .expect("immediate follow-up");
+    assert_eq!(accepted.session_id, session_id);
+    wait_for_event_after(
+        &sink,
+        mark,
+        |event| matches!(event, AgentEvent::TurnFinished { session_id: id, reason: TurnStopReason::Completed, .. } if *id == session_id),
+        EVENT_TIMEOUT,
+    ).await.expect("follow-up completed");
+    assert!(runtime
+        .bootstrap()
+        .await
+        .unwrap()
+        .running_session_ids
+        .is_empty());
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn multiple_shells_finishing_together_auto_resume_once_with_all_notices_oldest_first() {
     #[cfg(windows)]
     let (first, second) = (
@@ -35207,4 +35267,248 @@ async fn format_on_edit_ipc_preserves_custom_commands_and_never_exposes_their_en
     assert_eq!(provider.request_count(), 0);
     runtime.shutdown().await;
     provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_session_shells_ipc_only_transfers_the_displayed_live_launch_once() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(bash_tool_turn(&delayed_shell(30_000, None))),
+        ScriptedTurn::new(text_turn("carrying on")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    allow_shell_permissions(&fixture);
+    let (runtime, sink) = start_runtime(&fixture).await;
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .expect("app");
+    app.manage(Arc::clone(&runtime));
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("webview");
+
+    let other = runtime.new_session().await.unwrap().session.id;
+    let session = runtime.new_session().await.unwrap().session.id;
+    let workspace = runtime.bootstrap().await.unwrap().workspace_path;
+    runtime.send_prompt("run a long command").await.unwrap();
+    wait_for_event(
+        &sink,
+        |event| {
+            matches!(event,
+        AgentEvent::ToolCallProgress { session_id, delta, .. }
+        if *session_id == session && delta == "Running in foreground")
+        },
+        EVENT_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    let (message, call) = sink
+        .events()
+        .into_iter()
+        .find_map(|event| match event {
+            AgentEvent::ToolCallStarted {
+                session_id,
+                message_id,
+                call_id,
+                name,
+                ..
+            } if session_id == session && name == "bash" => Some((message_id, call_id)),
+            _ => None,
+        })
+        .unwrap();
+    let args =
+        json!({"sessionId": session, "workspace":workspace, "messageId":message, "callIds":[call]});
+    let handoff = |args| invoke_ipc(&webview, "background_session_shells", args);
+    for (name, value) in [
+        ("workspace", json!("/different")),
+        ("sessionId", json!(other)),
+        ("callIds", json!([])),
+    ] {
+        let mut wrong = args.clone();
+        wrong[name] = value;
+        assert!(handoff(wrong).is_err());
+    }
+    for (name, value) in [
+        ("messageId", json!(Uuid::new_v4())),
+        ("callIds", json!(["other"])),
+    ] {
+        let mut wrong = args.clone();
+        wrong[name] = value;
+        assert_eq!(handoff(wrong).unwrap(), 0);
+    }
+    // Switching away must refuse a stale command even if the exact process
+    // still runs. Reopening the chat uses the original turn's launch owner.
+    let hidden = runtime.load_session(&other.to_string()).await.unwrap();
+    assert!(hidden.foreground_shells.is_empty());
+    assert!(handoff(args.clone()).is_err());
+    let reopened = runtime.load_session(&session.to_string()).await.unwrap();
+    assert_eq!(reopened.foreground_shells, [(message, call.clone())]);
+    assert_eq!(
+        runtime.bootstrap().await.unwrap().foreground_shells,
+        reopened.foreground_shells
+    );
+    assert_eq!(handoff(args.clone()).unwrap(), 1);
+    assert_eq!(handoff(args).unwrap(), 0);
+    assert!(runtime
+        .bootstrap()
+        .await
+        .unwrap()
+        .foreground_shells
+        .is_empty());
+    let finished = wait_for_turn_finished(&sink, session, EVENT_TIMEOUT).await;
+    assert!(matches!(
+        finished,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Completed,
+            steps: 2,
+            ..
+        }
+    ));
+    let jobs = opencode_core::background_shells::global().list(session);
+    assert_eq!(jobs.len(), 1);
+    assert!(jobs[0].completion().is_none());
+    assert!(sink.events().iter().any(|event| matches!(
+        event, AgentEvent::ToolCallCompleted { call_id, output, is_error: false, .. }
+            if *call_id == call && output.contains(jobs[0].id())
+    )));
+    runtime.shutdown().await;
+    assert!(jobs[0].completion().is_some());
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn artifact_ipc_toggle_uses_active_session_rejects_stale_reads_and_preserves_history() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(tool_use_turn(
+            "create-local",
+            "artifact",
+            &json!({
+                "action":"create", "title":"Demo", "files":{"index.html":"<b>draft</b>"}
+            }),
+        )),
+        ScriptedTurn::new(text_turn("done")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    std::fs::create_dir_all(fixture.paths.global_config.parent().unwrap()).unwrap();
+    std::fs::write(
+        &fixture.paths.global_config,
+        "[permissions]\nread='allow'\nedit='allow'\n",
+    )
+    .unwrap();
+    let (runtime, sink) = start_runtime(&fixture).await;
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    app.manage(Arc::clone(&runtime));
+    let view = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let toggle = |enabled: bool| {
+        invoke_ipc(&view, "set_local_artifacts", json!({"enabled":enabled})).unwrap()
+    };
+    assert_eq!(toggle(true)["local_artifacts"], true);
+    let session = runtime.new_session().await.unwrap().session.id;
+    let workspace = runtime.bootstrap().await.unwrap().workspace_path;
+    let target = json!({"sessionId":session,"workspace":workspace});
+    assert_eq!(
+        invoke_ipc(&view, "list_artifacts", target.clone()).unwrap(),
+        json!([])
+    );
+    runtime.send_prompt("make one deliverable").await.unwrap();
+    wait_for_turn_finished(&sink, session, EVENT_TIMEOUT).await;
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    let items = invoke_ipc(&view, "list_artifacts", target.clone()).unwrap();
+    assert_eq!(items[0]["title"], "Demo");
+    assert_eq!(items[0]["version"], 1);
+    let read = json!({"sessionId":session,"workspace":workspace,"id":items[0]["id"],"version":1});
+    let content = invoke_ipc(&view, "read_artifact", read.clone()).unwrap();
+    assert_eq!(content["files"]["index.html"], "<b>draft</b>");
+    assert!(!fixture.workspace.join("index.html").exists());
+    let mut invalid = read.clone();
+    invalid["workspace"] = json!("different");
+    assert!(invoke_ipc(&view, "read_artifact", invalid).is_err());
+    assert_eq!(toggle(false)["local_artifacts"], false);
+    assert_eq!(
+        invoke_ipc(&view, "read_artifact", read.clone()).unwrap(),
+        content
+    );
+    runtime.new_session().await.unwrap();
+    assert!(invoke_ipc(&view, "list_artifacts", target).is_err());
+    assert!(invoke_ipc(&view, "read_artifact", read).is_err());
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fast_opt_in_is_bound_to_the_displayed_native_model_and_never_part_of_overrides() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let project = fixture.workspace.join("opencode.toml");
+    for path in [fixture.paths.model_catalog.as_ref().unwrap(), &project] {
+        let contents = std::fs::read_to_string(path).unwrap();
+        std::fs::write(path, contents.replace(TEST_MODEL, "claude-opus-5-5")).unwrap();
+    }
+    let (runtime, _) = start_runtime(&fixture).await;
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    app.manage(Arc::clone(&runtime));
+    let view = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let workspace = runtime.bootstrap().await.unwrap();
+    assert!(workspace.models.iter().all(|m| !m.supports_fast));
+    let selected = runtime.new_session().await.unwrap();
+    let fast = json!({
+        "workspace":workspace.workspace_path,"sessionId":selected.session.id,
+        "agent":selected.agent,"mode":selected.mode,"provider":"anthropic","modelId":"claude-opus-5-5"
+    });
+    for (field, value) in [
+        ("workspace", json!("/elsewhere")),
+        ("sessionId", json!(Uuid::new_v4())),
+        ("agent", json!("other")),
+        ("provider", json!("custom")),
+        ("mode", json!("plan")),
+        ("modelId", json!("claude-fable-5-2")),
+        ("modelId", json!("claude-opus-5-5")),
+    ] {
+        let mut target = fast.clone();
+        target[field] = value;
+        let error = invoke_ipc(
+            &view,
+            "send_prompt",
+            json!({"prompt":"do not send","fast":target}),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("Fast mode"), "{error:?}");
+    }
+    let error = invoke_ipc(
+        &view,
+        "send_prompt",
+        json!({"prompt":"no commands","fast":fast, "overrides":{"model":"claude-opus-5-5"}}),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("custom command"));
+    assert!(runtime.bootstrap().await.unwrap().messages.is_empty());
+    assert_eq!(provider.request_count(), 0);
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_fast_capability_is_listed_for_supported_model_only_offline() {
+    let fixture = WorkspaceFixture::new("https://api.anthropic.com");
+    let models = fixture.paths.model_catalog.as_ref().unwrap();
+    let contents = std::fs::read_to_string(models).unwrap();
+    std::fs::write(models, contents.replace(CHEAP_MODEL, "claude-opus-5-5")).unwrap();
+    let config = fixture.workspace.join("opencode.toml");
+    let contents = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(config, contents.replace(CHEAP_MODEL, "claude-opus-5-5")).unwrap();
+    let (runtime, _) = start_runtime(&fixture).await;
+    let workspace = runtime.bootstrap().await.unwrap();
+    let models = serde_json::to_value(workspace.models).unwrap();
+    assert!(models[0].get("supports_fast").is_none());
+    assert_eq!(models[1]["supports_fast"], true);
+    runtime.shutdown().await;
 }

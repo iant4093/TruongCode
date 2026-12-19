@@ -70,10 +70,12 @@ pub mod sessions;
 pub mod state;
 pub mod terminal;
 pub mod theme;
+pub mod workspace;
 
 pub(crate) mod app;
 mod attachments;
 mod clipboard;
+mod display;
 mod editor;
 mod followups;
 mod fork;

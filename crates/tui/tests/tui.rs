@@ -4102,3 +4102,320 @@ fn terminal_transcript_visibility_is_reversible_and_applies_to_search() {
         "display controls in help",
     );
 }
+
+mod transcript_display {
+    use super::*;
+    use opencode_tui::tui::state::ToolCard;
+
+    fn key(state: &mut AppState, code: KeyCode) {
+        assert!(state.handle_key(press(code), Instant::now()).is_empty());
+    }
+
+    fn adjust(state: &mut AppState, row: usize, direction: KeyCode) {
+        key(state, KeyCode::F(3));
+        for _ in 0..row {
+            key(state, KeyCode::Down);
+        }
+        key(state, direction);
+        key(state, KeyCode::Esc);
+        assert!(state.overlay.is_none());
+    }
+
+    fn tool(name: &str, status: ToolStatus) -> TranscriptEntry {
+        let mut card = ToolCard::new(
+            name,
+            name,
+            serde_json::json!({"path":format!("{name}-target")}),
+        );
+        card.status = status;
+        card.is_error = status == ToolStatus::Error;
+        card.output = format!("{name}-result");
+        TranscriptEntry::Tool(Box::new(card))
+    }
+
+    fn text(state: &AppState) -> String {
+        buffer_text(&render_at(state, 100, 42))
+    }
+
+    #[test]
+    fn menu_and_shortcuts_are_local_preserve_draft_and_obey_input_ownership() {
+        let mut state = populated_state();
+        let now = Instant::now();
+        let original = state.transcript.clone();
+        let totals = state.tokens;
+        let history = state.composer.history().to_owned();
+        state.composer.set_text("unsent text");
+        state.composer.move_left();
+        let cursor = state.composer.cursor();
+        key(&mut state, KeyCode::F(3));
+        assert!(state.overlay.is_modal());
+        assert_contains(
+            &text(&state),
+            &[
+                "Transcript display",
+                "Verbosity",
+                "Medium",
+                "Scrollbar",
+                "Group reads",
+                "Compaction summaries",
+                "Tool details",
+                "Markdown",
+                "Diff wrapping",
+            ],
+            "view menu",
+        );
+        state.handle_paste("/view pasted");
+        key(&mut state, KeyCode::Enter);
+        assert!(text(&state).contains("High"));
+        key(&mut state, KeyCode::Char('r'));
+        assert!(text(&state).contains("Medium"));
+        state.handle_mouse(crossterm::event::MouseEventKind::ScrollDown);
+        assert!(matches!(state.overlay, Overlay::Transcript { selected: 1 }));
+        for (width, height) in [(1, 1), (3, 4), (16, 8), (30, 12), (56, 18)] {
+            let _ = render_at(&state, width, height);
+        }
+        key(&mut state, KeyCode::F(3));
+        assert!(state.overlay.is_none());
+        assert_eq!(state.composer.text(), "unsent text");
+        assert_eq!(state.composer.cursor(), cursor);
+        assert_eq!(state.composer.history(), history);
+        assert_eq!(state.transcript, original);
+        assert_eq!(state.tokens, totals);
+        state.composer.clear();
+        type_text(&mut state, "/view", now);
+        let popup = state.overlay.clone();
+        key(&mut state, KeyCode::F(3));
+        assert_eq!(state.overlay, popup);
+        key(&mut state, KeyCode::Enter);
+        assert!(matches!(state.overlay, Overlay::Transcript { .. }));
+        key(&mut state, KeyCode::Esc);
+        assert!(state.composer.is_empty());
+        for invalid in ["/view raw", "/child unrelated"] {
+            state.composer.set_text(invalid);
+            key(&mut state, KeyCode::Enter);
+            assert_eq!(state.composer.text(), invalid);
+        }
+        state.composer.clear();
+        state.present_secret_request(pending_secret("TEST_KEY", None, EnvSecretScope::Project));
+        key(&mut state, KeyCode::F(3));
+        assert!(state.overlay.is_none());
+        assert!(state.pending_secret.is_some());
+        state.clear_secret_requests();
+        state.open_help();
+        let help = buffer_text(&render_at(&state, 160, 90));
+        assert_contains(
+            &help,
+            &["F3 or /view", "Alt+PgUp", "First worker", "sibling worker"],
+            "view keys",
+        );
+    }
+
+    #[test]
+    fn grouped_cards_preserve_ordinals_selection_and_safety_boundaries() {
+        let mut state = dashboard_state();
+        state.transcript = vec![
+            tool("read", ToolStatus::Completed),
+            tool("grep", ToolStatus::Completed),
+            tool("list", ToolStatus::Completed),
+            tool("bash", ToolStatus::Completed),
+            TranscriptEntry::Reasoning {
+                message_id: Uuid::new_v4(),
+                text: "silent-thought-marker".into(),
+            },
+            tool("write", ToolStatus::Completed),
+            tool("question", ToolStatus::Completed),
+            tool("request_secret", ToolStatus::Completed),
+            tool("read", ToolStatus::Error),
+            tool("webfetch", ToolStatus::Running),
+        ];
+        let original = state.transcript.clone();
+        let (lines, ranges) = render::transcript_lines(&state, 100, &Theme::default());
+        assert_eq!(ranges.len(), state.tool_count());
+        assert_eq!(ranges[0], ranges[1]);
+        assert_eq!(ranges[1], ranges[2]);
+        assert_ne!(ranges[2], ranges[3]);
+        assert!(lines[ranges[0].0]
+            .to_string()
+            .contains("2 reads · 1 search"));
+        let grouped = text(&state);
+        assert!(!grouped.contains("grep-target"));
+        assert!(grouped.contains("silent-thought-marker"));
+        state.selected_tool = Some(1);
+        assert!(text(&state).contains("grep-target"));
+        key(&mut state, KeyCode::Enter);
+        assert!(text(&state).contains("grep-result"));
+        key(&mut state, KeyCode::Enter);
+        state.selected_tool = None;
+        adjust(&mut state, 2, KeyCode::Right);
+        assert!(text(&state).contains("grep-target"));
+        adjust(&mut state, 2, KeyCode::Left);
+        adjust(&mut state, 0, KeyCode::Left);
+        let low = text(&state);
+        assert_contains(
+            &low,
+            &[
+                "Activity",
+                "1 command",
+                "1 thought",
+                "1 edit",
+                "2 reads",
+                "1 search",
+                "question-target",
+                "request_secret-target",
+                "failed",
+                "running",
+                "webfetch-target",
+            ],
+            "low verbosity",
+        );
+        assert!(!low.contains("silent-thought-marker"));
+        assert!(!low.contains("bash-target"));
+        state.handle_key(ctrl('f'), Instant::now());
+        state.handle_paste("silent-thought-marker");
+        assert!(text(&state).contains("No matching messages"));
+        key(&mut state, KeyCode::Esc);
+        adjust(&mut state, 0, KeyCode::Left);
+        let high = text(&state);
+        assert_contains(
+            &high,
+            &[
+                "grep-target",
+                "read-target",
+                "bash-target",
+                "silent-thought-marker",
+            ],
+            "high verbosity",
+        );
+        assert_eq!(state.transcript, original);
+    }
+
+    #[test]
+    fn summary_visibility_is_reversible_and_applies_to_find() {
+        let mut state = dashboard_state();
+        let summary = (0..22)
+            .map(|i| format!("summary-line-{i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        state
+            .transcript
+            .push(TranscriptEntry::Compaction { summary });
+        let original = state.transcript.clone();
+        assert!(text(&state).contains("more summary lines"));
+        assert!(!text(&state).contains("summary-line-21"));
+        adjust(&mut state, 3, KeyCode::Right);
+        let folded = text(&state);
+        assert!(folded.contains("summary folded"));
+        assert!(!folded.contains("summary-line"));
+        state.handle_key(ctrl('f'), Instant::now());
+        state.handle_paste("summary-line");
+        assert!(text(&state).contains("No matching messages"));
+        key(&mut state, KeyCode::Esc);
+        adjust(&mut state, 3, KeyCode::Right);
+        assert!(text(&state).contains("summary-line-21"));
+        assert_eq!(state.transcript, original);
+    }
+
+    #[test]
+    fn wrapping_applies_to_tool_and_fenced_diffs_without_altering_the_source() {
+        let mut state = dashboard_state();
+        let diff = "+alpha beta gamma delta epsilon 🦀";
+        let mut card = ToolCard::new("call", "edit", serde_json::Value::Null);
+        card.status = ToolStatus::Completed;
+        card.expanded = true;
+        card.diff = Some(diff.to_owned());
+        state.transcript = vec![
+            TranscriptEntry::Assistant {
+                message_id: Uuid::new_v4(),
+                text: format!("**Title**\n\x60\x60\x60diff\n{diff}\n\x60\x60\x60"),
+            },
+            TranscriptEntry::Tool(Box::new(card)),
+        ];
+        let original = state.transcript.clone();
+        let tint = Theme::default().diff_add_bg;
+        let rows = |state: &AppState| {
+            let (lines, _) = render::transcript_lines(state, 14, &Theme::default());
+            lines
+                .into_iter()
+                .filter(|line| line.spans.iter().any(|span| span.style.bg == Some(tint)))
+                .map(|line| line.to_string())
+                .collect::<Vec<_>>()
+        };
+        let words = rows(&state);
+        assert!(words.len() > 2);
+        assert_eq!(words[0].trim_end(), "+alpha beta");
+        adjust(&mut state, 7, KeyCode::Right);
+        let columns = rows(&state);
+        assert_eq!(columns[0], "+alpha beta ga");
+        adjust(&mut state, 7, KeyCode::Right);
+        let clipped = rows(&state);
+        assert_eq!(clipped.len(), 2);
+        assert!(clipped
+            .iter()
+            .all(|row| row.ends_with('…') && row.starts_with("+alpha")));
+        adjust(&mut state, 6, KeyCode::Right);
+        let source = text(&state);
+        assert!(source.contains("**Title**"));
+        assert!(source.contains(diff));
+        assert_eq!(state.transcript, original);
+    }
+
+    #[test]
+    fn message_jumps_skip_activity_and_track_the_scrollbar_without_sending() {
+        let mut state = dashboard_state();
+        for row in 0..10 {
+            let id = Uuid::new_v4();
+            state.transcript.extend([
+                TranscriptEntry::User {
+                    text: format!("prompt-{row} {}", "long ".repeat(20)),
+                },
+                TranscriptEntry::Assistant {
+                    message_id: id,
+                    text: format!("reply-{row} {}", "long ".repeat(20)),
+                },
+                tool("grep", ToolStatus::Completed),
+                TranscriptEntry::Assistant {
+                    message_id: id,
+                    text: format!("tail-{row}"),
+                },
+                TranscriptEntry::Notice {
+                    kind: NoticeKind::Success,
+                    text: "step done".into(),
+                },
+            ]);
+        }
+        let original = state.transcript.clone();
+        state.composer.set_text("keep me");
+        let thumb = |state: &AppState| {
+            let buffer = render_at(state, 60, 15);
+            (0..15).find(|&y| {
+                buffer
+                    .cell((59, y))
+                    .is_some_and(|cell| cell.symbol() == "┃")
+            })
+        };
+        assert_eq!(thumb(&state), None);
+        adjust(&mut state, 1, KeyCode::Right);
+        let bottom = thumb(&state).unwrap();
+        let jump = |state: &mut AppState, direction| {
+            assert!(state
+                .handle_key(press_mod(direction, KeyModifiers::ALT), Instant::now())
+                .is_empty());
+            buffer_text(&render_at(state, 60, 15))
+        };
+        assert!(jump(&mut state, KeyCode::PageUp).contains("reply-9"));
+        assert!(jump(&mut state, KeyCode::PageUp).contains("prompt-9"));
+        assert!(jump(&mut state, KeyCode::PageUp).contains("reply-8"));
+        assert!(jump(&mut state, KeyCode::PageDown).contains("prompt-9"));
+        assert!(jump(&mut state, KeyCode::PageDown).contains("reply-9"));
+        jump(&mut state, KeyCode::PageDown);
+        assert!(state.follow_latest);
+        state.handle_key(
+            press_mod(KeyCode::Home, KeyModifiers::CONTROL),
+            Instant::now(),
+        );
+        assert!(thumb(&state).unwrap() < bottom);
+        assert!(jump(&mut state, KeyCode::PageDown).contains("reply-0"));
+        assert_eq!(state.composer.text(), "keep me");
+        assert_eq!(state.transcript, original);
+    }
+}

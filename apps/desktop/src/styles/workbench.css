@@ -6715,6 +6715,172 @@ html[data-resolved-scheme='light'] .move-target-glyph {
   text-align: right;
 }
 
+/* Chat artifacts. Source stays selectable and inert at every width. */
+.artifact-trigger span {
+  display: none;
+}
+
+@container workbench-shell (min-width: 900px) {
+  .session-panel-header .topbar-action.artifact-trigger {
+    width: auto;
+    padding: 0 7px;
+    gap: 5px;
+    font-size: 12px;
+  }
+  .artifact-trigger span { display: inline; }
+}
+
+.confirm-dialog.artifact-library {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 0;
+  width: min(940px, calc(100vw - 48px));
+  height: min(650px, calc(100vh - 56px));
+  background: var(--surface-main);
+  box-shadow: 0 14px 56px rgb(0 0 0 / 30%);
+}
+
+.artifact-header,
+.artifact-reader-head,
+.artifact-file-row,
+.artifact-footer,
+.artifact-actions,
+.artifact-loading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.artifact-header {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+}
+
+.artifact-library .artifact-header h3 {
+  margin: 0 auto 0 0;
+  font-size: 14px;
+}
+
+.artifact-body {
+  display: grid;
+  grid-template-columns: clamp(166px, 26%, 230px) minmax(0, 1fr);
+  flex: 1;
+  min-height: 0;
+}
+
+.artifact-list {
+  padding: 8px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-right: 1px solid var(--border);
+  background: var(--surface-sidebar);
+}
+
+.artifact-item {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+  width: 100%;
+  padding: 9px 10px;
+  margin-bottom: 4px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  text-align: left;
+}
+
+.artifact-item:hover,
+.artifact-item[aria-pressed='true'],
+.artifact-actions button[aria-pressed='true'] {
+  background: var(--surface-input);
+  color: var(--text-primary);
+}
+
+.artifact-item[aria-pressed='true'] { border-color: var(--border-strong); }
+.artifact-item .muted { font-size: 11px; }
+
+.artifact-reader {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+}
+
+.artifact-reader-head,
+.artifact-file-row,
+.artifact-footer {
+  padding: 10px 14px;
+  justify-content: space-between;
+}
+
+.artifact-reader-head strong,
+.artifact-item span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.artifact-file-row {
+  padding-top: 0;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.artifact-file-row .settings-select {
+  flex: 1;
+  min-width: 0;
+}
+
+.artifact-file-row span { white-space: nowrap; }
+
+.artifact-source {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  resize: none;
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: solid var(--border);
+  border-width: 1px 0;
+  background: var(--surface-inspector);
+  color: var(--text-primary);
+  padding: 16px;
+  font: 12.5px/1.6 var(--font-mono);
+  tab-size: 2;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.artifact-source[wrap='off'] { white-space: pre; overflow-wrap: normal; }
+.artifact-source[wrap='soft'] { white-space: pre-wrap; overflow-wrap: anywhere; }
+.artifact-source:focus-visible { outline-offset: -2px; }
+.artifact-error { color: var(--danger-text); }
+.artifact-footer { flex-wrap: wrap; font-size: 12px; }
+.artifact-actions { margin-left: auto; }
+
+.artifact-placeholder {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  gap: 12px;
+  text-align: center;
+}
+
+.artifact-placeholder [role='alert'] { color: var(--danger-text); }
+
+@media (max-width: 680px) {
+  .artifact-body { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .artifact-list { display: flex; gap: 6px; overflow: auto; border: 0; }
+  .artifact-item { flex: 0 0 160px; min-width: 0; margin: 0; }
+}
+
 /* Add/edit dialog */
 .confirm-dialog.mcp-dialog {
   width: min(560px, calc(100vw - 32px));
@@ -8023,7 +8189,7 @@ html[data-resolved-scheme='light'] .windows-captions-layer .caption-button:not(.
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  min-height: 42px;
+  min-height: 51px;
   padding: 9px 14px 7px 16px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.045);
 }
@@ -8041,7 +8207,9 @@ html[data-resolved-scheme='light'] .windows-captions-layer .caption-button:not(.
   align-items: center;
   gap: 6px;
   min-width: 0;
-  flex: 1 1 auto;
+  /* Let long titles ellipsize before the controls wrap. An auto basis uses
+     the entire title when flexbox decides which row the actions belong on. */
+  flex: 1 1 158px;
   min-height: 26px;
 }
 
@@ -8781,6 +8949,37 @@ html[data-resolved-scheme='light'] .windows-captions-layer .caption-button:not(.
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+/* Keep the default template unchanged. Opt-in rendering hints apply to
+   interface text and prose, preserving fixed-width code and terminal cells. */
+html[data-text-rendering='legibility'] body {
+  text-rendering: optimizeLegibility;
+  font-kerning: normal;
+}
+
+html[data-text-rendering='precision'] body {
+  text-rendering: geometricPrecision;
+}
+
+html[data-text-rendering='system'] body {
+  -webkit-font-smoothing: auto;
+}
+
+html:is([data-text-rendering='legibility'], [data-text-rendering='precision'])
+  :where(pre, code, kbd, .mono, .xterm, .file-viewer-code, .diff-view) {
+  text-rendering: auto;
+  font-kerning: auto;
+}
+
+.text-rendering-row .settings-pref-control {
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.text-rendering-row select {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .settings-pref-card {
@@ -11239,6 +11438,41 @@ html[data-resolved-scheme='light'] .remote-troubleshoot-warn {
   white-space: nowrap;
 }
 
+.composer-toolbar .composer-speed {
+  gap: 4px;
+  min-height: 29px;
+  padding: 4px 7px;
+  font-size: 12px;
+  border-color: transparent;
+  color: var(--text-secondary);
+  background: transparent;
+}
+
+.composer-toolbar .composer-speed:hover:not(:disabled) {
+  background: var(--surface-input);
+  color: var(--text-primary);
+}
+
+.composer-toolbar .composer-speed[aria-pressed='true'],
+.fast-confirm #fast-cost {
+  background: var(--warn-bg);
+  color: var(--warn-text);
+}
+
+.fast-confirm #fast-cost {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  margin: 14px 0 12px;
+}
+
+.fast-confirm #fast-target {
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
 /* ---- searchable model picker · Light scheme ---- */
 html[data-resolved-scheme='light'] .model-picker-backdrop {
   background: rgba(32, 29, 24, 0.32);
@@ -11504,6 +11738,19 @@ html[data-resolved-scheme='light'] .find-match.is-current {
   white-space: nowrap;
 }
 
+.quick-open-reopen {
+  max-width: 62%;
+  gap: 5px;
+  height: 24px;
+  font-size: 11.5px;
+}
+
+.quick-open-reopen span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .quick-open-list {
   min-height: 120px;
 }
@@ -11610,6 +11857,79 @@ html[data-resolved-scheme='light'] .file-viewer-layer {
   animation: palette-in 130ms ease;
 }
 
+/* Swapping a document remounts its reader and revokes any media URL.
+   Keep the strip visually stationary while that happens. */
+.file-viewer-panel.has-tabs {
+  animation: none;
+}
+
+.file-tabs-bar,
+.file-tabs,
+.file-tab {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+}
+
+.file-tabs-bar {
+  flex: none;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.file-tabs {
+  flex: 1;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  padding: 2px;
+}
+
+.file-tab {
+  flex: 0 0 auto;
+  max-width: min(220px, 68%);
+  padding: 0 4px 0 0;
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+}
+
+.file-tab:hover,
+.file-tab[data-selected] {
+  background: var(--surface-card);
+  color: var(--text-primary);
+}
+
+.file-tab[data-selected] {
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+
+.file-tab-label {
+  min-width: 0;
+  padding: 6px 5px 6px 9px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  border-radius: inherit;
+  font-size: 12px;
+}
+
+.file-tab-label:focus-visible {
+  outline-offset: -2px;
+}
+
+.file-tab-close {
+  flex: none;
+  width: 20px;
+  height: 20px;
+}
+
+.file-tab:not(:hover, :focus-within, [data-selected]) .file-tab-close {
+  opacity: 0;
+}
+
 .file-viewer-head {
   flex: none;
   display: flex;
@@ -11646,6 +11966,10 @@ html[data-resolved-scheme='light'] .file-viewer-layer {
 
 .file-viewer-name {
   margin: 0;
+  max-width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
   color: var(--text-primary);
   font-size: 14.5px;
   font-weight: 600;
@@ -11769,6 +12093,11 @@ button.file-viewer-ln:focus-visible,
 button.file-viewer-ln[aria-pressed="true"] {
   color: var(--text-primary);
   opacity: 1;
+}
+
+.file-viewer-line[data-jump] {
+  background: var(--surface-card);
+  box-shadow: inset 2px 0 var(--info-text);
 }
 
 .file-viewer-line[data-selected] {

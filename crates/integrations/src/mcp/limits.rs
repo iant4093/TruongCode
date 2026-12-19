@@ -51,6 +51,17 @@ pub const MAX_LIST_PAGES: usize = 32;
 /// Maximum characters of an opaque pagination cursor echoed back to a server.
 pub const MAX_CURSOR_CHARS: usize = 1024;
 
+/// Maximum single JSON-RPC message across transports (including media).
+pub(super) const MAX_WIRE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Discovery responses need far less space than tool output and attachments.
+pub(super) fn response_limit(method: &str) -> usize {
+    match method {
+        "server/discover" | "events/list" => 1024 * 1024,
+        _ => MAX_WIRE_BYTES,
+    }
+}
+
 /// Truncate `input` to at most `max_bytes` UTF-8 bytes without splitting a code point.
 ///
 /// Returns the truncated text and whether anything was removed. The caller decides how to

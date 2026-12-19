@@ -11,6 +11,7 @@ import { orderPinnedFirst } from './sessionState';
 import type { SidebarProject } from './sidebarProjects';
 import type { ShortcutHints } from './view';
 import type { ModelPresetChoice, PresetCommand } from './modelPresets';
+import { paletteSettings, type SettingHit } from './settingsSearch';
 
 /** Maximum number of recent-session rows shown in the palette (per query). */
 export const PALETTE_SESSION_LIMIT = 8;
@@ -60,6 +61,8 @@ export type PaletteCommandId =
   | 'compact'
   | 'open-model'
   | 'cycle-variant'
+  | 'fast-mode'
+  | 'cycle-speed'
   | 'go-back'
   | 'go-forward'
   | 'manage-mcp'
@@ -86,10 +89,13 @@ export type PaletteCommandId =
   | 'zoom-in'
   | 'zoom-out'
   | 'zoom-reset'
+  | 'cycle-text-rendering'
+  | 'open-artifacts'
   | 'cycle-agent'
   | 'reverse-cycle-agent'
   | 'attach-file'
   | 'stop-prompt'
+  | 'background-shells'
   | 'manage-secrets'
   | 'toggle-auto-accept';
 
@@ -118,6 +124,9 @@ export interface PaletteCommandInput {
   modelPresets?: readonly ModelPresetChoice[];
   canGoForward?: boolean;
   settingsLocked?: boolean;
+  textRenderingBlocked?: string;
+  artifactsBlocked?: string;
+  fast?: { armed: boolean; blocked?: string };
   archived?: boolean;
   worker?: boolean;
   autoAccept?: boolean;
@@ -128,6 +137,7 @@ export interface PaletteCommandInput {
   canCycleAgent?: boolean;
   canToggleSidebar?: boolean;
   canAttachFile?: boolean;
+  canBackgroundShells?: boolean;
   cancelling?: boolean;
   titleGenerationBlocked?: string;
   shellMode?: boolean;
@@ -155,6 +165,8 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
   const noSession = hasSession ? undefined : 'No active session';
   const busyReason = busy ? 'Unavailable while a turn is running' : undefined;
   const titleBlocked = noSession ?? busyReason ?? input.titleGenerationBlocked;
+  const speedBlocked = input.worker ? 'Open a primary chat' : busyReason ??
+    (input.fast ? input.fast.blocked : 'This model does not offer Fast mode');
   const promptBlocked = input.promptModeBlocked ?? (input.shellMode ? undefined : noSession ?? busyReason);
   const commands: PaletteCommand[] = [
     {
@@ -413,6 +425,24 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
       disabledReason: canCycleVariant ? undefined : 'This model has no reasoning variants',
     },
     {
+      id: 'fast-mode',
+      label: 'Fast mode',
+      description: input.fast?.armed ? 'Turn off Fast and return to standard speed'
+        : 'Review priority processing for one turn at an estimated 2× cost',
+      keywords: ['model.speed.fast', 'toggle fast speed', 'priority'],
+      disabled: !!speedBlocked,
+      disabledReason: speedBlocked,
+    },
+    {
+      id: 'cycle-speed',
+      label: 'Cycle model speed',
+      description: input.fast?.armed ? 'Switch to standard speed'
+        : 'Review Fast for one turn at an estimated 2× cost',
+      keywords: ['model.speed.cycle', 'cycle speed', 'standard'],
+      disabled: !!speedBlocked,
+      disabledReason: speedBlocked,
+    },
+    {
       id: 'focus-composer',
       label: 'Focus composer',
       description: 'Jump to prompt',
@@ -505,12 +535,20 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
   add('zoom-in', 'Zoom in', 'Enlarge the interface', ['view.zoomIn'], hints.zoomIn);
   add('zoom-out', 'Zoom out', 'Shrink the interface', ['view.zoomOut'], hints.zoomOut);
   add('zoom-reset', 'Reset zoom', 'Restore the interface to 100%', ['view.resetZoom', 'actual size'], hints.zoomReset);
+  add('cycle-text-rendering', 'Cycle text rendering', 'Switch to the next supported display option',
+    ['text-rendering.cycle', 'font rendering'], undefined, locked ?? input.textRenderingBlocked);
+  add('open-artifacts', 'Open chat artifacts', 'Browse local files and versions for this chat',
+    ['artifact library', 'revisions', 'outputs'], undefined, input.artifactsBlocked ?? primaryOnly ?? locked);
   add('cycle-agent', 'Next agent', 'Cycle primary agents', ['agent.cycle'], hints.cycleAgent, agentBlocked);
   add('reverse-cycle-agent', 'Previous agent', 'Cycle primary agents in reverse', ['agent.cycle.reverse'], hints.reverseCycleAgent, agentBlocked);
   add('attach-file', 'Attach file…', 'Insert a workspace file into the draft', ['file.attach', 'context'], hints.attachFile,
     locked ?? (input.canAttachFile ? undefined : 'Open the chat composer'));
   add('stop-prompt', 'Stop response', 'Cancel the current turn', ['prompt.stop', 'interrupt'], 'Esc',
     !busy || input.cancelling ? 'No active turn' : locked);
+  if (input.canBackgroundShells && busy && !input.cancelling && !input.worker) {
+    add('background-shells', 'Move commands to background', 'Keep running shell commands while the agent continues',
+      ['session.background', 'detach', 'bash', 'jobs'], 'Ctrl+B', locked);
+  }
   add('manage-secrets', 'Manage secrets', 'Add or edit environment variables', ['secret.set'], undefined, locked);
   add('toggle-auto-accept', input.autoAccept ? 'Turn off default auto-accept' : 'Turn on default auto-accept',
     'Change the fallback for chats without an access choice', ['permissions.autoaccept', 'auto approve'], hints.toggleAutoAccept, locked);
@@ -575,6 +613,7 @@ export function filterPaletteSessions(
 }
 
 export type PaletteEntry =
+  | { kind: 'setting'; setting: SettingHit; disabledReason?: string }
   | { kind: 'project'; project: SidebarProject; disabledReason?: string }
   | { kind: 'command'; command: PaletteCommand }
   | { kind: 'session'; session: HomeSession }
@@ -582,6 +621,7 @@ export type PaletteEntry =
 
 /** Stable React key / aria option id for an entry. */
 export function paletteEntryKey(entry: PaletteEntry): string {
+  if (entry.kind === 'setting') return 'setting:' + entry.setting.tab + ':' + entry.setting.label;
   if (entry.kind === 'project') return `project:${entry.project.path}`;
   if (entry.kind === 'command') return `command:${entry.command.id}`;
   if (entry.kind === 'session') return `session:${entry.session.id}`;
@@ -590,7 +630,7 @@ export function paletteEntryKey(entry: PaletteEntry): string {
 
 /** Session and file rows are always selectable; commands only when enabled. */
 export function isPaletteEntrySelectable(entry: PaletteEntry): boolean {
-  if (entry.kind === 'project') return !entry.disabledReason;
+  if (entry.kind === 'project' || entry.kind === 'setting') return !entry.disabledReason;
   return entry.kind !== 'command' || entry.command.disabled !== true;
 }
 
@@ -607,6 +647,10 @@ export function boundPaletteFiles(
 }
 
 export interface PaletteScope {
+  includeSettings?: boolean;
+  settingsBlocked?: string;
+  /** Active root chat's open files, shown before a search is entered. */
+  recentFiles?: readonly WorkspaceFileMatch[];
   mode?: PaletteMode;
   projects?: readonly SidebarProject[];
   projectBlocked?: string;
@@ -619,7 +663,7 @@ export interface PaletteResults {
   projects: Extract<PaletteEntry, { kind: 'project' }>[];
   commands: PaletteCommand[];
   sessions: HomeSession[];
-  /** T69: workspace-file matches for the current query (empty for an empty query). */
+  /** Workspace matches, or files already open in the current chat. */
   files: WorkspaceFileMatch[];
   /** Flat keyboard order always follows the visible sections. */
   entries: PaletteEntry[];
@@ -653,14 +697,19 @@ export function paletteResults(
   const matchedSessions = mode === 'commands' || mode === 'projects' ? []
     : mode === 'archived' ? filterPaletteSessions(scope.archived ?? [], query, Number.MAX_SAFE_INTEGER)
     : filterPaletteSessions(sessions, query, mode === 'quick' && needle ? Number.MAX_SAFE_INTEGER : PALETTE_SESSION_LIMIT, pinned);
-  const matchedFiles = needle && (mode === 'all' || mode === 'quick') ? boundPaletteFiles(files) : [];
+  const matchedFiles = mode === 'all' || mode === 'quick'
+    ? (needle ? boundPaletteFiles(files) : boundPaletteFiles(scope.recentFiles ?? [], 5))
+    : [];
   const sessionEntries = matchedSessions.map((session) => ({ kind: 'session' as const, session }));
   const fileEntries = matchedFiles.map((file) => ({ kind: 'file' as const, file }));
+  const settingEntries = needle && scope.includeSettings && (mode === 'all' || mode === 'quick')
+    ? paletteSettings(query).map((setting) => ({ kind: 'setting' as const, setting, disabledReason: scope.settingsBlocked }))
+    : [];
   const commandEntries = matchedCommands.map((command) => ({ kind: 'command' as const, command }));
   const order: PaletteGroup[] = mode === 'quick' || mode === 'projects'
-    ? ['project', 'session', 'file', 'command']
-    : ['command', 'file', 'session'];
-  const groups = { command: commandEntries, file: fileEntries, project: projects, session: sessionEntries };
+    ? ['project', 'session', 'setting', 'file', 'command']
+    : ['command', 'setting', 'file', 'session'];
+  const groups = { command: commandEntries, file: fileEntries, project: projects, session: sessionEntries, setting: settingEntries };
   return {
     order,
     commands: matchedCommands,

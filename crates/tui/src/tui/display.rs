@@ -1,0 +1,464 @@
+//! Transcript preferences are local presentation state. The on-disk format
+//! intentionally holds only switches and enums, never session or prompt data.
+
+use super::state::{AppState, Overlay, ToolStatus, TranscriptEntry};
+use serde::{Deserialize, Serialize};
+use std::io::{self, Read};
+use std::path::Path;
+
+const SETTINGS: &str = "tui-view.json";
+const MAX_SETTINGS_BYTES: u64 = 4096;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Verbosity {
+    Low,
+    #[default]
+    Medium,
+    High,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum DiffWrap {
+    #[default]
+    Word,
+    Column,
+    Off,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Summaries {
+    #[default]
+    Auto,
+    Folded,
+    Expanded,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct TranscriptDisplay {
+    verbosity: Verbosity,
+    pub scrollbar: bool,
+    separate_exploration: bool,
+    summaries: Summaries,
+    pub hide_thinking: bool,
+    pub hide_tool_details: bool,
+    pub markdown_source: bool,
+    pub diff_wrap: DiffWrap,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Setting {
+    Verbosity,
+    Scrollbar,
+    Exploration,
+    Summaries,
+    Thinking,
+    Tools,
+    Markdown,
+    Diffs,
+}
+
+impl Setting {
+    pub const ALL: [Self; 8] = [
+        Self::Verbosity,
+        Self::Scrollbar,
+        Self::Exploration,
+        Self::Summaries,
+        Self::Thinking,
+        Self::Tools,
+        Self::Markdown,
+        Self::Diffs,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Verbosity => "Verbosity",
+            Self::Scrollbar => "Scrollbar",
+            Self::Exploration => "Group reads & searches",
+            Self::Summaries => "Compaction summaries",
+            Self::Thinking => "Thinking · F6",
+            Self::Tools => "Tool details · F7",
+            Self::Markdown => "Markdown",
+            Self::Diffs => "Diff wrapping",
+        }
+    }
+
+    pub fn hint(self, view: TranscriptDisplay) -> &'static str {
+        match self {
+            Self::Verbosity => match view.verbosity {
+                Verbosity::Low => "Summarize finished tools and thoughts.",
+                Verbosity::Medium => "Show tools and group related reads.",
+                Verbosity::High => "Show individual calls and full summaries.",
+            },
+            Self::Scrollbar => "Show your position along the right edge.",
+            Self::Exploration => "Group adjacent reads and searches at low or medium detail.",
+            Self::Summaries => "Auto follows verbosity. This does not compact the chat.",
+            Self::Thinking => "Low verbosity summarizes thoughts even when shown.",
+            Self::Tools => "Hide tool arguments, diffs and results together.",
+            Self::Markdown => "Switch replies between rendered Markdown and source.",
+            Self::Diffs => "Wrap at words or columns, or clip lines with an ellipsis.",
+        }
+    }
+}
+
+impl TranscriptDisplay {
+    pub fn load(directory: &Path) -> Self {
+        let path = directory.join(SETTINGS);
+        let read = || {
+            let meta = std::fs::symlink_metadata(&path).ok()?;
+            if !meta.file_type().is_file() || meta.len() > MAX_SETTINGS_BYTES {
+                return None;
+            }
+            let mut bytes = Vec::new();
+            std::fs::File::open(path)
+                .ok()?
+                .take(MAX_SETTINGS_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .ok()?;
+            serde_json::from_slice(&bytes).ok()
+        };
+        read().unwrap_or_default()
+    }
+
+    pub fn save(self, directory: &Path) -> io::Result<()> {
+        let path = directory.join(SETTINGS);
+        if std::fs::symlink_metadata(&path).is_ok_and(|meta| !meta.file_type().is_file()) {
+            return Err(io::Error::other("invalid transcript preferences file"));
+        }
+        let mut file = tempfile::NamedTempFile::new_in(directory)?;
+        serde_json::to_writer(file.as_file_mut(), &self)?;
+        file.persist(path)?;
+        Ok(())
+    }
+
+    pub fn value(self, option: Setting) -> &'static str {
+        match option {
+            Setting::Verbosity => match self.verbosity {
+                Verbosity::Low => "Low",
+                Verbosity::Medium => "Medium",
+                Verbosity::High => "High",
+            },
+            Setting::Scrollbar => {
+                if self.scrollbar {
+                    "On"
+                } else {
+                    "Off"
+                }
+            }
+            Setting::Exploration => {
+                if self.separate_exploration {
+                    "Off"
+                } else {
+                    "On"
+                }
+            }
+            Setting::Summaries => match self.summaries {
+                Summaries::Auto => "Auto",
+                Summaries::Folded => "Folded",
+                Summaries::Expanded => "Expanded",
+            },
+            Setting::Thinking => {
+                if self.hide_thinking {
+                    "Hidden"
+                } else {
+                    "Shown"
+                }
+            }
+            Setting::Tools => {
+                if self.hide_tool_details {
+                    "Hidden"
+                } else {
+                    "Shown"
+                }
+            }
+            Setting::Markdown => {
+                if self.markdown_source {
+                    "Source"
+                } else {
+                    "Rendered"
+                }
+            }
+            Setting::Diffs => match self.diff_wrap {
+                DiffWrap::Word => "Word",
+                DiffWrap::Column => "Column",
+                DiffWrap::Off => "Off",
+            },
+        }
+    }
+
+    fn change(&mut self, setting: Setting, reverse: bool) {
+        fn cycle<T: Copy + Eq>(current: &mut T, values: [T; 3], reverse: bool) {
+            let index = values
+                .iter()
+                .position(|value| value == current)
+                .unwrap_or_default();
+            *current = values[(index + if reverse { 2 } else { 1 }) % 3];
+        }
+        match setting {
+            Setting::Verbosity => cycle(
+                &mut self.verbosity,
+                [Verbosity::Low, Verbosity::Medium, Verbosity::High],
+                reverse,
+            ),
+            Setting::Scrollbar => self.scrollbar = !self.scrollbar,
+            Setting::Exploration => self.separate_exploration = !self.separate_exploration,
+            Setting::Summaries => cycle(
+                &mut self.summaries,
+                [Summaries::Auto, Summaries::Folded, Summaries::Expanded],
+                reverse,
+            ),
+            Setting::Thinking => self.hide_thinking = !self.hide_thinking,
+            Setting::Tools => self.hide_tool_details = !self.hide_tool_details,
+            Setting::Markdown => self.markdown_source = !self.markdown_source,
+            Setting::Diffs => cycle(
+                &mut self.diff_wrap,
+                [DiffWrap::Word, DiffWrap::Column, DiffWrap::Off],
+                reverse,
+            ),
+        }
+    }
+
+    pub fn summary_folded(self) -> bool {
+        self.summaries == Summaries::Folded
+            || (self.summaries == Summaries::Auto && self.verbosity == Verbosity::Low)
+    }
+
+    pub fn preview_summary(self) -> bool {
+        self.summaries == Summaries::Auto && self.verbosity == Verbosity::Medium
+    }
+
+    pub fn thought_visible(self) -> bool {
+        !self.hide_thinking && self.verbosity != Verbosity::Low
+    }
+}
+
+impl AppState {
+    pub(super) fn open_view(&mut self) {
+        self.reset_interrupt();
+        self.overlay = Overlay::Transcript { selected: 0 };
+    }
+
+    pub(super) fn change_view(&mut self, option: Setting, reverse: bool) {
+        if matches!(option, Setting::Verbosity | Setting::Summaries) {
+            self.folded_summaries.clear();
+        }
+        self.view.change(option, reverse);
+        self.reanchor_view();
+    }
+
+    pub(super) fn summary_folded(&self, index: usize) -> bool {
+        self.folded_summaries
+            .get(&index)
+            .copied()
+            .unwrap_or_else(|| self.view.summary_folded())
+    }
+
+    pub(super) fn summary_preview(&self, index: usize) -> bool {
+        self.view.preview_summary() && !self.folded_summaries.contains_key(&index)
+    }
+
+    pub(super) fn toggle_summary(&mut self) {
+        let summary = |entry: &TranscriptEntry| matches!(entry, TranscriptEntry::Compaction { .. });
+        let target = self
+            .navigation_cursor
+            .or(self.viewport_entry)
+            .filter(|index| self.transcript.get(*index).is_some_and(summary))
+            .or_else(|| self.transcript.iter().rposition(summary));
+        if let Some(index) = target {
+            let fold = !self.summary_preview(index) && !self.summary_folded(index);
+            self.folded_summaries.insert(index, fold);
+            self.jump_to_entry(index);
+        } else {
+            self.push_notice(
+                super::state::NoticeKind::Info,
+                "This chat has no compaction summary.",
+            );
+        }
+    }
+
+    pub(super) fn reanchor_view(&mut self) {
+        if !self.follow_latest {
+            self.pending_jump = self.navigation_cursor.or(self.viewport_entry);
+        }
+    }
+
+    /// Group only completed entries. Failures, user questions, running
+    /// tools and individually expanded or selected cards stay inspectable.
+    pub(super) fn activity_group(&self, start: usize, first_tool: usize) -> Option<Activity> {
+        let low = self.view.verbosity == Verbosity::Low;
+        if self.view.verbosity == Verbosity::High || (!low && self.view.separate_exploration) {
+            return None;
+        }
+        let mut counts = [0usize; 6];
+        let mut cards = 0;
+        let mut end = start;
+        for entry in &self.transcript[start..] {
+            let category = match entry {
+                TranscriptEntry::Reasoning { message_id, .. } if low => {
+                    if self.busy
+                        && self.stream_reasoning == Some(*message_id)
+                        && end + 1 == self.transcript.len()
+                    {
+                        break;
+                    }
+                    2
+                }
+                TranscriptEntry::Tool(card)
+                    if card.status == ToolStatus::Completed
+                        && !card.is_error
+                        && !card.expanded
+                        && self.selected_tool != Some(first_tool + cards) =>
+                {
+                    let category = match card.name.as_str() {
+                        "bash" => 0,
+                        "edit" | "write" | "apply_patch" => 1,
+                        "read" | "list" => 3,
+                        "glob" | "grep" | "websearch" | "webfetch" => 4,
+                        "question" | "request_secret" => break,
+                        _ => 5,
+                    };
+                    let exploration = matches!(category, 3 | 4);
+                    if (exploration && self.view.separate_exploration) || (!low && !exploration) {
+                        break;
+                    }
+                    cards += 1;
+                    category
+                }
+                _ => break,
+            };
+            counts[category] += 1;
+            end += 1;
+        }
+        if end == start || (!low && cards < 2) {
+            return None;
+        }
+        let labels = ["command", "edit", "thought", "read", "search", "tool"];
+        let summary = labels
+            .into_iter()
+            .zip(counts)
+            .filter(|(_, count)| *count > 0)
+            .map(|(label, count)| {
+                let suffix = if count == 1 {
+                    ""
+                } else if label == "search" {
+                    "es"
+                } else {
+                    "s"
+                };
+                format!("{count} {label}{suffix}")
+            })
+            .collect::<Vec<_>>()
+            .join(" · ");
+        Some(Activity {
+            end,
+            cards,
+            summary,
+            low,
+        })
+    }
+}
+
+pub(super) struct Activity {
+    pub end: usize,
+    pub cards: usize,
+    pub summary: String,
+    pub low: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::render::draw_interactive;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::{backend::TestBackend, Terminal};
+    use std::time::Instant;
+
+    #[test]
+    fn stream_growth_does_not_move_a_reader_in_wrapped_history() {
+        let mut state = AppState::new(".");
+        state.transcript.push(TranscriptEntry::User {
+            text: "first".into(),
+        });
+        state.transcript.push(TranscriptEntry::Assistant {
+            message_id: uuid::Uuid::new_v4(),
+            text: "wrapped answer ".repeat(140),
+        });
+        state.transcript.push(TranscriptEntry::User {
+            text: "next".into(),
+        });
+        let mut terminal = Terminal::new(TestBackend::new(48, 16)).unwrap();
+        let mut draw = |state: &mut AppState| {
+            terminal
+                .draw(|frame| draw_interactive(frame, state))
+                .unwrap();
+        };
+        draw(&mut state);
+        state.scroll_up(10);
+        draw(&mut state);
+        assert_eq!(state.viewport_entry, Some(1));
+        let first_line = state.viewport_line;
+        assert!(first_line > 0);
+        state.transcript.push(TranscriptEntry::Assistant {
+            message_id: uuid::Uuid::new_v4(),
+            text: "streaming new content ".repeat(110),
+        });
+        draw(&mut state);
+        assert_eq!(state.viewport_entry, Some(1));
+        assert_eq!(state.viewport_line, first_line);
+        state.adjacent_message(true, false);
+        draw(&mut state);
+        assert_eq!(state.viewport_entry, Some(2));
+        assert_eq!(state.viewport_line, 0);
+    }
+
+    #[test]
+    fn summary_shortcut_and_search_disclosure_are_transient_and_survive_scrolling() {
+        let mut state = AppState::new(".");
+        for summary in ["first", "second"] {
+            state.transcript.push(TranscriptEntry::Compaction {
+                summary: summary.into(),
+            });
+        }
+        let initial = state.view;
+        let toggle = |state: &mut AppState| {
+            let now = Instant::now();
+            for (ch, modifier) in [('x', KeyModifiers::CONTROL), ('c', KeyModifiers::NONE)] {
+                assert!(state
+                    .handle_key(KeyEvent::new(KeyCode::Char(ch), modifier), now)
+                    .is_empty());
+            }
+        };
+        state.open_navigation(false, "first");
+        state.accept_overlay_selection();
+        assert!(!state.summary_preview(0) && !state.summary_folded(0));
+        state.scroll_up(1);
+        assert!(!state.summary_preview(0) && !state.summary_folded(0));
+        toggle(&mut state);
+        assert_eq!(state.navigation_cursor, Some(1));
+        assert!(!state.summary_folded(1));
+        toggle(&mut state);
+        assert!(state.summary_folded(1) && !state.summary_folded(0));
+        assert_eq!(state.view, initial);
+        state.change_view(Setting::Verbosity, false);
+        assert!(state.folded_summaries.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preferences_never_load_or_replace_a_symlink() {
+        let directory = tempfile::tempdir().unwrap();
+        let link = directory.path().join(SETTINGS);
+        let target = directory.path().join("target");
+        let original = r#"{"scrollbar":true}"#;
+        std::fs::write(&target, original).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let view = TranscriptDisplay::load(directory.path());
+        assert_eq!(view, TranscriptDisplay::default());
+        assert!(view.save(directory.path()).is_err());
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read_to_string(target).unwrap(), original);
+    }
+}

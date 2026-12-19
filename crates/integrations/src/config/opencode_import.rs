@@ -10,7 +10,7 @@
 //!
 //! * Current — `mcp.servers.<name>` entries (`type: "local" | "remote"`,
 //!   `command: string[]`, `cwd`, `environment`, `disabled`, `url`, `headers`,
-//!   `oauth`, `timeout`, `codemode`, `protocol`, `pool`, `identity`).
+//!   `oauth`, `timeout`, `codemode`, `pool`, `identity`).
 //! * Legacy V1 — server entries directly under `mcp.<name>` (same shape with
 //!   `enabled` instead of `disabled` and a bare-number `timeout`); `mcp.timeout`
 //!   and `mcp.servers` are only treated as entries when they carry a raw
@@ -35,7 +35,7 @@
 //! | remote `oauth: false` / `oauth: true` / `oauth: {…}` | `oauth = false` / `oauth = true` / `[oauth]` (T67: `client_id`, `client_secret`, `scope`, `redirect_uri`, `auth_server_metadata_url`) |
 //! | `disabled: true` / legacy `enabled: false` | `enabled = false` (default `true`) |
 //!
-//! Unsupported OpenCode fields (`timeout`, `codemode`, `protocol`, `pool`,
+//! Unsupported OpenCode fields (`timeout`, `codemode`, `pool`,
 //! `identity`, remote `oauth.callback_port`, and any unknown extra field) do
 //! **not** block the import: they are ignored with a per-server notice so
 //! nothing is dropped silently. Entries that cannot be mapped validly (invalid
@@ -420,6 +420,16 @@ fn parse_server_entry(name: &str, value: &Value) -> Result<ImportedMcpServer, St
     let mut config = McpServerConfig {
         name: name.to_owned(),
         transport,
+        protocol: match entry.get("protocol") {
+            None => None,
+            Some(value) => match serde_json::from_value(value.clone()) {
+                Ok(protocol) => Some(protocol),
+                Err(_) => {
+                    issues.push("Invalid `protocol`. Choose auto, legacy or 2026-07-28.".into());
+                    None
+                }
+            },
+        },
         command: None,
         args: Vec::new(),
         env: BTreeMap::new(),
@@ -496,7 +506,9 @@ fn collect_unsupported_notices(
             "timeout" => notices
                 .push("`timeout` isn't supported; the default startup timeout applies.".to_owned()),
             "codemode" => notices.push("`codemode` isn't supported.".to_owned()),
-            "protocol" => notices.push("`protocol` isn't supported.".to_owned()),
+            "protocol" => {
+                notices.push("The imported `protocol` controls MCP negotiation.".to_owned())
+            }
             "pool" => notices.push("`pool` isn't supported.".to_owned()),
             "identity" => notices.push("`identity` isn't supported.".to_owned()),
             "oauth" => {

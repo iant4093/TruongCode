@@ -25,6 +25,9 @@ pub struct McpAddArgs {
     /// Register without enabling the server.
     #[arg(long)]
     disabled: bool,
+    /// Probe for stateless MCP, require that revision, or use legacy sessions.
+    #[arg(long, value_parser = ["auto", "2026-07-28", "legacy"], default_value = "auto")]
+    protocol: String,
     /// Streamable HTTP endpoint.
     #[arg(long, value_name = "URL")]
     url: Option<String>,
@@ -74,7 +77,7 @@ fn prepare(args: &McpAddArgs) -> Result<McpServerConfig, CliError> {
     if !args.global {
         return Err(error("MCP registration requires --global."));
     }
-    let entry = match (&args.url, args.command.is_empty()) {
+    let mut entry = match (&args.url, args.command.is_empty()) {
         (Some(url), true) if args.env.is_empty() => json!({
             "type":"remote", "url":url, "headers":pairs(&args.header,true)?, "enabled":!args.disabled
         }),
@@ -106,6 +109,7 @@ fn prepare(args: &McpAddArgs) -> Result<McpServerConfig, CliError> {
         }
         _ => return Err(error("Use --url URL with optional --header, or -- COMMAND ARGS with optional --env before --.")),
     };
+    entry["protocol"] = json!(args.protocol);
     let source = json!({"mcp":{"servers":{(args.name.clone()):entry}}}).to_string();
     let server = parse_opencode_mcp_import(&source)
         .ok()

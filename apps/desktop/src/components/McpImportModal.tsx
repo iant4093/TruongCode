@@ -18,6 +18,7 @@ import {
   mcpImportInitialSelection,
   mcpImportKeyCountLabel,
   mcpImportKindLabel,
+  mcpProtocolOption,
   mcpImportOrderedSelection,
   mcpImportReplacementCount,
   mcpImportToggleSelection,
@@ -203,6 +204,11 @@ export function McpImportModal({
                     <span className="mcp-import-row-title">
                       <span className="mcp-import-name mono">{server.name}</span>
                       <Badge>{mcpImportKindLabel(server.kind)}</Badge>
+                      {server.importable && (
+                        <span title={mcpProtocolOption(server.protocol).hint}>
+                          <Badge>Protocol · {mcpProtocolOption(server.protocol).label}</Badge>
+                        </span>
+                      )}
                       <Badge tone={server.enabled ? 'ok' : 'muted'}>
                         {server.enabled ? 'Enabled' : 'Disabled'}
                       </Badge>

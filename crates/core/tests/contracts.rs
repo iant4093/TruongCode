@@ -127,6 +127,9 @@ fn stream_chunks_round_trip_with_type_and_data_tags() {
         StreamChunk::TextDelta("a".to_owned()),
         StreamChunk::ReasoningDelta("r".to_owned()),
         StreamChunk::ReasoningSignature("s".to_owned()),
+        StreamChunk::ReasoningBoundary,
+        StreamChunk::ServiceTier(opencode_core::ServiceTier::Fast),
+        StreamChunk::ServiceTier(opencode_core::ServiceTier::Standard),
         StreamChunk::ToolCallStart {
             call_id: "call-1".to_owned(),
             name: "read".to_owned(),

@@ -2,7 +2,10 @@
 //! history, inspect prompt drafts, or forward search text to a provider.
 use super::{
     sessions::validate_session_title,
-    state::{AppState, CopyTarget, Effect, NoticeKind, Overlay, TranscriptEntry},
+    state::{
+        AppState, CopyTarget, Effect, NoticeKind, Overlay, RelativeSession, TranscriptEntry,
+        UserShell,
+    },
 };
 
 const QUERY_LIMIT: usize = 256;
@@ -28,6 +31,8 @@ impl AppState {
             "resume" | "continue" => "sessions",
             "agents" => "agent",
             "models" => "model",
+            "projects" | "project" => "open",
+            "worktree" => "worktrees",
             "thinking" | "effort" => "variants",
             "usage" => "status",
             "quit" | "q" => "exit",
@@ -53,6 +58,7 @@ impl AppState {
         if body == name && self.overlay.is_completion() {
             return None;
         }
+        let folder = name.eq_ignore_ascii_case("open");
         let name = self.local_alias(name).unwrap_or(name);
         if !self
             .commands
@@ -73,6 +79,11 @@ impl AppState {
                     | "agent"
                     | "help"
                     | "parent"
+                    | "child"
+                    | "view"
+                    | "open"
+                    | "worktrees"
+                    | "reload"
             )
         {
             let index = self
@@ -82,8 +93,46 @@ impl AppState {
             return Some(self.select_slash_command(index));
         }
         match name.to_ascii_lowercase().as_str() {
-            "exit" | "status" | "parent" | "help" => {
+            "fast" => return Some(self.review_fast(true)),
+            "exit" | "status" | "parent" | "help" | "view" | "reload" => {
                 self.push_notice(NoticeKind::Warning, format!("/{name} takes no arguments."));
+            }
+            "open" | "worktrees" => {
+                use super::workspace::WorkspaceList;
+                if args.chars().any(char::is_control) {
+                    self.push_notice(NoticeKind::Warning, "Use one line for a folder or filter.");
+                    return Some(Vec::new());
+                }
+                let list = if folder {
+                    WorkspaceList::Folder(args.trim().into())
+                } else if name.eq_ignore_ascii_case("worktrees") {
+                    WorkspaceList::Worktrees
+                } else {
+                    WorkspaceList::Projects
+                };
+                let query = if folder {
+                    String::new()
+                } else {
+                    args.trim().to_owned()
+                };
+                return Some(self.workspace_command(Some(list), query, true));
+            }
+            "child" => {
+                let relative = match args.trim().to_ascii_lowercase().as_str() {
+                    "first" => RelativeSession::FirstChild,
+                    "next" => RelativeSession::NextSibling,
+                    "prev" | "previous" => RelativeSession::PreviousSibling,
+                    _ => {
+                        self.push_notice(
+                            NoticeKind::Warning,
+                            "Use /child, /child next or /child prev.",
+                        );
+                        return Some(Vec::new());
+                    }
+                };
+                self.composer.clear();
+                self.overlay = Overlay::None;
+                return Some(self.open_relative(relative));
             }
             "copy" => {
                 let target = match args.trim() {
@@ -167,14 +216,31 @@ impl AppState {
         Some(Vec::new())
     }
 
-    pub(super) fn open_parent(&mut self) -> Vec<Effect> {
-        if let Some(id) = self.worker_parent {
-            if !self.busy && !self.cancelling {
-                return vec![Effect::LoadSession(id)];
-            }
+    pub(super) fn relative_available(&self) -> bool {
+        !self.busy
+            && !self.cancelling
+            && self.user_shell == UserShell::Off
+            && self.overlay.is_none()
+            && self.pending_permission.is_none()
+            && self.pending_question.is_none()
+            && self.pending_secret.is_none()
+            && self.composer.is_empty()
+            && !self.has_files()
+            && self.queued().is_none()
+    }
+
+    pub(super) fn open_relative(&mut self, relative: RelativeSession) -> Vec<Effect> {
+        if self.busy || self.cancelling {
             self.push_notice(NoticeKind::Warning, "Wait for the turn to finish first.");
-        } else {
+        } else if !self.relative_available() {
+            self.push_notice(
+                NoticeKind::Warning,
+                "Keep this draft here. Stash it with F9 or finish it before switching chats.",
+            );
+        } else if self.worker_parent.is_none() && relative == RelativeSession::Parent {
             self.push_notice(NoticeKind::Info, "This chat has no parent.");
+        } else if let Some(session) = self.session_id {
+            return vec![Effect::OpenRelative { session, relative }];
         }
         Vec::new()
     }
@@ -192,7 +258,11 @@ impl AppState {
             .enumerate()
             .rev()
             .filter_map(|(index, entry)| {
-                if self.hide_thinking && matches!(entry, TranscriptEntry::Reasoning { .. }) {
+                if (!self.view.thought_visible()
+                    && matches!(entry, TranscriptEntry::Reasoning { .. }))
+                    || (matches!(entry, TranscriptEntry::Compaction { .. })
+                        && self.summary_folded(index))
+                {
                     return None;
                 }
                 if prompts_only && !matches!(entry, TranscriptEntry::User { .. }) {
@@ -287,8 +357,20 @@ impl AppState {
         if index >= self.transcript.len() {
             return;
         }
+        if matches!(self.overlay, Overlay::Navigation { .. })
+            && matches!(self.transcript[index], TranscriptEntry::Compaction { .. })
+            && self.summary_preview(index)
+        {
+            self.folded_summaries.insert(index, false);
+        }
         self.overlay = Overlay::None;
-        self.selected_tool = None;
+        self.selected_tool =
+            matches!(self.transcript[index], TranscriptEntry::Tool(_)).then(|| {
+                self.transcript[..index]
+                    .iter()
+                    .filter(|entry| matches!(entry, TranscriptEntry::Tool(_)))
+                    .count()
+            });
         self.follow_latest = false;
         self.navigation_cursor = Some(index);
         self.pending_jump = Some(index);
@@ -296,23 +378,47 @@ impl AppState {
     }
 
     pub(super) fn adjacent_prompt(&mut self, forward: bool) {
+        self.adjacent_message(forward, true);
+    }
+
+    /// Navigate submitted prompts and nonempty assistant messages. A tool,
+    /// thought or notice between text fragments is not a message boundary.
+    pub(super) fn adjacent_message(&mut self, forward: bool, prompts_only: bool) {
         let cursor = if self.follow_latest {
             None
         } else {
-            self.navigation_cursor
+            self.navigation_cursor.or(self.viewport_entry)
         };
-        let mut prompts =
-            self.transcript.iter().enumerate().filter_map(|(i, entry)| {
-                matches!(entry, TranscriptEntry::User { .. }).then_some(i)
-            });
-        if forward {
-            if let Some(index) = cursor.and_then(|i| prompts.find(|&n| n > i)) {
-                self.jump_to_entry(index);
-            } else {
-                self.follow_latest();
+        let mut previous_id = None;
+        let mut target = None;
+        for (index, entry) in self.transcript.iter().enumerate() {
+            match entry {
+                TranscriptEntry::User { text } if !text.trim().is_empty() => previous_id = None,
+                TranscriptEntry::Assistant { message_id, text }
+                    if !prompts_only
+                        && !text.trim().is_empty()
+                        && previous_id != Some(*message_id) =>
+                {
+                    previous_id = Some(*message_id);
+                }
+                _ => continue,
             }
-        } else if let Some(index) = prompts.rfind(|&n| n < cursor.unwrap_or(usize::MAX)) {
+            if forward {
+                if cursor.is_some_and(|n| index > n) {
+                    target = Some(index);
+                    break;
+                }
+            } else if index < cursor.unwrap_or(usize::MAX) {
+                target = Some(index);
+            } else {
+                break;
+            }
+        }
+        if let Some(index) = target {
             self.jump_to_entry(index);
+        } else if forward {
+            self.selected_tool = None;
+            self.follow_latest();
         }
     }
 }

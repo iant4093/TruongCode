@@ -90,10 +90,10 @@ use opencode_integrations::config::{
 };
 use opencode_integrations::lsp::{LspConfig, LspManager};
 use opencode_integrations::mcp::{
-    render_instructions_section, ListMcpResourcesTool, McpManager, McpServerConfig,
-    McpServerOutcome, ReadMcpResourceTool, SubscribeMcpResourceTool, UnsubscribeMcpResourceTool,
-    LIST_MCP_RESOURCES_TOOL, READ_MCP_RESOURCE_TOOL, SUBSCRIBE_MCP_RESOURCE_TOOL,
-    UNSUBSCRIBE_MCP_RESOURCE_TOOL,
+    render_instructions_section, ListMcpEventsTool, ListMcpResourcesTool, McpManager,
+    McpServerConfig, McpServerOutcome, ReadMcpResourceTool, SubscribeMcpResourceTool,
+    UnsubscribeMcpResourceTool, LIST_MCP_EVENTS_TOOL, LIST_MCP_RESOURCES_TOOL,
+    READ_MCP_RESOURCE_TOOL, SUBSCRIBE_MCP_RESOURCE_TOOL, UNSUBSCRIBE_MCP_RESOURCE_TOOL,
 };
 use opencode_providers::anthropic::{AnthropicConfig, AnthropicProvider};
 use opencode_providers::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider};
@@ -111,6 +111,7 @@ use opencode_tools::file_tracker::InMemoryFileTracker;
 use opencode_tools::glob::GlobTool;
 use opencode_tools::grep::GrepTool;
 use opencode_tools::list::ListTool;
+pub mod artifacts;
 pub(crate) mod cd;
 mod child_models;
 mod history;
@@ -520,6 +521,8 @@ pub struct Runtime {
     /// `AgentRunner::new` appends the built-in `subagent` tool because
     /// [`Runtime::runner_for`] wires [`SubagentConfig`].
     pub tools: Vec<Arc<dyn Tool>>,
+    /// Transfer controls for shells started by this runtime's bash tool.
+    pub foreground_shells: opencode_tools::handoff::ForegroundShells,
     /// In-memory file freshness tracker shared by the tools (clear it after an
     /// undo so later edits must re-read).
     pub file_tracker: Arc<InMemoryFileTracker>,
@@ -770,12 +773,14 @@ impl Runtime {
             store: opencode_integrations::env_secrets::EnvSecretStore::from_paths(&loaded.paths),
             workspace_root: workspace_root.clone(),
         });
+        let foreground_shells = opencode_tools::handoff::ForegroundShells::default();
         let bash_tool = match background_log_root {
             Some(root) => {
                 BashTool::with_log_root(root).with_env_secrets(Arc::clone(&env_secret_provider))
             }
             None => BashTool::new().with_env_secrets(Arc::clone(&env_secret_provider)),
-        };
+        }
+        .with_handoffs(foreground_shells.clone());
         let events = EventBus::new(EventBus::DEFAULT_CAPACITY);
         let permission_tracker = PermissionTracker::new();
 
@@ -867,6 +872,14 @@ impl Runtime {
             ),
             Arc::new(TodoWriteTool::new()),
         ];
+        if loaded.config.local_artifacts {
+            let store = opencode_tools::artifact::ArtifactStore::new(
+                loaded.paths.data_dir.clone(),
+                workspace_root.clone(),
+            )
+            .with_env_secrets(Arc::clone(&env_secret_provider));
+            tools.push(Arc::new(opencode_tools::artifact::ArtifactTool::new(store)));
+        }
         // `skill` is registered only when skills exist, so a workspace with no
         // skill files advertises the same tool list as before T33. T86: the
         // tool re-reads the skill files at call time, so a long-lived TUI
@@ -897,6 +910,10 @@ impl Runtime {
         // T87: the subscription tools are mutating (non-read-only, `Mcp`
         // permission), so Plan/Explore never advertise them.
         if !mcp.servers().is_empty() {
+            if mcp.supports_events() {
+                tools.push(Arc::new(ListMcpEventsTool::new(mcp.clone())));
+                mcp_managed_tool_names.insert(LIST_MCP_EVENTS_TOOL.to_owned());
+            }
             tools.push(Arc::new(ListMcpResourcesTool::new(mcp.clone())));
             tools.push(Arc::new(ReadMcpResourceTool::new(mcp.clone())));
             tools.push(Arc::new(SubscribeMcpResourceTool::new(mcp.clone())));
@@ -950,6 +967,7 @@ impl Runtime {
             title_generation,
             system_prompt,
             tools,
+            foreground_shells,
             file_tracker: Arc::new(InMemoryFileTracker::new()),
             lsp,
             mcp,
@@ -1026,6 +1044,9 @@ impl Runtime {
             .collect();
         tools.extend(self.mcp.tools());
         if !self.mcp.servers().is_empty() {
+            if self.mcp.supports_events() {
+                tools.push(Arc::new(ListMcpEventsTool::new(self.mcp.clone())));
+            }
             tools.push(Arc::new(ListMcpResourcesTool::new(self.mcp.clone())));
             tools.push(Arc::new(ReadMcpResourceTool::new(self.mcp.clone())));
             tools.push(Arc::new(SubscribeMcpResourceTool::new(self.mcp.clone())));
@@ -1134,6 +1155,33 @@ impl Runtime {
         self.custom_primary_agent(agent)
             .map(|custom| custom.model.clone())
             .unwrap_or_else(|| self.model.clone())
+    }
+
+    /// Consult the same endpoint and model checks used on the wire.
+    pub fn supports_fast_model(&self, model: &ModelSpec) -> bool {
+        self.loaded
+            .catalog
+            .provider(&model.provider)
+            .is_some_and(|provider| opencode_providers::supports_fast_mode(provider, &model.id))
+    }
+
+    /// Require the exact selected primary and any model declared by that
+    /// primary. Ordinary turns can fall back to Build or Automatic, but
+    /// those substitutions must never receive a premium request.
+    pub fn exact_primary_model(&self, agent: &str) -> Option<&ModelSpec> {
+        if agent == "build" {
+            return Some(&self.model);
+        }
+        let custom = self.custom_primary_agent(agent)?;
+        if let Some(declared) = &custom.definition.model {
+            let requested = self.loaded.resolve_model(declared).ok()?;
+            if requested.model.id != custom.model.id
+                || requested.provider.id != custom.model.provider
+            {
+                return None;
+            }
+        }
+        Some(&custom.model)
     }
 
     /// T85: build the permission requester for one custom agent definition.
@@ -2433,10 +2481,10 @@ fn primary_allows_subagent(policy: &CustomAgentToolPolicy) -> bool {
 /// Build the provider adapter selected by `provider.kind`.
 fn build_provider(provider: &ProviderSpec, api_key: &str) -> Arc<dyn Provider> {
     match provider.kind {
-        ProviderKind::Anthropic => Arc::new(AnthropicProvider::new(AnthropicConfig::new(
-            provider.base_url.clone(),
-            api_key,
-        ))),
+        ProviderKind::Anthropic => Arc::new(
+            AnthropicProvider::new(AnthropicConfig::new(provider.base_url.clone(), api_key))
+                .with_provider_id(&provider.id),
+        ),
         ProviderKind::OpenAiCompat => Arc::new(
             OpenAiCompatProvider::new(OpenAiCompatConfig {
                 base_url: provider.base_url.clone(),

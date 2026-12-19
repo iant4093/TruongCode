@@ -3,7 +3,7 @@ import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
 import { SETTINGS_TABS, type SettingsTabId } from '../lib/settings';
-import { searchSettings } from '../lib/settingsSearch';
+import { paletteSettings, searchSettings, settingsTarget } from '../lib/settingsSearch';
 import { SettingsSearch } from '../components/SettingsSearch';
 import { setFieldValue } from '../lib/fieldEdit';
 
@@ -12,7 +12,13 @@ import { setFieldValue } from '../lib/fieldEdit';
 it('indexes each real settings page and groups partial keyword matches', () => {
   for (const { id, label } of SETTINGS_TABS) {
     expect(searchSettings(label).flat().some((hit) => hit.tab === id)).toBe(true);
+    const results = paletteSettings(label);
+    expect(results[0]).toEqual({ tab: id, label, group: label });
+    expect(results.length).toBeLessThanOrEqual(5);
+    expect(new Set(results.map((hit) => hit.tab + ':' + hit.label)).size).toBe(results.length);
   }
+  expect(paletteSettings('settings font smoothing')[0]?.label).toBe('Text rendering');
+  expect(paletteSettings('private-token-value')).toEqual([]);
   expect(searchSettings(' tErMInaL  cursor ').flat().map(({ label }) => label)).toEqual(['Cursor style', 'Cursor blink']);
   expect(searchSettings('test search')[0]?.[0]?.label).toBe('Test search');
   expect(searchSettings('sidebar')[0]?.[0]?.label).toBe('Sidebar');
@@ -20,6 +26,16 @@ it('indexes each real settings page and groups partial keyword matches', () => {
   expect(searchSettings('model title')[0]?.[0]?.label).toBe('Title generation model');
   expect(searchSettings('---')).toEqual([]);
   expect(searchSettings('private-token-value')).toEqual([]);
+});
+
+it('finds visible titles that differ from short search labels and falls back when a control is unavailable', () => {
+  const panel = document.createElement('div');
+  panel.innerHTML = '<h3 class="settings-page-title">Preferences</h3>' +
+    '<div class="settings-pref-row"><span class="settings-pref-title">Auto-resume when a background shell finishes</span></div>' +
+    '<div class="settings-card-title">Current workspace</div>';
+  expect(settingsTarget(panel, 'Background shells')).toBe(panel.querySelector('.settings-pref-row'));
+  expect(settingsTarget(panel, 'Workspace')).toBe(panel.querySelector('.settings-card-title'));
+  expect(settingsTarget(panel, 'Unavailable')).toBe(panel.querySelector('h3'));
 });
 
 it('navigates results, reveals a control on another tab and dismisses without invoking a setting', async () => {

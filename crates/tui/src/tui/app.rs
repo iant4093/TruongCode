@@ -65,10 +65,14 @@ use crate::tui::state::{
 use crate::tui::terminal::TuiTerminal;
 use crate::tui::{redo_last_snapshot, undo_last_snapshot, TuiError, TuiOptions, UndoError};
 
+#[path = "fast.rs"]
+mod fast;
 #[path = "local_commands.rs"]
 mod local_commands;
 #[path = "user_shell.rs"]
 mod user_shell;
+#[path = "workspace_host.rs"]
+mod workspace_host;
 
 /// Tick interval for the spinner animation while a turn is active.
 const TICK_INTERVAL: Duration = Duration::from_millis(120);
@@ -84,6 +88,14 @@ const SUBTASK_RESULT_MAX_CHARS: usize = 100_000;
 struct ActiveSubtask {
     /// Child session id created for the subtask.
     child_session_id: Uuid,
+}
+
+/// A paid request is deliberately disjoint from automatic queue drains.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TurnSource {
+    Prompt,
+    Queue,
+    ConfirmedFast,
 }
 
 /// T98: completion message for a real subtask child turn.
@@ -126,6 +138,7 @@ enum Background {
 /// Event-loop host owning the runtime, the current runner/session and state.
 pub(crate) struct Host {
     runtime: Runtime,
+    workspaces: workspace_host::Workspaces,
     variant_base: Option<local_commands::VariantDefaults>,
     options: TuiOptions,
     runner: AgentRunner,
@@ -380,6 +393,7 @@ impl Host {
                 MAX_WORKSPACE_FILES,
             ));
         state.mini_replay = options.mini_replay;
+        state.view = super::display::TranscriptDisplay::load(&runtime.loaded.paths.data_dir);
         state.begin_session(&session, &messages);
         state.set_active_agent(agent.clone());
         // Reconstruct recents from a bounded sample of primary chats in
@@ -423,6 +437,7 @@ impl Host {
         });
         Ok(Self {
             variant_base: None,
+            workspaces: workspace_host::Workspaces::new(&runtime.workspace_root),
             runtime,
             options,
             runner,
@@ -454,6 +469,13 @@ impl Host {
     pub(crate) async fn submit_initial(&mut self, prompt: &str) {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         self.state.composer.set_text(prompt);
+        if self.state.fast_prompt(prompt).is_some() {
+            self.state.push_notice(
+                NoticeKind::Warning,
+                "Review /fast in the terminal before sending. No request was made.",
+            );
+            return;
+        }
         self.handle_terminal_event(Event::Key(KeyEvent::new(
             KeyCode::Enter,
             KeyModifiers::NONE,
@@ -536,6 +558,7 @@ impl Host {
         // T81: leaving the TUI is the end of the process: stop any background
         // shells started in this workspace before reaping MCP/LSP children.
         self.runtime.shutdown_background_shells().await;
+        self.release_parked_shells();
         self.runtime.shutdown().await;
         result
     }
@@ -629,7 +652,20 @@ impl Host {
     async fn handle_terminal_event(&mut self, event: Event) {
         match event {
             Event::Key(key) => {
+                let prior_view = self.state.view;
                 let effects = self.state.handle_key(key, Instant::now());
+                if prior_view != self.state.view
+                    && self
+                        .state
+                        .view
+                        .save(&self.runtime.loaded.paths.data_dir)
+                        .is_err()
+                {
+                    self.state.push_notice(
+                        NoticeKind::Warning,
+                        "Transcript changes are active for this run. Could not save display preferences.",
+                    );
+                }
                 for effect in effects {
                     self.execute_effect(effect).await;
                 }
@@ -653,11 +689,17 @@ impl Host {
     }
 
     async fn execute_effect(&mut self, effect: Effect) {
+        if matches!(self.state.overlay, Overlay::Fast(_))
+            && !matches!(effect, Effect::ConfirmFast(_))
+        {
+            self.state.close_overlay();
+        }
         // Guard host effects too, including commands coming from a picker.
         if self.state.worker_parent.is_some()
             && matches!(
                 effect,
                 Effect::SendPrompt(_)
+                    | Effect::Workspace { .. }
                     | Effect::RunShell { .. }
                     | Effect::ChangeDirectory { .. }
                     | Effect::OpenSkills(_)
@@ -669,6 +711,7 @@ impl Host {
                     | Effect::AttachFile { .. }
                     | Effect::Queue { .. }
                     | Effect::Steer { .. }
+                    | Effect::BackgroundShells { .. }
                     | Effect::SetMode(_)
                     | Effect::SetAgent(_)
                     | Effect::SwitchModel(_)
@@ -683,7 +726,10 @@ impl Host {
         }
         match effect {
             Effect::Terminal(action) => self.terminal_action = Some(action),
-            Effect::SendPrompt(prompt) => self.start_turn(prompt, false),
+            Effect::Workspace { session, action } => self.workspace_action(session, action).await,
+            Effect::ReviewFast { session, slash } => self.review_fast(session, slash),
+            Effect::ConfirmFast(id) => self.confirm_fast(id),
+            Effect::SendPrompt(prompt) => self.start_turn(prompt, TurnSource::Prompt),
             Effect::RunShell { session } => self.start_user_shell(session),
             Effect::ChangeDirectory { session, path } => self.start_directory_change(session, path),
             Effect::OpenSkills(query) => self.open_skills(&query).await,
@@ -706,6 +752,28 @@ impl Host {
                 }
             }
             Effect::Steer { session } => self.steer_turn(session),
+            Effect::BackgroundShells {
+                session,
+                message,
+                calls,
+            } => {
+                if self
+                    .active_parent(session)
+                    .is_some_and(|runner| !runner.is_cancelled())
+                {
+                    let count = self
+                        .runtime
+                        .foreground_shells
+                        .handoff(session, message, &calls)
+                        .await;
+                    let notice = match count {
+                        0 => "No command moved. It may have finished, or all background slots are in use.".to_owned(),
+                        1 => "Command moved to the background.".to_owned(),
+                        _ => format!("Moved {count} commands to the background."),
+                    };
+                    self.state.push_notice(NoticeKind::Info, notice);
+                }
+            }
             Effect::AttachFile { session, path } => {
                 if self.session_id != session || self.state.busy {
                     return;
@@ -809,6 +877,9 @@ impl Host {
             }
             Effect::OpenSessions => self.open_sessions(),
             Effect::LoadSession(id) => self.load_session(id).await,
+            Effect::OpenRelative { session, relative } => {
+                self.open_relative(session, relative).await
+            }
             Effect::SetSessionArchived { id, archived } => self.set_session_archived(id, archived),
             Effect::RenameSession { id, title } => self.rename_session(id, title),
             Effect::DeleteSession { id } => self.delete_session(id).await,
@@ -946,11 +1017,11 @@ impl Host {
         }
     }
 
-    fn start_turn(&mut self, prompt: String, from_queue: bool) {
+    fn start_turn(&mut self, prompt: String, source: TurnSource) {
         self.turn_children.clear();
         // A cancelled runner has a spent cancellation token; rebuild it before
         // starting the next turn so it can actually run.
-        if self.runner.is_cancelled() {
+        if source != TurnSource::ConfirmedFast && self.runner.is_cancelled() {
             self.rebuild_runner();
         }
         // T58: accepting a new turn invalidates any pending redo (OpenCode
@@ -968,14 +1039,19 @@ impl Host {
         self.active_job = Some(job_id);
         self.state
             .followups
-            .begin(self.session_id, job_id, from_queue);
+            .begin(self.session_id, job_id, source == TurnSource::Queue);
         self.denied_at_turn_start = self.runtime.permission_tracker.is_denied();
         let runner = self.runner.clone();
         self.turn_runner = Some(runner.clone());
         let sender = self.bg_tx.clone();
         let files = self.state.pending_files.take();
         tokio::spawn(async move {
-            let result = runner.run_turn_with_attachments(&prompt, files).await;
+            let result = match source {
+                TurnSource::ConfirmedFast => runner.run_turn_with_fast_mode(&prompt, files).await,
+                TurnSource::Prompt | TurnSource::Queue => {
+                    runner.run_turn_with_attachments(&prompt, files).await
+                }
+            };
             let _ = sender.send(Background::Turn { job_id, result });
         });
     }
@@ -1009,6 +1085,13 @@ impl Host {
     fn start_auto_resume_turn(&mut self) {
         if self.state.worker_parent.is_some() || self.state.busy || self.quitting {
             return;
+        }
+        if matches!(self.state.overlay, Overlay::Fast(_)) {
+            self.state.close_overlay();
+            self.state.push_notice(
+                NoticeKind::Info,
+                "Fast review closed for a background update. Your draft was kept.",
+            );
         }
         self.turn_children.clear();
         if self.runner.is_cancelled() {
@@ -2307,7 +2390,7 @@ impl Host {
                     .state
                     .finish_followups(self.session_id, job_id, eligible)
                 {
-                    self.start_turn(prompt, true);
+                    self.start_turn(prompt, TurnSource::Queue);
                 }
             }
             Background::Compact { job_id, result } => {
@@ -2462,6 +2545,8 @@ pub(crate) fn report_mcp_outcomes(runtime: &Runtime) {
 
 #[cfg(test)]
 mod tests {
+    mod fast_mode;
+
     use super::*;
     use std::collections::VecDeque;
     use std::path::PathBuf;
@@ -2801,6 +2886,406 @@ mod tests {
             .await
             .expect("build TUI runtime");
         Host::new(runtime, fixture.options()).expect("build TUI host")
+    }
+
+    async fn workspace_shortcut(host: &mut Host, letter: char) {
+        host_key(host, KeyCode::Char('x'), KeyModifiers::CONTROL).await;
+        host_key_plain(host, KeyCode::Char(letter)).await;
+    }
+
+    fn second_workspace(fixture: &TuiFixture) -> PathBuf {
+        let path = fixture._root.path().join("second project");
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("opencode.toml"),
+            "default_model = \"test-cheap\"\n[agents.build]\nmodel = \"test-cheap\"\n[worktree]\nstartup = \"echo never > startup-ran\"\n[mcp.servers.untrusted]\ncommand = \"project-command-must-not-run\"\n").unwrap();
+        std::fs::write(path.join("AGENTS.md"), "Second project rules").unwrap();
+        crate::runtime::canonicalize_workspace(&path).unwrap()
+    }
+
+    #[tokio::test]
+    async fn workspace_picker_restores_project_inputs_and_chats_without_crossing_boundaries() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let target = second_workspace(&fixture);
+        let directory = std::env::current_dir().unwrap();
+        let mut host = test_host(&fixture).await;
+        let source = host.session_id;
+        let root = host.runtime.workspace_root.clone();
+        let repo = host.runtime.repository.clone();
+        host.rename_session(source, "First chat".into());
+        let chat = || NewSession::new(opencode_core::normalize_path(&target), "test-cheap");
+        let recent = repo
+            .create_session(
+                &chat()
+                    .with_title("Second existing chat")
+                    .with_mode(AgentMode::Plan),
+            )
+            .unwrap();
+        let hidden = repo
+            .create_session(&chat().with_title("Archived chat"))
+            .unwrap();
+        repo.set_session_archived(hidden.id, true).unwrap();
+        repo.create_session(
+            &chat()
+                .with_parent_id(recent.id)
+                .with_title("Worker transcript"),
+        )
+        .unwrap();
+        host.state.composer.set_text("saved draft");
+        host.state.stash_draft();
+        host.state.followups.begin(source, 12, false);
+        host.state.composer.set_text("queued draft");
+        host.state.queue_draft(source, 12);
+        host.state.followups.pause();
+        fixture.write_workspace_file("design.pdf", "%PDF-1.7\npayload\n%%EOF");
+        submit_draft(&mut host, "/attach design.pdf").await;
+        host.state.composer.set_text("draft with cursor");
+        host.state.composer.move_left();
+        let cursor = host.state.composer.cursor();
+        workspace_shortcut(&mut host, 'p').await;
+        let screen = rendered_screen(&host.state);
+        assert!(
+            screen.contains("Recent projects") && screen.contains("Second existing chat"),
+            "{screen}"
+        );
+        assert!(!screen.contains("Archived chat") && !screen.contains("Worker transcript"));
+        host.state.handle_paste("seCond project");
+        host_key_plain(&mut host, KeyCode::F(5)).await;
+        let Overlay::Workspaces(menu) = &host.state.overlay else {
+            panic!("workspace picker missing")
+        };
+        assert_eq!(menu.matches.len(), 1);
+        assert_eq!(menu.query, "seCond project");
+        assert_eq!(menu.selection().unwrap().target.session, Some(recent.id));
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.session_id, recent.id);
+        assert_eq!(host.state.mode, AgentMode::Plan);
+        assert_eq!(host.runner.config().model.id, "test-cheap");
+        assert_eq!(host.runtime.workspace_root, target);
+        assert_eq!(
+            host.runtime.loaded.paths.project_config,
+            target.join("opencode.toml")
+        );
+        assert_eq!(host.runtime.loaded.paths.auth_file, fixture.paths.auth_file);
+        assert_eq!(
+            host.runtime.loaded.paths.model_catalog,
+            fixture.paths.model_catalog
+        );
+        assert!(host.runtime.loaded.config.mcp_servers.is_empty());
+        assert!(host
+            .runner
+            .config()
+            .system_prompt
+            .contains("Second project rules"));
+        assert!(!target.join("startup-ran").exists());
+        assert_eq!(std::env::current_dir().unwrap(), directory);
+        assert!(host.state.composer.is_empty() && host.state.composer.history().is_empty());
+        assert_eq!(host.state.stash_len(), 0);
+        assert!(!host.state.has_files() && host.state.queued().is_none());
+        host.state.composer.set_text("second private text");
+        workspace_shortcut(&mut host, 'p').await;
+        host_type(&mut host, "first chat").await;
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.session_id, source);
+        assert_eq!(host.runtime.workspace_root, root);
+        assert_eq!(host.runner.config().model.id, "test-model");
+        assert_eq!(host.state.composer.text(), "draft with cursor");
+        assert_eq!(host.state.composer.cursor(), cursor);
+        assert_eq!(host.state.stash_len(), 1);
+        assert_eq!(host.state.queued().unwrap()[0], "queued draft");
+        assert!(!host.state.followups.running(source));
+        assert_eq!(host.state.file_labels().next(), Some(("PDF", "design.pdf")));
+        assert!(!rendered_screen(&host.state).contains("second private text"));
+        let repeated = KeyEvent::new_with_kind(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            crossterm::event::KeyEventKind::Repeat,
+        );
+        assert!(host.state.handle_key(repeated, Instant::now()).is_empty());
+        assert_eq!(host.state.composer.text(), "draft with cursor");
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn workspace_open_previews_paths_and_rechecks_the_destination_before_enter() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let target = second_workspace(&fixture);
+        let mut host = test_host(&fixture).await;
+        // Reloading pins this chat's model only. A brand new project still
+        // gets its own configured default.
+        submit_draft(&mut host, "/reload").await;
+        let source = host.session_id;
+        let original = Arc::clone(&host.runtime.lsp);
+        let repo = host.runtime.repository.clone();
+        let command = "/open ../second project";
+        submit_draft(&mut host, command).await;
+        let screen = rendered_screen(&host.state);
+        assert!(
+            screen.contains("Open folder") && screen.contains("New chat"),
+            "{screen}"
+        );
+        assert_eq!(repo.list_sessions().unwrap().len(), 1);
+        assert!(Arc::ptr_eq(&original, &host.runtime.lsp));
+        let previous = target.with_file_name("moved");
+        std::fs::rename(&target, &previous).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.session_id, source);
+        assert_eq!(repo.list_sessions().unwrap().len(), 1);
+        assert!(rendered_screen(&host.state).contains("folder or selected chat changed"));
+        std::fs::remove_dir(&target).unwrap();
+        std::fs::rename(&previous, &target).unwrap();
+        submit_draft(&mut host, command).await;
+        let created = repo
+            .create_session(&NewSession::new(
+                opencode_core::normalize_path(&target),
+                "test-model",
+            ))
+            .unwrap();
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.session_id, source);
+        assert!(Arc::ptr_eq(&original, &host.runtime.lsp));
+        repo.delete_session(created.id).unwrap();
+        submit_draft(&mut host, command).await;
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        assert_eq!(repo.list_sessions().unwrap().len(), 1);
+        submit_draft(&mut host, command).await;
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.runtime.workspace_root, target);
+        assert_eq!(host.runner.config().model.id, "test-cheap");
+        assert_eq!(repo.list_sessions().unwrap().len(), 2);
+        assert!(!target.join("startup-ran").exists());
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn workspace_actions_refuse_other_sessions_modals_and_live_shells() {
+        use crate::tui::workspace::WorkspaceAction;
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        let session = host.session_id;
+        let old = Arc::clone(&host.runtime.lsp);
+        let reload = Effect::Workspace {
+            session,
+            action: WorkspaceAction::Reload,
+        };
+        host.state.composer.set_text("private draft");
+        host.execute_effect(Effect::Workspace {
+            session: Uuid::new_v4(),
+            action: WorkspaceAction::Reload,
+        })
+        .await;
+        host.state.open_help();
+        host.execute_effect(reload.clone()).await;
+        assert!(matches!(host.state.overlay, Overlay::Help));
+        host.state.close_overlay();
+        host.active_job = Some(10);
+        host.execute_effect(reload.clone()).await;
+        host.active_job = None;
+        host.state.worker_parent = Some(Uuid::new_v4());
+        host.execute_effect(reload.clone()).await;
+        host.state.worker_parent = None;
+        host.state.user_shell = UserShell::Editing;
+        host.execute_effect(reload.clone()).await;
+        host.state.user_shell = UserShell::Off;
+        assert!(Arc::ptr_eq(&old, &host.runtime.lsp));
+        let child = saved_session(&host, "worker", Some(session));
+        let entry = Arc::new(ShellEntry::new(
+            child.id,
+            host.runtime.workspace_root.clone(),
+            "running job",
+            None,
+        ));
+        let registry = BackgroundShells::global();
+        registry.register(Arc::clone(&entry)).unwrap();
+        host.execute_effect(reload.clone()).await;
+        assert!(Arc::ptr_eq(&old, &host.runtime.lsp));
+        assert!(entry.status().is_running() && entry.kill_reason().is_none());
+        assert!(rendered_screen(&host.state).contains("background shell is still running"));
+        entry.finish(ShellCompletion {
+            status: ShellStatus::Exited,
+            exit_code: Some(0),
+            signal: None,
+            completed_at: opencode_core::now_millis().max(entry.started_at() + 1),
+        });
+        host.execute_effect(reload).await;
+        assert!(!Arc::ptr_eq(&old, &host.runtime.lsp));
+        assert_eq!(registry.pending_notice_count(child.id), 1);
+        assert_eq!(host.state.composer.text(), "private draft");
+        registry.remove_finished(child.id);
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn workspace_git_inventory_and_refresh_never_run_setup_or_create_checkouts() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        let session = host.session_id;
+        assert!(std::process::Command::new("git")
+            .current_dir(&fixture.workspace)
+            .args(["init", "--quiet", "-b", "main"])
+            .status()
+            .unwrap()
+            .success());
+        fixture.write_workspace_file(
+            "opencode.toml",
+            "[worktree]\nstartup = \"echo unsafe > startup-ran\"\n",
+        );
+        submit_draft(&mut host, "/worktrees").await;
+        let screen = rendered_screen(&host.state);
+        assert!(
+            screen.contains("Git worktrees")
+                && screen.contains("main checkout")
+                && screen.contains("[current]"),
+            "{screen}"
+        );
+        host_key_plain(&mut host, KeyCode::Tab).await;
+        assert!(rendered_screen(&host.state).contains("Recent projects"));
+        host_key_plain(&mut host, KeyCode::Tab).await;
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.session_id, session);
+        assert!(!fixture.workspace.join("startup-ran").exists());
+        assert!(!fixture.paths.data_dir.join("worktrees").exists());
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn workspace_reload_retains_explicit_launch_effort_until_a_new_chat() {
+        use opencode_core::provider::ReasoningEffort;
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let catalog = fixture.paths.model_catalog.as_ref().unwrap();
+        let body = std::fs::read_to_string(catalog).unwrap().replace(
+            "max_output = 16384",
+            "max_output = 16384\nsupports_thinking = true",
+        );
+        std::fs::write(catalog, body).unwrap();
+        for explicit in [None, Some(ReasoningEffort::Medium)] {
+            fixture.write_global_config("reasoning_effort = \"low\"\n");
+            let mut runtime = Runtime::build(fixture.options().runtime_options())
+                .await
+                .unwrap();
+            let originals = (
+                runtime.reasoning_effort,
+                runtime.loaded.config.reasoning_effort,
+            );
+            runtime.reasoning_effort = explicit;
+            runtime.loaded.config.reasoning_effort = explicit;
+            let mut host = Host::new(runtime, fixture.options()).unwrap();
+            host.remember_launch_variant(originals.0, originals.1);
+            fixture.write_global_config("reasoning_effort = \"high\"\n");
+            let old = Arc::clone(&host.runtime.lsp);
+            submit_draft(&mut host, "/reload").await;
+            assert!(!Arc::ptr_eq(&old, &host.runtime.lsp));
+            assert_eq!(host.runner.config().reasoning_effort, explicit);
+            submit_draft(&mut host, "/new").await;
+            assert_eq!(
+                host.runner.config().reasoning_effort,
+                Some(ReasoningEffort::High)
+            );
+        }
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn workspace_reload_rebuilds_tools_and_prompts_and_rolls_back_bad_config() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        let session = host.session_id;
+        host.state.tokens.input_tokens = 444;
+        host.state
+            .push_notice(NoticeKind::Info, "transient message");
+        host.state.composer.set_text("keep this draft");
+        host.set_variant(None, false);
+        fixture.write_workspace_file("AGENTS.md", "Fresh instructions");
+        fixture.write_workspace_file(
+            ".opencode/skills/review/SKILL.md",
+            "---\nname: review\ndescription: review edits\n---\nLook at changes.",
+        );
+        fixture.write_workspace_file("refresh.txt", "file menu");
+        fixture.write_command(
+            "sample",
+            "---\ndescription: sample command\n---\nSample template",
+        );
+        fixture.write_project_agent(
+            "reviewer",
+            "---\nmode: primary\ndescription: Read changes\n---\nEvaluate the diff.",
+        );
+        fixture.write_global_config("max_steps_per_turn = 19\nlocal_artifacts = true\n[mcp.servers.trusted]\ntransport = \"stdio\"\ncommand = \"do-not-launch\"\nenabled = false\n");
+        workspace_shortcut(&mut host, 'r').await;
+        assert_eq!(host.session_id, session);
+        assert_eq!(host.state.composer.text(), "keep this draft");
+        assert_eq!(host.state.tokens.input_tokens, 444);
+        assert!(host.variant_base.is_some());
+        assert!(host.state.commands.iter().any(|row| row.name == "sample"));
+        assert!(host.state.agents.iter().any(|row| row.id == "reviewer"));
+        assert!(host
+            .state
+            .workspace_files
+            .iter()
+            .any(|path| path == "refresh.txt"));
+        assert_eq!(host.runner.config().max_steps_per_turn, 19);
+        assert!(host
+            .runner
+            .config()
+            .system_prompt
+            .contains("Fresh instructions"));
+        assert!(host.runtime.loaded.skills.contains_key("review"));
+        assert!(host
+            .runtime
+            .loaded
+            .config
+            .mcp_servers
+            .contains_key("trusted"));
+        for name in ["skill", "question", "request_secret", "artifact"] {
+            assert_eq!(
+                host.runner
+                    .config()
+                    .tools
+                    .iter()
+                    .filter(|tool| tool.name() == name)
+                    .count(),
+                1,
+                "{name}"
+            );
+        }
+        assert!(rendered_screen(&host.state).contains("transient message"));
+        let original = Arc::clone(&host.runtime.lsp);
+        fixture.write_global_config("bad = \"private-canary-value\n");
+        workspace_shortcut(&mut host, 'r').await;
+        assert!(Arc::ptr_eq(&original, &host.runtime.lsp));
+        assert_eq!(host.state.composer.text(), "keep this draft");
+        let screen = rendered_screen(&host.state);
+        assert!(screen.contains("Could not load the workspace"));
+        assert!(!screen.contains("private-canary-value") && !screen.contains("tui-test-key"));
+        fixture.write_global_config("max_steps_per_turn = 7\n");
+        host.state.composer.clear();
+        submit_draft(&mut host, "/reload").await;
+        assert_eq!(host.runner.config().max_steps_per_turn, 7);
+        assert!(!host
+            .runner
+            .config()
+            .tools
+            .iter()
+            .any(|tool| tool.name() == "artifact"));
+        assert_eq!(host.runtime.repository.list_sessions().unwrap().len(), 1);
+        assert!(host
+            .runtime
+            .repository
+            .load_messages(session)
+            .unwrap()
+            .is_empty());
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4761,6 +5246,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn terminal_ctrl_b_transfers_a_running_process_without_submitting_the_draft() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_global_config("[permissions]\nshell = \"allow\"\n");
+        let mut host = test_host(&fixture).await;
+        host.rename_session(host.session_id, "named".into());
+        #[cfg(windows)]
+        let command = "powershell.exe -NoProfile -NonInteractive -Command Start-Sleep -Seconds 30";
+        #[cfg(not(windows))]
+        let command = "sleep 30";
+        provider.queue(tool_use_sse(
+            "foreground",
+            "bash",
+            &json!({"command":command}),
+        ));
+        provider.queue(text_sse("carried on"));
+        submit_draft(&mut host, "start").await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while host.state.foreground_shells().next().is_none() {
+                let event = host.events.recv().await.unwrap();
+                host.handle_agent_event(event);
+            }
+        })
+        .await
+        .expect("foreground command launched");
+        host_type(&mut host, "unsent draft").await;
+        assert!(rendered_screen(&host.state).contains("Ctrl+B"));
+        host_key(&mut host, KeyCode::Char('b'), KeyModifiers::CONTROL).await;
+        let outcome = next_turn(&mut host).await;
+        host.drain_events();
+        assert_eq!(outcome.final_text.as_deref(), Some("carried on"));
+        assert_eq!(host.state.composer.text(), "unsent draft");
+        assert!(host.state.foreground_shells().next().is_none());
+        let jobs = BackgroundShells::global().list(host.session_id);
+        assert_eq!(jobs.len(), 1);
+        assert!(jobs[0].completion().is_none());
+        assert!(provider.turn_requests()[1].contains(jobs[0].id()));
+        host.runtime.shutdown_background_shells().await;
+        assert!(jobs[0].completion().is_some());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
     async fn terminal_steer_interrupts_a_wait_and_displays_the_injected_text_once() {
         let provider = MockAnthropic::start().await;
         let fixture = TuiFixture::new(&provider.base_url);
@@ -5855,6 +6383,135 @@ mod tests {
         submit_draft(&mut host, "/parent").await;
         assert_eq!(host.session_id, parent);
         assert_eq!(host.state.session_title, "Design chat");
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn transcript_preferences_are_local_persisted_and_never_become_a_prompt() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        fixture.write_workspace_file("tui-view.json", r#"{"scrollbar":true}"#);
+        let mut host = test_host(&fixture).await;
+        let original_session = host.session_id;
+        let original_model = host.runtime.model.id.clone();
+        let original_mode = host.runner.mode();
+        let path = host.runtime.loaded.paths.data_dir.join("tui-view.json");
+        assert!(!path.exists());
+        assert!(!host.state.view.scrollbar);
+        host.state.composer.set_text("private-unsent-marker");
+        for code in [
+            KeyCode::F(3),
+            KeyCode::Down,
+            KeyCode::Enter,
+            KeyCode::Esc,
+            KeyCode::F(6),
+            KeyCode::F(7),
+        ] {
+            host.handle_terminal_event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)))
+                .await;
+        }
+        let view = host.state.view;
+        assert!(view.scrollbar && view.hide_thinking && view.hide_tool_details);
+        assert_eq!(host.state.composer.text(), "private-unsent-marker");
+        assert!(host.state.composer.history().is_empty());
+        assert_eq!(host.session_id, original_session);
+        assert_eq!(host.runtime.model.id, original_model);
+        assert_eq!(host.runner.mode(), original_mode);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(!saved.contains("private-unsent-marker"));
+        assert!(!saved.contains(&original_session.to_string()));
+        assert!(host
+            .runtime
+            .repository
+            .load_messages(original_session)
+            .unwrap()
+            .is_empty());
+        drop(host);
+        let mut reopened = test_host(&fixture).await;
+        assert_eq!(reopened.state.view, view);
+        submit_draft(&mut reopened, "/view").await;
+        assert!(matches!(reopened.state.overlay, Overlay::Transcript { .. }));
+        reopened
+            .handle_terminal_event(Event::Key(KeyEvent::new(
+                KeyCode::Char('r'),
+                KeyModifiers::NONE,
+            )))
+            .await;
+        assert_eq!(reopened.state.view, Default::default());
+        drop(reopened);
+        std::fs::write(path, "{ invalid").unwrap();
+        assert_eq!(test_host(&fixture).await.state.view, Default::default());
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn worker_family_navigation_is_ordered_workspace_scoped_and_guarded() {
+        use crate::tui::state::RelativeSession;
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        let root = host.session_id;
+        let repo = host.runtime.repository.clone();
+        // Even a malformed cross-workspace family link must not resolve.
+        repo.create_session(
+            &NewSession::new("another-workspace", "test-model")
+                .with_parent_id(root)
+                .with_title("foreign worker"),
+        )
+        .unwrap();
+        submit_draft(&mut host, "/child").await;
+        assert_eq!(host.session_id, root);
+        assert!(rendered_screen(&host.state).contains("no workers"));
+        let mut children = [
+            saved_session(&host, "Worker one", Some(root)),
+            saved_session(&host, "Worker two", Some(root)),
+        ];
+        children.sort_by_key(|row| (row.created_at, row.id));
+        let [first, second] = children;
+        let grandchild = saved_session(&host, "Nested worker", Some(second.id));
+        host.state.composer.set_text("keep this draft");
+        host_key(&mut host, KeyCode::Char('x'), KeyModifiers::CONTROL).await;
+        host_key_plain(&mut host, KeyCode::Down).await;
+        assert_eq!(host.state.composer.text(), "keep this draft");
+        assert_eq!(host.session_id, root);
+        host.state.composer.clear();
+        host.state.busy = true;
+        host_key(&mut host, KeyCode::Char('x'), KeyModifiers::CONTROL).await;
+        host_key_plain(&mut host, KeyCode::Down).await;
+        assert_eq!(host.session_id, root);
+        host.state.busy = false;
+        host_key(&mut host, KeyCode::Char('x'), KeyModifiers::CONTROL).await;
+        host_key_plain(&mut host, KeyCode::Down).await;
+        assert_eq!(host.session_id, first.id);
+        assert_eq!(host.state.worker_parent, Some(root));
+        submit_draft(&mut host, "/child next").await;
+        assert_eq!(host.session_id, second.id);
+        host.execute_effect(Effect::OpenRelative {
+            session: root,
+            relative: RelativeSession::FirstChild,
+        })
+        .await;
+        assert_eq!(host.session_id, second.id);
+        submit_draft(&mut host, "/child").await;
+        assert_eq!(host.session_id, grandchild.id);
+        assert_eq!(host.state.worker_parent, Some(second.id));
+        host_key(&mut host, KeyCode::Char('x'), KeyModifiers::CONTROL).await;
+        host_key_plain(&mut host, KeyCode::Up).await;
+        assert_eq!(host.session_id, second.id);
+        submit_draft(&mut host, "/child prev").await;
+        assert_eq!(host.session_id, first.id);
+        host_key(&mut host, KeyCode::Char('x'), KeyModifiers::CONTROL).await;
+        host_key_plain(&mut host, KeyCode::Left).await;
+        assert_eq!(host.session_id, second.id);
+        host_key(&mut host, KeyCode::Char('x'), KeyModifiers::CONTROL).await;
+        host_key_plain(&mut host, KeyCode::Right).await;
+        assert_eq!(host.session_id, first.id);
+        submit_draft(&mut host, "/parent").await;
+        assert_eq!(host.session_id, root);
+        assert_eq!(host.state.worker_parent, None);
+        assert!(host.state.composer.history().is_empty());
         assert!(provider.turn_requests().is_empty());
         provider.shutdown();
     }

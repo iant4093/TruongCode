@@ -2,7 +2,7 @@
 // `search_workspace_files` command (bounded + .gitignore-aware workspace index).
 // Debounced as-you-type search, empty-query workspace listing, keyboard
 // navigation (↑/↓/Enter/Esc), focus trap, mouse selection and clean errors.
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { MouseEvent as ReactMouseEvent } from 'react';
 import {
   ExternalLink,
@@ -10,6 +10,7 @@ import {
   FileText,
   FolderOpen,
   Loader2,
+  RotateCcw,
   Search,
   X,
 } from 'lucide-react';
@@ -20,6 +21,7 @@ import {
 } from '../contract';
 import {
   fileMatchParts,
+  fileQueryTarget,
   quickOpenCountLabel,
   quickOpenEmptyLabel,
   quickOpenOptionId,
@@ -46,6 +48,10 @@ function errorText(reason: unknown): string {
 
 export function QuickOpen({
   watchTick = 0,
+  recentFiles = [],
+  reopenPath,
+  onReopen,
+  matchesReopen,
   onDismiss,
   onChoose,
   editors,
@@ -59,7 +65,11 @@ export function QuickOpen({
    */
   watchTick?: number;
   onDismiss: () => void;
-  onChoose: (match: WorkspaceFileMatch) => void;
+  onChoose: (match: WorkspaceFileMatch, line?: number) => void;
+  recentFiles?: readonly WorkspaceFileMatch[];
+  reopenPath?: string;
+  onReopen?: () => void;
+  matchesReopen?: (event: KeyboardEvent) => boolean;
   /** Installed editors for the row context menu's Open in editor action. */
   editors: readonly OpenInEditor[];
   /** Platform wording for the reveal action (`Reveal in Finder`, …). */
@@ -68,7 +78,12 @@ export function QuickOpen({
   onReveal: (path: string) => void;
 }) {
   const [query, setQuery] = useState('');
-  const [results, setResults] = useState<WorkspaceFileMatch[]>([]);
+  const [matches, setMatches] = useState<WorkspaceFileMatch[]>([]);
+  const { query: fileQuery, line } = fileQueryTarget(query);
+  const recent = fileQuery ? [] : recentFiles;
+  const results = recent.length
+    ? [...recent, ...matches.filter((match) => !recent.some((row) => row.path === match.path))].slice(0, 50)
+    : matches;
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [activeIndex, setActiveIndex] = useState(0);
@@ -84,8 +99,10 @@ export function QuickOpen({
   const chooseRef = useRef(onChoose);
   resultsRef.current = results;
   activeRef.current = activeIndex;
-  loadingRef.current = loading;
-  chooseRef.current = onChoose;
+  loadingRef.current = loading || error !== null;
+  const reopenRef = useRef({ reopenPath, onReopen, matchesReopen });
+  reopenRef.current = { reopenPath, onReopen, matchesReopen };
+  chooseRef.current = (match) => line === undefined ? onChoose(match) : onChoose(match, line);
 
   useEffect(() => {
     inputRef.current?.focus();
@@ -104,10 +121,18 @@ export function QuickOpen({
   // the shell shortcuts never fire behind Quick Open.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229 || event.defaultPrevented) return;
       // While a T32 row context menu is open it owns Escape/Tab/arrows and
       // restores focus to the search field itself; never dismiss Quick Open
       // out from under the menu.
       if (getContextMenuRequest() !== null) return;
+      const reopen = reopenRef.current;
+      if (reopen.reopenPath && reopen.matchesReopen?.(event)) {
+        event.stopPropagation();
+        event.preventDefault();
+        if (!event.repeat) reopen.onReopen?.();
+        return;
+      }
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
@@ -116,7 +141,12 @@ export function QuickOpen({
       }
       if (event.key === 'Tab') {
         event.preventDefault();
-        inputRef.current?.focus();
+        const elements = Array.from(panelRef.current?.querySelectorAll<HTMLElement>(
+          'input, button:not([disabled])',
+        ) ?? []);
+        const index = elements.findIndex((node) => node === document.activeElement);
+        const target = index < 0 ? 0 : (index + (event.shiftKey ? -1 : 1) + elements.length) % elements.length;
+        elements[target]?.focus();
         return;
       }
       if (event.key === 'ArrowDown') {
@@ -132,6 +162,7 @@ export function QuickOpen({
         return;
       }
       if (event.key === 'Enter') {
+        if (event.target instanceof HTMLButtonElement) return;
         const choice = resultsRef.current[activeRef.current];
         event.preventDefault();
         event.stopPropagation();
@@ -149,32 +180,35 @@ export function QuickOpen({
     const id = ++requestId.current;
     setLoading(true);
     setError(null);
-    const delay = query.trim().length === 0 ? 0 : 120;
+    const delay = fileQuery.length === 0 ? 0 : 120;
     const timer = window.setTimeout(() => {
-      void searchWorkspaceFiles(query.trim(), 50)
+      void searchWorkspaceFiles(fileQuery, 50)
         .then((rows) => {
           if (id !== requestId.current) return;
-          setResults(rows);
+          setMatches(rows);
           setActiveIndex(0);
           setLoading(false);
         })
         .catch((reason: unknown) => {
           if (id !== requestId.current) return;
-          setResults([]);
+          setMatches([]);
           setActiveIndex(0);
           setError(errorText(reason));
           setLoading(false);
         });
     }, delay);
-    return () => window.clearTimeout(timer);
-  }, [query, retryTick, watchTick]);
-
-  const choose = useCallback((match: WorkspaceFileMatch) => {
-    chooseRef.current(match);
-  }, []);
+    return () => {
+      window.clearTimeout(timer);
+      requestId.current++;
+    };
+  }, [fileQuery, retryTick, watchTick]);
 
   const activeDescendant =
-    results.length > 0 && activeIndex >= 0 ? quickOpenOptionId(activeIndex) : undefined;
+    !loading && !error && results[activeIndex] ? quickOpenOptionId(activeIndex) : undefined;
+
+  useEffect(() => {
+    if (activeDescendant) document.getElementById(activeDescendant)?.scrollIntoView?.({ block: 'nearest' });
+  }, [activeDescendant]);
 
   function openRowMenu(
     event: ReactMouseEvent<HTMLDivElement>,
@@ -236,7 +270,7 @@ export function QuickOpen({
             aria-expanded="true"
             aria-autocomplete="list"
             aria-activedescendant={activeDescendant}
-            placeholder="Search files by name or path…"
+            placeholder="Search files or jump to a line (path:24 or path#L24)…"
             value={query}
             spellCheck={false}
             autoComplete="off"
@@ -268,7 +302,13 @@ export function QuickOpen({
                 ? 'Search failed'
                 : quickOpenCountLabel(results.length, query)}
           </span>
-          <span className="quick-open-hint">↑↓ navigate · Enter open · Esc close</span>
+          {reopenPath && onReopen && !fileQuery ? (
+            <button type="button" className="button button-quiet quick-open-reopen"
+              data-reopen-file title={'Reopen ' + reopenPath} onClick={onReopen}>
+              <RotateCcw size={12} aria-hidden="true" />
+              <span>Reopen {reopenPath.split('/').pop()}</span>
+            </button>
+          ) : <span className="quick-open-hint">↑↓ navigate · Enter open · Esc close</span>}
         </div>
         <div
           className="palette-list quick-open-list"
@@ -326,7 +366,7 @@ export function QuickOpen({
                   data-path={match.path}
                   className={`palette-row quick-open-row${active ? ' is-active' : ''}`}
                   onMouseMove={() => setActiveIndex(index)}
-                  onClick={() => choose(match)}
+                  onClick={() => chooseRef.current(match)}
                   onContextMenu={(event) => openRowMenu(event, match)}
                 >
                   <span className="palette-row-icon quick-open-row-icon" aria-hidden="true">
@@ -336,6 +376,8 @@ export function QuickOpen({
                     <span className="quick-open-name">{parts.name}</span>
                     <span className="quick-open-dir">{parts.dir || './'}</span>
                   </span>
+                  {index < recent.length && <span className="palette-row-meta">Open</span>}
+                  {line !== undefined && <span className="palette-row-meta">Line {line}</span>}
                 </div>
               );
             })

@@ -2,12 +2,14 @@
 //! launch, and the same process and output buffers continue after yielding.
 
 use super::{
-    add_metadata, render_shell, KillReason, ShellEntry, KILL_WAIT_MS, MAX_BACKGROUND_TIMEOUT_MS,
-    MAX_OUTPUT_MAX_BYTES, MAX_WAIT_TIMEOUT_MS,
+    add_metadata, handed_off, render_shell, KillReason, ShellEntry, KILL_WAIT_MS,
+    MAX_BACKGROUND_TIMEOUT_MS, MAX_OUTPUT_MAX_BYTES, MAX_WAIT_TIMEOUT_MS,
 };
+use crate::handoff::{request, ForegroundShells};
 use opencode_core::{ToolContext, ToolError, ToolOutput};
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
+use tokio_util::sync::CancellationToken;
 
 pub(crate) fn validate(window: u64, timeout: u64, background: bool) -> Result<(), ToolError> {
     if background {
@@ -53,24 +55,46 @@ pub(crate) async fn wait(
     spawned: ToolOutput,
     window: u64,
     ctx: &ToolContext,
+    handoffs: Option<&ForegroundShells>,
+    exited: CancellationToken,
 ) -> Result<ToolOutput, ToolError> {
     let mut guard = Foreground {
         entry: &entry,
         handed_off: false,
     };
-    let completed = tokio::select! {
-        biased;
-        _ = ctx.cancel.cancelled() => {
-            guard.stop();
-            let _ = tokio::time::timeout(
-                Duration::from_millis(KILL_WAIT_MS),
-                entry.wait_for_completion(),
-            ).await;
-            return Err(ToolError::Cancelled);
+    let mut ticket = handoffs.and_then(|host| host.register(ctx, &entry, &exited));
+    let timer = tokio::time::sleep(Duration::from_millis(window));
+    tokio::pin!(timer);
+    let completed = loop {
+        tokio::select! {
+            biased;
+            _ = ctx.cancel.cancelled() => {
+                drop(ticket);
+                guard.stop();
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(KILL_WAIT_MS),
+                    entry.wait_for_completion(),
+                ).await;
+                return Err(ToolError::Cancelled);
+            }
+            _ = entry.wait_for_completion() => break true,
+            _ = &mut timer => break entry.completion().is_some(),
+            reply = request(&mut ticket) => {
+                if reply.is_closed() || ctx.cancel.is_cancelled() || exited.is_cancelled()
+                    || entry.kill_reason().is_some() {
+                    continue;
+                }
+                // This exact process is already supervised. End only the
+                // inline wait, retaining the original total deadline.
+                guard.handed_off = true;
+                drop(ticket);
+                let _ = reply.send(());
+                return Ok(add_metadata(handed_off(spawned),
+                    json!({"yielded":true,"yield_ms":window})));
+            }
         }
-        _ = entry.wait_for_completion() => true,
-        _ = tokio::time::sleep(Duration::from_millis(window)) => entry.completion().is_some(),
     };
+    drop(ticket);
 
     let mut result = if completed {
         if !entry.claim_notice() {

@@ -79,6 +79,7 @@ struct MockStateInner {
     next: u64,
     // behaviour toggles
     require_auth: bool,
+    reject_probe: Option<(&'static str, i64)>,
     challenge_with_resource_metadata: Option<String>,
     standard_resource_metadata: bool,
     custom_resource_metadata: bool,
@@ -105,6 +106,8 @@ struct MockStateInner {
     mcp_requests: u64,
     mcp_tool_calls: u64,
     mcp_unauthorized: u64,
+    probes: Vec<(Value, BTreeMap<String, String>)>,
+    metadata_headers: Vec<BTreeMap<String, String>>,
     custom_metadata_hits: u64,
     last_authorize_query: BTreeMap<String, String>,
     last_token_form: BTreeMap<String, String>,
@@ -123,6 +126,7 @@ impl MockStateInner {
             refresh: HashMap::new(),
             next: 1,
             require_auth: true,
+            reject_probe: None,
             challenge_with_resource_metadata: Some(format!("{base}/custom/resource-metadata")),
             standard_resource_metadata: true,
             custom_resource_metadata: true,
@@ -152,6 +156,8 @@ impl MockStateInner {
             mcp_requests: 0,
             mcp_tool_calls: 0,
             mcp_unauthorized: 0,
+            probes: Vec::new(),
+            metadata_headers: Vec::new(),
             custom_metadata_hits: 0,
             last_authorize_query: BTreeMap::new(),
             last_token_form: BTreeMap::new(),
@@ -811,6 +817,29 @@ fn mcp_route(
         let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
         guard.mcp_requests += 1;
         guard.last_mcp_authorization = authorization.clone();
+        if matches!(method_name.as_str(), "server/discover" | "initialize") {
+            guard.probes.push((message.clone(), headers.clone()));
+            let rejection = guard
+                .reject_probe
+                .filter(|(method, _)| *method == method_name.as_str());
+            let missing_route = method_name == "server/discover"
+                && (headers.get("mcp-method") != Some(&method_name)
+                    || headers.get("mcp-protocol-version").map(String::as_str)
+                        != Some(crate::mcp::MODERN_PROTOCOL_VERSION)
+                    || message["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"]
+                        != crate::mcp::MODERN_PROTOCOL_VERSION);
+            if missing_route || rejection.is_some() {
+                let code = rejection.map_or(-32020, |(_, code)| code);
+                return MockReply::json(
+                    400,
+                    "Bad Request",
+                    json!({
+                        "jsonrpc":"2.0", "id":id,
+                        "error":{"code":code, "message":"probe rejected"}
+                    }),
+                );
+            }
+        }
         if guard.require_auth {
             let bearer = authorization
                 .as_deref()
@@ -865,6 +894,17 @@ fn mcp_route(
         };
     };
     match method_name.as_str() {
+        "server/discover" => MockReply::json(
+            200,
+            "OK",
+            json!({
+                "jsonrpc":"2.0", "id":id, "result":{
+                    "supportedVersions":[crate::mcp::MODERN_PROTOCOL_VERSION],
+                    "serverInfo":{"name":"protected","version":"1"},
+                    "capabilities":{}
+                }
+            }),
+        ),
         "initialize" => {
             let session = {
                 let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -959,6 +999,7 @@ async fn handle_mock_connection(
         let metadata = {
             let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
             guard.custom_metadata_hits += 1;
+            guard.metadata_headers.push(request.headers.clone());
             guard.protected_metadata()
         };
         MockReply::json(200, "OK", metadata)
@@ -1510,7 +1551,7 @@ fn oauth_config_setting_parses_bool_and_table_shapes() {
 async fn discovery_reads_protected_resource_and_authorization_server_metadata() {
     let server = MockServer::start().await;
     let http = oauth_http_client(Duration::from_secs(5)).expect("client");
-    let discovery = discover(&server.mcp_url(), None, &http, None)
+    let discovery = discover(&server.mcp_url(), None, &http, None, None)
         .await
         .expect("discover");
     assert_eq!(
@@ -1539,22 +1580,262 @@ async fn discovery_uses_the_www_authenticate_resource_metadata_hint() {
         state.metadata_style = MetadataStyle::Both;
     });
     let http = oauth_http_client(Duration::from_secs(5)).expect("client");
-    // Without a hint the standard well-known URL 404s and discovery falls back
-    // to the origin's authorization-server metadata (still valid).
-    let fallback = discover(&server.mcp_url(), None, &http, None)
+    // Without a caller-supplied hint discovery makes exactly one MCP probe.
+    let fallback = discover(&server.mcp_url(), None, &http, None, None)
         .await
         .expect("fallback");
     assert_eq!(fallback.resource, format!("{}/mcp", server.base));
+    assert_eq!(server.with(|state| state.mcp_requests), 1);
+    assert_eq!(server.with(|state| state.custom_metadata_hits), 1);
     // With the 401 challenge hint, the custom protected-resource metadata is read.
     let hint = format!(
         "Bearer error=\"invalid_token\", resource_metadata=\"{}/custom/resource-metadata\"",
         server.base
     );
-    let hinted = discover(&server.mcp_url(), None, &http, Some(&hint))
+    let hinted = discover(&server.mcp_url(), None, &http, Some(&hint), None)
         .await
         .expect("hint discovery");
     assert_eq!(hinted.resource, format!("{}/mcp", server.base));
-    assert!(server.with(|state| state.custom_metadata_hits) >= 1);
+    assert_eq!(server.with(|state| state.custom_metadata_hits), 2);
+    assert_eq!(server.with(|state| state.mcp_requests), 1);
+}
+
+#[tokio::test]
+async fn sign_in_probes_the_selected_protocol_without_tokens_or_session_headers() {
+    use McpProtocol::{Auto, Legacy, Modern};
+    for preference in [None, Some(Legacy), Some(Modern), Some(Auto)] {
+        let server = MockServer::start().await;
+        let (_dir, store) = temp_store();
+        server.with(|state| state.standard_resource_metadata = false);
+        let opener: OAuthBrowserOpener = Arc::new(|_| {
+            Err(OAuthError::new(
+                OAuthErrorKind::Browser,
+                "test stopped before authorization",
+            ))
+        });
+        let error = McpOAuthFlow::new("remote", server.mcp_url(), None, store.clone())
+            .with_protocol(preference)
+            .with_opener(opener)
+            .run()
+            .await
+            .expect_err("no browser in this test");
+        assert_eq!(error.kind(), OAuthErrorKind::Browser);
+        assert!(store.read_server("remote").unwrap().is_none());
+        server.with(|state| {
+            assert_eq!(state.custom_metadata_hits, 1);
+            assert_eq!(state.probes.len(), 1);
+            let (request, headers) = &state.probes[0];
+            assert!(!headers.contains_key("authorization"));
+            assert!(!headers.contains_key("mcp-session-id"));
+            assert!(!headers.contains_key("mcp-name"));
+            assert_eq!(headers["accept"], "application/json, text/event-stream");
+            if matches!(preference, Some(Modern | Auto)) {
+                assert_eq!(headers["mcp-method"], "server/discover");
+                assert_eq!(
+                    headers["mcp-protocol-version"],
+                    crate::mcp::MODERN_PROTOCOL_VERSION
+                );
+                assert_eq!(request["method"], "server/discover");
+                assert_eq!(request["params"], modern::params(json!({})));
+            } else {
+                assert_eq!(request["method"], "initialize");
+                assert_eq!(request["params"], protocol::initialize_params());
+                assert!(!headers.contains_key("mcp-method"));
+                assert!(!headers.contains_key("mcp-protocol-version"));
+            }
+        });
+    }
+}
+
+#[tokio::test]
+async fn challenge_fallback_is_bounded_and_never_downgrades_explicit_modern_errors() {
+    use McpProtocol::{Auto, Legacy, Modern};
+    let http = oauth_http_client(Duration::from_secs(5)).unwrap();
+    for (preference, first, code, second) in [
+        (Some(Auto), "server/discover", -32601, Some("initialize")),
+        (None, "initialize", -32601, Some("server/discover")),
+        (None, "initialize", -32022, Some("server/discover")),
+        (Some(Auto), "server/discover", -32022, None),
+        (Some(Auto), "server/discover", -32020, None),
+        (Some(Modern), "server/discover", -32601, None),
+        (Some(Legacy), "initialize", -32601, None),
+    ] {
+        let server = MockServer::start().await;
+        server.with(|state| state.reject_probe = Some((first, code)));
+        let url = Url::parse(&server.mcp_url()).unwrap();
+        let challenge = probe_resource_challenge(&http, &url, preference).await;
+        assert_eq!(challenge.is_some(), second.is_some());
+        server.with(|state| {
+            let methods = state
+                .probes
+                .iter()
+                .map(|(message, _)| message["method"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                methods,
+                std::iter::once(first).chain(second).collect::<Vec<_>>()
+            );
+            for (message, headers) in &state.probes {
+                assert!(!headers.contains_key("authorization"));
+                assert_eq!(
+                    headers.contains_key("mcp-method"),
+                    message["method"] == "server/discover"
+                );
+            }
+        });
+    }
+}
+
+#[tokio::test]
+async fn refresh_without_cached_discovery_uses_the_registered_modern_probe_once() {
+    let server = MockServer::start().await;
+    let (_dir, store) = temp_store();
+    let mut auth = run_flow(&server, &store, None).await.unwrap();
+    auth.discovery = None;
+    auth.tokens.expires_at = Some(now_millis() - 1);
+    store.write_server("remote", &auth).unwrap();
+    server.with(|state| {
+        state.probes.clear();
+        state.custom_metadata_hits = 0;
+        state.standard_resource_metadata = false;
+        state.reject_probe = Some(("initialize", -32601));
+    });
+    let manager = McpManager::with_timeout(Duration::from_secs(5)).with_oauth_store(store);
+    let mut config = server.config("remote");
+    config.protocol = Some(McpProtocol::Modern);
+    manager.connect(&config).await.unwrap();
+    manager.shutdown().await;
+    server.with(|state| {
+        assert_eq!(state.probes.len(), 2);
+        assert_eq!(state.custom_metadata_hits, 1);
+        assert_eq!(state.refresh_requests, 1);
+        assert_eq!(state.probes[0].0["method"], "server/discover");
+        assert!(!state.probes[0].1.contains_key("authorization"));
+        assert_eq!(state.probes[1].0["method"], "server/discover");
+        assert!(state.probes[1].1["authorization"].starts_with("Bearer "));
+    });
+}
+
+#[tokio::test]
+async fn refresh_reuses_the_original_challenge_and_never_forwards_credentials_to_metadata() {
+    let server = MockServer::start().await;
+    let other = MockServer::start().await;
+    let (_dir, store) = temp_store();
+    let mut auth = run_flow(&server, &store, None).await.unwrap();
+    auth.discovery = None;
+    store.write_server("remote", &auth).unwrap();
+    let oauth = HttpOAuth::new(
+        "remote",
+        &server.mcp_url(),
+        None,
+        store,
+        Arc::default(),
+        Arc::default(),
+    )
+    .unwrap()
+    .with_protocol(Some(McpProtocol::Auto));
+    let probes_before = server.with(|state| state.mcp_requests);
+    let hint = format!(
+        r#"Bearer resource_metadata="{}/custom/resource-metadata""#,
+        other.base
+    );
+    let error = oauth
+        .refresh_after_unauthorized(Some(&auth.tokens.access_token), Some(&hint))
+        .await
+        .expect_err("different resource origin");
+    assert_eq!(error.kind(), OAuthErrorKind::Discovery);
+    assert_eq!(server.with(|state| state.mcp_requests), probes_before);
+    assert_eq!(server.with(|state| state.refresh_requests), 0);
+    other.with(|state| {
+        assert_eq!(state.metadata_headers.len(), 1);
+        let headers = &state.metadata_headers[0];
+        assert!(!headers.contains_key("authorization"));
+        assert!(!headers.contains_key("mcp-method"));
+        assert!(!headers.contains_key("mcp-session-id"));
+        assert_eq!(state.token_requests, 0);
+        assert_eq!(state.mcp_requests, 0);
+        // Claiming the original resource still cannot redirect the token.
+        state.protected_resource_override = Some(server.mcp_url());
+    });
+    let error = oauth
+        .refresh_after_unauthorized(Some(&auth.tokens.access_token), Some(&hint))
+        .await
+        .expect_err("untrusted cross-origin token host");
+    assert_eq!(error.kind(), OAuthErrorKind::Discovery);
+    assert_eq!(other.with(|state| state.token_requests), 0);
+    let hint = format!(
+        r#"Bearer resource_metadata="{}/custom/resource-metadata""#,
+        server.base
+    );
+    server
+        .with(|state| state.protected_resource_override = Some(format!("{}/another", server.base)));
+    let error = oauth
+        .refresh_after_unauthorized(Some(&auth.tokens.access_token), Some(&hint))
+        .await
+        .expect_err("changed resource on the same origin");
+    assert_eq!(error.kind(), OAuthErrorKind::Discovery);
+    assert_eq!(server.with(|state| state.refresh_requests), 0);
+    server.with(|state| state.protected_resource_override = None);
+    let replacement = oauth
+        .refresh_after_unauthorized(Some(&auth.tokens.access_token), Some(&hint))
+        .await
+        .unwrap();
+    assert_ne!(replacement, auth.tokens.access_token);
+    assert_eq!(server.with(|state| state.mcp_requests), probes_before);
+    assert_eq!(server.with(|state| state.refresh_requests), 1);
+}
+
+#[tokio::test]
+async fn silent_refresh_keeps_the_delegated_host_from_config_or_sign_in() {
+    let resource = MockServer::start().await;
+    let issuer = MockServer::start().await;
+    let (_dir, store) = temp_store();
+    let mut auth = run_flow(&issuer, &store, None).await.unwrap();
+    auth.server_url = resource.mcp_url();
+    auth.resource = Some(resource.mcp_url());
+    auth.discovery = None;
+    store.write_server("remote", &auth).unwrap();
+    let explicit = config_with(|cfg| {
+        cfg.auth_server_metadata_url = Some(format!(
+            "{}/.well-known/oauth-authorization-server",
+            issuer.base
+        ));
+    });
+    let mut access = auth.tokens.access_token;
+    for config in [Some(explicit), None] {
+        let oauth = HttpOAuth::new(
+            "remote",
+            &resource.mcp_url(),
+            config,
+            store.clone(),
+            Arc::default(),
+            Arc::default(),
+        )
+        .unwrap()
+        .with_protocol(Some(McpProtocol::Modern));
+        let hint = format!(
+            r#"Bearer resource_metadata="{}/custom/resource-metadata""#,
+            resource.base
+        );
+        let refreshed = oauth
+            .refresh_after_unauthorized(Some(&access), Some(&hint))
+            .await
+            .unwrap();
+        assert_ne!(access, refreshed);
+        access = refreshed;
+        let saved = store.read_server("remote").unwrap().unwrap();
+        assert_eq!(saved.resource, Some(resource.mcp_url()));
+        assert_eq!(
+            saved.discovery.unwrap().token_endpoint,
+            format!("{}/token", issuer.base)
+        );
+    }
+    resource.with(|state| {
+        assert_eq!(state.mcp_requests, 0);
+        assert_eq!(state.custom_metadata_hits, 0);
+        assert_eq!(state.token_requests, 0);
+    });
+    assert_eq!(issuer.with(|state| state.refresh_requests), 2);
 }
 
 #[tokio::test]
@@ -1564,13 +1845,13 @@ async fn discovery_supports_openid_connect_metadata_only() {
         state.metadata_style = MetadataStyle::OpenIdOnly;
     });
     let http = oauth_http_client(Duration::from_secs(5)).expect("client");
-    let discovery = discover(&server.mcp_url(), None, &http, None)
+    let discovery = discover(&server.mcp_url(), None, &http, None, None)
         .await
         .expect("openid discovery");
     assert_eq!(discovery.token_endpoint, format!("{}/token", server.base));
 
     server.with(|state| state.metadata_style = MetadataStyle::None);
-    let error = discover(&server.mcp_url(), None, &http, None)
+    let error = discover(&server.mcp_url(), None, &http, None, None)
         .await
         .expect_err("no metadata");
     assert_eq!(error.kind(), OAuthErrorKind::Discovery);
@@ -1589,7 +1870,7 @@ async fn discovery_honours_configured_metadata_url_and_rejects_unsafe_endpoints(
         state.protected_resource_override = Some("https://other.example/resource".to_owned());
     });
     let http = oauth_http_client(Duration::from_secs(5)).expect("client");
-    let error = discover(&server.mcp_url(), None, &http, None)
+    let error = discover(&server.mcp_url(), None, &http, None, None)
         .await
         .expect_err("resource on another origin");
     assert_eq!(error.kind(), OAuthErrorKind::Discovery);
@@ -1599,7 +1880,7 @@ async fn discovery_honours_configured_metadata_url_and_rejects_unsafe_endpoints(
     server.with(|state| {
         state.metadata_token_endpoint_override = Some("http://insecure.example/token".to_owned());
     });
-    let error = discover(&server.mcp_url(), None, &http, None)
+    let error = discover(&server.mcp_url(), None, &http, None, None)
         .await
         .expect_err("non-loopback http token endpoint");
     assert_eq!(error.kind(), OAuthErrorKind::Discovery);
@@ -1614,7 +1895,7 @@ async fn discovery_honours_configured_metadata_url_and_rejects_unsafe_endpoints(
         cfg.auth_server_metadata_url =
             Some(format!("{}/.well-known/openid-configuration", server.base));
     });
-    let discovery = discover(&server.mcp_url(), Some(&config), &http, None)
+    let discovery = discover(&server.mcp_url(), Some(&config), &http, None, None)
         .await
         .expect("configured metadata url");
     assert_eq!(discovery.token_endpoint, format!("{}/token", server.base));
@@ -1625,7 +1906,7 @@ async fn discovery_honours_configured_metadata_url_and_rejects_unsafe_endpoints(
 async fn dynamic_client_registration_requests_loopback_redirect_and_pkce_grants() {
     let server = MockServer::start().await;
     let http = oauth_http_client(Duration::from_secs(5)).expect("client");
-    let discovery = discover(&server.mcp_url(), None, &http, None)
+    let discovery = discover(&server.mcp_url(), None, &http, None, None)
         .await
         .expect("discover");
     let endpoint = discovery
@@ -1659,7 +1940,7 @@ async fn dynamic_client_registration_requests_loopback_redirect_and_pkce_grants(
     // A confidential DCR client gets a secret + client_secret_post.
     let server = MockServer::start().await;
     server.with(|state| state.dcr_requires_secret = true);
-    let discovery = discover(&server.mcp_url(), None, &http, None)
+    let discovery = discover(&server.mcp_url(), None, &http, None, None)
         .await
         .expect("discover");
     let endpoint = discovery
@@ -2132,7 +2413,7 @@ async fn browser_opener_failure_aborts_cleanly_before_authorization() {
 async fn wrong_pkce_verifier_is_rejected_by_the_token_endpoint() {
     let server = MockServer::start().await;
     let http = oauth_http_client(Duration::from_secs(5)).expect("client");
-    let discovery = discover(&server.mcp_url(), None, &http, None)
+    let discovery = discover(&server.mcp_url(), None, &http, None, None)
         .await
         .expect("discover");
     let client = register_client(

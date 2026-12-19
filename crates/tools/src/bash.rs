@@ -17,7 +17,9 @@
 //!
 //! An explicit `yield_ms` opts into the noninteractive pipe supervisor.
 //! Commands keep the foreground deadline even if the initial wait expires
-//! and the tool hands a running shell ID back to the caller.
+//! and the tool hands a running shell ID back to the caller. An explicit
+//! user handoff transfers the same process to the background. It keeps
+//! explicit deadlines but releases the implicit foreground wait limit.
 //!
 //! The `workdir` is confined to the workspace, the permission target includes
 //! an explicit or session-selected workdir, and provider API-key environment variables are
@@ -34,6 +36,9 @@
 
 #[path = "shell.rs"]
 mod shell;
+mod supervision;
+
+use supervision::{Capture, Foreground, Process};
 
 use shell::Shell;
 pub(crate) use shell::ShellCommand;
@@ -58,6 +63,7 @@ use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
 use crate::env_secrets::{redactor_for_values, EnvSecretProvider};
+use crate::handoff::ForegroundShells;
 use crate::path_guard::guard_workspace_path;
 
 tokio::task_local! {
@@ -118,6 +124,7 @@ pub struct BashTool {
     shell: Result<Shell, String>,
     log_root: Option<PathBuf>,
     secrets: Option<Arc<dyn EnvSecretProvider>>,
+    handoffs: Option<ForegroundShells>,
 }
 
 impl Default for BashTool {
@@ -126,6 +133,7 @@ impl Default for BashTool {
             shell: Shell::from_environment(),
             log_root: None,
             secrets: None,
+            handoffs: None,
         }
     }
 }
@@ -155,6 +163,13 @@ impl BashTool {
     /// error instead of silently spawning a shell without secrets.
     pub fn with_env_secrets(mut self, provider: Arc<dyn EnvSecretProvider>) -> Self {
         self.secrets = Some(provider);
+        self
+    }
+
+    /// Allow the host to move currently running model commands to the
+    /// background. Direct user shell commands retain their original owner.
+    pub fn with_handoffs(mut self, handoffs: ForegroundShells) -> Self {
+        self.handoffs = Some(handoffs);
         self
     }
 
@@ -360,6 +375,12 @@ impl Tool for BashTool {
         secrets.retain(|name, _| !name.eq_ignore_ascii_case("OPENCODE_SESSION_ID"));
         secrets.insert("OPENCODE_SESSION_ID".into(), ctx.session_id.to_string());
         let command = shell.command(&args.command);
+        // Only model calls can be moved. Direct ! commands install this
+        // task-local observer and keep their original undo/cancellation path.
+        let handoffs = self
+            .handoffs
+            .as_ref()
+            .filter(|_| FOREGROUND_LAUNCH.try_with(|_| ()).is_err());
         if args.background || args.yield_ms.is_some() {
             // Only explicit background launches have no default deadline.
             // A yield changes who is waiting, never the command's lifetime.
@@ -369,7 +390,7 @@ impl Tool for BashTool {
             } else {
                 Some(timeout_ms)
             };
-            let (entry, spawned) = crate::background::spawn_background(
+            let (entry, spawned, exited) = crate::background::spawn_background(
                 &command,
                 &workdir,
                 &ctx.workspace_root,
@@ -384,7 +405,10 @@ impl Tool for BashTool {
             .await?;
             return match args.yield_ms {
                 Some(window) => {
-                    crate::background::yield_command::wait(entry, spawned, window, ctx).await
+                    crate::background::yield_command::wait(
+                        entry, spawned, window, ctx, handoffs, exited,
+                    )
+                    .await
                 }
                 None => Ok(spawned),
             };
@@ -392,11 +416,16 @@ impl Tool for BashTool {
 
         run_command(
             &command,
-            &workdir,
-            timeout_ms,
-            &ctx.cancel,
             &secrets,
-            &redactor,
+            Foreground {
+                ctx,
+                workdir: &workdir,
+                command: command.original,
+                timeout_ms: args.timeout_ms,
+                handoffs,
+                log_root: self.background_log_root(),
+                redactor: &redactor,
+            },
         )
         .await
     }
@@ -440,15 +469,12 @@ async fn allocate_terminal<T, E: std::fmt::Display>(
 #[cfg(windows)]
 async fn run_raw_command(
     command: &ShellCommand<'_>,
-    workdir: &Path,
-    timeout_ms: u64,
-    cancel: &CancellationToken,
     env: &BTreeMap<String, String>,
-    redactor: &Redactor,
+    foreground: Foreground<'_>,
 ) -> Result<ToolOutput, ToolError> {
     use std::process::Stdio;
 
-    let workdir = windows_shell_directory(workdir)
+    let workdir = windows_shell_directory(foreground.workdir)
         .map_err(|error| ToolError::InvalidInput(error.to_string()))?;
     let mut builder = crate::background::pipe_command(command, &workdir, env);
     let io_error = |error: std::io::Error| ToolError::Io(error.to_string());
@@ -466,7 +492,10 @@ async fn run_raw_command(
         ));
     }
 
-    let output = Arc::new(Mutex::new(Vec::new()));
+    let pid = child
+        .id()
+        .filter(|_| job.is_some() && matches!(child.try_wait(), Ok(None)));
+    let output = foreground.capture(pid);
     let stop = Arc::new(AtomicBool::new(false));
     let sink = Arc::clone(&output);
     let reader_stop = Arc::clone(&stop);
@@ -478,45 +507,37 @@ async fn run_raw_command(
             let _ = done_tx.send(());
         })
         .map_err(io_error)?;
-    let status = tokio::select! {
-        _ = cancel.cancelled() => None,
-        _ = tokio::time::sleep(Duration::from_millis(timeout_ms)) => None,
-        status = child.wait() => Some(status.map_err(io_error)?),
-    };
-    // KILL_ON_JOB_CLOSE also removes any descendants holding the pipe open.
-    drop(job);
-    if status.is_none() {
-        let _ = tokio::time::timeout(REAP_GRACE, child.kill()).await;
-    }
-    let raw = collect_output(ReaderTask { done }, stop, output).await;
-    match status {
-        Some(status) => Ok(tool_output(
-            &raw,
-            status.code().unwrap_or(1) as u32,
-            redactor,
-        )),
-        None if cancel.is_cancelled() => Err(ToolError::Cancelled),
-        None => Err(ToolError::Timeout(timeout_message(
-            timeout_ms, &raw, redactor,
-        ))),
-    }
+    foreground
+        .run(
+            Process::Pipe {
+                child: Box::new(child),
+                job,
+            },
+            ReaderTask {
+                done,
+                output,
+                stop,
+                master: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
 }
 
 /// Open a PTY, spawn the shell, and supervise the child until exit, timeout,
 /// or cancellation.
 async fn run_command(
     command: &ShellCommand<'_>,
-    workdir: &Path,
-    timeout_ms: u64,
-    cancel: &CancellationToken,
     env: &BTreeMap<String, String>,
-    redactor: &Redactor,
+    foreground: Foreground<'_>,
 ) -> Result<ToolOutput, ToolError> {
     #[cfg(windows)]
     if command.shell.cmd && (command.original.contains('"') || command.original.ends_with('\\')) {
-        return run_raw_command(command, workdir, timeout_ms, cancel, env, redactor).await;
+        return run_raw_command(command, env, foreground).await;
     }
-    let pair = allocate_terminal(cancel, timeout_ms, || {
+    let cancel = &foreground.ctx.cancel;
+    let workdir = foreground.workdir;
+    let pair = allocate_terminal(cancel, foreground.timeout(), || {
         native_pty_system().openpty(PtySize {
             rows: PTY_ROWS,
             cols: PTY_COLS,
@@ -548,7 +569,7 @@ async fn run_command(
 
     // Arm the tree before any fallible terminal handshake. A failed write
     // must not leave a process waiting indefinitely for the cursor report.
-    let mut guard = TreeGuard::new(
+    let guard = TreeGuard::new(
         ProcessTree::from_child(child.as_ref()),
         child.clone_killer(),
     );
@@ -577,58 +598,37 @@ async fn run_command(
         writer
     };
 
-    let output = Arc::new(Mutex::new(Vec::new()));
+    let pid = child
+        .process_id()
+        .filter(|_| guard.tree.is_some() && matches!(child.try_wait(), Ok(None)));
+    let output = foreground.capture(pid);
     let stop = Arc::new(AtomicBool::new(false));
-    // Keep the PTY master alive while the command runs: on Windows its
-    // ConPTY handle owns the console lifetime, and closing it is what lets a
-    // blocked reader observe EOF after the child has exited.
-    let reader = spawn_reader(master.as_ref(), Arc::clone(&output), Arc::clone(&stop));
-    let mut master = Some(master);
-    let mut waiter = tokio::task::spawn_blocking(move || child.wait());
+    let done = spawn_reader(master.as_ref(), Arc::clone(&output), Arc::clone(&stop))?;
+    let exited = CancellationToken::new();
+    let reaped = exited.clone();
+    let waiter = tokio::task::spawn_blocking(move || {
+        let status = child.wait();
+        reaped.cancel();
+        status
+    });
 
-    let sleep = tokio::time::sleep(Duration::from_millis(timeout_ms));
-    tokio::pin!(sleep);
-
-    tokio::select! {
-        _ = cancel.cancelled() => {
-            guard.kill();
-            if tokio::time::timeout(REAP_GRACE, &mut waiter).await.is_ok() {
-                guard.disarm();
-            }
-            close_master(&mut master);
-            let _ = collect_output(reader, stop, output).await;
-            Err(ToolError::Cancelled)
-        }
-        _ = &mut sleep => {
-            guard.kill();
-            if tokio::time::timeout(REAP_GRACE, &mut waiter).await.is_ok() {
-                guard.disarm();
-            }
-            close_master(&mut master);
-            let raw = collect_output(reader, stop, output).await;
-            Err(ToolError::Timeout(timeout_message(timeout_ms, &raw, redactor)))
-        }
-        joined = &mut waiter => match joined {
-            Ok(Ok(status)) => {
-                guard.disarm();
-                close_master(&mut master);
-                let raw = collect_output(reader, stop, output).await;
-                Ok(tool_output(&raw, status.exit_code(), redactor))
-            }
-            Ok(Err(error)) => {
-                close_master(&mut master);
-                Err(ToolError::Io(format!(
-                    "failed to wait for command: {error}"
-                )))
-            }
-            Err(error) => {
-                close_master(&mut master);
-                Err(ToolError::Other(format!(
-                    "command waiter task failed: {error}"
-                )))
-            }
-        },
-    }
+    foreground
+        .run(
+            Process::Pty {
+                guard,
+                waiter,
+                #[cfg(windows)]
+                _writer: _pty_writer,
+            },
+            ReaderTask {
+                done,
+                output,
+                stop,
+                master: Some(master),
+            },
+            exited,
+        )
+        .await
 }
 
 /// Build the platform shell invocation for `command` in `workdir`.
@@ -801,41 +801,36 @@ fn normalize_newlines(input: &str) -> String {
 /// process keeps the slave side open after the child has gone.
 struct ReaderTask {
     done: tokio::sync::oneshot::Receiver<()>,
-}
-
-async fn collect_output(
-    mut reader: ReaderTask,
     stop: Arc<AtomicBool>,
-    output: Arc<Mutex<Vec<u8>>>,
-) -> Vec<u8> {
-    if tokio::time::timeout(READER_GRACE, &mut reader.done)
-        .await
-        .is_err()
-    {
-        stop.store(true, Ordering::Relaxed);
-        let _ = tokio::time::timeout(READER_STOP_GRACE, &mut reader.done).await;
+    output: Arc<Mutex<Capture>>,
+    // On Unix the master keeps the session alive while the reader drains.
+    // On Windows it owns HPCON and must close before the reader sees EOF.
+    master: Option<Box<dyn MasterPty + Send>>,
+}
+
+impl ReaderTask {
+    async fn collect(mut self) -> Vec<u8> {
+        #[cfg(windows)]
+        drop(self.master.take());
+        if tokio::time::timeout(READER_GRACE, &mut self.done)
+            .await
+            .is_err()
+        {
+            self.stop.store(true, Ordering::Relaxed);
+            let _ = tokio::time::timeout(READER_STOP_GRACE, &mut self.done).await;
+        }
+        self.output
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .finish()
     }
-    let mut guard = output
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    std::mem::take(&mut *guard)
 }
 
-/// Release the PTY master's handles after the child is gone.
-///
-/// On Windows the `ConPtyMasterPty` owns the `HPCON`; while it stays alive the
-/// output pipe never reaches EOF and the blocking `read()` in the reader task
-/// would keep a Tokio blocking-pool thread stuck forever. Dropping the master
-/// closes the pseudo console so the reader observes EOF. On Unix the reader
-/// polls the borrowed raw descriptor and the master must stay alive instead.
-#[cfg(windows)]
-fn close_master(master: &mut Option<Box<dyn MasterPty + Send>>) {
-    let _ = master.take();
-}
-
-#[cfg(not(windows))]
-fn close_master(master: &mut Option<Box<dyn MasterPty + Send>>) {
-    let _ = master.as_ref();
+impl Drop for ReaderTask {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        drop(self.master.take());
+    }
 }
 
 /// Spawn the blocking PTY reader on an owned OS thread.
@@ -848,43 +843,36 @@ fn close_master(master: &mut Option<Box<dyn MasterPty + Send>>) {
 /// stop waiting after the bounded grace period either way.
 fn spawn_reader(
     master: &dyn MasterPty,
-    output: Arc<Mutex<Vec<u8>>>,
+    output: Arc<Mutex<Capture>>,
     stop: Arc<AtomicBool>,
-) -> ReaderTask {
+) -> Result<tokio::sync::oneshot::Receiver<()>, ToolError> {
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let thread = std::thread::Builder::new().name("opencode-pty-reader".to_owned());
     #[cfg(unix)]
-    {
-        if let Some(fd) = master.as_raw_fd() {
-            let _ = std::thread::Builder::new()
-                .name("opencode-pty-reader".to_owned())
-                .spawn(move || {
-                    read_pty_unix(fd, &output, &stop);
-                    let _ = done_tx.send(());
-                });
-            return ReaderTask { done: done_rx };
-        }
+    if let Some(fd) = master.as_raw_fd() {
+        use std::os::fd::{AsRawFd, BorrowedFd};
+        // SAFETY: the borrowed master owns this descriptor during dup.
+        // The reader then owns its copy even if cancellation drops the
+        // original master while the reader is still polling.
+        let fd = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?;
+        thread.spawn(move || {
+            read_pty_unix(fd.as_raw_fd(), &output, &stop);
+            let _ = done_tx.send(());
+        })?;
+        return Ok(done_rx);
     }
-    let reader = match master.try_clone_reader() {
-        Ok(reader) => reader,
-        Err(_) => {
-            let _ = done_tx.send(());
-            return ReaderTask { done: done_rx };
-        }
-    };
-    let _ = std::thread::Builder::new()
-        .name("opencode-pty-reader".to_owned())
-        .spawn(move || {
-            read_pty_blocking(reader, &output, &stop);
-            let _ = done_tx.send(());
-        });
-    ReaderTask { done: done_rx }
+    let reader = master
+        .try_clone_reader()
+        .map_err(|error| ToolError::Io(format!("failed to clone PTY reader: {error}")))?;
+    thread.spawn(move || {
+        read_pty_blocking(reader, &output, &stop);
+        let _ = done_tx.send(());
+    })?;
+    Ok(done_rx)
 }
 
-/// Append bytes to the shared output buffer.
-fn append_output(output: &Mutex<Vec<u8>>, bytes: &[u8]) {
-    let mut guard = output
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+/// Append bytes to the capped foreground prefix.
+fn append_output(guard: &mut Vec<u8>, bytes: &[u8]) {
     let marker = BASH_TRUNCATION_MARKER.as_bytes();
     let content_limit = MAX_BASH_OUTPUT_BYTES.saturating_sub(marker.len());
     if guard.len() >= content_limit {
@@ -911,7 +899,7 @@ fn output_was_truncated(raw: &[u8]) -> bool {
 /// (and on Windows, where `as_raw_fd` does not exist). The stop flag is
 /// checked between reads; a read already blocked is released by EOF once the
 /// child (or its Job Object) is gone.
-fn read_pty_blocking(mut reader: Box<dyn Read + Send>, output: &Mutex<Vec<u8>>, stop: &AtomicBool) {
+fn read_pty_blocking(mut reader: Box<dyn Read + Send>, output: &Mutex<Capture>, stop: &AtomicBool) {
     let mut buffer = [0_u8; 8192];
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -919,7 +907,10 @@ fn read_pty_blocking(mut reader: Box<dyn Read + Send>, output: &Mutex<Vec<u8>>, 
         }
         match reader.read(&mut buffer) {
             Ok(0) => break,
-            Ok(count) => append_output(output, &buffer[..count]),
+            Ok(count) => output
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .append(&buffer[..count]),
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
@@ -929,7 +920,7 @@ fn read_pty_blocking(mut reader: Box<dyn Read + Send>, output: &Mutex<Vec<u8>>, 
 /// Unix PTY reader that polls the master descriptor so it can observe the
 /// `stop` flag even when a background process keeps the slave side open.
 #[cfg(unix)]
-fn read_pty_unix(fd: libc::c_int, output: &Mutex<Vec<u8>>, stop: &AtomicBool) {
+fn read_pty_unix(fd: libc::c_int, output: &Mutex<Capture>, stop: &AtomicBool) {
     let mut buffer = [0_u8; 8192];
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -962,7 +953,10 @@ fn read_pty_unix(fd: libc::c_int, output: &Mutex<Vec<u8>>, stop: &AtomicBool) {
         // is the live PTY master descriptor owned by the reader task.
         let count = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
         if count > 0 {
-            append_output(output, &buffer[..count as usize]);
+            output
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .append(&buffer[..count as usize]);
         } else if count == 0 {
             break;
         } else if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {

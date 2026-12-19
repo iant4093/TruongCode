@@ -9,6 +9,7 @@
 // / Connect provider footer actions can deep-link to Models / Providers.
 import { useEffect, useRef } from 'react';
 import { SettingsSearch } from './SettingsSearch';
+import type { SettingHit } from '../lib/settingsSearch';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
   ArrowLeft,
@@ -95,6 +96,7 @@ export function SettingsView({
   appVersion,
   phase,
   activeTab,
+  reveal,
   onSelectTab,
   board,
   update,
@@ -108,6 +110,9 @@ export function SettingsView({
   autoResumePending,
   formatPending,
   onSetFormatOnEdit,
+  artifactsPending,
+  artifactsError,
+  onSetLocalArtifacts,
   autoResumeError,
   websearchProviderPending,
   websearchProviderError,
@@ -203,6 +208,7 @@ export function SettingsView({
   phase: ShellPhase;
   /** Selected Settings tab (App-owned; picker footer deep links to models/providers). */
   activeTab: SettingsTabId;
+  reveal?: SettingHit;
   onSelectTab: (tab: SettingsTabId) => void;
   board: WorkbenchState;
   update: UpdateState;
@@ -216,6 +222,9 @@ export function SettingsView({
   autoResumePending: boolean;
   formatPending?: boolean;
   onSetFormatOnEdit?: (enabled: boolean) => void;
+  artifactsPending?: boolean;
+  artifactsError?: string | null;
+  onSetLocalArtifacts?: (enabled: boolean) => void;
   autoResumeError: string | null;
   websearchProviderPending: boolean;
   websearchProviderError: string | null;
@@ -416,7 +425,7 @@ export function SettingsView({
 
       <div className="settings-main">
         <header className="settings-heading">
-          <SettingsSearch activeTab={activeTab} onSelectTab={selectTab} />
+          <SettingsSearch activeTab={activeTab} onSelectTab={selectTab} reveal={reveal} />
           <h2>Settings</h2>
           <p className="settings-subtitle">
             {current ? `TruongCode ${current}` : 'TruongCode desktop'}
@@ -452,6 +461,10 @@ export function SettingsView({
               formatterCount={overview?.formatter_count}
               formatPending={formatPending}
               onSetFormatOnEdit={onSetFormatOnEdit}
+              localArtifacts={overview?.local_artifacts}
+              artifactsPending={artifactsPending || overviewLoading}
+              artifactsError={artifactsError}
+              onSetLocalArtifacts={onSetLocalArtifacts}
               websearchProvider={overview?.websearch_provider ?? 'auto'}
               websearchProviderReady={overview !== null}
               websearchProviderPending={websearchProviderPending}

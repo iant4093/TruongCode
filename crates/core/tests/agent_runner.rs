@@ -99,6 +99,7 @@ impl Script {
 struct ScriptedProvider {
     scripts: Mutex<VecDeque<Script>>,
     requests: Mutex<Vec<CompletionRequest>>,
+    fast_requests: AtomicUsize,
 }
 
 impl ScriptedProvider {
@@ -106,6 +107,7 @@ impl ScriptedProvider {
         Self {
             scripts: Mutex::new(scripts.into()),
             requests: Mutex::new(Vec::new()),
+            fast_requests: AtomicUsize::new(0),
         }
     }
 
@@ -120,6 +122,18 @@ impl ScriptedProvider {
 
 #[async_trait]
 impl Provider for ScriptedProvider {
+    fn supports_fast_mode(&self, model: &str) -> bool {
+        model == "gpt-6.2-sol"
+    }
+
+    async fn stream_fast(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<ProviderStream, ProviderError> {
+        self.fast_requests.fetch_add(1, Ordering::SeqCst);
+        self.stream(request).await
+    }
+
     fn name(&self) -> &str {
         "scripted"
     }
@@ -1154,6 +1168,108 @@ fn assert_no_spillover_files(harness: &Harness) {
 // ---------------------------------------------------------------------------
 // 1. Text-only turn
 // ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn fast_mode_is_per_turn_and_actual_downgrades_determine_estimated_cost() {
+    use opencode_core::ServiceTier::{Fast, Standard};
+    let mut model = default_model();
+    model.id = "gpt-6.2-sol".into();
+    model.provider = "openai".into();
+    let mut h = harness(
+        Options::new(
+            [Fast, Standard, Standard]
+                .into_iter()
+                .map(|tier| {
+                    Script::ok(vec![
+                        text("ok"),
+                        StreamChunk::ServiceTier(tier),
+                        usage_full(100, 20, 0, 0),
+                        done(),
+                    ])
+                })
+                .collect(),
+        )
+        .with_model(model),
+    );
+    assert!(h.runner.supports_fast_mode());
+    assert!(h
+        .runner
+        .run_turn_with_fast_mode("  \t", Vec::new())
+        .await
+        .is_err());
+    assert!(h.messages().is_empty());
+    assert!(h.provider.requests().is_empty());
+    for _ in 0..2 {
+        h.runner
+            .run_turn_with_fast_mode("premium", Vec::new())
+            .await
+            .unwrap();
+    }
+    h.run("next, default").await.unwrap();
+    assert_eq!(h.provider.fast_requests.load(Ordering::SeqCst), 2);
+    assert_eq!(h.provider.requests().len(), 3);
+    let costs = h
+        .events()
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::StepFinished { cost_usd, .. } => Some(*cost_usd),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(costs, [0.0012, 0.0006, 0.0006]);
+    let persisted = h
+        .messages()
+        .into_iter()
+        .flat_map(|m| m.parts)
+        .filter_map(|part| match part {
+            MessagePart::StepMeta { cost_usd, .. } => Some(cost_usd),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(persisted, costs);
+}
+
+#[tokio::test]
+async fn unsupported_fast_mode_rejects_before_history_or_provider_access() {
+    let h = harness(Options::new(Vec::new()));
+    assert!(!h.runner.supports_fast_mode());
+    assert!(h
+        .runner
+        .run_turn_with_fast_mode("do not send", Vec::new())
+        .await
+        .is_err());
+    assert!(h.messages().is_empty());
+    assert!(h.provider.requests().is_empty());
+}
+
+#[tokio::test]
+async fn adjacent_signed_blocks_keep_separate_signatures_without_extra_live_events() {
+    let mut h = harness(Options::new(vec![Script::ok(vec![
+        reasoning("first"),
+        signature("sig1"),
+        StreamChunk::ReasoningBoundary,
+        signature("sig"),
+        signature("2"),
+        StreamChunk::ReasoningBoundary,
+        reasoning("third"),
+        signature("sig3"),
+        StreamChunk::ReasoningBoundary,
+        text("Answer"),
+        done(),
+    ])]));
+    h.run("Go").await.expect("multiple thinking blocks");
+    let messages = h.messages();
+    assert_eq!(
+        &messages[1].parts[..4],
+        &[
+            MessagePart::reasoning("first", Some("sig1".into())),
+            MessagePart::reasoning("", Some("sig2".into())),
+            MessagePart::reasoning("third", Some("sig3".into())),
+            MessagePart::text("Answer"),
+        ]
+    );
+    assert_eq!(reasoning_deltas(h.events()), ["first", "third"]);
+}
 
 #[tokio::test]
 async fn text_only_turn_streams_reasoning_text_usage_and_persists_step_meta() {
@@ -3705,7 +3821,7 @@ mod provider_limits {
 
     #[tokio::test]
     async fn refusal_and_filtering_never_execute_or_continue_even_with_valid_arguments() {
-        for reason in ["refusal", "content_filter", "safety"] {
+        for reason in ["refusal", "content_filter", "safety", " SENSITIVE "] {
             let (tool, calls) =
                 mock_tool_with_output("write", false, Vec::new(), ToolOutput::text("ok"));
             let mut h = harness(
@@ -3731,6 +3847,77 @@ mod provider_limits {
             assert_tool_calls_paired(&messages);
             assert!(tool_result_of(&messages[2]).3);
             assert_eq!(messages.len(), 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_context_limit_discards_the_entire_tool_batch_before_retrying() {
+        let (tool, calls) =
+            mock_tool_with_output("write", false, Vec::new(), ToolOutput::text("ok"));
+        let mut h = harness(
+            Options::new(vec![
+                Script::ok(vec![
+                    call_start("cut", "write"),
+                    call_args("cut", r#"{"path":"file"}"#),
+                    usage(100, 6),
+                    stop("model_context_window_exceeded"),
+                ]),
+                Script::ok(vec![text("recovered"), stop("end")]),
+            ])
+            .with_tools(vec![tool]),
+        );
+        let out = h.run("write").await.unwrap();
+        assert_eq!(out.final_text.as_deref(), Some("recovered"));
+        assert_eq!(out.steps, 2);
+        assert!(calls.lock().unwrap().is_empty());
+        assert!(tool_started(h.events()).is_empty());
+        assert_eq!(step_finished(h.events())[0].usage.input_tokens, 100);
+        let messages = h.messages();
+        assert_tool_calls_paired(&messages);
+        assert!(tool_result_of(&messages[2]).3);
+        assert_eq!(h.requests()[1].messages, messages[..4]);
+    }
+
+    #[tokio::test]
+    async fn failed_or_unknown_finish_never_dispatches_retries_or_echoes_untrusted_reasons() {
+        for reason in [
+            "error",
+            "network_error",
+            "failed",
+            "",
+            "other: private detail",
+        ] {
+            let (tool, calls) =
+                mock_tool_with_output("write", false, Vec::new(), ToolOutput::text("ok"));
+            let mut h = harness(
+                Options::new(vec![
+                    Script::ok(vec![
+                        call_start("failed", "write"),
+                        call_args("failed", "{}"),
+                        usage(75, 9),
+                        stop(reason),
+                    ]),
+                    Script::ok(vec![text("must not recover"), done()]),
+                ])
+                .with_tools(vec![tool]),
+            );
+            let err = h.run("write").await.unwrap_err();
+            assert!(matches!(
+                err,
+                AgentError::Provider(ProviderError::Stream { .. })
+            ));
+            assert!(!err.to_string().contains("private detail"));
+            assert_single_turn_finished(h.events(), 1, TurnStopReason::Error);
+            assert_eq!(step_finished(h.events())[0].usage.output_tokens, 9);
+            assert!(calls.lock().unwrap().is_empty());
+            assert!(tool_started(h.events()).is_empty());
+            assert_eq!(h.requests().len(), 1);
+            let messages = h.messages();
+            assert_tool_calls_paired(&messages);
+            assert!(tool_result_of(&messages[2]).3);
+            assert!(!serde_json::to_string(&messages)
+                .unwrap()
+                .contains("private detail"));
         }
     }
 
@@ -3764,7 +3951,15 @@ mod provider_limits {
 
     #[tokio::test]
     async fn truncated_or_filtered_compaction_never_replaces_full_history() {
-        for reason in ["max_tokens", "content_filter"] {
+        for reason in [
+            "max_tokens",
+            "content_filter",
+            "truncated",
+            "model_context_window_exceeded",
+            "sensitive",
+            "network_error",
+            "unknown",
+        ] {
             let h = harness(Options::new(vec![Script::ok(vec![
                 text("partial summary"),
                 stop(reason),

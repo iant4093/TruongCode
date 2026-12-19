@@ -38,6 +38,7 @@ opencode-tools = { path = "../../../crates/tools" }
 portable-pty.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 # T95: resolve the user's Downloads folder for the managed browser download
 # directory (`~/Downloads/TruongCode`); pinned in the workspace dependencies.
 directories.workspace = true
@@ -71,7 +72,6 @@ objc2-web-kit.workspace = true
 
 [dev-dependencies]
 tauri = { workspace = true, features = ["test"] }
-tempfile.workspace = true
 tower = { version = "=0.5.3", features = ["util"] }
 reqwest.workspace = true
 # T38 browser tool tests: the shared ToolContext test collaborators.

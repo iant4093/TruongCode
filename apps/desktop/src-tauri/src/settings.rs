@@ -34,6 +34,7 @@ use opencode_integrations::config::{
     sanitize_url_for_display, websearch_provider_setting, CommandFileEntry, CustomAgentDefinition,
     CustomAgentFileEntry, CustomAgentToolPolicy, SkillFileEntry,
 };
+use opencode_integrations::mcp::McpProtocol;
 
 use crate::dto::{
     AgentPermissionRuleDto, CustomAgentRowDto, CustomAgentSettingDto, CustomCommandSettingDto,
@@ -336,6 +337,9 @@ pub fn mcp_server_settings(table: &toml::Table) -> Vec<McpServerSettingDto> {
         servers.push(McpServerSettingDto {
             name: name.clone(),
             transport,
+            protocol: entry
+                .get("protocol")
+                .and_then(|value| value.clone().try_into().ok()),
             summary,
             enabled,
             command: if http { String::new() } else { command },
@@ -610,6 +614,10 @@ pub struct McpServerInput {
     #[serde(default)]
     pub original_name: Option<String>,
     pub transport: String,
+    /// Omitting the preference on edit preserves the current registration,
+    /// including older clients' unversioned entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<McpProtocol>,
     #[serde(default)]
     pub command: String,
     #[serde(default)]
@@ -642,6 +650,26 @@ struct PreparedMcpServer {
     name: String,
     original_name: Option<String>,
     entry: toml::Table,
+}
+
+fn write_mcp_protocol(
+    entry: &mut toml::Table,
+    protocol: Option<McpProtocol>,
+    previous: Option<&toml::Table>,
+) -> Result<(), String> {
+    if let Some(protocol) = protocol {
+        let value = toml::Value::try_from(protocol)
+            .map_err(|_| "Could not save the MCP protocol.".to_owned())?;
+        entry.insert("protocol".to_owned(), value);
+    } else if let Some(value) = previous.and_then(|saved| saved.get("protocol")) {
+        // An older form may omit the field. Never silently downgrade an
+        // explicit protocol or echo a malformed value from a hand-edited file.
+        let _: McpProtocol = value.clone().try_into().map_err(|_| {
+            "Unsupported saved MCP protocol. Choose a protocol before saving.".to_owned()
+        })?;
+        entry.insert("protocol".to_owned(), value.clone());
+    }
+    Ok(())
 }
 
 /// Validate/normalize an MCP server name (the `[mcp.servers.<name>]` slug):
@@ -923,6 +951,7 @@ pub fn apply_imported_mcp_server(
     let name = validate_mcp_name(&input.name)?;
     let transport = validate_mcp_transport(&input.transport)?;
     let mut entry = toml::Table::new();
+    write_mcp_protocol(&mut entry, input.protocol, None)?;
     entry.insert(
         "transport".to_owned(),
         toml::Value::String(transport.to_owned()),
@@ -1103,6 +1132,7 @@ fn prepare_mcp_server(
 
     let transport = validate_mcp_transport(&input.transport)?;
     let mut entry = toml::Table::new();
+    write_mcp_protocol(&mut entry, input.protocol, existing_entry)?;
     entry.insert(
         "transport".to_owned(),
         toml::Value::String(transport.to_owned()),
@@ -1469,6 +1499,7 @@ pub fn build_settings_overview(config_path: &Path, table: &toml::Table) -> Setti
         title_model: title_model_setting(table),
         auto_resume: auto_resume_setting(table),
         format_on_edit: opencode_integrations::config::format_on_edit_setting(table),
+        local_artifacts: table.get("local_artifacts").and_then(toml::Value::as_bool) == Some(true),
         formatter_count: 0,
         subagent_model: subagent_model_setting(table),
         general_model: general_model_setting(table),
@@ -2425,6 +2456,7 @@ command = "demo"
     fn stdio_input(name: &str, command: &str, args: &[&str]) -> McpServerInput {
         McpServerInput {
             name: name.to_owned(),
+            protocol: None,
             original_name: None,
             transport: "stdio".to_owned(),
             command: command.to_owned(),
@@ -2443,6 +2475,7 @@ command = "demo"
     fn http_input(name: &str, url: &str) -> McpServerInput {
         McpServerInput {
             name: name.to_owned(),
+            protocol: None,
             original_name: None,
             transport: "http".to_owned(),
             command: String::new(),
@@ -2994,6 +3027,83 @@ enabled = true
     }
 
     #[test]
+    fn mcp_protocol_round_trips_on_import_and_edit_without_disclosing_secrets() {
+        for (protocol, expected) in [
+            (None, None),
+            (Some(McpProtocol::Auto), Some("auto")),
+            (Some(McpProtocol::Modern), Some("2026-07-28")),
+            (Some(McpProtocol::Legacy), Some("legacy")),
+        ] {
+            let mut config = table(
+                r#"[mcp.servers.remote]
+transport = "http"
+url = "https://old.example.test"
+protocol = "legacy""#,
+            );
+            let mut imported = http_input("remote", "https://mcp.example.test");
+            imported.protocol = protocol;
+            imported.headers.push(McpKeyValueInput {
+                key: "Authorization".to_owned(),
+                value: "private-header".to_owned(),
+            });
+            imported.oauth = Some(McpOAuthInput {
+                client_id: Some("client".to_owned()),
+                client_secret: Some("private-client-secret".to_owned()),
+                ..McpOAuthInput::default()
+            });
+            assert!(apply_imported_mcp_server(&mut config, &imported).expect("replace"));
+            // A subsequent save from an older client omits the field.
+            let edited = edit(&http_input("remote", "https://mcp.example.test/updated"));
+            apply_mcp_server(&mut config, &edited).expect("edit server");
+            let entry = mcp_entry(&config, "remote");
+            assert_eq!(
+                entry.get("protocol").and_then(toml::Value::as_str),
+                expected
+            );
+            assert_eq!(
+                entry["headers"]["Authorization"].as_str(),
+                Some("private-header")
+            );
+            assert_eq!(
+                entry["oauth"]["client_secret"].as_str(),
+                Some("private-client-secret")
+            );
+            let rows = mcp_server_settings(&config);
+            assert_eq!(rows[0].protocol, protocol);
+            let serialized = serde_json::to_value(&rows[0]).expect("serialize server");
+            assert_eq!(serialized["protocol"].as_str(), expected);
+            assert!(!serialized.to_string().contains("private-"));
+        }
+    }
+
+    #[test]
+    fn mcp_protocol_rejects_invalid_values_without_downgrading_or_echoing_them() {
+        let input = serde_json::json!({
+            "name": "local", "transport": "stdio", "command": "test", "protocol": "future"
+        });
+        assert!(serde_json::from_value::<McpServerInput>(input).is_err());
+        let mut config = table(
+            r#"[mcp.servers.local]
+transport = "stdio"
+command = "test"
+protocol = "unknown-private-value""#,
+        );
+        let old = config.clone();
+        let mut edited = edit(&stdio_input("local", "test", &[]));
+        let error = apply_mcp_server(&mut config, &edited).expect_err("invalid old protocol");
+        assert!(!error.contains("unknown-private-value"));
+        assert_eq!(config, old);
+        let wire = serde_json::to_string(&mcp_server_settings(&config)).expect("serialize");
+        assert!(!wire.contains("unknown-private-value"));
+        edited.protocol = Some(McpProtocol::Modern);
+        apply_mcp_server(&mut config, &edited).expect("explicit protocol");
+        assert_eq!(
+            mcp_entry(&config, "local")["protocol"].as_str(),
+            Some("2026-07-28")
+        );
+    }
+
+    #[test]
     fn mcp_input_deserializes_from_camel_case_form_payloads() {
         let input: McpServerInput = serde_json::from_value(serde_json::json!({
             "name": "local",
@@ -3052,6 +3162,7 @@ headers = { Authorization = "Bearer other-secret" }
         let before = parsed.clone();
         let imported = McpServerInput {
             name: "existing".to_owned(),
+            protocol: None,
             original_name: None,
             transport: "stdio".to_owned(),
             command: "npx".to_owned(),
@@ -3156,6 +3267,7 @@ headers = { Authorization = "Bearer other-secret" }
         // Remote import: URL is stored verbatim, headers are written, no cwd.
         let remote = McpServerInput {
             name: "remote".to_owned(),
+            protocol: None,
             original_name: None,
             transport: "http".to_owned(),
             command: String::new(),
@@ -3202,6 +3314,7 @@ headers = { Authorization = "Bearer other-secret" }
         let before = parsed.clone();
         let base = McpServerInput {
             name: "incoming".to_owned(),
+            protocol: None,
             original_name: None,
             transport: "stdio".to_owned(),
             command: "echo".to_owned(),
@@ -3277,6 +3390,7 @@ cwd = "/work/imported"
         );
         let form_edit = McpServerInput {
             name: "imported".to_owned(),
+            protocol: None,
             original_name: Some("imported".to_owned()),
             transport: "stdio".to_owned(),
             command: "new".to_owned(),
@@ -3314,6 +3428,7 @@ cwd = "/work/imported"
         // Switching the server to HTTP drops the stdio-only cwd.
         let to_http = McpServerInput {
             name: "imported".to_owned(),
+            protocol: None,
             original_name: Some("imported".to_owned()),
             transport: "http".to_owned(),
             command: String::new(),

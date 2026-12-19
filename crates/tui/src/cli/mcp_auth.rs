@@ -103,6 +103,7 @@ pub async fn auth_command(args: McpAuthArgs) -> Result<i32, CliError> {
         server.oauth_config().cloned(),
         store.clone(),
     )
+    .with_protocol(server.protocol)
     .with_timeout(Duration::from_secs(args.timeout));
     if args.no_browser {
         let label = name.to_owned();

@@ -131,24 +131,7 @@ pub(super) enum CompactionTrigger {
 /// Output length, authentication, invalid requests and transport failures
 /// must retain their original errors.
 pub(super) fn is_context_overflow(error: &ProviderError) -> bool {
-    let ProviderError::Http {
-        status: 400 | 413 | 422,
-        message,
-        ..
-    } = error
-    else {
-        return false;
-    };
-    let detail = message.to_ascii_lowercase();
-    [
-        "context_length_exceeded",
-        "maximum context length",
-        "prompt is too long",
-        "input exceeds the context window",
-        "input is too long for the context window",
-    ]
-    .iter()
-    .any(|marker| detail.contains(marker))
+    super::InputLimit::from_error(error) == Some(super::InputLimit::Context)
 }
 
 /// Split only at a user boundary. In particular a tool call and its results

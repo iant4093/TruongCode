@@ -1,0 +1,556 @@
+//! Stage workspace runtimes with the same loader and broker wiring as startup.
+//! The old host remains live until the destination has been checked twice.
+//! No process-wide directory changes, worktree setup commands or key copying.
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+};
+
+use opencode_core::{
+    background_shells::BackgroundShells, normalize_path, provider::ReasoningEffort,
+};
+use opencode_integrations::{config::ConfigPaths, mcp::McpServerOutcome};
+use opencode_storage::snapshot_history::SnapshotHistory;
+use uuid::Uuid;
+
+use super::{Host, NoticeKind, Overlay, Runtime, SessionRecord};
+use crate::{
+    runtime::canonicalize_workspace,
+    tui::{
+        markdown::sanitize,
+        state::WorkspaceInput,
+        workspace::{
+            DirectoryId, WorkspaceAction, WorkspaceList, WorkspaceMenu, WorkspaceRow,
+            WorkspaceTarget,
+        },
+    },
+    worktrees::{list_worktrees, WorktreeList},
+};
+
+const BUSY: &str =
+    "Workspace changes require an idle primary chat. Finish the current action first.";
+const JOBS: &str =
+    "A background shell is still running in this project. Wait for it to finish or stop it first.";
+const STALE: &str = "The folder or selected chat changed. Check the path and reopen the picker.";
+const STORAGE: &str = "Could not read saved chats. Your current workspace is unchanged.";
+const CONFIG: &str = "Could not load the workspace. Check configuration, model and credentials. Your current workspace is unchanged.";
+const GIT: &str = "Could not read Git worktrees. Open a Git checkout or use /projects.";
+
+type Result<T> = std::result::Result<T, &'static str>;
+
+pub(super) struct Workspaces {
+    current: Option<DirectoryId>,
+    parked: HashMap<PathBuf, Parked>,
+}
+
+struct Parked {
+    directory: DirectoryId,
+    session: Uuid,
+    model: String,
+    effort: Option<Option<ReasoningEffort>>,
+    input: WorkspaceInput,
+    history: SnapshotHistory,
+}
+
+impl Workspaces {
+    pub(super) fn new(root: &Path) -> Self {
+        Self {
+            current: directory_id(root).ok(),
+            parked: HashMap::new(),
+        }
+    }
+}
+
+fn directory_id(path: &Path) -> Result<DirectoryId> {
+    if !path.is_absolute()
+        || path
+            .to_str()
+            .is_none_or(|p| p.chars().any(char::is_control))
+        || Path::new(&normalize_path(path)) != path
+        || canonicalize_workspace(path).map_err(|_| STALE)? != path
+    {
+        return Err(STALE);
+    }
+    let meta = path.symlink_metadata().map_err(|_| STALE)?;
+    if !meta.is_dir() {
+        return Err(STALE);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(DirectoryId {
+            device: meta.dev(),
+            file: meta.ino(),
+        })
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+        // NTFS can retain a timestamp when a directory is recreated. Compare
+        // the volume and file index from an actual directory handle instead.
+        let handle = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .map_err(|_| STALE)?;
+        let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+        // SAFETY: the handle is owned for the call and info is writable.
+        if unsafe { GetFileInformationByHandle(handle.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+            return Err(STALE);
+        }
+        // SAFETY: the successful call initialized the full record.
+        let info = unsafe { info.assume_init() };
+        let mask = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT;
+        if info.dwFileAttributes & mask != FILE_ATTRIBUTE_DIRECTORY {
+            return Err(STALE);
+        }
+        Ok(DirectoryId {
+            device: u64::from(info.dwVolumeSerialNumber),
+            file: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        })
+    }
+}
+
+// Rebind only project-scoped paths. Global config, auth, data and the model
+// catalog may have been supplied explicitly by the caller.
+fn project_paths(trusted: &ConfigPaths, path: &Path) -> ConfigPaths {
+    let project = ConfigPaths::from_roots("", "", path);
+    ConfigPaths {
+        workspace_root: project.workspace_root,
+        project_config: project.project_config,
+        project_opencode_dir: project.project_opencode_dir,
+        project_commands_dir: project.project_commands_dir,
+        project_skills_dir: project.project_skills_dir,
+        project_agents_dir: project.project_agents_dir,
+        project_agent_alias_dir: project.project_agent_alias_dir,
+        project_system_prompt: project.project_system_prompt,
+        ..trusted.clone()
+    }
+}
+
+fn one_line(text: &str) -> String {
+    sanitize(text)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+impl Host {
+    // Parked completions stay readable when returning to a project. Retire
+    // only those completed logs on exit, never kill a newly launched job.
+    pub(super) fn release_parked_shells(&self) {
+        let registry = BackgroundShells::global();
+        for path in self.workspaces.parked.keys() {
+            if let Ok(rows) = self
+                .runtime
+                .repository
+                .list_sessions_for_workspace(&normalize_path(path), None)
+            {
+                for row in rows {
+                    let entries = registry.list(row.id);
+                    if !entries.is_empty()
+                        && entries
+                            .iter()
+                            .all(|job| job.workspace_root() == path && job.status().is_finished())
+                    {
+                        registry.remove_finished(row.id);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) async fn workspace_action(&mut self, session: Uuid, action: WorkspaceAction) {
+        if let Err(message) = self.try_workspace_action(session, action).await {
+            self.state.push_notice(NoticeKind::Warning, message);
+        }
+    }
+
+    async fn try_workspace_action(&mut self, session: Uuid, action: WorkspaceAction) -> Result<()> {
+        self.check_workspace_owner(session)?;
+        match action {
+            WorkspaceAction::Browse {
+                list,
+                query,
+                selected,
+            } => {
+                let rows = self.workspace_rows(&list).await?;
+                if rows.is_empty() {
+                    return Err(
+                        "No available folders. Use /open <folder> to preview a local directory.",
+                    );
+                }
+                self.state.overlay =
+                    Overlay::Workspaces(WorkspaceMenu::new(session, list, rows, &query, selected));
+                Ok(())
+            }
+            WorkspaceAction::Switch(target) => {
+                if self.runtime.workspace_root == target.path {
+                    self.state.push_notice(
+                        NoticeKind::Info,
+                        "Already in this workspace. Use /reload to refresh its configuration.",
+                    );
+                    return Ok(());
+                }
+                self.replace_workspace(target, false).await
+            }
+            WorkspaceAction::Reload => {
+                let target = WorkspaceTarget {
+                    path: self.runtime.workspace_root.clone(),
+                    identity: self.workspaces.current.ok_or(STALE)?,
+                    session: Some(self.session_id),
+                    repository: None,
+                };
+                self.replace_workspace(target, true).await
+            }
+        }
+    }
+
+    pub(super) fn check_workspace_owner(&self, session: Uuid) -> Result<SessionRecord> {
+        if self.session_id != session
+            || self.runner.config().session_id != session
+            || !self.state.workspace_idle(session)
+            || !self.state.overlay.is_none()
+            || self.active_job.is_some()
+            || self.turn_runner.is_some()
+            || self.subtask.is_some()
+            || self.terminal_action.is_some()
+            || self.quitting
+        {
+            return Err(BUSY);
+        }
+        if self.state.workspace_root != self.runtime.workspace_root
+            || Some(directory_id(&self.runtime.workspace_root)?) != self.workspaces.current
+        {
+            return Err(STALE);
+        }
+        let current = self
+            .runtime
+            .repository
+            .get_session(session)
+            .map_err(|_| STORAGE)?
+            .ok_or(STALE)?;
+        if current.workspace_path != self.runtime.workspace_key
+            || current.parent_id.is_some()
+            || self.runner.config().workspace_root != self.runtime.workspace_root
+            || self.runner.mode() != self.state.mode
+            || current.mode != self.state.mode
+        {
+            return Err(STALE);
+        }
+        Ok(current)
+    }
+
+    async fn worktree_inventory(&self) -> Result<WorktreeList> {
+        let active = self.runtime.workspace_root.clone();
+        let data = self.runtime.loaded.paths.data_dir.clone();
+        tokio::task::spawn_blocking(move || list_worktrees(&active, &data))
+            .await
+            .map_err(|_| GIT)?
+            .map_err(|_| GIT)
+    }
+
+    // A parked draft is only ever offered with its original live session.
+    // New projects use the most recent unarchived root, never a worker.
+    fn recent_workspace_chats(&self) -> Result<Vec<SessionRecord>> {
+        let repository = &self.runtime.repository;
+        let flags = repository.session_archives().map_err(|_| STORAGE)?;
+        let mut seen = HashSet::new();
+        let mut chats = repository.list_sessions().map_err(|_| STORAGE)?;
+        chats.retain(|row| {
+            if row.parent_id.is_some() {
+                return false;
+            }
+            let path = Path::new(&row.workspace_path);
+            if path == self.runtime.workspace_root {
+                return row.id == self.session_id;
+            }
+            if let Some(parked) = self.workspaces.parked.get(path) {
+                return row.id == parked.session;
+            }
+            flags.get(&row.id) != Some(&true) && seen.insert(row.workspace_path.clone())
+        });
+        Ok(chats)
+    }
+
+    async fn workspace_rows(&self, list: &WorkspaceList) -> Result<Vec<WorkspaceRow>> {
+        let chats = self.recent_workspace_chats()?;
+        let by_workspace: HashMap<_, _> = chats
+            .iter()
+            .map(|row| (Path::new(&row.workspace_path), row))
+            .collect();
+        let row = |path: &Path,
+                   branch: Option<String>,
+                   repository: Option<String>|
+         -> Result<WorkspaceRow> {
+            let identity = directory_id(path)?;
+            let session = by_workspace.get(path).copied();
+            if let Some(saved) = self.workspaces.parked.get(path) {
+                if saved.directory != identity || Some(saved.session) != session.map(|s| s.id) {
+                    return Err(STALE);
+                }
+            }
+            let mut label = path
+                .file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy()
+                .into_owned();
+            if let Some(branch) = branch {
+                label.push_str(&format!(" · {}", one_line(&branch)));
+            }
+            let resume = session
+                .map(|s| {
+                    let title = one_line(&s.title);
+                    let title = if title.is_empty() {
+                        "Untitled chat"
+                    } else {
+                        &title
+                    };
+                    format!("{} · {title}", s.mode.as_str().to_ascii_uppercase())
+                })
+                .unwrap_or_else(|| "New chat".to_owned());
+            Ok(WorkspaceRow {
+                target: WorkspaceTarget {
+                    path: path.to_path_buf(),
+                    identity,
+                    session: session.map(|s| s.id),
+                    repository,
+                },
+                current: path == self.runtime.workspace_root,
+                label,
+                resume,
+            })
+        };
+        match list {
+            WorkspaceList::Projects => Ok(chats
+                .iter()
+                .filter_map(|s| row(Path::new(&s.workspace_path), None, None).ok())
+                .collect()),
+            WorkspaceList::Folder(input) => {
+                let path = self.runtime.workspace_root.join(input);
+                if !path.is_absolute() {
+                    return Err(STALE);
+                }
+                let path = canonicalize_workspace(&path)
+                    .map_err(|_| "Folder unavailable. Check the path after /open.")?;
+                Ok(vec![row(&path, None, None)?])
+            }
+            WorkspaceList::Worktrees => {
+                let trees = self.worktree_inventory().await?;
+                Ok(trees
+                    .worktrees
+                    .into_iter()
+                    .filter(|tree| !tree.prunable)
+                    .filter_map(|tree| {
+                        let mut branch = tree.branch.unwrap_or_else(|| "detached".to_owned());
+                        if tree.is_main {
+                            branch.push_str(" · main checkout");
+                        }
+                        if tree.locked {
+                            branch.push_str(" · locked");
+                        }
+                        row(
+                            Path::new(&tree.path),
+                            Some(branch),
+                            Some(trees.repo_root.clone()),
+                        )
+                        .ok()
+                    })
+                    .collect())
+            }
+        }
+    }
+
+    async fn validate_target(&self, target: &WorkspaceTarget) -> Result<Option<SessionRecord>> {
+        if let Some(repo) = &target.repository {
+            let inventory = self.worktree_inventory().await?;
+            if &inventory.repo_root != repo
+                || !inventory
+                    .worktrees
+                    .iter()
+                    .any(|tree| !tree.prunable && Path::new(&tree.path) == target.path)
+            {
+                return Err(STALE);
+            }
+        }
+        self.check_workspace_owner(self.session_id)?;
+        if directory_id(&target.path)? != target.identity {
+            return Err(STALE);
+        }
+        if let Some(saved) = self.workspaces.parked.get(&target.path) {
+            if saved.directory != target.identity || Some(saved.session) != target.session {
+                return Err(STALE);
+            }
+        }
+        let rows = self
+            .runtime
+            .repository
+            .list_sessions_for_workspace(&self.runtime.workspace_key, None)
+            .map_err(|_| STORAGE)?;
+        if rows.iter().any(|row| {
+            BackgroundShells::global().list(row.id).iter().any(|entry| {
+                entry.workspace_root() == self.runtime.workspace_root && entry.status().is_running()
+            })
+        }) {
+            return Err(JOBS);
+        }
+        let session = self
+            .recent_workspace_chats()?
+            .into_iter()
+            .find(|row| row.workspace_path == normalize_path(&target.path));
+        if session.as_ref().map(|s| s.id) != target.session {
+            return Err(STALE);
+        }
+        Ok(session)
+    }
+
+    fn chosen_effort(&self) -> Option<Option<ReasoningEffort>> {
+        self.variant_base
+            .is_some()
+            .then_some(self.runtime.reasoning_effort)
+    }
+
+    async fn replace_workspace(&mut self, target: WorkspaceTarget, reload: bool) -> Result<()> {
+        let chat = self.validate_target(&target).await?;
+        let directory = self.workspaces.current.ok_or(STALE)?;
+        let saved = self.workspaces.parked.get(&target.path);
+        let effort = if reload {
+            self.chosen_effort()
+        } else {
+            saved.and_then(|s| s.effort)
+        };
+        let agent = if reload {
+            self.active_agent.clone()
+        } else if let Some(id) = target.session {
+            self.runtime
+                .repository
+                .get_session_agent(id)
+                .map_err(|_| STORAGE)?
+        } else {
+            None
+        };
+        let mut options = self.options.clone();
+        options.workspace_root = target.path.clone();
+        options.mode = chat.as_ref().map_or(self.state.mode, |s| s.mode);
+        options.paths = Some(if reload {
+            self.runtime.loaded.paths.clone()
+        } else {
+            project_paths(&self.runtime.loaded.paths, &target.path)
+        });
+        options.model = if reload {
+            Some(self.runtime.model.id.clone())
+        } else {
+            saved
+                .map(|s| s.model.clone())
+                .or_else(|| chat.as_ref().map(|s| s.model_id.clone()))
+        };
+        let mut build = options
+            .runtime_options()
+            .with_repository(self.runtime.repository.clone());
+        if reload {
+            build = build.with_snapshot_manager(self.runtime.snapshot_manager.clone());
+        }
+        let mut runtime = Runtime::build(build).await.map_err(|_| CONFIG)?;
+        let mcp = runtime.mcp.clone();
+        let lsp = runtime.lsp.clone();
+        // Keep independent transport handles until Host::open succeeds. Every
+        // early return after construction must also reap the staged servers.
+        let prepare = async {
+            if runtime.workspace_root != target.path || self.validate_target(&target).await? != chat {
+                return Err(STALE);
+            }
+            if !reload {
+                if let Some(id) = target.session {
+                    if self.runtime.repository.get_session_agent(id).map_err(|_| STORAGE)? != agent {
+                        return Err(STALE);
+                    }
+                }
+            }
+            if agent.as_deref().is_some_and(|name| runtime.custom_primary_agent(name).is_none()) {
+                return Err("The selected primary agent is unavailable. Check its configuration first.");
+            }
+            if reload {
+                runtime.snapshot_history = self.runtime.snapshot_history.clone();
+            } else if let Some(saved) = saved {
+                runtime.snapshot_history = saved.history.clone();
+            }
+            let mut next = Host::open(runtime, options, chat, agent).map_err(|_| STORAGE)?;
+            if let Some(effort) = effort {
+                next.set_variant(effort, false);
+                if next.variant_base.is_none() {
+                    return Err("The selected reasoning effort is unavailable. Check the model configuration first.");
+                }
+            }
+            Ok(next)
+        }.await;
+        let mut next = match prepare {
+            Ok(next) => next,
+            Err(error) => {
+                mcp.shutdown().await;
+                lsp.shutdown().await;
+                return Err(error);
+            }
+        };
+        next.job_seq = self.job_seq;
+        next.workspaces.parked = std::mem::take(&mut self.workspaces.parked);
+        if reload {
+            // Preserve the actual in-memory transcript, scroll position, token
+            // totals and every unsent input. Only catalogs come from disk.
+            std::mem::swap(&mut next.state, &mut self.state);
+            next.state.commands = std::mem::take(&mut self.state.commands);
+            next.state.agents = std::mem::take(&mut self.state.agents);
+            next.state.catalog_models = std::mem::take(&mut self.state.catalog_models);
+            next.state.workspace_files = std::mem::take(&mut self.state.workspace_files);
+            next.state
+                .recent_models
+                .retain(|id| next.state.catalog_models.iter().any(|m| m.id == *id));
+            next.state.push_notice(
+                NoticeKind::Success,
+                "Workspace reloaded · configuration, prompts, skills and tools refreshed",
+            );
+        } else {
+            if let Some(mut parked) = next.workspaces.parked.remove(&target.path) {
+                next.state.swap_workspace_input(&mut parked.input);
+            }
+            let mut input = WorkspaceInput::default();
+            self.state.swap_workspace_input(&mut input);
+            next.workspaces.parked.insert(
+                self.runtime.workspace_root.clone(),
+                Parked {
+                    directory,
+                    session: self.session_id,
+                    model: self.runtime.model.id.clone(),
+                    effort: self.chosen_effort(),
+                    input,
+                    history: self.runtime.snapshot_history.clone(),
+                },
+            );
+            next.state.view = self.state.view;
+            next.state.push_notice(
+                NoticeKind::Success,
+                "Workspace opened · Ctrl+X P to return to a recent project",
+            );
+        }
+        if next
+            .runtime
+            .mcp_outcomes
+            .iter()
+            .any(|outcome| matches!(outcome, McpServerOutcome::Failed { .. }))
+        {
+            next.state.push_notice(
+                NoticeKind::Warning,
+                "Some MCP servers could not connect. Check global MCP settings.",
+            );
+        }
+        next.state.suppress_repeat = true;
+        let retired = std::mem::replace(self, next);
+        // Background jobs are process-owned. Never cancel them or acknowledge
+        // completion notices while tearing down a transport.
+        retired.runtime.shutdown().await;
+        Ok(())
+    }
+}

@@ -69,11 +69,12 @@
 //! # Transports
 //!
 //! * **Stdio** spawns the configured command with its args, extra env and optional cwd, speaks
-//!   newline-delimited JSON-RPC on stdin/stdout, drains stderr into `tracing` (target
-//!   `opencode_integrations::mcp`) so the child can never block on a full pipe, answers `ping`
+//!   bounded newline-delimited JSON-RPC on stdin/stdout, drains stderr without logging
+//!   its potentially sensitive contents so the child never blocks on a full pipe, answers `ping`
 //!   requests, and kills/reaps the child on [`McpManager::shutdown`] and on drop.
 //! * **Streamable HTTP** POSTs JSON-RPC to the configured URL with the configured headers, accepts
-//!   both `application/json` and `text/event-stream` responses (plus JSON-RPC batches), captures
+//!   bounded `application/json` and `text/event-stream` responses (plus JSON-RPC batches).
+//!   Stateless requests carry per-request metadata, method and routing headers. Legacy mode captures
 //!   and echoes the `Mcp-Session-Id` header returned by `initialize`, sends `MCP-Protocol-Version`
 //!   after the handshake, and sends a best-effort `DELETE` on shutdown. When a non-`initialize`
 //!   request answers HTTP 404 while a session is open (the 2025-06-18 session-expiry signal), the
@@ -111,10 +112,9 @@
 //! protocol by default and drives a heavier worker/service layer; the subset needed here
 //! (`initialize`, `notifications/initialized`, `tools/list`, `tools/call`, `prompts/*`,
 //! `resources/*`) is small and easier to keep deterministic against local mock servers. This
-//! client advertises revision `2025-06-18` and does **not** implement the `2026-07-28` sessionless
-//! handshake (its `_meta` envelope and `supportedVersions` negotiation); servers that only speak
-//! `2026-07-28` are not supported yet. Elicitation, sampling, resource subscriptions and
-//! server-initiated requests beyond `ping` are intentionally out of scope.
+//! client supports the legacy `initialize` handshake and the sessionless `2026-07-28`
+//! revision. The latter uses `server/discover` and self-contained metadata on each request.
+//! Elicitation, sampling and server-initiated requests beyond `ping` are not advertised.
 //!
 //! # OAuth for remote servers (T67)
 //!
@@ -147,6 +147,7 @@ mod client;
 mod http;
 mod limits;
 mod manager;
+mod modern;
 pub mod oauth;
 mod prompts;
 mod protocol;
@@ -178,9 +179,9 @@ pub use prompts::{
     McpPromptArgument, McpPromptInfo, McpPromptMessage, McpPromptResult, McpPromptRole,
 };
 pub use resource_tool::{
-    ListMcpResourcesTool, ReadMcpResourceTool, SubscribeMcpResourceTool,
-    UnsubscribeMcpResourceTool, LIST_MCP_RESOURCES_TOOL, READ_MCP_RESOURCE_TOOL,
-    SUBSCRIBE_MCP_RESOURCE_TOOL, UNSUBSCRIBE_MCP_RESOURCE_TOOL,
+    ListMcpEventsTool, ListMcpResourcesTool, ReadMcpResourceTool, SubscribeMcpResourceTool,
+    UnsubscribeMcpResourceTool, LIST_MCP_EVENTS_TOOL, LIST_MCP_RESOURCES_TOOL,
+    READ_MCP_RESOURCE_TOOL, SUBSCRIBE_MCP_RESOURCE_TOOL, UNSUBSCRIBE_MCP_RESOURCE_TOOL,
 };
 pub use resources::{
     McpResourceCatalog, McpResourceContent, McpResourceInfo, McpResourceRead,
@@ -196,6 +197,23 @@ pub const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// MCP protocol revision advertised in `initialize` (the 2025-06-18 Streamable HTTP revision).
 pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
+
+/// Revision used for self-contained requests after `server/discover`.
+pub const MODERN_PROTOCOL_VERSION: &str = "2026-07-28";
+
+/// Protocol preference from the trusted global MCP registration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum McpProtocol {
+    /// Discover first. Fall back only during initial protocol negotiation.
+    #[serde(rename = "auto")]
+    Auto,
+    /// Use only the session-based handshake.
+    #[serde(rename = "legacy")]
+    Legacy,
+    /// Require a sessionless 2026-07-28 endpoint.
+    #[serde(rename = "2026-07-28")]
+    Modern,
+}
 
 /// Transport for one MCP server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -328,6 +346,9 @@ pub struct McpServerConfig {
     #[serde(default)]
     pub name: String,
     pub transport: McpTransport,
+    /// Omitted for existing registrations, which try `initialize` first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<McpProtocol>,
     #[serde(default)]
     pub command: Option<String>,
     #[serde(default)]
@@ -368,6 +389,7 @@ impl McpServerConfig {
         Self {
             name: name.into(),
             transport: McpTransport::Stdio,
+            protocol: None,
             command: Some(command.into()),
             args: Vec::new(),
             env: BTreeMap::new(),
@@ -386,6 +408,7 @@ impl McpServerConfig {
         Self {
             name: name.into(),
             transport: McpTransport::StreamableHttp,
+            protocol: None,
             command: None,
             args: Vec::new(),
             env: BTreeMap::new(),
@@ -496,6 +519,14 @@ pub enum McpError {
     /// Malformed or unexpected JSON-RPC payload.
     #[error("MCP protocol error: {0}")]
     Protocol(String),
+    /// HTTP endpoint rejected the handshake before negotiation completed.
+    #[error("MCP endpoint rejected {method} (HTTP {status})")]
+    HandshakeRejected {
+        /// Only discovery and initialize can cause a fallback.
+        method: &'static str,
+        /// HTTP status code.
+        status: u16,
+    },
     /// The server answered a request with a JSON-RPC error object.
     #[error("MCP error response {code}: {message}")]
     Rpc {

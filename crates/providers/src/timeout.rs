@@ -123,6 +123,24 @@ pub(crate) fn retry_veto(headers: &reqwest::header::HeaderMap) -> bool {
         .any(|value| value.trim().eq_ignore_ascii_case("false"))
 }
 
+/// A veto must also prevent the runner from immediately resubmitting a
+/// modified request. Even a 413 without a body can trigger a media retry.
+/// Keep unrelated HTTP, quota and authentication errors intact.
+pub(crate) fn veto_repair(error: ProviderError) -> ProviderError {
+    if let ProviderError::Http {
+        status, message, ..
+    } = &error
+    {
+        if let Some(limit) = opencode_core::agent::InputLimit::classify(*status, message) {
+            return ProviderError::Other(format!(
+                "HTTP {status}: {}. The provider disabled retries.",
+                limit.diagnostic()
+            ));
+        }
+    }
+    error
+}
+
 /// A very long server delay is a reason to surface the original status,
 /// not to silently block a turn or retry earlier than requested.
 pub(crate) fn should_retry(error: &ProviderError) -> bool {
@@ -136,6 +154,33 @@ pub(crate) fn should_retry(error: &ProviderError) -> bool {
 mod tests {
     use super::*;
     use opencode_core::StreamChunk;
+
+    #[test]
+    fn retry_veto_also_prevents_pre_stream_context_and_media_repairs() {
+        for (status, message) in [
+            (400, "prompt too long: private echo"),
+            (422, "too many documents"),
+            (413, ""),
+        ] {
+            let error = veto_repair(ProviderError::Http {
+                status,
+                message: message.into(),
+                retry_after: None,
+            });
+            assert!(matches!(&error, ProviderError::Other(text)
+                if text.contains("disabled retries") && !text.contains("private echo")));
+            assert!(!should_retry(&error));
+        }
+        let unrelated = ProviderError::Http {
+            status: 400,
+            message: "invalid field".into(),
+            retry_after: None,
+        };
+        assert!(matches!(
+            veto_repair(unrelated),
+            ProviderError::Http { status: 400, .. }
+        ));
+    }
 
     #[tokio::test]
     async fn progress_restarts_the_inactivity_budget() {

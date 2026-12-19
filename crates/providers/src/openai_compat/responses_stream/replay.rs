@@ -13,7 +13,7 @@ use super::{Decoder, Part};
 const PROVIDER: &str = "openai_responses";
 pub(super) const MAX_ENCRYPTED_BYTES: usize = 4 * 1024 * 1024;
 
-// Tool calls are persisted after all text, and text and summary deltas may
+// Older histories put calls after all text, and text and summary deltas may
 // interleave. Record contiguous runs so we can restore the original items
 // from the canonical messages, without storing a second copy of the text.
 #[derive(Default)]
@@ -78,13 +78,13 @@ impl Scope {
         model: &str,
         credential: &str,
     ) -> Self {
-        let key = blake3::derive_key("TruongCode Responses replay key v1", credential.as_bytes());
-        let mut hasher = blake3::Hasher::new_keyed(&key);
-        for value in [provider, endpoint, model] {
-            hasher.update(&(value.len() as u64).to_le_bytes());
-            hasher.update(value.as_bytes());
-        }
-        Self(hasher.finalize().into())
+        Self(crate::openai_compat::replay_key(
+            "TruongCode Responses replay key v1",
+            provider,
+            endpoint,
+            model,
+            credential,
+        ))
     }
 
     // Bind each payload to the assistant content and calls. Edits and

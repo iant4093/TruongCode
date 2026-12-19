@@ -915,7 +915,7 @@ export function buildMcpPromptArguments(
  * back to the local built-ins when the host menu is unavailable, so the
  * composer always works; when no server exposes prompts nothing is added.
  */
-export function buildDesktopCommands(menu: ComposerMenu | null): ComposerCommand[] {
+export function buildDesktopCommands(menu: ComposerMenu | null, offerSpeed = false): ComposerCommand[] {
   const host = menu?.commands ?? [];
   const byName = new Map<string, ComposerCommand>();
   for (const command of host) {
@@ -955,6 +955,16 @@ export function buildDesktopCommands(menu: ComposerMenu | null): ComposerCommand
       builtin: false,
       mcp: prompt,
     });
+  }
+  // Wait for the workspace's own commands before claiming either alias.
+  if (offerSpeed && menu) {
+    for (const name of ['fast', 'speed']) {
+      if (taken.has(name)) continue;
+      commands.push({
+        name, builtin: true, hint: null, template: null,
+        description: name === 'fast' ? 'Toggle Fast mode for one turn' : 'Cycle model speed',
+      });
+    }
   }
   return commands;
 }

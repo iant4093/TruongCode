@@ -20,6 +20,7 @@ import {
   loadAccessModes,
   parseAccessModes,
   permissionAutoApproved,
+  permissionRootFor,
   rootSessionIdFor,
   saveAccessModes,
   setChatAccessMode,
@@ -244,6 +245,20 @@ describe('root chat resolution (permissions allowed for a session subtree)', () 
     expect(requestAccess('child')).toBe('acceptAll');
     expect(requestAccess('grandchild')).toBe('acceptAll');
     expect(requestAccess('other-child')).toBe('ask');
+  });
+
+  it('requires one complete live owner for automatic permission decisions', () => {
+    expect(permissionRootFor(sessions, 'grandchild', 'root', [])).toBe('root');
+    expect(permissionRootFor(sessions, 'grandchild', null, ['root'])).toBe('root');
+    expect(permissionRootFor(sessions, 'grandchild', null, ['child'])).toBe('root');
+    expect(permissionRootFor(sessions, 'child', 'other-root', [])).toBeNull();
+    expect(permissionRootFor(sessions, 'child', null, [])).toBeNull();
+    expect(permissionRootFor(sessions, 'orphan', null, ['orphan'])).toBeNull();
+    expect(permissionRootFor(sessions, 'unknown', 'unknown', ['unknown'])).toBeNull();
+    const ambiguous = [...sessions, session('child', 'other-root')];
+    expect(permissionRootFor(ambiguous, 'grandchild', 'root', ['other-root'])).toBeNull();
+    expect(permissionRootFor([session('a', 'b'), session('b', 'a')], 'a', null, ['a'])).toBeNull();
+    expect(permissionRootFor([session('new')], 'new', null, ['new'])).toBeNull();
   });
 });
 

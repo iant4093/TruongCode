@@ -129,7 +129,9 @@ fn run_mock_stdio_server(mode: &str) {
             continue;
         };
         let params = message.get("params").cloned().unwrap_or(Value::Null);
-        let response = if live {
+        let response = if mode == "modern" {
+            modern_reply(&id, method, &params)
+        } else if live {
             live_response(mode, &id, method, &params, live_changed)
         } else {
             match method {
@@ -4814,4 +4816,340 @@ async fn http_error_diagnostic_is_bounded_even_when_the_body_never_finishes() {
     assert!(!error.contains("HIDDEN_TAIL"));
     server.abort();
     manager.shutdown().await;
+}
+
+fn modern_reply(id: &Value, method: &str, params: &Value) -> Value {
+    let meta = &params["_meta"];
+    if method == "initialize" {
+        return rpc_error(id, -32601, "use discovery");
+    }
+    if meta["io.modelcontextprotocol/protocolVersion"] != "2026-07-28"
+        || meta["io.modelcontextprotocol/clientInfo"]["name"] != "opencode-rs"
+        || !meta["io.modelcontextprotocol/clientCapabilities"]["extensions"]
+            ["io.modelcontextprotocol/events"]
+            .is_object()
+    {
+        return rpc_error(id, -32022, "missing metadata");
+    }
+    let result = match method {
+        "server/discover" => json!({
+            "resultType":"complete", "supportedVersions":["2026-07-28"], "ttlMs":1000,
+            "capabilities":{"tools":{},"extensions":{"io.modelcontextprotocol/events":{}}},
+            "instructions":"Current protocol fixture"
+        }),
+        "tools/list" => json!({
+            "resultType":"complete", "ttlMs":1000, "tools":[
+                {"name":"ping","description":"return a string","inputSchema":{
+                    "type":"object", "properties":{
+                        "place":{"type":"object","properties":{
+                            "label":{"type":"string","x-mcp-header":"Place"}
+                        }},
+                        "count":{"type":"integer","x-mcp-header":"Count"},
+                        "omit":{"type":"string","x-mcp-header":"Omit"}
+                    }
+                }},
+                {"name":"badname","inputSchema":{"type":"object","properties":{
+                    "client":{"type":"string","x-mcp-header":"X\r\nFoo"}
+                }}},
+                {"name":"ambiguous","inputSchema":{"type":"object","properties":{
+                    "left":{"type":"boolean","x-mcp-header":"Test"},
+                    "right":{"type":"string","x-mcp-header":"test"}
+                }}},
+                {"name":"conditional","inputSchema":{"oneOf":[{"properties":{
+                    "left":{"type":"boolean","x-mcp-header":"Test"}
+                }}]}}
+            ]
+        }),
+        "tools/call" => json!({"resultType":"complete","content":[{"type":"text","text":"pong"}]}),
+        "events/list" if params.get("cursor").is_none() => json!({
+            "resultType":"complete", "ttlMs":100, "events":[
+                {"name":"issue.opened","description":"new issue","delivery":["poll","push"],
+                 "inputSchema":{"type":"object"},"payloadSchema":{"type":"object"}},
+                {"name":"skip","delivery":["poll"],"inputSchema":{},"payloadSchema":{}},
+                {"name":"malformed","delivery":["push"],"inputSchema":[],"payloadSchema":{}}
+            ],"nextCursor":"second"
+        }),
+        "events/list" if params["cursor"] == "second" => json!({
+            "resultType":"complete","ttlMs":100,"events":[
+                {"name":"issue.closed","delivery":["push"],"inputSchema":{},"payloadSchema":{}}
+            ]
+        }),
+        _ => return rpc_error(id, -32601, "unexpected method"),
+    };
+    rpc_result(id, result)
+}
+
+#[tokio::test]
+async fn stateless_stdio_negotiates_discovers_push_events_and_checks_permission() {
+    use opencode_integrations::mcp::{ListMcpEventsTool, McpProtocol};
+    let temp = TempDir::new().unwrap();
+    let manager = McpManager::with_timeout(SMALL_TIMEOUT);
+    for (name, protocol) in [
+        ("explicit", Some(McpProtocol::Modern)),
+        ("auto", Some(McpProtocol::Auto)),
+        ("existing", None),
+    ] {
+        let mut config = stdio_config(name, "modern", None);
+        config.protocol = protocol;
+        let info = manager.connect(&config).await.unwrap();
+        assert_eq!(info.tool_count, 1);
+        assert!(info.has_instructions);
+        let (ctx, _) = allowing_context(&temp);
+        assert_eq!(
+            find_tool(&manager.tools(), &format!("{name}_ping"))
+                .execute(json!({}), &ctx)
+                .await
+                .unwrap()
+                .content,
+            "pong"
+        );
+    }
+    assert!(manager.supports_events());
+    let events = ListMcpEventsTool::new(manager.clone());
+    assert!(events.is_read_only());
+    assert_eq!(events.definition().name, "list_mcp_events");
+    let (ctx, permissions) = allowing_context(&temp);
+    let result = events
+        .execute(json!({"server":"auto"}), &ctx)
+        .await
+        .unwrap();
+    let data: Value = serde_json::from_str(&result.content).unwrap();
+    assert_eq!(data["events"].as_array().unwrap().len(), 2);
+    assert_eq!(data["events"][0]["server"], "auto");
+    assert_eq!(data["events"][0]["event"], "issue.opened");
+    assert_eq!(data["events"][1]["event"], "issue.closed");
+    assert_eq!(data["events"][0]["args"]["type"], "object");
+    assert_eq!(data["events"][0]["data"]["type"], "object");
+    assert_eq!(data["truncated"], false);
+    assert!(data["notice"].as_str().unwrap().contains("untrusted"));
+    assert_eq!(permissions.recorded()[0].action, PermissionAction::Mcp);
+    permissions.set_decision(PermissionDecision::Deny);
+    assert!(events
+        .execute(json!({"server":"auto"}), &ctx)
+        .await
+        .is_err());
+    assert!(events
+        .execute(json!({"server":"auto","subscribe":true}), &ctx)
+        .await
+        .is_err());
+    manager.shutdown().await;
+    assert!(!manager.supports_events());
+}
+
+#[tokio::test]
+async fn stateless_only_rejects_legacy_while_auto_negotiates_a_fresh_session() {
+    use opencode_integrations::mcp::McpProtocol;
+    let manager = McpManager::with_timeout(SMALL_TIMEOUT);
+    let mut config = stdio_config("strict", "normal", None);
+    config.protocol = Some(McpProtocol::Modern);
+    assert!(manager.connect(&config).await.is_err());
+    config.protocol = Some(McpProtocol::Auto);
+    let connected = manager.connect(&config).await.unwrap();
+    assert!(connected.tool_count > 0);
+    assert!(!manager.supports_events());
+    manager.shutdown().await;
+}
+
+impl HttpMock {
+    async fn stateless(rejected: Option<i64>) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let shutdown = CancellationToken::new();
+        let task = tokio::spawn({
+            let requests = requests.clone();
+            let shutdown = shutdown.clone();
+            async move {
+                loop {
+                    let (mut stream, _) = tokio::select! {
+                        _ = shutdown.cancelled() => break,
+                        accepted = listener.accept() => accepted.unwrap(),
+                    };
+                    let Some(request) = read_http_request(&mut stream).await.unwrap() else {
+                        continue;
+                    };
+                    let method = request.rpc_method().unwrap_or_default();
+                    let id = &request.body["id"];
+                    let result = match rejected {
+                        Some(code) => rpc_error(id, code, "rejected"),
+                        None => modern_reply(id, method, &request.body["params"]),
+                    };
+                    // A bad server may send a legacy identifier even on a stateless reply.
+                    // The client must neither reuse it nor DELETE it on shutdown.
+                    requests.lock().unwrap().push(request);
+                    let status = if rejected.is_some() { 400 } else { 200 };
+                    write_http_response(
+                        &mut stream,
+                        status,
+                        "Test",
+                        &[
+                            ("Content-Type", "application/json"),
+                            ("Mcp-Session-Id", "never-reuse"),
+                        ],
+                        result.to_string().as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                }
+            }
+        });
+        Self {
+            addr,
+            requests,
+            shutdown,
+            task,
+        }
+    }
+}
+
+#[tokio::test]
+async fn stateless_http_matches_body_routing_encodes_headers_and_ignores_session_ids() {
+    use opencode_integrations::mcp::McpProtocol;
+    let mock = HttpMock::stateless(None).await;
+    let manager = McpManager::with_timeout(SMALL_TIMEOUT);
+    let mut config = mock.config("current");
+    config.protocol = Some(McpProtocol::Auto);
+    for header in [
+        "Mcp-Protocol-Version",
+        "Mcp-Method",
+        "Mcp-Name",
+        "Mcp-Param-Unset",
+        "Mcp-Session-Id",
+    ] {
+        config.headers.insert(header.into(), "ignored".into());
+    }
+    let connected = manager.connect(&config).await.unwrap();
+    assert_eq!(connected.tool_count, 1);
+    let tool = find_tool(&manager.tools(), "current_ping");
+    let temp = TempDir::new().unwrap();
+    let (ctx, _) = allowing_context(&temp);
+    for value in [
+        "Berlin",
+        "trailing ",
+        "大阪",
+        "=?base64?literal?=",
+        "line\r\nInjected: blocked",
+    ] {
+        let input = json!({"place":{"label":value},"count":-7,"omit":null});
+        let output = tool.execute(input.clone(), &ctx).await.unwrap();
+        assert_eq!(output.content, "pong");
+        let sent = mock.recorded();
+        let last = sent.last().unwrap();
+        assert_eq!(last.body["params"]["arguments"], input);
+        assert_eq!(last.header("mcp-name"), Some("ping"));
+        assert_eq!(last.header("mcp-param-count"), Some("-7"));
+        assert_eq!(last.header("mcp-param-omit"), None);
+        assert_eq!(last.header("injected"), None);
+        let expected = if value == "Berlin" {
+            value.to_owned()
+        } else {
+            format!(
+                "=?base64?{}?=",
+                opencode_core::encode_base64(value.as_bytes())
+            )
+        };
+        assert_eq!(last.header("mcp-param-place"), Some(expected.as_str()));
+    }
+    for invalid in [json!(9007199254740992_i64), json!(3.2), json!("1")] {
+        assert!(tool.execute(json!({"count":invalid}), &ctx).await.is_err());
+    }
+    manager.shutdown().await;
+    let requests = mock.recorded();
+    assert_eq!(requests.len(), 7);
+    assert_eq!(requests[0].rpc_method(), Some("server/discover"));
+    assert_eq!(requests[1].rpc_method(), Some("tools/list"));
+    for sent in &requests {
+        assert_eq!(sent.method, "POST");
+        assert_eq!(sent.header("mcp-method"), sent.rpc_method());
+        assert_eq!(sent.header("mcp-protocol-version"), Some("2026-07-28"));
+        assert_eq!(sent.header("authorization"), Some("Bearer test-token"));
+        assert_eq!(sent.header("mcp-session-id"), None);
+        assert_eq!(sent.header("mcp-param-unset"), None);
+        if sent.rpc_method() != Some("tools/call") {
+            assert_eq!(sent.header("mcp-name"), None);
+        }
+    }
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn stateless_http_negotiates_before_any_tool_and_never_downgrades_modern_errors() {
+    use opencode_integrations::mcp::McpProtocol;
+    for code in [-32022, -32020] {
+        let mock = HttpMock::stateless(Some(code)).await;
+        let manager = McpManager::with_timeout(SMALL_TIMEOUT);
+        let mut config = mock.config("modern");
+        config.protocol = Some(McpProtocol::Auto);
+        assert!(
+            matches!(manager.connect(&config).await,Err(McpError::Rpc{code: actual,..}) if actual == code)
+        );
+        assert_eq!(mock.recorded().len(), 1);
+        mock.stop().await;
+    }
+    let mock = HttpMock::start(HttpMode::Json).await;
+    let manager = McpManager::with_timeout(SMALL_TIMEOUT);
+    let mut config = mock.config("fallback");
+    config.protocol = Some(McpProtocol::Auto);
+    assert!(manager.connect(&config).await.unwrap().tool_count > 0);
+    let calls = mock.recorded();
+    assert_eq!(calls[0].rpc_method(), Some("server/discover"));
+    assert_eq!(calls[1].rpc_method(), Some("initialize"));
+    assert!(calls[1].header("mcp-method").is_none());
+    assert!(calls[1].header("mcp-protocol-version").is_none());
+    manager.shutdown().await;
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn discovery_bounds_http_responses_and_rejects_uncorrelated_modern_errors_without_fallback() {
+    use opencode_integrations::mcp::McpProtocol;
+    for (content_type, status, body, reason) in [
+        (
+            "application/json",
+            400,
+            rpc_error(&Value::Null, -32022, "unsupported version").to_string(),
+            "mismatched request id",
+        ),
+        (
+            "application/json",
+            200,
+            " ".repeat(1024 * 1024 + 1),
+            "exceeded",
+        ),
+        (
+            "text/event-stream",
+            200,
+            format!("data: {}", "x".repeat(1024 * 1024)),
+            "exceeded",
+        ),
+    ] {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_http_request(&mut stream).await.unwrap().unwrap();
+            assert_eq!(request.rpc_method(), Some("server/discover"));
+            // Close the listener after this single handshake so an unexpected
+            // second connection immediately fails the protocol-error assertion.
+            drop(listener);
+            let _ = write_http_response(
+                &mut stream,
+                status,
+                "Fixture",
+                &[("Content-Type", content_type)],
+                body.as_bytes(),
+            )
+            .await;
+        });
+        let mut config = McpServerConfig::streamable_http("bounded", url);
+        config.protocol = Some(McpProtocol::Auto);
+        let manager = McpManager::with_timeout(SMALL_TIMEOUT);
+        let error = manager.connect(&config).await.unwrap_err();
+        assert!(
+            matches!(error, McpError::Protocol(_)) && error.to_string().contains(reason),
+            "{error:?}"
+        );
+        server.await.unwrap();
+        manager.shutdown().await;
+    }
 }

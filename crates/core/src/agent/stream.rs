@@ -35,10 +35,14 @@ pub(crate) enum StreamStop {
 /// are cumulative snapshots, so the latest one wins.
 #[derive(Debug, Default)]
 pub(crate) struct StepAccumulator {
-    /// Content parts in stream order (text / reasoning; tool calls are appended
+    /// Content parts in stream order (text / reasoning; tool calls are inserted
     /// by [`StepAccumulator::finish_pending`] once the full arguments are known).
     pub(crate) parts: Vec<MessagePart>,
-    pending: Vec<PendingCall>,
+    // The first header fixes each tool's position, even when argument deltas
+    // arrive interleaved with other calls or the next signed thinking block.
+    pending: Vec<(usize, PendingCall)>,
+    separate_reasoning: bool,
+    pub(crate) service_tier: Option<crate::ServiceTier>,
     pub(crate) usage: TokenUsage,
     pub(crate) saw_usage: bool,
 }
@@ -59,9 +63,30 @@ impl StepAccumulator {
         message_id: Uuid,
         events: &EventBus,
     ) -> Result<(), ProviderError> {
+        // A signature may arrive in fragments, with no thinking text at all.
+        // Defer splitting until content arrives so empty blocks and cancelled
+        // streams never add a phantom part to the persisted history.
+        let after_tool = self
+            .pending
+            .last()
+            .is_some_and(|(at, _)| *at == self.parts.len());
+        if matches!(
+            &chunk,
+            StreamChunk::ReasoningDelta(_) | StreamChunk::ReasoningSignature(_)
+        ) && (std::mem::take(&mut self.separate_reasoning) || after_tool)
+            && matches!(self.parts.last(), Some(MessagePart::Reasoning { .. }))
+        {
+            self.parts.push(MessagePart::reasoning("", None));
+        }
         match chunk {
+            StreamChunk::ReasoningBoundary => self.separate_reasoning = true,
+            StreamChunk::ServiceTier(tier) => self.service_tier = Some(tier),
             StreamChunk::TextDelta(delta) => {
-                append_text(&mut self.parts, &delta);
+                if after_tool {
+                    self.parts.push(MessagePart::text(&delta));
+                } else {
+                    append_text(&mut self.parts, &delta);
+                }
                 events.publish(AgentEvent::TextDelta {
                     session_id,
                     message_id,
@@ -84,10 +109,10 @@ impl StepAccumulator {
             }
             StreamChunk::ToolCallStart { call_id, name } => self.start_call(call_id, name)?,
             StreamChunk::ToolCallArgsDelta { call_id, delta } => {
-                let call = self
+                let (_, call) = self
                     .pending
                     .iter_mut()
-                    .find(|c| c.call_id == call_id)
+                    .find(|(_, c)| c.call_id == call_id)
                     .ok_or_else(|| ProviderError::Stream {
                         message: "tool arguments arrived before the tool call started".into(),
                     })?;
@@ -109,7 +134,11 @@ impl StepAccumulator {
                 message: "tool call is missing an id".into(),
             });
         }
-        if let Some(existing) = self.pending.iter_mut().find(|call| call.call_id == call_id) {
+        if let Some((_, existing)) = self
+            .pending
+            .iter_mut()
+            .find(|(_, call)| call.call_id == call_id)
+        {
             // A relay may repeat an initial header before sending any input.
             // Never splice another operation's arguments into the first call.
             if !existing.raw_arguments.is_empty()
@@ -124,24 +153,34 @@ impl StepAccumulator {
             }
             return Ok(());
         }
-        self.pending.push(PendingCall {
-            call_id,
-            name,
-            raw_arguments: String::new(),
-        });
+        self.pending.push((
+            self.parts.len(),
+            PendingCall {
+                call_id,
+                name,
+                raw_arguments: String::new(),
+            },
+        ));
         Ok(())
     }
 
-    /// Parse every pending call's complete argument string and append the
-    /// resulting [`MessagePart::ToolCall`] parts (in start order) to `parts`.
+    /// Insert the completed calls at their original stream positions.
     ///
     /// Used both for completed steps and for interrupted (cancelled / failed)
     /// partial messages, so every emitted call ends up in the persisted
     /// assistant message and can receive a matching tool result.
     pub(crate) fn finish_pending(&mut self) -> Vec<ParsedCall> {
+        if self.pending.is_empty() {
+            return Vec::new();
+        }
         let pending = std::mem::take(&mut self.pending);
         let mut calls = Vec::with_capacity(pending.len());
-        for pending_call in pending {
+        let mut content = std::mem::take(&mut self.parts).into_iter();
+        self.parts.reserve(content.len() + pending.len());
+        let mut cursor = 0;
+        for (at, pending_call) in pending {
+            self.parts.extend(content.by_ref().take(at - cursor));
+            cursor = at;
             let call = ParsedCall::from_pending(&pending_call);
             self.parts.push(MessagePart::tool_call(
                 call.call_id.clone(),
@@ -150,6 +189,7 @@ impl StepAccumulator {
             ));
             calls.push(call);
         }
+        self.parts.extend(content);
         calls
     }
 }
@@ -363,6 +403,49 @@ mod tests {
                 "read",
                 serde_json::json!({"path": "a.txt"})
             )]
+        );
+    }
+
+    #[test]
+    fn deferred_calls_keep_their_position_across_text_and_signed_blocks() {
+        let mut step = StepAccumulator::new();
+        for chunk in [
+            StreamChunk::TextDelta("before".into()),
+            StreamChunk::ToolCallStart {
+                call_id: "a".into(),
+                name: "read".into(),
+            },
+            StreamChunk::TextDelta("after".into()),
+            StreamChunk::ReasoningSignature("one".into()),
+            StreamChunk::ToolCallStart {
+                call_id: "b".into(),
+                name: "list".into(),
+            },
+            StreamChunk::ReasoningDelta("second".into()),
+            StreamChunk::ReasoningSignature("two".into()),
+            StreamChunk::ToolCallArgsDelta {
+                call_id: "b".into(),
+                delta: "{}".into(),
+            },
+            StreamChunk::ToolCallArgsDelta {
+                call_id: "a".into(),
+                delta: r#"{"path":"f"}"#.into(),
+            },
+        ] {
+            apply(&mut step, chunk);
+        }
+        let calls = step.finish_pending();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            step.parts,
+            vec![
+                MessagePart::text("before"),
+                MessagePart::tool_call("a", "read", serde_json::json!({"path":"f"})),
+                MessagePart::text("after"),
+                MessagePart::reasoning("", Some("one".into())),
+                MessagePart::tool_call("b", "list", serde_json::json!({})),
+                MessagePart::reasoning("second", Some("two".into())),
+            ]
         );
     }
 

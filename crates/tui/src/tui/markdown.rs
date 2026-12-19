@@ -24,6 +24,7 @@ use syntect::easy::HighlightLines;
 use syntect::highlighting::{FontStyle, ThemeSet};
 use syntect::parsing::SyntaxSet;
 
+use crate::tui::display::DiffWrap;
 use crate::tui::theme::Theme;
 
 /// How overflow beyond the available width is handled.
@@ -510,12 +511,22 @@ pub fn render_code(
     width: usize,
     theme: &Theme,
 ) -> Vec<Line<'static>> {
+    render_code_with(code, lang, width, theme, DiffWrap::Column)
+}
+
+fn render_code_with(
+    code: &str,
+    lang: Option<&str>,
+    width: usize,
+    theme: &Theme,
+    diff_wrap: DiffWrap,
+) -> Vec<Line<'static>> {
     let clean = sanitize(code);
     let normalized = lang
         .map(|value| value.trim().to_ascii_lowercase())
         .filter(|value| !value.is_empty());
     if matches!(normalized.as_deref(), Some("diff") | Some("patch")) {
-        return render_diff(&clean, width, theme);
+        return render_diff_with(&clean, width, theme, diff_wrap);
     }
     let gutter = vec![Span::styled("  │ ", theme.muted_style())];
     let header = Line::from(vec![
@@ -552,6 +563,15 @@ fn diff_header(line: &str) -> bool {
 /// red, hunk headers mint, file headers copper, context muted. Long lines
 /// hard-wrap and keep their background tint.
 pub fn render_diff(diff: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+    render_diff_with(diff, width, theme, DiffWrap::Column)
+}
+
+pub(super) fn render_diff_with(
+    diff: &str,
+    width: usize,
+    theme: &Theme,
+    diff_wrap: DiffWrap,
+) -> Vec<Line<'static>> {
     let clean = sanitize(diff);
     let width = width.max(1);
     let mut out: Vec<Line<'static>> = Vec::new();
@@ -592,8 +612,25 @@ pub fn render_diff(diff: &str, width: usize, theme: &Theme) -> Vec<Line<'static>
         } else {
             (Style::new().fg(theme.text), false)
         };
-        let line = Line::from(Span::styled(raw.to_owned(), style));
-        for mut wrapped in wrap_line(line, width, WrapMode::Hard, &[]) {
+        let rows = if diff_wrap == DiffWrap::Off {
+            vec![Line::from(Span::styled(
+                truncate_display(raw, width),
+                style,
+            ))]
+        } else {
+            let mode = if diff_wrap == DiffWrap::Word {
+                WrapMode::Word
+            } else {
+                WrapMode::Hard
+            };
+            wrap_line(
+                Line::from(Span::styled(raw.to_owned(), style)),
+                width,
+                mode,
+                &[],
+            )
+        };
+        for mut wrapped in rows {
             if fill_row {
                 let remaining = width.saturating_sub(wrapped.width());
                 if remaining > 0 {
@@ -698,6 +735,15 @@ fn is_horizontal_rule(trimmed: &str) -> bool {
 
 /// Render a Markdown document to wrapped terminal lines.
 pub fn render_markdown(text: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+    render_markdown_with(text, width, theme, DiffWrap::Column)
+}
+
+pub(super) fn render_markdown_with(
+    text: &str,
+    width: usize,
+    theme: &Theme,
+    diff_wrap: DiffWrap,
+) -> Vec<Line<'static>> {
     let clean = sanitize(text);
     let width = width.max(1);
     let mut out: Vec<Line<'static>> = Vec::new();
@@ -713,7 +759,13 @@ pub fn render_markdown(text: &str, width: usize, theme: &Theme) -> Vec<Line<'sta
         if in_fence {
             if fence_closing(trimmed, &fence_marker) {
                 let code = code_buffer.join("\n");
-                out.extend(render_code(&code, fence_lang.as_deref(), width, theme));
+                out.extend(render_code_with(
+                    &code,
+                    fence_lang.as_deref(),
+                    width,
+                    theme,
+                    diff_wrap,
+                ));
                 code_buffer.clear();
                 in_fence = false;
                 previous_blank = false;
@@ -814,7 +866,13 @@ pub fn render_markdown(text: &str, width: usize, theme: &Theme) -> Vec<Line<'sta
     }
     if in_fence {
         let code = code_buffer.join("\n");
-        out.extend(render_code(&code, fence_lang.as_deref(), width, theme));
+        out.extend(render_code_with(
+            &code,
+            fence_lang.as_deref(),
+            width,
+            theme,
+            diff_wrap,
+        ));
     }
     if out.is_empty() {
         out.push(Line::default());

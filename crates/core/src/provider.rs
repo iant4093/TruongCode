@@ -105,6 +105,15 @@ pub struct CompletionRequest {
     pub prompt_cache_breakpoints: Vec<PromptCacheBreakpoint>,
 }
 
+/// Processing tier reported by a native provider. A requested fast turn
+/// may run at standard speed when the provider downgrades it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceTier {
+    Standard,
+    Fast,
+}
+
 /// Incremental provider output.
 ///
 /// The final successful item must be `Done`; a stream that ends without
@@ -116,6 +125,11 @@ pub enum StreamChunk {
     TextDelta(String),
     ReasoningDelta(String),
     ReasoningSignature(String),
+    /// Begin a distinct provider reasoning block even if the preceding block
+    /// was also reasoning. Its signature covers only the following block.
+    ReasoningBoundary,
+    /// Effective processing tier for usage estimates.
+    ServiceTier(ServiceTier),
     /// Complete, adapter-validated local state. Never published as a delta.
     ProviderReplay(ProviderReplay),
     ToolCallStart {
@@ -217,6 +231,22 @@ pub trait Provider: Send + Sync {
     /// the adapter. Once the stream yields an item, adapters must not retry
     /// silently; mid-stream failures surface as `Err` stream items.
     async fn stream(&self, request: CompletionRequest) -> Result<ProviderStream, ProviderError>;
+
+    /// True only for a verified endpoint, provider and model combination.
+    fn supports_fast_mode(&self, _model: &str) -> bool {
+        false
+    }
+
+    /// Opt in to premium processing for this request. Unsupported routes fail
+    /// before sending a request. Ordinary completions always use [`Self::stream`].
+    async fn stream_fast(
+        &self,
+        _request: CompletionRequest,
+    ) -> Result<ProviderStream, ProviderError> {
+        Err(ProviderError::Unsupported {
+            message: "Fast mode is unavailable on this model and provider.".to_owned(),
+        })
+    }
 }
 
 #[cfg(test)]

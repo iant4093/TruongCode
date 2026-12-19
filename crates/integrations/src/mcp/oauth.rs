@@ -18,6 +18,8 @@
 //!   `redirect_uri` (pre-registered loopback) and `auth_server_metadata_url`;
 //!   `oauth = true` / `oauth = false` are also accepted. Project-scoped MCP
 //!   entries remain ignored, so a workspace can never inject OAuth settings.
+//!   The registration's protocol preference also applies when requesting
+//!   a protected-resource challenge before sign-in or token refresh.
 //! * **Tokens** — a separate `0600` JSON file (`mcp-oauth.json`, next to
 //!   `auth.toml` in `$XDG_DATA_HOME/opencode-rs`, atomic temp-file + rename,
 //!   never in the repo, config, logs or webview). Each server entry holds the
@@ -49,7 +51,7 @@
 //! variant other than the MCP server URL; token refresh is serialized inside
 //! one process (the atomic file write keeps concurrent processes from
 //! corrupting the store, but two processes refreshing the same rotating token
-//! can still race); no `2026-07-28` protocol support.
+//! can still race).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -68,7 +70,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use super::McpOAuthConfig;
+use super::{modern, protocol, McpOAuthConfig, McpProtocol};
 
 /// File name of the OAuth token store (inside the app data directory, next to
 /// `auth.toml`). Never committed, never inside the repository.
@@ -1105,45 +1107,98 @@ fn as_metadata_candidates(issuer: &Url) -> Vec<Url> {
         .collect()
 }
 
-/// Send a minimal unauthenticated MCP `initialize` POST to capture a `401`'s
-/// `WWW-Authenticate` challenge (RFC 9728 `resource_metadata` hint).
+/// Only a rejected protocol probe permits a second unauthenticated request.
+/// In particular a 401 without a metadata hint is still an auth response.
+async fn retry_challenge_probe(response: reqwest::Response, modern: bool) -> bool {
+    let status = response.status().as_u16();
+    let rejected = matches!(status, 400 | 404 | 405 | 406 | 415 | 500);
+    if !rejected && status != 200 {
+        return false;
+    }
+    if response.headers().get(CONTENT_TYPE).is_some_and(|v| {
+        v.to_str()
+            .is_ok_and(|s| s.to_ascii_lowercase().contains("text/event-stream"))
+    }) {
+        return false;
+    }
+    let Ok(bytes) = read_bounded(response, "MCP challenge").await else {
+        return false;
+    };
+    let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return modern && rejected;
+    };
+    if let Some(code) = payload["error"]["code"].as_i64() {
+        // A sessionless HeaderMismatch or UnsupportedProtocolVersion must
+        // never cause an Auto registration to downgrade to a legacy probe.
+        return if modern {
+            matches!(code, -32602..=-32600)
+        } else {
+            matches!(code, -32601 | -32022)
+        };
+    }
+    modern && rejected && payload.get("jsonrpc").is_none()
+}
+
+/// Capture a 401 challenge using the same wire format as the MCP transport.
+/// Never carry custom headers, tokens or a session across probes. Both
+/// attempts share a single discovery deadline.
 async fn probe_resource_challenge(
     http: &reqwest::Client,
     server_url: &Url,
+    preference: Option<McpProtocol>,
 ) -> Option<BearerChallenge> {
-    let body = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": super::MCP_PROTOCOL_VERSION,
-            "capabilities": {},
-            "clientInfo": { "name": "opencode-rs", "version": env!("CARGO_PKG_VERSION") }
+    let attempts: &[bool] = match preference {
+        Some(McpProtocol::Modern) => &[true],
+        Some(McpProtocol::Legacy) => &[false],
+        Some(McpProtocol::Auto) => &[true, false],
+        None => &[false, true],
+    };
+    let deadline = tokio::time::Instant::now() + DISCOVERY_TIMEOUT;
+    for (index, &sessionless) in attempts.iter().enumerate() {
+        let retry = index + 1 < attempts.len();
+        let (method, params) = if sessionless {
+            ("server/discover", modern::params(serde_json::json!({})))
+        } else {
+            ("initialize", protocol::initialize_params())
+        };
+        let message = protocol::request_message(1, method, Some(params));
+        let mut headers = HeaderMap::new();
+        if sessionless {
+            modern::route(&mut headers, &message, method, None).ok()?;
         }
-    });
-    let response = http
-        .post(server_url.clone())
-        .timeout(DISCOVERY_TIMEOUT)
-        .header(ACCEPT, "application/json, text/event-stream")
-        .header(CONTENT_TYPE, "application/json")
-        .body(body.to_string())
-        .send()
-        .await
-        .ok()?;
-    if response.status() != StatusCode::UNAUTHORIZED {
-        return None;
+        let remaining = deadline.checked_duration_since(tokio::time::Instant::now())?;
+        let timeout = if sessionless && retry {
+            remaining / 2
+        } else {
+            remaining
+        };
+        let response = http
+            .post(server_url.clone())
+            .timeout(timeout)
+            .header(ACCEPT, "application/json, text/event-stream")
+            .header(CONTENT_TYPE, "application/json")
+            .headers(headers)
+            .body(message.to_string())
+            .send()
+            .await;
+        let response = match response {
+            Ok(response) => response,
+            Err(error) if retry && sessionless && error.is_timeout() => continue,
+            Err(_) => return None,
+        };
+        if response.status() == StatusCode::UNAUTHORIZED {
+            return response
+                .headers()
+                .get_all(WWW_AUTHENTICATE)
+                .iter()
+                .filter_map(|value| value.to_str().ok().map(parse_www_authenticate))
+                .find(|challenge| challenge.resource_metadata.is_some());
+        }
+        if !retry || !retry_challenge_probe(response, sessionless).await {
+            break;
+        }
     }
-    let header = response
-        .headers()
-        .get(WWW_AUTHENTICATE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("");
-    let challenge = parse_www_authenticate(header);
-    if challenge.resource_metadata.is_some() || challenge.error.is_some() {
-        Some(challenge)
-    } else {
-        None
-    }
+    None
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1172,6 +1227,13 @@ struct RawAsMetadata {
     token_endpoint_auth_methods_supported: Option<Vec<String>>,
 }
 
+fn configured_metadata_url(config: Option<&McpOAuthConfig>) -> Option<&str> {
+    config
+        .and_then(|cfg| cfg.auth_server_metadata_url.as_deref())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
 /// Run OAuth discovery for a protected MCP server URL.
 ///
 /// Order: explicit `oauth.auth_server_metadata_url` → `WWW-Authenticate`
@@ -1185,32 +1247,23 @@ pub(crate) async fn discover(
     server_url: &str,
     config: Option<&McpOAuthConfig>,
     http: &reqwest::Client,
-    resource_metadata_hint: Option<&str>,
+    www_authenticate: Option<&str>,
+    preference: Option<McpProtocol>,
 ) -> Result<Discovery, OAuthError> {
     let server = normalize_server_url(server_url)?;
     let fallback_resource = canonical_resource(&server);
 
-    if let Some(metadata_url) = config
-        .and_then(|cfg| cfg.auth_server_metadata_url.as_deref())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
+    if let Some(metadata_url) = configured_metadata_url(config) {
         let url = validate_endpoint_url(metadata_url, "oauth.auth_server_metadata_url")?;
         let (_, metadata) = fetch_as_metadata(http, &url).await?;
         return finish_discovery(metadata, Some(fallback_resource), server);
     }
 
     let mut resource_metadata_urls: Vec<Url> = Vec::new();
-    let mut challenge: Option<BearerChallenge> = None;
-    if let Some(hint) = resource_metadata_hint {
-        let parsed = parse_www_authenticate(hint);
-        if parsed.resource_metadata.is_some() || parsed.error.is_some() {
-            challenge = Some(parsed);
-        }
-    }
-    if challenge.is_none() {
-        challenge = probe_resource_challenge(http, &server).await;
-    }
+    let challenge = match www_authenticate.map(parse_www_authenticate) {
+        Some(hint) if hint.resource_metadata.is_some() || hint.error.is_some() => Some(hint),
+        _ => probe_resource_challenge(http, &server, preference).await,
+    };
     if let Some(challenge) = &challenge {
         if let Some(raw) = challenge.resource_metadata.as_deref() {
             let url = validate_endpoint_url(raw, "WWW-Authenticate resource_metadata")?;
@@ -2448,6 +2501,7 @@ pub(crate) struct HttpOAuth {
     server: String,
     server_url: String,
     config: Option<McpOAuthConfig>,
+    protocol: Option<McpProtocol>,
     store: OAuthTokenStore,
     registry: Arc<McpAuthRegistry>,
     refresh_lock: Arc<tokio::sync::Mutex<()>>,
@@ -2469,11 +2523,17 @@ impl HttpOAuth {
             server: server.to_owned(),
             server_url: normalized.as_str().to_owned(),
             config,
+            protocol: None,
             store,
             registry,
             refresh_lock,
             http,
         })
+    }
+
+    pub(crate) fn with_protocol(mut self, protocol: Option<McpProtocol>) -> Self {
+        self.protocol = protocol;
+        self
     }
 
     /// Mark the server `needs_auth` (for example after a refreshed token was
@@ -2589,22 +2649,46 @@ impl HttpOAuth {
                 .set(&self.server, McpAuthStatus::needs_auth(message.clone()));
             return Err(OAuthError::new(OAuthErrorKind::Authorization, message));
         }
-        let hint = www_authenticate
-            .map(parse_www_authenticate)
-            .filter(|challenge| challenge.resource_metadata.is_some());
-        self.refresh_locked(
-            &mut auth,
-            hint.as_ref().and_then(|c| c.resource_metadata.as_deref()),
-        )
-        .await?;
+        // Discovery parses the challenge once. Passing just the URL here
+        // would discard the hint and cause an extra unauthenticated POST.
+        self.refresh_locked(&mut auth, www_authenticate).await?;
         Ok(auth.tokens.access_token.clone())
+    }
+
+    /// Older entries may lack the endpoints established at sign-in. A fresh
+    /// challenge cannot authorize sending an existing refresh token to a new
+    /// origin. A delegated token host requires trusted configuration or a
+    /// new interactive sign-in, which saves the verified endpoints.
+    fn check_rediscovered_target(
+        &self,
+        auth: &StoredServerAuth,
+        discovery: Discovery,
+    ) -> Result<Discovery, OAuthError> {
+        let server = normalize_server_url(&self.server_url)?;
+        let expected = auth
+            .resource
+            .as_deref()
+            .map(canonical_resource_from_str)
+            .transpose()?
+            .unwrap_or_else(|| canonical_resource(&server));
+        let token = validate_endpoint_url(&discovery.token_endpoint, "token_endpoint")?;
+        if discovery.resource != expected
+            || (configured_metadata_url(self.config.as_ref()).is_none()
+                && !same_origin(&server, &token))
+        {
+            return Err(OAuthError::new(
+                OAuthErrorKind::Discovery,
+                "The OAuth resource or token server could not be verified. Sign in again.",
+            ));
+        }
+        Ok(discovery)
     }
 
     /// Refresh under the caller-held lock, persist, and update the registry.
     async fn refresh_locked(
         &self,
         auth: &mut StoredServerAuth,
-        resource_metadata_hint: Option<&str>,
+        www_authenticate: Option<&str>,
     ) -> Result<(), OAuthError> {
         let discovery = match auth.discovery.as_ref() {
             Some(stored) => {
@@ -2626,9 +2710,11 @@ impl HttpOAuth {
                 &self.server_url,
                 self.config.as_ref(),
                 &self.http,
-                resource_metadata_hint,
+                www_authenticate,
+                self.protocol,
             )
             .await
+            .and_then(|target| self.check_rediscovered_target(auth, target))
             .inspect_err(|error| {
                 let message = refresh_failed_message(&self.server, error);
                 self.registry
@@ -2763,6 +2849,7 @@ pub struct McpOAuthFlow {
     server: String,
     server_url: String,
     config: Option<McpOAuthConfig>,
+    protocol: Option<McpProtocol>,
     store: OAuthTokenStore,
     opener: OAuthBrowserOpener,
     timeout: Duration,
@@ -2780,10 +2867,18 @@ impl McpOAuthFlow {
             server: server.into(),
             server_url: server_url.into(),
             config,
+            protocol: None,
             store,
             opener: system_browser_opener(),
             timeout: DEFAULT_OAUTH_TIMEOUT,
         }
+    }
+
+    /// Use the trusted MCP registration's protocol for the 401 probe.
+    /// Existing unversioned registrations continue to try initialize first.
+    pub fn with_protocol(mut self, protocol: Option<McpProtocol>) -> Self {
+        self.protocol = protocol;
+        self
     }
 
     /// Replace the browser opener (tests, embedders).
@@ -2827,7 +2922,14 @@ impl McpOAuthFlow {
             .ok()
             .flatten()
             .filter(|auth| auth.matches_url(&server_url));
-        let discovery = discover(&server_url, self.config.as_ref(), &http, None).await?;
+        let discovery = discover(
+            &server_url,
+            self.config.as_ref(),
+            &http,
+            None,
+            self.protocol,
+        )
+        .await?;
         let configured_client = client_for_config(
             self.config.as_ref(),
             &discovery.token_endpoint_auth_methods_supported,

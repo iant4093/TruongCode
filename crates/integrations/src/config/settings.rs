@@ -173,6 +173,8 @@ pub struct Config {
     /// Trusted global formatter commands in precedence order. A project
     /// may disable a formatter, never add or override its command.
     pub formatters: Vec<super::FormatterSetting>,
+    /// Global opt-in to the session-local versioned deliverable tool.
+    pub local_artifacts: bool,
     /// T48: project-level worktree preferences. Only the project
     /// (`opencode.toml`) `[worktree] startup` value is loaded; the global
     /// `[worktree]` table is ignored (worktree startup is per project, like
@@ -199,6 +201,7 @@ impl Default for Config {
             permissions: Vec::new(),
             mcp_servers: BTreeMap::new(),
             formatters: Vec::new(),
+            local_artifacts: false,
             worktree: WorktreeConfig::default(),
             websearch_provider: WebsearchProviderSetting::Auto,
         }
@@ -345,6 +348,7 @@ struct RawConfig {
     mcp: Option<toml::Value>,
     formatter: Option<toml::Value>,
     format_on_edit: Option<toml::Value>,
+    local_artifacts: Option<toml::Value>,
     /// Raw value so a non-table `worktree` or non-string `startup` is ignored
     /// tolerantly instead of failing the whole config load.
     worktree: Option<toml::Value>,
@@ -369,6 +373,7 @@ struct RawMcp {
 #[serde(default)]
 struct RawMcpServer {
     transport: Option<McpTransport>,
+    protocol: Option<toml::Value>,
     command: Option<String>,
     args: Option<Vec<String>>,
     env: Option<BTreeMap<String, String>>,
@@ -390,6 +395,7 @@ struct ConfigLayer {
     agents: AgentModels,
     permissions: Vec<PermissionRule>,
     mcp_servers: BTreeMap<String, RawMcpServer>,
+    local_artifacts: bool,
     formatter: Option<toml::Value>,
     worktree: WorktreeConfig,
     websearch_provider: WebsearchProviderSetting,
@@ -411,6 +417,7 @@ fn load_layer(
             permissions: Vec::new(),
             mcp_servers: BTreeMap::new(),
             formatter: None,
+            local_artifacts: false,
             worktree: WorktreeConfig::default(),
             websearch_provider: WebsearchProviderSetting::Auto,
         });
@@ -548,6 +555,8 @@ fn parse_layer(
         agents,
         permissions,
         mcp_servers,
+        local_artifacts: scope == PermissionScope::Global
+            && raw.local_artifacts.as_ref().and_then(toml::Value::as_bool) == Some(true),
         formatter: if raw.format_on_edit.as_ref().and_then(toml::Value::as_bool) == Some(false) {
             Some(toml::Value::Boolean(false))
         } else {
@@ -747,6 +756,7 @@ fn merge_layers(
         permissions,
         mcp_servers,
         formatters: super::formatter::resolve(global.formatter, project.formatter, global_path)?,
+        local_artifacts: global.local_artifacts,
         worktree,
         websearch_provider,
     })
@@ -838,6 +848,14 @@ impl RawMcpServer {
         Ok(McpServerConfig {
             name,
             transport,
+            protocol: self
+                .protocol
+                .map(|value| value.try_into())
+                .transpose()
+                .map_err(|_| ConfigError::Invalid {
+                    path: source.to_path_buf(),
+                    message: "MCP protocol must be auto, legacy or 2026-07-28".to_owned(),
+                })?,
             command: self.command,
             args: self.args.unwrap_or_default(),
             env: self.env.unwrap_or_default(),

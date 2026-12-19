@@ -3,9 +3,11 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
-import type { AgentEvent, ComposerCommand, SessionDto, WorkspaceSnapshot } from '../contract';
+import type { AgentEvent, ComposerCommand, SessionDto, SettingsOverview, WorkspaceSnapshot } from '../contract';
 import { draftStorageKey, saveDrafts } from '../lib/drafts';
+import { loadAccessModes, saveAccessModes } from '../lib/accessMode';
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
+import { FILE_TABS_KEY } from '../lib/fileTabs';
 import { model } from './fixtures';
 import { enqueuePrompt, loadQueueStore, queueForSession, saveQueueStore } from '../lib/followups';
 
@@ -153,6 +155,165 @@ async function enterDraft(altKey = false) {
     }));
   });
 }
+
+describe('Draft permission ownership', () => {
+  const fresh = '10000000-1000-4000-8000-100000000003';
+  const unrelated = '10000000-1000-4000-8000-100000000004';
+  const created = (session_id: string, parent_id: string | null = null): AgentEvent => ({
+    type: 'session_created', session_id, parent_id, title: 'Created', mode: 'build', model_id: 'test',
+    workspace_path: '/work/demo', created_at: 10,
+  });
+  const emit = async (payload: AgentEvent) => act(async () => bridge.agentEvent?.({ payload }));
+  const ask = (session_id: string, id = 'approve', action: 'shell' | 'edit' = 'shell') =>
+    emit({ type: 'permission_requested', request: { id, action, session_id, target: 'requested to ' + action } });
+  const replies = () => bridge.invoke.mock.calls.filter(([cmd]) => cmd === 'reply_permission');
+  const modal = () => container.querySelector('.permission-dialog');
+  const activeMode = () => container.querySelector<HTMLElement>('.composer-access-trigger')?.dataset.accessMode;
+  function deferSend() {
+    let resolve!: (value: { session_id: string; created_workspace?: string }) => void;
+    const pending = new Promise<{ session_id: string; created_workspace?: string }>((done) => { resolve = done; });
+    const host = bridge.invoke.getMockImplementation()!;
+    bridge.invoke.mockImplementation(async (cmd: string, ...args: unknown[]) => {
+      if (cmd === 'send_prompt') return pending;
+      if (cmd === 'reply_permission') return true;
+      if (cmd === 'begin_new_thread') return { ...snapshot(owner, false), session: null, messages: [] };
+      return host(cmd, ...args);
+    });
+    return (id = fresh, workspace: string | null = '/work/demo') =>
+      act(async () => resolve({ session_id: id, ...(workspace === null ? {} : { created_workspace: workspace }) }));
+  }
+
+  it.each([owner.id, worker.id, unrelated])('never lends a draft setting to a hidden request from %s', async (id) => {
+    saveAccessModes({ new: 'acceptAll' });
+    await mount(true, false, 'build', true);
+    await emit(created(owner.id));
+    await emit(created(unrelated));
+    await ask(id);
+    expect(replies()).toEqual([]);
+    expect(modal()?.textContent).toContain('requested to shell');
+    expect(loadAccessModes()).toEqual({ new: 'acceptAll' });
+    expect(activeMode()).toBe('acceptAll');
+  });
+
+  it('honors the hidden parent setting, even when the draft chooses a different one', async () => {
+    saveAccessModes({ new: 'ask', [owner.id]: 'acceptEdits' });
+    await mount(true, false, 'build', true);
+    deferSend();
+    await ask(worker.id, 'owned-edit', 'edit');
+    expect(replies()).toEqual([['reply_permission', { requestId: 'owned-edit', decision: 'allow' }]]);
+    await ask(worker.id, 'owned-shell');
+    expect(modal()?.querySelector('[data-testid="permission-chat-access"]')?.textContent).toBe('Accept edits');
+    expect(loadAccessModes()).toEqual({ new: 'ask', [owner.id]: 'acceptEdits' });
+  });
+
+  it('prompts on unknown owners even with global auto-accept and denies persistent choices', async () => {
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ autoAcceptPermissions: true }));
+    saveAccessModes({ new: 'acceptAll', [unrelated]: 'acceptAll' });
+    await mount(false, false, 'build', true);
+    await ask(unrelated);
+    expect(replies()).toEqual([]);
+    expect(modal()).not.toBeNull();
+    expect(modal()?.querySelector('[data-decision="accept-all"],[data-decision="allow_always"]')).toBeNull();
+  });
+
+  it.each([false, true])('transfers only to the native-created chat after competing announcements (queue %s)', async (queued) => {
+    saveAccessModes({ new: 'acceptEdits' });
+    await mount(false, false, 'build', true);
+    const finish = deferSend();
+    await typeDraft('Make a new chat');
+    await enterDraft(queued);
+    await emit(created(unrelated));
+    await emit(created(fresh));
+    await ask(fresh, 'early', 'edit');
+    expect(replies()).toEqual([]);
+    expect(modal()).not.toBeNull();
+    expect(loadAccessModes()).toEqual({ new: 'acceptEdits' });
+    await finish();
+    expect(loadAccessModes()).toEqual({ [fresh]: 'acceptEdits' });
+    await ask(fresh, 'early', 'edit');
+    expect(replies()).toEqual([]);
+    await emit({ type: 'permission_resolved', request_id: 'early', decision: 'deny' });
+    await emit(created(unrelated, fresh));
+    await ask(unrelated, 'verified-child', 'edit');
+    expect(replies()).toEqual([['reply_permission', { requestId: 'verified-child', decision: 'allow' }]]);
+    await emit(created(owner.id));
+    expect(loadAccessModes()).toEqual({ [fresh]: 'acceptEdits' });
+  });
+
+  it('removes the consumed draft key when the confirmed root already has its own mode', async () => {
+    saveAccessModes({ new: 'acceptAll', [fresh]: 'ask' });
+    await mount(false, false, 'build', true);
+    const finish = deferSend();
+    await typeDraft('Start');
+    await enterDraft();
+    await finish();
+    await emit(created(fresh));
+    expect(loadAccessModes()).toEqual({ [fresh]: 'ask' });
+    await ask(fresh);
+    expect(replies()).toEqual([]);
+    expect(modal()).not.toBeNull();
+  });
+
+  it('preserves a later draft and its own choice after a cross-tab first-send reply', async () => {
+    saveAccessModes({ new: 'acceptEdits' });
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
+      openTabs: [{ id: 'parent-tab', sessionId: owner.id }],
+    }));
+    await mount(false, false, 'build', true);
+    const finish = deferSend();
+    await typeDraft('First thread');
+    await enterDraft();
+    const shortcut = async (key: string, code: string) => act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', {
+        key, code, ctrlKey: true, bubbles: true, cancelable: true,
+      }));
+    });
+    await shortcut('1', 'Digit1');
+    expect(bridge.invoke).toHaveBeenCalledWith('load_session', { sessionId: owner.id });
+    expect(activeMode()).toBe('ask');
+    await emit(created(unrelated));
+    expect(loadAccessModes()).toEqual({ new: 'acceptEdits' });
+    await shortcut('t', 'KeyT');
+    expect(bridge.invoke).toHaveBeenCalledWith('begin_new_thread');
+    expect(activeMode()).toBe('ask');
+    const input = await typeDraft('Second thread');
+    await act(async () => container.querySelector<HTMLButtonElement>('.composer-access-trigger')!.click());
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-access-option="acceptAll"]')!.click());
+    await finish();
+    expect(loadAccessModes()).toEqual({ [fresh]: 'acceptEdits', new: 'acceptAll' });
+    expect(input.value).toBe('Second thread');
+    expect(activeMode()).toBe('acceptAll');
+    await ask(owner.id);
+    expect(replies()).toEqual([]);
+    expect(modal()).not.toBeNull();
+  });
+
+  it('does not persist an access upgrade when the permission already expired', async () => {
+    await mount(false, false, 'build');
+    await ask(owner.id);
+    bridge.invoke.mockResolvedValueOnce(false);
+    await act(async () => modal()!.querySelector<HTMLButtonElement>('[data-decision="accept-all"]')!.click());
+    expect(replies()).toEqual([['reply_permission', { requestId: 'approve', decision: 'allow' }]]);
+    expect(loadAccessModes()).toEqual({});
+    expect(activeMode()).toBe('ask');
+  });
+
+  it.each([
+    [fresh, null], [fresh, '/another'], [owner.id, '/work/demo'], [worker.id, '/work/demo'],
+  ])('rejects unverified transfer to %s in %s', async (id, workspace) => {
+    saveAccessModes({ new: 'acceptAll' });
+    await mount(false, false, 'build', true);
+    const finish = deferSend();
+    await typeDraft('Start');
+    await enterDraft();
+    await emit(created(id!));
+    await finish(id!, workspace);
+    expect(loadAccessModes()).toEqual({ new: 'acceptAll' });
+    await ask(id!);
+    expect(replies()).toEqual([]);
+    expect(modal()).not.toBeNull();
+  });
+});
 
 describe('Chat directory', () => {
   const target = { sessionId: owner.id, workspace: '/work/demo' };
@@ -571,6 +732,193 @@ describe('Selecting source in the active chat', () => {
   });
 });
 
+describe('Session file tabs', () => {
+  const originalScroll = Element.prototype.scrollIntoView;
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    Element.prototype.scrollIntoView = vi.fn();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    Element.prototype.scrollIntoView = originalScroll;
+  });
+
+  const entry = (path: string) => ({ path, name: path.split('/').pop()!, dir: 'src' });
+  const text = (path: string, content = 'first\nprivate text\nlast') => ({
+    ...entry(path), content, extension: path.split('.').pop(), language: null,
+    truncated: false, binary: false, size: content.length, mtime_ms: 1,
+  });
+  const read = vi.fn();
+  let indexPath = '';
+  async function mountReader(asWorker = false) {
+    await mount(false, false, asWorker ? undefined : 'build');
+    read.mockReset();
+    const host = bridge.invoke.getMockImplementation()!;
+    bridge.invoke.mockImplementation((command, options) => {
+      if (command === 'search_workspace_files') return Promise.resolve([entry(indexPath)]);
+      if (command === 'read_workspace_file') return read(options.path);
+      return host(command, options);
+    });
+  }
+  const tabs = () => Array.from(container.querySelectorAll('.file-tabs [role=tab]'),
+    (node) => node.getAttribute('aria-label'));
+  const active = () => container.querySelector<HTMLButtonElement>('.file-tabs [aria-selected=true]')!;
+  const click = async (selector: string) => {
+    const element = container.querySelector<HTMLElement>(selector);
+    expect(element, selector).not.toBeNull();
+    await act(async () => element!.click());
+  };
+  async function key(key: string, init: KeyboardEventInit = {}, target: EventTarget = window) {
+    const event = new KeyboardEvent('keydown', { key, ctrlKey: true, bubbles: true, cancelable: true, ...init });
+    await act(async () => { target.dispatchEvent(event); });
+    return event;
+  }
+  const esc = () => key('Escape', { ctrlKey: false });
+  async function picker(path: string) {
+    indexPath = path;
+    const nested = !!active();
+    await key(nested ? 't' : 'p');
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    expect(container.querySelector('.quick-open-input')).toBe(document.activeElement);
+    expect(container.querySelector('.quick-open-row[data-path="' + path + '"]')).toBeTruthy();
+  }
+  async function open(path: string, suffix = '') {
+    await picker(path);
+    if (suffix) {
+      const input = container.querySelector<HTMLInputElement>('.quick-open-input')!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, path + suffix);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await act(async () => vi.advanceTimersByTimeAsync(120));
+      expect(bridge.invoke).toHaveBeenCalledWith('search_workspace_files', { query: path, limit: 50 });
+    }
+    read.mockResolvedValueOnce(text(path));
+    await click('.quick-open-row[data-path="' + path + '"]');
+    expect(bridge.invoke).toHaveBeenCalledWith('read_workspace_file', { path });
+  }
+
+  it('jumps to source, preserves a nested picker and restores position while cycling, moving and reopening files', async () => {
+    await mountReader();
+    await open('src/README.md', ':2');
+    expect(document.activeElement?.getAttribute('aria-label')).toBe('Select line 2');
+    expect(container.querySelector('.file-context-bar button')?.hasAttribute('disabled')).toBe(true);
+    const scroll = container.querySelector<HTMLElement>('.file-viewer-code-wrap')!;
+    scroll.scrollTop = 88;
+    scroll.scrollLeft = 12;
+    await picker('src/second.ts');
+    expect(container.querySelector('.file-viewer-layer')?.hasAttribute('inert')).toBe(true);
+    await esc();
+    expect(container.querySelector('.quick-open-panel')).toBeNull();
+    expect(tabs()).toEqual(['src/README.md']);
+    await open('src/second.ts');
+    expect(active().getAttribute('aria-label')).toBe('src/second.ts');
+    expect(document.activeElement).toBe(active());
+    read.mockResolvedValueOnce(text('src/README.md', 'updated'));
+    await key('[', { code: 'BracketLeft', shiftKey: true });
+    expect(active().getAttribute('aria-label')).toBe('src/README.md');
+    expect(container.querySelector('.file-viewer-text')?.textContent).toBe('updated');
+    const restored = container.querySelector<HTMLElement>('.file-viewer-code-wrap')!;
+    expect([restored.scrollTop, restored.scrollLeft]).toEqual([88, 12]);
+    await key('ArrowRight', { ctrlKey: false, altKey: true }, active());
+    expect(tabs()).toEqual(['src/second.ts', 'src/README.md']);
+    read.mockResolvedValueOnce(text('src/second.ts'));
+    await key('w');
+    expect(tabs()).toEqual(['src/second.ts']);
+    read.mockResolvedValueOnce(text('src/README.md'));
+    await key('t', { shiftKey: true });
+    expect(tabs()).toEqual(['src/second.ts', 'src/README.md']);
+    expect(active().getAttribute('aria-label')).toBe('src/README.md');
+    await esc();
+    expect(tabs()).toEqual([]);
+    expect(localStorage.getItem(FILE_TABS_KEY)).not.toContain('private text');
+    expect(bridge.invoke.mock.calls.some(([name]) => name === 'new_session')).toBe(false);
+    expectNoSubmissions();
+  });
+
+  it('reopens the last closed file through Quick Open and refuses a stale read after switching or closing', async () => {
+    await mountReader();
+    await open('src/a.ts');
+    await picker('src/b.ts');
+    let finish!: (file: ReturnType<typeof text>) => void;
+    read.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    await click('.quick-open-row[data-path="src/b.ts"]');
+    expect(active().getAttribute('aria-label')).toBe('src/b.ts');
+    read.mockResolvedValueOnce(text('src/a.ts', 'fresh'));
+    await click('.file-tabs [aria-label="src/a.ts"]');
+    await act(async () => finish(text('src/b.ts', 'late')));
+    expect(container.querySelector('.file-viewer-text')?.textContent).toBe('fresh');
+    await click('[aria-label="Close file src/b.ts"]');
+    expect(tabs()).toEqual(['src/a.ts']);
+    await key('w');
+    expect(container.querySelector('.file-viewer-layer')).toBeNull();
+    await picker('src/b.ts');
+    read.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    await click('[data-reopen-file]');
+    expect(tabs()).toEqual(['src/a.ts']);
+    await esc();
+    await act(async () => finish(text('src/a.ts', 'late')));
+    expect(container.querySelector('.file-viewer-layer')).toBeNull();
+    expectNoSubmissions();
+  });
+
+  it('does not quote a selection through the picker or turn a truncated jump into a different line', async () => {
+    await mountReader();
+    await open('src/a.ts');
+    await click('[aria-label="Select line 2"]');
+    await picker('src/b.ts');
+    await key('L', { code: 'KeyL', shiftKey: true });
+    expect(container.querySelector('.composer-quote')).toBeNull();
+    expect(container.querySelector('.quick-open-panel')).not.toBeNull();
+    await esc();
+    await key('w');
+    await picker('src/b.ts');
+    read.mockResolvedValueOnce(text('src/a.ts'));
+    await key('T', { code: 'KeyT', shiftKey: true });
+    expect(active().getAttribute('aria-label')).toBe('src/a.ts');
+    await esc();
+    await picker('src/b.ts');
+    const input = container.querySelector<HTMLInputElement>('.quick-open-input')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'b.ts#L400');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => vi.advanceTimersByTimeAsync(120));
+    read.mockResolvedValueOnce({ ...text('src/b.ts'), size: 1_000_000, truncated: true });
+    await key('Enter', { ctrlKey: false });
+    expect(container.querySelector('.file-viewer-body')?.textContent).toContain('Line 400 is outside this preview');
+    expect(container.querySelector('[data-jump]')).toBeNull();
+    expect(container.querySelector('.file-context-bar button')?.hasAttribute('disabled')).toBe(true);
+    expectNoSubmissions();
+  });
+
+  it('restores only paths across reload, uses the parent’s strip from a worker and retries a denied read', async () => {
+    await mountReader(true);
+    await open('src/app.ts', '#L2');
+    expect(document.activeElement?.getAttribute('data-line')).toBe('2');
+    expect(container.querySelector('.file-context-bar')).toBeNull();
+    await esc();
+    await click('.worker-transcript button');
+    expect(container.querySelector('.worker-transcript')).toBeNull();
+    expectNoSubmissions();
+    await act(async () => root.render(null));
+    bridge.invoke.mockClear();
+    await act(async () => root.render(createElement(App)));
+    await key('o');
+    const recent = container.querySelector('.palette-file-row');
+    expect(recent?.getAttribute('data-path')).toBe('src/app.ts');
+    expect(bridge.invoke.mock.calls.some(([name]) => name === 'read_workspace_file')).toBe(false);
+    read.mockRejectedValueOnce('outside the workspace');
+    await click('.palette-file-row');
+    expect(container.querySelector('.file-viewer-message')?.textContent).toContain('outside the workspace');
+    expect(container.querySelector('.file-viewer-text')).toBeNull();
+    read.mockResolvedValueOnce(text('src/app.ts', 'now safe'));
+    await click('.file-viewer-message .button');
+    expect(container.querySelector('.file-viewer-text')?.textContent).toBe('now safe');
+    expectNoSubmissions();
+  });
+});
+
 describe('Desktop back and forward navigation', () => {
   const back = () => container.querySelector<HTMLButtonElement>('.session-navigation [aria-label="Go back"]')!;
   const forward = () => container.querySelector<HTMLButtonElement>('.session-navigation [aria-label="Go forward"]')!;
@@ -883,6 +1231,191 @@ describe('Quick switcher and scoped actions', () => {
     Element.prototype.scrollIntoView = vi.fn();
   });
 
+  it.each(['draft', 'worker'])('does not borrow artifact access from a %s', async (kind) => {
+    if (kind === 'draft') await mount(false, false, 'build', true);
+    else await mount(false);
+    expect(container.querySelector('button.artifact-trigger')).toBeNull();
+    await key('k', true);
+    const action = row('Open chat artifacts')!;
+    expect(action.getAttribute('aria-disabled')).toBe('true');
+    await act(async () => action.click());
+    expect(input()).not.toBeNull();
+    expect(container.querySelector('.artifact-library')).toBeNull();
+    expect(allCalls('list_artifacts')).toEqual([]);
+    expectNoSubmissions();
+  });
+
+  it('lists artifacts on demand in a primary chat and dismisses the library before approval', async () => {
+    await mount(true, false, 'build');
+    const host = bridge.invoke.getMockImplementation()!;
+    let finish!: (list: unknown[]) => void;
+    const pending = new Promise<unknown[]>((resolve) => { finish = resolve; });
+    bridge.invoke.mockImplementation(async (name: string, ...args: unknown[]) => {
+      if (name === 'list_artifacts') return pending;
+      return host(name, ...args);
+    });
+    const trigger = container.querySelector<HTMLButtonElement>('button.artifact-trigger')!;
+    expect(trigger.disabled).toBe(false);
+    expect(allCalls('list_artifacts')).toEqual([]);
+    await act(async () => trigger.click());
+    expect(allCalls('list_artifacts')).toEqual([
+      ['list_artifacts', { sessionId: owner.id, workspace: '/work/demo' }],
+    ]);
+    expect(document.activeElement?.getAttribute('aria-label')).toBe('Close artifacts');
+    await key('k');
+    expect(input()).toBeNull();
+    expect(container.querySelector('.artifact-library')).not.toBeNull();
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(container.querySelector('.artifact-library')).toBeNull();
+    expect(allCalls('cancel_turn')).toHaveLength(0);
+    await act(async () => trigger.click());
+    expect(allCalls('list_artifacts')).toHaveLength(2);
+    const request = { id: 'read-dir', session_id: owner.id, action: 'read' as const, target: '/work/demo/src' };
+    await act(async () => bridge.agentEvent?.({ payload: { type: 'permission_requested', request } }));
+    expect(container.querySelector('[role=alertdialog] .permission-target')?.textContent).toBe(request.target);
+    expect(container.querySelector('.artifact-library')).toBeNull();
+    expect(trigger.disabled).toBe(true);
+    await act(async () => finish([{
+      id: 'demo', title: 'Private output', version: 1, entry: 'readme.txt',
+      bytes: 4, file_count: 1, created_at: 1, updated_at: 1,
+    }]));
+    expect(allCalls('read_artifact')).toHaveLength(0);
+    expect(container.textContent).not.toContain('Private output');
+    expectNoSubmissions();
+  });
+
+  it('opens artifacts via the palette and commits opt-in only on a successful settings response', async () => {
+    await mount(false, false, 'build');
+    const host = bridge.invoke.getMockImplementation()!;
+    const overview: SettingsOverview = {
+      config_path: 'config.toml', title_model: null, subagent_model: null, general_model: null,
+      auto_resume: true, local_artifacts: false, custom_agents: [], custom_agent_notices: [],
+      custom_agent_rows: [], custom_commands: [], custom_command_notices: [], custom_skill_rows: [],
+      custom_skill_notices: [], websearch_provider: 'auto', tavily_key_set: false, exa_key_set: false,
+      permissions: [], mcp_servers: [],
+    };
+    let reject!: (error: Error) => void;
+    const save = vi.fn().mockReturnValueOnce(new Promise((_, fail) => { reject = fail; }))
+      .mockResolvedValueOnce({ ...overview, local_artifacts: true }).mockResolvedValueOnce(overview);
+    bridge.invoke.mockImplementation(async (name: string, ...args: unknown[]) => {
+      if (name === 'list_artifacts') return [];
+      if (name === 'get_settings_overview') return overview;
+      if (name === 'set_local_artifacts') return save(...args);
+      return host(name, ...args);
+    });
+    await key('k', true);
+    expect(allCalls('list_artifacts')).toEqual([]);
+    await act(async () => row('Open chat artifacts')!.click());
+    expect(input()).toBeNull();
+    expect(container.querySelector('.artifact-library')?.textContent).toContain('No artifacts in this chat');
+    await act(async () => container.querySelector<HTMLButtonElement>('.artifact-placeholder button')!.click());
+    expect(container.querySelector('.artifact-library')).toBeNull();
+    const toggle = container.querySelector<HTMLButtonElement>('button[aria-label="Local artifacts"]')!;
+    expect(toggle.getAttribute('aria-checked')).toBe('false');
+    expect(save).not.toHaveBeenCalled();
+    await act(async () => toggle.click());
+    expect(toggle.disabled).toBe(true);
+    expect(toggle.getAttribute('aria-checked')).toBe('false');
+    await act(async () => reject(new Error('private path')));
+    expect(container.textContent).toContain('Could not change local artifacts');
+    expect(container.textContent).not.toContain('private path');
+    expect(toggle.disabled).toBe(false);
+    await act(async () => toggle.click());
+    expect(toggle.getAttribute('aria-checked')).toBe('true');
+    expect(container.textContent).not.toContain('Could not change local artifacts');
+    await act(async () => toggle.click());
+    expect(toggle.getAttribute('aria-checked')).toBe('false');
+    expect(save.mock.calls).toEqual([[{ enabled: true }], [{ enabled: true }], [{ enabled: false }]]);
+    expect(allCalls('list_artifacts')).toHaveLength(1);
+    expectNoSubmissions();
+  });
+
+  it('reveals the chosen appearance control and changes rendering only after a user action', async () => {
+    vi.stubGlobal('CSS', { ...globalThis.CSS, supports: (property: string) => property === 'text-rendering' });
+    const overrides = { commandPalette: ['Mod+Shift+Y'] };
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
+      keymapOverrides: overrides, codeFont: 'courier', uiFont: 'serif', themePreset: 'graphite',
+    }));
+    await mount(false, false, 'build');
+    const prior = localStorage.getItem(PREFS_STORAGE_KEY);
+    // Bootstrap reads the overview once regardless of search.
+    bridge.invoke.mockClear();
+    await key('o');
+    const search = input()!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(search, 'font kerning');
+      search.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(container.querySelector('.palette-setting-row')?.getAttribute('aria-label')).toBe('Text rendering');
+    expect(container.querySelector('#settings-panel-appearance')).toBeNull();
+    expect(allCalls('get_settings_overview')).toHaveLength(0);
+    // Flush precisely the frame scheduled for the settings reveal. jsdom's
+    // animation interval can be idle after a preceding timer-controlled test.
+    const frames = new Map<number, FrameRequestCallback>();
+    let sequence = 0;
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
+      frames.set(++sequence, callback);
+      return sequence;
+    });
+    vi.stubGlobal('cancelAnimationFrame', (id: number) => frames.delete(id));
+    await act(async () => {
+      search.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    });
+    await act(async () => {
+      for (const [id, frame] of [...frames]) if (frames.delete(id)) frame(0);
+    });
+    const selected = container.querySelector<HTMLSelectElement>('select[aria-label="Text rendering"]')!;
+    expect(selected.value).toBe('default');
+    expect(selected.closest('.settings-search-highlight')).not.toBeNull();
+    expect(document.activeElement?.id).toBe('settings-panel-appearance');
+    expect(localStorage.getItem(PREFS_STORAGE_KEY)).toBe(prior);
+    await key('f');
+    expect(document.activeElement?.id).toBe('settings-search-input');
+    expect((document.activeElement as HTMLInputElement).value).toBe('Text rendering');
+    await act(async () => {
+      selected.value = 'legibility';
+      selected.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(document.documentElement.dataset.textRendering).toBe('legibility');
+    await key('y', true);
+    await act(async () => row('Cycle text rendering')!.click());
+    expect(selected.value).toBe('precision');
+    expect(document.documentElement.dataset.textRendering).toBe('precision');
+    expect(JSON.parse(localStorage.getItem(PREFS_STORAGE_KEY)!)).toMatchObject({
+      textRendering: 'precision', codeFont: 'courier', uiFont: 'serif', themePreset: 'graphite',
+      keymapOverrides: overrides,
+    });
+    const reset = container.querySelector<HTMLButtonElement>('[aria-label="Reset text rendering"]')!;
+    await act(async () => reset.click());
+    expect(reset.disabled).toBe(true);
+    expect(document.documentElement.dataset.textRendering).toBe('default');
+    expect(document.documentElement.dataset.themePreset).toBe('graphite');
+    expectNoSubmissions();
+  });
+
+  it('indicates unsupported rendering modes and allows a saved unavailable choice to be reset', async () => {
+    vi.stubGlobal('CSS', { ...globalThis.CSS, supports: () => false });
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ textRendering: 'system' }));
+    await mount(false, false, 'build');
+    await key('k');
+    expect(row('Cycle text rendering')?.getAttribute('aria-disabled')).toBe('true');
+    await act(async () => row('Cycle text rendering')!.click());
+    expect(input()).not.toBeNull();
+    await act(async () => row('Settings')!.click());
+    await act(async () => container.querySelector<HTMLButtonElement>('#settings-tab-appearance')!.click());
+    const select = container.querySelector<HTMLSelectElement>('[aria-label="Text rendering"]')!;
+    expect(select.disabled).toBe(true);
+    expect(select.value).toBe('default');
+    expect(container.querySelector('#text-rendering-note')?.textContent).toContain('unavailable');
+    const reset = container.querySelector<HTMLButtonElement>('[aria-label="Reset text rendering"]')!;
+    expect(reset.disabled).toBe(false);
+    await act(async () => reset.click());
+    expect(JSON.parse(localStorage.getItem(PREFS_STORAGE_KEY)!).textRendering).toBe('default');
+    expectNoSubmissions();
+  });
+
   it('switches modes in place and keeps command-only search independent of the host', async () => {
     await mount(false, false, 'build');
     bridge.invoke.mockClear();
@@ -893,7 +1426,7 @@ describe('Quick switcher and scoped actions', () => {
     expect(allCalls('list_projects')).toHaveLength(0);
     expect(allCalls('search_workspace_files')).toHaveLength(0);
     await key('o');
-    expect(input()?.getAttribute('aria-label')).toBe('Search projects, sessions and files');
+    expect(input()?.getAttribute('aria-label')).toBe('Search projects, sessions, files and settings');
     expect(container.querySelector('.palette-project-row')?.textContent).toContain('/work/demo');
     expect(container.querySelector('.palette-session-row')?.textContent).toContain('Main conversation');
     expect(container.querySelector('.palette-list')?.textContent).not.toContain('Inspect files');
@@ -982,5 +1515,52 @@ describe('Quick switcher and scoped actions', () => {
     await key('k', true);
     expect(row('Attach file…')?.getAttribute('aria-disabled')).toBe('true');
     expectNoSubmissions();
+  });
+});
+
+describe('Background a running shell', () => {
+  const started = { type: 'tool_call_started', name: 'bash', session_id: owner.id,
+    message_id: 'assistant-a', call_id: 'shell-a', arguments: { command: 'dev' } } as const;
+  const progress = { type: 'tool_call_progress', session_id: owner.id,
+    call_id: 'shell-a', delta: 'Running in foreground' } as const;
+  const emit = (payload: AgentEvent) => act(async () => { bridge.agentEvent?.({ payload }); });
+  const button = () => container.querySelector<HTMLButtonElement>('[aria-label="Move commands to background"]');
+  const transfers = () => bridge.invoke.mock.calls.filter(([name]) => name === 'background_session_shells');
+
+  it('offers Ctrl+B after launch, keeps the draft and transfers only visible live calls', async () => {
+    await mount(true, false, 'build');
+    const input = await typeDraft('Keep these edits');
+    await emit(started);
+    expect(button()).toBeNull();
+    await emit(progress);
+    expect(button()?.disabled).toBe(false);
+    await emit({ ...started, name: 'read', call_id: 'other' });
+    await emit({ ...started, call_id: 'shell-b' });
+    await emit({ ...progress, call_id: 'shell-b' });
+    await emit({ ...started, call_id: 'unapproved' });
+    const key = new KeyboardEvent('keydown', { key: 'b', ctrlKey: true, bubbles: true, cancelable: true });
+    bridge.invoke.mockResolvedValueOnce(2);
+    await act(async () => { input.dispatchEvent(key); });
+    expect(key.defaultPrevented).toBe(true);
+    expect(transfers()).toEqual([['background_session_shells', {
+      sessionId: owner.id, workspace: '/work/demo', messageId: 'assistant-a', callIds: ['shell-a', 'shell-b'],
+    }]]);
+    expect(input.value).toBe('Keep these edits');
+    expectNoSubmissions();
+    await emit({ ...started, type: 'tool_call_completed', output: 'done', is_error: false, truncated: false });
+    await emit({ ...started, type: 'tool_call_completed', call_id: 'shell-b', output: 'done', is_error: false, truncated: false });
+    expect(button()).toBeNull();
+  });
+
+  it('keeps a pending click bound to one launch and never doubles the request', async () => {
+    await mount(true, false, 'build');
+    await emit(started);
+    await emit(progress);
+    let finish!: (value: number) => void;
+    bridge.invoke.mockImplementationOnce(() => new Promise<number>((resolve) => { finish = resolve; }));
+    await act(async () => { button()!.click(); button()!.click(); });
+    expect(transfers()).toHaveLength(1);
+    await act(async () => { finish(1); });
+    expect(container.textContent).toContain('Command moved to the background.');
   });
 });

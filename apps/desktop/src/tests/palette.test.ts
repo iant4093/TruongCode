@@ -88,6 +88,8 @@ describe('paletteCommands', () => {
       'compact',
       'open-model',
       'cycle-variant',
+      'fast-mode',
+      'cycle-speed',
       'focus-composer',
       'prompt-mode-toggle',
       'prompt-mode-shell',
@@ -111,6 +113,8 @@ describe('paletteCommands', () => {
       'zoom-in',
       'zoom-out',
       'zoom-reset',
+      'cycle-text-rendering',
+      'open-artifacts',
       'cycle-agent',
       'reverse-cycle-agent',
       'attach-file',
@@ -118,7 +122,7 @@ describe('paletteCommands', () => {
       'manage-secrets',
       'toggle-auto-accept',
     ]);
-    expect(commands).toHaveLength(61);
+    expect(commands).toHaveLength(65);
     const byId = Object.fromEntries(commands.map((c) => [c.id, c]));
     expect(byId['new-session']?.label).toBe('New session');
     expect(byId['new-session']?.shortcut).toBe('⌘T');
@@ -236,6 +240,20 @@ describe('paletteCommands', () => {
       paletteCommands(commandInput({ canCycleVariant: true })).map((c) => [c.id, c]),
     );
     expect(reasoning['cycle-variant']?.disabled).toBeFalsy();
+  });
+
+  it('explains Fast mode availability and cycles to standard without binding existing shortcuts', () => {
+    const commands = (input: Partial<PaletteCommandInput>) =>
+      paletteCommands(commandInput(input)).filter((command) => ['fast-mode', 'cycle-speed'].includes(command.id));
+    expect(commands({}).map((item) => item.disabledReason)).toEqual([
+      'This model does not offer Fast mode', 'This model does not offer Fast mode',
+    ]);
+    const fast = { armed: false };
+    expect(commands({ fast, hasSession: false }).map((item) => item.label)).toEqual(['Fast mode', 'Cycle model speed']);
+    expect(commands({ fast }).every((item) => !item.disabled && !item.shortcut && item.description.includes('2×'))).toBe(true);
+    expect(commands({ fast, busy: true }).every((item) => item.disabled)).toBe(true);
+    expect(commands({ fast, worker: true }).every((item) => item.disabled)).toBe(true);
+    expect(commands({ fast: { armed: true } }).every((item) => item.description.includes('standard'))).toBe(true);
   });
 
   it('disables turn-conflicting commands while busy and explains why; rename/export/inspector stay usable', () => {
@@ -410,6 +428,8 @@ describe('filterPaletteCommands', () => {
       'settings',
       'open-model',
       'cycle-variant',
+      'fast-mode',
+      'cycle-speed',
       'prompt-mode-toggle',
       'prompt-mode-shell',
     ]);
@@ -514,13 +534,13 @@ describe('paletteResults + keyboard navigation', () => {
 
   it('orders matching commands first, then sessions, and keys entries stably', () => {
     const all = paletteResults(commands, sessions, '');
-    expect(all.commands).toHaveLength(61);
+    expect(all.commands).toHaveLength(65);
     expect(all.sessions).toHaveLength(2);
-    expect(all.entries).toHaveLength(63);
+    expect(all.entries).toHaveLength(67);
     expect(all.entries[0]?.kind).toBe('command');
-    expect(all.entries[61]?.kind).toBe('session');
+    expect(all.entries[65]?.kind).toBe('session');
     expect(paletteEntryKey(all.entries[0] as PaletteEntry)).toBe('command:new-session');
-    expect(paletteEntryKey(all.entries[61] as PaletteEntry)).toBe('session:tc-1');
+    expect(paletteEntryKey(all.entries[65] as PaletteEntry)).toBe('session:tc-1');
 
     const filtered = paletteResults(commands, sessions, 'session');
     expect(filtered.commands.map((c) => c.id)).toEqual([
@@ -602,6 +622,20 @@ describe('paletteResults + keyboard navigation', () => {
 });
 
 describe('Desktop navigation palette shortcuts', () => {
+  it('offers renderer cycling without displacing editable shortcuts and explains unavailable modes', () => {
+    for (const isMac of [true, false]) {
+      const hints = shortcutHints(isMac, { commandPalette: ['Mod+Shift+Y'] });
+      const commands = paletteCommands(commandInput({ hints }));
+      expect(hints.palette).toBe(isMac ? '⇧⌘Y' : 'Ctrl+Shift+Y');
+      expect(filterPaletteCommands(commands, 'text-rendering.cycle')).toEqual([
+        expect.objectContaining({ id: 'cycle-text-rendering', disabled: false, shortcut: undefined }),
+      ]);
+      const unavailable = paletteCommands(commandInput({ hints, textRenderingBlocked: 'Only Default' }));
+      expect(unavailable.find((option) => option.id === 'cycle-text-rendering'))
+        .toMatchObject({ disabled: true, disabledReason: 'Only Default' });
+    }
+  });
+
   it('offers history directions independently and targets MCP and providers directly', () => {
     const byId = Object.fromEntries(paletteCommands(commandInput({
       canGoBack: true, canGoForward: false,

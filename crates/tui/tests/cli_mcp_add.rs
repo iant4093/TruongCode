@@ -97,6 +97,10 @@ fn registers_local_and_remote_without_running_them_or_touching_project_config() 
     let loaded = load_config(&lab.paths).unwrap();
     assert_eq!(loaded.max_steps_per_turn, 19);
     let local = &loaded.mcp_servers["local-one"];
+    assert_eq!(
+        local.protocol,
+        Some(opencode_integrations::mcp::McpProtocol::Auto)
+    );
     assert!(local.enabled);
     assert_eq!(local.transport, McpTransport::Stdio);
     assert_eq!(local.command.as_deref(), Some("server with spaces"));
@@ -106,6 +110,10 @@ fn registers_local_and_remote_without_running_them_or_touching_project_config() 
     let remote = &loaded.mcp_servers["remote"];
     assert!(!remote.enabled);
     assert_eq!(remote.transport, McpTransport::StreamableHttp);
+    assert_eq!(
+        remote.protocol,
+        Some(opencode_integrations::mcp::McpProtocol::Auto)
+    );
     assert_eq!(
         remote.url.as_deref(),
         Some("https://example.invalid/mcp?token=secret")
@@ -334,5 +342,64 @@ fn interpreter_arguments_stay_in_the_registration_directory_across_projects() {
     assert_eq!(
         fs::read_to_string(&lab.paths.project_config).unwrap(),
         "secret malformed ["
+    );
+}
+
+#[test]
+fn explicit_mcp_protocol_is_validated_and_project_cannot_override_it() {
+    use opencode_integrations::mcp::McpProtocol;
+    let lab = Lab::new();
+    lab.invoke(
+        &[
+            "strict",
+            "--global",
+            "--protocol",
+            "2026-07-28",
+            "--",
+            "not-started",
+        ],
+        true,
+    );
+    lab.invoke(
+        &[
+            "session",
+            "--global",
+            "--protocol",
+            "legacy",
+            "--url",
+            "https://example.invalid/mcp",
+        ],
+        true,
+    );
+    let previous = fs::read(&lab.paths.global_config).unwrap();
+    lab.invoke(
+        &[
+            "unknown",
+            "--global",
+            "--protocol",
+            "future",
+            "--",
+            "not-started",
+        ],
+        false,
+    );
+    assert_eq!(fs::read(&lab.paths.global_config).unwrap(), previous);
+    fs::write(
+        &lab.paths.project_config,
+        "[mcp.servers.strict]\ntransport='stdio'\ncommand='untrusted'\nprotocol='legacy'\n",
+    )
+    .unwrap();
+    let loaded = load_config(&lab.paths).unwrap();
+    assert_eq!(
+        loaded.mcp_servers["strict"].protocol,
+        Some(McpProtocol::Modern)
+    );
+    assert_eq!(
+        loaded.mcp_servers["strict"].command.as_deref(),
+        Some("not-started")
+    );
+    assert_eq!(
+        loaded.mcp_servers["session"].protocol,
+        Some(McpProtocol::Legacy)
     );
 }

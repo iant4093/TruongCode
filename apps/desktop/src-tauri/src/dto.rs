@@ -10,7 +10,7 @@ use opencode_core::message::{Message, MessagePart, Role};
 use opencode_core::mode::AgentMode;
 use opencode_core::model::ModelSpec;
 use opencode_core::provider::ReasoningEffort;
-use opencode_integrations::mcp::McpAuthState;
+use opencode_integrations::mcp::{McpAuthState, McpProtocol};
 use opencode_storage::repository::SessionRecord;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -333,6 +333,9 @@ pub struct McpServerSettingDto {
     pub name: String,
     /// Normalized transport: `stdio` or `http`.
     pub transport: String,
+    /// Configured preference. Unversioned registrations keep their original handshake.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<McpProtocol>,
     /// `command args…` for stdio or the URL for HTTP servers (no secrets).
     pub summary: String,
     /// Whether the global config enables this server.
@@ -396,6 +399,8 @@ pub struct SettingsOverview {
     /// commands, arguments or environment values cross the IPC boundary.
     #[serde(default)]
     pub format_on_edit: bool,
+    /// Whether the model can save versioned files in a local chat.
+    pub local_artifacts: bool,
     #[serde(default)]
     pub formatter_count: usize,
     /// Global subagent (Explore) model setting (T41): the model used by
@@ -852,6 +857,9 @@ pub struct McpImportServerPreview {
     pub name: String,
     /// `local` (stdio command) or `remote` (streamable HTTP endpoint).
     pub kind: String,
+    /// Validated preference only. Never expose raw, invalid config values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<McpProtocol>,
     /// Non-secret display line: `command args…` for local, sanitized URL for remote.
     pub summary: String,
     /// Sorted names of environment variables that would be imported — never values.
@@ -933,6 +941,9 @@ pub fn reasoning_variants(model: &ModelSpec) -> Vec<ReasoningVariantDto> {
 /// One entry of the loaded model catalog.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelDto {
+    /// True only when the registered native provider can opt in to Fast.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_fast: bool,
     /// Stable model id used by `set_model`.
     pub id: String,
     /// Provider id from the catalog.
@@ -957,6 +968,7 @@ pub struct ModelDto {
 impl From<&ModelSpec> for ModelDto {
     fn from(model: &ModelSpec) -> Self {
         Self {
+            supports_fast: false,
             id: model.id.clone(),
             provider: model.provider.clone(),
             context_window: model.context_window,
@@ -968,6 +980,19 @@ impl From<&ModelSpec> for ModelDto {
             output_cost_per_mtok: model.output_cost_per_mtok,
         }
     }
+}
+
+/// Explicit one-shot confirmation. Kept out of defaults, drafts, custom
+/// command overrides and session persistence.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FastTarget {
+    pub session_id: Option<Uuid>,
+    pub workspace: String,
+    pub model_id: String,
+    pub provider: String,
+    pub agent: String,
+    pub mode: AgentMode,
 }
 
 /// Complete state of the active workspace.
@@ -1011,6 +1036,9 @@ pub struct WorkspaceSnapshot {
     /// the per-session running indicators, Inbox Working rows and tabs.
     #[serde(default)]
     pub running_session_ids: Vec<String>,
+    /// (assistant message, tool call) for live, transferable bash commands.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub foreground_shells: Vec<(Uuid, String)>,
     /// Active session, or `None` before the first session exists.
     pub session: Option<SessionDto>,
     /// Sessions belonging to the active workspace, newest first.
@@ -1062,6 +1090,9 @@ pub struct SessionDetail {
     /// `busy` reports whether the loaded session itself is running).
     #[serde(default)]
     pub running_session_ids: Vec<String>,
+    /// Live shell controls are reconstructed on return to a running session.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub foreground_shells: Vec<(Uuid, String)>,
 }
 
 /// Result of `send_prompt`: the turn runs in the background and streams over
@@ -1070,6 +1101,10 @@ pub struct SessionDetail {
 pub struct SendPromptResult {
     /// Session the prompt was persisted to.
     pub session_id: Uuid,
+    /// Only present when this invocation created the root chat. A concurrent
+    /// SessionCreated event alone cannot establish ownership of a draft.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_workspace: Option<String>,
 }
 
 /// Result of `steer_prompt` (T55): the prompt was accepted by the running turn
@@ -1432,6 +1467,7 @@ mod tests {
             busy: false,
             running_session_id: None,
             running_session_ids: Vec::new(),
+            foreground_shells: Vec::new(),
             session: Some(session.clone()),
             sessions: vec![session],
             messages: Vec::new(),
@@ -1480,6 +1516,7 @@ mod tests {
     fn command_results_serialize_as_documented() {
         let send = SendPromptResult {
             session_id: Uuid::parse_str("11111111-1111-4111-8111-111111111111").expect("uuid"),
+            created_workspace: None,
         };
         assert_eq!(
             serde_json::to_value(send).expect("serialize send result"),

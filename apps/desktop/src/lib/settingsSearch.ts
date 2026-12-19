@@ -11,6 +11,7 @@ const sections: Record<SettingsTabId, readonly Section[]> = {
     ['Submit question answers with', 'enter keyboard return shortcut'],
     ['Spellcheck', 'spelling editor'],
     ['Format on edit', 'formatter auto format after changes rustfmt prettier gofmt ruff'],
+    ['Local artifacts', 'agent versioned files saved outputs library creation storage'],
     ['Auto-accept permissions by default', 'approval access allow edits'],
     ['Background shells', 'auto resume when command finishes bash'],
     ['Web search', 'tavily exa api key default provider keyless'],
@@ -29,6 +30,7 @@ const sections: Record<SettingsTabId, readonly Section[]> = {
     ['Theme preset', 'contrast colors colours dark light'],
     ['UI Font', 'interface typeface family'],
     ['Code Font', 'editor monospace typeface family'],
+    ['Text rendering', 'display font smoothing macos kerning ligatures legibility geometric precision'],
     ['Zoom', 'size scale interface'],
     ['Reduce motion', 'animation accessibility'],
   ],
@@ -97,12 +99,36 @@ export function searchSettings(raw: string): SettingHit[][] {
   return Array.from(groups.values());
 }
 
+/** The switcher offers up to five static pages or sections. Include the page
+ * itself when its title matches, even if it has many individual controls. */
+export function paletteSettings(raw: string): SettingHit[] {
+  const query = normalize(raw).replace(/^settings /, '');
+  if (!query) return [];
+  const pages = SETTINGS_TABS
+    .filter(({ label }) => normalize(label).includes(query))
+    .map(({ id, label }) => ({ tab: id, label, group: label }));
+  const sections = searchSettings(query).flat().filter((section) =>
+    !pages.some((page) => page.tab === section.tab && page.label === section.label));
+  const rank = ({ label }: SettingHit) => {
+    const name = normalize(label);
+    return name === query ? 0 : name.startsWith(query) ? 1 : name.includes(query) ? 2 : 3;
+  };
+  return [...pages, ...sections].sort((a, b) => rank(a) - rank(b)).slice(0, 5);
+}
+
+const displayTitles = new Map([
+  ['Background shells', 'Auto-resume when a background shell finishes'],
+  ['Workspace', 'Current workspace'],
+  ['Shortcuts', 'Keyboard shortcuts'],
+]);
+
 export function settingsTarget(panel: HTMLElement, label: string): HTMLElement {
   const nodes = panel.querySelectorAll<HTMLElement>(
-    '.section-title, .settings-pref-title, .settings-card-title, .settings-page-title, [role="group"][aria-label]',
+    '.section-title, .settings-pref-title, .settings-card-title, .settings-page-title, .settings-section-heading, [role="group"][aria-label]',
   );
   for (const node of nodes) {
-    if ((node.getAttribute('aria-label') ?? node.textContent)?.trim() === label) {
+    const title = (node.getAttribute('aria-label') ?? node.textContent)?.trim();
+    if (title && (title === label || title === displayTitles.get(label))) {
       return node.closest<HTMLElement>('.settings-pref-row') ?? node;
     }
   }

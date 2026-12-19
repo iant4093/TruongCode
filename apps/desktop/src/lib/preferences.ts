@@ -20,6 +20,7 @@
 
 import type { ModelDto } from '../contract';
 import { normalizePresets, type ModelPreset } from './modelPresets';
+import { normalizeTextRendering, resolveTextRendering, type TextRendering } from './textRendering';
 import {
   sanitizeKeymapOverrides,
   type KeymapOverrides,
@@ -124,6 +125,8 @@ export interface UiPreferences {
   uiFont: UiFontId;
   /** Code font stack (System Mono/Menlo/SF Mono/Consolas/Courier New). */
   codeFont: CodeFontId;
+  /** Local rendering preference. The current WebView may fall back to Default. */
+  textRendering: TextRendering;
   /** T96: curated shell for new terminal tabs (`default` = `$SHELL`; open tabs keep theirs). */
   terminalShell: TerminalShellId;
   /** T96: xterm font size in px (11–20; applied live to open terminals). */
@@ -198,6 +201,7 @@ export const DEFAULT_PREFERENCES: UiPreferences = {
   reduceMotion: 'system',
   uiFont: 'system',
   codeFont: 'system',
+  textRendering: 'default',
   terminalShell: DEFAULT_TERMINAL_SHELL,
   terminalFontSize: TERMINAL_FONT_SIZE_DEFAULT,
   terminalFontFamily: DEFAULT_TERMINAL_FONT_FAMILY,
@@ -432,6 +436,7 @@ export function parsePreferences(raw: unknown, isMac = detectMacForPreferences()
         : DEFAULT_PREFERENCES.reduceMotion,
     uiFont: uiFontOk ? (raw.uiFont as UiFontId) : DEFAULT_PREFERENCES.uiFont,
     codeFont: codeFontOk ? (raw.codeFont as CodeFontId) : DEFAULT_PREFERENCES.codeFont,
+    textRendering: normalizeTextRendering(raw.textRendering),
     // T96: unknown shells fall back to Default ($SHELL); font sizes clamp to 11–20.
     terminalShell: normalizeTerminalShell(raw.terminalShell),
     terminalFontSize: normalizeTerminalFontSize(raw.terminalFontSize),
@@ -564,6 +569,7 @@ export interface DocumentPreferenceInput
   extends Pick<UiPreferences, 'zoom' | 'reduceMotion' | 'colorScheme'> {
   uiFont?: UiFontId;
   codeFont?: CodeFontId;
+  textRendering?: TextRendering;
   themePreset?: ThemePresetId;
 }
 
@@ -591,6 +597,7 @@ export function applyPreferencesToDocument(
   root.style.setProperty('--font-mono', codeFontStack(prefs.codeFont ?? 'system'));
   root.dataset.zoom = String(prefs.zoom);
   root.dataset.reduceMotion = prefs.reduceMotion;
+  root.dataset.textRendering = resolveTextRendering(prefs.textRendering).current.id;
   root.dataset.colorScheme = prefs.colorScheme;
   const themePreset = normalizeThemePreset(prefs.themePreset);
   // Resolve System against the OS preference so the CSS only needs one

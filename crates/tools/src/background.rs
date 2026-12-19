@@ -95,6 +95,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::bash::{decode_output, is_provider_api_key, ShellCommand};
@@ -206,7 +207,7 @@ pub(crate) async fn spawn_background(
     timeout_ms: Option<u64>,
     log_root: Option<&Path>,
     secrets: ShellSecrets<'_>,
-) -> Result<(Arc<ShellEntry>, ToolOutput), ToolError> {
+) -> Result<(Arc<ShellEntry>, ToolOutput, CancellationToken), ToolError> {
     let ShellSecrets { env, redactor } = secrets;
     let registry = BackgroundShells::global();
     registry
@@ -250,17 +251,7 @@ pub(crate) async fn spawn_background(
     // T90: create the private full log file before supervision starts. A
     // failure is non-fatal: the shell runs without a full log (no `Full log:`
     // line, no path in metadata/output).
-    let log =
-        log_root.and_then(
-            |root| match create_shell_log(root, session_id, entry.id(), redactor) {
-                Ok((path, log)) => {
-                    entry.set_log_path(path);
-                    Some(log)
-                }
-                // Graceful: the shell runs without a full log and no path is reported.
-                Err(_error) => None,
-            },
-        );
+    let log = open_log(log_root, &entry, redactor);
     if let Err(error) = registry.register(Arc::clone(&entry)) {
         // The slot was taken between the capacity check and registration:
         // stop the just-spawned child so no unregistered process leaks, and
@@ -275,9 +266,22 @@ pub(crate) async fn spawn_background(
         return Err(ToolError::Other(error.to_string()));
     }
 
-    tokio::spawn(supervise(child, Arc::clone(&entry), log, timeout_ms, group));
+    // During a yield wait the host must stop offering a handoff as soon
+    // as the leader exits, even if descendants still hold a pipe open.
+    let exited = CancellationToken::new();
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        exited.cancel();
+    }
+    tokio::spawn(supervise(
+        child,
+        Arc::clone(&entry),
+        log,
+        timeout_ms,
+        group,
+        exited.clone(),
+    ));
     let output = render_spawn(&entry, workdir, timeout_ms);
-    Ok((entry, output))
+    Ok((entry, output, exited))
 }
 
 // ---------------------------------------------------------------------------
@@ -327,12 +331,12 @@ impl ShellLogState {
 /// Shared full-log writer used by both pipe readers (stdout and stderr append
 /// in arrival order, exactly like the in-memory tail).
 #[derive(Debug)]
-struct ShellLog {
+pub(crate) struct ShellLog {
     state: Mutex<ShellLogState>,
 }
 
 impl ShellLog {
-    fn append(&self, bytes: &[u8]) {
+    pub(crate) fn append(&self, bytes: &[u8]) {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if bytes.is_empty() || state.truncated || state.file.is_none() {
             return;
@@ -343,7 +347,7 @@ impl ShellLog {
 
     /// Flush the streaming redactor, seal the log and keep the original
     /// file descriptor for paging. No second pathname lookup is required.
-    fn finish(&self, entry: &ShellEntry) {
+    pub(crate) fn finish(&self, entry: &ShellEntry) {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let flushed = std::mem::take(&mut state.redactor).finish();
         state.write_redacted(&flushed);
@@ -353,6 +357,17 @@ impl ShellLog {
             }
         }
     }
+}
+
+/// Log failures never interrupt a command or advertise a nonexistent file.
+pub(crate) fn open_log(
+    root: Option<&Path>,
+    entry: &ShellEntry,
+    redactor: &Redactor,
+) -> Option<Arc<ShellLog>> {
+    let (path, log) = create_shell_log(root?, entry.session_id(), entry.id(), redactor).ok()?;
+    entry.set_log_path(path);
+    Some(log)
 }
 
 /// Create `dir` (and parents) with owner-only permissions, refusing a symlink
@@ -495,6 +510,7 @@ async fn supervise(
     log: Option<Arc<ShellLog>>,
     timeout_ms: Option<u64>,
     group: ShellGroup,
+    exited: CancellationToken,
 ) {
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -511,6 +527,7 @@ async fn supervise(
     });
 
     let wait_result = child.wait().await;
+    exited.cancel();
 
     // The shell leader is gone: stop the timer and the kill watcher first so
     // no late signal can target a reaped PID, then kill anything still in the
@@ -689,7 +706,11 @@ fn elapsed_ms(started_at: i64, now: i64) -> u64 {
     u64::try_from(now.saturating_sub(started_at).max(0)).unwrap_or(u64::MAX)
 }
 
-fn render_spawn(entry: &Arc<ShellEntry>, workdir: &Path, timeout_ms: Option<u64>) -> ToolOutput {
+pub(crate) fn render_spawn(
+    entry: &ShellEntry,
+    workdir: &Path,
+    timeout_ms: Option<u64>,
+) -> ToolOutput {
     let timeout_line = match timeout_ms {
         Some(ms) => format!(
             "Timeout: {ms} ms (the shell is stopped and marked timed_out if it runs longer)"
@@ -759,6 +780,17 @@ You will be notified automatically when this shell exits; the notice includes it
         truncated: false,
         images: Vec::new(),
     }
+}
+
+/// Keep the normal shell ID, controls and timeout information in the tool
+/// text. The runner persists the text even when it omits tool metadata.
+pub(crate) fn handed_off(mut result: ToolOutput) -> ToolOutput {
+    result.content.insert_str(
+        0,
+        "The user moved this running command to the background. It is unfinished. Do not start another copy.\n",
+    );
+    result.metadata["handed_off"] = json!(true);
+    result
 }
 
 /// Render the shell status + current output tail into a [`ToolOutput`].

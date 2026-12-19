@@ -1,0 +1,163 @@
+// Open files belong to the project + root chat. Keep only normalized relative
+// paths on disk. Every activation goes through read_workspace_file again.
+import type { WorkspaceFileMatch } from '../contract';
+import type { WorkbenchState } from './workbench';
+import type { FileViewModeChoice } from './filePreview';
+import { rootSessionIdFor } from './accessMode';
+import { normalizeRelativeWatchPath } from './workspaceWatch';
+
+export const FILE_TABS_KEY = 'truongcode.ui.fileTabs.v1';
+export const FILE_TAB_LIMIT = 24;
+const CLOSED_LIMIT = 12;
+const SESSION_LIMIT = 32;
+
+export interface FileTabs {
+  workspace: string;
+  root: string | null;
+  paths: string[];
+  active: string | null;
+  closed: string[];
+}
+
+export type FileTabAction =
+  | { type: 'open' | 'close' | 'keep'; path: string }
+  | { type: 'move'; path: string; to: number }
+  | { type: 'step'; delta: -1 | 1 }
+  | { type: 'reopen' };
+
+type Owner = Pick<FileTabs, 'workspace' | 'root'>;
+type Board = Pick<WorkbenchState, 'workspacePath' | 'activeSessionId' | 'activeSession' | 'sessions'>;
+
+function sameOwner(a: Owner, b: Owner): boolean {
+  return a.workspace === b.workspace && a.root === b.root;
+}
+
+export function filesForBoard(all: readonly FileTabs[], board: Board): FileTabs {
+  const { activeSessionId: id, activeSession, sessions, workspacePath: workspace } = board;
+  const session = activeSession?.id === id ? activeSession : sessions.find((row) => row.id === id);
+  const root = session?.parent_id ? rootSessionIdFor(sessions, session.parent_id) : id;
+  return all.find((group) => sameOwner(group, { workspace, root })) ??
+    { workspace, root, paths: [], active: null, closed: [] };
+}
+
+export function putFileTabs(all: readonly FileTabs[], tabs: FileTabs): FileTabs[] {
+  return [tabs, ...all.filter((item) => !sameOwner(item, tabs))].slice(0, SESSION_LIMIT);
+}
+
+export function adoptDraftFiles(all: FileTabs[], workspace: string, root: string): FileTabs[] {
+  const draft = all.find((group) => group.workspace === workspace && group.root === null);
+  if (!draft || all.some((group) => sameOwner(group, { workspace, root }))) return all;
+  return putFileTabs(all.filter((group) => group !== draft), { ...draft, root });
+}
+
+export function validTabPath(path: unknown): path is string {
+  return typeof path === 'string' && path.length <= 4096 && path !== '.' &&
+    !/[\u0000-\u001f\u007f\ud800-\udfff]|^[a-z]:/iu.test(path) && normalizeRelativeWatchPath(path) === path;
+}
+
+export function changeFileTabs(tabs: FileTabs, action: FileTabAction): FileTabs {
+  const { paths, active, closed } = tabs;
+  switch (action.type) {
+    case 'reopen':
+      return closed.length ? changeFileTabs(tabs, { type: 'open', path: closed[0]! }) : tabs;
+    case 'step': {
+      if (!active || paths.length < 2) return tabs;
+      const index = (paths.indexOf(active) + action.delta + paths.length) % paths.length;
+      return { ...tabs, active: paths[index]! };
+    }
+    case 'move': {
+      const from = paths.indexOf(action.path);
+      if (from < 0 || from === action.to || !Number.isInteger(action.to) ||
+          action.to < 0 || action.to >= paths.length) return tabs;
+      const moved = [...paths];
+      moved.splice(from, 1);
+      moved.splice(action.to, 0, action.path);
+      return { ...tabs, paths: moved };
+    }
+    case 'open': {
+      const { path } = action;
+      if (path === active || !validTabPath(path)) return tabs;
+      if (paths.includes(path)) return { ...tabs, active: path };
+      const history = closed.filter((item) => item !== path);
+      const next = [...paths, path];
+      if (next.length > FILE_TAB_LIMIT) {
+        const [evicted] = next.splice(paths.findIndex((item) => item !== active), 1);
+        history.unshift(evicted!);
+      }
+      return { ...tabs, paths: next, active: path, closed: history.slice(0, CLOSED_LIMIT) };
+    }
+    case 'keep':
+    case 'close': {
+      const index = paths.indexOf(action.path);
+      if (index === -1) return tabs;
+      const keep = action.type === 'keep';
+      const others = paths.filter((item) => item !== action.path);
+      const removed = keep ? others : [action.path];
+      const next = keep ? action.path : action.path === active
+        ? others[index] ?? others[index - 1] ?? null : active;
+      return {
+        ...tabs, active: next, paths: keep ? [action.path] : others,
+        closed: [...removed, ...closed].slice(0, CLOSED_LIMIT),
+      };
+    }
+  }
+}
+
+export function recentFileMatches(tabs: FileTabs): WorkspaceFileMatch[] {
+  const { paths, active } = tabs;
+  if (!active) return [];
+  return [active, ...paths.filter((path) => path !== active)].slice(0, 5).map((path) => {
+    const slash = path.lastIndexOf('/');
+    return { path, name: path.slice(slash + 1), dir: slash < 0 ? '' : path.slice(0, slash) };
+  });
+}
+
+function pathsFrom(raw: unknown, limit: number, exclude: readonly string[] = []): string[] {
+  if (!Array.isArray(raw)) return [];
+  const result = new Set<string>();
+  for (const path of raw) {
+    if (validTabPath(path) && !exclude.includes(path)) result.add(path);
+    if (result.size === limit) break;
+  }
+  return [...result];
+}
+
+export function loadFileTabs(): FileTabs[] {
+  const all: FileTabs[] = [];
+  try {
+    const rows: unknown = JSON.parse(localStorage.getItem(FILE_TABS_KEY) ?? '[]');
+    if (!Array.isArray(rows)) return [];
+    for (const row of rows) {
+      if (!row || typeof row.workspace !== 'string' || !row.workspace.trim() ||
+          row.workspace.length > 4096 || (row.root !== null && (typeof row.root !== 'string' ||
+            !row.root.trim() || row.root.length > 128)) ||
+          all.some((group) => sameOwner(group, row))) continue;
+      const paths = pathsFrom(row.paths, FILE_TAB_LIMIT);
+      const closed = pathsFrom(row.closed, CLOSED_LIMIT, paths);
+      if (!paths.length && !closed.length) continue;
+      const active = paths.includes(row.active) ? row.active : paths[0] ?? null;
+      all.push({ workspace: row.workspace, root: row.root, paths, active, closed });
+      if (all.length === SESSION_LIMIT) break;
+    }
+  } catch { /* Storage may be corrupt, disabled or unavailable. */ }
+  return all;
+}
+
+export function saveFileTabs(tabs: readonly FileTabs[]): void {
+  try {
+    localStorage.setItem(FILE_TABS_KEY, JSON.stringify(tabs));
+  } catch { /* Continue with the in-memory tabs. */ }
+}
+
+// Position is a bounded in-memory hint. No DOM nodes, snapshots or media.
+export interface FilePosition {
+  mode: FileViewModeChoice;
+  left: number;
+  top: number;
+}
+
+export function rememberFilePosition(cache: Map<string, FilePosition>, key: string, position: FilePosition) {
+  cache.delete(key);
+  cache.set(key, position);
+  if (cache.size > 64) cache.delete(cache.keys().next().value!);
+}

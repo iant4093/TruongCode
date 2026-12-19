@@ -518,6 +518,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
             yes: true,
             format: None,
             thinking: false,
+            fast: false,
             json: true,
         }))
     );
@@ -543,6 +544,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
             yes: false,
             format: None,
             thinking: false,
+            fast: false,
             json: true,
         })),
         "run defaults: no mode override (new sessions use Build), no model/agent override, no --yes, no --json"
@@ -577,6 +579,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
             yes: false,
             format: None,
             thinking: false,
+            fast: false,
             json: true,
         }))
     );
@@ -601,6 +604,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
             yes: false,
             format: None,
             thinking: false,
+            fast: false,
             json: false,
         }))
     );
@@ -635,6 +639,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
             yes: false,
             format: None,
             thinking: false,
+            fast: false,
             json: false,
         }))
     );
@@ -807,6 +812,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
         "--mode",
         "--format",
         "--thinking",
+        "--fast",
     ] {
         assert!(
             run_help.contains(needle),

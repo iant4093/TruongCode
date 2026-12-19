@@ -453,6 +453,7 @@ export interface MessageDto {
 }
 
 export interface ModelDto {
+  supports_fast?: boolean;
   id: string;
   provider: string;
   context_window: number;
@@ -506,6 +507,8 @@ export interface WorkspaceSnapshot {
   running_session_id: string | null;
   /** T70: every session currently running a turn (may span workspaces/models). */
   running_session_ids?: string[];
+  /** Transferable bash calls in this session, keyed by assistant message and call. */
+  foreground_shells?: [string, string][];
   /** Active session, or null before the first session exists. */
   session: SessionDto | null;
   /** Top-level and child sessions belonging to the active workspace, newest first. */
@@ -544,11 +547,14 @@ export interface SessionDetail {
   running_session_id: string | null;
   /** T70: every session currently running a turn. */
   running_session_ids?: string[];
+  foreground_shells?: [string, string][];
 }
 
 /** Returned by `send_prompt`; the turn runs in the background and streams over `agent-event`. */
 export interface SendPromptResult {
   session_id: string;
+  /** Present only when this send created the root chat in this workspace. */
+  created_workspace?: string;
 }
 
 /**
@@ -1109,8 +1115,10 @@ export function sendPrompt(
   prompt: string,
   attachments?: readonly AttachmentInput[],
   overrides?: CommandOverrides | null,
+  fast?: FastTarget | null,
 ): Promise<SendPromptResult> {
   const payload: Record<string, unknown> = { prompt };
+  if (fast) payload.fast = fast;
   if (attachments && attachments.length > 0) payload.attachments = attachments;
   // T91: only a typed custom command with execution frontmatter adds the
   // optional override; every ordinary send keeps the exact historical payload.
@@ -1119,6 +1127,16 @@ export function sendPrompt(
     'send_prompt',
     payload,
   );
+}
+
+/** User confirmation for one direct send. Never persisted with a draft. */
+export interface FastTarget {
+  sessionId: string | null;
+  workspace: string;
+  modelId: string;
+  provider: string;
+  agent: string;
+  mode: AgentMode;
 }
 
 /**
@@ -1191,6 +1209,13 @@ export function cancelTurn(sessionId?: string): Promise<boolean> {
  */
 export function stopSessionTurn(sessionId: string): Promise<boolean> {
   return invoke<boolean>('stop_session_turn', { sessionId });
+}
+
+/** Only the shell processes already running when the user requested the transfer. */
+export function backgroundSessionShells(
+  sessionId: string, workspace: string, messageId: string, callIds: readonly string[],
+): Promise<number> {
+  return invoke<number>('background_session_shells', { sessionId, workspace, messageId, callIds });
 }
 
 /** Answer a pending `permission_requested` event. Resolves to whether it was delivered. */
@@ -1389,6 +1414,9 @@ export interface PermissionSetting {
 /** Normalized MCP transport exposed by the host (`http` covers streamable HTTP). */
 export type McpTransport = 'stdio' | 'http';
 
+/** Configured negotiation policy. Absence preserves the initialize-first default. */
+export type McpProtocol = 'auto' | 'legacy' | '2026-07-28';
+
 /**
  * T67: OAuth state of one MCP server. `none` = no OAuth involved (stdio,
  * `oauth = false`, or HTTP connected without a token), `needs_auth` = Sign in
@@ -1423,6 +1451,7 @@ export interface McpOAuthSetting {
  */
 export interface McpServerSetting {
   name: string;
+  protocol?: McpProtocol;
   /** Normalized transport: `stdio` or `http`. */
   transport: McpTransport;
   /** `command args…` for stdio or the URL for HTTP servers. */
@@ -1525,6 +1554,8 @@ export interface McpKeyValueInput {
  */
 export interface McpServerInput {
   name: string;
+  /** Omitted by older clients and unversioned entries. Preserved on edit. */
+  protocol?: McpProtocol;
   originalName?: string | null;
   transport: McpTransport;
   command?: string;
@@ -1561,6 +1592,8 @@ export interface SettingsOverview {
   auto_resume: boolean;
   /** Global formatting preference and effective rule count after project opt-outs. */
   format_on_edit?: boolean;
+  /** Whether the user opted in to creating local chat artifacts. */
+  local_artifacts?: boolean;
   formatter_count?: number;
   /**
    * Subagent (Explore) model id (T41), read from the global
@@ -2051,6 +2084,43 @@ export function setFormatOnEdit(enabled: boolean): Promise<SettingsOverview> {
   return invoke<SettingsOverview>('set_format_on_edit', { enabled });
 }
 
+export interface ArtifactInfo {
+  id: string;
+  title: string;
+  entry: string;
+  version: number;
+  created_at: number;
+  updated_at: number;
+  file_count: number;
+  bytes: number;
+}
+
+export interface ArtifactContent {
+  info: ArtifactInfo;
+  files: Record<string, string>;
+}
+
+export function setLocalArtifacts(enabled: boolean): Promise<SettingsOverview> {
+  return invoke<SettingsOverview>('set_local_artifacts', { enabled });
+}
+
+export function listArtifacts(sessionId: string, workspace: string): Promise<ArtifactInfo[]> {
+  return invoke<ArtifactInfo[]>('list_artifacts', { sessionId, workspace });
+}
+
+export function readArtifact(
+  sessionId: string, workspace: string, id: string, version?: number,
+): Promise<ArtifactContent> {
+  return invoke<ArtifactContent>('read_artifact', { sessionId, workspace, id, version });
+}
+
+/** The path is an artifact member. Only the native dialog chooses the destination. */
+export function saveArtifactText(
+  sessionId: string, workspace: string, id: string, version: number, path: string,
+): Promise<boolean> {
+  return invoke<boolean>('save_artifact_text', { sessionId, workspace, id, version, path });
+}
+
 /**
  * T116: persist the default web-search provider in the global config
  * (`[websearch] provider = "auto" | "tavily" | "exa"`). The runtime
@@ -2223,6 +2293,8 @@ export function listenMcpCatalogChanged(
 
 /** One row of the OpenCode MCP import review (secret-free; key names only). */
 export interface McpImportServerPreview {
+  /** Explicit, validated protocol from the reviewed file, if configured. */
+  protocol?: McpProtocol;
   /** Exact OpenCode server key (the target `[mcp.servers.<name>]` key when importable). */
   name: string;
   /** `local` (stdio command) or `remote` (streamable HTTP endpoint). */

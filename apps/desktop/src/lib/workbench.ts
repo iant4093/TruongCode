@@ -349,7 +349,8 @@ function updateToolByCallId(
 ): WorkbenchState {
   for (let turnIndex = state.turns.length - 1; turnIndex >= 0; turnIndex -= 1) {
     const turn = state.turns[turnIndex];
-    const toolIndex = turn.tools.findIndex((tool) => tool.callId === callId);
+    let toolIndex = turn.tools.length - 1;
+    while (toolIndex >= 0 && turn.tools[toolIndex].callId !== callId) toolIndex--;
     if (toolIndex < 0) {
       continue;
     }
@@ -367,7 +368,8 @@ function startToolCall(
   event: Extract<AgentEvent, { type: 'tool_call_started' }>,
   now: number,
 ): TurnView {
-  const existingIndex = turn.tools.findIndex((tool) => tool.callId === event.call_id);
+  const existingIndex = turn.tools.findIndex((tool) =>
+    tool.callId === event.call_id && (tool.messageId === event.message_id || tool.messageId === null));
   if (existingIndex >= 0) {
     const existing = turn.tools[existingIndex];
     const tools = turn.tools.slice();
@@ -416,7 +418,8 @@ function completeToolCall(
   event: Extract<AgentEvent, { type: 'tool_call_completed' }>,
   now: number,
 ): TurnView {
-  const index = turn.tools.findIndex((tool) => tool.callId === event.call_id);
+  const index = turn.tools.findIndex((tool) =>
+    tool.callId === event.call_id && (tool.messageId === event.message_id || tool.messageId === null));
   const previous = index >= 0 ? turn.tools[index] : null;
   const seq = previous ? previous.seq : turn.sequence;
   const completed: ToolStepView = {
@@ -739,7 +742,7 @@ export function stateFromSnapshot(
 ): WorkbenchState {
   const fresh = options.fresh === true || previous === undefined;
   const previousTools = previous && !fresh ? collectToolExtras(previous.turns) : undefined;
-  let turns = buildTurnsFromMessages(snapshot.messages, previousTools);
+  let turns = buildTurnsFromMessages(snapshot.messages, previousTools, snapshot.foreground_shells);
   // T70: `busy` is the displayed session's own busy state; `running_session_ids`
   // lists every running session. Only the displayed session's transcript
   // streams. (When a legacy/partial payload omits the list, fall back to T56's
@@ -801,7 +804,16 @@ export function stateFromSnapshot(
     }
   }
 
-  const sessions = sortSessionsNewestFirst(snapshot.sessions);
+  // The rail can lag the displayed chat. Keep its title and ordering, but
+  // use the displayed mode and never promote a worker to a root if either
+  // record identifies a parent. This also protects one-turn Fast consent.
+  const displayed = snapshot.session;
+  const sessions = sortSessionsNewestFirst(snapshot.sessions.map((listed) => {
+    if (!displayed || displayed.id !== listed.id) return listed;
+    const parent_id = displayed.parent_id ?? listed.parent_id;
+    if (listed.parent_id === parent_id && listed.mode === displayed.mode) return listed;
+    return { ...listed, parent_id, mode: displayed.mode };
+  }));
   const activeSession = snapshot.session
     ? (sessions.find((session) => session.id === snapshot.session?.id) ?? snapshot.session)
     : null;
@@ -881,7 +893,7 @@ export function stateFromSessionDetail(
       livePermissionRoots.has(request.session_id) ||
       livePermissionRoots.has(rootSessionIdFor(knownForPermissions, request.session_id)),
   );
-  let turns = buildTurnsFromMessages(detail.messages);
+  let turns = buildTurnsFromMessages(detail.messages, undefined, detail.foreground_shells);
   let streamingTurnId: string | null = null;
   if (viewingRunning && turns.length > 0) {
     const lastIndex = turns.length - 1;

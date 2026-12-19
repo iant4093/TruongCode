@@ -1,5 +1,6 @@
 //! Host-only slash actions. Do not add their text to provider history.
 use super::{Background, Host, NoticeKind, Overlay, UserShell, Uuid};
+use crate::tui::state::RelativeSession;
 use opencode_core::{provider::ReasoningEffort, tool::ToolError};
 
 pub(super) struct VariantDefaults {
@@ -8,6 +9,96 @@ pub(super) struct VariantDefaults {
 }
 
 impl Host {
+    /// Look up direct family members in the displayed workspace only. A
+    /// finished worker may update its title, so order by creation, not use.
+    pub(super) async fn open_relative(&mut self, session: Uuid, relative: RelativeSession) {
+        if self.active_job.is_some()
+            || self.session_id != session
+            || self.state.session_id != Some(session)
+            || !self.state.relative_available()
+        {
+            return;
+        }
+        let Ok(rows) = self
+            .runtime
+            .repository
+            .list_sessions_for_workspace(&self.runtime.workspace_key, None)
+        else {
+            self.state
+                .push_notice(NoticeKind::Warning, "Could not list workers for this chat.");
+            return;
+        };
+        let Some(current) = rows
+            .iter()
+            .find(|row| row.id == session && row.parent_id == self.state.worker_parent)
+        else {
+            self.state.push_notice(
+                NoticeKind::Warning,
+                "The active chat changed. Reopen it from /sessions.",
+            );
+            return;
+        };
+        let target = match relative {
+            RelativeSession::Parent => current.parent_id,
+            RelativeSession::FirstChild => rows
+                .iter()
+                .filter(|row| row.parent_id == Some(session))
+                .min_by_key(|row| (row.created_at, row.id))
+                .map(|row| row.id),
+            RelativeSession::PreviousSibling | RelativeSession::NextSibling => {
+                let Some(parent) = current.parent_id else {
+                    self.state
+                        .push_notice(NoticeKind::Info, "Open the first worker with /child.");
+                    return;
+                };
+                let mut siblings: Vec<_> = rows
+                    .iter()
+                    .filter(|row| row.parent_id == Some(parent))
+                    .collect();
+                siblings.sort_unstable_by_key(|row| (row.created_at, row.id));
+                siblings
+                    .iter()
+                    .position(|row| row.id == session)
+                    .map(|index| {
+                        let count = siblings.len();
+                        let step = if relative == RelativeSession::NextSibling {
+                            1
+                        } else {
+                            count - 1
+                        };
+                        siblings[(index + step) % count].id
+                    })
+            }
+        };
+        let Some(target) = target
+            .filter(|id| *id != session)
+            .and_then(|id| rows.iter().find(|row| row.id == id))
+        else {
+            let message = match relative {
+                RelativeSession::Parent => "The parent is unavailable in this workspace.",
+                RelativeSession::FirstChild => "This chat has no workers yet.",
+                _ => "This is the only worker in this chat.",
+            };
+            self.state.push_notice(NoticeKind::Info, message);
+            return;
+        };
+        let repo = &self.runtime.repository;
+        let Ok(messages) = super::load_replay(repo, target, self.options.mini_replay) else {
+            self.state
+                .push_notice(NoticeKind::Warning, "Could not load this chat.");
+            return;
+        };
+        // Revalidate both sides before installing a view. A worker moved or
+        // deleted by another client must never become a writable primary.
+        if ![current, target].into_iter().all(|expected| {
+            matches!(repo.get_session(expected.id), Ok(Some(ref row)) if row == expected)
+        }) {
+            self.state.push_notice(NoticeKind::Warning, "These chats changed. Reopen them from /sessions.");
+            return;
+        }
+        self.activate_session(target.clone(), &messages).await;
+    }
+
     pub(super) async fn open_skills(&mut self, query: &str) {
         use opencode_integrations::config::{load_skills, validate_skill_id_format};
 
@@ -133,6 +224,16 @@ impl Host {
             choices,
             selected,
         };
+    }
+
+    // The CLI has already applied the explicit #effort, including #default.
+    // Keep it through a reload with the same scope as a manual /variants.
+    pub(crate) fn remember_launch_variant(
+        &mut self,
+        runtime: Option<ReasoningEffort>,
+        config: Option<ReasoningEffort>,
+    ) {
+        self.variant_base = Some(VariantDefaults { runtime, config });
     }
 
     pub(super) fn restore_variant(&mut self) {

@@ -1,0 +1,205 @@
+//! Sessionless MCP discovery and routing for the 2026-07-28 revision.
+
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use serde_json::{json, Value};
+
+use super::{McpError, MODERN_PROTOCOL_VERSION};
+
+pub(super) const EVENTS: &str = "io.modelcontextprotocol/events";
+const VERSION: &str = "io.modelcontextprotocol/protocolVersion";
+const MAX_FIELDS: usize = 64;
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+
+pub(super) fn params(mut params: Value) -> Value {
+    params["_meta"] = json!({
+        (VERSION): MODERN_PROTOCOL_VERSION,
+        "io.modelcontextprotocol/clientInfo": {
+            "name": "opencode-rs",
+            "version": env!("CARGO_PKG_VERSION"),
+        },
+        "io.modelcontextprotocol/clientCapabilities": {
+            "extensions": { (EVENTS): {} },
+        },
+    });
+    params
+}
+
+pub(super) fn is_modern(message: &Value) -> bool {
+    message["params"]["_meta"][VERSION] == MODERN_PROTOCOL_VERSION
+}
+
+pub(super) fn check_discovery(result: &Value) -> Result<(), McpError> {
+    if !result["supportedVersions"]
+        .as_array()
+        .is_some_and(|versions| {
+            versions
+                .iter()
+                .any(|version| version == MODERN_PROTOCOL_VERSION)
+        })
+    {
+        return Err(McpError::Protocol(
+            "MCP discovery did not advertise supported revision 2026-07-28".into(),
+        ));
+    }
+    if !result["capabilities"].is_object() {
+        return Err(McpError::Protocol(
+            "missing MCP discovery capabilities".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn invalid() -> McpError {
+    McpError::Protocol("invalid MCP routing header or value".into())
+}
+
+fn header(value: &str) -> Result<HeaderValue, McpError> {
+    if value.len() > MAX_HEADER_BYTES {
+        return Err(invalid());
+    }
+    let plain = value.trim() == value
+        && !value.bytes().any(|b| !(0x20..=0x7e).contains(&b))
+        && !(value.starts_with("=?base64?") && value.ends_with("?="));
+    let mut encoded = if plain {
+        HeaderValue::from_str(value)
+    } else {
+        let encoded = opencode_core::encode_base64(value.as_bytes());
+        HeaderValue::from_str(&format!("=?base64?{encoded}?="))
+    }
+    .map_err(|_| invalid())?;
+    encoded.set_sensitive(true);
+    Ok(encoded)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Location {
+    Root,
+    Property,
+    Unsupported,
+}
+
+/// Read annotations only from statically reachable object properties. A schema
+/// error removes that tool, never the whole catalog. Invalid argument values
+/// fail the call without sending a body whose headers would disagree with it.
+fn parameters(
+    schema: &Value,
+    args: Option<&Value>,
+    location: Location,
+    fields: &mut HeaderMap<Option<HeaderValue>>,
+) -> Result<(), McpError> {
+    match schema {
+        Value::Object(object) => {
+            if let Some(annotation) = object.get("x-mcp-header") {
+                let name = annotation.as_str().ok_or_else(invalid)?;
+                if location != Location::Property
+                    || name.is_empty()
+                    || name.len() > 128
+                    || fields.len() >= MAX_FIELDS
+                {
+                    return Err(invalid());
+                }
+                let key = HeaderName::from_bytes(format!("mcp-param-{name}").as_bytes())
+                    .map_err(|_| invalid())?;
+                let kind = schema["type"].as_str().ok_or_else(invalid)?;
+                if fields.contains_key(&key) || !matches!(kind, "string" | "integer" | "boolean") {
+                    return Err(invalid());
+                }
+                let value = match args {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) if kind == "string" => Some(header(s)?),
+                    Some(Value::Bool(b)) if kind == "boolean" => {
+                        Some(header(if *b { "true" } else { "false" })?)
+                    }
+                    Some(Value::Number(n)) if kind == "integer" => {
+                        let n = n
+                            .as_i64()
+                            .filter(|v| v.unsigned_abs() <= 9_007_199_254_740_991)
+                            .ok_or_else(invalid)?;
+                        Some(header(&n.to_string())?)
+                    }
+                    _ => return Err(invalid()),
+                };
+                fields.insert(key, value);
+            }
+            for (key, child) in object {
+                if key == "properties" && location != Location::Unsupported && child.is_object() {
+                    if let Some(properties) = child.as_object() {
+                        for (property, definition) in properties {
+                            parameters(
+                                definition,
+                                args.and_then(|a| a.get(property)),
+                                Location::Property,
+                                fields,
+                            )?;
+                        }
+                    }
+                } else if child.is_object() || child.is_array() {
+                    parameters(child, None, Location::Unsupported, fields)?;
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                parameters(item, None, Location::Unsupported, fields)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+pub(super) fn valid_schema(schema: &Value) -> bool {
+    parameters(schema, None, Location::Root, &mut HeaderMap::default()).is_ok()
+}
+
+/// Body and HTTP routing metadata come from the same request. Configured
+/// headers cannot override the method, inject a session, or provide arguments.
+pub(super) fn route(
+    headers: &mut HeaderMap,
+    message: &Value,
+    method: &str,
+    schema: Option<&Value>,
+) -> Result<(), McpError> {
+    headers.remove("mcp-session-id");
+    headers.remove("mcp-name");
+    let configured = headers
+        .keys()
+        .filter(|k| k.as_str().starts_with("mcp-param-"))
+        .cloned()
+        .collect::<Vec<_>>();
+    for key in configured {
+        headers.remove(key);
+    }
+    headers.insert(
+        "mcp-protocol-version",
+        HeaderValue::from_static(MODERN_PROTOCOL_VERSION),
+    );
+    headers.insert(
+        "mcp-method",
+        HeaderValue::from_str(method).map_err(|_| invalid())?,
+    );
+    let params = &message["params"];
+    let name = match method {
+        "tools/call" | "prompts/get" => Some(&params["name"]),
+        "resources/read" => Some(&params["uri"]),
+        _ => None,
+    };
+    if let Some(name) = name {
+        headers.insert("mcp-name", header(name.as_str().ok_or_else(invalid)?)?);
+    }
+    if let Some(schema) = schema {
+        let mut fields = HeaderMap::default();
+        parameters(schema, params.get("arguments"), Location::Root, &mut fields)?;
+        let mut total = 0;
+        for (key, value) in &fields {
+            if let Some(value) = value {
+                total += key.as_str().len() + value.as_bytes().len();
+                if total > MAX_HEADER_BYTES {
+                    return Err(invalid());
+                }
+                headers.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    Ok(())
+}

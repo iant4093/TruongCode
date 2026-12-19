@@ -69,6 +69,7 @@ import {
   type SoundEventKind,
 } from '../lib/sounds';
 import { THEME_PRESETS, currentResolvedScheme, currentThemePreset } from '../lib/themes';
+import { resolveTextRendering, textRenderingOptions } from '../lib/textRendering';
 import {
   TERMINAL_FONT_SIZE_DEFAULT,
   TERMINAL_FONT_SIZE_MAX,
@@ -157,11 +158,13 @@ export function ToggleSwitch({
 function Row({
   title,
   description,
+  descriptionId,
   children,
   className = '',
 }: {
   title: string;
   description: string;
+  descriptionId?: string;
   children: React.ReactNode;
   className?: string;
 }) {
@@ -169,7 +172,8 @@ function Row({
     <div className={`settings-pref-row${className ? ` ${className}` : ''}`}>
       <div className="settings-pref-copy">
         <div className="settings-pref-title">{title}</div>
-        <p className="muted settings-pref-desc">{description}</p>
+        <p className="muted settings-pref-desc" id={descriptionId}
+          role={descriptionId ? 'status' : undefined}>{description}</p>
       </div>
       <div className="settings-pref-control">{children}</div>
     </div>
@@ -613,6 +617,10 @@ export function PreferencesPanel({
   formatterCount,
   formatPending,
   onSetFormatOnEdit,
+  localArtifacts,
+  artifactsPending,
+  artifactsError,
+  onSetLocalArtifacts,
   websearchProvider = 'auto',
   websearchProviderReady = true,
   websearchProviderPending = false,
@@ -643,6 +651,10 @@ export function PreferencesPanel({
   formatterCount?: number;
   formatPending?: boolean;
   onSetFormatOnEdit?: (enabled: boolean) => void;
+  localArtifacts?: boolean;
+  artifactsPending?: boolean;
+  artifactsError?: string | null;
+  onSetLocalArtifacts?: (enabled: boolean) => void;
   /** T116: saved/optimistic default web-search provider preference. */
   websearchProvider?: WebsearchProviderId;
   /** False until the settings overview has loaded provider/key presence. */
@@ -758,6 +770,20 @@ export function PreferencesPanel({
             onChange={(enabled) => onSetFormatOnEdit?.(enabled)}
           />
         </Row>
+        <Row
+          title="Local artifacts"
+          description="Let the agent in Build mode read and create versioned text files stored with each chat on this device. Turning this off keeps your existing artifacts available to you."
+        >
+          <ToggleSwitch
+            checked={localArtifacts === true}
+            label="Local artifacts"
+            disabled={locked || board.busy || artifactsPending || localArtifacts === undefined || !onSetLocalArtifacts}
+            onChange={(enabled) => onSetLocalArtifacts?.(enabled)}
+          />
+        </Row>
+        {artifactsError && (
+          <div className="error-banner settings-error-row" role="alert"><span>{artifactsError}</span></div>
+        )}
         <Row
           title="Auto-accept permissions by default"
           description="Default access mode for chats without an explicit choice: Accept all instead of Ask. Per-chat access modes are unchanged; global Deny rules still apply."
@@ -894,6 +920,11 @@ export function AppearancePanel({
   onChangePreferences: (patch: Partial<UiPreferences>) => void;
 }) {
   const zoomSegments = ZOOM_OPTIONS.map(([value, label]) => [String(value), label] as const);
+  const renderers = textRenderingOptions();
+  const { current, next } = resolveTextRendering(preferences.textRendering, renderers);
+  const renderingNote = current.id !== preferences.textRendering
+    ? 'The saved option is unavailable here. Using Default.'
+    : !next ? 'Only Default is supported on this device.' : current.note;
   return (
     <section aria-labelledby="settings-appearance-title">
       <div className="settings-page-head">
@@ -993,6 +1024,35 @@ export function AppearancePanel({
               </option>
             ))}
           </select>
+        </Row>
+        <Row
+          title="Text rendering"
+          description={renderingNote}
+          descriptionId="text-rendering-note"
+          className="text-rendering-row"
+        >
+          <select
+            className="settings-select"
+            aria-label="Text rendering"
+            aria-describedby="text-rendering-note"
+            value={current.id}
+            disabled={!next}
+            onChange={(event) => {
+              const selected = renderers.find((option) => option.id === event.target.value);
+              if (selected?.available) onChangePreferences({ textRendering: selected.id });
+            }}
+          >
+            {renderers.map(({ id, label, available }) => (
+              <option key={id} value={id} disabled={!available}>
+                {label}{!available && ' (unavailable)'}
+              </option>
+            ))}
+          </select>
+          <button className="button button-quiet" type="button" aria-label="Reset text rendering"
+            disabled={preferences.textRendering === 'default'}
+            onClick={() => onChangePreferences({ textRendering: 'default' })}>
+            Reset
+          </button>
         </Row>
         <Row
           title="Zoom"

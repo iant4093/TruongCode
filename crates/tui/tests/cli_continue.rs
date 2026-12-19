@@ -4148,3 +4148,173 @@ async fn responses_recovers_once_from_a_rejected_item_without_repeating_the_tool
         .contains("private-state"));
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn artifacts_require_global_opt_in_then_survive_restart_without_credentials_or_execution() {
+    let env = TestEnv::new();
+    env.write_project_config("allow");
+    let original = std::fs::read_to_string(&env.config_path).unwrap();
+    std::fs::write(
+        &env.config_path,
+        format!("local_artifacts = true\n{original}"),
+    )
+    .unwrap();
+    let server = MockCassetteServer::start(write_cassette(
+        &env,
+        "artifact-creation",
+        &[
+            text_turn("before"),
+            tool_use_turn(
+                "artifact-one",
+                "artifact",
+                &json!({
+                    "action":"create","title":"Build report","entry":"readme.md",
+                    "files":{"readme.md":"# Example\n", "ui/app.js":"alert('not run')"}
+                }),
+            ),
+            text_turn("saved"),
+        ],
+    ))
+    .await;
+    env.write_models(server.base_url());
+    let plain = env
+        .run_cli(&["run", "check", "--json"], Some(TEST_API_KEY), None)
+        .await;
+    assert_exit(&plain, 0, "default catalog");
+    let global = env.config_home.join("opencode-rs/config.toml");
+    let previous = std::fs::read_to_string(&global).unwrap();
+    std::fs::write(&global, format!("local_artifacts = true\n{previous}")).unwrap();
+    let created = env
+        .run_cli(
+            &["run", "save", "--json", "--yes"],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&created, 0, "create");
+    let events = parse_events(&stdout_of(&created));
+    let session = first_session_id(&events).to_string();
+    let requests = server.recorded_requests();
+    let tools = |i: usize| sorted_tool_names(&requests[i].json());
+    assert!(!tools(0).contains(&"artifact".to_owned()));
+    assert!(tools(1).contains(&"artifact".to_owned()));
+    assert!(!env.workspace.join("readme.md").exists());
+    assert!(!env.workspace.join("ui/app.js").exists());
+    server.shutdown().await;
+    std::fs::write(&global, previous).unwrap();
+    let list = env
+        .run_cli(
+            &["artifact", "list", "--session", &session, "--json"],
+            None,
+            None,
+        )
+        .await;
+    assert_exit(&list, 0, "list offline");
+    let list: Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(list[0]["title"], "Build report");
+    let id = list[0]["id"].as_str().unwrap();
+    let show = ["artifact", "show", id, "--session", &session];
+    let entry = env.run_cli(&show, None, None).await;
+    assert_exit(&entry, 0, "read entry");
+    assert_eq!(stdout_of(&entry), "# Example\n");
+    let script = env
+        .run_cli(
+            &[&show[..], &["--file", "ui/app.js", "--revision", "1"]].concat(),
+            None,
+            None,
+        )
+        .await;
+    assert_exit(&script, 0, "show JS as text");
+    assert_eq!(stdout_of(&script), "alert('not run')");
+    let failed = env
+        .run_cli_in(&env.other_workspace, &show, None, None)
+        .await;
+    assert!(!failed.status.success());
+    assert!(failed.stdout.is_empty());
+    let missing = env
+        .run_cli(&[&show[..], &["--revision", "2"]].concat(), None, None)
+        .await;
+    assert!(!missing.status.success());
+    assert!(missing.stdout.is_empty());
+}
+
+#[tokio::test]
+async fn run_fast_refuses_custom_routes_without_mutating_sessions_or_sending_any_requests() {
+    let env = TestEnv::new();
+    let blank = env
+        .run_cli(
+            &["run", "  ", "--fast", "--worktree=no", "--json"],
+            None,
+            None,
+        )
+        .await;
+    assert_exit(&blank, 1, "empty premium prompt");
+    assert!(stderr_of(&blank).contains("requires a prompt or attachment"));
+    assert!(!env.db_path().exists());
+    env.write_project_config("allow");
+    let server = MockCassetteServer::start(one_text_cassette(&env, "no-fast", "unreachable")).await;
+    env.write_models(server.base_url());
+    for path in [&env.models_path, &env.config_path] {
+        let contents = std::fs::read_to_string(path).unwrap();
+        std::fs::write(path, contents.replace(TEST_MODEL, "claude-opus-5-5")).unwrap();
+    }
+    let out = env
+        .run_cli(
+            &["run", "hello", "--fast", "--json"],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&out, 1, "unsupported endpoint");
+    assert!(
+        stderr_of(&out).contains("Fast mode is unavailable"),
+        "{}",
+        stderr_of(&out)
+    );
+    assert!(out.stdout.is_empty());
+    assert_eq!(server.request_count(), 0);
+    assert!(env.repository().list_sessions().unwrap().is_empty());
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn run_fast_never_substitutes_a_stale_primary_or_an_unavailable_agent_model() {
+    let env = TestEnv::new();
+    env.write_project_config("allow");
+    let server = MockCassetteServer::start(one_text_cassette(&env, "stale-fast", "unused")).await;
+    env.write_models(server.base_url());
+    let db = env.repository();
+    let session = db
+        .create_session(&NewSession::new(normalize_path(&env.workspace), TEST_MODEL))
+        .unwrap();
+    db.set_session_agent(session.id, Some("coach")).unwrap();
+    for missing_model in [false, true] {
+        if missing_model {
+            env.write_project_agent(
+                "coach",
+                "---\ndescription: Coach\nmode: primary\nmodel: missing-model\n---\nHelp.\n",
+            );
+        }
+        let output = env
+            .run_cli(
+                &["run", "go", "--fast", "--json", "--continue"],
+                Some(TEST_API_KEY),
+                None,
+            )
+            .await;
+        assert_exit(&output, 1, "no premium fallback");
+        assert!(
+            stderr_of(&output).contains("requires the original agent"),
+            "{}",
+            stderr_of(&output)
+        );
+        assert_eq!(
+            db.get_session_agent(session.id).unwrap().as_deref(),
+            Some("coach")
+        );
+        assert!(db.load_messages(session.id).unwrap().is_empty());
+        assert_eq!(db.list_sessions().unwrap().len(), 1);
+    }
+    assert_eq!(server.request_count(), 0);
+    server.shutdown().await;
+}

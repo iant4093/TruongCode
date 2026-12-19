@@ -86,7 +86,8 @@
 //!
 //! # Cost
 //!
-//! Every `StepMeta` and `StepFinished` carries
+//! Verified native speed tiers include cache rates and long-context pricing.
+//! Other models use
 //! `cost_usd = (input_tokens * input_cost_per_mtok + output_tokens *
 //! output_cost_per_mtok) / 1_000_000`; see [`compute_cost_usd`].
 //!
@@ -1224,7 +1225,7 @@ impl AgentRunner {
             .into_iter()
             .map(UserAttachment::Image)
             .collect::<Vec<_>>();
-        self.run_turn_inner(Some(prompt), attachments).await
+        self.run_turn_inner(Some(prompt), attachments, false).await
     }
 
     /// T115: run one user turn that may carry ordered image and PDF document
@@ -1249,7 +1250,25 @@ impl AgentRunner {
         prompt: &str,
         attachments: Vec<UserAttachment>,
     ) -> Result<TurnOutcome, AgentError> {
-        self.run_turn_inner(Some(prompt), attachments).await
+        self.run_turn_inner(Some(prompt), attachments, false).await
+    }
+
+    /// Whether this runner can request paid Fast processing for its exact model.
+    pub fn supports_fast_mode(&self) -> bool {
+        self.config
+            .provider
+            .supports_fast_mode(&self.config.model.id)
+    }
+
+    /// The user explicitly requested Fast processing for this single turn.
+    /// Subagents, title/summary generation and automatic follow-ups use their
+    /// ordinary provider path and never inherit this choice.
+    pub async fn run_turn_with_fast_mode(
+        &self,
+        prompt: &str,
+        attachments: Vec<UserAttachment>,
+    ) -> Result<TurnOutcome, AgentError> {
+        self.run_turn_inner(Some(prompt), attachments, true).await
     }
 
     /// T90: run a **background-resume turn** for this runner's session.
@@ -1274,7 +1293,7 @@ impl AgentRunner {
     /// leaves pending notices unclaimed; a cancel after the first boundary
     /// keeps whatever notice was already persisted (at-most-once claim).
     pub async fn run_background_resume_turn(&self) -> Result<TurnOutcome, AgentError> {
-        self.run_turn_inner(None, Vec::new()).await
+        self.run_turn_inner(None, Vec::new(), false).await
     }
 
     /// Shared implementation of user turns (`prompt = Some`) and T90
@@ -1285,6 +1304,7 @@ impl AgentRunner {
         &self,
         prompt: Option<&str>,
         attachments: Vec<UserAttachment>,
+        fast: bool,
     ) -> Result<TurnOutcome, AgentError> {
         let config = &self.config;
         let session_id = config.session_id;
@@ -1301,6 +1321,21 @@ impl AgentRunner {
             return Ok(self.finish_turn(0, TurnStopReason::Cancelled, None));
         }
 
+        let supports_fast = self.supports_fast_mode();
+        if fast && attachments.is_empty() && prompt.is_none_or(|s| s.trim().is_empty()) {
+            return Err(self.abort_turn(
+                0,
+                AgentError::Unsupported("Fast mode requires a prompt or attachment.".into()),
+            ));
+        }
+        if fast && !supports_fast {
+            return Err(self.abort_turn(
+                0,
+                AgentError::Provider(crate::ProviderError::Unsupported {
+                    message: "Fast mode is unavailable on this model and provider.".into(),
+                }),
+            ));
+        }
         // Validate the whole registry before touching history or the provider:
         // an invalid configuration must not leave a prompt persisted.
         if let Err(error) = self.validate_tools() {
@@ -1484,7 +1519,10 @@ impl AgentRunner {
                 _ = config.cancel.cancelled() => {
                     return Ok(self.finish_turn(steps, TurnStopReason::Cancelled, last_assistant.as_ref()));
                 }
-                result = config.provider.stream(request) => result,
+                result = async {
+                    if fast { config.provider.stream_fast(request).await }
+                    else { config.provider.stream(request).await }
+                } => result,
             };
 
             let mut stream = match provider_result {
@@ -1515,10 +1553,7 @@ impl AgentRunner {
                         });
                         continue;
                     }
-                    if steps < max_steps
-                        && !is_context_overflow(&error)
-                        && media.recover(visible_media, &error)
-                    {
+                    if steps < max_steps && media.recover(visible_media, &error) {
                         self.emit(AgentEvent::Error{
                             session_id:Some(session_id),
                             message:"Provider media limit reached. Retrying without earlier attachments of the affected type. The saved conversation is unchanged.".into(),
@@ -1582,6 +1617,17 @@ impl AgentRunner {
             .await;
             // Dropping the stream ends the in-flight provider request.
             drop(stream);
+            let usage = accumulator.usage;
+            let cost_usd = if supports_fast {
+                let tier = accumulator.service_tier.unwrap_or(if fast {
+                    crate::ServiceTier::Fast
+                } else {
+                    crate::ServiceTier::Standard
+                });
+                super::request::tier_cost_usd(&config.model, &usage, tier)
+            } else {
+                compute_cost_usd(&config.model, &usage)
+            };
 
             match stop {
                 StreamStop::Cancelled => {
@@ -1591,8 +1637,7 @@ impl AgentRunner {
                         accumulator.parts,
                         &calls,
                         CANCELLED_BY_USER_OUTPUT,
-                        accumulator.usage,
-                        accumulator.saw_usage,
+                        accumulator.saw_usage.then_some((usage, cost_usd)),
                     );
                     match saved {
                         Ok(message) => {
@@ -1622,8 +1667,7 @@ impl AgentRunner {
                         accumulator.parts,
                         &calls,
                         &synthetic,
-                        accumulator.usage,
-                        accumulator.saw_usage,
+                        accumulator.saw_usage.then_some((usage, cost_usd)),
                     );
                     self.emit(AgentEvent::TurnFinished {
                         session_id,
@@ -1637,8 +1681,6 @@ impl AgentRunner {
                 }
                 StreamStop::Done(finish) => {
                     let calls = accumulator.finish_pending();
-                    let usage = accumulator.usage;
-                    let cost_usd = compute_cost_usd(&config.model, &usage);
                     let mut parts = accumulator.parts;
                     parts.push(step_meta_part(&config.model, usage, cost_usd));
                     let assistant = Message {
@@ -2157,14 +2199,12 @@ impl AgentRunner {
         mut parts: Vec<MessagePart>,
         calls: &[ParsedCall],
         synthetic_output: &str,
-        usage: TokenUsage,
-        saw_usage: bool,
+        billed: Option<(TokenUsage, f64)>,
     ) -> Result<Option<Message>, AgentError> {
         if parts.is_empty() {
             return Ok(None);
         }
-        if saw_usage {
-            let cost_usd = compute_cost_usd(&self.config.model, &usage);
+        if let Some((usage, cost_usd)) = billed {
             parts.push(step_meta_part(&self.config.model, usage, cost_usd));
         }
         let session_id = self.config.session_id;

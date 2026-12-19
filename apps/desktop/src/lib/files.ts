@@ -1,6 +1,17 @@
 // T17 Quick Open + read-only file viewer helpers (pure).
 import type { WorkspaceFileContent, WorkspaceFileMatch } from '../contract';
 
+/** Keep a jump target separate from the host-supplied workspace path.
+ * Parse only search text so a real filename ending in :12 stays addressable. */
+export function fileQueryTarget(raw: string): { query: string; line?: number } {
+  const query = raw.trim();
+  const suffix = /(?:#L|:)(\d+)$/.exec(query);
+  if (!suffix || suffix.index === 0) return { query };
+  const line = Number(suffix[1]);
+  if (!Number.isSafeInteger(line) || line > 0xffff_ffff) return { query };
+  return { query: query.slice(0, suffix.index).trim(), line: Math.max(1, line) };
+}
+
 /** Human file size: `512 B`, `1.4 KB`, `… MiB` for larger files. */
 export function formatFileSize(bytes: number): string {
   const safe = Number.isFinite(bytes) ? Math.max(0, Math.trunc(bytes)) : 0;

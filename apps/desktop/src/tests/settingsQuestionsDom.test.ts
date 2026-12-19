@@ -276,6 +276,7 @@ describe('Settings → Preferences — T69 question submit key', () => {
       'Submit question answers with',
       'Spellcheck',
       'Format on edit',
+      'Local artifacts',
       'Auto-accept permissions by default',
     ]);
     const row = rowByTitle(group, 'Submit question answers with');

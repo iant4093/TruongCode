@@ -3,8 +3,9 @@ import { Search } from 'lucide-react';
 import type { SettingsTabId } from '../lib/settings';
 import { searchSettings, settingsTarget, type SettingHit } from '../lib/settingsSearch';
 
-export function SettingsSearch({ activeTab, onSelectTab }: {
+export function SettingsSearch({ activeTab, onSelectTab, reveal }: {
   activeTab: SettingsTabId;
+  reveal?: SettingHit;
   onSelectTab: (tab: SettingsTabId) => void;
 }) {
   const [query, setQuery] = useState('');
@@ -17,6 +18,16 @@ export function SettingsSearch({ activeTab, onSelectTab }: {
   const open = focused && query.trim().length > 0;
   const selected = hits[index];
   const optionId = (hit: SettingHit) => 'settings-result-' + hits.indexOf(hit);
+
+  // Only the static result label follows a palette jump, never arbitrary
+  // search text. Use the same highlight and focus path as the local picker.
+  useEffect(() => {
+    if (!reveal) return;
+    setQuery(reveal.label);
+    setFocused(false);
+    setIndex(0);
+    setTarget(reveal);
+  }, [reveal]);
 
   useEffect(() => {
     if (open) list.current?.querySelector('[aria-selected=true]')?.scrollIntoView?.({ block: 'nearest' });
@@ -35,6 +46,7 @@ export function SettingsSearch({ activeTab, onSelectTab }: {
     const element = settingsTarget(panel, target.label);
     // Wait for SettingsView to reset the scroll position after a tab switch.
     const frame = requestAnimationFrame(() => {
+      if (!panel.isConnected || document.querySelector('[aria-modal="true"]')) return;
       panel.focus({ preventScroll: true });
       element.scrollIntoView?.({ block: 'center' });
       element.classList.add('settings-search-highlight');

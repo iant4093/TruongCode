@@ -424,6 +424,7 @@ async fn text_streaming_reconstructs_text_and_usage() {
 
     let body = recorded.json();
     assert_eq!(body["model"], "claude-sonnet-4-5");
+    assert_eq!(body["stream"], true);
     assert_eq!(body["max_tokens"], 1024);
     assert!(body.get("temperature").is_none());
     assert!(body.get("thinking").is_none());
@@ -526,6 +527,227 @@ async fn tool_use_streaming_assembles_fragmented_arguments() {
 // =============================================================================
 // 3. Extended thinking + signature replay
 // =============================================================================
+
+#[tokio::test]
+async fn adaptive_thinking_streams_with_summarized_effort_and_respects_default_on_replay() {
+    let server = MockServer::start(load_cassette("thinking_signature_replay.jsonl")).await;
+    let provider = provider_for(&server, API_KEY);
+    // An adaptive request does not require a 1024-token manual budget.
+    let mut req = request(
+        "claude-opus-5-5",
+        vec![user_message(1, "Think then answer.")],
+        512,
+    );
+    req.reasoning_effort = Some(ReasoningEffort::XHigh);
+    req.temperature = Some(0.25);
+    let chunks = collect_ok(provider.stream(req.clone()).await.expect("first stream")).await;
+    let mut summary = String::new();
+    let mut signature = String::new();
+    for chunk in chunks {
+        match chunk {
+            StreamChunk::ReasoningDelta(delta) => summary.push_str(&delta),
+            StreamChunk::ReasoningSignature(delta) => signature.push_str(&delta),
+            _ => {}
+        }
+    }
+    assert_eq!(summary, "Let me think step by step.");
+    assert_eq!(signature, "  Sig+/=EXACT==  ");
+    req.reasoning_effort = None;
+    req.messages.extend([
+        message(
+            2,
+            Role::Assistant,
+            vec![
+                MessagePart::reasoning(summary.clone(), Some(signature.clone())),
+                MessagePart::text("The answer is 42."),
+            ],
+        ),
+        user_message(3, "Thanks"),
+    ]);
+    let chunks = collect_ok(provider.stream(req).await.expect("replay stream")).await;
+    assert!(matches!(chunks.last(), Some(StreamChunk::Done { .. })));
+    let recorded = server.recorded_requests();
+    assert_eq!(recorded.len(), 2);
+    for request in &recorded {
+        assert_eq!(request.path, "/v1/messages");
+        assert_eq!(request.header("anthropic-beta"), None);
+        let body = request.json();
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["model"], "claude-opus-5-5");
+        assert_eq!(body["max_tokens"], 512);
+        for field in ["temperature", "service_tier", "speed"] {
+            assert!(body.get(field).is_none(), "{field}");
+        }
+    }
+    let first = recorded[0].json();
+    assert_eq!(
+        first["thinking"],
+        json!({"type":"adaptive","display":"summarized"})
+    );
+    assert_eq!(first["output_config"], json!({"effort":"xhigh"}));
+    let second = recorded[1].json();
+    assert!(second.get("thinking").is_none());
+    assert!(second.get("output_config").is_none());
+    assert_eq!(
+        second["messages"][1]["content"][0],
+        json!({
+            "type":"thinking", "thinking":summary, "signature":signature
+        })
+    );
+}
+
+#[tokio::test]
+async fn adjacent_signed_blocks_keep_separate_signatures_and_adaptive_replay_order() {
+    let blocks = [
+        (
+            json!({"type":"text","text":"First "}),
+            vec![json!({"type":"text_delta","text":"step."})],
+        ),
+        (
+            json!({"type":"thinking","thinking":"A"}),
+            vec![
+                json!({"type":"thinking_delta","thinking":"B"}),
+                json!({"type":"signature_delta","signature":" Sig"}),
+                json!({"type":"signature_delta","signature":"A "}),
+            ],
+        ),
+        (
+            json!({"type":"thinking","thinking":"","signature":"Sig"}),
+            vec![json!({"type":"signature_delta","signature":"B"})],
+        ),
+        (
+            json!({"type":"thinking","thinking":""}),
+            vec![
+                json!({"type":"thinking_delta","thinking":"C"}),
+                json!({"type":"signature_delta","signature":"SigC"}),
+            ],
+        ),
+        (
+            json!({"type":"tool_use","id":"tool_1","name":"read","input":{"path":"f"}}),
+            vec![],
+        ),
+        (
+            json!({"type":"thinking","thinking":"","signature":"SigD"}),
+            vec![],
+        ),
+        (
+            json!({"type":"text","text":""}),
+            vec![json!({"type":"text_delta","text":"Next."})],
+        ),
+        (
+            json!({"type":"thinking","thinking":"E","signature":"SigE"}),
+            vec![],
+        ),
+    ];
+    let mut sse_frames = Vec::new();
+    for (index, (block, deltas)) in blocks.into_iter().enumerate() {
+        sse_frames.push(sse_frame(
+            "content_block_start",
+            json!({"index":index,"content_block":block}),
+        ));
+        for delta in deltas {
+            sse_frames.push(sse_frame(
+                "content_block_delta",
+                json!({"index":index,"delta":delta}),
+            ));
+        }
+        sse_frames.push(sse_frame("content_block_stop", json!({"index":index})));
+    }
+    sse_frames.push(sse_frame(
+        "message_delta",
+        json!({"delta":{"stop_reason":"tool_use"}}),
+    ));
+    sse_frames.push(sse_frame("message_stop", json!({})));
+    let mut turns = vec![CassetteTurn {
+        status: 200,
+        headers: HashMap::new(),
+        sse_frames,
+    }];
+    turns.extend(load_cassette("text_stream.jsonl"));
+    let server = MockServer::start(turns).await;
+    let provider = provider_for(&server, API_KEY);
+    let mut req = request("claude-sonnet-5-5", vec![user_message(1, "Check f")], 8_192);
+    req.reasoning_effort = Some(ReasoningEffort::High);
+    req.tools.push(ToolDefinition::new(
+        "read",
+        "Read a file",
+        json!({"type":"object"}),
+    ));
+    let chunks = collect_ok(provider.stream(req.clone()).await.expect("signed stream")).await;
+    assert_eq!(
+        chunks,
+        vec![
+            StreamChunk::TextDelta("First ".into()),
+            StreamChunk::TextDelta("step.".into()),
+            StreamChunk::ReasoningDelta("A".into()),
+            StreamChunk::ReasoningDelta("B".into()),
+            StreamChunk::ReasoningSignature(" Sig".into()),
+            StreamChunk::ReasoningSignature("A ".into()),
+            StreamChunk::ReasoningBoundary,
+            StreamChunk::ReasoningSignature("Sig".into()),
+            StreamChunk::ReasoningSignature("B".into()),
+            StreamChunk::ReasoningBoundary,
+            StreamChunk::ReasoningDelta("C".into()),
+            StreamChunk::ReasoningSignature("SigC".into()),
+            StreamChunk::ToolCallStart {
+                call_id: "tool_1".into(),
+                name: "read".into()
+            },
+            StreamChunk::ToolCallArgsDelta {
+                call_id: "tool_1".into(),
+                delta: r#"{"path":"f"}"#.into()
+            },
+            StreamChunk::ReasoningSignature("SigD".into()),
+            StreamChunk::TextDelta("Next.".into()),
+            StreamChunk::ReasoningDelta("E".into()),
+            StreamChunk::ReasoningSignature("SigE".into()),
+            StreamChunk::Usage(TokenUsage::default()),
+            StreamChunk::Done {
+                stop_reason: "tool_use".into()
+            },
+        ]
+    );
+
+    req.messages.extend([
+        message(
+            2,
+            Role::Assistant,
+            vec![
+                MessagePart::text("First step."),
+                MessagePart::reasoning("AB", Some(" SigA ".into())),
+                MessagePart::reasoning("", Some("SigB".into())),
+                MessagePart::reasoning("C", Some("SigC".into())),
+                MessagePart::tool_call("tool_1", "read", json!({"path":"f"})),
+                MessagePart::reasoning("", Some("SigD".into())),
+                MessagePart::text("Next."),
+                MessagePart::reasoning("E", Some("SigE".into())),
+            ],
+        ),
+        message(
+            3,
+            Role::Tool,
+            vec![MessagePart::tool_result(
+                "tool_1", "read", "ok", false, false,
+            )],
+        ),
+    ]);
+    collect_ok(provider.stream(req).await.expect("replay signed stream")).await;
+    let requests = server.recorded_requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[1].json()["messages"][1]["content"],
+        json!([
+            {"type":"text","text":"First step."},
+            {"type":"thinking","thinking":"AB","signature":" SigA "},
+            {"type":"thinking","thinking":"","signature":"SigB"},
+            {"type":"thinking","thinking":"C","signature":"SigC"},
+            {"type":"tool_use","id":"tool_1","name":"read","input":{"path":"f"}},
+            {"type":"thinking","thinking":"","signature":"SigD"},
+            {"type":"text","text":"Next."},
+            {"type":"thinking","thinking":"E","signature":"SigE"},
+        ])
+    );
+}
 
 #[tokio::test]
 async fn extended_thinking_and_signature_replay_are_verbatim() {

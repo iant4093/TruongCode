@@ -5,19 +5,47 @@ use super::{AgentError, TurnOutcome};
 use crate::{now_millis, Message, MessagePart, ProviderError, Role};
 use uuid::Uuid;
 
+/// Normalize non-successful terminal markers before validating pending
+/// tool fragments. An interrupted answer can lack a tool name or ID, so
+/// validating it as a completed call would mask a limit or refusal.
+pub fn provider_interruption(reason: &str) -> Result<Option<&'static str>, &'static str> {
+    match reason.trim().to_ascii_lowercase().as_str() {
+        "length"
+        | "max_tokens"
+        | "max_output_tokens"
+        | "model_context_window_exceeded"
+        | "truncated" => Ok(Some("length")),
+        "content_filter" | "content-filter" | "safety" | "sensitive" => Ok(Some("content_filter")),
+        "refusal" => Ok(Some("refusal")),
+        "error" => Err("Provider ended the response with an error."),
+        "network_error" => Err("Provider ended the response with a network error."),
+        // Only recognized completion markers may release a staged call.
+        // Preserve the wire spelling for Chat and Messages consumers.
+        "stop" | "stop_sequence" | "end" | "end_turn" | "pause_turn" | "eos" | "done"
+        | "complete" | "completed" | "success" | "tool_use" | "tool_calls" | "tool-calls"
+        | "function_call" => Ok(None),
+        _ => Err("Provider did not confirm a successful response."),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Finish {
     Complete,
     Length,
     Refused,
+    Failed,
 }
 
 impl Finish {
     pub(super) fn classify(reason: &str) -> Self {
-        match reason.trim().to_ascii_lowercase().as_str() {
-            "length" | "max_tokens" | "max_output_tokens" => Self::Length,
-            "content_filter" | "content-filter" | "refusal" | "safety" => Self::Refused,
-            _ => Self::Complete,
+        // A syntactically complete call may still be part of a rejected or
+        // interrupted answer. Admit only successful terminal markers. Never
+        // put the raw, provider-controlled reason in the next model request.
+        match provider_interruption(reason) {
+            Ok(None) => Self::Complete,
+            Ok(Some("length")) => Self::Length,
+            Ok(Some(_)) => Self::Refused,
+            Err(_) => Self::Failed,
         }
     }
 
@@ -26,6 +54,9 @@ impl Finish {
             Self::Complete => return None,
             Self::Length => "Tool not executed. The provider reached its output token limit.",
             Self::Refused => "Tool not executed. The provider filtered or refused the response.",
+            Self::Failed => {
+                "Tool not executed. The provider did not confirm a successful response."
+            }
         };
         (!calls.is_empty()).then(|| {
             Message::new(
@@ -68,6 +99,9 @@ impl Continuation {
             self.prefix.clear();
         }
         match finish {
+            Finish::Failed => Err(AgentError::Provider(ProviderError::Stream {
+                message: "The provider returned an unsuccessful or unknown finish reason.".into(),
+            })),
             Finish::Refused => Err(AgentError::Provider(ProviderError::Other(
                 "The provider filtered or refused the response.".into(),
             ))),

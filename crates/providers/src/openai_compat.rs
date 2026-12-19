@@ -6,6 +6,7 @@
 //! always requests usage (`stream_options.include_usage`), and applies the
 //! frozen provider retry policy before any chunk is yielded.
 
+mod google;
 mod responses_request;
 mod responses_stream;
 use responses_stream::replay::Scope;
@@ -31,6 +32,64 @@ use serde_json::Value;
 const ERROR_BODY_LIMIT: usize = 2048;
 /// Maximum number of characters kept from an error body / provider message.
 const ERROR_EXCERPT_CHARS: usize = 512;
+
+/// Derive separate keys for each protocol, catalog entry, endpoint and model.
+/// The key stays in memory. Only content-bound authentication tags are saved.
+fn replay_key(
+    domain: &'static str,
+    provider: &str,
+    endpoint: &str,
+    model: &str,
+    credential: &str,
+) -> [u8; 32] {
+    let key = blake3::derive_key(domain, credential.as_bytes());
+    let mut hasher = blake3::Hasher::new_keyed(&key);
+    for value in [provider, endpoint, model] {
+        hasher.update(&(value.len() as u64).to_le_bytes());
+        hasher.update(value.as_bytes());
+    }
+    hasher.finalize().into()
+}
+
+enum Protocol {
+    Chat,
+    Google(google::Scope),
+    Responses { scope: Scope, report_tier: bool },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrivateHistory {
+    Google,
+    Responses,
+}
+
+impl Protocol {
+    fn encode(&self, request: &CompletionRequest, endpoint: &str) -> Result<Value, ProviderError> {
+        match self {
+            Self::Chat => encode_for_endpoint(request, endpoint, None),
+            Self::Google(scope) => encode_for_endpoint(request, endpoint, Some(scope)),
+            Self::Responses { scope, .. } => Ok(responses_request::encode(request, scope)),
+        }
+    }
+
+    fn private_history(&self, body: &Value) -> Option<PrivateHistory> {
+        match self {
+            Self::Responses { .. } => body["input"]
+                .as_array()?
+                .iter()
+                .any(|item| item["type"] == "reasoning" && item["encrypted_content"].is_string())
+                .then_some(PrivateHistory::Responses),
+            Self::Google(_) => body["messages"]
+                .as_array()?
+                .iter()
+                .filter_map(|msg| msg["tool_calls"].as_array())
+                .flatten()
+                .any(|call| call["extra_content"]["google"]["thought_signature"].is_string())
+                .then_some(PrivateHistory::Google),
+            Self::Chat => None,
+        }
+    }
+}
 
 /// Connection settings for [`OpenAiCompatProvider`].
 ///
@@ -132,6 +191,17 @@ impl OpenAiCompatProvider {
         format!("{base}/chat/completions")
     }
 
+    fn protocol(&self, endpoint: &str, model: &str) -> Protocol {
+        if self.uses_responses() {
+            return Protocol::Responses {
+                scope: Scope::new(&self.provider_id, endpoint, model, &self.config.api_key),
+                report_tier: self.supports_fast_mode(model),
+            };
+        }
+        google::Scope::new(&self.provider_id, endpoint, model, &self.config.api_key)
+            .map_or(Protocol::Chat, Protocol::Google)
+    }
+
     async fn send_attempt(
         &self,
         client: &reqwest::Client,
@@ -161,7 +231,7 @@ impl OpenAiCompatProvider {
     async fn classify_http_error(
         &self,
         response: reqwest::Response,
-        sent_encrypted: bool,
+        private: Option<PrivateHistory>,
     ) -> ProviderError {
         let status = response.status().as_u16();
         if response.status().is_redirection() {
@@ -177,7 +247,7 @@ impl OpenAiCompatProvider {
             !retry_veto(response.headers()) && retry_after.is_none_or(|d| d.is_zero());
         let excerpt = self
             .timeouts
-            .read_error(self.read_error_excerpt(response, sent_encrypted, repair_allowed))
+            .read_error(self.read_error_excerpt(response, private, repair_allowed))
             .await;
         let message = if excerpt.is_empty() {
             "empty response body".to_string()
@@ -210,7 +280,7 @@ impl OpenAiCompatProvider {
     async fn read_error_excerpt(
         &self,
         response: reqwest::Response,
-        sent_encrypted: bool,
+        private: Option<PrivateHistory>,
         repair_allowed: bool,
     ) -> String {
         let status = response.status().as_u16();
@@ -230,8 +300,9 @@ impl OpenAiCompatProvider {
             }
         }
         let text = String::from_utf8_lossy(&buffer);
-        if sent_encrypted {
-            return responses_request::private_error(status, &text, repair_allowed).to_owned();
+        if let Some(private) = private {
+            return responses_request::private_error(private, status, &text, repair_allowed)
+                .to_owned();
         }
         redact_secret(bounded_excerpt(&text).as_str(), &self.config.api_key)
     }
@@ -261,14 +332,14 @@ impl OpenAiCompatProvider {
         Duration::from_nanos(nanos)
     }
 
-    fn response_stream(&self, response: reqwest::Response, scope: Option<Scope>) -> ProviderStream {
+    fn response_stream(&self, response: reqwest::Response, protocol: Protocol) -> ProviderStream {
         // `bytes_stream` yields `bytes::Bytes`, which is not a direct dependency
         // of this crate; convert each chunk to `Vec<u8>` without naming it.
         let body = response
             .bytes_stream()
             .map(|item| item.map(|chunk| chunk.to_vec()));
         let mut state = ResponseState::new(Box::pin(body), self.config.api_key.clone());
-        state.responses = scope.map(responses_stream::Decoder::new);
+        state.set_protocol(protocol);
         Box::pin(futures::stream::unfold(state, |mut state| async move {
             let item = state.next_item().await?;
             Some((item, state))
@@ -283,26 +354,58 @@ impl Provider for OpenAiCompatProvider {
     }
 
     async fn stream(&self, request: CompletionRequest) -> Result<ProviderStream, ProviderError> {
-        let client = self.client.as_ref().map_err(Clone::clone)?;
+        self.stream_request(request, false).await
+    }
+
+    fn supports_fast_mode(&self, model: &str) -> bool {
+        crate::fast::eligible(
+            opencode_core::ProviderKind::OpenAiCompat,
+            &self.provider_id,
+            &self.config.base_url,
+            model,
+        )
+    }
+
+    async fn stream_fast(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<ProviderStream, ProviderError> {
+        self.stream_request(request, true).await
+    }
+}
+
+impl OpenAiCompatProvider {
+    fn prepare(
+        &self,
+        request: &CompletionRequest,
+        fast: bool,
+    ) -> Result<(String, Protocol, Value), ProviderError> {
         let url = self.endpoint();
-        let scope = self.uses_responses().then(|| {
-            Scope::new(
-                &self.provider_id,
-                &url,
-                &request.model_id,
-                &self.config.api_key,
-            )
-        });
-        let body = if let Some(scope) = &scope {
-            responses_request::encode(&request, scope)
-        } else {
-            encode_for_endpoint(&request, &url)?
-        };
-        let sent_encrypted = body["input"].as_array().is_some_and(|items| {
-            items
-                .iter()
-                .any(|item| item["type"] == "reasoning" && item["encrypted_content"].is_string())
-        });
+        let protocol = self.protocol(&url, &request.model_id);
+        if fast {
+            crate::fast::require_eligible(matches!(
+                protocol,
+                Protocol::Responses {
+                    report_tier: true,
+                    ..
+                }
+            ))?;
+        }
+        let mut body = protocol.encode(request, &url)?;
+        if fast {
+            body["service_tier"] = Value::String("fast".to_owned());
+        }
+        Ok((url, protocol, body))
+    }
+
+    async fn stream_request(
+        &self,
+        request: CompletionRequest,
+        fast: bool,
+    ) -> Result<ProviderStream, ProviderError> {
+        let (url, protocol, body) = self.prepare(&request, fast)?;
+        let client = self.client.as_ref().map_err(Clone::clone)?;
+        let private = protocol.private_history(&body);
         let mut attempt: u32 = 0;
         loop {
             let error = match self
@@ -313,13 +416,13 @@ impl Provider for OpenAiCompatProvider {
                 Ok(response) if response.status().is_success() => {
                     return Ok(self
                         .timeouts
-                        .guard_stream(self.response_stream(response, scope)));
+                        .guard_stream(self.response_stream(response, protocol)));
                 }
                 Ok(response) => {
                     let veto = retry_veto(response.headers());
-                    let error = self.classify_http_error(response, sent_encrypted).await;
+                    let error = self.classify_http_error(response, private).await;
                     if veto {
-                        return Err(error);
+                        return Err(crate::timeout::veto_repair(error));
                     }
                     error
                 }
@@ -343,8 +446,9 @@ impl Provider for OpenAiCompatProvider {
 fn encode_for_endpoint(
     request: &CompletionRequest,
     endpoint: &str,
+    google: Option<&google::Scope>,
 ) -> Result<Value, ProviderError> {
-    let mut body = serde_json::to_value(build_request_body(request)).map_err(|error| {
+    let mut body = serde_json::to_value(build_request_body(request, google)).map_err(|error| {
         ProviderError::Other(format!("failed to encode completion request: {error}"))
     })?;
     let native =
@@ -434,6 +538,8 @@ struct WireToolCall {
     #[serde(rename = "type")]
     kind: &'static str,
     function: WireFunctionCall,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    extra_content: Option<Value>,
 }
 
 #[derive(Serialize)]
@@ -456,7 +562,10 @@ struct WireToolFunction {
     parameters: Value,
 }
 
-fn build_request_body(request: &CompletionRequest) -> ChatRequestBody<'_> {
+fn build_request_body<'a>(
+    request: &'a CompletionRequest,
+    google: Option<&google::Scope>,
+) -> ChatRequestBody<'a> {
     let tools = request
         .tools
         .iter()
@@ -471,7 +580,7 @@ fn build_request_body(request: &CompletionRequest) -> ChatRequestBody<'_> {
         .collect();
     ChatRequestBody {
         model: request.model_id.as_str(),
-        messages: convert_messages(request),
+        messages: convert_messages(request, google),
         tools,
         max_tokens: request.max_tokens,
         stream: true,
@@ -479,7 +588,9 @@ fn build_request_body(request: &CompletionRequest) -> ChatRequestBody<'_> {
             include_usage: true,
         },
         temperature: request.temperature,
-        reasoning_effort: request.reasoning_effort,
+        reasoning_effort: request
+            .reasoning_effort
+            .map(|effort| google.map_or(effort, |scope| scope.effort(effort))),
     }
 }
 
@@ -556,7 +667,10 @@ fn flush_tool_result_images(
     });
 }
 
-fn convert_messages(request: &CompletionRequest) -> Vec<WireMessage> {
+fn convert_messages(
+    request: &CompletionRequest,
+    google: Option<&google::Scope>,
+) -> Vec<WireMessage> {
     let mut wire = Vec::new();
     // `system_prompt` is always the leading system message.
     wire.push(WireMessage {
@@ -566,11 +680,15 @@ fn convert_messages(request: &CompletionRequest) -> Vec<WireMessage> {
         tool_calls: Vec::new(),
         tool_call_id: None,
     });
-    append_messages(&mut wire, &request.messages);
+    append_messages(&mut wire, &request.messages, google);
     wire
 }
 
-fn append_messages(wire: &mut Vec<WireMessage>, messages: &[Message]) {
+fn append_messages(
+    wire: &mut Vec<WireMessage>,
+    messages: &[Message],
+    google: Option<&google::Scope>,
+) {
     // T75: tool-result images are deferred until the contiguous run of
     // tool-result messages ends, so every `tool` message stays adjacent to the
     // assistant `tool_calls` message and no user message is interleaved
@@ -584,7 +702,7 @@ fn append_messages(wire: &mut Vec<WireMessage>, messages: &[Message]) {
         if !has_tool_results {
             flush_tool_result_images(wire, &mut pending_images);
         }
-        convert_message(message, wire, &mut pending_images);
+        convert_message(message, wire, &mut pending_images, google);
     }
     flush_tool_result_images(wire, &mut pending_images);
 }
@@ -593,6 +711,7 @@ fn convert_message(
     message: &Message,
     out: &mut Vec<WireMessage>,
     pending_images: &mut Vec<WireContentPart>,
+    google: Option<&google::Scope>,
 ) {
     let role = match message.role {
         Role::System => "system",
@@ -607,6 +726,7 @@ fn convert_message(
     // attachments on assistant, tool and system rows.
     let is_user = matches!(message.role, Role::User);
     let mut aggregate = PendingWireMessage::new(role, is_assistant);
+    let signatures = google.and_then(|scope| scope.restore(message));
     let native_replay = message
         .parts
         .iter()
@@ -633,8 +753,16 @@ fn convert_message(
                 kind: "function",
                 function: WireFunctionCall {
                     name: name.clone(),
-                    arguments: arguments.to_string(),
+                    arguments: if signatures.is_some() && arguments.is_null() {
+                        "{}".to_owned()
+                    } else {
+                        arguments.to_string()
+                    },
                 },
+                extra_content: signatures
+                    .as_ref()
+                    .and_then(|map| map.get(call_id))
+                    .map(|signature| serde_json::json!({"google":{"thought_signature":signature}})),
             }),
             MessagePart::Compaction { summary, .. } => aggregate.push_text(summary),
             MessagePart::Image {
@@ -807,6 +935,8 @@ struct ResponseState {
     has_event_data: bool,
     first_line: bool,
     responses: Option<responses_stream::Decoder>,
+    google: Option<google::Capture>,
+    private_errors: bool,
     tools: BTreeMap<u64, PendingToolCall>,
     last_tool_index: Option<u64>,
     next_free_index: u64,
@@ -834,6 +964,8 @@ impl ResponseState {
             has_event_data: false,
             first_line: true,
             responses: None,
+            google: None,
+            private_errors: false,
             tools: BTreeMap::new(),
             last_tool_index: None,
             next_free_index: 0,
@@ -846,6 +978,17 @@ impl ResponseState {
             terminal: false,
             done_emitted: false,
             api_key,
+        }
+    }
+
+    fn set_protocol(&mut self, protocol: Protocol) {
+        self.private_errors = !matches!(protocol, Protocol::Chat);
+        match protocol {
+            Protocol::Responses { scope, report_tier } => {
+                self.responses = Some(responses_stream::Decoder::new(scope, report_tier))
+            }
+            Protocol::Google(scope) => self.google = Some(google::Capture::new(scope)),
+            Protocol::Chat => {}
         }
     }
 
@@ -965,9 +1108,24 @@ impl ResponseState {
 
     fn handle_event(&mut self, event_name: &str, payload: &str) {
         let trimmed = payload.trim();
-        if self.responses.is_some() && event_name == "error" {
+        if event_name == "error" {
+            if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+                if let Some(decoder) = &self.responses {
+                    self.queue
+                        .extend(decoder.error_usage(&value).into_iter().map(Ok));
+                } else if let Some(usage) = parse_usage(&value["usage"]) {
+                    self.usage = Some(usage);
+                }
+            }
+        }
+        if self.private_errors && event_name == "error" {
             // Do not echo provider bodies, which may contain tool arguments.
-            self.fail_stream("Responses provider returned an error event".into());
+            let provider = if self.responses.is_some() {
+                "Responses"
+            } else {
+                "Google Chat"
+            };
+            self.fail_stream(format!("{provider} provider returned an error event"));
             return;
         }
         if event_name == "error" {
@@ -1012,6 +1170,8 @@ impl ResponseState {
                     self.queue.extend(chunks.into_iter().map(Ok));
                 }
                 Err(message) => {
+                    self.queue
+                        .extend(decoder.error_usage(&value).into_iter().map(Ok));
                     self.fail_stream(redact_secret(&bounded_excerpt(&message), &self.api_key))
                 }
             }
@@ -1025,7 +1185,15 @@ impl ResponseState {
             // Unknown non-object chunk shapes are ignored for forward compatibility.
             return;
         };
+        let top_usage = object.get("usage").filter(|usage| !usage.is_null());
+        if let Some(usage) = top_usage.and_then(parse_usage) {
+            self.usage = Some(usage);
+        }
         if let Some(error) = object.get("error").filter(|error| !error.is_null()) {
+            if self.private_errors {
+                self.fail_stream("Google Chat provider returned an error event".into());
+                return;
+            }
             let detail = error_message_from_value(error)
                 .unwrap_or_else(|| bounded_excerpt(&value.to_string()));
             let message = redact_secret(
@@ -1034,10 +1202,6 @@ impl ResponseState {
             );
             self.fail_stream(message);
             return;
-        }
-        let top_usage = object.get("usage").filter(|usage| !usage.is_null());
-        if let Some(usage) = top_usage.and_then(parse_usage) {
-            self.usage = Some(usage);
         }
         let Some(choices) = object.get("choices").and_then(Value::as_array) else {
             return;
@@ -1051,10 +1215,25 @@ impl ResponseState {
                 self.usage = Some(usage);
             }
         }
-        if let Some(delta) = choice.get("delta").and_then(Value::as_object) {
-            self.handle_delta(delta);
+        // A provider can send usage in a separate frame after a failed
+        // finish. Only accounting and terminal markers are meaningful then.
+        if self
+            .finish_reason
+            .as_deref()
+            .is_none_or(|reason| crate::interruption(reason).is_ok())
+        {
+            if let Some(delta) = choice.get("delta").and_then(Value::as_object) {
+                self.handle_delta(delta);
+            }
         }
-        if let Some(finish_reason) = choice.get("finish_reason").and_then(Value::as_str) {
+        if let Some(reason) = choice
+            .get("finish_reason")
+            .filter(|reason| !reason.is_null())
+        {
+            let Some(finish_reason) = reason.as_str() else {
+                self.fail_stream("Malformed provider finish reason.".into());
+                return;
+            };
             if !finish_reason.trim().is_empty() {
                 // Keep consuming usage-only frames, but never execute calls
                 // when the server contradicts its earlier finish reason.
@@ -1063,12 +1242,6 @@ impl ResponseState {
                     .as_deref()
                     .is_some_and(|previous| previous != finish_reason);
                 self.finish_reason = Some(finish_reason.to_string());
-                if matches!(finish_reason, "error" | "network_error") {
-                    let message =
-                        format!("provider finished with finish_reason \"{finish_reason}\"");
-                    let message = redact_secret(&message, &self.api_key);
-                    self.fail_stream(message);
-                }
             }
         }
     }
@@ -1102,10 +1275,24 @@ impl ResponseState {
             Some(details)
         };
         if let Some(text) = reasoning {
+            if self
+                .google
+                .as_mut()
+                .is_some_and(|capture| capture.text(&text, true).is_none())
+            {
+                self.google = None;
+            }
             self.queue.push_back(Ok(StreamChunk::ReasoningDelta(text)));
         }
         if let Some(content) = delta.get("content").and_then(Value::as_str) {
             if !content.is_empty() {
+                if self
+                    .google
+                    .as_mut()
+                    .is_some_and(|capture| capture.text(content, false).is_none())
+                {
+                    self.google = None;
+                }
                 self.queue
                     .push_back(Ok(StreamChunk::TextDelta(content.to_string())));
             }
@@ -1235,11 +1422,21 @@ impl ResponseState {
                 }
             }
         }
+        if self
+            .google
+            .as_mut()
+            .is_some_and(|capture| capture.tool(index, item, call).is_none())
+        {
+            self.google = None;
+        }
     }
 
     fn fail_stream(&mut self, message: String) {
         if self.terminal {
             return;
+        }
+        if let Some(usage) = self.usage.take() {
+            self.queue.push_back(Ok(StreamChunk::Usage(usage)));
         }
         self.queue.push_back(Err(ProviderError::Stream { message }));
         self.terminal = true;
@@ -1255,11 +1452,16 @@ impl ResponseState {
             return;
         }
         if self.conflicting_finish {
-            if let Some(usage) = self.usage.take() {
-                self.queue.push_back(Ok(StreamChunk::Usage(usage)));
-            }
             self.fail_stream("Provider stream reported conflicting finish reasons.".into());
             return;
+        }
+        match crate::interruption(self.finish_reason.as_deref().unwrap_or("stop")) {
+            Err(message) => {
+                self.fail_stream(message.into());
+                return;
+            }
+            Ok(Some(stop)) => self.finish_reason = Some(stop.into()),
+            Ok(None) => {}
         }
         if self.refused {
             self.finish_reason = Some("refusal".into());
@@ -1277,9 +1479,16 @@ impl ResponseState {
                 let message = format!(
                     "tool call at index {index} ended before its id and name were received"
                 );
-                self.queue.push_back(Err(ProviderError::Stream { message }));
-                self.terminal = true;
+                self.fail_stream(message);
                 return;
+            }
+        }
+        if matches!(
+            self.finish_reason.as_deref(),
+            Some("stop" | "tool_calls" | "function_call")
+        ) {
+            if let Some(replay) = self.google.take().and_then(google::Capture::finish) {
+                self.queue.push_back(Ok(replay));
             }
         }
         if let Some(usage) = self.usage.take() {
@@ -1529,7 +1738,7 @@ mod image_wire_tests {
     }
 
     fn body(messages: Vec<Message>) -> Value {
-        serde_json::to_value(build_request_body(&request(messages))).expect("serialize body")
+        serde_json::to_value(build_request_body(&request(messages), None)).expect("serialize body")
     }
 
     #[test]
@@ -2106,9 +2315,10 @@ mod image_wire_tests {
 
 #[cfg(test)]
 mod reasoning_wire_tests {
-    use super::build_request_body;
+    use super::{build_request_body, OpenAiCompatConfig, OpenAiCompatProvider, ResponseState};
     use opencode_core::provider::{CompletionRequest, ReasoningEffort};
-    use serde_json::Value;
+    use opencode_core::{ServiceTier, StreamChunk};
+    use serde_json::{json, Value};
 
     fn request(effort: ReasoningEffort) -> CompletionRequest {
         CompletionRequest {
@@ -2124,12 +2334,120 @@ mod reasoning_wire_tests {
     }
 
     #[test]
+    fn fast_responses_set_only_service_tier_for_one_request() {
+        let provider = OpenAiCompatProvider::new(OpenAiCompatConfig {
+            base_url: "https://api.openai.com/v1/responses/".into(),
+            api_key: String::new(),
+        })
+        .with_provider_id("openai");
+        for model in [
+            "gpt-6.3-astra",
+            "gpt-6.2-sol",
+            "gpt-6.1-terra",
+            "gpt-6-luna",
+        ] {
+            let mut req = request(ReasoningEffort::XHigh);
+            req.model_id = model.into();
+            let (_, _, plain) = provider.prepare(&req, false).unwrap();
+            assert!(plain.get("service_tier").is_none());
+            let (url, _, mut body) = provider.prepare(&req, true).unwrap();
+            assert_eq!(url, "https://api.openai.com/v1/responses");
+            assert_eq!(body["model"], model);
+            assert_eq!(body["reasoning"]["effort"], "xhigh");
+            assert_eq!(body["store"], false);
+            assert!(body.get("speed").is_none());
+            assert_eq!(
+                body.as_object_mut().unwrap().remove("service_tier"),
+                Some(json!("fast"))
+            );
+            assert_eq!(body, plain);
+            assert_eq!(provider.prepare(&req, false).unwrap().2, plain);
+        }
+    }
+
+    #[tokio::test]
+    async fn only_eligible_native_responses_report_terminal_billing_tiers() {
+        let mut req = request(ReasoningEffort::High);
+        req.model_id = "gpt-6.3-astra".into();
+        let direct = "https://api.openai.com/v1/responses";
+        for (id, url, fast, actual, expected) in [
+            (
+                "openai",
+                direct,
+                true,
+                json!("fast"),
+                Some(ServiceTier::Fast),
+            ),
+            (
+                "openai",
+                direct,
+                false,
+                json!("priority"),
+                Some(ServiceTier::Fast),
+            ),
+            (
+                "openai",
+                direct,
+                true,
+                json!("default"),
+                Some(ServiceTier::Standard),
+            ),
+            ("openai", direct, true, json!("auto"), None),
+            ("openai", direct, true, json!("ultrafast"), None),
+            ("openai", direct, true, Value::Null, None),
+            ("other", direct, false, json!("fast"), None),
+            (
+                "openai",
+                "https://gateway.example/v1/responses",
+                false,
+                json!("fast"),
+                None,
+            ),
+        ] {
+            let provider = OpenAiCompatProvider::new(OpenAiCompatConfig {
+                base_url: url.into(),
+                api_key: String::new(),
+            })
+            .with_provider_id(id);
+            let (_, protocol, _) = provider.prepare(&req, fast).unwrap();
+            let started = json!({"type":"response.created","response":{"service_tier":"fast"}});
+            let completed = json!({"type":"response.completed","response":{
+                "service_tier":actual,"status":"completed","output":[],
+                "usage":{"input_tokens":20,"output_tokens":2,"input_tokens_details":{"cached_tokens":4}}
+            }});
+            let events = format!("data: {started}\n\ndata: {completed}\n\n");
+            let mut stream = ResponseState::new(
+                Box::pin(futures::stream::iter([Ok(events.into_bytes())])),
+                String::new(),
+            );
+            stream.set_protocol(protocol);
+            if let Some(tier) = expected {
+                assert_eq!(
+                    stream.next_item().await,
+                    Some(Ok(StreamChunk::ServiceTier(tier)))
+                );
+            }
+            assert!(
+                matches!(stream.next_item().await,Some(Ok(StreamChunk::Usage(usage))) if usage.input_tokens==20 && usage.cache_read_tokens==4)
+            );
+            assert!(matches!(
+                stream.next_item().await,
+                Some(Ok(StreamChunk::Done { .. }))
+            ));
+            assert!(stream.next_item().await.is_none());
+        }
+    }
+
+    #[test]
     fn native_openai_budget_is_endpoint_scoped() {
         let mut request = request(ReasoningEffort::High);
         request.model_id = "gpt-5.6".into();
-        let native =
-            super::encode_for_endpoint(&request, "https://api.openai.com/v1/chat/completions")
-                .unwrap();
+        let native = super::encode_for_endpoint(
+            &request,
+            "https://api.openai.com/v1/chat/completions",
+            None,
+        )
+        .unwrap();
         assert_eq!(native["max_completion_tokens"], request.max_tokens);
         assert!(native.get("max_tokens").is_none());
         for endpoint in [
@@ -2137,7 +2455,7 @@ mod reasoning_wire_tests {
             "https://api.openai.com.example.org/v1",
             "https://openrouter.ai/api/v1",
         ] {
-            let other = super::encode_for_endpoint(&request, endpoint).unwrap();
+            let other = super::encode_for_endpoint(&request, endpoint, None).unwrap();
             assert_eq!(other["max_tokens"], request.max_tokens);
             assert!(other.get("max_completion_tokens").is_none());
         }
@@ -2145,19 +2463,21 @@ mod reasoning_wire_tests {
 
     #[test]
     fn xhigh_and_max_serialize_as_openai_reasoning_effort_values() {
-        let xhigh = serde_json::to_value(build_request_body(&request(ReasoningEffort::XHigh)))
-            .expect("serialize xhigh body");
+        let xhigh =
+            serde_json::to_value(build_request_body(&request(ReasoningEffort::XHigh), None))
+                .expect("serialize xhigh body");
         assert_eq!(xhigh["reasoning_effort"], Value::String("xhigh".to_owned()));
-        let max = serde_json::to_value(build_request_body(&request(ReasoningEffort::Max)))
+        let max = serde_json::to_value(build_request_body(&request(ReasoningEffort::Max), None))
             .expect("serialize max body");
         assert_eq!(max["reasoning_effort"], Value::String("max".to_owned()));
         // Existing values keep their OpenAI spelling; None omits the field.
-        let high = serde_json::to_value(build_request_body(&request(ReasoningEffort::High)))
+        let high = serde_json::to_value(build_request_body(&request(ReasoningEffort::High), None))
             .expect("serialize high body");
         assert_eq!(high["reasoning_effort"], Value::String("high".to_owned()));
         let mut none = request(ReasoningEffort::Low);
         none.reasoning_effort = None;
-        let omitted = serde_json::to_value(build_request_body(&none)).expect("serialize none");
+        let omitted =
+            serde_json::to_value(build_request_body(&none, None)).expect("serialize none");
         assert!(omitted.get("reasoning_effort").is_none());
     }
 }
@@ -2217,6 +2537,126 @@ mod free_limit_error_tests {
 mod refusal_tests {
     use super::*;
     use serde_json::json;
+
+    fn assert_interrupted(mut state: ResponseState, expected: Option<&str>) {
+        assert!(state.terminal);
+        assert!(
+            matches!(state.queue.pop_front(), Some(Ok(StreamChunk::Usage(usage))) if usage.input_tokens==12 && usage.output_tokens==6)
+        );
+        match expected {
+            Some(reason) => assert_eq!(
+                state.queue.pop_front(),
+                Some(Ok(StreamChunk::Done {
+                    stop_reason: reason.into()
+                }))
+            ),
+            None => assert!(
+                matches!(state.queue.pop_front(), Some(Err(ProviderError::Stream { message })) if !message.contains("PRIVATE"))
+            ),
+        }
+        assert!(state.queue.is_empty());
+    }
+
+    #[test]
+    fn chat_terminal_aliases_keep_late_usage_and_never_rebind_partial_calls() {
+        for (reason, expected) in [
+            ("model_context_window_exceeded", Some("length")),
+            ("truncated", Some("length")),
+            ("max_tokens", Some("length")),
+            ("max_output_tokens", Some("length")),
+            ("sensitive", Some("content_filter")),
+            ("content-filter", Some("content_filter")),
+            ("safety", Some("content_filter")),
+            ("error", None),
+            (" NETWORK_ERROR ", None),
+        ] {
+            for args in ["{", "{}"] {
+                let mut state =
+                    ResponseState::new(Box::pin(futures::stream::empty()), String::new());
+                state.handle_json(&json!({"choices":[{"delta":{"tool_calls":[
+                    {"index":0,"id":"bound","function":{"name":"edit","arguments":args}},
+                    {"index":1,"function":{"arguments":"PRIVATE"}}
+                ]},"finish_reason":reason}]}));
+                state.handle_json(
+                    &json!({"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":6}}),
+                );
+                state.finalize_on_eof();
+                assert!(
+                    matches!(state.queue.pop_front(), Some(Ok(StreamChunk::ToolCallStart{call_id,name})) if call_id=="bound" && name=="edit")
+                );
+                assert!(
+                    matches!(state.queue.pop_front(), Some(Ok(StreamChunk::ToolCallArgsDelta{call_id,delta})) if call_id=="bound" && delta==args)
+                );
+                assert_interrupted(state, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn responses_preserve_billing_but_never_release_calls_on_failed_terminal_events() {
+        for (reason, expected) in [
+            ("model_context_window_exceeded", Some("length")),
+            ("truncated", Some("length")),
+            ("sensitive", Some("content_filter")),
+            ("safety", Some("content_filter")),
+            ("error", None),
+            ("network_error", None),
+            ("cancelled", None),
+            ("PRIVATE unknown", None),
+        ] {
+            for kind in [
+                "response.incomplete",
+                "response.completed",
+                "response.failed",
+            ] {
+                let mut state =
+                    ResponseState::new(Box::pin(futures::stream::empty()), String::new());
+                state.responses = Some(responses_stream::Decoder::default());
+                state.private_errors = true;
+                let mut call = json!({"id":"fc","type":"function_call","name":"edit","call_id":"c","arguments":"{"});
+                state.handle_event(
+                    "",
+                    &json!({"type":"response.output_item.added","output_index":0,"item":call})
+                        .to_string(),
+                );
+                assert!(state.queue.is_empty());
+                call["arguments"] = json!("{}");
+                let mut response =
+                    json!({"usage":{"input_tokens":12,"output_tokens":6},"output":[call]});
+                match kind {
+                    "response.incomplete" => {
+                        response["incomplete_details"] = json!({"reason":reason})
+                    }
+                    "response.failed" => response["error"] = json!({"message":"PRIVATE"}),
+                    _ => response["finish_reason"] = json!(reason),
+                }
+                state.handle_event("", &json!({"type":kind,"response":response}).to_string());
+                assert_interrupted(
+                    state,
+                    if kind == "response.failed" {
+                        None
+                    } else {
+                        expected
+                    },
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn outer_stop_marker_cannot_be_shadowed_by_a_completed_response() {
+        let mut state = ResponseState::new(Box::pin(futures::stream::empty()), String::new());
+        state.responses = Some(responses_stream::Decoder::default());
+        state.private_errors = true;
+        let event = json!({
+            "type":"response.completed", "stop_reason":"network_error",
+            "response":{"status":"completed","finish_reason":"stop",
+                "usage":{"input_tokens":12,"output_tokens":6},
+                "output":[{"type":"function_call","name":"edit","call_id":"c","arguments":"{}"}]}
+        });
+        state.handle_event("", &event.to_string());
+        assert_interrupted(state, None);
+    }
 
     #[test]
     fn conflicting_finish_reasons_keep_usage_and_fail_without_done() {

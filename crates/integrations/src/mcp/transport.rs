@@ -22,7 +22,12 @@ pub(crate) type NotificationHandler = Arc<dyn Fn(McpNotification) + Send + Sync>
 #[async_trait]
 pub(crate) trait RpcTransport: Send + Sync {
     /// Send a request and await the matching response result.
-    async fn request(&self, method: &str, params: Option<Value>) -> Result<Value, McpError>;
+    async fn request(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        schema: Option<&Value>,
+    ) -> Result<Value, McpError>;
 
     /// Send a notification (no `id`, no response expected).
     async fn notify(&self, method: &str, params: Option<Value>) -> Result<(), McpError>;

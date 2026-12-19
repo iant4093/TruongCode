@@ -7,6 +7,7 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { McpServerModal } from '../components/McpServerModal';
+import { McpImportModal } from '../components/McpImportModal';
 import { McpPanel } from '../components/SettingsPanels';
 import type {
   McpServerInput,
@@ -141,6 +142,40 @@ describe('McpPanel — OAuth status and actions (T67)', () => {
     expect(block).not.toBeNull();
     return block as HTMLElement;
   }
+
+  it('shows the configured negotiation policy on each transport without starting authentication', () => {
+    const handlers = renderPanel([
+      server({ name: 'local', transport: 'stdio', protocol: 'legacy', auth: 'none' }),
+      server({ name: 'modern', protocol: '2026-07-28' }),
+      server({ name: 'original' }),
+    ]);
+    expect(container.querySelector('[data-server="local"]')?.textContent).toContain('Protocol · Legacy');
+    expect(container.querySelector('[data-server="modern"]')?.textContent).toContain('Protocol · 2026-07-28');
+    expect(container.querySelector('[data-server="original"]')?.textContent).toContain('Protocol · Compatibility');
+    expect(handlers.onStartMcpOAuth).not.toHaveBeenCalled();
+  });
+
+  it('shows reviewed protocol choices and sends only selected names on import', async () => {
+    const onImport = vi.fn(async () => null);
+    const common = {
+      enabled: false, env_keys: [], header_keys: [], importable: true, replaces_existing: false, notices: [],
+    };
+    act(() => root.render(createElement(McpImportModal, {
+      preview: { file_name: 'opencode.json', path: '/work/opencode.json', notices: [], servers: [
+        { ...common, name: 'local', kind: 'local', summary: 'tools', protocol: 'auto' },
+        { ...common, name: 'remote', kind: 'remote', summary: 'https://example.test', protocol: '2026-07-28' },
+        { ...common, name: 'old', kind: 'local', summary: 'existing' },
+      ] },
+      onImport,
+      onCancel: vi.fn(),
+    })));
+    expect(container.querySelector('[data-import-server="local"]')?.textContent).toContain('Protocol · Auto');
+    expect(container.querySelector('[data-import-server="remote"]')?.textContent).toContain('Protocol · 2026-07-28');
+    expect(container.querySelector('[data-import-server="old"]')?.textContent).toContain('Protocol · Compatibility');
+    expect(onImport).not.toHaveBeenCalled();
+    await act(async () => container.querySelector<HTMLButtonElement>('.mcp-import-actions .button-primary')!.click());
+    expect(onImport).toHaveBeenCalledWith(['local', 'remote', 'old']);
+  });
 
   it('needs_auth shows Sign-in required + Sign in and starts the flow on click', async () => {
     const { onStartMcpOAuth } = renderPanel([server({ auth: 'needs_auth' })]);
@@ -332,6 +367,54 @@ describe('McpServerModal — OAuth fields (T67)', () => {
       form?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     });
   }
+
+  it('starts new entries on Auto and retains the selected revision across transport changes', async () => {
+    const { onSave } = renderModal(null);
+    const protocol = container.querySelector<HTMLSelectElement>('#mcp-protocol')!;
+    expect(protocol.value).toBe('auto');
+    expect(Array.from(protocol.options, (option) => option.value)).toEqual(['auto', '2026-07-28', 'legacy']);
+    act(() => {
+      protocol.value = '2026-07-28';
+      protocol.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(container.querySelector('#mcp-protocol-hint')?.textContent).toContain('sessionless');
+    act(() => container.querySelector<HTMLInputElement>('[name="mcp-transport"][value="http"]')!.click());
+    expect(protocol.value).toBe('2026-07-28');
+    expect(onSave).not.toHaveBeenCalled();
+    act(() => {
+      setFieldValue(input('mcp-name'), 'modern', 6);
+      setFieldValue(input('mcp-url'), 'https://example.test', 20);
+    });
+    await submit();
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({
+      transport: 'http', protocol: '2026-07-28', name: 'modern',
+    }));
+  });
+
+  it('keeps compatibility until the user chooses a protocol and leaves saved credentials blank', async () => {
+    const { onSave } = renderModal(server({ header_keys: ['Authorization'] }));
+    const protocol = container.querySelector<HTMLSelectElement>('#mcp-protocol')!;
+    expect(protocol.selectedOptions[0]!.textContent).toBe('Compatibility');
+    expect(container.querySelector('#mcp-protocol-hint')?.textContent).toContain('legacy initialization first');
+    act(() => {
+      protocol.value = 'legacy';
+      protocol.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(onSave).not.toHaveBeenCalled();
+    await submit();
+    expect(onSave.mock.calls[0]![0]).toMatchObject({
+      protocol: 'legacy', headers: [{ key: 'Authorization', value: '' }], oauth: { clientSecret: '' },
+    });
+  });
+
+  it('locks the protocol and refuses changes while the runtime is busy', async () => {
+    const { onSave } = renderModal(server({ protocol: 'legacy' }), { disabled: true });
+    const protocol = container.querySelector<HTMLSelectElement>('#mcp-protocol')!;
+    expect(protocol.value).toBe('legacy');
+    expect(protocol.disabled).toBe(true);
+    await submit();
+    expect(onSave).not.toHaveBeenCalled();
+  });
 
   it('renders HTTP OAuth fields with the write-only secret kept blank', () => {
     renderModal(

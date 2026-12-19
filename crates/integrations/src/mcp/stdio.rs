@@ -7,11 +7,12 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::ChildStdin;
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 
+use super::limits::MAX_WIRE_BYTES;
 use super::protocol;
 use super::transport::{NotificationHandler, RpcTransport};
 use super::{McpError, McpServerConfig};
@@ -21,6 +22,26 @@ use crate::child_command::ServerChild;
 const GRACEFUL_EXIT_TIMEOUT: Duration = Duration::from_millis(100);
 /// Upper bound for reaping a killed child process.
 const REAP_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Bound even an unterminated line before UTF-8 or JSON decoding.
+async fn read_frame(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    limit: usize,
+) -> std::io::Result<Option<String>> {
+    let mut frame = String::new();
+    match reader
+        .take((limit + 1) as u64)
+        .read_line(&mut frame)
+        .await?
+    {
+        0 => Ok(None),
+        bytes if bytes > limit => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "MCP response exceeded frame size limit",
+        )),
+        _ => Ok(Some(frame)),
+    }
+}
 
 /// State shared between the transport and its stdout reader task.
 struct StdioShared {
@@ -160,38 +181,22 @@ impl StdioTransport {
             closed: AtomicBool::new(false),
         });
 
-        // Drain stderr into tracing: a child that fills the stderr pipe must never block.
+        // A child may print unbounded lines or credentials to stderr. Drain
+        // the pipe in fixed-size chunks, without copying its content to logs.
         let stderr_server = server.to_owned();
         let stderr_task = tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            loop {
-                match lines.next_line().await {
-                    Ok(Some(line)) => {
-                        tracing::debug!(
-                            target: "opencode_integrations::mcp",
-                            server = %stderr_server,
-                            "stderr: {line}"
-                        );
-                    }
-                    Ok(None) => break,
-                    Err(error) => {
-                        tracing::debug!(
-                            target: "opencode_integrations::mcp",
-                            server = %stderr_server,
-                            "stderr read error: {error}"
-                        );
-                        break;
-                    }
-                }
+            let mut stderr = stderr;
+            if let Err(error) = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await {
+                tracing::debug!(target: "opencode_integrations::mcp", server = %stderr_server, "stderr read error: {error}");
             }
         });
 
         // Read stdout lines and dispatch JSON-RPC responses to waiting request futures.
         let reader_shared = shared.clone();
         let reader_task = tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
+            let mut reader = BufReader::new(stdout);
             loop {
-                match lines.next_line().await {
+                match read_frame(&mut reader, MAX_WIRE_BYTES).await {
                     Ok(Some(line)) => {
                         let trimmed = line.trim();
                         if trimmed.is_empty() {
@@ -357,7 +362,12 @@ impl Drop for StdioTransport {
 
 #[async_trait]
 impl RpcTransport for StdioTransport {
-    async fn request(&self, method: &str, params: Option<Value>) -> Result<Value, McpError> {
+    async fn request(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        _schema: Option<&Value>,
+    ) -> Result<Value, McpError> {
         if self.shared.closed.load(Ordering::SeqCst) {
             return Err(self.shared.transport_closed("transport is closed"));
         }
@@ -403,5 +413,28 @@ impl RpcTransport for StdioTransport {
 
     fn close_sync(&self) {
         self.shutdown_sync();
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn read_frame_bounds_an_unterminated_line_and_preserves_other_frames() {
+        let mut bytes = &b"one\nnext\n01234567"[..];
+        assert_eq!(
+            read_frame(&mut bytes, 4).await.unwrap().as_deref(),
+            Some("one\n")
+        );
+        assert_eq!(
+            read_frame(&mut bytes, 5).await.unwrap().as_deref(),
+            Some("next\n")
+        );
+        assert_eq!(
+            read_frame(&mut bytes, 3).await.unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(bytes, b"4567");
     }
 }

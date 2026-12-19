@@ -40,6 +40,7 @@ import type {
   Ref,
 } from 'react';
 import {
+  ArrowDownToLine,
   ArrowUp,
   Bot,
   Check,
@@ -60,6 +61,7 @@ import {
   Square,
   Terminal,
   X,
+  Zap,
 } from 'lucide-react';
 import {
   pickImageFiles,
@@ -200,6 +202,9 @@ function ComposerImpl({
   modelBusy,
   modelPickerOpen,
   onOpenModelPicker,
+  fastArmed,
+  fastBlocked,
+  onToggleFast,
   historyCount,
   historyCursor,
   historySignal,
@@ -226,6 +231,7 @@ function ComposerImpl({
   onSend,
   onQueue,
   onSteer,
+  onBackgroundShells,
   followUpBehavior = 'steer',
   queuedCount,
   onCancel,
@@ -271,6 +277,10 @@ function ComposerImpl({
   modelPickerOpen: boolean;
   /** Open the searchable model picker dialog (composer model button click). */
   onOpenModelPicker: () => void;
+  /** Only a host-advertised model offers the one-turn speed control. */
+  fastArmed?: boolean;
+  fastBlocked?: string;
+  onToggleFast?: () => void;
   /** Number of sent prompts available for ArrowUp/ArrowDown recall. */
   historyCount: number;
   /** History cursor from the App: `null` = in-progress draft, 0 = newest prompt. */
@@ -344,7 +354,7 @@ function ComposerImpl({
   /** T50: effective `aria-keyshortcuts` per editable action (unbound omitted). */
   ariaShortcuts?: ShortcutAria;
   onShell?: () => boolean;
-  onSend: () => void;
+  onSend: (source?: 'queue-fallback') => void;
   /** Queue the current draft as a follow-up (busy Enter / Alt+Enter / Queue). */
   onQueue: () => void;
   /**
@@ -352,6 +362,8 @@ function ComposerImpl({
    * default Steer preference, or Alt+Enter under the Queue preference).
    */
   onSteer: () => void;
+  /** Present only while the displayed turn owns a transferable shell. */
+  onBackgroundShells?: () => void;
   /**
    * T55: Follow-up behavior preference — what Enter does while a turn runs
    * (`steer`, the default, or `queue`). Alt+Enter always does the other one.
@@ -1357,7 +1369,10 @@ function ComposerImpl({
         if (mode === 'block') {
           onAttachError(queueErrors.busy);
         } else if (mode === 'send') {
-          onSend();
+          // Alt+Enter requests a queue. Attachments must go directly, but
+          // this fallback must not opt the user into paid priority processing.
+          if (fastArmed) onSend('queue-fallback');
+          else onSend();
         }
         return;
       }
@@ -1933,6 +1948,22 @@ function ComposerImpl({
               <span className="composer-model-label">{modelDisplayLabel(models, modelId)}</span>
               <ChevronDown size={14} aria-hidden="true" />
             </button>
+            {onToggleFast && (
+              <button
+                type="button"
+                className="button composer-speed"
+                aria-label="Fast mode"
+                aria-pressed={!!fastArmed}
+                aria-haspopup={fastArmed ? undefined : 'dialog'}
+                title={fastBlocked ?? (fastArmed
+                  ? 'Return to standard speed. Fast applies to one direct prompt only.'
+                  : 'Review Fast mode for one turn at an estimated 2× cost')}
+                disabled={!!fastBlocked || busy || cancelling || modelBusy || modelPickerOpen || locked}
+                onClick={() => onToggleFast()}
+              >
+                <Zap size={14} aria-hidden="true" />{fastArmed ? 'Fast · 1 turn' : 'Standard'}
+              </button>
+            )}
             {reasoningVariants.length > 1 && (
               <Dropdown
                 label="Reasoning variant"
@@ -2031,6 +2062,13 @@ function ComposerImpl({
           <div className="composer-actions">
             {busy ? (
               <>
+                {onBackgroundShells && (
+                  <button type="button" className="button composer-queue"
+                    disabled={locked || cancelling} onClick={onBackgroundShells}
+                    aria-label="Move commands to background" title="Move commands to background · Ctrl+B">
+                    <ArrowDownToLine size={14} aria-hidden="true" />
+                  </button>
+                )}
                 {steerBehavior ? (
                   <button
                     type="button"

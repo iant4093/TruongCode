@@ -195,7 +195,7 @@ mod settings;
 mod skills;
 mod worktree;
 
-pub use crate::mcp::{McpServerConfig, McpTransport};
+pub use crate::mcp::{McpProtocol, McpServerConfig, McpTransport};
 pub use agents::{
     agent_prompt_byte_len, delete_custom_agent, load_custom_agent_manager, load_custom_agents,
     save_custom_agent, validate_agent_description, validate_agent_name, validate_agent_name_format,

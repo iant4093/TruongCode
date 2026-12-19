@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 
 use opencode_core::message::TokenUsage;
-use opencode_core::provider::StreamChunk;
+use opencode_core::provider::{ServiceTier, StreamChunk};
 use serde_json::Value;
 
 const CONFLICT: &str = "Conflicting output identities in Responses stream.";
@@ -16,6 +16,7 @@ const INVALID: &str = "Malformed Responses stream event.";
 #[derive(Default)]
 pub(super) struct Decoder {
     scope: Option<replay::Scope>,
+    report_tier: bool,
     transcript: replay::Transcript,
     response_id: String,
     // Positions determine dispatch order. Item IDs route argument deltas,
@@ -195,9 +196,10 @@ impl Item {
 }
 
 impl Decoder {
-    pub(super) fn new(scope: replay::Scope) -> Self {
+    pub(super) fn new(scope: replay::Scope, report_tier: bool) -> Self {
         Self {
             scope: Some(scope),
+            report_tier,
             ..Self::default()
         }
     }
@@ -275,7 +277,7 @@ impl Decoder {
                 }
                 if matches!(kind, "response.completed" | "response.incomplete") {
                     self.terminal = true;
-                    self.finish(response, kind == "response.incomplete", out)?;
+                    self.finish(value, kind == "response.incomplete", out)?;
                 }
             }
             "response.output_item.added" | "response.output_item.done" => {
@@ -333,12 +335,8 @@ impl Decoder {
         Ok(())
     }
 
-    fn finish(
-        &mut self,
-        response: &Value,
-        incomplete: bool,
-        out: &mut Output,
-    ) -> Result<(), String> {
+    fn finish(&mut self, event: &Value, incomplete: bool, out: &mut Output) -> Result<(), String> {
+        let response = &event["response"];
         let expected = if incomplete {
             "incomplete"
         } else {
@@ -351,21 +349,40 @@ impl Decoder {
             incomplete,
             response["incomplete_details"]["reason"].as_str(),
         ) {
-            (false, None) => "stop",
-            (true, Some("max_output_tokens")) => "length",
-            (true, Some("content_filter")) => "content_filter",
+            (false, None) if response["incomplete_details"].is_null() => "stop",
+            (true, Some(reason)) => {
+                crate::interruption(reason)?.ok_or("Unrecognized incomplete Responses result.")?
+            }
             _ => return Err("Unrecognized incomplete Responses result.".into()),
         };
+        // Some relays also carry Chat-style finish markers. No completed
+        // envelope can override a failure, truncation or safety decision.
+        for reason in [
+            &event["finish_reason"],
+            &event["stop_reason"],
+            &response["finish_reason"],
+            &response["stop_reason"],
+        ]
+        .into_iter()
+        .filter(|value| !value.is_null())
+        {
+            if let Some(marker) = crate::interruption(reason.as_str().ok_or(INVALID)?)? {
+                if stop != "stop" && stop != marker {
+                    return Err(CONFLICT.into());
+                }
+                stop = marker;
+            }
+        }
         if let Some(items) = response.get("output") {
             let items = items.as_array().ok_or(INVALID)?;
             for (index, item) in items.iter().enumerate() {
-                if incomplete && item["type"] == "function_call" {
+                if stop != "stop" && item["type"] == "function_call" {
                     continue;
                 }
                 self.item(Some(index as u64), item_id(item, None)?)?
                     .update(item, false, out)?;
             }
-            if !incomplete
+            if stop == "stop"
                 && self
                     .items
                     .iter()
@@ -412,20 +429,52 @@ impl Decoder {
                 out.chunks.push(replay);
             }
         }
+        self.billing(response, &mut out.chunks);
+        out.chunks.push(StreamChunk::Done {
+            stop_reason: stop.into(),
+        });
+        Ok(())
+    }
+
+    /// A rejected terminal event can still report billed tokens. Extract
+    /// accounting only, never staged calls or reasoning from the failed turn.
+    pub(super) fn error_usage(&self, event: &Value) -> Vec<StreamChunk> {
+        let response = event.get("response").unwrap_or(event);
+        if !self.response_id.is_empty()
+            && response
+                .get("id")
+                .is_some_and(|id| id.as_str() != Some(self.response_id.as_str()))
+        {
+            return Vec::new();
+        }
+        let mut chunks = Vec::new();
+        self.billing(response, &mut chunks);
+        chunks
+    }
+
+    fn billing(&self, response: &Value, chunks: &mut Vec<StreamChunk>) {
+        // The terminal response identifies the billed tier. A created
+        // event may still reflect the request before a provider downgrade.
+        if self.report_tier {
+            let tier = match response["service_tier"].as_str() {
+                Some("fast" | "priority") => Some(ServiceTier::Fast),
+                Some("default") => Some(ServiceTier::Standard),
+                _ => None,
+            };
+            if let Some(tier) = tier {
+                chunks.push(StreamChunk::ServiceTier(tier));
+            }
+        }
         if let Some(usage) = response["usage"].as_object() {
             let count = |n: Option<&Value>| n.and_then(super::value_as_u32).unwrap_or_default();
             let details = usage.get("input_tokens_details");
-            out.chunks.push(StreamChunk::Usage(TokenUsage {
+            chunks.push(StreamChunk::Usage(TokenUsage {
                 input_tokens: count(usage.get("input_tokens")),
                 output_tokens: count(usage.get("output_tokens")),
                 cache_read_tokens: count(details.and_then(|d| d.get("cached_tokens"))),
                 cache_write_tokens: count(details.and_then(|d| d.get("cache_write_tokens"))),
             }));
         }
-        out.chunks.push(StreamChunk::Done {
-            stop_reason: stop.into(),
-        });
-        Ok(())
     }
 }
 
@@ -514,9 +563,10 @@ mod tests {
             completed(json!([conflict, message])),
             json!({"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"},"output":[reasoning,message]}}),
         ] {
-            let mut decoder = Decoder::new(replay::Scope::new(
-                "provider", "endpoint", "model", "test-key",
-            ));
+            let mut decoder = Decoder::new(
+                replay::Scope::new("provider", "endpoint", "model", "test-key"),
+                false,
+            );
             let start = decoder
                 .event(
                     &json!({"type":"response.output_item.done","output_index":0,"item":reasoning}),

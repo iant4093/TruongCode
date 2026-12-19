@@ -1538,6 +1538,57 @@ async fn replay_deltas(deltas: Vec<Value>) -> Vec<Result<StreamChunk, ProviderEr
 }
 
 #[tokio::test]
+async fn custom_google_chat_route_keeps_its_effort_and_ignores_native_signatures() {
+    let delta = json!({"choices":[{
+        "delta":{"tool_calls":[{
+            "index":0,"id":"c_1","function":{"name":"list","arguments":"{}"},
+            "extra_content":{"google":{"thought_signature":"proxy-private"}}
+        }]},
+        "finish_reason":"tool_calls"
+    }]});
+    let server = MockServer::start(vec![CassetteTurn {
+        status: 200,
+        headers: HashMap::new(),
+        sse_frames: vec![format!("data: {delta}\n\ndata: [DONE]\n\n")],
+    }])
+    .await;
+    let client =
+        provider(&format!("{}/v1beta/openai/", server.base_url)).with_provider_id("google");
+    let mut req = base_request();
+    req.model_id = "gemini-4-neon".into();
+    req.reasoning_effort = Some(ReasoningEffort::Max);
+    req.messages.push(Message::new(
+        Uuid::nil(),
+        Role::Assistant,
+        vec![
+            MessagePart::tool_call("c_old", "list", json!({})),
+            MessagePart::ProviderReplay(opencode_core::ProviderReplay {
+                provider: "google_chat".into(),
+                data: json!({"signatures":{"c_old":"saved-private"},"tag":"untrusted"}),
+            }),
+        ],
+        1234,
+    ));
+    let items = collect_chunks(&client, req).await;
+    let chunks = ok_chunks(&items);
+    assert!(chunks
+        .iter()
+        .any(|chunk| matches!(chunk, StreamChunk::ToolCallStart {call_id,..} if call_id=="c_1")));
+    assert!(!chunks
+        .iter()
+        .any(|chunk| matches!(chunk, StreamChunk::ProviderReplay(_))));
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/v1beta/openai/chat/completions");
+    assert_eq!(requests[0].body["reasoning_effort"], "max");
+    assert_eq!(
+        requests[0].body["messages"][2]["tool_calls"][0]["id"],
+        "c_old"
+    );
+    assert!(!requests[0].body.to_string().contains("saved-private"));
+}
+
+#[tokio::test]
 async fn sparse_parallel_ids_survive_unindexed_and_reordered_updates() {
     let chunks=replay_deltas(vec![
         json!({"tool_calls":[{"id":"a","function":{"name":"read","arguments":"{"}}]}),
@@ -1640,6 +1691,56 @@ fn responses_turn(frames: Vec<Value>) -> CassetteTurn {
             })
             .collect(),
     }
+}
+
+#[tokio::test]
+async fn native_openai_route_respects_bare_and_explicit_chat_overrides() {
+    let mut turns = load_cassette("basic_text.jsonl");
+    assert_eq!(turns.len(), 2, "one Chat response per override");
+    turns.push(responses_turn(vec![json!({
+        "type":"response.completed",
+        "response":{"status":"completed","output":[
+            {"type":"message","id":"msg_a","role":"assistant","content":[{"type":"output_text","text":"Hello, world!"}]}
+        ]}
+    })]));
+    let server = MockServer::start(turns).await;
+    for route in ["/v1/", "/v1/chat/completions/", "/v1/responses/"] {
+        let client = provider(&format!("{}{route}", server.base_url)).with_provider_id("openai");
+        let mut req = base_request();
+        req.model_id = "gpt-6.1-terra".to_owned();
+        req.reasoning_effort = Some(ReasoningEffort::High);
+        req.tools.push(ToolDefinition::new(
+            "read",
+            "read a file",
+            json!({"type":"object"}),
+        ));
+        let items = collect_chunks(&client, req).await;
+        assert!(matches!(
+            ok_chunks(&items).last(),
+            Some(StreamChunk::Done { .. })
+        ));
+    }
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    for request in &requests {
+        assert_eq!(request.body["model"], "gpt-6.1-terra");
+        assert_eq!(request.body["stream"], true);
+        assert!(request.body.get("service_tier").is_none());
+    }
+    for request in &requests[..2] {
+        assert_eq!(request.path, "/v1/chat/completions");
+        assert!(request.body["messages"].is_array());
+        assert_eq!(request.body["reasoning_effort"], "high");
+        assert_eq!(request.body["tools"][0]["function"]["name"], "read");
+        assert!(request.body.get("input").is_none());
+    }
+    let native = &requests[2];
+    assert_eq!(native.path, "/v1/responses");
+    assert_eq!(native.body["store"], false);
+    assert!(native.body["input"].is_array());
+    assert_eq!(native.body["reasoning"]["effort"], "high");
+    assert_eq!(native.body["tools"][0]["name"], "read");
+    assert!(native.body.get("messages").is_none());
 }
 
 #[tokio::test]

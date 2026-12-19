@@ -7,7 +7,11 @@
 //! * `openai_compat` — T1.A2, `OpenAiCompatProvider`
 
 pub mod anthropic;
+mod fast;
 pub mod openai_compat;
 mod timeout;
 
+pub use fast::supports_fast_mode;
 pub use timeout::ProviderTimeouts;
+
+use opencode_core::agent::provider_interruption as interruption;

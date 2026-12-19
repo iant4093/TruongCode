@@ -279,6 +279,30 @@ impl Clone for McpManager {
     }
 }
 
+/// Retry only a rejected or unanswered protocol probe. Authentication,
+/// redirects, version incompatibility and malformed replies fail closed.
+fn can_retry_handshake(modern: bool, error: &McpError) -> bool {
+    if modern {
+        matches!(
+            error,
+            McpError::Rpc {
+                code: -32602..=-32600,
+                ..
+            } | McpError::HandshakeRejected { .. }
+                | McpError::TransportClosed { .. }
+                | McpError::StartupTimeout { .. }
+        )
+    } else {
+        matches!(
+            error,
+            McpError::Rpc {
+                code: -32601 | -32022,
+                ..
+            }
+        )
+    }
+}
+
 impl McpManager {
     /// Create a manager with the default per-server startup timeout of 10 seconds.
     pub fn new() -> Self {
@@ -930,6 +954,30 @@ impl McpManager {
             })
     }
 
+    /// True only when a connected server negotiated event discovery.
+    pub fn supports_events(&self) -> bool {
+        self.lock_state()
+            .entries
+            .iter()
+            .any(|entry| entry.capabilities.events)
+    }
+
+    pub(super) async fn event_catalog(&self, server: &str) -> Result<serde_json::Value, McpError> {
+        let target = self.catalog_target(server)?;
+        if !target.capabilities.events {
+            return Err(McpError::Protocol(
+                "This server does not offer MCP events".into(),
+            ));
+        }
+        call_with_timeout(
+            self.inner.request_timeout,
+            server,
+            "events/list",
+            target.client.list_events(),
+        )
+        .await
+    }
+
     async fn fetch_catalog(
         &self,
         target: &CatalogTarget,
@@ -997,41 +1045,82 @@ impl McpManager {
         name: &str,
         namespace: &str,
     ) -> Result<McpServerInfo, McpError> {
-        let transport = self.create_transport(config, name)?;
-        // T87: install the notification path before the handshake so a server that reports a
-        // catalog change while connecting is not lost. The worker waits briefly for the entry to
-        // appear in manager state before refreshing.
-        let (notification_tx, notification_rx) = mpsc::unbounded_channel::<McpNotification>();
+        use super::McpProtocol;
+        let timeout = self.inner.startup_timeout;
+        let timeout_error = || McpError::StartupTimeout {
+            server: name.to_owned(),
+            timeout,
+        };
+        let startup = async {
+            // Existing unversioned registrations keep their original handshake
+            // and can still discover a modern-only server on a method rejection.
+            let mut modern = matches!(
+                config.protocol,
+                Some(McpProtocol::Modern | McpProtocol::Auto)
+            );
+            let mut retry = matches!(config.protocol, None | Some(McpProtocol::Auto));
+            loop {
+                // A legacy stdio process may have exited on the unknown probe.
+                // A new attempt must not reuse a session ID or old notifications.
+                let transport = self.create_transport(config, name)?;
+                let (tx, rx) = mpsc::channel(1);
+                let pending = Arc::new(StdMutex::new(DirtyCatalog::default()));
+                let changes = Arc::clone(&pending);
+                transport.set_notification_handler(Some(Arc::new(move |notification| {
+                    if matches!(notification, McpNotification::Ignored) {
+                        return;
+                    }
+                    let mut changes = changes.lock().unwrap_or_else(PoisonError::into_inner);
+                    changes.record(notification);
+                    // A queued wake-up already covers all pending flags. Do
+                    // not enqueue a second copy of every burst notification.
+                    let _ = tx.try_send(());
+                })));
+                let client = Arc::new(McpClient::new(name.to_owned(), transport, modern));
+                let handshake = if modern && retry {
+                    tokio::time::timeout(timeout / 2, client.initialize())
+                        .await
+                        .unwrap_or_else(|_| Err(timeout_error()))
+                } else {
+                    client.initialize().await
+                };
+                let initialized = match handshake {
+                    Ok(initialized) => initialized,
+                    Err(error) => {
+                        client.close().await;
+                        if !retry || !can_retry_handshake(modern, &error) {
+                            return Err(error);
+                        }
+                        retry = false;
+                        modern = !modern;
+                        continue;
+                    }
+                };
+                // Protocol fallback ends at discovery. Never retry tools or
+                // permissions under a different protocol after a later error.
+                let descriptors = if initialized.capabilities.tools {
+                    match client.list_tools().await {
+                        Ok(tools) => tools,
+                        Err(error) => {
+                            client.close().await;
+                            return Err(error);
+                        }
+                    }
+                } else {
+                    Vec::new()
+                };
+                break Ok::<_, McpError>((client, initialized, descriptors, (rx, pending)));
+            }
+        };
+        let (client, initialized, descriptors, notification_rx) =
+            tokio::time::timeout(timeout, startup)
+                .await
+                .map_err(|_| timeout_error())??;
         let worker = spawn_notification_worker(
             name.to_owned(),
             notification_rx,
             Arc::downgrade(&self.inner),
         );
-        transport.set_notification_handler(Some(Arc::new(move |notification| {
-            let _ = notification_tx.send(notification);
-        })));
-        let client = Arc::new(McpClient::new(name.to_owned(), transport.clone()));
-        let startup = async {
-            let initialized = client.initialize().await?;
-            let descriptors = client.list_tools().await?;
-            Ok::<_, McpError>((initialized, descriptors))
-        };
-        let (initialized, descriptors) =
-            match tokio::time::timeout(self.inner.startup_timeout, startup).await {
-                Ok(Ok(outcome)) => outcome,
-                Ok(Err(error)) => {
-                    transport.close().await;
-                    return Err(error);
-                }
-                Err(_) => {
-                    transport.close().await;
-                    return Err(McpError::StartupTimeout {
-                        server: name.to_owned(),
-                        timeout: self.inner.startup_timeout,
-                    });
-                }
-            };
-
         let extras = self
             .fetch_extras(&client, name, initialized.capabilities)
             .await;
@@ -1213,7 +1302,7 @@ impl McpManager {
             Arc::clone(&self.inner.auth),
             Arc::clone(&self.inner.oauth_refresh_lock),
         ) {
-            Ok(oauth) => Ok(Some(Arc::new(oauth))),
+            Ok(oauth) => Ok(Some(Arc::new(oauth.with_protocol(config.protocol)))),
             Err(error) if error.kind() == OAuthErrorKind::Config => Err(McpError::InvalidConfig {
                 server: name.to_owned(),
                 message: error.message().to_owned(),
@@ -1426,7 +1515,9 @@ impl DirtyCatalog {
                 uri,
                 subscription_id,
             } => {
-                if !self.updated.iter().any(|(seen, _)| seen == &uri) {
+                if self.updated.len() < super::limits::MAX_RESOURCES_PER_SERVER
+                    && !self.updated.iter().any(|(seen, _)| seen == &uri)
+                {
                     self.updated.push((uri, subscription_id));
                 }
             }
@@ -1448,39 +1539,23 @@ impl DirtyCatalog {
 /// manager alive; a failed/empty channel drains and exits.
 fn spawn_notification_worker(
     server: String,
-    mut receiver: mpsc::UnboundedReceiver<McpNotification>,
+    queue: (mpsc::Receiver<()>, Arc<StdMutex<DirtyCatalog>>),
     inner: std::sync::Weak<ManagerInner>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut dirty = DirtyCatalog::default();
-        loop {
-            let Some(first) = receiver.recv().await else {
-                break;
+        let (mut receiver, pending) = queue;
+        while receiver.recv().await.is_some() {
+            tokio::time::sleep(NOTIFICATION_DEBOUNCE).await;
+            let mut dirty = {
+                let mut changes = pending.lock().unwrap_or_else(PoisonError::into_inner);
+                let _ = receiver.try_recv();
+                changes.take()
             };
-            dirty.record(first);
-            let deadline = tokio::time::sleep(NOTIFICATION_DEBOUNCE);
-            tokio::pin!(deadline);
-            let mut channel_closed = false;
-            loop {
-                tokio::select! {
-                    _ = &mut deadline => break,
-                    next = receiver.recv() => match next {
-                        Some(notification) => dirty.record(notification),
-                        None => {
-                            channel_closed = true;
-                            break;
-                        }
-                    }
-                }
-            }
             let Some(inner) = inner.upgrade() else {
                 break;
             };
             let manager = McpManager { inner };
             manager.apply_catalog_refresh(&server, &mut dirty).await;
-            if channel_closed {
-                break;
-            }
         }
     })
 }

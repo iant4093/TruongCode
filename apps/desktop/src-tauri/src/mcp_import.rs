@@ -57,6 +57,7 @@ pub fn build_mcp_import_preview(
             };
             McpImportServerPreview {
                 name: server.name.clone(),
+                protocol: server.config.protocol,
                 kind: kind.to_owned(),
                 summary: summarize_imported_server(server),
                 env_keys,
@@ -165,6 +166,7 @@ pub fn imported_server_to_input(server: &ImportedMcpServer) -> McpServerInput {
     };
     McpServerInput {
         name: server.name.clone(),
+        protocol: server.config.protocol,
         original_name: None,
         transport: transport.to_owned(),
         command: server.config.command.clone().unwrap_or_default(),

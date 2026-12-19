@@ -55,7 +55,7 @@ pub use permission::{
 };
 pub use provider::{
     CompletionRequest, PromptCacheBreakpoint, Provider, ProviderError, ProviderStream,
-    ReasoningEffort, StreamChunk, RETRYABLE_STATUSES,
+    ReasoningEffort, ServiceTier, StreamChunk, RETRYABLE_STATUSES,
 };
 pub use snapshot::{SnapshotError, SnapshotManager, SnapshotRecord};
 pub use todo::{TodoItem, TodoStatus};

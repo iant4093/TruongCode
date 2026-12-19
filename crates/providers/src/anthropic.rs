@@ -17,12 +17,16 @@
 //!
 //! # Extended thinking mapping
 //!
-//! `reasoning_effort` maps deterministically to an Anthropic `thinking.budget_tokens`:
+//! On models supporting adaptive thinking, an explicit `reasoning_effort` selects
+//! `thinking.type = "adaptive"` and `output_config.effort`. The model controls the
+//! token budget. Leaving effort unset preserves the model's own thinking default.
+//!
+//! On older models, `reasoning_effort` maps to `thinking.budget_tokens`:
 //! `Minimal` = 1024, `Low` = 2048, `Medium` = 4096, `High` = 8192, `XHigh` = 12000,
 //! `Max` = 16000. The budget is clamped to `max_tokens - 1` so it is always strictly below
 //! `max_tokens`. When `max_tokens` is too small to host the Anthropic minimum budget (1024),
 //! the request fails with [`ProviderError::Unsupported`] instead of sending an invalid payload.
-//! Requests that enable thinking (or replay thinking blocks) carry the
+//! Only manual thinking requests (including replay on those models) carry the
 //! `interleaved-thinking-2025-05-14` beta header.
 //!
 //! # Prompt-cache breakpoints
@@ -62,7 +66,7 @@ use opencode_core::document::PDF_MEDIA_TYPE;
 use opencode_core::message::{Message, MessagePart, Role, TokenUsage, ToolResultImage};
 use opencode_core::provider::{
     CompletionRequest, PromptCacheBreakpoint, Provider, ProviderError, ProviderStream,
-    ReasoningEffort, StreamChunk,
+    ReasoningEffort, ServiceTier, StreamChunk,
 };
 
 /// Value of the `anthropic-version` header.
@@ -137,6 +141,7 @@ impl Default for RetryPolicy {
 /// Native Anthropic Messages API streaming provider.
 pub struct AnthropicProvider {
     config: AnthropicConfig,
+    provider_id: Option<String>,
     retry: RetryPolicy,
     client: Result<reqwest::Client, ProviderError>,
     timeouts: ProviderTimeouts,
@@ -147,10 +152,18 @@ impl AnthropicProvider {
     pub fn new(config: AnthropicConfig) -> Self {
         Self {
             config,
+            provider_id: None,
             retry: RetryPolicy::default(),
             client: http_client(),
             timeouts: ProviderTimeouts::default(),
         }
+    }
+
+    /// Identify the selected catalog entry. Premium processing is available
+    /// only for the official provider on its native Messages endpoint.
+    pub fn with_provider_id(mut self, id: &str) -> Self {
+        self.provider_id = Some(id.to_owned());
+        self
     }
 
     /// Override the response header, error body and stream inactivity limits.
@@ -207,7 +220,7 @@ impl AnthropicProvider {
                     let excerpt = self.timeouts.read_error(read_error_excerpt(response)).await;
                     let error = map_http_error(status, &excerpt, retry_after, &self.config.api_key);
                     if veto {
-                        return Err(error);
+                        return Err(crate::timeout::veto_repair(error));
                     }
                     error
                 }
@@ -246,16 +259,60 @@ impl Provider for AnthropicProvider {
     }
 
     async fn stream(&self, request: CompletionRequest) -> Result<ProviderStream, ProviderError> {
-        let prepared = PreparedRequest::build(&self.config, &request)?;
+        self.stream_request(request, false).await
+    }
+
+    fn supports_fast_mode(&self, model: &str) -> bool {
+        crate::fast::eligible(
+            opencode_core::ProviderKind::Anthropic,
+            self.provider_id.as_deref().unwrap_or_default(),
+            &self.config.base_url,
+            model,
+        )
+    }
+
+    async fn stream_fast(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<ProviderStream, ProviderError> {
+        self.stream_request(request, true).await
+    }
+}
+
+impl AnthropicProvider {
+    fn prepare(
+        &self,
+        request: &CompletionRequest,
+        fast: bool,
+    ) -> Result<(PreparedRequest, bool), ProviderError> {
+        let eligible = self.supports_fast_mode(&request.model_id);
+        if fast {
+            crate::fast::require_eligible(eligible)?;
+        }
+        let mut prepared = PreparedRequest::build(&self.config, request)?;
+        // Fable 5.2 and Opus 5.5 accept the speed field without a beta
+        // header. Anthropic's service_tier field controls a different feature.
+        prepared.body.speed = fast.then_some("fast");
+        Ok((prepared, eligible))
+    }
+
+    async fn stream_request(
+        &self,
+        request: CompletionRequest,
+        fast: bool,
+    ) -> Result<ProviderStream, ProviderError> {
+        let (prepared, report_speed) = self.prepare(&request, fast)?;
         let body = serde_json::to_vec(&prepared.body).map_err(|error| {
             ProviderError::Other(format!("failed to encode anthropic request: {error}"))
         })?;
         let response = self
             .send_with_retry(&prepared.url, &body, prepared.beta_header)
             .await?;
-        Ok(self
-            .timeouts
-            .guard_stream(stream_from_response(response, &self.config.api_key)))
+        Ok(self.timeouts.guard_stream(stream_from_response(
+            response,
+            &self.config.api_key,
+            report_speed,
+        )))
     }
 }
 
@@ -272,21 +329,31 @@ struct PreparedRequest {
 
 impl PreparedRequest {
     fn build(config: &AnthropicConfig, request: &CompletionRequest) -> Result<Self, ProviderError> {
-        let thinking = match request.reasoning_effort {
-            Some(effort) => Some(WireThinking {
-                kind: "enabled",
-                budget_tokens: thinking_budget(effort, request.max_tokens)?,
-            }),
-            None => None,
+        let adaptive = AdaptiveModel::from_id(&request.model_id);
+        let (thinking, output_config) = match (adaptive, request.reasoning_effort) {
+            (Some(model), Some(effort)) => (
+                Some(WireThinking::Adaptive {
+                    display: "summarized",
+                }),
+                Some(WireOutputConfig {
+                    effort: model.effort(effort),
+                }),
+            ),
+            (None, Some(effort)) => (
+                Some(WireThinking::Enabled {
+                    budget_tokens: thinking_budget(effort, request.max_tokens)?,
+                }),
+                None,
+            ),
+            (_, None) => (None, None),
         };
-        let replays_reasoning = request.messages.iter().any(|message| {
-            message
-                .parts
-                .iter()
-                .any(|part| matches!(part, MessagePart::Reasoning { signature: Some(signature), .. } if !signature.trim().is_empty()))
-        });
-        let beta_header =
-            (thinking.is_some() || replays_reasoning).then_some(INTERLEAVED_THINKING_BETA);
+        // Claude 4.7+ always rejects non-default sampling parameters. Older
+        // models also reject them while thinking is enabled.
+        let temperature = if adaptive == Some(AdaptiveModel::Modern) || thinking.is_some() {
+            None
+        } else {
+            request.temperature
+        };
 
         let system_cached = request
             .prompt_cache_breakpoints
@@ -334,25 +401,35 @@ impl PreparedRequest {
                     .push(*part_index);
             }
         }
-        let messages = build_wire_messages(&request.messages, &message_breakpoints);
+        let messages =
+            build_wire_messages(&request.messages, &message_breakpoints, adaptive.is_some());
         if messages.is_empty() {
             return Err(ProviderError::Unsupported {
                 message: "anthropic request requires at least one non-empty message".to_owned(),
             });
         }
 
+        let replays_reasoning = messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .any(|block| matches!(block, WireBlock::Thinking { .. }));
+        let beta_header = (adaptive.is_none() && (thinking.is_some() || replays_reasoning))
+            .then_some(INTERLEAVED_THINKING_BETA);
         let base_url = config.base_url.trim_end_matches('/');
         Ok(Self {
             url: format!("{base_url}{MESSAGES_PATH}"),
             beta_header,
             body: WireRequest {
                 model: request.model_id.clone(),
+                stream: true,
+                speed: None,
                 max_tokens: request.max_tokens,
                 system,
                 messages,
                 tools,
-                temperature: request.temperature,
+                temperature,
                 thinking,
+                output_config,
             },
         })
     }
@@ -361,6 +438,9 @@ impl PreparedRequest {
 #[derive(Debug, Serialize)]
 struct WireRequest {
     model: String,
+    stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    speed: Option<&'static str>,
     max_tokens: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     system: Option<Vec<WireBlock>>,
@@ -371,6 +451,8 @@ struct WireRequest {
     temperature: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     thinking: Option<WireThinking>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_config: Option<WireOutputConfig>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -521,10 +603,46 @@ struct WireTool {
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct WireThinking {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    budget_tokens: u32,
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WireThinking {
+    Enabled { budget_tokens: u32 },
+    Adaptive { display: &'static str },
+}
+
+#[derive(Debug, Serialize)]
+struct WireOutputConfig {
+    effort: ReasoningEffort,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AdaptiveModel {
+    Claude46,
+    Modern,
+}
+
+impl AdaptiveModel {
+    // Match native model IDs exactly. A custom deployment containing a Claude
+    // name can expose a different wire contract.
+    fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "claude-opus-4-6" | "claude-sonnet-4-6" => Some(Self::Claude46),
+            "claude-opus-4-7" | "claude-opus-4-8" | "claude-opus-5" | "claude-opus-5-5"
+            | "claude-sonnet-5" | "claude-sonnet-5-5" | "claude-haiku-5-5" | "claude-fable-5"
+            | "claude-fable-5-1" | "claude-fable-5-2" | "claude-mythos-5" | "claude-mythos-5-1"
+            | "claude-mythos-5-2" => Some(Self::Modern),
+            _ => None,
+        }
+    }
+
+    fn effort(self, effort: ReasoningEffort) -> ReasoningEffort {
+        match effort {
+            ReasoningEffort::Minimal => ReasoningEffort::Low,
+            // 4.6 offers high and max, but no xhigh. Avoid silently opting
+            // into unconstrained maximum effort.
+            ReasoningEffort::XHigh if self == Self::Claude46 => ReasoningEffort::High,
+            _ => effort,
+        }
+    }
 }
 
 /// Deterministic mapping from [`ReasoningEffort`] to a valid Anthropic thinking budget.
@@ -561,6 +679,7 @@ fn thinking_budget(effort: ReasoningEffort, max_tokens: u32) -> Result<u32, Prov
 fn build_wire_messages(
     messages: &[Message],
     breakpoints: &HashMap<Uuid, Vec<usize>>,
+    adaptive: bool,
 ) -> Vec<WireMessage> {
     let mut converted: Vec<WireMessage> = Vec::new();
     for message in messages {
@@ -568,9 +687,10 @@ fn build_wire_messages(
         let is_marked = |index: usize| marked_parts.is_some_and(|indices| indices.contains(&index));
         match message.role {
             Role::Assistant => {
-                // Anthropic requires thinking blocks to precede text and tool_use blocks in an
-                // assistant turn, regardless of the order the canonical parts were stored in.
-                let mut thinking = Vec::new();
+                // Manual thinking must lead the assistant turn. Adaptive thinking
+                // may interleave signed updates with text and tool calls. Preserve
+                // each such block in its original position.
+                let mut manual_thinking = Vec::new();
                 let mut content = Vec::new();
                 let mut tool_results = Vec::new();
                 for (index, part) in message.parts.iter().enumerate() {
@@ -580,12 +700,17 @@ fn build_wire_messages(
                             text,
                             signature: Some(signature),
                         } if !signature.trim().is_empty() => {
-                            thinking.push(WireBlock::Thinking {
+                            let block = WireBlock::Thinking {
                                 thinking: text.clone(),
                                 // Replay the signature verbatim; never trim or normalize it.
                                 signature: signature.clone(),
                                 cache_control,
-                            });
+                            };
+                            if adaptive {
+                                content.push(block);
+                            } else {
+                                manual_thinking.push(block);
+                            }
                         }
                         // Unfinished thinking and summaries from other
                         // providers have no replayable Anthropic signature.
@@ -632,7 +757,7 @@ fn build_wire_messages(
                 push_wire_message(
                     &mut converted,
                     "assistant",
-                    thinking.into_iter().chain(content).collect(),
+                    manual_thinking.into_iter().chain(content).collect(),
                 );
                 push_wire_message(&mut converted, "user", tool_results);
             }
@@ -732,18 +857,52 @@ struct StreamState {
     api_key: String,
     pending: VecDeque<Result<StreamChunk, ProviderError>>,
     active_tools: HashMap<usize, String>,
+    // Text and tool calls already separate reasoning parts in the accumulator.
+    // Consecutive native thinking blocks need an explicit boundary.
+    adjacent_thinking: bool,
+    report_speed: bool,
     usage: UsageAccumulator,
     stop_reason: Option<String>,
     conflicting_stop: bool,
     finished: bool,
 }
 
-fn event_stream(events: BoxedEventStream, api_key: &str) -> ProviderStream {
+impl StreamState {
+    fn publish_usage(&mut self) {
+        if let Some(tier) = self.usage.speed.filter(|_| self.report_speed) {
+            self.pending.push_back(Ok(StreamChunk::ServiceTier(tier)));
+        }
+        self.pending
+            .push_back(Ok(StreamChunk::Usage(self.usage.finish())));
+    }
+
+    fn terminal_chunk(&mut self) -> Result<StreamChunk, &'static str> {
+        if self.conflicting_stop {
+            return Err("Anthropic stream reported conflicting stop reasons.");
+        }
+        let reason = self
+            .stop_reason
+            .take()
+            .ok_or("Anthropic stream ended without a stop reason.")?;
+        let stop_reason = match crate::interruption(&reason)? {
+            Some(marker) => marker.into(),
+            None if !self.active_tools.is_empty() => {
+                return Err("Anthropic stream ended with an unfinished tool call.");
+            }
+            None => reason,
+        };
+        Ok(StreamChunk::Done { stop_reason })
+    }
+}
+
+fn event_stream(events: BoxedEventStream, api_key: &str, report_speed: bool) -> ProviderStream {
     let state = StreamState {
         events,
         api_key: api_key.to_owned(),
         pending: VecDeque::new(),
         active_tools: HashMap::new(),
+        adjacent_thinking: false,
+        report_speed,
         usage: UsageAccumulator::default(),
         stop_reason: None,
         conflicting_stop: false,
@@ -779,8 +938,16 @@ fn event_stream(events: BoxedEventStream, api_key: &str) -> ProviderStream {
     Box::pin(stream)
 }
 
-fn stream_from_response(response: reqwest::Response, api_key: &str) -> ProviderStream {
-    event_stream(Box::pin(response.bytes_stream().eventsource()), api_key)
+fn stream_from_response(
+    response: reqwest::Response,
+    api_key: &str,
+    report_speed: bool,
+) -> ProviderStream {
+    event_stream(
+        Box::pin(response.bytes_stream().eventsource()),
+        api_key,
+        report_speed,
+    )
 }
 
 fn is_known_event(name: &str) -> bool {
@@ -844,45 +1011,39 @@ fn process_known_event(state: &mut StreamState, kind: &str, data: &str) {
                 }
             }
         }
-        "message_delta" => {
-            if let Some(event) = parse_event::<MessageDeltaEvent>(state, kind, data) {
-                if let Some(usage) = event.usage {
-                    state.usage.merge(usage);
-                }
-                if let Some(stop_reason) = event.delta.and_then(|delta| delta.stop_reason) {
-                    if !stop_reason.trim().is_empty() {
-                        // A later ordinary stop must never erase a refusal.
-                        // Continue collecting usage until message_stop.
-                        state.conflicting_stop |= state
-                            .stop_reason
-                            .as_ref()
-                            .is_some_and(|previous| previous != &stop_reason);
-                        state.stop_reason = Some(stop_reason);
-                    }
-                }
+        "message_delta" | "message_stop" => {
+            let Some(event) = parse_event::<MessageDeltaEvent>(state, kind, data) else {
+                return;
+            };
+            if let Some(usage) = event.usage {
+                state.usage.merge(usage);
             }
-        }
-        "message_stop" => {
-            if let Err(error) = serde_json::from_str::<Value>(data) {
-                fail_decode(state, kind, &error);
+            for stop_reason in [
+                event.delta.and_then(|delta| delta.stop_reason),
+                event.stop_reason,
+                event.error.map(|_| "error".to_owned()),
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|reason| !reason.trim().is_empty())
+            {
+                // A later ordinary stop must never erase an earlier refusal.
+                state.conflicting_stop |= state
+                    .stop_reason
+                    .as_ref()
+                    .is_some_and(|previous| previous != &stop_reason);
+                state.stop_reason = Some(stop_reason);
+            }
+            if kind != "message_stop" {
                 return;
             }
-            let usage = state.usage.finish();
-            state.pending.push_back(Ok(StreamChunk::Usage(usage)));
-            if state.conflicting_stop {
-                state.pending.push_back(Err(ProviderError::Stream {
-                    message: "Anthropic stream reported conflicting stop reasons.".into(),
-                }));
-                state.finished = true;
-                return;
-            }
-            let stop_reason = state
-                .stop_reason
-                .take()
-                .unwrap_or_else(|| "unknown".to_owned());
-            state
-                .pending
-                .push_back(Ok(StreamChunk::Done { stop_reason }));
+            state.publish_usage();
+            let terminal = state
+                .terminal_chunk()
+                .map_err(|message| ProviderError::Stream {
+                    message: message.into(),
+                });
+            state.pending.push_back(terminal);
             state.finished = true;
         }
         "error" => {
@@ -894,6 +1055,12 @@ fn process_known_event(state: &mut StreamState, kind: &str, data: &str) {
                     &format!("anthropic stream error: {message}"),
                     &state.api_key,
                 );
+                if let Some(usage) = event.usage {
+                    state.usage.merge(usage);
+                    state.publish_usage();
+                } else if state.stop_reason.is_some() {
+                    state.publish_usage();
+                }
                 state
                     .pending
                     .push_back(Err(ProviderError::Stream { message }));
@@ -929,10 +1096,15 @@ fn handle_block_start(state: &mut StreamState, event: ContentBlockStartEvent) {
     match block.block_type.as_str() {
         "text" => {
             if let Some(text) = block.text.filter(|text| !text.is_empty()) {
+                state.adjacent_thinking = false;
                 state.pending.push_back(Ok(StreamChunk::TextDelta(text)));
             }
         }
         "thinking" => {
+            if state.adjacent_thinking {
+                state.pending.push_back(Ok(StreamChunk::ReasoningBoundary));
+            }
+            state.adjacent_thinking = true;
             if let Some(thinking) = block.thinking.filter(|thinking| !thinking.is_empty()) {
                 state
                     .pending
@@ -951,6 +1123,7 @@ fn handle_block_start(state: &mut StreamState, event: ContentBlockStartEvent) {
             if id.is_empty() {
                 return;
             }
+            state.adjacent_thinking = false;
             state.active_tools.insert(index, id.clone());
             let name = block.name.unwrap_or_default();
             state.pending.push_back(Ok(StreamChunk::ToolCallStart {
@@ -977,6 +1150,7 @@ fn handle_block_delta(state: &mut StreamState, event: ContentBlockDeltaEvent) {
     match delta.delta_type.as_str() {
         "text_delta" => {
             if let Some(text) = delta.text.filter(|text| !text.is_empty()) {
+                state.adjacent_thinking = false;
                 state.pending.push_back(Ok(StreamChunk::TextDelta(text)));
             }
         }
@@ -1038,6 +1212,7 @@ fn stream_transport_error(error: EventStreamError<reqwest::Error>, api_key: &str
 
 #[derive(Debug, Default)]
 struct UsageAccumulator {
+    speed: Option<ServiceTier>,
     input: Option<u32>,
     output: Option<u32>,
     cache_read: Option<u32>,
@@ -1048,6 +1223,13 @@ impl UsageAccumulator {
     /// Right-biased per-field merge: `message_delta` carries the authoritative totals for the
     /// fields it reports while `message_start` supplies the input/cache breakdown.
     fn merge(&mut self, usage: WireUsage) {
+        if !usage.speed.is_null() {
+            self.speed = match usage.speed.as_str() {
+                Some("fast") => Some(ServiceTier::Fast),
+                Some("standard") => Some(ServiceTier::Standard),
+                _ => None,
+            };
+        }
         if let Some(value) = usage.input_tokens {
             self.input = Some(value);
         }
@@ -1074,6 +1256,8 @@ impl UsageAccumulator {
 
 #[derive(Debug, Deserialize)]
 struct WireUsage {
+    #[serde(default)]
+    speed: Value,
     #[serde(default)]
     input_tokens: Option<u32>,
     #[serde(default)]
@@ -1156,6 +1340,10 @@ struct MessageDeltaEvent {
     delta: Option<MessageDeltaPayload>,
     #[serde(default)]
     usage: Option<WireUsage>,
+    #[serde(default)]
+    stop_reason: Option<String>,
+    #[serde(default)]
+    error: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1170,6 +1358,8 @@ struct ErrorEnvelope {
     error: Option<ErrorDetail>,
     #[serde(default)]
     message: Option<String>,
+    #[serde(default)]
+    usage: Option<WireUsage>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1342,6 +1532,59 @@ mod tests {
     use serde_json::json;
 
     #[tokio::test]
+    async fn interrupted_native_tool_blocks_keep_their_identity_and_report_usage_first() {
+        for (reason, terminal) in [
+            ("model_context_window_exceeded", Some("length")),
+            ("truncated", Some("length")),
+            ("max_tokens", Some("length")),
+            ("sensitive", Some("content_filter")),
+            ("safety", Some("content_filter")),
+            ("refusal", Some("refusal")),
+            ("error", None),
+            ("network_error", None),
+            ("tool_use", None), // Missing content_block_stop.
+        ] {
+            for args in ["{", "{}"] {
+                let frames = [
+                    ("message_start", json!({"message":{"usage":{"input_tokens":9}}})),
+                    ("content_block_start", json!({"index":3,"content_block":{"type":"tool_use","id":"call-a","name":"edit","input":{}}})),
+                    ("content_block_delta", json!({"index":3,"delta":{"type":"input_json_delta","partial_json":args}})),
+                    ("message_delta", json!({"delta":{"stop_reason":reason}})),
+                    ("message_delta", json!({"usage":{"speed":"standard","output_tokens":7}})),
+                    ("message_stop", json!({})),
+                ].map(|(event,data)| Ok(Event { event:event.into(), data:data.to_string(), ..Default::default() }));
+                let mut stream = event_stream(Box::pin(futures::stream::iter(frames)), "", true);
+                assert!(
+                    matches!(stream.next().await, Some(Ok(StreamChunk::ToolCallStart{call_id,name})) if call_id=="call-a" && name=="edit")
+                );
+                assert!(
+                    matches!(stream.next().await, Some(Ok(StreamChunk::ToolCallArgsDelta{call_id,delta})) if call_id=="call-a" && delta==args)
+                );
+                assert_eq!(
+                    stream.next().await,
+                    Some(Ok(StreamChunk::ServiceTier(ServiceTier::Standard)))
+                );
+                assert!(
+                    matches!(stream.next().await, Some(Ok(StreamChunk::Usage(usage))) if usage.input_tokens==9 && usage.output_tokens==7)
+                );
+                match terminal {
+                    Some(marker) => assert_eq!(
+                        stream.next().await,
+                        Some(Ok(StreamChunk::Done {
+                            stop_reason: marker.into()
+                        }))
+                    ),
+                    None => assert!(matches!(
+                        stream.next().await,
+                        Some(Err(ProviderError::Stream { .. }))
+                    )),
+                }
+                assert!(stream.next().await.is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn conflicting_stop_reasons_keep_usage_and_fail_without_done() {
         let frames = [
             r#"{"delta":{"stop_reason":"refusal"}}"#,
@@ -1359,7 +1602,7 @@ mod tests {
             ..Default::default()
         };
         let events = futures::stream::iter(frames.into_iter().chain([stop]).map(Ok));
-        let mut stream = event_stream(Box::pin(events), "");
+        let mut stream = event_stream(Box::pin(events), "", false);
         assert!(
             matches!(stream.next().await, Some(Ok(StreamChunk::Usage(usage))) if usage.output_tokens == 13)
         );
@@ -1445,6 +1688,157 @@ mod tests {
             thinking_budget(ReasoningEffort::High, 0),
             Err(ProviderError::Unsupported { .. })
         ));
+    }
+
+    #[test]
+    fn fast_messages_set_only_speed_and_preserve_adaptive_effort() {
+        let provider =
+            AnthropicProvider::new(AnthropicConfig::new("https://api.anthropic.com/", ""))
+                .with_provider_id("anthropic");
+        for model in ["claude-fable-5-2", "claude-opus-5-5"] {
+            let mut req = request();
+            req.model_id = model.into();
+            req.reasoning_effort = Some(ReasoningEffort::High);
+            let (plain, report) = provider.prepare(&req, false).unwrap();
+            assert!(report);
+            let expected = serde_json::to_value(plain.body).unwrap();
+            assert!(expected.get("speed").is_none());
+            let (premium, report) = provider.prepare(&req, true).unwrap();
+            assert!(report);
+            assert_eq!(premium.url, "https://api.anthropic.com/v1/messages");
+            assert!(premium.beta_header.is_none());
+            let mut body = serde_json::to_value(premium.body).unwrap();
+            assert_eq!(body["model"], model);
+            assert_eq!(body["thinking"]["type"], "adaptive");
+            assert_eq!(body["output_config"]["effort"], "high");
+            assert!(body.get("service_tier").is_none());
+            assert_eq!(
+                body.as_object_mut().unwrap().remove("speed"),
+                Some(json!("fast"))
+            );
+            assert_eq!(body, expected);
+            let (again, _) = provider.prepare(&req, false).unwrap();
+            assert_eq!(serde_json::to_value(again.body).unwrap(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn messages_report_the_last_actual_native_speed_before_usage() {
+        let mut req = request();
+        req.model_id = "claude-opus-5-5".into();
+        let client = |id| {
+            AnthropicProvider::new(AnthropicConfig::new("https://api.anthropic.com", ""))
+                .with_provider_id(id)
+        };
+        for (provider_id, fast, initial, final_speed, expected) in [
+            (
+                "anthropic",
+                true,
+                json!("fast"),
+                Value::Null,
+                Some(ServiceTier::Fast),
+            ),
+            (
+                "anthropic",
+                true,
+                json!("fast"),
+                json!("standard"),
+                Some(ServiceTier::Standard),
+            ),
+            (
+                "anthropic",
+                false,
+                Value::Null,
+                json!("fast"),
+                Some(ServiceTier::Fast),
+            ),
+            ("anthropic", true, Value::Null, json!("priority"), None),
+            ("anthropic", true, Value::Null, json!(12), None),
+            ("anthropic", true, Value::Null, Value::Null, None),
+            ("other", false, json!("fast"), json!("fast"), None),
+        ] {
+            let (_, report) = client(provider_id).prepare(&req, fast).unwrap();
+            let frames = [
+                ("message_start", json!({"message":{"usage":{"speed":initial,"input_tokens":10}}})),
+                ("message_delta", json!({"usage":{"speed":final_speed,"output_tokens":3},"delta":{"stop_reason":"end_turn"}})),
+                ("message_stop", json!({})),
+            ].map(|(event,data)| Ok(Event {event:event.into(),data:data.to_string(),..Default::default()}));
+            let mut stream = event_stream(Box::pin(futures::stream::iter(frames)), "", report);
+            if let Some(tier) = expected {
+                assert_eq!(
+                    stream.next().await,
+                    Some(Ok(StreamChunk::ServiceTier(tier)))
+                );
+            }
+            assert!(
+                matches!(stream.next().await,Some(Ok(StreamChunk::Usage(usage))) if usage.input_tokens==10 && usage.output_tokens==3)
+            );
+            assert!(matches!(
+                stream.next().await,
+                Some(Ok(StreamChunk::Done { .. }))
+            ));
+            assert!(stream.next().await.is_none());
+        }
+    }
+
+    #[test]
+    fn adaptive_models_map_effort_without_changing_legacy_or_custom_budgets() {
+        let mut req = request();
+        req.temperature = Some(0.25);
+        for model in [
+            "claude-opus-4-6",
+            "claude-sonnet-4-6",
+            "claude-opus-4-7",
+            "claude-opus-4-8",
+            "claude-fable-5-2",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+        ] {
+            req.model_id = model.to_owned();
+            for (effort, mut expected) in [
+                (ReasoningEffort::Minimal, "low"),
+                (ReasoningEffort::Low, "low"),
+                (ReasoningEffort::Medium, "medium"),
+                (ReasoningEffort::High, "high"),
+                (ReasoningEffort::XHigh, "xhigh"),
+                (ReasoningEffort::Max, "max"),
+            ] {
+                if model.ends_with("-4-6") && effort == ReasoningEffort::XHigh {
+                    expected = "high";
+                }
+                req.reasoning_effort = Some(effort);
+                let prepared = PreparedRequest::build(&config(), &req).expect("adaptive");
+                assert_eq!(prepared.beta_header, None);
+                let body = serde_json::to_value(prepared.body).expect("serialize adaptive");
+                assert_eq!(body["stream"], true);
+                assert_eq!(
+                    body["thinking"],
+                    json!({"type":"adaptive","display":"summarized"})
+                );
+                assert_eq!(body["output_config"], json!({"effort":expected}), "{model}");
+                assert!(body.get("temperature").is_none());
+            }
+        }
+        for model in [
+            "claude-sonnet-4-5",
+            "claude-haiku-4-5",
+            "relay/claude-opus-5-5",
+            "claude-opus-5-5-custom",
+        ] {
+            req.model_id = model.to_owned();
+            req.reasoning_effort = Some(ReasoningEffort::Low);
+            let prepared = PreparedRequest::build(&config(), &req).expect("manual");
+            assert_eq!(prepared.beta_header, Some(INTERLEAVED_THINKING_BETA));
+            let body = serde_json::to_value(prepared.body).expect("serialize manual");
+            assert_eq!(body["stream"], true);
+            assert_eq!(
+                body["thinking"],
+                json!({"type":"enabled","budget_tokens":2048})
+            );
+            assert!(body.get("output_config").is_none());
+            assert!(body.get("temperature").is_none());
+        }
     }
 
     #[test]

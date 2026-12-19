@@ -119,6 +119,15 @@ pub enum CopyTarget {
     Chat,
 }
 
+/// Navigate relationships using fresh, workspace-scoped session rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelativeSession {
+    Parent,
+    FirstChild,
+    PreviousSibling,
+    NextSibling,
+}
+
 /// Actions requiring exclusive use of the foreground terminal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalAction {
@@ -135,6 +144,15 @@ pub enum TerminalAction {
 /// One user-visible action the async host must perform against the runtime.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
+    /// Ask for a local price confirmation without sending the draft.
+    ReviewFast { session: Uuid, slash: bool },
+    /// Authorize only the previously displayed review with this id.
+    ConfirmFast(Uuid),
+    /// Confirm or perform a workspace operation scoped to the displayed root.
+    Workspace {
+        session: Uuid,
+        action: super::workspace::WorkspaceAction,
+    },
     /// Temporarily leave the interactive screen.
     Terminal(TerminalAction),
     /// Run a turn with the given prompt on the current runner/session.
@@ -144,6 +162,12 @@ pub enum Effect {
     /// Request admission of the displayed draft to the active parent turn.
     /// The host clears the draft only after the runner accepts it.
     Steer { session: Uuid },
+    /// Transfer only the foreground shells visible when the key was pressed.
+    BackgroundShells {
+        session: Uuid,
+        message: Uuid,
+        calls: Vec<String>,
+    },
     /// Stage a plain-text follow-up for the next successful turn boundary.
     Queue { session: Uuid },
     /// Stage a local image or PDF without starting a turn.
@@ -185,6 +209,11 @@ pub enum Effect {
     OpenSessions,
     /// Switch to an existing session and load its messages.
     LoadSession(Uuid),
+    /// Inspect a relative of the displayed session without abandoning work.
+    OpenRelative {
+        session: Uuid,
+        relative: RelativeSession,
+    },
     /// Persist a session manager F3 choice for the highlighted parent.
     SetSessionArchived {
         /// Top-level session shown in the picker.
@@ -293,6 +322,8 @@ pub enum ToolStatus {
 /// One collapsible tool-call card.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolCard {
+    /// Owning assistant message. Only live cards have a start instant.
+    pub message_id: Option<Uuid>,
     /// Provider tool-call id.
     pub call_id: String,
     /// Tool name (`read`, `edit`, `bash`, ...).
@@ -326,6 +357,7 @@ impl ToolCard {
     /// Build a running card for a `ToolCallStarted` event.
     pub fn new(call_id: impl Into<String>, name: impl Into<String>, arguments: Value) -> Self {
         Self {
+            message_id: None,
             call_id: call_id.into(),
             name: name.into(),
             arguments,
@@ -340,6 +372,31 @@ impl ToolCard {
             duration_ms: None,
             started_at: None,
         }
+    }
+
+    fn finish(
+        &mut self,
+        output: &str,
+        is_error: bool,
+        truncated: bool,
+        images: &[ToolResultImage],
+        diff: Option<&str>,
+        duration_ms: Option<u64>,
+    ) {
+        self.status = if is_error {
+            ToolStatus::Error
+        } else {
+            ToolStatus::Completed
+        };
+        self.output = output.to_owned();
+        self.is_error = is_error;
+        self.truncated = truncated;
+        self.images = images.to_vec();
+        self.diff = diff.map(str::to_owned);
+        self.expanded = is_error || diff.is_some() || !images.is_empty();
+        self.progress.clear();
+        self.duration_ms = duration_ms;
+        self.started_at = None;
     }
 
     /// One-line argument summary shown next to the tool name.
@@ -964,11 +1021,47 @@ impl SecretModal {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct FastScope {
+    pub(super) session: Uuid,
+    pub(super) root: PathBuf,
+    pub(super) directory: PathBuf,
+    pub(super) agent: String,
+    pub(super) mode: AgentMode,
+    pub(super) base_model: String,
+    pub(super) model: ModelSpec,
+    pub(super) effort: Option<ReasoningEffort>,
+}
+
+/// One pending review. The request is destroyed on cancellation and never
+/// travels with session history, stashes, project switches or queued input.
+#[derive(Clone, PartialEq)]
+pub struct FastReview {
+    pub(super) id: Uuid,
+    pub(super) visible: bool,
+    pub(super) scope: FastScope,
+    pub(super) draft: String,
+    pub(super) files: Vec<opencode_core::agent::UserAttachment>,
+}
+
+impl std::fmt::Debug for FastReview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FastReview")
+            .field("session", &self.scope.session)
+            .field("files", &self.files.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// Popup / overlay currently shown above the composer.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Overlay {
     /// No popup.
     None,
+    /// Filter recent projects or select an existing checkout.
+    Workspaces(super::workspace::WorkspaceMenu),
+    /// Price confirmation for a single direct prompt.
+    Fast(Box<FastReview>),
     /// Slash-command palette filtered by `query`.
     Slash {
         /// Text typed after the leading `/`.
@@ -1055,6 +1148,8 @@ pub enum Overlay {
         /// Current result in the filtered list.
         selected: usize,
     },
+    /// Terminal-only display controls.
+    Transcript { selected: usize },
     /// Full keymap + slash command help.
     Help,
 }
@@ -1076,6 +1171,8 @@ impl Overlay {
         matches!(
             self,
             Overlay::Model { .. }
+                | Overlay::Workspaces(_)
+                | Overlay::Fast(_)
                 | Overlay::Sessions { .. }
                 | Overlay::Agent { .. }
                 | Overlay::Variants { .. }
@@ -1083,6 +1180,7 @@ impl Overlay {
                 | Overlay::Stash { .. }
                 | Overlay::Skills { .. }
                 | Overlay::Navigation { .. }
+                | Overlay::Transcript { .. }
                 | Overlay::Help
         )
     }
@@ -1128,8 +1226,9 @@ pub struct AppState {
     /// Newest explicit choices first. Cycling preserves this ordering.
     pub(super) recent_models: Vec<String>,
     /// Display controls only, independent from model effort and tool execution.
-    pub(super) hide_thinking: bool,
-    pub(super) hide_tool_details: bool,
+    pub(super) view: super::display::TranscriptDisplay,
+    /// Per-entry overrides belong to this replay only, never to settings.
+    pub(super) folded_summaries: HashMap<usize, bool>,
     /// Slash-command palette (built-ins + loaded custom commands).
     pub commands: Vec<SlashCommand>,
     /// T98: loaded agents for `/agent` and per-command validation (Build
@@ -1163,6 +1262,11 @@ pub struct AppState {
     /// Resolve a logical message against the next frame's wrapped lines.
     pub(super) pending_jump: Option<usize>,
     pub(super) navigation_cursor: Option<usize>,
+    /// First entry in the rendered viewport, used after manual scrolling.
+    pub(super) viewport_entry: Option<usize>,
+    /// Wrapped line inside that entry. New streamed output below the
+    /// viewport must not move a reader through an earlier message.
+    pub(super) viewport_line: usize,
     pub(super) help_offset: usize,
     /// Lines scrolled above the latest line when `follow_latest` is false.
     pub scroll_back: usize,
@@ -1211,7 +1315,27 @@ pub struct AppState {
     pub stream_reasoning: Option<Uuid>,
 }
 
+/// Unsent inputs remain in memory and follow the exact workspace and chat.
+/// Never include their text or attachment payloads in diagnostic output.
+#[derive(Default)]
+pub(super) struct WorkspaceInput {
+    composer: Composer,
+    fork_histories: HashMap<Option<Uuid>, Vec<String>>,
+    followups: super::followups::Followups,
+    pending_files: crate::cli::attachments::PendingFiles,
+    stash: stash::Stash,
+}
+
 impl AppState {
+    pub(super) fn swap_workspace_input(&mut self, saved: &mut WorkspaceInput) {
+        self.followups.pause();
+        std::mem::swap(&mut self.composer, &mut saved.composer);
+        std::mem::swap(&mut self.fork_histories, &mut saved.fork_histories);
+        std::mem::swap(&mut self.followups, &mut saved.followups);
+        std::mem::swap(&mut self.pending_files, &mut saved.pending_files);
+        std::mem::swap(&mut self.stash, &mut saved.stash);
+    }
+
     pub(super) fn worker_notice(&mut self) {
         self.push_notice(
             NoticeKind::Warning,
@@ -1239,8 +1363,8 @@ impl AppState {
             model_id: String::new(),
             catalog_models: Vec::new(),
             recent_models: Vec::new(),
-            hide_thinking: false,
-            hide_tool_details: false,
+            view: Default::default(),
+            folded_summaries: HashMap::new(),
             commands: tui_builtin_commands(),
             agents: Vec::new(),
             active_agent: None,
@@ -1258,6 +1382,8 @@ impl AppState {
             follow_latest: true,
             pending_jump: None,
             navigation_cursor: None,
+            viewport_entry: None,
+            viewport_line: 0,
             help_offset: 0,
             scroll_back: 0,
             viewport_rows: PAGE_LINES,
@@ -1304,7 +1430,18 @@ impl AppState {
     }
 
     /// Replace the slash-command palette.
-    pub fn with_commands(mut self, commands: Vec<SlashCommand>) -> Self {
+    pub fn with_commands(mut self, mut commands: Vec<SlashCommand>) -> Self {
+        // Embedders can supply their own palette. Keep the same precedence
+        // as the config loader for local navigation and display commands.
+        let custom: HashSet<_> = commands
+            .iter()
+            .filter(|row| !row.is_builtin())
+            .map(|row| row.name.to_ascii_lowercase())
+            .collect();
+        commands.retain(|row| {
+            !matches!(row.kind, SlashCommandKind::Builtin(command)
+            if command.yields_to_custom() && custom.contains(command.name()))
+        });
         self.commands = commands;
         self
     }
@@ -1331,6 +1468,57 @@ impl AppState {
     /// T98: display label of the active primary agent (`build` when default).
     pub fn active_agent_label(&self) -> &str {
         self.active_agent.as_deref().unwrap_or("build")
+    }
+
+    pub(super) fn displayed_model(&self) -> &str {
+        self.active_agent
+            .as_ref()
+            .and_then(|name| {
+                self.agents
+                    .iter()
+                    .find(|row| row.primary && row.id == *name)
+            })
+            .map_or(&self.model_id, |row| &row.model)
+    }
+
+    pub(super) fn has_fast_command(&self) -> bool {
+        self.commands.iter().any(|command| {
+            matches!(
+                command.kind,
+                SlashCommandKind::Builtin(BuiltinCommand::Fast)
+            )
+        })
+    }
+
+    pub(super) fn has_fast_prefix(&self) -> bool {
+        let chars = self.composer.chars();
+        chars.get(5).is_some_and(|c| c.is_whitespace())
+            && chars
+                .iter()
+                .zip("/fast".chars())
+                .all(|(a, b)| a.eq_ignore_ascii_case(&b))
+            && self.has_fast_command()
+    }
+
+    pub(super) fn fast_prompt<'a>(&self, draft: &'a str) -> Option<&'a str> {
+        let (name, text) = draft.split_once(char::is_whitespace).unwrap_or((draft, ""));
+        (name.eq_ignore_ascii_case("/fast") && self.has_fast_command()).then_some(text.trim_start())
+    }
+
+    pub(super) fn review_fast(&mut self, slash: bool) -> Vec<Effect> {
+        self.suppress_repeat = true;
+        let Some(session) = self.session_id else {
+            return Vec::new();
+        };
+        if !self.workspace_idle(session) {
+            self.push_notice(
+                NoticeKind::Warning,
+                "Fast mode requires an idle primary chat.",
+            );
+            return Vec::new();
+        }
+        self.overlay = Overlay::None;
+        vec![Effect::ReviewFast { session, slash }]
     }
 
     /// Set the workspace files indexed for `@file` completion.
@@ -1417,6 +1605,7 @@ impl AppState {
         // session explicitly selects one).
         self.active_agent = None;
         self.transcript.clear();
+        self.folded_summaries.clear();
         self.tokens = TokenTotals::default();
         self.busy = false;
         self.cancelling = false;
@@ -1425,6 +1614,7 @@ impl AppState {
         self.turn_finished_seen = true;
         self.pending_jump = None;
         self.navigation_cursor = None;
+        self.viewport_entry = None;
         self.follow_latest = true;
         self.scroll_back = 0;
         self.selected_tool = None;
@@ -1466,160 +1656,120 @@ impl AppState {
     /// Rebuild transcript entries, tool cards and token totals from persisted
     /// messages (session switch / initial history load).
     pub fn load_messages(&mut self, messages: &[Message]) {
-        let mut results: HashMap<String, (String, String, bool, bool, Vec<ToolResultImage>)> =
-            HashMap::new();
+        // A provider may restart call numbering at each step. Match results
+        // in order within the owning batch, never by a global last-result map.
+        // Keep references to IDs and transcript positions, not copies of
+        // large outputs or images. A missing batch cannot consume a later one.
+        let mut pending: HashMap<_, VecDeque<_>> = HashMap::new();
         for message in messages {
-            for part in &message.parts {
-                if let MessagePart::ToolResult {
-                    call_id,
-                    name,
-                    output,
-                    is_error,
-                    truncated,
-                    images,
-                } = part
-                {
-                    results.insert(
-                        call_id.clone(),
-                        (
-                            name.clone(),
-                            output.clone(),
-                            *is_error,
-                            *truncated,
-                            images.clone(),
-                        ),
-                    );
-                }
+            let mut first_call = true;
+            if matches!(message.role, Role::System | Role::User)
+                && !message
+                    .parts
+                    .iter()
+                    .any(|p| matches!(p, MessagePart::ToolResult { .. }))
+            {
+                pending.clear();
             }
-        }
-        let mut seen_calls: HashSet<String> = HashSet::new();
-        for message in messages {
-            match message.role {
-                Role::User => {
-                    for part in &message.parts {
-                        match part {
-                            MessagePart::Text { text } => {
-                                if !text.is_empty() {
-                                    self.transcript
-                                        .push(TranscriptEntry::User { text: text.clone() });
-                                }
-                            }
-                            MessagePart::Compaction { summary, .. } => {
-                                self.transcript.push(TranscriptEntry::Compaction {
-                                    summary: summary.clone(),
-                                });
-                            }
-                            MessagePart::StepMeta { .. } => self.tokens.add_step_meta(part),
-                            // TUI has no image rendering: show a compact text
-                            // placeholder so user attachments are still visible
-                            // in the terminal transcript.
-                            MessagePart::Image { name, .. } => {
-                                let label = match name
-                                    .as_deref()
-                                    .map(str::trim)
-                                    .filter(|candidate| !candidate.is_empty())
-                                {
-                                    Some(name) => format!("[image: {name}]"),
-                                    None => "[image]".to_owned(),
-                                };
-                                self.transcript.push(TranscriptEntry::User { text: label });
-                            }
-                            // T115: PDFs are rendered as a compact marker too
-                            // without printing the bytes.
-                            MessagePart::Document { name, .. } => {
-                                let label = match name
-                                    .as_deref()
-                                    .map(str::trim)
-                                    .filter(|candidate| !candidate.is_empty())
-                                {
-                                    Some(name) => format!("[PDF: {name}]"),
-                                    None => "[PDF]".to_owned(),
-                                };
-                                self.transcript.push(TranscriptEntry::User { text: label });
-                            }
-                            _ => {}
+            for part in &message.parts {
+                match (message.role, part) {
+                    (Role::User, MessagePart::Text { text }) if !text.is_empty() => {
+                        self.transcript
+                            .push(TranscriptEntry::User { text: text.clone() });
+                    }
+                    (
+                        Role::User,
+                        MessagePart::Image { name, .. } | MessagePart::Document { name, .. },
+                    ) => {
+                        // Only a display label, never the attachment bytes.
+                        let kind = if matches!(part, MessagePart::Document { .. }) {
+                            "PDF"
+                        } else {
+                            "image"
+                        };
+                        let text = match name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                            Some(name) => format!("[{kind}: {name}]"),
+                            None => format!("[{kind}]"),
+                        };
+                        self.transcript.push(TranscriptEntry::User { text });
+                    }
+                    (Role::Assistant, MessagePart::Text { text }) => {
+                        push_or_append_text(&mut self.transcript, message.id, text)
+                    }
+                    (Role::Assistant, MessagePart::Reasoning { text, .. }) => {
+                        push_or_append_reasoning(&mut self.transcript, message.id, text)
+                    }
+                    (
+                        Role::Assistant,
+                        MessagePart::ToolCall {
+                            call_id,
+                            name,
+                            arguments,
+                        },
+                    ) => {
+                        if first_call {
+                            // A legacy assistant row can close the previous
+                            // batch inline before starting its next one.
+                            pending.clear();
+                            first_call = false;
+                        }
+                        let mut card =
+                            ToolCard::new(call_id.clone(), name.clone(), arguments.clone());
+                        card.message_id = Some(message.id);
+                        pending
+                            .entry((message.session_id, call_id, name))
+                            .or_default()
+                            .push_back((self.transcript.len(), message.created_at));
+                        self.transcript.push(TranscriptEntry::Tool(Box::new(card)));
+                    }
+                    (
+                        Role::Assistant | Role::Tool | Role::User,
+                        MessagePart::ToolResult {
+                            call_id,
+                            name,
+                            output,
+                            is_error,
+                            truncated,
+                            images,
+                        },
+                    ) => {
+                        let key = (message.session_id, call_id, name);
+                        let slot = pending.get_mut(&key).and_then(VecDeque::pop_front);
+                        let (index, elapsed) = if let Some((index, at)) = slot {
+                            // Persistence timestamps bound the whole tool
+                            // batch, the same interval used by the live UI.
+                            let ms = message
+                                .created_at
+                                .checked_sub(at)
+                                .and_then(|delta| u64::try_from(delta).ok());
+                            (index, ms)
+                        } else if message.role == Role::Assistant {
+                            // Preserve legacy inline results, but never expose
+                            // an orphan tool message omitted by Mini replay.
+                            let index = self.transcript.len();
+                            let mut card =
+                                ToolCard::new(call_id.clone(), name.clone(), Value::Null);
+                            card.message_id = Some(message.id);
+                            self.transcript.push(TranscriptEntry::Tool(Box::new(card)));
+                            (index, None)
+                        } else {
+                            continue;
+                        };
+                        if let Some(TranscriptEntry::Tool(card)) = self.transcript.get_mut(index) {
+                            card.finish(output, *is_error, *truncated, images, None, elapsed);
                         }
                     }
-                }
-                Role::Assistant => {
-                    for part in &message.parts {
-                        match part {
-                            MessagePart::Text { text } => {
-                                push_or_append_text(&mut self.transcript, message.id, text)
-                            }
-                            MessagePart::Reasoning { text, .. } => {
-                                push_or_append_reasoning(&mut self.transcript, message.id, text)
-                            }
-                            MessagePart::ToolCall {
-                                call_id,
-                                name,
-                                arguments,
-                            } => {
-                                seen_calls.insert(call_id.clone());
-                                let mut card =
-                                    ToolCard::new(call_id.clone(), name.clone(), arguments.clone());
-                                if let Some((_, output, is_error, truncated, images)) =
-                                    results.get(call_id)
-                                {
-                                    card.status = if *is_error {
-                                        ToolStatus::Error
-                                    } else {
-                                        ToolStatus::Completed
-                                    };
-                                    card.output = output.clone();
-                                    card.is_error = *is_error;
-                                    card.truncated = *truncated;
-                                    card.images = images.clone();
-                                    card.expanded = *is_error || !images.is_empty();
-                                }
-                                self.transcript.push(TranscriptEntry::Tool(Box::new(card)));
-                            }
-                            MessagePart::ToolResult {
-                                call_id,
-                                name,
-                                output,
-                                is_error,
-                                truncated,
-                                images,
-                            } => {
-                                if !seen_calls.contains(call_id) {
-                                    let mut card =
-                                        ToolCard::new(call_id.clone(), name.clone(), Value::Null);
-                                    card.status = if *is_error {
-                                        ToolStatus::Error
-                                    } else {
-                                        ToolStatus::Completed
-                                    };
-                                    card.output = output.clone();
-                                    card.is_error = *is_error;
-                                    card.truncated = *truncated;
-                                    card.images = images.clone();
-                                    card.expanded = *is_error || !images.is_empty();
-                                    self.transcript.push(TranscriptEntry::Tool(Box::new(card)));
-                                }
-                            }
-                            MessagePart::Compaction { summary, .. } => {
-                                self.transcript.push(TranscriptEntry::Compaction {
-                                    summary: summary.clone(),
-                                });
-                            }
-                            MessagePart::StepMeta { .. } => self.tokens.add_step_meta(part),
-                            // Images are user attachments; an unexpected assistant
-                            // image part renders nothing in the transcript.
-                            MessagePart::Image { .. } => {}
-                            // T115: same for an unexpected assistant document.
-                            MessagePart::Document { .. } | MessagePart::ProviderReplay(_) => {}
-                        }
+                    (Role::Assistant | Role::User, MessagePart::Compaction { summary, .. }) => {
+                        self.transcript.push(TranscriptEntry::Compaction {
+                            summary: summary.clone(),
+                        });
                     }
-                }
-                Role::Tool => {
-                    for part in &message.parts {
-                        if let MessagePart::StepMeta { .. } = part {
-                            self.tokens.add_step_meta(part);
-                        }
+                    (Role::Assistant | Role::Tool | Role::User, MessagePart::StepMeta { .. }) => {
+                        self.tokens.add_step_meta(part);
                     }
+                    // Provider replay and non-display metadata stay private.
+                    _ => {}
                 }
-                Role::System => {}
             }
         }
         self.stream_assistant = None;
@@ -1695,6 +1845,7 @@ impl AppState {
             }
             AgentEvent::ToolCallStarted {
                 call_id,
+                message_id,
                 name,
                 arguments,
                 ..
@@ -1702,17 +1853,19 @@ impl AppState {
                 self.stream_assistant = None;
                 self.stream_reasoning = None;
                 let mut card = ToolCard::new(call_id.clone(), name.clone(), arguments.clone());
+                card.message_id = Some(*message_id);
                 card.started_at = Some(Instant::now());
                 self.transcript.push(TranscriptEntry::Tool(Box::new(card)));
             }
             AgentEvent::ToolCallProgress { call_id, delta, .. } => {
                 if let Some(card) = self.tool_card_mut(call_id) {
-                    if card.status == ToolStatus::Running {
+                    if card.status == ToolStatus::Running && card.started_at.is_some() {
                         card.progress.push_str(delta);
                     }
                 }
             }
             AgentEvent::ToolCallCompleted {
+                message_id,
                 call_id,
                 name,
                 output,
@@ -1722,33 +1875,19 @@ impl AppState {
                 images,
                 ..
             } => {
-                if self.tool_card_mut(call_id).is_none() {
-                    self.transcript
-                        .push(TranscriptEntry::Tool(Box::new(ToolCard::new(
-                            call_id.clone(),
-                            name.clone(),
-                            Value::Null,
-                        ))));
-                }
-                let now = Instant::now();
-                if let Some(card) = self.tool_card_mut(call_id) {
-                    card.name = name.clone();
-                    card.status = if *is_error {
-                        ToolStatus::Error
-                    } else {
-                        ToolStatus::Completed
-                    };
-                    card.output = output.clone();
-                    card.diff = diff.clone();
-                    card.is_error = *is_error;
-                    card.truncated = *truncated;
-                    card.images = images.clone();
-                    card.expanded = *is_error || diff.is_some() || !images.is_empty();
-                    card.progress.clear();
-                    card.duration_ms = card.started_at.map(|started| {
-                        u64::try_from(now.saturating_duration_since(started).as_millis())
-                            .unwrap_or(u64::MAX)
-                    });
+                let index = self.completion_card(*message_id, call_id, name);
+                if let Some(TranscriptEntry::Tool(card)) = self.transcript.get_mut(index) {
+                    if card.status == ToolStatus::Running {
+                        let duration = card.elapsed_ms(Instant::now());
+                        card.finish(
+                            output,
+                            *is_error,
+                            *truncated,
+                            images,
+                            diff.as_deref(),
+                            duration,
+                        );
+                    }
                 }
             }
             AgentEvent::PermissionRequested { request } => {
@@ -1980,6 +2119,61 @@ impl AppState {
             .count()
     }
 
+    /// Only started shells in the current prompt have transferable processes.
+    /// The host checks the launch registry again before changing ownership.
+    pub(super) fn foreground_shells(&self) -> impl Iterator<Item = (Uuid, &str)> {
+        self.transcript
+            .iter()
+            .rev()
+            .take_while(|entry| !matches!(entry, TranscriptEntry::User { .. }))
+            .filter_map(|entry| match entry {
+                TranscriptEntry::Tool(card)
+                    if self.busy
+                        && !self.cancelling
+                        && self.worker_parent.is_none()
+                        && card.status == ToolStatus::Running
+                        && card.started_at.is_some()
+                        && card.name == "bash"
+                        && card.progress.starts_with("Running in foreground") =>
+                {
+                    Some((card.message_id?, card.call_id.as_str()))
+                }
+                _ => None,
+            })
+    }
+
+    /// Prefer the exact assistant owner. A legacy event may have been
+    /// rekeyed, but a bare ID is usable only for one unambiguous live card.
+    fn completion_card(&mut self, owner: Uuid, call_id: &str, name: &str) -> usize {
+        let mut unique = None;
+        let mut seen = false;
+        for (index, entry) in self.transcript.iter().enumerate().rev() {
+            let TranscriptEntry::Tool(card) = entry else {
+                continue;
+            };
+            if card.call_id != call_id {
+                continue;
+            }
+            if card.message_id == Some(owner) {
+                return index;
+            }
+            unique = (!seen
+                && card.started_at.is_some()
+                && card.status == ToolStatus::Running
+                && card.name == name)
+                .then_some(index);
+            seen = true;
+        }
+        if let Some(index) = unique {
+            return index;
+        }
+        let index = self.transcript.len();
+        let mut card = ToolCard::new(call_id, name, Value::Null);
+        card.message_id = Some(owner);
+        self.transcript.push(TranscriptEntry::Tool(Box::new(card)));
+        index
+    }
+
     fn tool_card_mut(&mut self, call_id: &str) -> Option<&mut ToolCard> {
         self.transcript
             .iter_mut()
@@ -2013,7 +2207,7 @@ impl AppState {
 
     /// Toggle the expanded state of a tool card and select it.
     pub fn toggle_tool_card(&mut self, ordinal: usize) -> bool {
-        if self.hide_tool_details {
+        if self.view.hide_tool_details {
             return false;
         }
         let Some(card) = self.tool_card_at_mut(ordinal) else {
@@ -2063,6 +2257,9 @@ impl AppState {
 
     /// Scroll the transcript up by `lines`, disabling follow-latest.
     pub fn scroll_up(&mut self, lines: usize) {
+        self.pending_jump = None;
+        self.navigation_cursor = None;
+        self.viewport_entry = None;
         self.follow_latest = false;
         self.scroll_back = self.scroll_back.saturating_add(lines);
         self.selected_tool = None;
@@ -2070,6 +2267,9 @@ impl AppState {
 
     /// Scroll the transcript down by `lines`, re-enabling follow-latest at the bottom.
     pub fn scroll_down(&mut self, lines: usize) {
+        self.pending_jump = None;
+        self.navigation_cursor = None;
+        self.viewport_entry = None;
         self.scroll_back = self.scroll_back.saturating_sub(lines);
         self.selected_tool = None;
         if self.scroll_back == 0 {
@@ -2091,6 +2291,7 @@ impl AppState {
     pub fn follow_latest(&mut self) {
         self.pending_jump = None;
         self.navigation_cursor = None;
+        self.viewport_entry = None;
         self.follow_latest = true;
         self.scroll_back = 0;
     }
@@ -3168,6 +3369,9 @@ impl AppState {
                 let len = self.catalog_models.len();
                 *selected = wrap_index(*selected, len, delta);
             }
+            Overlay::Workspaces(menu) => {
+                menu.selected = wrap_index(menu.selected, menu.matches.len(), delta);
+            }
             Overlay::Sessions {
                 selected, matches, ..
             } => {
@@ -3187,7 +3391,10 @@ impl AppState {
             Overlay::Variants {
                 choices, selected, ..
             } => *selected = wrap_index(*selected, choices.len(), delta),
-            Overlay::Help | Overlay::None | Overlay::ConfirmExit => {}
+            Overlay::Transcript { selected } => {
+                *selected = wrap_index(*selected, super::display::Setting::ALL.len(), delta);
+            }
+            Overlay::Help | Overlay::None | Overlay::ConfirmExit | Overlay::Fast(_) => {}
         }
     }
 
@@ -3195,6 +3402,18 @@ impl AppState {
     /// it triggers (running a command, switching model/session, inserting a
     /// completed file path).
     pub fn accept_overlay_selection(&mut self) -> Vec<Effect> {
+        if let Overlay::Workspaces(menu) = &self.overlay {
+            let Some(row) = menu.selection() else {
+                return Vec::new();
+            };
+            let effect = Effect::Workspace {
+                session: menu.session,
+                action: super::workspace::WorkspaceAction::Switch(row.target.clone()),
+            };
+            self.overlay = Overlay::None;
+            self.suppress_repeat = true;
+            return vec![effect];
+        }
         if let Overlay::Sessions { action, .. } = &self.overlay {
             if !action.is_browse() {
                 return Vec::new();
@@ -3255,7 +3474,9 @@ impl AppState {
                     .into_iter()
                     .collect()
             }
-            Overlay::Sessions { .. } | Overlay::Skills { .. } => Vec::new(),
+            Overlay::Sessions { .. } | Overlay::Skills { .. } | Overlay::Workspaces(_) => {
+                Vec::new()
+            }
             Overlay::Agent { selected } => {
                 self.overlay = Overlay::None;
                 let Some(index) = self.primary_agent_indices().get(selected).copied() else {
@@ -3285,7 +3506,13 @@ impl AppState {
                     .into_iter()
                     .collect()
             }
-            Overlay::Help | Overlay::None | Overlay::ConfirmExit => Vec::new(),
+            Overlay::Transcript { selected } => {
+                if let Some(&setting) = super::display::Setting::ALL.get(selected) {
+                    self.change_view(setting, false);
+                }
+                Vec::new()
+            }
+            Overlay::Help | Overlay::None | Overlay::ConfirmExit | Overlay::Fast(_) => Vec::new(),
         }
     }
 
@@ -3304,6 +3531,8 @@ impl AppState {
                         | BuiltinCommand::Timeline
                         | BuiltinCommand::Find
                         | BuiltinCommand::Parent
+                        | BuiltinCommand::Child
+                        | BuiltinCommand::View
                         | BuiltinCommand::Help
                         | BuiltinCommand::Exit
                         | BuiltinCommand::Status
@@ -3316,7 +3545,15 @@ impl AppState {
         }
         match command.kind {
             SlashCommandKind::Builtin(builtin) => {
-                if !matches!(builtin, BuiltinCommand::Fork | BuiltinCommand::Editor) {
+                if !matches!(
+                    builtin,
+                    BuiltinCommand::Fork
+                        | BuiltinCommand::Editor
+                        | BuiltinCommand::Open
+                        | BuiltinCommand::Worktrees
+                        | BuiltinCommand::Reload
+                        | BuiltinCommand::Fast
+                ) {
                     self.composer.clear();
                 }
                 match builtin {
@@ -3327,7 +3564,24 @@ impl AppState {
                         self.open_navigation(builtin == BuiltinCommand::Timeline, "");
                         Vec::new()
                     }
-                    BuiltinCommand::Parent => self.open_parent(),
+                    BuiltinCommand::Parent => self.open_relative(RelativeSession::Parent),
+                    BuiltinCommand::Child => self.open_relative(RelativeSession::FirstChild),
+                    BuiltinCommand::View => {
+                        self.open_view();
+                        Vec::new()
+                    }
+                    BuiltinCommand::Open => self.workspace_command(
+                        Some(super::workspace::WorkspaceList::Projects),
+                        String::new(),
+                        true,
+                    ),
+                    BuiltinCommand::Worktrees => self.workspace_command(
+                        Some(super::workspace::WorkspaceList::Worktrees),
+                        String::new(),
+                        true,
+                    ),
+                    BuiltinCommand::Reload => self.workspace_command(None, String::new(), true),
+                    BuiltinCommand::Fast => self.review_fast(true),
                     BuiltinCommand::Help => {
                         self.open_help();
                         Vec::new()
@@ -3840,6 +4094,121 @@ mod tests {
             state.pending_permission.is_some(),
             "unknown ids are ignored"
         );
+    }
+
+    #[test]
+    fn replay_pairs_reused_call_ids_in_order_without_borrowing_later_results() {
+        let session = Uuid::new_v4();
+        let mut state = state_for(session);
+        let call = |name: &str, at| {
+            Message::new(
+                session,
+                Role::Assistant,
+                vec![MessagePart::tool_call(
+                    "1",
+                    name,
+                    serde_json::json!({"start":at}),
+                )],
+                at,
+            )
+        };
+        let result = |name: &str, output: &str, error: bool, at| {
+            Message::new(
+                session,
+                Role::Tool,
+                vec![MessagePart::tool_result("1", name, output, error, error)],
+                at,
+            )
+        };
+        let first = call("bash", 100);
+        let first_id = first.id;
+        let second = call("bash", 140);
+        let second_id = second.id;
+        state.load_messages(&[
+            result("bash", "orphan before replay", false, 90),
+            first,
+            result("bash", "first result", false, 125),
+            second,
+            result("bash", "second failure", true, 470),
+            call("read", 500),
+            call("read", 700),
+            result("read", "fresh result", false, 720),
+            Message::new(
+                session,
+                Role::Assistant,
+                vec![
+                    MessagePart::tool_call("1", "read", Value::Null),
+                    MessagePart::tool_call("1", "read", Value::Null),
+                    MessagePart::tool_result("1", "read", "inline A", false, false),
+                    MessagePart::tool_result("1", "read", "inline B", false, false),
+                ],
+                800,
+            ),
+            call("edit", 900),
+            result("edit", "clock moved backwards", false, 890),
+        ]);
+        assert_eq!(state.tool_count(), 7);
+        let previous = state.tool_card(0).unwrap();
+        assert_eq!(previous.message_id, Some(first_id));
+        assert_eq!(previous.output, "first result");
+        assert_eq!(previous.duration_ms, Some(25));
+        assert!(!previous.is_error && !previous.truncated);
+        let recent = state.tool_card(1).unwrap();
+        assert_eq!(recent.message_id, Some(second_id));
+        assert_eq!(recent.output, "second failure");
+        assert_eq!(recent.duration_ms, Some(330));
+        assert!(recent.is_error && recent.expanded && recent.truncated);
+        assert_eq!(state.tool_card(2).unwrap().output, "");
+        assert_eq!(state.tool_card(3).unwrap().output, "fresh result");
+        assert_eq!(state.tool_card(4).unwrap().output, "inline A");
+        assert_eq!(state.tool_card(5).unwrap().output, "inline B");
+        assert_eq!(state.tool_card(6).unwrap().duration_ms, None);
+        state.busy = true;
+        state.apply_event(&AgentEvent::ToolCallProgress {
+            session_id: session,
+            call_id: "1".into(),
+            delta: "Running in foreground".into(),
+        });
+        assert!(state.foreground_shells().next().is_none());
+    }
+
+    #[test]
+    fn late_tool_completions_only_update_the_owning_message_once() {
+        let session_id = Uuid::new_v4();
+        let mut state = state_for(session_id);
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        for message_id in [first, second] {
+            state.apply_event(&AgentEvent::ToolCallStarted {
+                session_id,
+                message_id,
+                call_id: "same".into(),
+                name: "bash".into(),
+                arguments: Value::Null,
+            });
+        }
+        let done = |message_id, output: &str| AgentEvent::ToolCallCompleted {
+            session_id,
+            message_id,
+            call_id: "same".into(),
+            name: "bash".into(),
+            output: output.into(),
+            is_error: false,
+            truncated: false,
+            images: vec![],
+            diff: None,
+        };
+        state.apply_event(&done(first, "older"));
+        let earlier = state.tool_card(0).unwrap().clone();
+        assert_eq!(earlier.output, "older");
+        assert!(earlier.duration_ms.is_some());
+        assert_eq!(state.tool_card(1).unwrap().status, ToolStatus::Running);
+        state.apply_event(&done(first, "duplicate"));
+        state.apply_event(&done(second, "newer"));
+        assert_eq!(state.tool_card(0), Some(&earlier));
+        assert_eq!(state.tool_card(1).unwrap().output, "newer");
+        assert!(state.tool_card(1).unwrap().duration_ms.is_some());
+        assert_eq!(state.tool_count(), 2);
     }
 
     #[test]

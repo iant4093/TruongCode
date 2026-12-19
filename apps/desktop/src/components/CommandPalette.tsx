@@ -22,6 +22,7 @@ import {
   Copy,
   Folder,
   FolderSearch,
+  Library,
   LockKeyhole,
   PanelLeft,
   Paperclip,
@@ -58,10 +59,12 @@ import {
   Settings as SettingsIcon,
   TextCursorInput,
   Trash2,
+  Type,
   Undo2,
   PanelRight,
   SquareTerminal,
   X,
+  Zap,
 } from 'lucide-react';
 import { searchWorkspaceFiles, type HomeSession, type WorkspaceFileMatch } from '../contract';
 import {
@@ -81,6 +84,8 @@ import {
   type PaletteEntry,
 } from '../lib/palette';
 import { formatRelativeTime } from '../lib/format';
+import { fileQueryTarget } from '../lib/files';
+import type { SettingHit } from '../lib/settingsSearch';
 import { homeSessionProject, homeSessionTitle } from '../lib/home';
 
 const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
@@ -101,10 +106,13 @@ const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
   'zoom-in': ZoomIn,
   'zoom-out': ZoomOut,
   'zoom-reset': RotateCcw,
+  'cycle-text-rendering': Type,
+  'open-artifacts': Library,
   'cycle-agent': Bot,
   'reverse-cycle-agent': Bot,
   'attach-file': Paperclip,
   'stop-prompt': Square,
+  'background-shells': SquareTerminal,
   'manage-secrets': LockKeyhole,
   'toggle-auto-accept': ShieldCheck,
   'go-back': ArrowLeft,
@@ -143,6 +151,8 @@ const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
   compact: Minimize2,
   'open-model': Cpu,
   'cycle-variant': Gauge,
+  'fast-mode': Zap,
+  'cycle-speed': Gauge,
   'focus-composer': TextCursorInput,
   'prompt-mode-toggle': SquareTerminal,
   'prompt-mode-shell': SquareTerminal,
@@ -176,6 +186,9 @@ function fileSearchError(reason: unknown): string {
 
 export function CommandPalette({
   watchTick = 0,
+  onOpenSetting,
+  settingsBlocked,
+  recentFiles,
   mode = 'all',
   projects,
   projectBlocked,
@@ -190,6 +203,7 @@ export function CommandPalette({
   onOpenFile,
   searchFiles = searchWorkspaceFiles,
 }: {
+  onOpenSetting?: (setting: SettingHit) => void;
   onOpenProject?: (path: string) => void;
   /**
    * T105: bumped by App (debounced) when the workspace filesystem changes
@@ -205,7 +219,7 @@ export function CommandPalette({
   onCommand: (id: PaletteCommandId) => void;
   onOpenSession: (sessionId: string) => void;
   /** T69: open a workspace-relative file from the Files section in the read-only viewer. */
-  onOpenFile: (path: string) => void;
+  onOpenFile: (path: string, line?: number) => void;
   /** T69: workspace file search (injectable for tests); defaults to the Tauri command. */
   searchFiles?: (query: string, limit: number) => Promise<WorkspaceFileMatch[]>;
 } & PaletteScope) {
@@ -234,8 +248,13 @@ export function CommandPalette({
   const commandsOnly = (mode === 'all' || mode === 'quick') && query.trimStart().startsWith('>');
   const currentMode = commandsOnly ? 'commands' : mode;
   const display = MODES[currentMode];
+  const includeSettings = !!onOpenSetting && (currentMode === 'all' || currentMode === 'quick');
+  const hint = !includeSettings ? display.hint : currentMode === 'quick'
+    ? 'Search projects, sessions, files and settings' : 'Search commands, files, sessions and settings';
   const trimmedQuery = commandsOnly ? query.trimStart().slice(1).trim() : query.trim();
-  const fileQuery = currentMode === 'all' || currentMode === 'quick' ? trimmedQuery : '';
+  const { query: fileQuery, line } = fileQueryTarget(
+    currentMode === 'all' || currentMode === 'quick' ? trimmedQuery : '',
+  );
 
   // T69: ask the host only when there is a query; debounce typing and ignore
   // responses that arrive after the query changed or the dialog closed.
@@ -277,9 +296,11 @@ export function CommandPalette({
         trimmedQuery,
         pinnedIds,
         fileQuery ? fileResults : [],
-        { mode: currentMode, projects, projectBlocked, archived },
+        { mode: currentMode, projects, projectBlocked, archived, recentFiles,
+          includeSettings, settingsBlocked },
       ),
-    [commands, sessions, pinnedIds, trimmedQuery, fileQuery, fileResults, currentMode, projects, projectBlocked, archived],
+    [commands, sessions, pinnedIds, trimmedQuery, fileQuery, fileResults, currentMode, projects, projectBlocked,
+      archived, recentFiles, includeSettings, settingsBlocked],
   );
   const entries = results.entries;
 
@@ -321,10 +342,13 @@ export function CommandPalette({
     if (!entry || !isPaletteEntrySelectable(entry)) return;
     if (entry.kind === 'command') {
       onCommand(entry.command.id);
+    } else if (entry.kind === 'setting') {
+      onOpenSetting?.(entry.setting);
     } else if (entry.kind === 'project') {
       onOpenProject?.(entry.project.path);
     } else if (entry.kind === 'file') {
-      onOpenFile(entry.file.path);
+      if (line === undefined) onOpenFile(entry.file.path);
+      else onOpenFile(entry.file.path, line);
     } else {
       onOpenSession(entry.session.id);
     }
@@ -390,9 +414,10 @@ export function CommandPalette({
   // not "no matches" yet — the subtle Files loading row is shown instead.
   const nothing = entries.length === 0 && !(fileQuery && filesLoading);
   const headings: Record<PaletteGroup, string> = {
+    setting: 'Settings',
     command: currentMode === 'quick' || currentMode === 'projects' ? 'Actions' : 'Commands',
     project: currentMode === 'projects' || trimmedQuery ? 'Projects' : 'Recent projects',
-    file: 'Files',
+    file: fileQuery ? 'Files' : 'Recent files',
     session: currentMode === 'archived' ? 'Archived sessions' : 'Recent sessions',
   };
 
@@ -452,8 +477,20 @@ export function CommandPalette({
       return (
         <div key={key} {...common} aria-label={file.path} data-path={file.path} title={file.path}>
           <span className="palette-row-icon" aria-hidden="true"><FileText size={15} strokeWidth={1.7} /></span>
-          <span className="palette-row-label">{file.name}</span>
+          <span className="palette-row-label">{file.name}{line !== undefined && ' · Line ' + line}</span>
           <span className="palette-row-meta palette-file-dir">{file.dir || './'}</span>
+        </div>
+      );
+    }
+    if (entry.kind === 'setting') {
+      const { label, group } = entry.setting;
+      return (
+        <div key={key} {...common} aria-label={label} aria-description={entry.disabledReason ?? group}
+          title={entry.disabledReason ?? (group === label ? label : group + ' · ' + label)}>
+          <span className="palette-row-icon" aria-hidden="true"><SettingsIcon size={15} strokeWidth={1.7} /></span>
+          <span className="palette-row-label">{label}</span>
+          {disabled ? <span className="palette-row-reason">{entry.disabledReason}</span>
+            : group !== label && <span className="palette-row-meta">{group}</span>}
         </div>
       );
     }
@@ -491,12 +528,12 @@ export function CommandPalette({
             type="text"
             className="palette-search-input"
             role="combobox"
-            aria-label={display.hint}
+            aria-label={hint}
             aria-expanded="true"
             aria-autocomplete="list"
             aria-controls={LISTBOX_ID}
             aria-activedescendant={activeOptionId}
-            placeholder={display.hint}
+            placeholder={hint}
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             onKeyDown={handleInputKeydown}
@@ -530,7 +567,7 @@ export function CommandPalette({
           className="palette-list"
           id={LISTBOX_ID}
           role="listbox"
-          aria-label={display.hint}
+          aria-label={hint}
         >
           {nothing ? (
             <div className="palette-empty" role="status">
@@ -538,7 +575,7 @@ export function CommandPalette({
               <p className="palette-empty-hint">
                 {fileQuery && filesError !== null
                   ? 'File search failed. Try a command or session title.'
-                  : display.empty}
+                  : includeSettings ? 'Try a page, setting, file or session title.' : display.empty}
               </p>
               {filtered && <button
                 type="button"

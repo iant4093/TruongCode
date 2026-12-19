@@ -328,6 +328,7 @@ describe('MCP management helpers (T13)', () => {
     expect(blank).toMatchObject({
       name: '',
       transport: 'stdio',
+      protocol: 'auto',
       command: '',
       argsText: '',
       url: '',
@@ -360,6 +361,18 @@ describe('MCP management helpers (T13)', () => {
         configured: true,
       },
     ]);
+  });
+
+  it('round-trips each configured protocol and omits it on edits of unversioned registrations', () => {
+    for (const target of [stdioServer, httpServer]) {
+      const old = mcpServerInputFromForm(mcpFormFromServer(target));
+      expect(old).not.toHaveProperty('protocol');
+      for (const protocol of ['auto', 'legacy', '2026-07-28'] as const) {
+        const edited = mcpFormFromServer({ ...target, protocol });
+        expect(edited.protocol).toBe(protocol);
+        expect(mcpServerInputFromForm(edited)).toEqual({ ...old, protocol });
+      }
+    }
   });
 
   it('splits arguments one per line and ignores blank lines', () => {
@@ -411,6 +424,7 @@ describe('MCP management helpers (T13)', () => {
       name: 'local',
       originalName: null,
       transport: 'stdio',
+      protocol: 'auto',
       command: 'node',
       args: ['server.js', '--stdio'],
       url: '',

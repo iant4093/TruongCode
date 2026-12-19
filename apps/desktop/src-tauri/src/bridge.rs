@@ -108,6 +108,32 @@ impl EventSink for PermissionCaptureSink {
 pub struct BridgeHandle {
     task: JoinHandle<()>,
     control: mpsc::Sender<BridgeControl>,
+    finish: Arc<FinishGate>,
+}
+
+/// A turn has its own bridge. Only its owning session must wait for the
+/// desktop task to finish bookkeeping. Nested workers may finish earlier.
+#[derive(Default)]
+struct FinishGate {
+    pending: Mutex<Option<(uuid::Uuid, oneshot::Receiver<()>)>>,
+}
+
+impl FinishGate {
+    async fn forward(&self, sink: &dyn EventSink, event: AgentEvent) {
+        if let AgentEvent::TurnFinished { session_id, .. } = &event {
+            let pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take_if(|(owner, _)| owner == session_id);
+            // Drop the lock before awaiting. A cancelled task also drops
+            // its sender, so shutdown can still flush the bridge.
+            if let Some((_, release)) = pending {
+                let _ = release.await;
+            }
+        }
+        sink.emit(&event);
+    }
 }
 
 /// Control messages for the bridge task (T64: deterministic flush before stop).
@@ -117,6 +143,18 @@ enum BridgeControl {
 }
 
 impl BridgeHandle {
+    /// Register before the runner starts. Drop the sender after removing
+    /// the running-session reservation so a follow-up can start immediately.
+    pub(crate) fn defer_finish(&self, owner: uuid::Uuid) -> oneshot::Sender<()> {
+        let (tx, rx) = oneshot::channel();
+        *self
+            .finish
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((owner, rx));
+        tx
+    }
+
     /// Flush events already published into the broadcast channel, then abort
     /// the bridge task and wait until it is gone.
     ///
@@ -152,6 +190,8 @@ pub fn spawn_event_bridge(
     sink: Arc<dyn EventSink>,
 ) -> BridgeHandle {
     let (control_tx, mut control_rx) = mpsc::channel::<BridgeControl>(1);
+    let finish = Arc::new(FinishGate::default());
+    let gate = Arc::clone(&finish);
     let task = tokio::spawn(async move {
         let mut control_open = true;
         loop {
@@ -164,7 +204,7 @@ pub fn spawn_event_bridge(
                             // that arrived while the control message was processed).
                             loop {
                                 match receiver.try_recv() {
-                                    Ok(event) => sink.emit(&event),
+                                    Ok(event) => gate.forward(sink.as_ref(), event).await,
                                     Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
                                         tracing::warn!(
                                             skipped,
@@ -184,7 +224,7 @@ pub fn spawn_event_bridge(
                 }
                 message = receiver.recv() => {
                     match message {
-                        Ok(event) => sink.emit(&event),
+                        Ok(event) => gate.forward(sink.as_ref(), event).await,
                         Err(broadcast::error::RecvError::Lagged(skipped)) => {
                             tracing::warn!(
                                 skipped,
@@ -200,6 +240,7 @@ pub fn spawn_event_bridge(
     BridgeHandle {
         task,
         control: control_tx,
+        finish,
     }
 }
 
@@ -213,6 +254,60 @@ mod tests {
 
     use super::test_support::{wait_for_event, RecordingSink};
     use super::{spawn_event_bridge, EventSink};
+
+    #[tokio::test]
+    async fn owning_finish_waits_for_cleanup_without_delaying_workers_or_reordering_titles() {
+        let bus = EventBus::new(16);
+        let sink = Arc::new(RecordingSink::new());
+        let bridge = spawn_event_bridge(bus.subscribe(), sink.clone());
+        let owner = Uuid::new_v4();
+        let release = bridge.defer_finish(owner);
+        let finished = |session_id| AgentEvent::TurnFinished {
+            session_id,
+            steps: 1,
+            reason: TurnStopReason::Completed,
+        };
+        let child = finished(Uuid::new_v4());
+        let parent = finished(owner);
+        let title = AgentEvent::SessionUpdated {
+            session_id: owner,
+            title: Some("Reviewed".into()),
+            updated_at: 1,
+        };
+        for event in [&child, &parent, &title] {
+            assert_eq!(bus.publish(event.clone()), 1);
+        }
+        // Observe the bridge taking the owner's event, with no sleeps or
+        // assumption about how quickly the runner or the bridge gets polled.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while bridge.finish.pending.lock().unwrap().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("bridge reached owner finish");
+        assert_eq!(sink.events(), vec![child.clone()]);
+        drop(release);
+        bridge.stop().await;
+        assert_eq!(sink.events(), vec![child, parent, title]);
+    }
+
+    #[tokio::test]
+    async fn finish_released_before_publish_is_still_delivered_on_flush() {
+        let bus = EventBus::new(16);
+        let sink = Arc::new(RecordingSink::new());
+        let bridge = spawn_event_bridge(bus.subscribe(), sink.clone());
+        let session_id = Uuid::new_v4();
+        drop(bridge.defer_finish(session_id));
+        let event = AgentEvent::TurnFinished {
+            session_id,
+            steps: 1,
+            reason: TurnStopReason::Cancelled,
+        };
+        assert_eq!(bus.publish(event.clone()), 1);
+        bridge.stop().await;
+        assert_eq!(sink.events(), vec![event]);
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn bridge_forwards_every_event_in_order() {

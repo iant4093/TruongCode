@@ -151,6 +151,50 @@ pub fn compute_cost_usd(model: &ModelSpec, usage: &TokenUsage) -> f64 {
     (input + output) / 1_000_000.0
 }
 
+/// Estimates for verified direct API routes, using the base token prices
+/// from the catalog. Both adapters use the short cache write duration.
+/// OpenAI includes cached input in the input count. Anthropic reports the
+/// three buckets separately.
+pub(crate) fn tier_cost_usd(
+    model: &ModelSpec,
+    usage: &TokenUsage,
+    tier: crate::ServiceTier,
+) -> f64 {
+    let input = f64::from(usage.input_tokens);
+    let read = f64::from(usage.cache_read_tokens);
+    let write = f64::from(usage.cache_write_tokens);
+    let output = f64::from(usage.output_tokens);
+    let tier_rate = if tier == crate::ServiceTier::Fast {
+        2.0
+    } else {
+        1.0
+    };
+    let (input, output) = match (model.provider.as_str(), model.id.as_str()) {
+        ("openai", "gpt-6.3-astra" | "gpt-6.2-sol" | "gpt-6.1-terra" | "gpt-6-luna") => {
+            let long = usage.input_tokens > 272_000;
+            let hit = if model.id == "gpt-6-luna" { 0.10 } else { 0.05 };
+            let cached = read.min(input);
+            let writes = write.min(input - cached);
+            let billed = input - cached + hit * cached + writes * 0.25;
+            (
+                billed * if long { 2.0 } else { 1.0 },
+                output * if long { 1.5 } else { 1.0 },
+            )
+        }
+        ("anthropic", "claude-fable-5-2" | "claude-opus-5-5") => {
+            let hit = if model.id == "claude-fable-5-2" {
+                0.025
+            } else {
+                0.05
+            };
+            (input + read * hit + write * 1.25, output)
+        }
+        _ => return compute_cost_usd(model, usage),
+    };
+    (input * model.input_cost_per_mtok + output * model.output_cost_per_mtok) * tier_rate
+        / 1_000_000.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,6 +219,45 @@ mod tests {
 
     fn text_message(text: &str) -> Message {
         message(crate::message::Role::User, vec![MessagePart::text(text)])
+    }
+
+    #[test]
+    fn direct_tier_estimates_use_provider_specific_cache_buckets_and_context_threshold() {
+        use crate::ServiceTier::{Fast, Standard};
+        let mut model = model(false, false);
+        model.provider = "openai".into();
+        model.id = "gpt-6.2-sol".into();
+        model.input_cost_per_mtok = 2.0;
+        model.output_cost_per_mtok = 10.0;
+        let mut usage = TokenUsage {
+            input_tokens: 272_000,
+            output_tokens: 1_000,
+            cache_read_tokens: 12_000,
+            cache_write_tokens: 0,
+        };
+        assert_eq!(
+            tier_cost_usd(&model, &usage, Standard),
+            (260_600.0 * 2.0 + 10_000.0) / 1e6
+        );
+        usage.input_tokens += 1;
+        assert_eq!(
+            tier_cost_usd(&model, &usage, Fast),
+            (260_601.0 * 8.0 + 30_000.0) / 1e6
+        );
+        model.provider = "anthropic".into();
+        model.id = "claude-opus-5-5".into();
+        model.input_cost_per_mtok = 4.0;
+        model.output_cost_per_mtok = 20.0;
+        usage.cache_write_tokens = 100;
+        assert_eq!(
+            tier_cost_usd(&model, &usage, Fast),
+            (272_726.0 * 8.0 + 40_000.0) / 1e6
+        );
+        model.provider = "custom".into();
+        assert_eq!(
+            tier_cost_usd(&model, &usage, Fast),
+            compute_cost_usd(&model, &usage)
+        );
     }
 
     #[test]

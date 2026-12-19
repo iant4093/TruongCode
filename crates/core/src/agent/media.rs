@@ -16,39 +16,13 @@ impl Kinds {
     /// context length errors have separate handling. A count rejection for
     /// one type should never silently remove other types.
     pub(super) fn retry(self, error: &ProviderError) -> Option<Self> {
-        let ProviderError::Http {
-            status, message, ..
-        } = error
-        else {
-            return None;
-        };
+        use super::InputLimit;
         let mut kinds = self;
-        match status {
-            413 => {}
-            400 | 422 => {
-                let normalized = message.to_ascii_lowercase().replace('_', " ");
-                if ![
-                    "too many ",
-                    "maximum number of ",
-                    "at most ",
-                    "image count exceeds",
-                    "document count exceeds",
-                    "pdf count exceeds",
-                    "image limit exceeded",
-                    "pdf limit exceeded",
-                    "maximum allowed number of ",
-                ]
-                .iter()
-                .any(|phrase| normalized.contains(phrase))
-                {
-                    return None;
-                }
-                let mut words = normalized.split(|c: char| !c.is_ascii_alphanumeric());
-                kinds.images &= words.clone().any(|word| matches!(word, "image" | "images"));
-                kinds.documents &=
-                    words.any(|word| matches!(word, "document" | "documents" | "pdf" | "pdfs"));
-            }
-            _ => return None,
+        match InputLimit::from_error(error)? {
+            InputLimit::Context => return None,
+            InputLimit::Media | InputLimit::Payload => {}
+            InputLimit::Images => kinds.documents = false,
+            InputLimit::Documents => kinds.images = false,
         }
         (kinds.images || kinds.documents).then_some(kinds)
     }

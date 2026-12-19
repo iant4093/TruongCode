@@ -17,6 +17,7 @@ import {
   type PaletteCommandId,
 } from '../lib/palette';
 import { shortcutHints } from '../lib/view';
+import type { SettingHit } from '../lib/settingsSearch';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -85,6 +86,7 @@ const harnesses: Harness[] = [];
 
 function renderPalette(
   overrides: PaletteScope & {
+    onOpenSetting?: (hit: SettingHit) => void;
     commands?: PaletteCommand[];
     sessions?: HomeSession[];
     searchFiles?: (query: string, limit: number) => Promise<WorkspaceFileMatch[]>;
@@ -105,6 +107,9 @@ function renderPalette(
     root.render(
       createElement(CommandPalette, {
         mode: overrides.mode,
+        recentFiles: overrides.recentFiles,
+        onOpenSetting: overrides.onOpenSetting,
+        settingsBlocked: overrides.settingsBlocked,
         projects: overrides.projects,
         archived: overrides.archived,
         projectBlocked: overrides.projectBlocked,
@@ -439,6 +444,64 @@ describe('CommandPalette — T69 Files section', () => {
 
 
 describe('Scoped palette keyboard navigation', () => {
+  it('offers static setting sections and pages by keyboard without firing a command or mutating a preference', async () => {
+    const onOpenSetting = vi.fn();
+    const h = renderPalette({ onOpenSetting, mode: 'quick' });
+    h.type('appearance');
+    expect(headings(h.container)).toEqual(['Settings', 'Files']);
+    await h.advance();
+    expect(headings(h.container)).toEqual(['Settings']);
+    expect(h.container.querySelectorAll('.palette-setting-row')).toHaveLength(5);
+    expect(activeRow(h.container)?.getAttribute('aria-label')).toBe('Appearance');
+    h.key('Enter');
+    expect(onOpenSetting).toHaveBeenLastCalledWith({ tab: 'appearance', label: 'Appearance', group: 'Appearance' });
+    h.type('settings font kerning');
+    h.key('Enter');
+    expect(onOpenSetting).toHaveBeenLastCalledWith({
+      tab: 'appearance', label: 'Text rendering', group: 'Appearance',
+    });
+    h.type('> font kerning');
+    expect(h.container.querySelector('.palette-setting-row')).toBeNull();
+    expect(h.onCommand).not.toHaveBeenCalled();
+    expect(h.onOpenSession).not.toHaveBeenCalled();
+    expect(h.onOpenFile).not.toHaveBeenCalled();
+  });
+
+  it('keeps unavailable entries out of keyboard traversal and rejects clicks', () => {
+    const onOpenSetting = vi.fn();
+    const h = renderPalette({ onOpenSetting, settingsBlocked: 'Busy' });
+    h.type('rustfmt');
+    const row = h.container.querySelector<HTMLElement>('.palette-setting-row')!;
+    expect(row.getAttribute('aria-disabled')).toBe('true');
+    expect(row.textContent).toContain('Busy');
+    expect(h.input().getAttribute('aria-activedescendant')).toBeNull();
+    h.key('Enter');
+    act(() => row.click());
+    expect(onOpenSetting).not.toHaveBeenCalled();
+  });
+
+  it('shows current files before typing and sends only the clean query while retaining the requested line', async () => {
+    const h = renderPalette({
+      mode: 'quick', sessions: [], recentFiles: [file('app.ts'), file('docs/app.ts')],
+      searchFiles: async () => [file('src/author.ts')],
+    });
+    expect(headings(h.container)).toEqual(['Recent files']);
+    expect(activeRow(h.container)?.dataset.path).toBe('app.ts');
+    expect(h.searchFiles).not.toHaveBeenCalled();
+    h.type('author#L24');
+    await h.advance();
+    expect(h.searchFiles).toHaveBeenCalledWith('author', PALETTE_FILE_LIMIT);
+    expect(activeRow(h.container)?.textContent).toContain('Line 24');
+    h.key('Enter');
+    expect(h.onOpenFile).toHaveBeenCalledWith('src/author.ts', 24);
+    h.type('author:42');
+    h.key('Enter');
+    expect(h.onOpenFile).toHaveBeenLastCalledWith('src/author.ts', 42);
+    expect(h.searchFiles).toHaveBeenCalledTimes(1);
+    h.type('>');
+    expect(h.container.querySelector('.palette-file-row')).toBeNull();
+  });
+
   const projects = [
     { path: '/work/a-b', name: 'Docs', isCurrent: true, sessionCount: 1, updatedAt: 1 },
     { path: '/work/a/b', name: 'Docs', isCurrent: false, sessionCount: 2, updatedAt: 2 },

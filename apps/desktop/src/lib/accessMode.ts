@@ -230,6 +230,38 @@ export function rootSessionIdFor(
 }
 
 /**
+ * Permission replies need stronger evidence than a UI label. Every link
+ * must be known, unambiguous and lead to a live or displayed chat. A
+ * missing parent, orphan, cycle or stale background row requires a prompt.
+ */
+export function permissionRootFor(
+  sessions: readonly Pick<SessionDto, 'id' | 'parent_id'>[],
+  sessionId: string,
+  displayedId: string | null,
+  running: readonly string[],
+): string | null {
+  const parents = new Map<string, string | null>();
+  const conflicts = new Set<string>();
+  for (const { id, parent_id } of sessions) {
+    if (parents.has(id) && parents.get(id) !== parent_id) conflicts.add(id);
+    parents.set(id, parent_id);
+  }
+  let live = false;
+  const seen = new Set<string>();
+  let id = sessionId;
+  while (id && !seen.has(id)) {
+    if (id === NEW_CHAT_ACCESS_KEY || UNSAFE_KEYS.has(id) || conflicts.has(id)) return null;
+    seen.add(id);
+    if (running.includes(id)) live = true;
+    const parent = parents.get(id);
+    if (parent === undefined) return null;
+    if (parent === null) return live || id === displayedId ? id : null;
+    id = parent;
+  }
+  return null;
+}
+
+/**
  * Whether an access mode auto-approves one `ask` permission request.
  *
  *  * `acceptAll` – every action.

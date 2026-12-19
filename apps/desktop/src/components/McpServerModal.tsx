@@ -14,9 +14,11 @@ import type { FormEvent, RefObject } from 'react';
 import { AlertTriangle, KeyRound, Plus, Server, Trash2, X } from 'lucide-react';
 import type { McpServerInput, McpServerSetting } from '../contract';
 import {
+  MCP_PROTOCOL_OPTIONS,
   mcpAddRow,
   mcpFormFromServer,
   mcpFormHasErrors,
+  mcpProtocolOption,
   mcpRemoveRow,
   mcpServerInputFromForm,
   mcpUpdateRow,
@@ -301,6 +303,30 @@ export function McpServerModal({
                 );
               })}
             </div>
+          </div>
+
+          <div className="settings-field mcp-field">
+            <label htmlFor="mcp-protocol">Protocol</label>
+            <select
+              id="mcp-protocol"
+              className="settings-select"
+              value={form.protocol ?? ''}
+              disabled={saving || disabled}
+              aria-describedby="mcp-protocol-hint"
+              onChange={(event) => {
+                const protocol = MCP_PROTOCOL_OPTIONS.find((option) => option.id === event.target.value);
+                if (protocol) patchForm({ protocol: protocol.id });
+                else if (server && !server.protocol && !event.target.value) patchForm({ protocol: undefined });
+              }}
+            >
+              {server && !server.protocol && <option value="">Compatibility</option>}
+              {MCP_PROTOCOL_OPTIONS.map(({ id, label }) => (
+                <option key={id} value={id}>{label}</option>
+              ))}
+            </select>
+            <span id="mcp-protocol-hint" className="muted mcp-hint" role="status">
+              {mcpProtocolOption(form.protocol).hint}
+            </span>
           </div>
 
           {isStdio ? (

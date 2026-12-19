@@ -13,13 +13,15 @@ use super::prompts::{self, McpPromptInfo, McpPromptResult};
 use super::protocol::{self, McpToolDescriptor, ToolCallOutcome};
 use super::resources::{self, McpResourceInfo, McpResourceRead, McpResourceTemplateInfo};
 use super::transport::RpcTransport;
-use super::{McpError, MCP_PROTOCOL_VERSION};
+use super::{modern, McpError, MCP_PROTOCOL_VERSION, MODERN_PROTOCOL_VERSION};
 
 const MAX_TOOL_PAGES: usize = 64;
 
 /// Prompt/resource capabilities advertised by the server in its `initialize` result.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ServerCapabilities {
+    pub(crate) tools: bool,
+    pub(crate) events: bool,
     pub(crate) prompts: bool,
     pub(crate) resources: bool,
 }
@@ -36,38 +38,81 @@ pub(crate) struct InitializeOutcome {
 pub(crate) struct McpClient {
     server: String,
     transport: Arc<dyn RpcTransport>,
+    modern: bool,
 }
 
 impl McpClient {
-    pub(crate) fn new(server: String, transport: Arc<dyn RpcTransport>) -> Self {
-        Self { server, transport }
+    pub(crate) fn new(server: String, transport: Arc<dyn RpcTransport>, modern: bool) -> Self {
+        Self {
+            server,
+            transport,
+            modern,
+        }
     }
 
-    /// Run `initialize` and `notifications/initialized`.
+    async fn request(
+        &self,
+        method: &str,
+        params: Value,
+        schema: Option<&Value>,
+    ) -> Result<Value, McpError> {
+        let params = if self.modern {
+            modern::params(params)
+        } else {
+            params
+        };
+        let result = self.transport.request(method, Some(params), schema).await?;
+        if self.modern
+            && result
+                .get("resultType")
+                .is_some_and(|kind| kind != "complete")
+        {
+            return Err(McpError::Protocol(format!(
+                "MCP {method} requires an unsupported additional interaction"
+            )));
+        }
+        Ok(result)
+    }
+
+    /// Discover a self-contained server or initialize a legacy session.
     ///
     /// Captures the optional `instructions` string (trimmed, 8 KiB cap) and whether the
     /// server advertises the `prompts` / `resources` capabilities. Servers that omit
     /// `capabilities` are treated as tools-only.
     pub(crate) async fn initialize(&self) -> Result<InitializeOutcome, McpError> {
-        let result = self
-            .transport
-            .request("initialize", Some(protocol::initialize_params()))
-            .await?;
+        let result = if self.modern {
+            let discovery = self.request("server/discover", json!({}), None).await?;
+            modern::check_discovery(&discovery)?;
+            discovery
+        } else {
+            self.request("initialize", protocol::initialize_params(), None)
+                .await?
+        };
         let Some(object) = result.as_object() else {
             return Err(McpError::Protocol(format!(
                 "MCP server `{}` returned a non-object initialize result",
                 self.server
             )));
         };
-        let negotiated = object
-            .get("protocolVersion")
-            .and_then(Value::as_str)
-            .unwrap_or(MCP_PROTOCOL_VERSION)
-            .to_owned();
+        let negotiated = if self.modern {
+            MODERN_PROTOCOL_VERSION
+        } else {
+            object
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or(MCP_PROTOCOL_VERSION)
+        }
+        .to_owned();
         let instructions =
             prompts::bound_instructions(object.get("instructions").and_then(Value::as_str));
         let capabilities = match object.get("capabilities").and_then(Value::as_object) {
             Some(capabilities) => ServerCapabilities {
+                tools: !self.modern || capabilities.get("tools").is_some_and(Value::is_object),
+                events: self.modern
+                    && capabilities
+                        .get("extensions")
+                        .and_then(|v| v.get(modern::EVENTS))
+                        .is_some_and(Value::is_object),
                 prompts: capabilities
                     .get("prompts")
                     .is_some_and(|value| !value.is_null()),
@@ -75,16 +120,66 @@ impl McpClient {
                     .get("resources")
                     .is_some_and(|value| !value.is_null()),
             },
-            None => ServerCapabilities::default(),
+            None => ServerCapabilities {
+                tools: true,
+                ..ServerCapabilities::default()
+            },
         };
-        self.transport
-            .notify("notifications/initialized", None)
-            .await?;
+        if !self.modern {
+            self.transport
+                .notify("notifications/initialized", None)
+                .await?;
+        }
         Ok(InitializeOutcome {
             protocol_version: negotiated,
             instructions,
             capabilities,
         })
+    }
+
+    pub(super) async fn list_events(&self) -> Result<Value, McpError> {
+        use super::limits::{bound_optional, valid_identifier, MAX_METADATA_CHARS, MAX_NAME_CHARS};
+        const MAX_TYPES: usize = 128;
+        const MAX_BYTES: usize = 64 * 1024;
+        let types = self
+            .paginate("events/list", "events", 8, MAX_TYPES + 1)
+            .await?;
+        let mut events = Vec::new();
+        let mut bytes = 0;
+        let mut truncated = types.len() > MAX_TYPES;
+        for item in types.into_iter().take(MAX_TYPES) {
+            if !item["delivery"]
+                .as_array()
+                .is_some_and(|modes| modes.iter().any(|v| v == "push"))
+                || !item["inputSchema"].is_object()
+                || !item["payloadSchema"].is_object()
+            {
+                continue;
+            }
+            let Some(event) = item["name"]
+                .as_str()
+                .and_then(|s| valid_identifier(s, MAX_NAME_CHARS))
+            else {
+                continue;
+            };
+            let mut entry = json!({
+                "server": self.server, "event": event,
+                "args": item["inputSchema"], "data": item["payloadSchema"]
+            });
+            if let Some(description) =
+                bound_optional(item["description"].as_str(), MAX_METADATA_CHARS)
+            {
+                entry["description"] = Value::String(description);
+            }
+            let size = entry.to_string().len() + 1;
+            if bytes + size > MAX_BYTES {
+                truncated = true;
+                continue;
+            }
+            bytes += size;
+            events.push(entry);
+        }
+        Ok(json!({"events":events,"truncated":truncated}))
     }
 
     /// Fetch every tool from `tools/list`, following `nextCursor` pagination.
@@ -97,9 +192,15 @@ impl McpClient {
                 Some(cursor) => json!({ "cursor": cursor }),
                 None => json!({}),
             };
-            let result = self.transport.request("tools/list", Some(params)).await?;
+            let result = self.request("tools/list", params, None).await?;
             let page = protocol::parse_tools_page(&result)?;
-            tools.extend(page.tools);
+            tools.extend(page.tools.into_iter().filter(|tool| {
+                if !self.modern || modern::valid_schema(&tool.input_schema) {
+                    return true;
+                }
+                tracing::warn!(server = %self.server, tool = %tool.name, "invalid MCP routing schema, skipping tool");
+                false
+            }));
             match page.next_cursor {
                 Some(next) => {
                     if seen_cursors.iter().any(|seen| seen == &next) {
@@ -140,7 +241,7 @@ impl McpClient {
                 Some(cursor) => json!({ "cursor": cursor }),
                 None => json!({}),
             };
-            let result = self.transport.request(method, Some(params)).await?;
+            let result = self.request(method, params, None).await?;
             let Some(object) = result.as_object() else {
                 return Err(McpError::Protocol(format!(
                     "{method} result was not a JSON object"
@@ -218,10 +319,10 @@ impl McpClient {
         arguments: &BTreeMap<String, String>,
     ) -> Result<McpPromptResult, McpError> {
         let result = self
-            .transport
             .request(
                 "prompts/get",
-                Some(json!({ "name": name, "arguments": arguments })),
+                json!({ "name": name, "arguments": arguments }),
+                None,
             )
             .await?;
         prompts::parse_prompt_result(&self.server, name, &result)
@@ -258,8 +359,7 @@ impl McpClient {
     /// Call `resources/read` and parse the returned content parts.
     pub(crate) async fn read_resource(&self, uri: &str) -> Result<McpResourceRead, McpError> {
         let result = self
-            .transport
-            .request("resources/read", Some(json!({ "uri": uri })))
+            .request("resources/read", json!({ "uri": uri }), None)
             .await?;
         resources::parse_read_result(&self.server, uri, &result)
     }
@@ -269,16 +369,19 @@ impl McpClient {
     /// The server acknowledges with an empty result; subsequent `notifications/resources/updated`
     /// messages arrive on the transport notification path.
     pub(crate) async fn subscribe_resource(&self, uri: &str) -> Result<(), McpError> {
-        self.transport
-            .request("resources/subscribe", Some(json!({ "uri": uri })))
+        if self.modern {
+            return Err(McpError::Protocol(
+                "Resource subscriptions require a legacy MCP session".into(),
+            ));
+        }
+        self.request("resources/subscribe", json!({ "uri": uri }), None)
             .await?;
         Ok(())
     }
 
     /// Stop change notifications for one resource URI (`resources/unsubscribe`, T87).
     pub(crate) async fn unsubscribe_resource(&self, uri: &str) -> Result<(), McpError> {
-        self.transport
-            .request("resources/unsubscribe", Some(json!({ "uri": uri })))
+        self.request("resources/unsubscribe", json!({ "uri": uri }), None)
             .await?;
         Ok(())
     }
@@ -288,12 +391,13 @@ impl McpClient {
         &self,
         tool: &str,
         arguments: Value,
+        schema: &Value,
     ) -> Result<ToolCallOutcome, McpError> {
         let result = self
-            .transport
             .request(
                 "tools/call",
-                Some(json!({ "name": tool, "arguments": arguments })),
+                json!({ "name": tool, "arguments": arguments }),
+                Some(schema),
             )
             .await?;
         protocol::parse_tool_call_result(&result)

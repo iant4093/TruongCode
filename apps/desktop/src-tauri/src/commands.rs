@@ -61,7 +61,17 @@ pub async fn send_prompt(
     prompt: String,
     attachments: Option<Vec<AttachmentInput>>,
     overrides: Option<CommandOverridesDto>,
+    fast: Option<crate::dto::FastTarget>,
 ) -> Result<SendPromptResult, String> {
+    if let Some(fast) = fast {
+        if overrides.is_some() {
+            return Err("Fast mode cannot be applied to a custom command.".into());
+        }
+        return state
+            .inner()
+            .send_fast_prompt(&prompt, attachments.unwrap_or_default(), fast)
+            .await;
+    }
     if overrides.is_some() {
         let attachments = attachments.unwrap_or_default();
         return state
@@ -148,6 +158,21 @@ pub async fn stop_session_turn(
     session_id: String,
 ) -> Result<bool, String> {
     state.inner().cancel_session_turn(&session_id).await
+}
+
+/// Background already running, approved shells in the displayed turn.
+#[tauri::command]
+pub async fn background_session_shells(
+    state: State<'_, Arc<AppRuntime>>,
+    session_id: String,
+    workspace: String,
+    message_id: uuid::Uuid,
+    call_ids: Vec<String>,
+) -> Result<usize, String> {
+    state
+        .inner()
+        .background_session_shells(&session_id, &workspace, message_id, &call_ids)
+        .await
 }
 
 /// T55: steer the running turn. The prompt is injected at the next step

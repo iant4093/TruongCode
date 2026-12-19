@@ -296,6 +296,8 @@ export interface WorkspaceWatchSchedulerOptions {
 }
 
 export interface WorkspaceWatchScheduler {
+  /** Drop a pending match when the active file changes. Keep tree/search timers. */
+  cancelViewer(): void;
   /** Queue a FileViewer match (80 ms trailing; kinds merge in the window). */
   viewer(kind: WorkspaceWatchMatch, workspace: string): void;
   /** Queue a tree/Quick Open/palette refresh (150 ms trailing, coalesced). */
@@ -342,7 +344,15 @@ export function createWorkspaceWatchScheduler(
     if (kind !== null) options.onViewerMatch(kind, workspace);
   }
 
+  function cancelViewer(): void {
+    if (viewerTimer !== null) timers.clearTimeout(viewerTimer);
+    viewerTimer = null;
+    viewerKind = null;
+    viewerWorkspace = '';
+  }
+
   return {
+    cancelViewer,
     viewer(kind, workspace) {
       viewerKind = mergeWorkspaceWatchKinds(viewerKind, kind);
       if (viewerTimer !== null) return;
@@ -358,12 +368,7 @@ export function createWorkspaceWatchScheduler(
       surfaceTimers.set(surface, { id, workspace });
     },
     cancel() {
-      if (viewerTimer !== null) {
-        timers.clearTimeout(viewerTimer);
-        viewerTimer = null;
-      }
-      viewerKind = null;
-      viewerWorkspace = '';
+      cancelViewer();
       for (const entry of surfaceTimers.values()) timers.clearTimeout(entry.id);
       surfaceTimers.clear();
     },

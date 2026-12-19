@@ -31,10 +31,11 @@ use opencode_core::permission::{PermissionAction, PermissionDecision, Permission
 use opencode_core::todo::TodoStatus;
 
 use crate::tui::completions::{BuiltinCommand, FileMatch, MAX_COMPLETION_ITEMS};
+use crate::tui::display::Setting;
 use crate::tui::input::KEY_BINDINGS;
 use crate::tui::markdown::{
-    self, char_display_width, render_diff, render_markdown, render_text_block, truncate_display,
-    WrapMode,
+    self, char_display_width, render_diff_with, render_markdown_with, render_text_block,
+    truncate_display, WrapMode,
 };
 use crate::tui::sessions::{
     format_session_age, session_display_title, session_subtree_ids, SessionAction,
@@ -58,14 +59,31 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
 /// Resolve a jump only after the frame is laid out. The next wheel event and
 /// PageUp/PageDown can use ordinary scroll offsets regardless of wrapping.
 pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
-    if let Some((height, offset)) = draw_frame(frame, state) {
-        state.viewport_rows = height;
+    if let Overlay::Fast(review) = &mut state.overlay {
+        // A key cannot authorize a charge until an unobscured price review
+        // fits in the interactive terminal, including after a resize.
+        review.visible = fast_review_fits(frame.area())
+            && state.pending_permission.is_none()
+            && state.pending_question.is_none()
+            && state.pending_secret.is_none();
+    }
+    if let Some(viewport) = draw_frame(frame, state) {
+        state.viewport_rows = viewport.height;
+        state.viewport_entry = viewport.entry;
+        state.viewport_line = viewport.line;
         state.pending_jump = None;
-        state.scroll_back = offset;
+        state.scroll_back = viewport.offset;
     }
 }
 
-fn draw_frame(frame: &mut Frame, state: &AppState) -> Option<(usize, usize)> {
+struct Viewport {
+    height: usize,
+    offset: usize,
+    entry: Option<usize>,
+    line: usize,
+}
+
+fn draw_frame(frame: &mut Frame, state: &AppState) -> Option<Viewport> {
     let theme = Theme::default();
     let area = frame.area();
     if area.width == 0 || area.height == 0 {
@@ -104,7 +122,7 @@ fn draw_frame(frame: &mut Frame, state: &AppState) -> Option<(usize, usize)> {
     render_footer(frame, footer_area, state, &theme);
     render_completion_popups(frame, area, composer_area, state, &theme);
     render_modal_overlays(frame, area, state, &theme);
-    offset.map(|offset| (usize::from(transcript_height), offset))
+    offset
 }
 
 // ---------------------------------------------------------------------------
@@ -160,8 +178,13 @@ fn render_status(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme)
         ));
         left.push(Span::styled("  ", surface));
     }
+    let effective = state.displayed_model();
     left.push(Span::styled(
-        state.model_id.clone(),
+        if effective == state.model_id {
+            state.model_id.clone()
+        } else {
+            format!("{effective} · base {}", state.model_id)
+        },
         Style::new()
             .fg(theme.accent_soft)
             .bg(theme.surface)
@@ -307,15 +330,30 @@ fn render_transcript(
     area: Rect,
     state: &AppState,
     theme: &Theme,
-) -> Option<usize> {
+) -> Option<Viewport> {
+    use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState};
     if area.width == 0 || area.height == 0 {
         return None;
     }
-    let width = usize::from(area.width);
+    let scrollbar = state.view.scrollbar && area.width >= 6 && area.height > 1;
+    let content = Rect {
+        width: area.width - u16::from(scrollbar),
+        ..area
+    };
+    let width = usize::from(content.width);
     let height = usize::from(area.height);
-    let mut jump = None;
-    let (lines, card_ranges) = transcript_layout(state, width, theme, &mut jump);
+    let mut starts = Vec::with_capacity(state.transcript.len());
+    let (lines, card_ranges) = transcript_layout(state, width, theme, &mut starts);
     let total = lines.len();
+    let jump = state
+        .pending_jump
+        .and_then(|index| starts.get(index).copied())
+        .or_else(|| {
+            let index = state.viewport_entry?;
+            let first = *starts.get(index)?;
+            let end = starts.get(index + 1).copied().unwrap_or(total);
+            Some(first + state.viewport_line.min(end.saturating_sub(first + 1)))
+        });
     let mut top = if state.follow_latest {
         total.saturating_sub(height)
     } else if let Some(line) = jump {
@@ -336,11 +374,30 @@ fn render_transcript(
     let visible: Vec<Line<'static>> = lines.into_iter().skip(top).take(height).collect();
     frame.render_widget(
         Paragraph::new(Text::from(visible)).style(theme.base()),
-        area,
+        content,
     );
+    if scrollbar && total > height {
+        let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(None)
+            .end_symbol(None)
+            .thumb_symbol("┃")
+            .thumb_style(Style::new().fg(theme.accent))
+            .track_symbol(Some("│"))
+            .track_style(theme.border_style());
+        let mut scroll = ScrollbarState::new(total - height + 1)
+            .position(top)
+            .viewport_content_length(height);
+        frame.render_stateful_widget(bar, area, &mut scroll);
+    }
     // Clamp the stored offset at the first visible line so reversing
     // direction immediately scrolls even after holding PageUp.
-    Some(total.saturating_sub(height.saturating_add(top)))
+    let entry = starts.partition_point(|&start| start <= top).checked_sub(1);
+    Some(Viewport {
+        height,
+        offset: total.saturating_sub(height.saturating_add(top)),
+        entry,
+        line: entry.map_or(0, |index| top - starts[index]),
+    })
 }
 
 /// Build the complete, already-wrapped transcript lines and the line range of
@@ -351,14 +408,14 @@ pub fn transcript_lines(
     width: usize,
     theme: &Theme,
 ) -> (Vec<Line<'static>>, Vec<(usize, usize)>) {
-    transcript_layout(state, width, theme, &mut None)
+    transcript_layout(state, width, theme, &mut Vec::new())
 }
 
 fn transcript_layout(
     state: &AppState,
     width: usize,
     theme: &Theme,
-    jump: &mut Option<usize>,
+    starts: &mut Vec<usize>,
 ) -> (Vec<Line<'static>>, Vec<(usize, usize)>) {
     let width = width.max(1);
     if state.transcript.is_empty() {
@@ -378,15 +435,37 @@ fn transcript_layout(
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut card_ranges: Vec<(usize, usize)> = Vec::new();
     let total_entries = state.transcript.len();
-    for (index, entry) in state.transcript.iter().enumerate() {
+    let body_lines = |text: &str, width| {
+        if state.view.markdown_source {
+            render_text_block(text, width, theme.base(), &[])
+        } else {
+            render_markdown_with(text, width, theme, state.view.diff_wrap)
+        }
+    };
+    let mut index = 0;
+    while index < total_entries {
+        let entry_index = index;
+        let entry = &state.transcript[index];
         let is_last = index + 1 == total_entries;
         let compact = state.mini_replay.is_some();
         if !out.is_empty() && !compact {
             out.push(Line::default());
         }
-        if state.pending_jump == Some(index) {
-            *jump = Some(out.len());
+        if let Some(group) = state.activity_group(index, card_ranges.len()) {
+            let line = out.len();
+            let title = if group.low { "Activity" } else { "Explored" };
+            let summary = format!("  ▸ {title} · {}", group.summary);
+            out.push(Line::styled(
+                truncate_display(&summary, width),
+                theme.muted_style(),
+            ));
+            starts.resize(group.end, line);
+            card_ranges.resize(card_ranges.len() + group.cards, (line, line + 1));
+            index = group.end;
+            continue;
         }
+        starts.push(out.len());
+        index += 1;
         match entry {
             TranscriptEntry::User { text } if compact => {
                 out.extend(render_text_block(
@@ -397,7 +476,7 @@ fn transcript_layout(
                 ));
             }
             TranscriptEntry::Assistant { message_id, text } if compact => {
-                let mut body = render_markdown(text, width.saturating_sub(2).max(1), theme);
+                let mut body = body_lines(text, width.saturating_sub(2).max(1));
                 if state.busy && is_last && state.stream_assistant == Some(*message_id) {
                     append_cursor(&mut body, theme.accent);
                 }
@@ -444,14 +523,17 @@ fn transcript_layout(
                         Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
                     ),
                 ]));
-                let mut body = render_markdown(text, width, theme);
+                let mut body = body_lines(text, width);
                 if streaming {
                     append_cursor(&mut body, theme.accent);
                 }
                 out.extend(body);
             }
-            TranscriptEntry::Reasoning { .. } if state.hide_thinking => {
+            TranscriptEntry::Reasoning { .. } if state.view.hide_thinking => {
                 out.push(Line::styled("┄ thinking hidden · F6", theme.muted_style()));
+            }
+            TranscriptEntry::Reasoning { .. } if !state.view.thought_visible() => {
+                out.push(Line::styled("┄ thinking…", theme.muted_style()));
             }
             TranscriptEntry::Reasoning { message_id, text } => {
                 let streaming =
@@ -487,6 +569,13 @@ fn transcript_layout(
                 render_notice(&mut out, *kind, text, width, theme);
             }
             TranscriptEntry::Compaction { summary } => {
+                if state.summary_folded(entry_index) {
+                    out.push(Line::styled(
+                        "⟳ context compacted · summary folded · Ctrl+X C",
+                        theme.muted_style(),
+                    ));
+                    continue;
+                }
                 out.push(Line::from(vec![
                     Span::styled(
                         "⟳ ",
@@ -501,12 +590,12 @@ fn transcript_layout(
                             .add_modifier(Modifier::BOLD),
                     ),
                 ]));
-                let mut body = render_markdown(summary, width, theme);
-                if body.len() > MAX_COMPACTION_LINES {
+                let mut body = body_lines(summary, width);
+                if state.summary_preview(entry_index) && body.len() > MAX_COMPACTION_LINES {
                     let hidden = body.len() - MAX_COMPACTION_LINES;
                     body.truncate(MAX_COMPACTION_LINES);
                     body.push(Line::from(Span::styled(
-                        format!("  … {hidden} more summary lines"),
+                        format!("  … {hidden} more summary lines · Ctrl+X C to expand"),
                         theme.muted_style(),
                     )));
                 }
@@ -591,7 +680,7 @@ fn render_tool_card(
             Style::new().fg(theme.error).add_modifier(Modifier::BOLD),
         ),
     };
-    let caret = if state.hide_tool_details {
+    let caret = if state.view.hide_tool_details {
         "·"
     } else if card.expanded {
         "▾"
@@ -611,7 +700,7 @@ fn render_tool_card(
             Style::new().fg(theme.text).add_modifier(Modifier::BOLD),
         ),
     ];
-    let arguments = if state.hide_tool_details {
+    let arguments = if state.view.hide_tool_details {
         String::new()
     } else {
         card.arguments_summary()
@@ -646,7 +735,7 @@ fn render_tool_card(
             theme.muted
         }),
     ));
-    if state.hide_tool_details {
+    if state.view.hide_tool_details {
         spans.push(Span::styled(" · details hidden · F7", theme.muted_style()));
     }
     let mut header = Line::from(spans);
@@ -661,7 +750,7 @@ fn render_tool_card(
         header.style = Style::new().bg(theme.selection_bg);
     }
     out.push(header);
-    if !card.expanded || state.hide_tool_details {
+    if !card.expanded || state.view.hide_tool_details {
         return;
     }
 
@@ -672,7 +761,7 @@ fn render_tool_card(
                 .fg(theme.accent_soft)
                 .add_modifier(Modifier::BOLD),
         )));
-        out.extend(render_diff(diff, width, theme));
+        out.extend(render_diff_with(diff, width, theme, state.view.diff_wrap));
     }
     if card.status == ToolStatus::Running {
         if card.progress.is_empty() {
@@ -779,6 +868,7 @@ fn welcome_lines(state: &AppState, theme: &Theme) -> Vec<Line<'static>> {
         ("/plan", "switch to read-only PLAN mode"),
         ("/model", "choose a model"),
         ("/sessions", "filter, rename or delete saved sessions"),
+        ("/view", "adjust transcript display · F3"),
         ("@file", "fuzzy-insert a workspace file"),
         ("?", "show the full keymap"),
     ] {
@@ -916,6 +1006,8 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Them
         } else {
             " prompt · running… ".to_owned()
         }
+    } else if state.has_fast_prefix() {
+        " Fast · estimated 2× token cost · Enter to review ".to_owned()
     } else if state.has_files() {
         format!(" {} staged · /detach N ", state.pending_files.iter().len())
     } else if state.overlay.is_completion() {
@@ -1211,6 +1303,21 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
             add_key_hint(&mut spans, "Enter", "apply", theme);
             add_key_hint(&mut spans, "Esc", "close", theme);
         }
+        Overlay::Fast(_) => {
+            add_key_hint(&mut spans, "Esc", "keep draft", theme);
+        }
+        Overlay::Workspaces(menu) => {
+            add_key_hint(&mut spans, "Enter", "open", theme);
+            add_key_hint(&mut spans, "↑↓", "choose", theme);
+            let list = if matches!(menu.list, super::workspace::WorkspaceList::Worktrees) {
+                "projects"
+            } else {
+                "worktrees"
+            };
+            add_key_hint(&mut spans, "Tab", list, theme);
+            add_key_hint(&mut spans, "F5", "refresh", theme);
+            add_key_hint(&mut spans, "Esc", "close", theme);
+        }
         Overlay::Navigation { .. } | Overlay::Skills { .. } => {
             let action = if matches!(state.overlay, Overlay::Skills { .. }) {
                 "insert"
@@ -1221,6 +1328,12 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
             add_key_hint(&mut spans, "↑↓", "choose", theme);
             add_key_hint(&mut spans, "type", "filter", theme);
             add_key_hint(&mut spans, "Esc", "close", theme);
+        }
+        Overlay::Transcript { .. } => {
+            add_key_hint(&mut spans, "↑↓", "choose", theme);
+            add_key_hint(&mut spans, "←→", "change", theme);
+            add_key_hint(&mut spans, "R", "reset", theme);
+            add_key_hint(&mut spans, "Esc", "done", theme);
         }
         Overlay::Help => {
             add_key_hint(&mut spans, "PgUp / PgDn", "scroll", theme);
@@ -1234,12 +1347,17 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
                 add_key_hint(&mut spans, "Esc / Ctrl+C", "cancel command", theme);
                 add_key_hint(&mut spans, "PgUp / PgDn", "scroll", theme);
             } else if state.worker_parent.is_some() {
+                add_key_hint(&mut spans, "Ctrl+X ↑", "parent", theme);
+                add_key_hint(&mut spans, "Ctrl+X ← →", "siblings", theme);
                 add_key_hint(&mut spans, "Ctrl+L", "sessions", theme);
                 add_key_hint(&mut spans, "Ctrl+N", "new chat", theme);
                 add_key_hint(&mut spans, "PgUp / PgDn", "scroll", theme);
                 add_key_hint(&mut spans, "Esc ×2", "quit", theme);
             } else if state.busy {
                 add_key_hint(&mut spans, "Esc / Ctrl+C", "cancel turn", theme);
+                if state.foreground_shells().next().is_some() {
+                    add_key_hint(&mut spans, "Ctrl+B", "background", theme);
+                }
                 if !state.cancelling && !state.has_files() {
                     add_key_hint(&mut spans, "Ctrl+S", "steer", theme);
                     if state
@@ -1252,6 +1370,9 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
                 add_key_hint(&mut spans, "PgUp / PgDn", "scroll", theme);
                 add_key_hint(&mut spans, "Ctrl+L", "sessions", theme);
                 add_key_hint(&mut spans, "Ctrl+N", "new session", theme);
+            } else if state.has_fast_prefix() {
+                add_key_hint(&mut spans, "Enter", "review Fast · est. 2×", theme);
+                add_key_hint(&mut spans, "Esc", "standard prompt", theme);
             } else if state.quit_armed {
                 add_key_hint(&mut spans, "Esc / Ctrl+C", "again to quit", theme);
                 add_key_hint(&mut spans, "Tab", "mode", theme);
@@ -1277,6 +1398,7 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
                     add_key_hint(&mut spans, "↑ ↓", "history", theme);
                 }
                 add_key_hint(&mut spans, "Shift+Enter", "newline", theme);
+                add_key_hint(&mut spans, "F3", "view", theme);
             }
         }
     }
@@ -1391,8 +1513,16 @@ fn render_slash_popup(
         composer_area,
     } = chrome;
     let visible_rows = matches.len().clamp(1, BuiltinCommand::ALL.len() + 1);
-    let width = area.width.saturating_sub(4).min(82);
-    let desired_height = u16::try_from(visible_rows + 2).unwrap_or(u16::MAX);
+    // On short, wide terminals use two columns so custom commands are
+    // discoverable alongside the full palette. Down still follows list order.
+    let available = composer_area.y.saturating_sub(area.y).saturating_sub(2);
+    let columns = if area.width >= 124 && visible_rows > usize::from(available) {
+        2
+    } else {
+        1
+    };
+    let width = area.width.saturating_sub(4).min(82 * columns as u16);
+    let desired_height = u16::try_from(visible_rows.div_ceil(columns) + 2).unwrap_or(u16::MAX);
     let Some(rect) = popup_rect(area, composer_area, width, desired_height) else {
         return;
     };
@@ -1408,17 +1538,48 @@ fn render_slash_popup(
     if inner.width == 0 || inner.height == 0 {
         return;
     }
-    let inner_width = usize::from(inner.width);
+    let total_width = usize::from(inner.width);
     let inner_height = usize::from(inner.height);
-    let mut lines: Vec<Line<'static>> = Vec::new();
     if matches.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "No matching commands",
-            Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
-        )));
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "No matching commands",
+                Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
+            ))),
+            inner,
+        );
+        return;
+    }
+    let window = visible_window(selected, matches.len(), inner_height * columns);
+    // Prefer the column containing per-command agent/model/subtask hints.
+    // Users need to see which runner will execute a command before selecting it.
+    let has_overrides = |column: usize| {
+        matches
+            .iter()
+            .skip(window + column * inner_height)
+            .take(inner_height)
+            .filter_map(|&index| state.commands.get(index))
+            .any(|command| command.agent.is_some() || command.model.is_some() || command.subtask)
+    };
+    let left_width = if columns == 1 {
+        total_width
     } else {
-        let window = visible_window(selected, matches.len(), inner_height);
-        for (position, &command_index) in matches.iter().enumerate().skip(window).take(inner_height)
+        let wider = total_width.saturating_sub(54).min(82);
+        match (has_overrides(0), has_overrides(1)) {
+            (true, false) => wider,
+            (false, true) => total_width - wider,
+            _ => total_width / 2,
+        }
+    };
+    for column in 0..columns {
+        let inner_width = if column == 0 {
+            left_width
+        } else {
+            total_width - left_width
+        };
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        let offset = window + column * inner_height;
+        for (position, &command_index) in matches.iter().enumerate().skip(offset).take(inner_height)
         {
             let Some(command) = state.commands.get(command_index) else {
                 continue;
@@ -1439,8 +1600,14 @@ fn render_slash_popup(
                 command.hint.as_deref(),
             ));
         }
+        let column = Rect::new(
+            inner.x + (column * left_width) as u16,
+            inner.y,
+            inner_width as u16,
+            inner.height,
+        );
+        frame.render_widget(Paragraph::new(Text::from(lines)), column);
     }
-    frame.render_widget(Paragraph::new(Text::from(lines)), inner);
 }
 
 fn render_file_popup(
@@ -1634,6 +1801,8 @@ fn render_modal_overlays(frame: &mut Frame, area: Rect, state: &AppState, theme:
     match &state.overlay {
         Overlay::Model { selected } => render_model_picker(frame, area, state, *selected, theme),
         Overlay::Sessions { .. } => render_session_picker(frame, area, state, theme),
+        Overlay::Workspaces(menu) => render_workspaces(frame, area, menu, theme),
+        Overlay::Fast(review) => render_fast_review(frame, area, review, theme),
         Overlay::Agent { selected } => render_agent_picker(frame, area, state, *selected, theme),
         Overlay::Skills { .. } | Overlay::Navigation { .. } => {
             render_navigation(frame, area, state, theme)
@@ -1681,6 +1850,7 @@ fn render_modal_overlays(frame: &mut Frame, area: Rect, state: &AppState, theme:
             frame.render_widget(block, rect);
             frame.render_widget(Paragraph::new("y Exit · n / Esc Stay\nQueued prompts, stashes and staged files will be discarded.\nRunning background shells will stop.").wrap(ratatui::widgets::Wrap { trim: true }),inner);
         }
+        Overlay::Transcript { selected } => render_view(frame, area, state, *selected, theme),
         Overlay::Help => render_help(frame, area, state, theme),
         _ => {}
     }
@@ -2457,6 +2627,199 @@ fn render_stash(
             lines.push(Line::styled(row, style));
         }
     }
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn render_view(frame: &mut Frame, area: Rect, state: &AppState, selected: usize, theme: &Theme) {
+    let rect = centered_rect(
+        area,
+        area.width.saturating_sub(2).min(66),
+        area.height
+            .saturating_sub(2)
+            .min(Setting::ALL.len() as u16 + 5),
+    );
+    let block = modal_block("Transcript display · F3".to_owned(), theme.accent, theme);
+    let inner = block.inner(rect);
+    frame.render_widget(Clear, rect);
+    frame.render_widget(block, rect);
+    let width = usize::from(inner.width);
+    let height = usize::from(inner.height);
+    let with_hint = height >= 6;
+    let rows = if with_hint { height - 3 } else { height };
+    let start = visible_window(selected, Setting::ALL.len(), rows);
+    let mut lines = Vec::new();
+    for (index, option) in Setting::ALL.into_iter().enumerate().skip(start).take(rows) {
+        let active = index == selected;
+        let label = option.label();
+        let value = state.view.value(option);
+        let left = truncate_display(label, width.saturating_sub(value.len() + 4));
+        let gap = width.saturating_sub(Span::raw(&left).width() + value.len() + 3);
+        let marker = if active { "› " } else { "  " };
+        let style = if active {
+            Style::new().fg(theme.text).bg(theme.selection_bg)
+        } else {
+            theme.base()
+        };
+        lines.push(Line::from(vec![
+            Span::styled(marker, style.fg(theme.accent)),
+            Span::styled(left, style),
+            Span::styled(" ".repeat(gap), style),
+            Span::styled(
+                format!("{value} "),
+                style.fg(if active {
+                    theme.accent
+                } else {
+                    theme.secondary
+                }),
+            ),
+        ]));
+    }
+    if with_hint {
+        if let Some(option) = Setting::ALL.get(selected) {
+            lines.push(Line::default());
+            lines.extend(render_text_block(
+                option.hint(state.view),
+                width,
+                theme.muted_style(),
+                &[Span::raw("  ")],
+            ));
+        }
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn fast_review_fits(area: Rect) -> bool {
+    area.width >= 56 && area.height >= 12
+}
+
+fn render_fast_review(
+    frame: &mut Frame,
+    area: Rect,
+    review: &super::state::FastReview,
+    theme: &Theme,
+) {
+    let rect = centered_rect(area, area.width.min(76), area.height.min(10));
+    let block = modal_block("Fast mode · one turn".into(), theme.warning, theme);
+    let inner = block.inner(rect);
+    frame.render_widget(Clear, rect);
+    frame.render_widget(block, rect);
+    if !fast_review_fits(area) {
+        frame.render_widget(
+            Paragraph::new("Enlarge the terminal to review pricing. Esc keeps the draft.")
+                .wrap(ratatui::widgets::Wrap { trim: true }),
+            inner,
+        );
+        return;
+    }
+    let scope = &review.scope;
+    let preview = markdown::sanitize(&review.draft)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let preview = if preview.is_empty() {
+        "Attachments only"
+    } else {
+        &preview
+    };
+    let width = usize::from(inner.width);
+    let lines = vec![
+        Line::styled(
+            " Estimated 2× token cost for this turn",
+            Style::new().fg(theme.warning).add_modifier(Modifier::BOLD),
+        ),
+        Line::styled(
+            format!(" {} / {}", scope.model.provider, scope.model.id),
+            Style::new().fg(theme.text),
+        ),
+        Line::styled(
+            format!(
+                " {} · {} · {} files",
+                scope.agent,
+                scope.mode,
+                review.files.len()
+            ),
+            theme.muted_style(),
+        ),
+        Line::raw(""),
+        Line::styled(
+            truncate_display(&format!(" › {preview}"), width),
+            Style::new().fg(theme.accent_soft),
+        ),
+        Line::styled(
+            " Later prompts and workers use standard speed.",
+            theme.muted_style(),
+        ),
+        Line::raw(""),
+        Line::from(vec![
+            Span::styled(" Ctrl+Y ", theme.keycap()),
+            Span::raw(" Send Fast    "),
+            Span::styled(" Esc ", theme.keycap()),
+            Span::raw(" Keep draft"),
+        ]),
+    ];
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn render_workspaces(
+    frame: &mut Frame,
+    area: Rect,
+    menu: &super::workspace::WorkspaceMenu,
+    theme: &Theme,
+) {
+    let size = menu.matches.len().clamp(1, 7) as u16;
+    let rect = centered_rect(
+        area,
+        area.width.saturating_sub(2).min(100),
+        (size * 2 + 4).min(area.height.saturating_sub(2)),
+    );
+    let title = format!("{} · {}", menu.title(), menu.matches.len());
+    let block = modal_block(title, theme.accent, theme);
+    let inner = block.inner(rect);
+    frame.render_widget(Clear, rect);
+    frame.render_widget(block, rect);
+    let width = usize::from(inner.width);
+    let height = usize::from(inner.height);
+    let query = if menu.query.is_empty() {
+        "Type to filter".to_owned()
+    } else {
+        format!("{}▌", markdown::sanitize(&menu.query))
+    };
+    let mut lines = vec![Line::styled(
+        format!("› {query}"),
+        Style::new().fg(theme.accent),
+    )];
+    let count = height.saturating_sub(2).saturating_div(2).max(1);
+    let start = visible_window(menu.selected, menu.matches.len(), count);
+    if menu.matches.is_empty() {
+        lines.push(Line::styled("No matching folders", theme.muted_style()));
+    }
+    for (pos, &index) in menu.matches.iter().enumerate().skip(start).take(count) {
+        let Some(row) = menu.rows.get(index) else {
+            continue;
+        };
+        let (marker, style) = if pos == menu.selected {
+            ("›", Style::new().fg(theme.text).bg(theme.selection_bg))
+        } else {
+            (" ", Style::new().fg(theme.text))
+        };
+        let current = if row.current { " [current]" } else { "" };
+        let title = format!("{marker} {}{current}  ·  {}", row.label, row.resume);
+        lines.push(Line::styled(truncate_display(&title, width), style));
+        let path = format!("   {}", row.target.path.display());
+        lines.push(Line::styled(
+            truncate_display(&path, width),
+            theme.muted_style(),
+        ));
+    }
+    let hint = if matches!(menu.list, super::workspace::WorkspaceList::Projects) {
+        "Use /open <folder> to open another project"
+    } else {
+        "Drafts and attachments stay with each project"
+    };
+    lines.push(Line::styled(
+        truncate_display(hint, width),
+        theme.muted_style(),
+    ));
     frame.render_widget(Paragraph::new(lines), inner);
 }
 

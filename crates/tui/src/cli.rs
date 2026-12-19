@@ -109,6 +109,7 @@ use crate::runtime::{
 };
 use crate::tui::{self, TuiError, TuiOptions};
 
+pub mod artifact;
 pub(crate) mod attachments;
 pub mod auth;
 mod context;
@@ -183,6 +184,9 @@ pub enum Command {
     Sessions(SessionsArgs),
     /// List, archive, restore, export, import or delete local conversations.
     Session(session::SessionArgs),
+    /// List and read versioned artifacts saved in a local chat.
+    #[command(subcommand)]
+    Artifact(artifact::ArtifactCommand),
     /// Summarize locally recorded usage and costs (current workspace, UTC year by default).
     Stats(stats::StatsArgs),
     /// Undo the latest still-undoable workspace snapshot of a session.
@@ -321,6 +325,10 @@ pub struct RunArgs {
     /// Show the parent model's streamed reasoning on stderr in human-readable mode.
     #[arg(long)]
     pub thinking: bool,
+    /// Request Fast processing for this one turn on supported native models.
+    /// Premium token rates apply (estimated 2x). Does not carry over to workers.
+    #[arg(long)]
+    pub fast: bool,
     /// Emit exactly one `AgentEvent` JSON object per line on stdout (same as --format json).
     #[arg(long)]
     pub json: bool,
@@ -755,6 +763,7 @@ async fn dispatch(command: Command) -> Result<i32, CliError> {
         Command::Run(args) => run_command(args).await,
         Command::Sessions(args) => sessions_command(args, false).await,
         Command::Session(args) => session::command(args).await,
+        Command::Artifact(args) => artifact::command(args),
         Command::Stats(args) => stats::command(args),
         Command::Undo(args) => undo_command(args).await,
         Command::Redo(args) => redo_command(args).await,
@@ -867,6 +876,11 @@ async fn run_command(mut args: RunArgs) -> Result<i32, CliError> {
         args.prompt = text.into_iter().collect();
     }
     let attachments = attachments::load(&args.files)?;
+    if args.fast && attachments.is_empty() && args.prompt.iter().all(|s| s.trim().is_empty()) {
+        return Err(CliError::Message(
+            "Fast mode requires a prompt or attachment.".into(),
+        ));
+    }
     let workspace_root = worktree::resolve(runtime::current_workspace_root()?, &args).await?;
     let workspace_key = normalize_path(&workspace_root);
     let paths = runtime::config_paths(&workspace_root)?;
@@ -1162,6 +1176,24 @@ async fn run_with_runtime(
         eprintln!("warning: {note}");
     }
 
+    if args.fast {
+        // Resolve exactly the same agent as select_session before changing
+        // the session sidecar, creating a fork or falling back to a model.
+        let candidate = match (args.agent.as_deref(), existing.as_ref()) {
+            (Some(requested), _) => resolve_requested_agent(runtime, requested)?,
+            (None, Some(source)) => runtime.repository.get_session_agent(source.id)?,
+            _ => None,
+        };
+        let effective = runtime.exact_primary_model(candidate.as_deref().unwrap_or("build"))
+            .ok_or_else(|| CliError::Message("Fast mode requires the original agent and its model. Select --agent build or restore the missing configuration.".into()))?;
+        if model_note.is_some() || (args.model.is_some() && effective.id != runtime.model.id) {
+            return Err(CliError::Message("Fast mode requires the selected model. Resolve the model override or fallback first.".into()));
+        }
+        if !runtime.supports_fast_model(effective) {
+            return Err(CliError::Message("Fast mode is unavailable on this model and provider. Omit --fast to use the default tier.".into()));
+        }
+    }
+
     let (existing, agent) = select_session(
         runtime,
         existing,
@@ -1266,9 +1298,12 @@ async fn execute_run(
         session.id,
     );
     let turn = async {
-        let result = runner
-            .run_turn_with_attachments(&args.prompt.join(" "), attachments)
-            .await;
+        let prompt = args.prompt.join(" ");
+        let result = if args.fast {
+            runner.run_turn_with_fast_mode(&prompt, attachments).await
+        } else {
+            runner.run_turn_with_attachments(&prompt, attachments).await
+        };
         turn_done.notify_one();
         result
     };

@@ -1,7 +1,10 @@
 //! Stateless Responses input. Reuse the existing tool result grouping and
 //! media validation while preserving the native order of authenticated items.
 
-use super::{append_messages, CompletionRequest, Message, Scope, WireContent, WireContentPart};
+use super::{
+    append_messages, CompletionRequest, Message, PrivateHistory, Scope, WireContent,
+    WireContentPart,
+};
 use serde_json::{json, Value};
 
 pub(super) fn encode(request: &CompletionRequest, scope: &Scope) -> Value {
@@ -20,7 +23,7 @@ pub(super) fn encode(request: &CompletionRequest, scope: &Scope) -> Value {
 
 fn ordinary(input: &mut Vec<Value>, messages: &[Message]) {
     let mut wire = Vec::new();
-    append_messages(&mut wire, messages);
+    append_messages(&mut wire, messages, None);
     for message in wire {
         if let Some(call_id) = message.tool_call_id {
             let output = match message.content {
@@ -92,18 +95,22 @@ fn part(item: WireContentPart) -> Value {
 /// An error can echo all or part of an encrypted input. Keep only known,
 /// safe diagnostics. A changed request is eligible for runner recovery only
 /// on the server's exact JSON code, never on substrings of the message.
-pub(super) fn private_error(status: u16, text: &str, repair_allowed: bool) -> &'static str {
+pub(super) fn private_error(
+    private: PrivateHistory,
+    status: u16,
+    text: &str,
+    repair_allowed: bool,
+) -> &'static str {
     if matches!(status, 400 | 422) {
         if let Ok(body) = serde_json::from_str::<Value>(text) {
             match body["error"]["code"].as_str() {
-                Some("invalid_encrypted_content") if repair_allowed => {
+                Some("invalid_encrypted_content")
+                    if repair_allowed && private == PrivateHistory::Responses =>
+                {
                     return "invalid_encrypted_content"
                 }
                 Some("invalid_encrypted_content") => {
                     return "Provider rejected the saved reasoning. No retry permitted."
-                }
-                Some("context_length_exceeded") if repair_allowed => {
-                    return "context_length_exceeded"
                 }
                 _ => {}
             }
@@ -111,43 +118,9 @@ pub(super) fn private_error(status: u16, text: &str, repair_allowed: bool) -> &'
     }
     // Preserve pre-stream recovery signals without disclosing any
     // provider-supplied text, even if a relay has no structured error code.
-    if matches!(status, 400 | 413 | 422) && repair_allowed {
-        let lower = text.to_ascii_lowercase().replace('_', " ");
-        if [
-            "maximum context length",
-            "prompt is too long",
-            "input exceeds the context window",
-            "input is too long for the context window",
-            "context length exceeded",
-        ]
-        .iter()
-        .any(|s| lower.contains(s))
-        {
-            return "context_length_exceeded";
-        }
-        let images = [
-            "too many images",
-            "maximum number of images",
-            "image count exceeds",
-            "image limit exceeded",
-        ]
-        .iter()
-        .any(|s| lower.contains(s));
-        let docs = [
-            "too many documents",
-            "too many pdf",
-            "maximum number of documents",
-            "document count exceeds",
-            "pdf count exceeds",
-            "pdf limit exceeded",
-        ]
-        .iter()
-        .any(|s| lower.contains(s));
-        match (images, docs) {
-            (true, true) => return "Too many images and documents",
-            (true, false) => return "Too many images",
-            (false, true) => return "Too many documents",
-            _ => {}
+    if repair_allowed {
+        if let Some(limit) = opencode_core::agent::InputLimit::classify(status, text) {
+            return limit.diagnostic();
         }
     }
     if super::is_free_usage_limit(status, text) {
@@ -155,7 +128,51 @@ pub(super) fn private_error(status: u16, text: &str, repair_allowed: bool) -> &'
     }
     match status {
         401 | 403 => "Authentication failed. Check the provider profile and API key.",
+        429 if private == PrivateHistory::Google => "Google Chat rate limit reached.",
         429 => "Responses rate limit reached.",
+        _ if private == PrivateHistory::Google => {
+            "Google Chat request failed. Error details omitted to protect private history."
+        }
         _ => "Responses request failed. Error details omitted to protect private history.",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_rejections_keep_only_actionable_limit_signals() {
+        for private in [PrivateHistory::Responses, PrivateHistory::Google] {
+            for (status, code, message, expected) in [
+                (
+                    400,
+                    "model_context_window_exceeded",
+                    "shorten input",
+                    "context_length_exceeded",
+                ),
+                (422, "1261", "Prompt too long", "context_length_exceeded"),
+                (
+                    413,
+                    "context_length_exceeded",
+                    "Request body too large",
+                    "Request body too large",
+                ),
+                (400, "bad_input", "At most 5 PDFs", "Too many documents"),
+            ] {
+                let body =
+                    json!({"error":{"code":code,"message":format!("{message} secret-echo")}})
+                        .to_string();
+                assert_eq!(private_error(private, status, &body, true), expected);
+                let denied = private_error(private, status, &body, false);
+                assert_ne!(denied, expected);
+                assert!(!denied.contains("secret-echo"));
+            }
+            let echo = json!({"error":{"code":"bad_input"}, "input":"prompt too long secret-echo"})
+                .to_string();
+            let safe = private_error(private, 400, &echo, true);
+            assert!(!safe.contains("secret-echo"));
+            assert_ne!(safe, "context_length_exceeded");
+        }
     }
 }

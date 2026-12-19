@@ -50,9 +50,9 @@ fn payload(state: &AppState, target: CopyTarget) -> Result<String, &'static str>
             }
         }
         CopyTarget::Reply => {
-            for entry in entries.iter().rev() {
+            for (index, entry) in entries.iter().enumerate().rev() {
                 match entry {
-                    TranscriptEntry::Compaction { summary } => {
+                    TranscriptEntry::Compaction { summary } if !state.summary_folded(index) => {
                         append(&mut out, "", summary)?;
                         break;
                     }
@@ -175,6 +175,10 @@ mod tests {
             summary: "latest".into(),
         });
         assert_eq!(payload(&state, CopyTarget::Reply).unwrap(), "latest");
+        state.toggle_summary();
+        assert_eq!(payload(&state, CopyTarget::Reply).unwrap(), "latest");
+        state.toggle_summary();
+        assert_eq!(payload(&state, CopyTarget::Reply).unwrap(), "one\n\ntwo");
         state.transcript.push(TranscriptEntry::User {
             text: "界".repeat(MAX_BYTES),
         });

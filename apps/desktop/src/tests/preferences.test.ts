@@ -33,6 +33,7 @@ import {
   type UiPreferences,
 } from '../lib/preferences';
 import { DEFAULT_SOUND_CHOICES } from '../lib/sounds';
+import { resolveTextRendering, textRenderingOptions } from '../lib/textRendering';
 
 function memoryStorage(initial: Record<string, string> = {}): PreferenceStorage & { data: Map<string, string> } {
   const data = new Map(Object.entries(initial));
@@ -70,6 +71,7 @@ describe('UI preference defaults', () => {
       themePreset: 'default',
       zoom: 100,
       reduceMotion: 'system',
+      textRendering: 'default',
   uiFont: 'system',
   codeFont: 'system',
   terminalShell: 'default',
@@ -101,6 +103,31 @@ describe('UI preference defaults', () => {
 });
 
 describe('preference validation', () => {
+  it('cycles only through supported rendering choices and retains a saved preference across devices', () => {
+    const supportsAll = () => true;
+    const mac = textRenderingOptions(true, supportsAll);
+    const win = textRenderingOptions(false, supportsAll);
+    expect(resolveTextRendering('precision', mac).next?.id).toBe('system');
+    expect(resolveTextRendering('system', mac).next?.id).toBe('default');
+    expect(resolveTextRendering('precision', win).next?.id).toBe('default');
+    expect(resolveTextRendering('system', win).current.id).toBe('default');
+    const basic = textRenderingOptions(false, (_property, value) => value === 'geometricPrecision');
+    expect(resolveTextRendering('default', basic).next?.id).toBe('precision');
+    expect(resolveTextRendering('legibility', textRenderingOptions(false, () => false)).next).toBeNull();
+    for (const bad of [null, 3, {}, 'windfoil', 'url(unsafe)']) {
+      expect(parsePreferences({ textRendering: bad }).textRendering).toBe('default');
+    }
+    const prefs = parsePreferences({ textRendering: 'system', codeFont: 'menlo', colorScheme: 'light' });
+    const storage = memoryStorage();
+    savePreferences(prefs, storage);
+    expect(loadPreferences(storage)).toEqual(prefs);
+    const root = { style: { setProperty: vi.fn() }, dataset: {} as Record<string, string> };
+    applyPreferencesToDocument(prefs, root as unknown as HTMLElement);
+    expect(root.dataset.textRendering).toBe('default');
+    expect(root.dataset.colorScheme).toBe('light');
+    expect(loadPreferences(storage).textRendering).toBe('system');
+  });
+
   it('falls back per field for missing/corrupt values and ignores unknown keys', () => {
     expect(parsePreferences(null)).toEqual(DEFAULT_PREFERENCES);
     expect(parsePreferences('nope')).toEqual(DEFAULT_PREFERENCES);

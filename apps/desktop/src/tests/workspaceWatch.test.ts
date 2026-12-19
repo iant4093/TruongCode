@@ -355,6 +355,17 @@ describe('T105 frontend debounce scheduler', () => {
     expect(FILE_VIEWER_WATCH_DEBOUNCE_MS).toBeLessThanOrEqual(100);
   });
 
+  it('drops only the previous tab’s pending watch batch on switch', () => {
+    const { scheduler, viewerCalls, surfaceCalls } = setup();
+    scheduler.viewer('removed', WORKSPACE);
+    scheduler.surface('tree', WORKSPACE);
+    scheduler.cancelViewer();
+    scheduler.viewer('changed', WORKSPACE);
+    vi.advanceTimersByTime(WORKSPACE_SURFACE_WATCH_DEBOUNCE_MS);
+    expect(viewerCalls).toEqual([{ kind: 'changed', workspace: WORKSPACE }]);
+    expect(surfaceCalls).toEqual([{ surface: 'tree', workspace: WORKSPACE }]);
+  });
+
   it('coalesces tree/Quick Open/palette bursts to one refresh each per 150 ms', () => {
     const { scheduler, surfaceCalls } = setup();
     scheduler.surface('tree', WORKSPACE);

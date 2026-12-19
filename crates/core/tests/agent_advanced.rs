@@ -4622,10 +4622,59 @@ async fn context_overflow_retries_once_without_reexecuting_completed_tools() {
 }
 
 #[tokio::test]
+async fn context_overflow_accepts_provider_aliases_and_replays_the_current_prompt_once() {
+    for (status, message) in [
+        (400, "model_context_window_exceeded"),
+        (413, "context window exceeded"),
+        (422, "Prompt too long"),
+    ] {
+        let mut h = harness(Options::new(vec![
+            Script::ok(vec![text("first answer"), done()]),
+            Script::launch_error(ProviderError::Http {
+                status,
+                message: message.into(),
+                retry_after: None,
+            }),
+            Script::ok(vec![text("saved context"), done()]),
+            Script::ok(vec![text("resumed"), done()]),
+        ]));
+        h.run("earlier").await.unwrap();
+        let out = h.run("specific follow-up").await.unwrap();
+        assert_eq!(out.final_text.as_deref(), Some("resumed"));
+        assert_eq!(context_compacted(h.events()).len(), 1);
+        let requests = h.requests();
+        assert_eq!(requests.len(), 4);
+        assert!(requests[2].tools.is_empty());
+        assert_eq!(
+            text_of(requests[3].messages.last().unwrap()),
+            "specific follow-up"
+        );
+    }
+}
+
+#[tokio::test]
 async fn context_overflow_skips_unrelated_errors_absent_prefix_and_exhausted_budget() {
     for (prior, steps, error) in [
         (false, 4, overflow_error()),
         (true, 1, overflow_error()),
+        (
+            true,
+            4,
+            ProviderError::Http {
+                status: 413,
+                message: "context_length_exceeded: request bodies must be at most 64 MiB".into(),
+                retry_after: None,
+            },
+        ),
+        (
+            true,
+            4,
+            ProviderError::Http {
+                status: 400,
+                message: "prompt too long".into(),
+                retry_after: Some(std::time::Duration::from_secs(30)),
+            },
+        ),
         (
             true,
             4,

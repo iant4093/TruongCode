@@ -116,6 +116,10 @@ fn current_local_and_remote_entries_map_to_truongcode_config() {
         other => panic!("expected mapped oauth config, got {other:?}"),
     }
     let docs_notices = &row_of(&outcome, "docs").notices;
+    assert_eq!(
+        docs.protocol,
+        Some(opencode_integrations::mcp::McpProtocol::Auto)
+    );
     assert!(
         !docs_notices.iter().any(|n| n.contains("OAuth")),
         "oauth is supported now: {docs_notices:?}"

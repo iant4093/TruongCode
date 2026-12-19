@@ -11,6 +11,7 @@ import type {
   McpImportServerPreview,
   McpKeyValueInput,
   McpOAuthInput,
+  McpProtocol,
   McpServerInput,
   McpServerSetting,
   McpTransport,
@@ -403,6 +404,29 @@ export function mcpServerMeta(server: Pick<McpServerSetting, 'transport' | 'enab
 // MCP server management helpers (T13)
 // ---------------------------------------------------------------------------
 
+export const MCP_PROTOCOL_OPTIONS = [
+  {
+    id: 'auto', label: 'Auto',
+    hint: 'Try 2026-07-28 discovery first. Use legacy initialization if the server rejects discovery.',
+  },
+  {
+    id: '2026-07-28', label: '2026-07-28',
+    hint: 'Require 2026-07-28 discovery and sessionless requests.',
+  },
+  {
+    id: 'legacy', label: 'Legacy',
+    hint: 'Use only the legacy initialize handshake.',
+  },
+] as const satisfies readonly { id: McpProtocol; label: string; hint: string }[];
+
+export function mcpProtocolOption(protocol: McpProtocol | undefined) {
+  return MCP_PROTOCOL_OPTIONS.find((option) => option.id === protocol) ?? {
+    id: undefined,
+    label: 'Compatibility',
+    hint: 'Keep the original behavior. Try legacy initialization first, then discovery if the server rejects initialize.',
+  };
+}
+
 /** Limits mirrored from the Rust host validation (`settings.rs`). */
 export const MCP_NAME_MAX_CHARS = 64;
 export const MCP_ARGS_MAX = 64;
@@ -434,6 +458,7 @@ export interface McpFormRow {
 export interface McpServerFormState {
   name: string;
   transport: McpTransport;
+  protocol: McpProtocol | undefined;
   command: string;
   /** One argument per line. */
   argsText: string;
@@ -498,6 +523,7 @@ export function mcpFormFromServer(server?: McpServerSetting | null): McpServerFo
     return {
       name: '',
       transport: 'stdio',
+      protocol: 'auto',
       command: '',
       argsText: '',
       url: '',
@@ -517,6 +543,7 @@ export function mcpFormFromServer(server?: McpServerSetting | null): McpServerFo
   return {
     name: server.name,
     transport: server.transport,
+    protocol: server.protocol,
     command: server.command,
     argsText: server.args.join('\n'),
     url: server.url,
@@ -797,6 +824,7 @@ export function mcpServerInputFromForm(form: McpServerFormState): McpServerInput
     name: form.name.trim(),
     originalName: form.originalName,
     transport: form.transport,
+    ...(form.protocol === undefined ? {} : { protocol: form.protocol }),
     command: stdio ? form.command.trim() : '',
     args: stdio ? splitMcpArgs(form.argsText) : [],
     url: stdio ? '' : form.url.trim(),

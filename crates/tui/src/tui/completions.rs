@@ -200,11 +200,23 @@ pub enum BuiltinCommand {
     Skills,
     /// Edit the prompt with the user's external editor.
     Editor,
+    /// Inspect the first worker in this conversation.
+    Child,
+    /// Adjust transcript presentation locally.
+    View,
+    /// Open a recent project or preview a local folder.
+    Open,
+    /// Browse Git worktrees without creating or removing checkouts.
+    Worktrees,
+    /// Rebuild this workspace's runtime from disk.
+    Reload,
+    /// Review a single direct prompt for premium Fast processing.
+    Fast,
 }
 
 impl BuiltinCommand {
     /// Every built-in command in palette order.
-    pub const ALL: [BuiltinCommand; 24] = [
+    pub const ALL: [BuiltinCommand; 30] = [
         BuiltinCommand::Plan,
         BuiltinCommand::Build,
         BuiltinCommand::Compact,
@@ -229,9 +241,15 @@ impl BuiltinCommand {
         BuiltinCommand::Copy,
         BuiltinCommand::Skills,
         BuiltinCommand::Editor,
+        BuiltinCommand::Child,
+        BuiltinCommand::View,
+        BuiltinCommand::Open,
+        BuiltinCommand::Worktrees,
+        BuiltinCommand::Reload,
+        BuiltinCommand::Fast,
     ];
 
-    fn yields_to_custom(self) -> bool {
+    pub(super) fn yields_to_custom(self) -> bool {
         matches!(
             self,
             Self::Timeline
@@ -246,6 +264,12 @@ impl BuiltinCommand {
                 | Self::Copy
                 | Self::Skills
                 | Self::Editor
+                | Self::Child
+                | Self::View
+                | Self::Open
+                | Self::Worktrees
+                | Self::Reload
+                | Self::Fast
         )
     }
 
@@ -276,6 +300,12 @@ impl BuiltinCommand {
             BuiltinCommand::Copy => "copy",
             BuiltinCommand::Skills => "skills",
             BuiltinCommand::Editor => "editor",
+            BuiltinCommand::Child => "child",
+            BuiltinCommand::View => "view",
+            BuiltinCommand::Open => "open",
+            BuiltinCommand::Worktrees => "worktrees",
+            BuiltinCommand::Reload => "reload",
+            BuiltinCommand::Fast => "fast",
         }
     }
 
@@ -303,6 +333,12 @@ impl BuiltinCommand {
             BuiltinCommand::Status => "Show session status and token usage · /usage",
             BuiltinCommand::Exit => "Confirm exit · /quit or /q",
             BuiltinCommand::Editor => "Edit a draft in VISUAL or EDITOR · Ctrl+X E",
+            BuiltinCommand::Child => "First worker · /child next or prev for siblings",
+            BuiltinCommand::View => "Transcript detail, grouping, scrollbar and diffs · F3",
+            BuiltinCommand::Open => "Recent projects · /projects or /open <folder>",
+            BuiltinCommand::Worktrees => "Browse Git worktrees · Ctrl+X W",
+            BuiltinCommand::Reload => "Reload config, prompts, skills and tools · Ctrl+X R",
+            BuiltinCommand::Fast => "Review one Fast turn · est. 2× token cost · Ctrl+X F",
             BuiltinCommand::Skills => "Insert a skill mention · F5 or /skills filter",
             BuiltinCommand::Copy => "Copy last reply · /copy id or /copy chat for visible text",
             BuiltinCommand::Fork => "Copy this chat or use /fork N through turn N (starts at 1)",
@@ -1116,9 +1152,36 @@ mod tests {
         assert_eq!(
             names,
             vec![
-                "plan", "build", "compact", "undo", "redo", "clear", "model", "sessions", "agent",
-                "attach", "detach", "fork", "timeline", "find", "rename", "parent", "help", "cd",
-                "variants", "status", "exit", "copy", "skills", "editor"
+                "plan",
+                "build",
+                "compact",
+                "undo",
+                "redo",
+                "clear",
+                "model",
+                "sessions",
+                "agent",
+                "attach",
+                "detach",
+                "fork",
+                "timeline",
+                "find",
+                "rename",
+                "parent",
+                "help",
+                "cd",
+                "variants",
+                "status",
+                "exit",
+                "copy",
+                "skills",
+                "editor",
+                "child",
+                "view",
+                "open",
+                "worktrees",
+                "reload",
+                "fast"
             ]
         );
         assert!(palette.iter().all(SlashCommand::is_builtin));
@@ -1142,7 +1205,16 @@ mod tests {
         assert!(redo.contains(&4));
         let agent = filter_slash_commands(&palette, "agent");
         assert_eq!(agent, vec![8]);
-        assert_eq!(filter_slash_commands(&palette, "").len(), 24);
+        assert_eq!(filter_slash_commands(&palette, "").len(), 30);
+        assert_eq!(filter_slash_commands(&palette, "fast").first(), Some(&29));
+        assert_eq!(filter_slash_commands(&palette, "open").first(), Some(&26));
+        assert_eq!(
+            filter_slash_commands(&palette, "worktrees").first(),
+            Some(&27)
+        );
+        assert_eq!(filter_slash_commands(&palette, "reload").first(), Some(&28));
+        assert_eq!(filter_slash_commands(&palette, "view").first(), Some(&25));
+        assert_eq!(filter_slash_commands(&palette, "child").first(), Some(&24));
         assert!(
             filter_slash_commands(&builtin_commands(), "agent").is_empty(),
             "the shared menu has no /agent row"

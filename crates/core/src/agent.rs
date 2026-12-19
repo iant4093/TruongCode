@@ -145,6 +145,7 @@ mod continuation;
 mod delegation;
 mod dispatch;
 mod error;
+mod input_limit;
 mod media;
 mod mixed_wait;
 mod request;
@@ -165,7 +166,9 @@ pub use worker_snapshots::{snapshot_worker, WorkerSnapshots};
 pub use compaction::{
     CompactionResult, COMPACTION_SYSTEM_PROMPT, DEFAULT_COMPACTION_THRESHOLD, TODO_SECTION_HEADING,
 };
+pub use continuation::provider_interruption;
 pub use error::AgentError;
+pub use input_limit::InputLimit;
 pub use request::compute_cost_usd;
 pub use runner::{
     AgentRunner, AgentRunnerConfig, DocumentAttachment, ImageAttachment, TurnOutcome,

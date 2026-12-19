@@ -63,6 +63,12 @@ impl AppState {
             form.error = None;
             return;
         }
+        if let super::state::Overlay::Workspaces(menu) = &mut self.overlay {
+            if self.pending_permission.is_none() && text.len() <= MAX_PASTE_BYTES {
+                menu.edit(Some(text));
+            }
+            return;
+        }
         if self.pending_permission.is_none()
             && matches!(
                 self.overlay,

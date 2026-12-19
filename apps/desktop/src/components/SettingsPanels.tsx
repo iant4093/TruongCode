@@ -56,6 +56,7 @@ import {
   PERMISSION_EFFECT_META,
   mcpAuthLabel,
   mcpOAuthSignInAvailable,
+  mcpProtocolOption,
   mcpTransportLabel,
   permissionEffectLabel,
   permissionEffectMeta,
@@ -857,6 +858,9 @@ export function McpPanel({
                         <div className="mcp-row-title">
                           <span className="mcp-row-name">{server.name}</span>
                           <Badge>{mcpTransportLabel(server.transport)}</Badge>
+                          <span title={mcpProtocolOption(server.protocol).hint}>
+                            <Badge>Protocol · {mcpProtocolOption(server.protocol).label}</Badge>
+                          </span>
                           <Badge tone={server.enabled ? 'ok' : 'muted'}>
                             {server.enabled ? 'Enabled' : 'Disabled'}
                           </Badge>

@@ -1,0 +1,126 @@
+// @vitest-environment jsdom
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  adoptDraftFiles, changeFileTabs, FILE_TAB_LIMIT, FILE_TABS_KEY, filesForBoard,
+  loadFileTabs, putFileTabs, recentFileMatches, saveFileTabs, type FileTabs,
+} from '../lib/fileTabs';
+import { fileQueryTarget } from '../lib/files';
+import { handleFileTabKey } from '../components/FileTabsBar';
+import { session } from './fixtures';
+
+const root = session();
+const worker = session({ id: 'worker', parent_id: root.id });
+const child = session({ id: 'child', parent_id: worker.id });
+const board = { workspacePath: '/work/a', sessions: [root, worker, child], activeSessionId: root.id, activeSession: root };
+const empty = filesForBoard([], board);
+const open = (tabs: FileTabs, path: string) => changeFileTabs(tabs, { type: 'open', path });
+const close = (tabs: FileTabs, path: string) => changeFileTabs(tabs, { type: 'close', path });
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  localStorage.clear();
+});
+
+describe('Workspace file tabs', () => {
+  it('shares a root with nested workers and isolates workspaces, chats and new drafts', () => {
+    const tabs = open(empty, 'src/name.ts');
+    const all = putFileTabs([], tabs);
+    expect(filesForBoard(all, { ...board, activeSessionId: child.id, activeSession: child })).toBe(tabs);
+    expect(filesForBoard(all, { ...board, workspacePath: '/work/b' }).paths).toEqual([]);
+    expect(filesForBoard(all, { ...board, activeSessionId: 'other' }).paths).toEqual([]);
+    const draft = filesForBoard(all, { ...board, activeSession: null, activeSessionId: null });
+    expect(draft.paths).toEqual([]);
+    const draftFiles = putFileTabs(all, open(draft, 'notes.md'));
+    expect(adoptDraftFiles(draftFiles, '/work/b', 'created')).toBe(draftFiles);
+    const migrated = adoptDraftFiles(draftFiles, board.workspacePath, 'created');
+    expect(migrated.find((entry) => entry.root === 'created')?.paths).toEqual(['notes.md']);
+    expect(migrated.find((entry) => entry.root === null)).toBeUndefined();
+    expect(filesForBoard(migrated, board)).toBe(tabs);
+  });
+
+  it('deduplicates, wraps, reorders, closes neighbors and reopens in last-closed order', () => {
+    const tabs = ['a', 'b', 'c'].reduce(open, empty);
+    expect(open(tabs, 'a').paths).toEqual(['a', 'b', 'c']);
+    const first = changeFileTabs(tabs, { type: 'step', delta: 1 });
+    expect(first.active).toBe('a');
+    expect(changeFileTabs(first, { type: 'step', delta: -1 }).active).toBe('c');
+    const moved = changeFileTabs(first, { type: 'move', path: 'a', to: 1 });
+    expect(moved.paths).toEqual(['b', 'a', 'c']);
+    expect(changeFileTabs(moved, { type: 'move', path: 'a', to: 3 })).toBe(moved);
+    const next = close(moved, 'a');
+    expect(next.active).toBe('c');
+    expect(close(next, 'b').active).toBe('c');
+    const previous = close(next, 'c');
+    expect(previous.active).toBe('b');
+    const none = close(previous, 'b');
+    expect(none.active).toBeNull();
+    const reopened = changeFileTabs(none, { type: 'reopen' });
+    expect(reopened).toMatchObject({ active: 'b', paths: ['b'], closed: ['c', 'a'] });
+    expect(open(reopened, 'a').closed).toEqual(['c']);
+    expect(changeFileTabs(moved, { type: 'keep', path: 'a' })).toMatchObject({
+      active: 'a', paths: ['a'], closed: ['b', 'c'],
+    });
+  });
+
+  it('bounds tabs and active-first recents without evicting the current file', () => {
+    const full = Array.from({ length: FILE_TAB_LIMIT }, (_, i) => 'src/file-' + i).reduce(open, empty);
+    const next = open(open(full, 'src/file-0'), 'README.md');
+    expect(next.paths).toHaveLength(FILE_TAB_LIMIT);
+    expect(next.paths).toContain('src/file-0');
+    expect(next.closed).toEqual(['src/file-1']);
+    const recent = recentFileMatches(next);
+    expect(recent).toHaveLength(5);
+    expect(recent.slice(0, 2)).toEqual([
+      { path: 'README.md', dir: '', name: 'README.md' },
+      { path: 'src/file-0', dir: 'src', name: 'file-0' },
+    ]);
+  });
+
+  it('rejects corrupt, absolute and traversing stored paths, preserving valid metadata only', () => {
+    const bad = ['../out', '/absolute', 'a/../b', './a', 'C:/foo', 'x:\\secret', 'a\\b', '.', '', '\0'];
+    for (const path of bad) expect(open(empty, path)).toBe(empty);
+    localStorage.setItem(FILE_TABS_KEY, '{');
+    expect(loadFileTabs()).toEqual([]);
+    localStorage.setItem(FILE_TABS_KEY, JSON.stringify([
+      null, { workspace: '', root: 'x', paths: ['bad'] },
+      { ...empty, paths: [...bad, 'ok', 'ok'], closed: ['ok', 'next'], active: '../out', bytes: 'sensitive' },
+      { ...empty, paths: ['duplicate group'] },
+    ]));
+    const restored = loadFileTabs();
+    expect(restored).toEqual([{ ...empty, active: 'ok', paths: ['ok'], closed: ['next'] }]);
+    saveFileTabs(restored);
+    expect(localStorage.getItem(FILE_TABS_KEY)).not.toContain('sensitive');
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('full'); });
+    expect(() => saveFileTabs(restored)).not.toThrow();
+  });
+
+  it('parses actual line suffixes and leaves Windows drive letters and literal names alone', () => {
+    expect(fileQueryTarget(' src/foo.rs:24 ')).toEqual({ query: 'src/foo.rs', line: 24 });
+    expect(fileQueryTarget('docs/read me.md#L3')).toEqual({ query: 'docs/read me.md', line: 3 });
+    expect(fileQueryTarget('C:\\src\\app.ts:0')).toEqual({ query: 'C:\\src\\app.ts', line: 1 });
+    for (const query of ['C:\\src\\app.ts', 'README.md#Label', '#L5', ':5', 'name:4x', 'a:4294967296']) {
+      expect(fileQueryTarget(query)).toEqual({ query });
+    }
+  });
+
+  it('respects Mac and Windows modifiers, rebinds, IME and repeated close', () => {
+    const onAction = vi.fn();
+    const onNew = vi.fn();
+    const controls = { isMac: true, tabs: open(empty, 'a'), onAction, onNew, overrides: { closeTab: ['Mod+Y'] } };
+    const press = (key: string, init: KeyboardEventInit = {}) => handleFileTabKey(
+      new KeyboardEvent('keydown', { key, cancelable: true, ...init }), controls,
+    );
+    expect(press('w', { metaKey: true })).toBe(false);
+    expect(press('y', { ctrlKey: true })).toBe(false);
+    expect(press('y', { metaKey: true, isComposing: true })).toBe(false);
+    expect(press('y', { metaKey: true, repeat: true })).toBe(true);
+    expect(onAction).not.toHaveBeenCalled();
+    expect(press('y', { metaKey: true })).toBe(true);
+    expect(onAction).toHaveBeenCalledWith({ type: 'close', path: 'a' });
+    expect(press('}', { metaKey: true, shiftKey: true, code: 'BracketRight' })).toBe(true);
+    expect(onAction).toHaveBeenCalledWith({ type: 'step', delta: 1 });
+    controls.isMac = false;
+    expect(press('t', { ctrlKey: true })).toBe(true);
+    expect(onNew).toHaveBeenCalledOnce();
+  });
+});

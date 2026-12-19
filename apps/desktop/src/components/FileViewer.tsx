@@ -69,7 +69,7 @@
 // in FileViewer so Preview↔Source keeps it; a file switch/close resets it and
 // a T83/T105 refresh keeps sort/filter while the table stays valid (a sorted
 // column that disappeared clears the sort; malformed/empty snapshots reset).
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type {
   KeyboardEvent as ReactKeyboardEvent,
   MouseEvent as ReactMouseEvent,
@@ -153,6 +153,7 @@ import {
 } from '../lib/fileLiveRefresh';
 import type { WorkspaceWatchMatch } from '../lib/workspaceWatch';
 import {
+  fileQueryTarget,
   formatFileSize,
   viewerLanguageLabel,
 } from '../lib/files';
@@ -180,6 +181,8 @@ import {
 } from './ContextMenu';
 
 import { FileSource, type FileContextActions } from './FileSource';
+import { FileTabsBar, handleFileTabKey, type FileTabControls } from './FileTabsBar';
+import type { FilePosition } from '../lib/fileTabs';
 
 type MediaState =
   | { status: 'idle' }
@@ -192,6 +195,11 @@ function isSvgFile(file: WorkspaceFileContent): boolean {
 }
 
 export function FileViewer({
+  tabs,
+  suspended = false,
+  initialLine,
+  position,
+  onRemember,
   path,
   file,
   loading,
@@ -207,6 +215,11 @@ export function FileViewer({
   onOpenFile,
   fileContext,
 }: {
+  tabs?: FileTabControls;
+  suspended?: boolean;
+  initialLine?: number;
+  position?: FilePosition;
+  onRemember?: (position: FilePosition) => void;
   fileContext?: FileContextActions;
   /** Requested workspace-relative path (shown while loading / on error). */
   path: string;
@@ -236,9 +249,11 @@ export function FileViewer({
   /** Reveal the loaded file in Finder / File Explorer / the file manager. */
   onReveal: (path: string) => void;
   /** T59: open a workspace-relative link from a Markdown preview in the viewer. */
-  onOpenFile: (path: string) => void;
+  onOpenFile: (path: string, line?: number) => void;
 }) {
   const panelRef = useRef<HTMLDivElement>(null);
+  const controlsRef = useRef({ tabs, suspended });
+  controlsRef.current = { tabs, suspended };
   const closeRef = useRef<HTMLButtonElement>(null);
   const moreRef = useRef<HTMLButtonElement>(null);
   const [copied, setCopied] = useState(false);
@@ -254,7 +269,9 @@ export function FileViewer({
   // T59 preview state. `auto` follows the default for the current kind; a
   // click on Preview/Source pins an explicit choice for this open file.
   const previewKind: FilePreviewKind = previewKindForFile(file);
-  const [modeChoice, setModeChoice] = useState<FileViewModeChoice>('auto');
+  const initialMode = initialLine ? 'source' : position?.mode ?? 'auto';
+  const [modeChoice, setModeChoice] = useState<FileViewModeChoice>(initialMode);
+  const [line, setLine] = useState(initialLine);
   const mode = resolveFileViewMode(previewKind, modeChoice);
   const showModeToggle = previewToggleVisible(previewKind);
   const [mediaState, setMediaState] = useState<MediaState>({ status: 'idle' });
@@ -343,11 +360,11 @@ export function FileViewer({
   const justUpdatedTimerRef = useRef<number | null>(null);
   const refreshCurrentRef = useRef<(auto: boolean) => Promise<void>>(async () => undefined);
 
-  // A different file always starts from its default mode (Preview for
-  // previewable kinds). App keys the viewer by path as well; this keeps the
-  // reset correct if FileViewer is mounted for a new path in place.
+  // App remounts the active document at a new path or line. Preserve the
+  // previous mode for a tab return. No inactive file remains mounted.
   useEffect(() => {
-    setModeChoice('auto');
+    setModeChoice(initialMode);
+    setLine(initialLine);
     setFreshness('current');
     setJustUpdated(false);
     setRefreshing(false);
@@ -438,9 +455,26 @@ export function FileViewer({
     };
   }, [mediaPath, mediaRefreshKey, mediaAttempt]);
 
-  useEffect(() => {
-    closeRef.current?.focus();
-  }, [path]);
+  useLayoutEffect(() => {
+    if (suspended || panelRef.current?.querySelector('[data-jump]')) return;
+    const tab = panelRef.current?.querySelector<HTMLElement>('.file-tabs [aria-selected=true]');
+    (tab ?? closeRef.current)?.focus({ preventScroll: true });
+  }, [path, initialLine]);
+
+  const restored = useRef(false);
+  const ready = targetReady && file !== null;
+  useLayoutEffect(() => {
+    if (!ready || !onRemember) return;
+    const scroll = panelRef.current?.querySelector<HTMLElement>('.file-viewer-code-wrap, .file-preview-scroll');
+    if (!restored.current && !initialLine && position && scroll && position.mode === mode) {
+      scroll.scrollTop = position.top;
+      scroll.scrollLeft = position.left;
+    }
+    restored.current = true;
+    return () => {
+      if (scroll) onRemember({ mode, top: scroll.scrollTop, left: scroll.scrollLeft });
+    };
+  }, [ready, mode, path]);
 
   // T83 stat poll: only while the snapshot is loaded, the viewer is mounted,
   // the document is visible and the window has focus. Blur/visibility changes
@@ -616,9 +650,12 @@ export function FileViewer({
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      const current = controlsRef.current;
+      if (current.suspended || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
       // The T32 Open-in overflow uses the shared T27 context menu: while that
       // menu is open it owns Escape/Tab/arrows and restores focus itself.
       if (getContextMenuRequest() !== null) return;
+      if (current.tabs && !imageFullscreenRef.current && handleFileTabKey(event, current.tabs)) return;
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
@@ -735,11 +772,14 @@ export function FileViewer({
     if (!anchor || !event.currentTarget.contains(anchor)) return;
     event.preventDefault();
     event.stopPropagation();
-    const action = classifyPreviewLink(anchor.getAttribute('href') ?? '', displayPath);
+    const href = anchor.getAttribute('href') ?? '';
+    const action = classifyPreviewLink(href, displayPath);
     if (action.kind === 'external') {
       void openExternalUrl(action.url).catch(() => undefined);
     } else if (action.kind === 'file') {
-      onOpenFile(action.path);
+      const jump = href.includes('#L') ? fileQueryTarget(href).line : undefined;
+      if (jump) onOpenFile(action.path, jump);
+      else onOpenFile(action.path);
     }
   }
 
@@ -1357,14 +1397,15 @@ export function FileViewer({
   }
 
   return (
-    <div className="file-viewer-layer" role="presentation">
+    <div className="file-viewer-layer" role="presentation" inert={suspended}>
       <div
         ref={panelRef}
-        className="file-viewer-panel"
+        className={tabs ? 'file-viewer-panel has-tabs' : 'file-viewer-panel'}
         role="dialog"
         aria-modal="true"
         aria-labelledby="file-viewer-title"
       >
+        {tabs && <FileTabsBar {...tabs} />}
         <header className="file-viewer-head">
           <span className="file-viewer-icon" aria-hidden="true">
             <HeaderIcon size={17} strokeWidth={1.7} />
@@ -1413,7 +1454,7 @@ export function FileViewer({
                   type="button"
                   className="button button-quiet"
                   aria-pressed={mode === 'preview'}
-                  onClick={() => setModeChoice('preview')}
+                  onClick={() => { setLine(undefined); setModeChoice('preview'); }}
                   data-file-view-mode="preview"
                 >
                   Preview
@@ -1519,7 +1560,8 @@ export function FileViewer({
           </div>
         )}
 
-        <div className="file-viewer-body">
+        <div className="file-viewer-body" id={tabs ? 'file-tab-body' : undefined}
+          role={tabs ? 'tabpanel' : undefined} aria-label={tabs ? displayPath : undefined}>
           {loading ? (
             <div className="file-viewer-message" role="status">
               <Loader2 size={18} className="spin" aria-hidden="true" />
@@ -1571,7 +1613,7 @@ export function FileViewer({
                   loaded in this read-only preview.
                 </div>
               )}
-              <FileSource file={file} context={fileContext} />
+              <FileSource file={file} context={fileContext} suspended={suspended} initialLine={line} />
             </>
           ) : null}
         </div>
