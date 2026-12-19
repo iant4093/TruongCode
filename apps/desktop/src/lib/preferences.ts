@@ -184,6 +184,8 @@ export interface UiPreferences {
   sidebarVisible: boolean;
   /** Opt in to remembering the safe side panel in each workspace chat. */
   rememberChatPanels: boolean;
+  /** Keep the Windows workbench in the notification area after a close. */
+  closeToTray: boolean;
   /** T22 open session tabs (id + sessionId; duplicates share a sessionId), max 15. */
   openTabs: OpenTab[];
   /** T22 active tab id (must reference an open tab, else null). */
@@ -245,6 +247,7 @@ export const DEFAULT_PREFERENCES: UiPreferences = {
   interfaceLayout: 'side',
   sidebarVisible: true,
   rememberChatPanels: false,
+  closeToTray: false,
   openTabs: [],
   activeTabId: null,
   keymapOverrides: {},
@@ -492,6 +495,7 @@ export function parsePreferences(raw: unknown, isMac = detectMacForPreferences()
     interfaceLayout: layoutOk ? (raw.interfaceLayout as InterfaceLayout) : DEFAULT_PREFERENCES.interfaceLayout,
     sidebarVisible: boolOr(raw.sidebarVisible, DEFAULT_PREFERENCES.sidebarVisible),
     rememberChatPanels: boolOr(raw.rememberChatPanels, DEFAULT_PREFERENCES.rememberChatPanels),
+    closeToTray: raw.closeToTray === true,
     openTabs,
     activeTabId,
     keymapOverrides: sanitizeKeymapOverrides(raw.keymapOverrides, isMac),

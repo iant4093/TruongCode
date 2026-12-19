@@ -128,7 +128,8 @@ pub(super) fn project(messages: &mut [WireMessage]) -> Result<(), ProviderError>
 
 enum Model {
     Large,
-    Small,
+    SmallOrMedium,
+    Five,
     Magistral,
 }
 
@@ -149,7 +150,8 @@ impl Scope {
         }
         let model_kind = match model {
             "mistral-large-4" | "mistral-large-4-0" => Model::Large,
-            "mistral-small-2603" => Model::Small,
+            "mistral-small-2603" | "mistral-medium-3-5" => Model::SmallOrMedium,
+            "mistral-5-flash" | "mistral-5-nano" => Model::Five,
             "magistral-medium-latest" => Model::Magistral,
             _ => return None,
         };
@@ -171,6 +173,8 @@ impl Scope {
 
     // https://docs.mistral.ai/inference/conversations/reasoning
     // https://docs.mistral.ai/resources/deprecated/native-reasoning
+    // https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview
+    // https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview
     pub(super) fn options(
         &self,
         effort: Option<ReasoningEffort>,
@@ -181,9 +185,12 @@ impl Scope {
         };
         // Mistral includes usage in its stream without this OpenAI option.
         object.remove("stream_options");
-        use ReasoningEffort::{High, Low, Medium};
+        use ReasoningEffort::{High, Low, Max, Medium};
         match (&self.model, effort) {
-            (_, None) | (Model::Large, Some(Low | Medium | High)) | (Model::Small, Some(High)) => {}
+            (_, None)
+            | (Model::Large, Some(Low | Medium | High))
+            | (Model::Five, Some(Low | High | Max))
+            | (Model::SmallOrMedium, Some(High)) => {}
             (Model::Magistral, Some(High)) => {
                 object.remove("reasoning_effort");
                 object.insert("prompt_mode".into(), "reasoning".into());
@@ -405,7 +412,14 @@ mod tests {
     fn native_options_reject_unsupported_explicit_effort_and_preserve_default() {
         use ReasoningEffort::*;
         let mut req = request();
-        for model in [MODEL, "mistral-small-2603", "magistral-medium-latest"] {
+        for model in [
+            MODEL,
+            "mistral-small-2603",
+            "magistral-medium-latest",
+            "mistral-5-flash",
+            "mistral-5-nano",
+            "mistral-medium-3-5",
+        ] {
             req.model_id = model.into();
             for effort in [
                 None,
@@ -419,13 +433,16 @@ mod tests {
                 req.reasoning_effort = effort;
                 let result = direct().prepare(&req, false);
                 let supported = matches!(effort, None | Some(High))
-                    || (model == MODEL && matches!(effort, Some(Low | Medium)));
+                    || (model == MODEL && matches!(effort, Some(Low | Medium)))
+                    || (matches!(model, "mistral-5-flash" | "mistral-5-nano")
+                        && matches!(effort, Some(Low | Max)));
                 if !supported {
                     assert!(matches!(result, Err(ProviderError::Unsupported { .. })));
                     continue;
                 }
                 let (endpoint, _, body) = result.unwrap();
                 assert_eq!(endpoint, ENDPOINT);
+                assert_eq!(body["model"], model);
                 assert_eq!(body["stream"], true);
                 assert!(body.get("stream_options").is_none());
                 if effort.is_some() && model == "magistral-medium-latest" {
@@ -446,6 +463,9 @@ mod tests {
         req.reasoning_effort = Some(Max);
         for (provider, url, model) in [
             ("proxy", ENDPOINT, MODEL),
+            ("proxy", ENDPOINT, "mistral-5-flash"),
+            ("mistral", "https://relay.invalid/v1", "mistral-5-nano"),
+            ("mistral", ENDPOINT, "gateway/mistral-medium-3-5"),
             ("mistral", "https://other.invalid/v1", MODEL),
             ("mistral", "https://api.mistral.ai/v1/custom", MODEL),
             ("mistral", ENDPOINT, "gateway/mistral-large-4"),
@@ -461,8 +481,11 @@ mod tests {
         }
     }
 
-    const BUNDLED: [&str; 6] = [
+    const BUNDLED: [&str; 9] = [
         MODEL,
+        "mistral-5-flash",
+        "mistral-5-nano",
+        "mistral-medium-3-5",
         "mistral-small-2603",
         "mistral-medium-2604",
         "magistral-medium-latest",

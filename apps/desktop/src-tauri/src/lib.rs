@@ -53,6 +53,7 @@ pub mod session_import;
 pub mod session_search;
 pub mod settings;
 pub mod setup;
+mod system_tray;
 pub mod terminal;
 pub mod updater;
 pub mod workspace_files;
@@ -185,7 +186,10 @@ use tauri::Manager;
 /// (for example a malformed config at compile time); runtime/config/auth
 /// problems are surfaced to the frontend through `bootstrap` instead.
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let application = with_commands(tauri::Builder::default())
+    let builder = tauri::Builder::default();
+    #[cfg(windows)]
+    let builder = system_tray::attach(builder);
+    let application = with_commands(builder)
         .setup(|app| {
             let handle = app.handle().clone();
             let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(handle.clone()));
@@ -275,8 +279,8 @@ async fn shutdown_desktop<R: tauri::Runtime>(handle: &tauri::AppHandle<R>, runti
 /// the window here lets macOS use the native overlay titlebar (traffic lights
 /// over the sidebar drag spacer) and Windows use a frameless, transparent
 /// window with the custom 46×32 caption buttons rendered by
-/// `src/components/WindowControls.tsx`. There is no tray, so closing the window
-/// ends the app and [`AppRuntime::shutdown`] runs on `RunEvent::Exit`.
+/// `src/components/WindowControls.tsx`. Close exits by default. Windows users
+/// may opt into the system tray. Cleanup runs on actual app exit.
 fn create_main_window<R: tauri::Runtime>(
     app: &tauri::App<R>,
 ) -> Result<tauri::WebviewWindow<R>, tauri::Error> {
@@ -322,6 +326,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .invoke_handler(tauri::generate_handler![
+            system_tray::set_close_to_tray,
             bootstrap,
             send_prompt,
             send_prompt_to_session,

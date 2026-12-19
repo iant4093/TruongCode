@@ -1,4 +1,4 @@
-# opencode-rs model catalog — data-driven, no model metadata is hard-coded in Rust.
+# opencode-rs model catalog — base rates, limits and selectable capabilities.
 #
 # `kind` selects the wire adapter:
 #   * "anthropic"      → Anthropic Messages API (T1.A1)
@@ -15,6 +15,8 @@
 # fields are unknown. images = [] disables images. The PDF
 # gateway mode can use a separately billed document parser.
 # Prices are USD per million tokens and are reference defaults — edit freely.
+# On verified direct routes, the runner also accounts for applicable cache,
+# long-context and speed multipliers. Account-specific charges can differ.
 #
 # Curated from the models.dev catalog snapshot (December 2026), keeping only
 # tool-capable chat models. The provider order and each provider's model order
@@ -314,6 +316,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh", "max"]
 
 [[models]]
 id = "gpt-4.1"
+# Deprecated but still served until 2027-01-14.
 provider = "openai"
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "native" }
@@ -344,6 +347,19 @@ output_cost_per_mtok = 15
 reasoning_efforts = ["low", "medium", "high", "xhigh"]
 
 [[models]]
+id = "gemini-helium"
+provider = "google"
+edit_tools = "edit_write"
+input_media = { images = ["image/jpeg", "image/png", "image/webp"] }
+context_window = 1048576
+max_output = 65536
+supports_thinking = true
+supports_caching = false
+input_cost_per_mtok = 1.5
+output_cost_per_mtok = 7.5
+reasoning_efforts = ["minimal", "low", "medium", "high", "xhigh"]
+
+[[models]]
 id = "gemini-4-hydrogen"
 provider = "google"
 edit_tools = "edit_write"
@@ -371,6 +387,7 @@ reasoning_efforts = ["low", "medium", "high"]
 
 [[models]]
 id = "gemini-4-argon"
+# Existing projects can still use this ID. Google bills Carbon rates.
 provider = "google"
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/webp"] }
@@ -384,6 +401,7 @@ reasoning_efforts = ["low", "medium", "high"]
 
 [[models]]
 id = "gemini-3.8-flash"
+# Introductory rates through 2026-12-31, then $1.50 / $7.50.
 provider = "google"
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/webp"] }
@@ -396,7 +414,35 @@ output_cost_per_mtok = 3.75
 reasoning_efforts = ["low", "medium", "high"]
 
 [[models]]
+id = "gemini-3.6-flash"
+# Introductory rates through 2026-12-31, then $1.50 / $7.50.
+provider = "google"
+edit_tools = "edit_write"
+input_media = { images = ["image/jpeg", "image/png", "image/webp"] }
+context_window = 1048576
+max_output = 65536
+supports_thinking = true
+supports_caching = false
+input_cost_per_mtok = 0.75
+output_cost_per_mtok = 3.75
+reasoning_efforts = ["minimal", "low", "medium", "high"]
+
+[[models]]
+id = "gemini-3.5-flash-lite"
+provider = "google"
+edit_tools = "edit_write"
+input_media = { images = ["image/jpeg", "image/png", "image/webp"] }
+context_window = 1048576
+max_output = 65536
+supports_thinking = true
+supports_caching = false
+input_cost_per_mtok = 0.30
+output_cost_per_mtok = 2.50
+reasoning_efforts = ["minimal", "low", "medium", "high"]
+
+[[models]]
 id = "gemini-3.5-flash"
+# Legacy alias supported by Google on the 3.6 Flash endpoint.
 provider = "google"
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/webp"] }
@@ -739,8 +785,9 @@ context_window = 1048576
 max_output = 131072
 supports_thinking = true
 supports_caching = false
-input_cost_per_mtok = 0
-output_cost_per_mtok = 0
+# The introductory free period ended on 2026-12-14.
+input_cost_per_mtok = 0.07
+output_cost_per_mtok = 0.35
 reasoning_efforts = ["minimal", "low", "medium", "high", "xhigh", "max"]
 
 [[models]]
@@ -788,8 +835,9 @@ kind = "openai_compat"
 base_url = "https://api.deepseek.com/v1"
 api_key_env = "DEEPSEEK_API_KEY"
 
+# Off-peak reference prices. Peak hours cost twice as much.
 [[models]]
-id = "deepseek-v4-flash"
+id = "deepseek-flash"
 provider = "deepseek"
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "unsupported" }
@@ -815,7 +863,8 @@ output_cost_per_mtok = 1.98
 reasoning_efforts = ["low", "high", "max"]
 
 [[models]]
-id = "deepseek-flash"
+# Older sessions can still call this alias at the Flash rate.
+id = "deepseek-v4-flash"
 provider = "deepseek"
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "unsupported" }
@@ -956,6 +1005,7 @@ input_cost_per_mtok = 0.17
 output_cost_per_mtok = 0.36
 reasoning_efforts = ["low", "medium", "high"]
 
+# Both Llama IDs remain available on committed-spend Groq contracts.
 [[models]]
 id = "llama-3.3-70b-versatile"
 provider = "groq"
@@ -1000,6 +1050,46 @@ output_cost_per_mtok = 2.1
 reasoning_efforts = ["low", "medium", "high"]
 
 [[models]]
+id = "mistral-5-flash"
+provider = "mistral"
+edit_tools = "edit_write"
+input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "parsed" }
+context_window = 1048576
+max_output = 262144
+supports_thinking = true
+supports_caching = false
+input_cost_per_mtok = 0.21
+output_cost_per_mtok = 0.60
+reasoning_efforts = ["low", "high", "max"]
+
+[[models]]
+id = "mistral-5-nano"
+provider = "mistral"
+edit_tools = "edit_write"
+input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "parsed" }
+context_window = 1048576
+max_output = 262144
+supports_thinking = true
+supports_caching = false
+input_cost_per_mtok = 0.105
+output_cost_per_mtok = 0.30
+reasoning_efforts = ["low", "high", "max"]
+
+[[models]]
+id = "mistral-medium-3-5"
+# Official Medium 3.5 ID. Service continues through 2027-04-30.
+provider = "mistral"
+edit_tools = "edit_write"
+input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "parsed" }
+context_window = 262144
+max_output = 262144
+supports_thinking = true
+supports_caching = false
+input_cost_per_mtok = 1.5
+output_cost_per_mtok = 7.5
+reasoning_efforts = ["high"]
+
+[[models]]
 id = "mistral-medium-2604"
 provider = "mistral"
 edit_tools = "edit_write"
@@ -1029,6 +1119,9 @@ reasoning_efforts = ["high"]
 id = "magistral-medium-latest"
 provider = "mistral"
 edit_tools = "edit_write"
+# Mistral retired this exact alias on 2026-07-31. The API can bill a
+# replacement or reject it. Require an explicit choice for new calls.
+retired_replacement = "mistral-medium-3-5"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "parsed" }
 context_window = 262144
 max_output = 262144
@@ -1336,8 +1429,8 @@ context_window = 1048576
 max_output = 524288
 supports_thinking = true
 supports_caching = false
-input_cost_per_mtok = 0
-output_cost_per_mtok = 0
+input_cost_per_mtok = 0.07
+output_cost_per_mtok = 0.35
 reasoning_efforts = ["minimal", "low", "medium", "high", "xhigh", "max"]
 
 [[models]]

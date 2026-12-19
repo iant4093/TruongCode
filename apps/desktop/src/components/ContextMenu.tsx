@@ -721,7 +721,9 @@ function openLinkContextMenu(
   });
 }
 
-function openGenericContextMenu(point: ContextMenuPoint, target: Element): void {
+export function openGenericContextMenu(
+  point: ContextMenuPoint, target: Element, selectionAction?: ContextMenuItem,
+): number {
   const selectionText = window.getSelection()?.toString() ?? '';
   const specs = genericMenuSections({ selectionText });
   const sections = toContextSections(specs, GENERIC_ICONS, {
@@ -739,17 +741,17 @@ function openGenericContextMenu(point: ContextMenuPoint, target: Element): void 
     },
   });
   const anchor = target instanceof HTMLElement ? target : null;
-  showContextMenu({
+  return showContextMenu({
     x: point.x,
     y: point.y,
     label: 'Page actions',
     menuId: 'page-context-menu',
     testId: 'context-menu-page',
-    width: 190,
-    estimatedHeight: 88,
+    width: selectionAction ? 250 : 190,
+    estimatedHeight: selectionAction ? 132 : 88,
     anchor,
     fallbackFocus: composerFallback(),
-    sections,
+    sections: selectionAction ? [{ id: 'selection', items: [selectionAction] }, ...sections] : sections,
   });
 }
 

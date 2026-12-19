@@ -289,6 +289,7 @@ async fn incomplete_refused_ambiguous_and_untrusted_google_frames_never_create_r
 fn only_native_google_models_map_efforts_to_supported_levels() {
     for (model, minimal, max) in [
         ("gemini-4-neon", "low", "xhigh"),
+        ("gemini-helium", "minimal", "xhigh"),
         ("gemini-4-hydrogen", "low", "xhigh"),
         ("gemini-4-argon", "low", "high"),
         ("gemini-4-carbon", "low", "high"),

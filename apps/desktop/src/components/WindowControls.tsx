@@ -1,14 +1,12 @@
 // Template window chrome: native macOS traffic lights (overlay titlebar) and
 // custom Windows 11 caption buttons for the frameless window. Close calls
-// `w.close()` — TruongCode has no tray, so closing the window quits the app.
+// `w.close()` — the native host honors the Windows tray preference.
 import { useEffect, useState } from 'react';
 import type { FC } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { isTauri } from '../lib/tauri';
 
-export const isWindowsPlatform = (): boolean =>
-  typeof navigator !== 'undefined' &&
-  (/^Win/i.test(navigator.platform) || /Windows NT/i.test(navigator.userAgent));
+export { isWindowsPlatform } from '../lib/tray';
 
 type AppWindow = ReturnType<typeof getCurrentWindow>;
 const run = (fn: (w: AppWindow) => Promise<unknown>) => () => {

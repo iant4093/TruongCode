@@ -123,7 +123,7 @@ fn route_media_constraints_are_specific_to_verified_inputs() {
         .iter()
         .filter_map(|model| model.input_media.as_ref())
         .collect();
-    assert_eq!(entries.len(), 81);
+    assert_eq!(entries.len(), 87);
     assert_eq!(
         entries
             .iter()

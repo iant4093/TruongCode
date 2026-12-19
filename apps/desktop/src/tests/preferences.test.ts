@@ -61,6 +61,18 @@ function models(ids: string[]): ModelDto[] {
 }
 
 describe('UI preference defaults', () => {
+  it('only opts into the Windows system tray with a saved boolean', () => {
+    const storage = memoryStorage();
+    expect(defaultPreferences().closeToTray).toBe(false);
+    for (const bad of [undefined, null, 'true', 1, false, {}]) {
+      expect(parsePreferences({ closeToTray: bad }).closeToTray).toBe(false);
+    }
+    savePreferences(parsePreferences({ closeToTray: true }), storage);
+    expect(loadPreferences(storage).closeToTray).toBe(true);
+    savePreferences(parsePreferences({ closeToTray: false }), storage);
+    expect(loadPreferences(storage).closeToTray).toBe(false);
+  });
+
   it('opts into panel recall only for a saved true value', () => {
     for (const bad of [undefined, null, 'true', 1, false]) {
       expect(parsePreferences({ rememberChatPanels: bad }).rememberChatPanels).toBe(false);
@@ -137,6 +149,7 @@ describe('UI preference defaults', () => {
       interfaceLayout: 'side',
       sidebarVisible: true,
       rememberChatPanels: false,
+      closeToTray: false,
       openTabs: [],
       activeTabId: null,
       keymapOverrides: {},

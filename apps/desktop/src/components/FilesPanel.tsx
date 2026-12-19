@@ -23,6 +23,7 @@ import type { OpenInEditor } from '../contract';
 import { listWorkspaceTree } from '../contract';
 import { describeError, pluralize } from '../lib/format';
 import { workspaceBasename } from '../lib/view';
+import { FileTreeFilter } from './FileTreeFilter';
 import {
   FILES_EMPTY_LABEL,
   buildFileTree,
@@ -67,18 +68,7 @@ function isTreeKey(key: string): boolean {
   );
 }
 
-export function FilesPanel({
-  open,
-  workspacePath,
-  activePath,
-  watchTick = 0,
-  editors,
-  revealLabel,
-  onClose,
-  onOpenFile,
-  onOpenInEditor,
-  onReveal,
-}: {
+interface FilesPanelProps {
   open: boolean;
   workspacePath: string;
   /** Workspace-relative path currently shown in the file viewer (if any). */
@@ -95,7 +85,28 @@ export function FilesPanel({
   onOpenFile: (path: string) => void;
   onOpenInEditor: (path: string | null, editorId: string | null) => void;
   onReveal: (path: string | null) => void;
-}) {
+}
+
+export function FilesPanel(props: FilesPanelProps) {
+  // Drop all rows, selection, outstanding requests and filter text together
+  // before painting a different project, including a switch back to this root.
+  return <WorkspaceFiles key={props.workspacePath} {...props} />;
+}
+
+function WorkspaceFiles({
+  open,
+  workspacePath,
+  activePath,
+  watchTick = 0,
+  editors,
+  revealLabel,
+  onClose,
+  onOpenFile,
+  onOpenInEditor,
+  onReveal,
+}: FilesPanelProps) {
+  const [filter, setFilter] = useState('');
+  const filterRef = useRef<HTMLInputElement>(null);
   const [files, setFiles] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -120,15 +131,6 @@ export function FilesPanel({
     activeTreePathRef.current = path;
     setActiveTreePath(path);
   }, []);
-
-  // A different workspace starts from a clean tree (collapsed, no stale rows).
-  useEffect(() => {
-    setFiles([]);
-    setExpanded(new Set<string>());
-    selectTreePath(null);
-    setTruncated(false);
-    setError(null);
-  }, [workspacePath, selectTreePath]);
 
   // Load/refresh whenever the panel opens (and on the refresh button or a T105
   // filesystem-watch batch). The current rows stay visible while refreshing;
@@ -195,12 +197,6 @@ export function FilesPanel({
   }
 
   function handleTreeKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
-    if (event.key === 'Escape') {
-      event.preventDefault();
-      event.stopPropagation();
-      closeRef.current();
-      return;
-    }
     if (event.altKey || event.ctrlKey || event.metaKey) return;
     if (!isTreeKey(event.key)) return;
     const result = handleTreeKey(rows, activeTreePathRef.current, event.key, expanded);
@@ -217,10 +213,14 @@ export function FilesPanel({
     if (result.focusPath !== undefined) focusRow(result.focusPath);
   }
 
-  function openRowMenu(event: ReactMouseEvent<HTMLDivElement>, row: FileTreeRow) {
+  function openRowMenu(
+    event: ReactMouseEvent<HTMLDivElement>,
+    row: Pick<FileTreeRow, 'name' | 'path' | 'kind'>,
+    filtered = false,
+  ) {
     event.preventDefault();
     event.stopPropagation();
-    selectTreePath(row.path);
+    if (!filtered) selectTreePath(row.path);
     const anchor = event.currentTarget;
     const at = { x: event.clientX, y: event.clientY };
     const defaultEditorId = defaultOpenInEditor(editors);
@@ -252,6 +252,16 @@ export function FilesPanel({
         onSelect: () => onOpenInEditor(row.path, editorIdFromMenuId(editorMenuId(editor.id))),
       };
     }
+    // A global menu can outlive its row when switching workspace or updating
+    // the filter. Never apply a relative path to the new project.
+    for (const handler of Object.values(handlers)) {
+      const select = handler.onSelect;
+      handler.onSelect = () => {
+        if (anchor.isConnected && !anchor.closest('[hidden], [inert], [aria-disabled="true"]')) {
+          select();
+        }
+      };
+    }
     showContextMenu({
       x: at.x,
       y: at.y,
@@ -260,7 +270,7 @@ export function FilesPanel({
       testId: 'context-menu-files-tree',
       width: 236,
       estimatedHeight: isFile ? 160 : 220,
-      anchor,
+      anchor: filtered ? filterRef.current : anchor,
       header: { title: row.name, meta: isFile ? 'File' : 'Folder' },
       sections: toContextSections(specs, TREE_ICONS, handlers),
     });
@@ -280,12 +290,34 @@ export function FilesPanel({
       data-files-panel={open ? 'open' : 'closed'}
       data-files-workspace={workspacePath}
       onKeyDown={(event) => {
-        // The tree handles its own Escape (and stops propagation); this covers
-        // focus on the Refresh toolbar button or the panel itself.
+        if (event.defaultPrevented || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) {
+          return;
+        }
+        if (!event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+          if (event.key === '/' && event.target !== filterRef.current) {
+            event.preventDefault();
+            event.stopPropagation();
+            filterRef.current?.focus();
+            filterRef.current?.select();
+            return;
+          }
+          if (event.key === 'ArrowDown' && event.target === filterRef.current && !filter.trim()) {
+            const path = pickTreeFocus(rows, [activeTreePathRef.current, activePath]);
+            if (path) {
+              event.preventDefault();
+              event.stopPropagation();
+              focusRow(path);
+            }
+            return;
+          }
+        }
         if (event.key !== 'Escape') return;
         event.preventDefault();
         event.stopPropagation();
-        closeRef.current();
+        if (filter) {
+          setFilter('');
+          filterRef.current?.focus();
+        } else if (!event.repeat) closeRef.current();
       }}
     >
       <div className="files-toolbar">
@@ -313,7 +345,19 @@ export function FilesPanel({
           />
         </button>
       </div>
-        <div className="files-body">
+      <FileTreeFilter
+        inputRef={filterRef}
+        open={open}
+        value={filter}
+        onChange={setFilter}
+        activePath={activePath}
+        watchTick={watchTick}
+        refreshTick={refreshTick}
+        onRefresh={refresh}
+        onOpenFile={onOpenFile}
+        onMenu={(event, file) => openRowMenu(event, { ...file, kind: 'file' }, true)}
+      />
+        <div className="files-body" hidden={Boolean(filter.trim())}>
           {error !== null ? (
             <div className="files-state is-error" role="alert">
               <p className="files-state-title">Could not load files</p>

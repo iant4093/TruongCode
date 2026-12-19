@@ -2135,6 +2135,10 @@ export interface ArtifactContent {
   files: Record<string, string>;
 }
 
+export function setCloseToTray(enabled: boolean): Promise<void> {
+  return invoke<void>('set_close_to_tray', { enabled });
+}
+
 export function setOpenaiDecisions(enabled: boolean): Promise<SettingsOverview> {
   return invoke<SettingsOverview>('set_openai_decisions', { enabled });
 }

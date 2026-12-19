@@ -330,15 +330,24 @@ mod tests {
         };
         for (provider, name, input, hit) in [
             ("google", "gemini-4-neon", 3.0, 0.15),
+            ("google", "gemini-helium", 1.5, 0.075),
             ("google", "gemini-4-hydrogen", 1.5, 0.075),
             ("google", "gemini-4-carbon", 4.0, 0.20),
             ("google", "gemini-4-argon", 4.0, 0.20),
             ("google", "gemini-3.8-flash", 0.75, 0.075),
+            ("google", "gemini-3.6-flash", 0.75, 0.075),
+            ("google", "gemini-3.5-flash-lite", 0.30, 0.03),
             ("google", "gemini-3.1-flash-lite", 0.25, 0.025),
+            ("meta", "muse-ember-1.1", 0.07, 0.002),
+            ("meta", "muse-ember-1.0", 0.10, 0.004),
+            ("meta", "muse-wonder-1.0", 4.00, 0.20),
+            ("meta", "muse-spark-1.3", 1.25, 0.15),
             ("groq", "openai/gpt-oss-120b", 0.33, 0.165),
             ("groq", "openai/gpt-oss-20b", 0.17, 0.085),
             ("groq", "openai/gpt-oss-safeguard-20b", 0.17, 0.085),
             ("mistral", "mistral-large-4", 0.70, 0.07),
+            ("mistral", "mistral-5-flash", 0.21, 0.025),
+            ("mistral", "mistral-5-nano", 0.105, 0.0125),
             ("mistral", "zai-glm-5-4", 1.40, 0.18),
             ("mistral", "deepseek-v4-1-flash-1017", 0.30, 0.007),
             ("xai", "grok-4.7", 2.0, 0.50),
@@ -361,7 +370,18 @@ mod tests {
                 (tier_cost_usd(&model, &usage, Standard) - expected).abs() < 1e-12,
                 "{name}"
             );
-            usage.input_tokens -= 1;
+            usage.input_tokens += 1;
+            let multiplier = if name == "muse-ember-1.0" {
+                3.0
+            } else {
+                multiplier
+            };
+            let expected = (short + 2.0 * input / 1e6) * multiplier;
+            assert!(
+                (tier_cost_usd(&model, &usage, Standard) - expected).abs() < 1e-12,
+                "{name}"
+            );
+            usage.input_tokens -= 2;
         }
         for (provider, id) in [
             ("anthropic", "claude-unknown"),

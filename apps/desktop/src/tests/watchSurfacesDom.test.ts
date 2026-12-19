@@ -12,6 +12,7 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CommandPalette } from '../components/CommandPalette';
+import { getContextMenuRequest, hideContextMenu } from '../components/ContextMenu';
 import { FilesPanel } from '../components/FilesPanel';
 import { QuickOpen } from '../components/QuickOpen';
 import type { WorkspaceFileMatch, WorkspaceTreeListing } from '../contract';
@@ -218,6 +219,213 @@ describe('T105 FilesPanel watch refresh', () => {
     await settle();
     expect(listWorkspaceTree).toHaveBeenCalledTimes(3);
     expect(q('[data-tree-path="recovered.md"]')).toBeTruthy();
+  });
+});
+
+describe('FilesPanel workspace filter', () => {
+  const opened = vi.fn();
+  const revealed = vi.fn();
+  const closed = vi.fn();
+
+  const input = () => q<HTMLInputElement>('[aria-label="Filter workspace files"]');
+  const option = (path: string) => q('[role="option"][aria-label="' + path + '"]');
+  function press(node: Element, key: string, init: KeyboardEventInit = {}) {
+    const event = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key, ...init });
+    act(() => { node.dispatchEvent(event); });
+    return event;
+  }
+
+  function render(watchTick = 0, workspacePath = '/work/demo', open = true, activePath: string | null = null) {
+    act(() => {
+      root.render(createElement(FilesPanel, {
+        open, workspacePath, watchTick, activePath, editors: [],
+        revealLabel: 'Reveal in Finder',
+        onClose: closed, onOpenFile: opened, onReveal: revealed, onOpenInEditor: vi.fn(),
+      }));
+    });
+  }
+
+  function rowMenu(row: Element) {
+    act(() => {
+      row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    });
+    const menu = getContextMenuRequest();
+    if (!menu) throw new Error('Missing file actions');
+    expect(menu.anchor).toBe(input());
+    return menu.sections.flatMap((section) => section.items);
+  }
+
+  beforeEach(() => {
+    vi.mocked(listWorkspaceTree).mockResolvedValue(listing(['src/active.ts', 'lib/nested/path.ts']));
+  });
+  afterEach(() => { hideContextMenu(); });
+
+  it('uses the ranked native index beyond the capped tree and restores expansion, scroll and focus', async () => {
+    vi.mocked(listWorkspaceTree).mockResolvedValueOnce({ ...listing(['src/active.ts', 'lib/nested/path.ts']), truncated: true });
+    vi.mocked(searchWorkspaceFiles).mockResolvedValue([file('outside-cap/active.ts'), file('src/active.ts')]);
+    render(0, '/work/demo', true, 'src/active.ts');
+    await settle();
+    const tree = q('[data-files-tree]');
+    await click(q('[data-tree-path="lib"]'));
+    const nested = q('[data-tree-path="lib/nested"]');
+    act(() => { nested.focus(); });
+    tree.scrollTop = 27;
+    expect(press(nested, '/').defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(input());
+    expect(press(input(), '/').defaultPrevented).toBe(false);
+    inputValue(input(), '  ac');
+    await advance(80);
+    inputValue(input(), ' active ');
+    await advance(119);
+    expect(searchWorkspaceFiles).not.toHaveBeenCalled();
+    expect(q('.files-body').hidden).toBe(true);
+    expect(q('[role="listbox"]').getAttribute('aria-busy')).toBe('true');
+    await advance(1);
+    expect(searchWorkspaceFiles).toHaveBeenCalledExactlyOnceWith('active', 50);
+    expect(input().getAttribute('aria-activedescendant')).toBe(option('outside-cap/active.ts').id);
+    expect(option('src/active.ts').getAttribute('aria-current')).toBe('true');
+    expect(q('.files-filter-status').textContent).toBe('2 matches');
+    press(input(), 'ArrowUp');
+    expect(input().getAttribute('aria-activedescendant')).toBe(option('src/active.ts').id);
+    press(input(), 'ArrowDown');
+    press(input(), 'Enter', { repeat: true });
+    press(input(), 'Enter', { isComposing: true });
+    expect(press(input(), 'Escape', { isComposing: true }).defaultPrevented).toBe(false);
+    expect(press(input(), 'Enter', { ctrlKey: true }).defaultPrevented).toBe(false);
+    expect(opened).not.toHaveBeenCalled();
+    press(input(), 'Enter');
+    expect(opened).toHaveBeenCalledExactlyOnceWith('outside-cap/active.ts');
+    expect(document.activeElement).toBe(input());
+    press(input(), 'Escape');
+    expect(input().value).toBe('');
+    expect(maybe('[role="listbox"]')).toBeNull();
+    expect(q('.files-body').hidden).toBe(false);
+    expect(q('[data-files-tree]')).toBe(tree);
+    expect(tree.scrollTop).toBe(27);
+    expect(q('[data-tree-path="lib"]').getAttribute('aria-expanded')).toBe('true');
+    expect(q('[data-tree-path="src/active.ts"]').getAttribute('aria-selected')).toBe('true');
+    expect(closed).not.toHaveBeenCalled();
+    press(input(), 'ArrowDown');
+    expect(document.activeElement).toBe(nested);
+    press(nested, '/');
+    press(input(), 'Escape');
+    expect(closed).toHaveBeenCalledOnce();
+  });
+
+  it('keeps prior results visible but inert during watch refresh and tracks the chosen path after reordering', async () => {
+    const pending = deferred<WorkspaceFileMatch[]>();
+    vi.mocked(searchWorkspaceFiles)
+      .mockResolvedValueOnce([file('one.ts'), file('two.ts')])
+      .mockReturnValueOnce(pending.promise);
+    render();
+    inputValue(input(), 'ts');
+    await advance(120);
+    press(input(), 'ArrowDown');
+    const second = option('two.ts');
+    const menu = rowMenu(second);
+    await menu.find((item) => item.id === 'file-reveal')!.onSelect();
+    expect(revealed).toHaveBeenCalledExactlyOnceWith('two.ts');
+    hideContextMenu();
+    render(1);
+    expect(q('.files-filter-status').textContent).toContain('Searching');
+    expect(option('two.ts')).toBe(second);
+    expect(second.getAttribute('aria-disabled')).toBe('true');
+    expect(input().hasAttribute('aria-activedescendant')).toBe(false);
+    await advance(120);
+    await click(second);
+    press(input(), 'Enter');
+    await menu.find((item) => item.id === 'file-open')!.onSelect();
+    expect(opened).not.toHaveBeenCalled();
+    pending.resolve([file('two.ts'), file('new.ts')]);
+    await settle();
+    expect(option('two.ts').getAttribute('aria-selected')).toBe('true');
+    expect(maybe('[aria-label="one.ts"]')).toBeNull();
+    await click(option('new.ts'));
+    expect(opened).toHaveBeenCalledExactlyOnceWith('new.ts');
+    expect(document.activeElement).toBe(input());
+  });
+
+  it('drops outdated search replies even when a query repeats and clears the selection on reset', async () => {
+    const old = deferred<WorkspaceFileMatch[]>();
+    const middle = deferred<WorkspaceFileMatch[]>();
+    vi.mocked(searchWorkspaceFiles)
+      .mockReturnValueOnce(old.promise)
+      .mockReturnValueOnce(middle.promise)
+      .mockResolvedValueOnce([file('new-a.ts')]);
+    render();
+    for (const term of ['a', 'b', 'a']) {
+      inputValue(input(), term);
+      await advance(120);
+    }
+    old.resolve([file('old-a.ts')]);
+    middle.resolve([file('b.ts')]);
+    await settle();
+    expect(container.querySelectorAll('[role="option"]')).toHaveLength(1);
+    expect(option('new-a.ts').getAttribute('aria-selected')).toBe('true');
+    await click(q('[aria-label="Clear file filter"]'));
+    expect(input().value).toBe('');
+    expect(input().getAttribute('aria-expanded')).toBe('false');
+    expect(input().hasAttribute('aria-activedescendant')).toBe(false);
+    expect(document.activeElement).toBe(input());
+  });
+
+  it('discards late responses, filter text, results and stale menu actions on workspace change', async () => {
+    const old = deferred<WorkspaceFileMatch[]>();
+    vi.mocked(searchWorkspaceFiles)
+      .mockResolvedValueOnce([file('secret.ts')])
+      .mockReturnValueOnce(old.promise);
+    render();
+    inputValue(input(), 'secret');
+    await advance(120);
+    const menu = rowMenu(option('secret.ts'));
+    inputValue(input(), 'next');
+    expect(option('secret.ts').getAttribute('aria-disabled')).toBe('true');
+    await advance(120);
+    vi.mocked(listWorkspaceTree).mockResolvedValueOnce(listing(['other.ts']));
+    const oldField = input();
+    render(0, '/work/other');
+    expect(oldField.isConnected).toBe(false);
+    expect(input().value).toBe('');
+    expect(container.textContent).not.toContain('secret');
+    await menu.find((item) => item.id === 'file-open')!.onSelect();
+    await menu.find((item) => item.id === 'file-reveal')!.onSelect();
+    old.resolve([file('another-secret.ts')]);
+    await advance(250);
+    expect(opened).not.toHaveBeenCalled();
+    expect(revealed).not.toHaveBeenCalled();
+    expect(searchWorkspaceFiles).toHaveBeenCalledTimes(2);
+    expect(container.textContent).not.toContain('secret');
+    expect(q('[data-tree-path="other.ts"]')).toBeTruthy();
+  });
+
+  it('defers hidden-tab requests, refreshes on reopen and distinguishes no matches from a search failure', async () => {
+    vi.mocked(searchWorkspaceFiles)
+      .mockResolvedValueOnce([])
+      .mockRejectedValueOnce(new Error('Search index unavailable'))
+      .mockResolvedValueOnce([file('file.ts')]);
+    render();
+    inputValue(input(), '   ');
+    await advance(150);
+    expect(searchWorkspaceFiles).not.toHaveBeenCalled();
+    inputValue(input(), 'file');
+    render(1, '/work/demo', false);
+    await advance(180);
+    expect(searchWorkspaceFiles).not.toHaveBeenCalled();
+    render(1);
+    await advance(120);
+    expect(input().value).toBe('file');
+    expect(q('.files-filter-status').textContent).toContain('No files match');
+    press(input(), 'Enter');
+    expect(opened).not.toHaveBeenCalled();
+    await click(q('[aria-label="Refresh files"]'));
+    await advance(120);
+    expect(q('[role="alert"]').textContent).toContain('Search index unavailable');
+    await click(q('.files-retry'));
+    await advance(120);
+    expect(q('.files-filter-status').textContent).toBe('1 match');
+    expect(document.activeElement).toBe(input());
+    press(input(), 'Enter');
+    expect(opened).toHaveBeenCalledExactlyOnceWith('file.ts');
   });
 });
 

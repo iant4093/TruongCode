@@ -1123,6 +1123,59 @@ describe('Session file tabs', () => {
     expect(bridge.invoke).toHaveBeenCalledWith('read_workspace_file', { path });
   }
 
+  async function openMarkdown(asWorker = false) {
+    const path = 'src/readme.md';
+    await mountReader(asWorker);
+    await picker(path);
+    read.mockResolvedValueOnce(text(path, '**Selected** [visible words](https://hidden.example/token) only.'));
+    await click('.quick-open-row[data-path="' + path + '"]');
+    const prose = container.querySelector('[data-markdown-preview] p')!;
+    const range = document.createRange();
+    range.selectNodeContents(prose);
+    act(() => {
+      const selection = document.getSelection()!;
+      selection.removeAllRanges();
+      selection.addRange(range);
+      document.dispatchEvent(new Event('selectionchange'));
+    });
+  }
+
+  it('adds rendered file prose to the current chat without submitting, replacing text or storing a hidden link', async () => {
+    await openMarkdown();
+    expect(container.querySelector<HTMLButtonElement>('[data-markdown-quote] button')!.disabled).toBe(false);
+    await key('L', { shiftKey: true, code: 'KeyL' });
+    expect(container.querySelector('.file-viewer-panel')).toBeNull();
+    const card = container.querySelector('.composer-quote[data-quote-role="file"]');
+    expect(card?.textContent).toContain('src/readme.md · Preview');
+    expect(card?.textContent).toContain('Selected visible words only.');
+    expect(card?.textContent).not.toContain('hidden.example');
+    expect(container.querySelector<HTMLTextAreaElement>('.composer-input')!.value).toBe('My parent draft');
+    expect(JSON.stringify(localStorage)).not.toMatch(/Selected visible words|hidden\.example/);
+    expectNoSubmissions();
+  });
+
+  it('retires the preview selection during a nested file picker', async () => {
+    await openMarkdown();
+    await picker('src/other.md');
+    await key('L', { shiftKey: true, code: 'KeyL' });
+    expect(container.querySelector('.quick-open-input')).not.toBeNull();
+    await esc();
+    expect(container.querySelector<HTMLButtonElement>('[data-markdown-quote] button')!.disabled).toBe(true);
+    await key('L', { shiftKey: true, code: 'KeyL' });
+    expect(container.querySelector('.composer-quote')).toBeNull();
+    expect(container.querySelector('.file-viewer-panel')).not.toBeNull();
+    expectNoSubmissions();
+  });
+
+  it('keeps rendered file previews read-only in worker chats', async () => {
+    await openMarkdown(true);
+    expect(container.querySelector('[data-markdown-quote]')).toBeNull();
+    await key('L', { shiftKey: true, code: 'KeyL' });
+    expect(container.querySelector('.file-viewer-panel')).not.toBeNull();
+    expect(container.querySelector('.composer-quote')).toBeNull();
+    expectNoSubmissions();
+  });
+
   it('jumps to source, preserves a nested picker and restores position while cycling, moving and reopening files', async () => {
     await mountReader();
     await open('src/README.md', ':2');

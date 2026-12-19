@@ -240,7 +240,7 @@ fn missing_config_files_use_documented_defaults() {
     assert_eq!(loaded.system_prompt.source, SystemPromptSource::Bundled);
     assert_eq!(loaded.system_prompt.path, None);
     assert_eq!(loaded.catalog.providers.len(), 14);
-    assert_eq!(loaded.catalog.models.len(), 104);
+    assert_eq!(loaded.catalog.models.len(), 110);
     assert_eq!(
         loaded
             .catalog
@@ -290,7 +290,7 @@ fn bundled_model_catalog_parses_and_matches_the_bundled_source() {
         .iter()
         .map(|model| model.id.as_str())
         .collect();
-    assert_eq!(model_ids.len(), 104);
+    assert_eq!(model_ids.len(), 110);
     let unique: std::collections::BTreeSet<&str> = model_ids.iter().copied().collect();
     assert_eq!(
         unique.len(),
@@ -1951,7 +1951,7 @@ max_output = 1024
     );
     assert_eq!(
         catalog.models.len(),
-        104,
+        110,
         "overriding does not add a duplicate model"
     );
 
@@ -2242,6 +2242,156 @@ fn project_startup_bounds_text_reads_and_rejects_non_regular_files() {
     }
     fs::create_dir(&p.project_config).unwrap();
     assert!(matches!(load_config(p), Err(ConfigError::Read { .. })));
+}
+
+#[test]
+fn retired_ids_are_historical_and_available_legacy_routes_remain_selectable() {
+    use opencode_integrations::config::merge_model_catalogs;
+    let catalog = load_model_catalog(None).unwrap();
+    let retired = "magistral-medium-latest";
+    let original = catalog.model(retired).unwrap();
+    assert_eq!(original.provider, "mistral");
+    assert_eq!(
+        original.retired_replacement.as_deref(),
+        Some("mistral-medium-3-5")
+    );
+    assert!(!catalog.selectable_models().any(|model| model.id == retired));
+    assert_eq!(catalog.selectable_models().count(), 108);
+    for id in [
+        "mistral-medium-3-5",
+        "mistral-medium-2604",
+        "gpt-4.1",
+        "gemini-4-argon",
+        "gemini-3.5-flash",
+        "gemini-3.1-flash-lite",
+        "llama-3.1-8b-instant",
+        "llama-3.3-70b-versatile",
+        "deepseek-v4-flash",
+    ] {
+        assert!(
+            catalog.selectable_models().any(|model| model.id == id),
+            "{id}"
+        );
+    }
+    for (provider, first) in [
+        ("deepseek", "deepseek-flash"),
+        ("google", "gemini-4-neon"),
+        ("mistral", "mistral-large-4"),
+    ] {
+        assert_eq!(
+            catalog
+                .selectable_models()
+                .find(|model| model.provider == provider)
+                .unwrap()
+                .id,
+            first
+        );
+    }
+    let mut replacement = catalog.provider("mistral").unwrap().clone();
+    replacement.base_url = "https://relay.invalid/v1".into();
+    let mut custom = opencode_core::ModelCatalog::default();
+    custom.providers.push(replacement);
+    let merged = merge_model_catalogs(&catalog, &custom);
+    assert!(merged.selectable_models().any(|model| model.id == retired));
+}
+
+#[test]
+fn direct_model_controls_match_documented_chat_routes_and_prices() {
+    use opencode_core::{EditTools, PdfInput, ReasoningEffort::*};
+    let catalog = load_model_catalog(None).unwrap();
+    for (provider, id, context, output, input_price, output_price, efforts) in [
+        (
+            "google",
+            "gemini-helium",
+            1_048_576,
+            65_536,
+            1.50,
+            7.50,
+            vec![Minimal, Low, Medium, High, XHigh],
+        ),
+        (
+            "google",
+            "gemini-3.6-flash",
+            1_048_576,
+            65_536,
+            0.75,
+            3.75,
+            vec![Minimal, Low, Medium, High],
+        ),
+        (
+            "google",
+            "gemini-3.5-flash-lite",
+            1_048_576,
+            65_536,
+            0.30,
+            2.50,
+            vec![Minimal, Low, Medium, High],
+        ),
+        (
+            "mistral",
+            "mistral-5-flash",
+            1_048_576,
+            262_144,
+            0.21,
+            0.60,
+            vec![Low, High, Max],
+        ),
+        (
+            "mistral",
+            "mistral-5-nano",
+            1_048_576,
+            262_144,
+            0.105,
+            0.30,
+            vec![Low, High, Max],
+        ),
+        (
+            "mistral",
+            "mistral-medium-3-5",
+            262_144,
+            262_144,
+            1.5,
+            7.5,
+            vec![High],
+        ),
+    ] {
+        let model = catalog.selectable_models().find(|m| m.id == id).unwrap();
+        assert_eq!(model.provider, provider);
+        assert_eq!(model.edit_tools, Some(EditTools::EditWrite));
+        assert_eq!(model.context_window, context);
+        assert_eq!(model.max_output, output);
+        assert_eq!(model.reasoning_efforts(), efforts, "{id}");
+        assert_eq!(
+            (model.input_cost_per_mtok, model.output_cost_per_mtok),
+            (input_price, output_price)
+        );
+        let media = model.input_media.as_ref().unwrap();
+        assert!(media.permits_image("image/png"));
+        assert_eq!(media.permits_image("image/gif"), provider == "mistral");
+        assert_eq!(
+            media.pdf,
+            (provider == "mistral").then_some(PdfInput::Parsed)
+        );
+    }
+}
+
+#[test]
+fn expired_muse_ember_promotion_does_not_change_free_routes() {
+    let catalog = load_model_catalog(None).unwrap();
+    for id in ["muse-ember-1.1", "meta/muse-ember-1.1"] {
+        let model = catalog.model(id).unwrap();
+        assert_eq!(
+            (model.input_cost_per_mtok, model.output_cost_per_mtok),
+            (0.07, 0.35)
+        );
+    }
+    for id in ["muse-ember-1.1-free", "meta/muse-ember-1.1:free"] {
+        let model = catalog.model(id).unwrap();
+        assert_eq!(
+            (model.input_cost_per_mtok, model.output_cost_per_mtok),
+            (0.0, 0.0)
+        );
+    }
 }
 
 #[test]

@@ -29,6 +29,7 @@ import { modelDisplayName } from '../lib/format';
 import { modelDisplayLabel, providerLabel } from '../lib/view';
 import { sameProjectPath } from '../lib/projects';
 import { openExternalUrl } from '../lib/tauri';
+import { trayAvailable } from '../lib/tray';
 import {
   CODE_FONT_OPTIONS,
   COLOR_SCHEME_NOTE,
@@ -737,6 +738,19 @@ export function PreferencesPanel({
             <span data-testid="inbox-layout-note">
               <Badge tone="muted">Always on</Badge>
             </span>
+          </Row>
+        )}
+        {trayAvailable() && (
+          <Row
+            title="Close to tray"
+            description="Keep running chats and terminals open when you close the window. Use the TruongCode tray icon to reopen or quit. If the tray is unavailable, the window minimizes."
+          >
+            <ToggleSwitch
+              label="Close to tray"
+              checked={preferences.closeToTray}
+              disabled={locked}
+              onChange={(closeToTray) => onChangePreferences({ closeToTray })}
+            />
           </Row>
         )}
         <Row title="Remember panels per chat"

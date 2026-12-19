@@ -51,6 +51,7 @@ uuid.workspace = true
 notify.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+tauri = { workspace = true, features = ["tray-icon"] }
 webview2-com.workspace = true
 if-addrs.workspace = true
 windows-sys = { workspace = true, features = [

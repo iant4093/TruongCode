@@ -114,6 +114,7 @@ import {
   setFormatOnEdit,
   setLocalArtifacts,
   setOpenaiDecisions,
+  setCloseToTray,
   signOutMcp,
   setGeneralModel,
   setModel,
@@ -264,6 +265,7 @@ import {
   ensureWindowStateWatcher,
   isWindowsPlatform,
 } from './components/WindowControls';
+import { trayPreferenceSync } from './lib/tray';
 import { WorkspaceModal } from './components/WorkspaceModal';
 import { WorktreeMenu } from './components/WorktreeMenu';
 import { WorkspaceDock } from './components/WorkspaceDock';
@@ -12802,6 +12804,19 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state.phase, board.workspacePath]);
 
+  const syncTray = useMemo(() => trayPreferenceSync(setCloseToTray), []);
+  useEffect(() => {
+    if (!windowsCaption) return;
+    const enabled = state.preferences.closeToTray;
+    return syncTray(enabled, () => {
+      if (ref.current.preferences.closeToTray !== enabled) return;
+      if (enabled) updatePreferences({ closeToTray: false });
+      pushToast('error', enabled
+        ? 'Windows could not create the tray icon. Close to tray is off.'
+        : 'Could not change the tray setting. Reopen TruongCode to apply it.');
+    });
+  }, [state.preferences.closeToTray, syncTray]);
+
   useEffect(() => {
     if (!isTauri()) return;
     ensureWindowStateWatcher();
@@ -14279,8 +14294,7 @@ export function App() {
               watchEvent={state.fileViewerWatch}
               wrapLines={state.preferences.wrapFileLines}
               onWrapLinesChange={(wrapFileLines) => updatePreferences({ wrapFileLines })}
-              fileContext={workerParent !== null || state.resyncing || state.pendingSessionId !== null ||
-                state.workspaceBusy ? undefined : {
+              fileContext={workerParent !== null || state.shellMode || settingsActionLocked(state) ? undefined : {
                   shortcut: shortcuts.addFileSelection,
                   ariaShortcut: shortcutAriaMap.addFileSelection,
                   matches: (event) => resolveKeymapAction(event,
@@ -14288,9 +14302,13 @@ export function App() {
                     IS_MAC_PLATFORM) === 'addFileSelection',
                   onAdd: (draft) => {
                     const cur = ref.current;
-                    if (!cur.fileViewerOpen || cur.fileViewerFile !== state.fileViewerFile ||
-                        !sameComposerOrigin(state.board, cur.board) || cur.pendingSessionId !== null ||
-                        cur.workspaceBusy || cur.resyncing || !handleAddQuote(draft)) return;
+                    if (!cur.fileViewerOpen || cur.fileViewerLoading || !cur.fileViewerFile ||
+                        cur.fileViewerFile !== state.fileViewerFile || cur.fileViewerPath !== state.fileViewerPath ||
+                        cur.fileViewerWatch.seq !== state.fileViewerWatch.seq || cur.composerOwner !== state.composerOwner ||
+                        !sameComposerOrigin(state.board, cur.board) || cur.view !== 'workbench' || cur.shellMode ||
+                        settingsActionLocked(cur) || workerParentId(cur.board) !== null ||
+                        (cur.board.activeSessionId && cur.pendingDelete?.hiddenIds.includes(cur.board.activeSessionId)) ||
+                        !handleAddQuote(draft)) return;
                     fileViewerReturnFocusRef.current = null;
                     closeFileViewer();
                   },

@@ -1,4 +1,5 @@
 import { SETTINGS_TABS, type SettingsTabId } from './settings';
+import { trayAvailable } from './tray';
 
 // Only static labels are searchable. Never include the DOM contents, user
 // configuration, project names or values from the Secrets panel in the index.
@@ -7,6 +8,7 @@ const sections: Record<SettingsTabId, readonly Section[]> = {
   preferences: [
     ['Interface layout', 'side tabs top tabs inbox navigation'],
     ['Sidebar', 'visible toggle navigation'],
+    ['Close to tray', 'windows minimize hide background taskbar notification area'],
     ['Remember panels per chat', 'shared side panel right dock files review separate sessions tabs restore'],
     ['Follow-up behavior', 'composer steer queue follow up messages'],
     ['Submit question answers with', 'enter keyboard return shortcut'],
@@ -101,7 +103,9 @@ export function searchSettings(raw: string): SettingHit[][] {
   const query = normalize(raw);
   if (!query) return [];
   const words = query.split(' ');
-  const matches = catalog.filter(({ fields }) => words.every((word) => fields.includes(word)));
+  const matches = catalog.filter(({ fields, hit }) =>
+    (hit.label !== 'Close to tray' || trayAvailable()) && words.every((word) => fields.includes(word)),
+  );
   const rank = (name: string) => name === query ? 0 : name.startsWith(query) ? 1 : name.includes(query) ? 2 : 3;
   matches.sort((a, b) => rank(a.name) - rank(b.name));
   const groups = new Map<SettingsTabId, SettingHit[]>();

@@ -1,0 +1,213 @@
+//! Optional Windows tray behavior. Creating a notification icon does not
+//! guarantee that Explorer has registered it. Keep a taskbar button whenever
+//! the shell cannot confirm a way to restore the main window.
+
+#[tauri::command]
+pub(crate) fn set_close_to_tray<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    enabled: bool,
+) -> Result<(), String> {
+    if webview.label() != "main" {
+        return Err("Only the main workbench can change window behavior.".into());
+    }
+    #[cfg(windows)]
+    {
+        use tauri::Manager;
+        native::configure(webview.app_handle(), enabled)
+    }
+    #[cfg(not(windows))]
+    {
+        if enabled {
+            Err("The system tray is available on Windows only.".into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Return true only when a requested close has a usable alternative.
+#[cfg(any(windows, test))]
+fn keep_open(
+    main: bool,
+    enabled: bool,
+    registered: impl FnOnce() -> bool,
+    hide: impl FnOnce() -> bool,
+    minimize: impl FnOnce() -> bool,
+) -> bool {
+    main && enabled && ((registered() && hide()) || minimize())
+}
+
+#[cfg(windows)]
+pub(crate) use native::attach;
+
+#[cfg(windows)]
+mod native {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tauri::{
+        menu::{Menu, MenuItem},
+        tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+        AppHandle, Builder, Manager, Runtime, WindowEvent,
+    };
+
+    const ICON: &str = "truongcode-main";
+    const SHOW: &str = "tray-show";
+    const QUIT: &str = "tray-quit";
+    const UNAVAILABLE: &str = "The Windows notification area is unavailable.";
+
+    #[derive(Default)]
+    struct Preference {
+        enabled: AtomicBool,
+    }
+
+    pub(crate) fn attach<R: Runtime>(builder: Builder<R>) -> Builder<R> {
+        builder
+            .manage(Preference::default())
+            .on_window_event(|window, event| {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    let app = window.app_handle();
+                    if super::keep_open(
+                        window.label() == "main",
+                        app.state::<Preference>().enabled.load(Ordering::Acquire),
+                        || {
+                            app.tray_by_id(ICON)
+                                .is_some_and(|icon| matches!(icon.rect(), Ok(Some(_))))
+                        },
+                        || window.hide().is_ok(),
+                        || window.minimize().is_ok(),
+                    ) {
+                        api.prevent_close();
+                    }
+                }
+            })
+    }
+
+    fn restore<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
+        let window = app
+            .get_webview_window("main")
+            .ok_or("The workbench has closed.")?;
+        window.show().map_err(|_| "Could not show the workbench.")?;
+        if window.is_minimized().unwrap_or(true) {
+            let _ = window.unminimize();
+        }
+        let _ = window.set_focus();
+        Ok(())
+    }
+
+    fn create<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
+        let image = app.default_window_icon().ok_or(UNAVAILABLE)?.clone();
+        let open = MenuItem::with_id(app, SHOW, "Open TruongCode", true, None::<&str>)
+            .map_err(|_| UNAVAILABLE)?;
+        let quit = MenuItem::with_id(app, QUIT, "Quit TruongCode", true, None::<&str>)
+            .map_err(|_| UNAVAILABLE)?;
+        let menu = Menu::with_items(app, &[&open, &quit]).map_err(|_| UNAVAILABLE)?;
+        TrayIconBuilder::with_id(ICON)
+            .icon(image)
+            .tooltip("TruongCode")
+            .menu(&menu)
+            .show_menu_on_left_click(false)
+            .on_menu_event(|app, event| match event.id().as_ref() {
+                SHOW => {
+                    let _ = restore(app);
+                }
+                QUIT => {
+                    app.state::<Preference>()
+                        .enabled
+                        .store(false, Ordering::Release);
+                    app.exit(0);
+                }
+                _ => {}
+            })
+            .on_tray_icon_event(|tray, event| {
+                if matches!(
+                    event,
+                    TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } | TrayIconEvent::DoubleClick {
+                        button: MouseButton::Left,
+                        ..
+                    }
+                ) {
+                    let _ = restore(tray.app_handle());
+                }
+            })
+            .build(app)
+            .map_err(|_| UNAVAILABLE)?;
+        Ok(())
+    }
+
+    pub(super) fn configure<R: Runtime>(app: &AppHandle<R>, enabled: bool) -> Result<(), String> {
+        let state = app.try_state::<Preference>().ok_or(UNAVAILABLE)?;
+        if enabled {
+            if let Some(icon) = app.tray_by_id(ICON) {
+                icon.set_visible(true).map_err(|_| UNAVAILABLE)?;
+            } else {
+                create(app)?;
+            }
+            state.enabled.store(true, Ordering::Release);
+        } else if let Some(icon) = app.tray_by_id(ICON) {
+            // A reload can change local preferences while hidden. Restore
+            // the main window before removing its only visible control.
+            if app
+                .get_webview_window("main")
+                .is_some_and(|window| !matches!(window.is_visible(), Ok(true)))
+            {
+                restore(app)?;
+            }
+            state.enabled.store(false, Ordering::Release);
+            // Reuse the same menu callbacks when turned back on.
+            let _ = icon.set_visible(false);
+        } else {
+            state.enabled.store(false, Ordering::Release);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::keep_open;
+    use std::cell::Cell;
+
+    #[test]
+    fn close_is_unchanged_by_default_and_only_main_can_use_the_tray() {
+        for (main, enabled) in [(true, false), (false, true), (false, false)] {
+            assert!(!keep_open(
+                main,
+                enabled,
+                || panic!("unexpected tray lookup"),
+                || panic!("unexpected hide"),
+                || panic!("unexpected minimize")
+            ));
+        }
+    }
+
+    #[test]
+    fn never_hide_a_window_without_a_registered_icon_or_cancel_a_failed_fallback() {
+        for registered in [true, false] {
+            for can_hide in [true, false] {
+                for can_minimize in [true, false] {
+                    let hidden = Cell::new(false);
+                    let minimized = Cell::new(false);
+                    let kept = keep_open(
+                        true,
+                        true,
+                        || registered,
+                        || {
+                            hidden.set(true);
+                            can_hide
+                        },
+                        || {
+                            minimized.set(true);
+                            can_minimize
+                        },
+                    );
+                    assert_eq!(hidden.get(), registered);
+                    assert_eq!(minimized.get(), !registered || !can_hide);
+                    assert_eq!(kept, (registered && can_hide) || can_minimize);
+                }
+            }
+        }
+    }
+}

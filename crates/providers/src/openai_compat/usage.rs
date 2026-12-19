@@ -19,6 +19,7 @@ pub(super) fn direct(provider: &str, base: &str) -> bool {
                 "https://generativelanguage.googleapis.com/v1beta/openai"
             )
             | ("xai", "https://api.x.ai/v1")
+            | ("meta", "https://api.meta.ai/v1")
             | ("groq", "https://api.groq.com/openai/v1")
             | ("mistral", "https://api.mistral.ai/v1")
     )
@@ -127,6 +128,7 @@ mod tests {
                 "https://generativelanguage.googleapis.com/v1beta/openai",
             ),
             ("xai", "https://api.x.ai/v1"),
+            ("meta", "https://api.meta.ai/v1"),
             ("groq", "https://api.groq.com/openai/v1"),
             ("mistral", "https://api.mistral.ai/v1"),
         ] {

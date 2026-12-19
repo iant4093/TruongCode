@@ -85,11 +85,32 @@ pub(super) fn tier_cost_usd(model: &ModelSpec, usage: &TokenUsage, tier: Service
         // https://aistudio.google.com/docs/deprecations
         (
             "google",
-            "gemini-4-neon" | "gemini-4-hydrogen" | "gemini-4-carbon" | "gemini-4-argon",
+            "gemini-4-neon" | "gemini-helium" | "gemini-4-hydrogen" | "gemini-4-carbon"
+            | "gemini-4-argon",
         ) => (inclusive(usage, 0.05, 1.0), output),
-        ("google", "gemini-3.8-flash" | "gemini-3.1-flash-lite") => {
-            (inclusive(usage, 0.10, 1.0), output)
+        (
+            "google",
+            "gemini-3.8-flash"
+            | "gemini-3.6-flash"
+            | "gemini-3.5-flash-lite"
+            | "gemini-3.1-flash-lite",
+        ) => (inclusive(usage, 0.10, 1.0), output),
+        // https://dev.meta.ai/docs/pricing-rate-limits
+        // https://dev.meta.ai/docs/prompt-caching
+        ("meta", "muse-ember-1.1") => (inclusive(usage, 0.002 / 0.07, 1.0), output),
+        ("meta", "muse-ember-1.0") => {
+            let multiplier = if usage.input_tokens > 200_000 {
+                3.0
+            } else {
+                1.0
+            };
+            (
+                inclusive(usage, 0.004 / 0.10, 1.0) * multiplier,
+                output * multiplier,
+            )
         }
+        ("meta", "muse-wonder-1.0") => (inclusive(usage, 0.20 / 4.00, 1.0), output),
+        ("meta", "muse-spark-1.3") => (inclusive(usage, 0.15 / 1.25, 1.0), output),
         // https://console.groq.com/docs/prompt-caching
         ("groq", "openai/gpt-oss-20b" | "openai/gpt-oss-120b" | "openai/gpt-oss-safeguard-20b") => {
             (inclusive(usage, 0.50, 1.0), output)
@@ -97,6 +118,8 @@ pub(super) fn tier_cost_usd(model: &ModelSpec, usage: &TokenUsage, tier: Service
         // https://docs.mistral.ai/inference/pricing
         // https://docs.mistral.ai/inference/conversations/advanced/prompt-caching
         ("mistral", "mistral-large-4") => (inclusive(usage, 0.07 / 0.70, 1.0), output),
+        ("mistral", "mistral-5-flash") => (inclusive(usage, 0.025 / 0.21, 1.0), output),
+        ("mistral", "mistral-5-nano") => (inclusive(usage, 0.0125 / 0.105, 1.0), output),
         ("mistral", "zai-glm-5-4") => (inclusive(usage, 0.18 / 1.40, 1.0), output),
         ("mistral", "deepseek-v4-1-flash-1017") => (inclusive(usage, 0.007 / 0.30, 1.0), output),
         _ => return compute_cost_usd(model, usage),

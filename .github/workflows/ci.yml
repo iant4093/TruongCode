@@ -10,6 +10,10 @@ on:
         description: Publish a release after desktop acceptance testing
         type: boolean
         default: false
+      macos_compat:
+        description: Check macOS 15 on Apple Silicon for a non-publishing run
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -65,7 +69,7 @@ jobs:
       matrix:
         include:
           - name: macOS
-            os: macos-latest
+            os: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_compat && !inputs.publish && 'macos-15' || 'macos-latest' }}
             bundles: app,dmg
           - name: Windows
             os: windows-latest
@@ -219,6 +223,27 @@ jobs:
           stage('target/release/bundle', 'release-assets', platformKey(), process.env.VERSION, process.env.SIGNED === 'true');
           NODE
 
+      - name: Verify the macOS installer and updater match
+        if: runner.os == 'macOS'
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          image=release-assets/TruongCode-macOS.dmg
+          hdiutil verify "$image"
+          mount=$(mktemp -d "$RUNNER_TEMP/truongcode-volume.XXXXXXXX")
+          hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount" "$image"
+          trap 'hdiutil detach "$mount"' EXIT
+          app="$mount/TruongCode.app"
+          codesign --verify --deep --strict "$app"
+          actual=$(plutil -extract CFBundleShortVersionString raw -o - "$app/Contents/Info.plist")
+          test "$actual" = "$VERSION"
+          executable=Contents/MacOS/truongcode-desktop
+          test -x "$app/$executable"
+          lipo "$app/$executable" -verify_arch arm64
+          if [[ "$SIGNED" == true ]]; then
+            tar -xOzf release-assets/TruongCode-macOS.app.tar.gz "TruongCode.app/$executable" | cmp - "$app/$executable"
+          fi
+
       - name: Smoke test Windows installation
         if: runner.os == 'Windows'
         shell: pwsh
@@ -234,6 +259,44 @@ jobs:
           if (Test-Path -LiteralPath $loader) {
             $installedLoader = Get-FileHash -LiteralPath (Join-Path $dir 'WebView2Loader.dll')
             if ($installedLoader.Hash -ne (Get-FileHash -LiteralPath $loader).Hash) { throw 'WebView2 loader mismatch' }
+          }
+
+      - name: Launch and close the installed Windows desktop
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $installed = Join-Path $env:RUNNER_TEMP 'TruongCode smoke/truongcode-desktop.exe'
+          $profileRoot = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
+          $env:TRUONGCODE_WORKSPACE = Join-Path $profileRoot 'Empty workspace'
+          $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $profileRoot 'webview'
+          $env:XDG_CONFIG_HOME = Join-Path $profileRoot 'config'
+          $env:XDG_STATE_HOME = Join-Path $profileRoot 'state'
+          $env:XDG_DATA_HOME = Join-Path $profileRoot 'data'
+          New-Item -ItemType Directory -Path $env:TRUONGCODE_WORKSPACE -Force | Out-Null
+          $desktop = Start-Process -FilePath $installed -WorkingDirectory $env:TRUONGCODE_WORKSPACE -PassThru
+          try {
+            $browser = $null
+            $deadline = [DateTime]::UtcNow.AddSeconds(75)
+            do {
+              Start-Sleep -Milliseconds 500
+              $desktop.Refresh()
+              if ($desktop.HasExited) { throw "Desktop exited during launch with $($desktop.ExitCode)" }
+              # A native startup error dialog can have the same title. Require the
+              # workbench's own WebView2 process as well as a responsive window.
+              if ($desktop.MainWindowHandle -ne [IntPtr]::Zero -and $desktop.Responding) {
+                $browser = Get-CimInstance -ClassName Win32_Process -Filter "ParentProcessId = $($desktop.Id) AND Name = 'msedgewebview2.exe'"
+                if ($browser) { break }
+              }
+            } while ([DateTime]::UtcNow -lt $deadline)
+            if (-not $browser) { throw 'The installed workbench did not open a WebView2 window' }
+            if (-not $desktop.CloseMainWindow() -or -not $desktop.WaitForExit(30000)) {
+              throw 'The default window close did not shut down the installed desktop'
+            }
+            if ($desktop.ExitCode -ne 0) { throw "Desktop exited with $($desktop.ExitCode)" }
+          } finally {
+            if (-not $desktop.HasExited) { $desktop.Kill($true) }
+            $desktop.Dispose()
           }
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

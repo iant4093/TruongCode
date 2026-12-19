@@ -172,7 +172,7 @@ import {
   type ImageZoomState,
 } from '../lib/imageViewer';
 import { ImageZoomViewer } from './ImageZoomViewer';
-import { MarkdownView } from './MarkdownView';
+import { MarkdownFilePreview } from './MarkdownFilePreview';
 import { MermaidDiagram } from './MermaidDiagram';
 import {
   getContextMenuRequest,
@@ -301,6 +301,7 @@ export function FileViewer({
   // T105: the watch seq this viewer mounted with is never re-applied.
   const watchSeqRef = useRef(watchEvent?.seq ?? 0);
   const watchProbeRef = useRef(0);
+  const [checkingPreview, setCheckingPreview] = useState(false);
   // T119 table tools. Sort/filter state lives here (not inside the preview
   // renderer) so Preview↔Source keeps it while the viewer stays mounted. The
   // raw state is reconciled against every parsed snapshot: a different path,
@@ -372,6 +373,7 @@ export function FileViewer({
     setFreshness('current');
     setJustUpdated(false);
     setRefreshing(false);
+    setCheckingPreview(false);
     setMediaRefreshKey(0);
     setImageZoom(initialImageZoom());
     setImageFullscreen(false);
@@ -625,6 +627,7 @@ export function FileViewer({
     if (target.trim().length === 0) return undefined;
     const seq = ++watchProbeRef.current;
     let cancelled = false;
+    if (previewKind === 'markdown') setCheckingPreview(true);
     const apply = (reading: FileFreshness) => {
       if (cancelled || seq !== watchProbeRef.current || activePathRef.current !== target) return;
       if (reading === 'removed') {
@@ -649,6 +652,9 @@ export function FileViewer({
       .catch(() => {
         // Stat failed: fall back to the coarse watcher hint.
         apply(watch.kind === 'removed' ? 'removed' : 'changed');
+      })
+      .finally(() => {
+        if (!cancelled && seq === watchProbeRef.current) setCheckingPreview(false);
       });
     return () => {
       cancelled = true;
@@ -856,11 +862,16 @@ export function FileViewer({
             <p>This file is empty.</p>
           </div>
         ) : (
-          <div className="file-preview-scroll" onClick={handlePreviewClick}>
-            <div className="file-preview-markdown" data-markdown-preview>
-              <MarkdownView text={model.content} mermaid={renderMermaid} />
-            </div>
-          </div>
+          <MarkdownFilePreview
+            file={loaded} text={model.content} mermaid={renderMermaid}
+            context={suspended ? undefined : fileContext}
+            revision={JSON.stringify([path, watchEvent?.seq, mediaRefreshKey])}
+            blocked={loaded.truncated ? 'Switch to Source to quote complete lines from a partial file.'
+              : refreshing || checkingPreview ? 'Checking this file…'
+              : freshness !== 'current' ? 'Refresh the file before quoting.' : undefined}
+            ready={() => !refreshInFlightRef.current && activePathRef.current === loaded.path}
+            onClick={handlePreviewClick}
+          />
         )}
       </div>
     );
