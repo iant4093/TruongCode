@@ -618,13 +618,8 @@ impl AppState {
             }
         }
 
-        if !alt && !shift && key.code == KeyCode::Enter {
-            if let Some(effects) = self.typed_navigation() {
-                return effects;
-            }
-        }
-
-        // 7. Completion popup navigation and acceptance.
+        // 7. A file completion owns Enter even inside a slash-command draft.
+        // Choosing a filename must never also run /cd or request Fast mode.
         let popup_open = self.overlay.is_completion();
         if popup_open {
             match key.code {
@@ -639,6 +634,12 @@ impl AppState {
                 KeyCode::Enter if !alt && !shift => return self.accept_overlay_selection(),
                 KeyCode::Tab => return self.accept_overlay_selection(),
                 _ => {}
+            }
+        }
+
+        if !alt && !shift && key.code == KeyCode::Enter {
+            if let Some(effects) = self.typed_navigation() {
+                return effects;
             }
         }
 

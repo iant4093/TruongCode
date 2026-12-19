@@ -565,3 +565,30 @@ fn completion_paths_remain_literal_and_ranges_require_idle_chat_drafts() {
     };
     assert_eq!(review.ticket.label(), "src/demo.rs#1");
 }
+
+#[test]
+fn accepting_a_file_never_dispatches_a_command_until_a_separate_enter() {
+    let mut state = AppState::new("/workspace").with_workspace_files(vec!["src/demo.rs".into()]);
+    state.session_id = Some(Uuid::new_v4());
+    for command in ["/fast", "/cd", "/open"] {
+        for query in ["src/demo.rs#2", "missing.txt#1", "missing.txt"] {
+            let draft = format!("{command} @{query}");
+            state.composer.set_text(&draft);
+            state.refresh_completion_overlay();
+            assert!(matches!(state.overlay, Overlay::Files { .. }));
+            assert!(press_key(&mut state, KeyCode::Enter).is_empty());
+            assert_eq!(state.composer.text(), draft);
+            assert!(matches!(state.overlay, Overlay::Files { .. }));
+        }
+        state.composer.set_text(&format!("{command} @src/demo"));
+        state.refresh_completion_overlay();
+        assert!(press_key(&mut state, KeyCode::Enter).is_empty());
+        assert_eq!(state.composer.text(), format!("{command} src/demo.rs "));
+        assert!(state.overlay.is_none());
+    }
+    state.composer.set_text("/cd @src/demo");
+    state.refresh_completion_overlay();
+    assert!(press_key(&mut state, KeyCode::Enter).is_empty());
+    assert!(matches!(press_key(&mut state,KeyCode::Enter).as_slice(),
+        [Effect::ChangeDirectory{path:Some(path),..}] if path == "src/demo.rs"));
+}

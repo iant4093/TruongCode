@@ -110,13 +110,14 @@ impl Destination {
         self.check(configured, name)?;
         let folder = self.folder();
         if self.folder_id.is_none() {
-            let mut options = fs::DirBuilder::new();
             #[cfg(unix)]
-            {
+            let created = {
                 use std::os::unix::fs::DirBuilderExt;
-                options.mode(0o700);
-            }
-            options.create(&folder).map_err(|_| WRITE)?;
+                fs::DirBuilder::new().mode(0o700).create(&folder)
+            };
+            #[cfg(not(unix))]
+            let created = fs::create_dir(&folder);
+            created.map_err(|_| WRITE)?;
             self.folder_id = Some(directory_id(&folder).map_err(|_| FOLDER)?);
         }
         let target = self.check(configured, name)?;
