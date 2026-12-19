@@ -25,7 +25,6 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
 
 use opencode_core::event::TurnStopReason;
-use opencode_core::image::image_label;
 use opencode_core::mode::AgentMode;
 use opencode_core::permission::{PermissionAction, PermissionDecision, PermissionRequest};
 use opencode_core::todo::TodoStatus;
@@ -812,8 +811,12 @@ fn render_tool_card(
     }
     if !card.images.is_empty() {
         for image in &card.images {
+            let label = match super::media::safe_name(image.name.as_deref()) {
+                Some(name) => format!("    [image: {name}]"),
+                None => "    [image]".to_owned(),
+            };
             out.push(Line::from(Span::styled(
-                format!("    {}", image_label(image)),
+                label,
                 Style::new().fg(theme.accent_soft),
             )));
         }

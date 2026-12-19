@@ -163,6 +163,9 @@ async fn gallery_obeys_visible_replay_and_tool_detail_boundaries_and_drops_stale
     ];
     host.state.mini_replay = Some(2);
     host.state.begin_session(&row, &source);
+    let transcript = rendered_screen(&host.state);
+    assert!(transcript.contains("[image: safe.png]"));
+    assert!(!transcript.contains("outside/path") && !transcript.contains('\u{1b}'));
     submit_draft(&mut host, "/media").await;
     let Overlay::Media(menu) = &host.state.overlay else {
         panic!("expected gallery")

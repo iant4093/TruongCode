@@ -124,7 +124,9 @@ it('matches source text only and leaves line selection and chat context untouche
   type('Word');
   key('Enter');
   expect(status()).toBe('2 of 3');
-  expect(get('[data-selected]').dataset.line).toBe('2');
+  expect(get('.file-tab[data-selected] [role=tab]').getAttribute('aria-label')).toBe(file.path);
+  expect(container.querySelectorAll('.file-viewer-line[data-selected]')).toHaveLength(1);
+  expect(get('.file-viewer-line[data-selected]').dataset.line).toBe('2');
   expect(get('.file-context-bar [role=status]').textContent).toBe('Line 2');
   key('L', { code: 'KeyL', shiftKey: true, ctrlKey: true });
   expect(onAdd).not.toHaveBeenCalled();
@@ -145,7 +147,8 @@ it('keeps the query on refresh, clears stale selection and hits and forgets it o
   expect(input().value).toBe('word');
   expect(status()).toBe('1 of 2');
   expect(current()).toBe('0');
-  expect(get('[data-selected]')).toBeNull();
+  expect(get('.file-tab[data-selected] [role=tab]').getAttribute('aria-label')).toBe(file.path);
+  expect(get('.file-viewer-line[data-selected]')).toBeNull();
   render({ fileContext: context, file: { ...file, content: 'absent' } });
   expect(status()).toBe('No matches');
   expect(get('.file-find-highlights')).toBeNull();
