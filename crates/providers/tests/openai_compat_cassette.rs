@@ -1538,6 +1538,106 @@ async fn replay_deltas(deltas: Vec<Value>) -> Vec<Result<StreamChunk, ProviderEr
 }
 
 #[tokio::test]
+async fn chat_content_arrays_preserve_order_without_opaque_fields_or_duplicate_reasoning() {
+    let chunks = replay_deltas(vec![
+        json!({"content":[
+            {"type":"text","text":"before"},
+            {"type":"thinking","thinking":[
+                {"type":"text","text":"Caf"},
+                {"type":"encrypted","text":"PRIVATE-inner"},
+                {"text":"é"}
+            ],"signature":"PRIVATE-signature"},
+            {"type":"redacted_thinking","text":"PRIVATE-redacted"},
+            {"type":"reasoning.encrypted","text":"PRIVATE-key","data":"PRIVATE-body"},
+            {"type":"output_text","text":"first"}
+        ], "reasoning_content":"duplicate", "reasoning_details":[
+            {"type":"reasoning.text","text":"duplicate"}
+        ]}),
+        json!({"content":[{"type":"thinking","thinking":"again"}]}),
+        json!({"content":[{"type":"thinking","thinking":[{"type":"text","text":"!"}]}]}),
+        json!({"content":" last"}),
+    ])
+    .await;
+    let chunks = ok_chunks(&chunks);
+    assert_eq!(
+        chunks
+            .iter()
+            .filter(|chunk| matches!(chunk, StreamChunk::ProviderReplay(_)))
+            .count(),
+        2,
+        "one private origin per thinking run"
+    );
+    assert!(!serde_json::to_string(&chunks).unwrap().contains("PRIVATE"));
+    assert_eq!(
+        chunks
+            .into_iter()
+            .filter(|chunk| !matches!(chunk, StreamChunk::ProviderReplay(_)))
+            .cloned()
+            .collect::<Vec<_>>(),
+        vec![
+            StreamChunk::TextDelta("before".into()),
+            StreamChunk::ReasoningDelta("Caf".into()),
+            StreamChunk::ReasoningDelta("é".into()),
+            StreamChunk::TextDelta("first".into()),
+            StreamChunk::ReasoningDelta("again".into()),
+            StreamChunk::ReasoningDelta("!".into()),
+            StreamChunk::TextDelta(" last".into()),
+            StreamChunk::Done {
+                stop_reason: "stop".into()
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn chat_typed_refusals_take_precedence_over_aliases_and_do_not_emit_opaque_units() {
+    let chunks = replay_deltas(vec![json!({"content":[
+            {"type":"refusal","refusal":"Unavailable."},
+            {"type":"future","text":"must not appear"},
+            {"type":"thinking","thinking":[{"type":"encrypted","data":"SECRET"}]}
+        ],"refusal":"duplicate"})])
+    .await;
+    assert_eq!(
+        ok_chunks(&chunks),
+        vec![
+            &StreamChunk::TextDelta("Unavailable.".into()),
+            &StreamChunk::Done {
+                stop_reason: "refusal".into()
+            }
+        ]
+    );
+}
+
+#[tokio::test]
+async fn chat_late_content_and_tools_fail_closed_but_keep_trailing_usage() {
+    for late in [
+        json!({"content":[{"type":"text","text":"late"}]}),
+        json!({"content":[{"type":"thinking","thinking":"late"}]}),
+        json!({"tool_calls":[{"index":0,"id":"late","function":{"name":"edit","arguments":"{}"}}]}),
+    ] {
+        let server = MockServer::start(vec![CassetteTurn {
+            status: 200,
+            headers: HashMap::new(),
+            sse_frames: vec![
+                "data: {\"choices\":[{\"delta\":{\"content\":\"first\"},\"finish_reason\":\"stop\"}]}\n\n".into(),
+                format!("data: {}\n\n", json!({"choices":[{"delta":late}]})),
+                "data: {\"usage\":{\"completion_tokens\":7},\"choices\":[]}\n\ndata: [DONE]\n\n".into(),
+            ],
+        }]).await;
+        let result = collect_chunks(&provider(&server.base_url), base_request()).await;
+        assert!(
+            matches!(result.as_slice(), [
+            Ok(StreamChunk::TextDelta(text)),
+            Ok(StreamChunk::Usage(usage)),
+            Err(ProviderError::Stream { message })
+        ] if text == "first" && usage.output_tokens == 7 && !message.contains("late")),
+            "{result:?}"
+        );
+        assert_eq!(server.requests().len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn custom_google_chat_route_keeps_its_effort_and_ignores_native_signatures() {
     let delta = json!({"choices":[{
         "delta":{"tool_calls":[{

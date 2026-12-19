@@ -61,12 +61,42 @@ function models(ids: string[]): ModelDto[] {
 }
 
 describe('UI preference defaults', () => {
+  it('keeps source line wrapping independent of wrapped transcript code', () => {
+    const storage = memoryStorage();
+    expect(parsePreferences({ wrapFileLines: 'yes', wrapCodeBlocks: true })).toMatchObject({
+      wrapFileLines: false, wrapCodeBlocks: true,
+    });
+    savePreferences(parsePreferences({ wrapFileLines: true }), storage);
+    expect(loadPreferences(storage)).toMatchObject({ wrapFileLines: true, wrapCodeBlocks: false });
+  });
+
+  it('restores each timeline preference independently and preserves unrelated saved controls', () => {
+    const storage = memoryStorage();
+    const settings = {
+      timelineWidth: 'wide', wrapCodeBlocks: true, foldUserMessages: true, scrollToBottomOnSubmit: false,
+      zoom: 110, spellcheck: false,
+    };
+    savePreferences(parsePreferences(settings), storage);
+    expect(loadPreferences(storage)).toMatchObject(settings);
+    expect(parsePreferences({ ...settings, timelineWidth: 'full', foldUserMessages: 'yes',
+      wrapCodeBlocks: 1, scrollToBottomOnSubmit: 0 })).toMatchObject({
+      timelineWidth: 'comfortable', foldUserMessages: false, wrapCodeBlocks: false, scrollToBottomOnSubmit: true,
+      zoom: 110, spellcheck: false,
+    });
+    expect(parsePreferences({ timelineWidth: 'focused' }).timelineWidth).toBe('focused');
+  });
+
   it('matches the defaults: spellcheck on, auto-accept fallback off, dark, 100%, system motion, all models visible (no Show agent field since T60)', () => {
     expect(DEFAULT_PREFERENCES).toEqual({
       spellcheck: true,
       autoAcceptPermissions: false,
       followUpBehavior: 'steer',
       questionSubmitKey: 'enter',
+      timelineWidth: 'comfortable',
+      wrapCodeBlocks: false,
+      wrapFileLines: false,
+      foldUserMessages: false,
+      scrollToBottomOnSubmit: true,
       colorScheme: 'dark',
       themePreset: 'default',
       zoom: 100,

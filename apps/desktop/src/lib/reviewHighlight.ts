@@ -199,7 +199,8 @@ function segmentsForLine(
   return segments;
 }
 
-function tokenizeSide(
+/** Keep multiline grammar state and verify exact text before rendering. */
+export function tokenizeLines(
   lines: readonly string[],
   language: string,
   theme?: CodeThemeId,
@@ -270,8 +271,8 @@ export function buildReviewHighlight(
             newOrder.push(lineIndex);
           }
         });
-        const oldTokens = tokenizeSide(oldLines, language, options.theme);
-        const newTokens = tokenizeSide(newLines, language, options.theme);
+        const oldTokens = tokenizeLines(oldLines, language, options.theme);
+        const newTokens = tokenizeLines(newLines, language, options.theme);
         if (oldTokens === null || newTokens === null) return null;
         oldOrder.forEach((lineIndex, order) => {
           const segments = oldTokens[order];

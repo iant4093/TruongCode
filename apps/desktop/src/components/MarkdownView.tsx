@@ -22,6 +22,7 @@ import type { FC, MouseEvent } from 'react';
 import { copyToClipboard } from '../lib/clipboard';
 import { ensureHighlighter, highlightCode, isHighlighterReady } from '../lib/highlight';
 import { renderMarkdown, type MarkdownOptions } from '../lib/markdown';
+import { replyTarget, type FileNavigation } from '../lib/fileNavigation';
 import { splitMermaidFences } from '../lib/mermaidFences';
 import { APPEARANCE_CHANGE_EVENT } from '../lib/preferences';
 import {
@@ -37,6 +38,7 @@ const MarkdownViewImpl: FC<{
   sessionLinks?: ReadonlyMap<string, SessionLinkTarget>;
   /** T44: open a session chip target (stable callback); enables session chips. */
   onOpenSessionLink?: (sessionId: string) => void;
+  navigation?: FileNavigation;
   /**
    * T104: render ```mermaid fences as live diagrams (FileViewer Markdown
    * preview passes `true` for `.md`/`.markdown`; default keeps code blocks).
@@ -46,7 +48,7 @@ const MarkdownViewImpl: FC<{
    * becomes a diagram.
    */
   mermaid?: boolean | 'closed';
-}> = ({ text, sessionLinks, onOpenSessionLink, mermaid = false }) => {
+}> = ({ text, sessionLinks, onOpenSessionLink, navigation, mermaid = false }) => {
   const [ready, setReady] = useState<boolean>(() => isHighlighterReady());
   const [appearanceTick, setAppearanceTick] = useState(0);
   const timers = useRef<Set<number>>(new Set());
@@ -83,6 +85,7 @@ const MarkdownViewImpl: FC<{
 
   const renderOptions = useMemo<MarkdownOptions>(
     () => ({
+      workspace: navigation?.workspace,
       ...(ready ? { highlight: highlightCode } : {}),
       ...(onOpenSessionLink
         ? {
@@ -93,7 +96,7 @@ const MarkdownViewImpl: FC<{
           }
         : {}),
     }),
-    [ready, appearanceTick, sessionLinks, onOpenSessionLink],
+    [ready, appearanceTick, sessionLinks, onOpenSessionLink, navigation?.workspace],
   );
 
   // T104: with `mermaid` enabled, split fences before rendering so only the
@@ -123,6 +126,16 @@ const MarkdownViewImpl: FC<{
 
   async function handleClick(event: MouseEvent<HTMLDivElement>) {
     const target = event.target instanceof Element ? event.target : null;
+    const link = target?.closest<HTMLElement>('[data-reply-link],a[href]');
+    if (navigation && link && event.currentTarget.contains(link)) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.button !== 0) return;
+      const destination = replyTarget(link.dataset.replyLink ?? link.getAttribute('href') ?? '', navigation.workspace);
+      if (destination) navigation.open(destination, link);
+      return;
+    }
+    if (event.type === 'auxclick') return;
     // T44: session chips are real <button>s; Enter/Space and click both land
     // here. The raw stored message text is never touched.
     const sessionChip = target?.closest<HTMLElement>('[data-session-id]');
@@ -160,7 +173,7 @@ const MarkdownViewImpl: FC<{
   // separately in `lib/mermaid.ts`).
   if (rendered.kind === 'mixed') {
     return (
-      <div className="md-body" onClick={(event) => void handleClick(event)}>
+      <div className="md-body" onClick={handleClick} onAuxClick={handleClick}>
         {rendered.segments.map((segment, index) =>
           segment.kind === 'markdown' ? (
             segment.html.length > 0 ? (
@@ -183,7 +196,8 @@ const MarkdownViewImpl: FC<{
   return (
     <div
       className="md-body"
-      onClick={(event) => void handleClick(event)}
+      onClick={handleClick}
+      onAuxClick={handleClick}
       dangerouslySetInnerHTML={{ __html: rendered.html }}
     />
   );

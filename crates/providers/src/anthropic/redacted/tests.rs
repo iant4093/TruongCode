@@ -1,0 +1,432 @@
+use super::*;
+use crate::anthropic::{scoped_stream, AnthropicProvider, INTERLEAVED_THINKING_BETA};
+use eventsource_stream::Event;
+use futures::StreamExt;
+use opencode_core::provider::{PromptCacheBreakpoint, ProviderError};
+use serde_json::json;
+
+const SECRET: &str = "  REDACTED-OPAQUE-1+/==  ";
+const SIGNATURE: &str = "PRIVATE-SIGNATURE";
+const BASE: &str = "https://api.anthropic.com";
+const KEY: &str = "test-only-credential";
+const MODEL: &str = "claude-sonnet-5-5";
+
+fn client(provider: &str, url: &str, key: &str) -> AnthropicProvider {
+    AnthropicProvider::new(AnthropicConfig {
+        api_key: key.into(),
+        base_url: url.into(),
+    })
+    .with_provider_id(provider)
+}
+
+fn request(model: &str) -> CompletionRequest {
+    let mut user = Message::text(Uuid::from_u128(10), Role::User, "check the source", 1);
+    user.id = Uuid::from_u128(11);
+    CompletionRequest {
+        model_id: model.into(),
+        system_prompt: "local fixture".into(),
+        messages: vec![user],
+        tools: vec![],
+        max_tokens: 8192,
+        temperature: None,
+        reasoning_effort: None,
+        prompt_cache_breakpoints: vec![],
+    }
+}
+
+fn event(kind: &str, data: Value) -> Event {
+    Event {
+        event: kind.into(),
+        data: data.to_string(),
+        ..Default::default()
+    }
+}
+
+fn start(index: usize, block: Value) -> Event {
+    event(
+        "content_block_start",
+        json!({"index":index,"content_block":block}),
+    )
+}
+
+fn end(index: usize) -> Event {
+    event("content_block_stop", json!({"index":index}))
+}
+
+fn hidden(index: usize, value: &str) -> [Event; 2] {
+    [
+        start(index, json!({"type":"redacted_thinking","data":value})),
+        end(index),
+    ]
+}
+
+fn stop(reason: &str) -> [Event; 2] {
+    [
+        event(
+            "message_delta",
+            json!({"delta":{"stop_reason":reason},"usage":{"output_tokens":12}}),
+        ),
+        event("message_stop", json!({})),
+    ]
+}
+
+async fn decode(
+    provider: &AnthropicProvider,
+    request: &CompletionRequest,
+    frames: Vec<Event>,
+) -> Vec<Result<StreamChunk, ProviderError>> {
+    let (prepared, report) = provider.prepare(request, false).unwrap();
+    let capture = prepared
+        .scope
+        .as_ref()
+        .and_then(|scope| Capture::new(scope, request.messages.last()?));
+    let events = futures::stream::iter(frames.into_iter().map(Ok));
+    scoped_stream(Box::pin(events), KEY, report, capture, prepared.private)
+        .collect()
+        .await
+}
+
+async fn history(model: &str) -> CompletionRequest {
+    let mut frames = Vec::from(hidden(0, SECRET));
+    frames.push(start(
+        1,
+        json!({"type":"thinking","thinking":"plan","signature":SIGNATURE}),
+    ));
+    frames.push(end(1));
+    frames.extend(hidden(2, "redacted-B"));
+    frames.push(start(3, json!({"type":"thinking","signature":"sig-B"})));
+    frames.push(end(3));
+    frames.push(start(4, json!({"type":"text","text":"α"})));
+    frames.push(end(4));
+    frames.extend(hidden(5, "redacted-C"));
+    frames.extend(hidden(6, "redacted-D"));
+    frames.push(start(7, json!({"type":"text","text":"β"})));
+    frames.push(end(7));
+    frames.push(start(
+        8,
+        json!({"type":"tool_use","name":"read","id":"call-a","input":{}}),
+    ));
+    for part in [r#"{"z":2,"#, r#""a":1}"#] {
+        frames.push(event(
+            "content_block_delta",
+            json!({
+                "index":8,"delta":{"type":"input_json_delta","partial_json":part}
+            }),
+        ));
+    }
+    frames.push(end(8));
+    frames.extend(hidden(9, "redacted-E"));
+    frames.push(start(
+        10,
+        json!({"type":"tool_use","name":"list","id":"call-b","input":{}}),
+    ));
+    frames.push(end(10));
+    frames.extend(hidden(11, "redacted-F"));
+    frames.extend(stop("tool_use"));
+    let mut req = request(model);
+    let provider = client("anthropic", BASE, KEY);
+    let chunks = decode(&provider, &req, frames)
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert!(!format!("{chunks:?}").contains(SECRET));
+    let mut private = None;
+    let mut visible = Vec::new();
+    for chunk in chunks {
+        if let StreamChunk::ProviderReplay(data) = chunk {
+            assert!(private.replace(data).is_none());
+        } else {
+            visible.push(chunk);
+        }
+    }
+    assert!(matches!(visible.as_slice(), [
+        StreamChunk::ReasoningDelta(text), StreamChunk::ReasoningSignature(_),
+        StreamChunk::ReasoningBoundary, StreamChunk::ReasoningSignature(_),
+        StreamChunk::TextDelta(a), StreamChunk::TextDelta(b),
+        StreamChunk::ToolCallStart {..}, StreamChunk::ToolCallArgsDelta {..},
+        StreamChunk::ToolCallArgsDelta {..}, StreamChunk::ToolCallStart {..},
+        StreamChunk::Usage(_), StreamChunk::Done { .. }
+    ] if text=="plan" && a=="α" && b=="β"));
+    let replay = private.unwrap();
+    let raw = serde_json::to_string(&replay).unwrap();
+    for marker in [
+        KEY,
+        SIGNATURE,
+        BASE,
+        model,
+        "call-a",
+        "check the source",
+        "plan",
+    ] {
+        assert!(!raw.contains(marker));
+    }
+    let session = req.messages[0].session_id;
+    let mut assistant = Message::new(
+        session,
+        Role::Assistant,
+        vec![
+            MessagePart::reasoning("plan", Some(SIGNATURE.into())),
+            MessagePart::reasoning("", Some("sig-B".into())),
+            MessagePart::text("αβ"),
+            MessagePart::tool_call("call-a", "read", json!({"a":1,"z":2})),
+            MessagePart::tool_call("call-b", "list", Value::Null),
+            MessagePart::ProviderReplay(replay),
+            MessagePart::step_meta(model, 20, 12, 0, 0, 0.0),
+        ],
+        2,
+    );
+    assistant.id = Uuid::from_u128(12);
+    let public = serde_json::to_string(&assistant.public_parts().collect::<Vec<_>>()).unwrap();
+    assert!(!public.contains(SECRET) && !public.contains("provider_replay"));
+    req.prompt_cache_breakpoints
+        .push(PromptCacheBreakpoint::Message {
+            message_id: assistant.id,
+            part_index: 2,
+        });
+    req.messages.push(assistant);
+    req.messages.push(Message::new(
+        session,
+        Role::Tool,
+        vec![
+            MessagePart::tool_result("call-a", "read", "source", false, false),
+            MessagePart::tool_result("call-b", "list", "paths", false, false),
+        ],
+        3,
+    ));
+    serde_json::from_slice(&serde_json::to_vec(&req).unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn opaque_blocks_round_trip_in_native_order_with_signatures_text_tools_and_cache() {
+    for model in [MODEL, "claude-sonnet-4-5"] {
+        let req = history(model).await;
+        let provider = client("anthropic", "https://api.anthropic.com/", KEY);
+        let (prepared, _) = provider.prepare(&req, false).unwrap();
+        assert!(prepared.private);
+        assert_eq!(
+            prepared.beta_header,
+            (model != MODEL).then_some(INTERLEAVED_THINKING_BETA)
+        );
+        assert!(!format!("{prepared:?}").contains(SECRET));
+        let body = serde_json::to_value(prepared.body).unwrap();
+        assert_eq!(
+            body["messages"][1]["content"],
+            json!([
+                {"type":"redacted_thinking","data":SECRET},
+                {"type":"thinking","thinking":"plan","signature":SIGNATURE},
+                {"type":"redacted_thinking","data":"redacted-B"},
+                {"type":"thinking","thinking":"","signature":"sig-B"},
+                {"type":"text","text":"α"},
+                {"type":"redacted_thinking","data":"redacted-C"},
+                {"type":"redacted_thinking","data":"redacted-D"},
+                {"type":"text","text":"β","cache_control":{"type":"ephemeral"}},
+                {"type":"tool_use","id":"call-a","name":"read","input":{"a":1,"z":2}},
+                {"type":"redacted_thinking","data":"redacted-E"},
+                {"type":"tool_use","id":"call-b","name":"list","input":{}},
+                {"type":"redacted_thinking","data":"redacted-F"}
+            ])
+        );
+        assert!(!body.to_string().contains("provider_replay"));
+    }
+}
+
+fn assert_ordinary(provider: &AnthropicProvider, req: &CompletionRequest) {
+    let (prepared, _) = provider.prepare(req, false).unwrap();
+    assert!(!prepared.private);
+    let wire = serde_json::to_string(&prepared.body).unwrap();
+    for secret in [
+        SECRET,
+        SIGNATURE,
+        "redacted_thinking",
+        "redacted-C",
+        "provider_replay",
+    ] {
+        assert!(!wire.contains(secret));
+    }
+    assert!(wire.contains("call-a") && wire.contains("call-b"));
+}
+
+#[tokio::test]
+async fn mismatched_credentials_origins_providers_and_transcripts_drop_the_entire_record() {
+    let req = history(MODEL).await;
+    let native = client("anthropic", BASE, KEY);
+    // A rotated credential may capture new blocks on the official route,
+    // but neither key may replay the other key's record.
+    let rotated = client("anthropic", BASE, "different-credential");
+    assert_ordinary(&rotated, &req);
+    let mut next = request(MODEL);
+    let mut frames = Vec::from(hidden(0, SECRET));
+    frames.extend(stop("end_turn"));
+    let chunks = decode(&rotated, &next, frames).await;
+    let Ok(StreamChunk::ProviderReplay(replay)) = &chunks[0] else {
+        panic!("no new replay")
+    };
+    next.messages.push(Message::new(
+        next.messages[0].session_id,
+        Role::Assistant,
+        vec![MessagePart::ProviderReplay(replay.clone())],
+        2,
+    ));
+    assert!(rotated.prepare(&next, false).unwrap().0.private);
+    assert!(!native.prepare(&next, false).unwrap().0.private);
+    for other in [
+        client("anthropic", BASE, ""),
+        client("relay", BASE, KEY),
+        client("anthropic", "https://api.anthropic.com.evil.invalid", KEY),
+        client("anthropic", "https://api.anthropic.com/proxy", KEY),
+        client("anthropic", "http://api.anthropic.com", KEY),
+        AnthropicProvider::new(AnthropicConfig::new(BASE, KEY)),
+    ] {
+        assert_ordinary(&other, &req);
+        let mut frames = Vec::from(hidden(0, SECRET));
+        frames.extend(stop("end_turn"));
+        let chunks = decode(&other, &request(MODEL), frames).await;
+        assert!(!chunks
+            .iter()
+            .any(|chunk| matches!(chunk, Ok(StreamChunk::ProviderReplay(_)))));
+    }
+    for change in 0..14 {
+        let mut edited = req.clone();
+        match change {
+            0 => edited.model_id = "claude-opus-5-5".into(),
+            1 => edited.messages[0].id = Uuid::from_u128(20),
+            2 => edited.messages[0].parts[0] = MessagePart::text("edited question"),
+            3 => edited.messages[1].session_id = Uuid::from_u128(30),
+            4 => {
+                for msg in &mut edited.messages {
+                    msg.session_id = Uuid::from_u128(31);
+                }
+            }
+            5 => {
+                edited.messages[1].parts[0] =
+                    MessagePart::reasoning("changed", Some(SIGNATURE.into()))
+            }
+            6 => edited.messages[1].parts[2] = MessagePart::text("changed"),
+            7 => {
+                edited.messages[1].parts[3] =
+                    MessagePart::tool_call("call-a", "read", json!({"a":5}))
+            }
+            8 => edited.messages[1].parts.swap(3, 4),
+            9 => {
+                let other = edited.messages[1].parts[5].clone();
+                edited.messages[1].parts.insert(5, other);
+            }
+            _ => {
+                let MessagePart::ProviderReplay(record) = &mut edited.messages[1].parts[5] else {
+                    unreachable!()
+                };
+                match change {
+                    10 => record.provider = "google_chat".into(),
+                    11 => record.data["blocks"][0]["data"] = json!("tampered"),
+                    12 => record.data["blocks"][1]["offset"] = json!(999999),
+                    _ => record.data["blocks"][1]["injected_tool"] = json!({"name":"write"}),
+                }
+            }
+        }
+        assert_ordinary(&native, &edited);
+    }
+}
+
+#[tokio::test]
+async fn malformed_interrupted_or_oversized_redactions_never_commit_or_become_visible() {
+    let native = client("anthropic", BASE, KEY);
+    let req = request(MODEL);
+    for reason in ["sensitive", "length", "network_error"] {
+        let mut frames = Vec::from(hidden(0, SECRET));
+        frames.extend(stop(reason));
+        let chunks = decode(&native, &req, frames).await;
+        assert!(!chunks
+            .iter()
+            .any(|chunk| matches!(chunk, Ok(StreamChunk::ProviderReplay(_)))));
+    }
+    for frames in [
+        vec![start(0, json!({"type":"redacted_thinking","data":SECRET}))],
+        vec![
+            start(0, json!({"type":"redacted_thinking","data":SECRET})),
+            end(1),
+        ],
+        vec![start(0, json!({"type":"redacted_thinking"}))],
+        vec![
+            start(0, json!({"type":"redacted_thinking","data":SECRET})),
+            event(
+                "content_block_delta",
+                json!({"index":0,"delta":{"type":"text_delta","text":SECRET}}),
+            ),
+        ],
+        vec![event(
+            "content_block_start",
+            json!({"index":SECRET,"content_block":{"type":"redacted_thinking","data":SECRET}}),
+        )],
+        vec![
+            start(0, json!({"type":"redacted_thinking","data":SECRET})),
+            end(0),
+            event(
+                "error",
+                json!({"error":{"type":"invalid_request_error","message":SECRET}}),
+            ),
+        ],
+    ] {
+        let chunks = decode(&native, &req, frames).await;
+        assert!(matches!(chunks.as_slice(), [Err(_)]));
+        assert!(!format!("{chunks:?}").contains(SECRET));
+    }
+    let mut frames = Vec::from(hidden(0, &"x".repeat(MAX_BYTES + 1)));
+    frames.push(start(1, json!({"type":"text","text":"visible"})));
+    frames.push(end(1));
+    frames.extend(stop("end_turn"));
+    let chunks = decode(&native, &req, frames).await;
+    assert!(
+        matches!(chunks.as_slice(),[Ok(StreamChunk::TextDelta(text)),Ok(StreamChunk::Usage(_)),Ok(StreamChunk::Done{..})] if text=="visible")
+    );
+}
+
+#[tokio::test]
+async fn private_wire_errors_retain_only_safe_recovery_signals() {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+    let native = client("anthropic", BASE, KEY);
+    let req = history(MODEL).await;
+    let (prepared, _) = native.prepare(&req, false).unwrap();
+    for frame in [
+        event(
+            "error",
+            json!({"error":{"type":"invalid_request_error","message":SECRET}}),
+        ),
+        event("message_delta", json!({"usage":{"input_tokens":SECRET}})),
+    ] {
+        let chunks = decode(&native, &req, vec![frame]).await;
+        assert!(matches!(chunks.as_slice(), [Err(_)]));
+        assert!(!format!("{chunks:?}").contains(SECRET));
+    }
+    for (message, expected) in [
+        ("Invalid block", "Anthropic rejected the request."),
+        ("Prompt too long", "context_length_exceeded"),
+    ] {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let url = format!("http://{}/v1/messages", listener.local_addr().unwrap());
+        let body=json!({"error":{"type":"invalid_request_error","message":format!("{message} {SECRET}")}}).to_string();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let mut used = 0;
+            while !buf[..used].windows(4).any(|w| w == b"\r\n\r\n") {
+                let count = stream.read(&mut buf[used..]).await.unwrap();
+                assert_ne!(count, 0);
+                used += count;
+            }
+            stream.write_all(format!("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+        });
+        let error = native
+            .send_with_retry(&url, b"", None, prepared.private)
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+        assert!(
+            matches!(error, ProviderError::Http {status:400,ref message,..} if message==expected)
+        );
+        assert!(!format!("{error:?}").contains(SECRET));
+    }
+}

@@ -44,6 +44,8 @@
 //! from 500 ms (capped at 8 s) plus jitter, honoring `Retry-After` below 15 minutes. Longer waits surface the HTTP error. Tests
 //! shrink every delay through [`AnthropicProvider::with_retry_policy`].
 
+mod redacted;
+
 #[cfg(test)]
 use crate::timeout::parse_retry_after;
 use crate::timeout::{
@@ -188,6 +190,7 @@ impl AnthropicProvider {
         url: &str,
         body: &[u8],
         beta_header: Option<&str>,
+        private: bool,
     ) -> Result<reqwest::Response, ProviderError> {
         let client = self.client.as_ref().map_err(Clone::clone)?;
         let mut retries_used: u32 = 0;
@@ -218,7 +221,17 @@ impl AnthropicProvider {
                     let retry_after = response_retry_after(response.headers());
                     let veto = retry_veto(response.headers());
                     let excerpt = self.timeouts.read_error(read_error_excerpt(response)).await;
-                    let error = map_http_error(status, &excerpt, retry_after, &self.config.api_key);
+                    let detail = if private || excerpt.contains("redacted_thinking") {
+                        // Keep input-limit classification without echoing a
+                        // fragment of the body or opaque block in diagnostics.
+                        opencode_core::agent::InputLimit::classify(status, &excerpt)
+                            .map_or("Anthropic rejected the request.", |limit| {
+                                limit.diagnostic()
+                            })
+                    } else {
+                        &excerpt
+                    };
+                    let error = map_http_error(status, detail, retry_after, &self.config.api_key);
                     if veto {
                         return Err(crate::timeout::veto_repair(error));
                     }
@@ -289,7 +302,8 @@ impl AnthropicProvider {
         if fast {
             crate::fast::require_eligible(eligible)?;
         }
-        let mut prepared = PreparedRequest::build(&self.config, request)?;
+        let scope = redacted::Scope::new(self.provider_id.as_deref(), &self.config, request);
+        let mut prepared = PreparedRequest::build_scoped(&self.config, request, scope)?;
         // Fable 5.2 and Opus 5.5 accept the speed field without a beta
         // header. Anthropic's service_tier field controls a different feature.
         prepared.body.speed = fast.then_some("fast");
@@ -306,12 +320,18 @@ impl AnthropicProvider {
             ProviderError::Other(format!("failed to encode anthropic request: {error}"))
         })?;
         let response = self
-            .send_with_retry(&prepared.url, &body, prepared.beta_header)
+            .send_with_retry(&prepared.url, &body, prepared.beta_header, prepared.private)
             .await?;
+        let capture = prepared
+            .scope
+            .as_ref()
+            .and_then(|scope| redacted::Capture::new(scope, request.messages.last()?));
         Ok(self.timeouts.guard_stream(stream_from_response(
             response,
             &self.config.api_key,
             report_speed,
+            capture,
+            prepared.private,
         )))
     }
 }
@@ -325,10 +345,21 @@ struct PreparedRequest {
     url: String,
     beta_header: Option<&'static str>,
     body: WireRequest,
+    scope: Option<redacted::Scope>,
+    private: bool,
 }
 
 impl PreparedRequest {
+    #[cfg(test)]
     fn build(config: &AnthropicConfig, request: &CompletionRequest) -> Result<Self, ProviderError> {
+        Self::build_scoped(config, request, None)
+    }
+
+    fn build_scoped(
+        config: &AnthropicConfig,
+        request: &CompletionRequest,
+        scope: Option<redacted::Scope>,
+    ) -> Result<Self, ProviderError> {
         let adaptive = AdaptiveModel::from_id(&request.model_id);
         let (thinking, output_config) = match (adaptive, request.reasoning_effort) {
             (Some(model), Some(effort)) => (
@@ -401,22 +432,33 @@ impl PreparedRequest {
                     .push(*part_index);
             }
         }
-        let messages =
-            build_wire_messages(&request.messages, &message_breakpoints, adaptive.is_some());
+        let messages = build_wire_messages(
+            &request.messages,
+            &message_breakpoints,
+            adaptive.is_some(),
+            scope.as_ref(),
+        );
         if messages.is_empty() {
             return Err(ProviderError::Unsupported {
                 message: "anthropic request requires at least one non-empty message".to_owned(),
             });
         }
 
-        let replays_reasoning = messages
+        let private = messages
             .iter()
             .flat_map(|message| &message.content)
-            .any(|block| matches!(block, WireBlock::Thinking { .. }));
+            .any(|block| matches!(block, WireBlock::RedactedThinking { .. }));
+        let replays_reasoning = private
+            || messages
+                .iter()
+                .flat_map(|message| &message.content)
+                .any(|block| matches!(block, WireBlock::Thinking { .. }));
         let beta_header = (adaptive.is_none() && (thinking.is_some() || replays_reasoning))
             .then_some(INTERLEAVED_THINKING_BETA);
         let base_url = config.base_url.trim_end_matches('/');
         Ok(Self {
+            scope,
+            private,
             url: format!("{base_url}{MESSAGES_PATH}"),
             beta_header,
             body: WireRequest {
@@ -474,6 +516,9 @@ enum WireBlock {
         signature: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
+    },
+    RedactedThinking {
+        data: redacted::Opaque,
     },
     ToolUse {
         id: String,
@@ -680,33 +725,66 @@ fn build_wire_messages(
     messages: &[Message],
     breakpoints: &HashMap<Uuid, Vec<usize>>,
     adaptive: bool,
+    scope: Option<&redacted::Scope>,
 ) -> Vec<WireMessage> {
     let mut converted: Vec<WireMessage> = Vec::new();
-    for message in messages {
+    for (position, message) in messages.iter().enumerate() {
         let marked_parts = breakpoints.get(&message.id);
         let is_marked = |index: usize| marked_parts.is_some_and(|indices| indices.contains(&index));
         match message.role {
             Role::Assistant => {
-                // Manual thinking must lead the assistant turn. Adaptive thinking
-                // may interleave signed updates with text and tool calls. Preserve
-                // each such block in its original position.
+                let mut hidden = scope
+                    .and_then(|scope| {
+                        scope.restore(messages.get(position.checked_sub(1)?)?, message)
+                    })
+                    .unwrap_or_default()
+                    .into_iter()
+                    .peekable();
+                let authenticated = hidden.peek().is_some();
+                // Signed blocks accompanying private metadata belong to the
+                // same authenticated transcript. Legacy signed-only turns
+                // retain their original replay and manual ordering rules.
+                let allow_signed = authenticated
+                    || !message
+                        .parts
+                        .iter()
+                        .any(|part| matches!(part, MessagePart::ProviderReplay(_)));
                 let mut manual_thinking = Vec::new();
                 let mut content = Vec::new();
                 let mut tool_results = Vec::new();
                 for (index, part) in message.parts.iter().enumerate() {
                     let cache_control = is_marked(index).then_some(EPHEMERAL);
+                    // Replay blocks at their native positions, including
+                    // between coalesced text fragments. Only the final text
+                    // fragment may inherit a cache breakpoint.
+                    let mut start = 0;
+                    while let Some(block) = hidden.next_if(|block| block.part == index) {
+                        if let MessagePart::Text { text } = part {
+                            if let Some(prefix) =
+                                text.get(start..block.offset).filter(|s| !s.is_empty())
+                            {
+                                content.push(WireBlock::Text {
+                                    text: prefix.into(),
+                                    cache_control: cache_control
+                                        .filter(|_| block.offset == text.len()),
+                                });
+                            }
+                            start = block.offset;
+                        }
+                        content.push(WireBlock::RedactedThinking { data: block.data });
+                    }
                     match part {
                         MessagePart::Reasoning {
                             text,
                             signature: Some(signature),
-                        } if !signature.trim().is_empty() => {
+                        } if allow_signed && !signature.trim().is_empty() => {
                             let block = WireBlock::Thinking {
                                 thinking: text.clone(),
                                 // Replay the signature verbatim; never trim or normalize it.
                                 signature: signature.clone(),
                                 cache_control,
                             };
-                            if adaptive {
+                            if adaptive || authenticated {
                                 content.push(block);
                             } else {
                                 manual_thinking.push(block);
@@ -715,10 +793,14 @@ fn build_wire_messages(
                         // Unfinished thinking and summaries from other
                         // providers have no replayable Anthropic signature.
                         MessagePart::Reasoning { .. } => {}
-                        MessagePart::Text { text } => content.push(WireBlock::Text {
-                            text: text.clone(),
-                            cache_control,
-                        }),
+                        MessagePart::Text { text } => {
+                            if start == 0 || start < text.len() {
+                                content.push(WireBlock::Text {
+                                    text: text.get(start..).unwrap_or(text).into(),
+                                    cache_control,
+                                });
+                            }
+                        }
                         MessagePart::ToolCall {
                             call_id,
                             name,
@@ -726,7 +808,11 @@ fn build_wire_messages(
                         } => content.push(WireBlock::ToolUse {
                             id: call_id.clone(),
                             name: name.clone(),
-                            input: arguments.clone(),
+                            input: if authenticated && arguments.is_null() {
+                                serde_json::json!({})
+                            } else {
+                                arguments.clone()
+                            },
                             cache_control,
                         }),
                         MessagePart::ToolResult {
@@ -857,6 +943,9 @@ struct StreamState {
     api_key: String,
     pending: VecDeque<Result<StreamChunk, ProviderError>>,
     active_tools: HashMap<usize, String>,
+    capture: Option<redacted::Capture>,
+    redacted_index: Option<usize>,
+    private: bool,
     // Text and tool calls already separate reasoning parts in the accumulator.
     // Consecutive native thinking blocks need an explicit boundary.
     adjacent_thinking: bool,
@@ -868,6 +957,14 @@ struct StreamState {
 }
 
 impl StreamState {
+    fn invalid_redaction(&mut self) {
+        self.capture = None;
+        self.pending.push_back(Err(ProviderError::Stream {
+            message: "Malformed Anthropic redacted thinking block.".into(),
+        }));
+        self.finished = true;
+    }
+
     fn publish_usage(&mut self) {
         if let Some(tier) = self.usage.speed.filter(|_| self.report_speed) {
             self.pending.push_back(Ok(StreamChunk::ServiceTier(tier)));
@@ -895,12 +992,26 @@ impl StreamState {
     }
 }
 
+#[cfg(test)]
 fn event_stream(events: BoxedEventStream, api_key: &str, report_speed: bool) -> ProviderStream {
+    scoped_stream(events, api_key, report_speed, None, false)
+}
+
+fn scoped_stream(
+    events: BoxedEventStream,
+    api_key: &str,
+    report_speed: bool,
+    capture: Option<redacted::Capture>,
+    private: bool,
+) -> ProviderStream {
     let state = StreamState {
         events,
         api_key: api_key.to_owned(),
         pending: VecDeque::new(),
         active_tools: HashMap::new(),
+        capture,
+        redacted_index: None,
+        private,
         adjacent_thinking: false,
         report_speed,
         usage: UsageAccumulator::default(),
@@ -913,6 +1024,15 @@ fn event_stream(events: BoxedEventStream, api_key: &str, report_speed: bool) -> 
     let stream = futures::stream::unfold(state, |mut state| async move {
         loop {
             if let Some(item) = state.pending.pop_front() {
+                if let Ok(chunk) = &item {
+                    if state
+                        .capture
+                        .as_mut()
+                        .is_some_and(|c| c.observe(chunk).is_none())
+                    {
+                        state.capture = None;
+                    }
+                }
                 return Some((item, state));
             }
             if state.finished {
@@ -921,9 +1041,14 @@ fn event_stream(events: BoxedEventStream, api_key: &str, report_speed: bool) -> 
             match state.events.next().await {
                 Some(Ok(event)) => process_event(&mut state, event),
                 Some(Err(error)) => {
-                    state
-                        .pending
-                        .push_back(Err(stream_transport_error(error, &state.api_key)));
+                    let error = if state.private {
+                        ProviderError::Stream {
+                            message: "Anthropic SSE stream interrupted.".into(),
+                        }
+                    } else {
+                        stream_transport_error(error, &state.api_key)
+                    };
+                    state.pending.push_back(Err(error));
                     state.finished = true;
                 }
                 None => {
@@ -942,11 +1067,15 @@ fn stream_from_response(
     response: reqwest::Response,
     api_key: &str,
     report_speed: bool,
+    capture: Option<redacted::Capture>,
+    private: bool,
 ) -> ProviderStream {
-    event_stream(
+    scoped_stream(
         Box::pin(response.bytes_stream().eventsource()),
         api_key,
         report_speed,
+        capture,
+        private,
     )
 }
 
@@ -985,6 +1114,15 @@ fn process_event(state: &mut StreamState, event: Event) {
 }
 
 fn process_known_event(state: &mut StreamState, kind: &str, data: &str) {
+    // Mark privacy before deserializing: an invalid payload can make
+    // serde's type error include a literal string from the event body.
+    state.private |= data.contains("redacted_thinking");
+    if state.redacted_index.is_some() && !matches!(kind, "content_block_stop" | "ping" | "error") {
+        // A redacted block is complete at start. Never interpret a delta
+        // inside it as user-visible text, reasoning or tool arguments.
+        state.invalid_redaction();
+        return;
+    }
     match kind {
         "ping" => {}
         "message_start" => {
@@ -1006,6 +1144,12 @@ fn process_known_event(state: &mut StreamState, kind: &str, data: &str) {
         }
         "content_block_stop" => {
             if let Some(event) = parse_event::<ContentBlockStopEvent>(state, kind, data) {
+                if let Some(index) = state.redacted_index.take() {
+                    if event.index != Some(index) {
+                        state.invalid_redaction();
+                    }
+                    return;
+                }
                 if let Some(index) = event.index {
                     state.active_tools.remove(&index);
                 }
@@ -1037,24 +1181,31 @@ fn process_known_event(state: &mut StreamState, kind: &str, data: &str) {
             if kind != "message_stop" {
                 return;
             }
-            state.publish_usage();
             let terminal = state
                 .terminal_chunk()
                 .map_err(|message| ProviderError::Stream {
                     message: message.into(),
                 });
+            if matches!(&terminal, Ok(StreamChunk::Done { stop_reason }) if matches!(crate::interruption(stop_reason), Ok(None)))
+            {
+                if let Some(replay) = state.capture.take().and_then(redacted::Capture::finish) {
+                    state.pending.push_back(Ok(replay));
+                }
+            }
+            state.publish_usage();
             state.pending.push_back(terminal);
             state.finished = true;
         }
         "error" => {
             if let Some(event) = parse_event::<ErrorEnvelope>(state, kind, data) {
-                let message = event
-                    .detail()
-                    .unwrap_or_else(|| "anthropic stream error".to_owned());
-                let message = redact_secret(
-                    &format!("anthropic stream error: {message}"),
-                    &state.api_key,
-                );
+                let message = if state.private {
+                    "Anthropic returned a stream error.".to_owned()
+                } else {
+                    let detail = event
+                        .detail()
+                        .unwrap_or_else(|| "anthropic stream error".to_owned());
+                    redact_secret(&format!("anthropic stream error: {detail}"), &state.api_key)
+                };
                 if let Some(usage) = event.usage {
                     state.usage.merge(usage);
                     state.publish_usage();
@@ -1084,7 +1235,11 @@ fn parse_event<T: DeserializeOwned>(state: &mut StreamState, kind: &str, data: &
 
 fn fail_decode(state: &mut StreamState, kind: &str, error: &serde_json::Error) {
     state.pending.push_back(Err(ProviderError::Decode {
-        message: format!("malformed anthropic `{kind}` event: {error}"),
+        message: if state.private {
+            format!("malformed anthropic `{kind}` event")
+        } else {
+            format!("malformed anthropic `{kind}` event: {error}")
+        },
     }));
     state.finished = true;
 }
@@ -1094,6 +1249,25 @@ fn handle_block_start(state: &mut StreamState, event: ContentBlockStartEvent) {
         return;
     };
     match block.block_type.as_str() {
+        "redacted_thinking" => {
+            state.private = true;
+            let (Some(index), Some(data)) = (event.index, block.data) else {
+                state.invalid_redaction();
+                return;
+            };
+            if state.active_tools.contains_key(&index) {
+                state.invalid_redaction();
+                return;
+            }
+            state.redacted_index = Some(index);
+            if state
+                .capture
+                .as_mut()
+                .is_some_and(|capture| capture.block(data).is_none())
+            {
+                state.capture = None;
+            }
+        }
         "text" => {
             if let Some(text) = block.text.filter(|text| !text.is_empty()) {
                 state.adjacent_thinking = false;
@@ -1304,6 +1478,8 @@ struct StartBlock {
     signature: Option<String>,
     #[serde(default)]
     input: Option<Value>,
+    #[serde(default, deserialize_with = "redacted::decode_data")]
+    data: Option<redacted::Opaque>,
 }
 
 #[derive(Debug, Deserialize)]

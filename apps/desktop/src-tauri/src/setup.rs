@@ -86,6 +86,9 @@ pub struct SetupModel {
     /// Friendly label derived from the catalog id (`claude-sonnet-4-5` →
     /// `Claude Sonnet 4.5`), falling back to the raw id.
     pub label: String,
+    /// Kept in the raw catalog for diagnostics and historical lookups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_replacement: Option<String>,
     /// Context window size in tokens.
     pub context_window: u32,
     /// Whether this model exposes reasoning variants (badge in the picker).
@@ -139,6 +142,23 @@ pub struct SetupInfo {
     pub preferred_provider: Option<String>,
     /// Provider choices in catalog order.
     pub providers: Vec<SetupProvider>,
+}
+
+impl SetupInfo {
+    /// Only offer supported models when starting or reconfiguring a client.
+    pub(crate) fn selectable(mut self) -> Self {
+        for provider in &mut self.providers {
+            provider
+                .models
+                .retain(|model| model.retired_replacement.is_none());
+            provider.recommended_model = provider
+                .models
+                .first()
+                .map(|model| model.id.clone())
+                .unwrap_or_default();
+        }
+        self
+    }
 }
 
 /// Friendly presentation metadata for a provider id. A provider id outside the
@@ -467,6 +487,7 @@ where
             .map(|model| SetupModel {
                 id: model.id.clone(),
                 label: model_label(&model.id),
+                retired_replacement: model.retired_replacement.clone(),
                 context_window: model.context_window,
                 reasoning: model.supports_reasoning_effort(),
                 // OpenCode's zero-cost catalog entries are only free inside
@@ -560,6 +581,9 @@ pub fn validate_provider_model<'a>(
             provider_short_label(&provider_presentation(&provider.id).label)
         ));
     }
+    if let Some(message) = model.retirement_notice() {
+        return Err(message);
+    }
     Ok((provider, model))
 }
 
@@ -591,14 +615,18 @@ pub fn validate_api_key(
 /// missing file is an empty table; malformed TOML is a clean error so the
 /// existing file is never overwritten or destroyed.
 pub fn read_global_config(path: &Path) -> Result<toml::Table, String> {
+    read_global_config_with_source(path).map(|(_, table)| table)
+}
+
+fn read_global_config_with_source(path: &Path) -> Result<(Option<String>, toml::Table), String> {
     match fs::read_to_string(path) {
-        Ok(source) => source.parse::<toml::Table>().map_err(|error| {
+        Ok(source) => source.parse::<toml::Table>().map(|table| (Some(source), table)).map_err(|error| {
             format!(
                 "Your existing config at `{}` could not be read: {error}. Fix or remove the file, then retry.",
                 path.display()
             )
         }),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(toml::Table::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok((None, toml::Table::new())),
         Err(error) => Err(format!(
             "Could not read the config at `{}`: {error}",
             path.display()
@@ -653,13 +681,53 @@ pub fn persist_reasoning_effort(
     paths: &ConfigPaths,
     effort: Option<ReasoningEffort>,
 ) -> Result<(), String> {
-    let mut config = read_global_config(&paths.global_config)?;
-    config.insert(
-        "reasoning_effort".to_owned(),
-        toml::Value::String(effort.map_or("default", |value| value.as_str()).to_owned()),
-    );
-    let serialized = serialize_global_config(&config)?;
-    write_global_config(&paths.global_config, &serialized)
+    ModelConfigEdit::save(paths, None, effort).map(|_| ())
+}
+
+/// A model or effort switch can fail after writing the preference, including
+/// when the project has its own explicit choice. Keep the original bytes
+/// until the new runtime has been checked and committed.
+pub(crate) struct ModelConfigEdit {
+    path: PathBuf,
+    original: Option<String>,
+    written: String,
+}
+
+impl ModelConfigEdit {
+    pub(crate) fn save(
+        paths: &ConfigPaths,
+        model: Option<&str>,
+        effort: Option<ReasoningEffort>,
+    ) -> Result<Self, String> {
+        let path = paths.global_config.clone();
+        let (original, mut config) = read_global_config_with_source(&path)?;
+        if let Some(id) = model {
+            config.insert(
+                "default_model".to_owned(),
+                toml::Value::String(id.to_owned()),
+            );
+        }
+        config.insert(
+            "reasoning_effort".to_owned(),
+            toml::Value::String(effort.map_or("default", ReasoningEffort::as_str).to_owned()),
+        );
+        let written = serialize_global_config(&config)?;
+        write_global_config(&path, &written)?;
+        Ok(Self {
+            path,
+            original,
+            written,
+        })
+    }
+
+    pub(crate) fn rollback(self) {
+        // Do not overwrite an intervening edit from another process.
+        if fs::read_to_string(&self.path).as_ref().ok() == Some(&self.written) {
+            if let Err(error) = restore_global_config(&self.path, self.original.as_deref()) {
+                tracing::warn!(%error, "failed to roll back model preferences");
+            }
+        }
+    }
 }
 
 /// Restore a file to a previously captured text snapshot (rollback after a
@@ -866,6 +934,8 @@ pub fn prepare_custom_provider(
             context_window,
             max_output,
             supports_thinking: false,
+            reasoning_efforts: None,
+            retired_replacement: None,
             supports_caching: false,
             input_cost_per_mtok: 0.0,
             output_cost_per_mtok: 0.0,
@@ -1139,7 +1209,7 @@ mod tests {
                 ("claude-haiku-4-5", "Claude Haiku 4.5", 200_000),
             ]
         );
-        // Existing model ids used across tests remain present and work.
+        // The raw catalog also preserves models used in historical sessions.
         assert!(anthropic.models.iter().any(|m| m.id == "claude-sonnet-4-5"));
         assert!(anthropic.models.iter().any(|m| m.id == "claude-haiku-4-5"));
         assert!(
@@ -1187,6 +1257,24 @@ mod tests {
             .expect("vercel");
         assert!(vercel.models.iter().any(|m| m.id == "meta/muse-ember-1.1"));
         assert_eq!(vercel.key_url.as_deref(), Some(VERCEL_KEY_URL));
+    }
+
+    #[test]
+    fn retired_routes_remain_identifiable_but_cannot_be_selected_for_setup() {
+        let (_root, workspace, paths) = workspace_fixture();
+        let info = build_setup_info(&paths, &workspace, |_| None)
+            .unwrap()
+            .selectable();
+        let anthropic = info.providers.iter().find(|p| p.id == "anthropic").unwrap();
+        assert!(anthropic.models.iter().any(|m| m.id == "claude-sonnet-5-5"));
+        assert!(!anthropic.models.iter().any(|m| m.id == "claude-sonnet-4-5"));
+        let catalog = load_model_catalog(None).unwrap();
+        let error =
+            validate_provider_model(&catalog, "anthropic", "claude-sonnet-4-5").unwrap_err();
+        assert!(
+            error.contains("retired") && error.contains("claude-sonnet-5-5"),
+            "{error}"
+        );
     }
 
     #[test]

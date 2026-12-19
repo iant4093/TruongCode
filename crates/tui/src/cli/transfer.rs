@@ -848,6 +848,25 @@ pub struct ImportResult {
     pub part_count: usize,
 }
 
+/// Preserve visible thinking for history and re-export, without treating it
+/// as replayable provider state. An imported transcript cannot authenticate
+/// its original route, account, or even its signatures. The inert marker
+/// makes the native adapters skip legacy unscoped reasoning replay and is
+/// stripped from all public views. It carries no provider payload.
+pub fn imported_parts_for_storage(parts: &[MessagePart]) -> Vec<MessagePart> {
+    let mut stored = parts.to_vec();
+    if parts
+        .iter()
+        .any(|part| matches!(part, MessagePart::Reasoning { .. }))
+    {
+        stored.push(MessagePart::ProviderReplay(opencode_core::ProviderReplay {
+            provider: "imported_history".into(),
+            data: serde_json::Value::Null,
+        }));
+    }
+    stored
+}
+
 /// Import a validated payload as a new session in the current workspace.
 ///
 /// The effective model mirrors the desktop T58 rule: the exported `model_id`
@@ -884,10 +903,10 @@ pub fn import_into_workspace(
             id: imported.id,
             session_id: session.id,
             role: imported.role,
-            parts: imported.parts.clone(),
+            parts: imported_parts_for_storage(&imported.parts),
             created_at: imported.created_at,
         };
-        part_count = part_count.saturating_add(message.parts.len());
+        part_count = part_count.saturating_add(imported.parts.len());
         if let Err(error) = repository.append_message(&message) {
             let _ = repository.delete_session(session.id);
             return Err(invalid(format!(

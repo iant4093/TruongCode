@@ -116,13 +116,61 @@ jobs:
           "$cli" run --help
           "$cli" models --json > bundled-models.json
           node -e "if (!require('./bundled-models.json').models?.length) throw new Error('Empty built-in model catalog')"
+          # Exercise maintenance on a disposable copy. The exact version
+          # short-circuits before any network request or signature lookup.
+          "$cli" upgrade "$VERSION" --check --json > cli-check.json
+          node -e "if (require('./cli-check.json').status !== 'current') throw new Error('Incorrect CLI version comparison')"
+          smoke=$(mktemp -d 'CLI smoke.XXXXXXXX')
+          suffix=""
+          if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; fi
+          trial="$smoke/opencode-rs$suffix"
+          cp "$cli$suffix" "$trial"
+          "$trial" uninstall --dry-run
+          test -f "$trial"
+          "$trial" uninstall --force
+          test ! -e "$trial"
+          for _ in {1..35}; do
+            if rmdir "$smoke" 2>/dev/null; then break; fi
+            sleep 1
+          done
+          test ! -e "$smoke"
       - name: Archive Windows CLI
         if: runner.os == 'Windows'
         shell: pwsh
-        run: Compress-Archive -Path target/release/opencode-rs.exe -DestinationPath release-assets/TruongCode-CLI-Windows-x64.zip
+        run: |
+          $source = 'target/release/opencode-rs.exe'
+          $archive = 'release-assets/TruongCode-CLI-Windows-x64.zip'
+          Compress-Archive -LiteralPath $source -DestinationPath $archive
+          $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $archive).Path)
+          try {
+            if ($zip.Entries.Count -ne 1) { throw 'Expected one CLI archive member' }
+            $entry = $zip.Entries[0]
+            # Require a regular file. Reject DOS directories, devices and reparse points.
+            $kind = ($entry.ExternalAttributes -shr 16) -band 0xf000
+            if ($entry.FullName -cne 'opencode-rs.exe' -or $entry.Length -eq 0 -or
+                $kind -notin @(0, 0x8000) -or ($entry.ExternalAttributes -band 0x450)) {
+              throw 'Unexpected CLI archive member'
+            }
+            $stream = $entry.Open()
+            try { $packed = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash }
+            finally { $stream.Dispose() }
+            if ($packed -ne (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash) {
+              throw 'Packaged CLI differs from the tested build'
+            }
+          } finally { $zip.Dispose() }
       - name: Archive macOS CLI
         if: runner.os == 'macOS'
-        run: tar -czf release-assets/TruongCode-CLI-macOS-arm64.tar.gz -C target/release opencode-rs
+        shell: bash
+        run: |
+          archive=release-assets/TruongCode-CLI-macOS-arm64.tar.gz
+          COPYFILE_DISABLE=1 tar -czf "$archive" --format=ustar -C target/release opencode-rs
+          members=$(tar -tzf "$archive")
+          details=$(tar -tvzf "$archive")
+          if [[ "$members" != opencode-rs || "$details" != -??x* ]]; then
+            echo "::error::Expected one regular executable named opencode-rs"
+            exit 1
+          fi
+          tar -xOzf "$archive" opencode-rs | cmp - target/release/opencode-rs
 
       - name: Build desktop executable
         working-directory: apps/desktop
@@ -145,6 +193,18 @@ jobs:
           fi
           node node_modules/@tauri-apps/cli/tauri.js bundle --ci --bundles "$BUNDLES" \
             --config "{\"version\":\"$VERSION\",\"bundle\":{\"createUpdaterArtifacts\":$SIGNED}}"
+          if [[ "$SIGNED" == true ]]; then
+            case "$RUNNER_OS-$RUNNER_ARCH" in
+              macOS-ARM64) archive=TruongCode-CLI-macOS-arm64.tar.gz ;;
+              Windows-X64) archive=TruongCode-CLI-Windows-x64.zip ;;
+              *) echo "::error::Unsupported native CLI target"; exit 1 ;;
+            esac
+            if ! node node_modules/@tauri-apps/cli/tauri.js signer sign \
+              --app-version "$VERSION" "../../release-assets/$archive" >/dev/null 2>&1; then
+              echo "::error::CLI archive signing failed for $RUNNER_OS"
+              exit 1
+            fi
+          fi
 
       - name: Collect versioned installers
         shell: bash
@@ -229,13 +289,11 @@ jobs:
         run: |
           node --input-type=module <<'NODE'
           import { readFileSync, writeFileSync } from 'node:fs';
-          import { manifest, verifyUpdater } from './apps/desktop/scripts/artifacts.mjs';
+          import { manifest, verifyRelease } from './apps/desktop/scripts/artifacts.mjs';
           const key = JSON.parse(readFileSync('apps/desktop/src-tauri/tauri.conf.json', 'utf8')).plugins.updater.pubkey;
           const notes = readFileSync('release-notes.txt', 'utf8').trim();
           const data = manifest('release-assets', process.env.GITHUB_REPOSITORY, process.env.VERSION, notes);
-          for (const { signature, url } of Object.values(data.platforms)) {
-            verifyUpdater('release-assets/' + url.split('/').at(-1), signature, key, data.version);
-          }
+          verifyRelease('release-assets', process.env.GITHUB_REPOSITORY, data, key);
           writeFileSync('release-assets/latest.json', JSON.stringify(data, null, 2));
           NODE
           rm -f release-assets/*.sig

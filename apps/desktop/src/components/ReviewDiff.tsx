@@ -44,12 +44,11 @@
 // Each rendered line maps 1:1 to a real parsed diff line: `+` and context rows
 // anchor to the new-file line number, `-` rows anchor to the old-file line
 // number (context is anchored to the new side — there is one marker per row).
-import { Fragment, useEffect, useMemo, useState } from 'react';
-import type { CSSProperties, ReactNode } from 'react';
+import { Fragment, useMemo } from 'react';
+import type { ReactNode } from 'react';
 import { Check, MessageSquare, MessageSquarePlus } from 'lucide-react';
 import { parseUnifiedDiff } from '../lib/diff';
-import { ensureHighlighter, isHighlighterReady } from '../lib/highlight';
-import { APPEARANCE_CHANGE_EVENT } from '../lib/preferences';
+import { HighlightedLine, tokenStyle, useCodeHighlight } from './CodeTokens';
 import {
   anchorForDiffLine,
   groupThreadsByAnchor,
@@ -59,11 +58,9 @@ import {
 } from '../lib/reviewComments';
 import {
   buildReviewHighlight,
-  mergeHighlightSegments,
   reviewHighlightFallbackReason,
   reviewHighlightKey,
   reviewLanguageForPath,
-  type ReviewHighlightSegment,
 } from '../lib/reviewHighlight';
 import {
   buildReviewWordDiff,
@@ -80,41 +77,6 @@ const SIGN = {
   add: '+',
   remove: '-',
 } as const;
-
-function tokenStyle(segment: ReviewHighlightSegment): CSSProperties | undefined {
-  const style: CSSProperties = {};
-  if (segment.color !== undefined) style.color = segment.color;
-  if (segment.italic) style.fontStyle = 'italic';
-  if (segment.bold) style.fontWeight = 700;
-  const decoration = [
-    segment.underline ? 'underline' : '',
-    segment.strike ? 'line-through' : '',
-  ]
-    .filter((part) => part.length > 0)
-    .join(' ');
-  if (decoration.length > 0) style.textDecoration = decoration;
-  return Object.keys(style).length > 0 ? style : undefined;
-}
-
-/** Token spans for one line; textContent equals the raw line (verified upstream). */
-function HighlightedLine({ segments }: { segments: readonly ReviewHighlightSegment[] }) {
-  const merged = mergeHighlightSegments(segments);
-  return (
-    <>
-      {merged.map((segment, index) => (
-        <span
-          // Token order is stable for a given line/theme; index keys keep the
-          // spans stable across comment/composer re-renders.
-          key={index}
-          className="diff-token"
-          style={tokenStyle(segment)}
-        >
-          {segment.text}
-        </span>
-      ))}
-    </>
-  );
-}
 
 /** Word-side class/data helpers shared by the Shiki-overlay and plain paths. */
 function wordChangeClass(side: 'old' | 'new'): string {
@@ -247,29 +209,7 @@ export function ReviewDiff({
     [diff, path, files],
   );
   const highlightable = fallbackReason === null && files.length > 0;
-  const [highlightReady, setHighlightReady] = useState<boolean>(() => isHighlighterReady());
-  const [highlightFailed, setHighlightFailed] = useState(false);
-  const [appearanceTick, setAppearanceTick] = useState(0);
-
-  useEffect(() => {
-    if (!highlightable || highlightReady) return undefined;
-    let cancelled = false;
-    void ensureHighlighter().then((ok) => {
-      if (cancelled) return;
-      if (ok) setHighlightReady(true);
-      else setHighlightFailed(true);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [highlightable, highlightReady]);
-
-  useEffect(() => {
-    if (typeof window === 'undefined') return undefined;
-    const onAppearanceChange = () => setAppearanceTick((tick) => tick + 1);
-    window.addEventListener(APPEARANCE_CHANGE_EVENT, onAppearanceChange);
-    return () => window.removeEventListener(APPEARANCE_CHANGE_EVENT, onAppearanceChange);
-  }, []);
+  const { highlightReady, highlightFailed, appearanceTick } = useCodeHighlight(highlightable);
 
   // Synchronous tokenization once Shiki is ready; memoized on the diff/path/
   // theme so comment/composer state changes never re-tokenize. On a theme
@@ -312,7 +252,6 @@ export function ReviewDiff({
             <div className="diff-hunk" key={`${hunk.header}:${hunkIndex}`}>
               <div className="diff-hunk-head mono">
                 {hunk.header}
-                {hunk.section ? ` ${hunk.section}` : ''}
               </div>
               <div className="diff-lines" role="group" aria-label={hunk.header}>
                 {hunk.lines.map((line, lineIndex) => {

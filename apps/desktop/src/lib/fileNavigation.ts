@@ -1,0 +1,128 @@
+// File links are hints for the workspace viewer. Only read_workspace_file
+// decides whether a real path exists and is contained after following links.
+import type { ReviewFile } from '../contract';
+import type { ToolStepView } from './ledger';
+import { parseUnifiedDiff, type DiffFile } from './diff';
+import { validTabPath } from './fileTabs';
+
+export type FileTarget = { kind: 'file'; path: string; line?: number };
+export type ReplyTarget = FileTarget | { kind: 'external'; url: string };
+export interface FileNavigation {
+  workspace: string;
+  open: (target: ReplyTarget, anchor: HTMLElement) => void;
+}
+
+const UNSAFE = /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/u;
+const DEVICE = /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?: *\.|$)/i;
+const DRIVE = /^[A-Za-z]:\//;
+
+function positiveLine(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 && value <= 0xffff_ffff
+    ? value : undefined;
+}
+
+/** Accept absolute paths only below the named workspace and on segment
+ * boundaries. Never hand an absolute or drive-relative path to the viewer. */
+function fileTarget(raw: unknown, workspace: string, line?: number): FileTarget | null {
+  if (typeof raw !== 'string' || raw.length > 8192 || raw !== raw.trim() || UNSAFE.test(raw)) return null;
+  let path = raw.replaceAll('\\', '/');
+  if (!workspace || path.startsWith('//') || path.startsWith('~')) return null;
+  if (path.startsWith('/') || DRIVE.test(path)) {
+    const prefix = workspace.replaceAll('\\', '/').replace(/\/+$/, '') + '/';
+    const inside = DRIVE.test(prefix)
+      ? path.slice(0, prefix.length).toLowerCase() === prefix.toLowerCase()
+      : path.startsWith(prefix);
+    if (!inside) return null;
+    path = path.slice(prefix.length);
+  }
+  path = path.replace(/^(?:\.\/)+/, '');
+  if (!validTabPath(path) || /[:*?"<>|]/.test(path) ||
+      path.split('/').some((part) => DEVICE.test(part) || /[. ]$/.test(part))) return null;
+  return line ? { kind: 'file', path, line } : { kind: 'file', path };
+}
+
+/** Parse before URL normalization so encoded separators, dot segments and
+ * authority prefixes cannot be silently reinterpreted by the WebView. */
+export function replyTarget(href: string, workspace: string): ReplyTarget | null {
+  if (!href || href.length > 8192 || href !== href.trim() || UNSAFE.test(href)) return null;
+  if (/^(https?:\/\/|mailto:)/i.test(href)) {
+    if (href.includes('\\') || /^https?:\/\/[/?#\s]/i.test(href)) return null;
+    try {
+      if (UNSAFE.test(decodeURIComponent(href))) return null;
+      const url = new URL(href);
+      if (url.username || url.password || (url.protocol === 'mailto:' && !url.pathname)) return null;
+      return { kind: 'external', url: url.href };
+    } catch { return null; }
+  }
+
+  // Never mistake a reserved scheme followed by a number for a line jump.
+  if (/^(?:javascript|data|vbscript|https?|blob|about|ftp|tauri|asset|opencode|shell):/i.test(href)) return null;
+  let raw = href;
+  if (/^file:/i.test(raw)) {
+    if (!/^file:\/\/(?:localhost)?\/(?!\/)/i.test(raw)) return null;
+    raw = raw.replace(/^file:\/\/(?:localhost)?/i, '').replace(/^\/(?=[a-z]:\/)/i, '');
+  }
+  if (raw.includes('?') || /^[a-z]:[^/\\]/i.test(raw) || /%(?:2f|5c)/i.test(raw)) return null;
+  const suffix = /(?:#L|:)(\d+)(?:-L?(\d+))?$/i.exec(raw);
+  const line = positiveLine(Number(suffix?.[1]));
+  if (suffix) {
+    const end = suffix[2] === undefined ? line : positiveLine(Number(suffix[2]));
+    if (!line || !end || end < line) return null;
+    raw = raw.slice(0, suffix.index);
+  }
+  if (raw.includes('#')) return null;
+  try {
+    const decoded = decodeURIComponent(raw);
+    if (/%[a-f0-9]{2}/i.test(decoded)) return null;
+    return fileTarget(decoded, workspace, line);
+  } catch { return null; }
+}
+
+function changeLine(file?: DiffFile): number | undefined {
+  const hunk = file?.hunks[0];
+  if (!hunk) return undefined;
+  return positiveLine(hunk.lines.find((line) => line.kind === 'add')?.newLine ?? hunk.newStart);
+}
+
+/** Prefer the actual workspace-relative path from the host diff, including
+ * after a directory change. Literal tool paths are not URL-encoded links. */
+export function toolFileTarget(
+  tool: Pick<ToolStepView, 'name' | 'status' | 'arguments' | 'output' | 'isError' | 'diff'>,
+  workspace: string,
+): FileTarget | null {
+  if (tool.status !== 'completed' || tool.isError ||
+      !['read', 'write', 'edit', 'multiedit', 'apply_patch'].includes(tool.name)) return null;
+  if (tool.name !== 'read' && tool.diff) {
+    const changed = parseUnifiedDiff(tool.diff).find((file) => file.newPath);
+    if (changed) return fileTarget(changed.newPath, workspace, changeLine(changed));
+  }
+  if (!tool.arguments || typeof tool.arguments !== 'object' || Array.isArray(tool.arguments)) return null;
+  const args = tool.arguments as Record<string, unknown>;
+  if (tool.name === 'apply_patch') {
+    const patch = args.patch ?? args.patchText;
+    if (typeof patch !== 'string' || patch.length > 1_048_576) return null;
+    const header = /^\*\*\* (?:Update|Add) File: ([^\r\n]+)(?:\r?\n\*\*\* Move to: ([^\r\n]+))?/m.exec(patch);
+    if (header) return fileTarget(header[2] ?? header[1], workspace);
+    const changed = parseUnifiedDiff(patch).find((file) => file.newPath);
+    return changed ? fileTarget(changed.newPath, workspace, changeLine(changed)) : null;
+  }
+  const path = args.path ?? args.filePath ?? args.file_path;
+  if (tool.name !== 'read') return fileTarget(path, workspace);
+  // The read tool also lists directories and returns images and PDFs. Only
+  // text has numbered rows. A page or image offset is not a source location.
+  if (args.pages || /^(?:--- Page \d+ ---|Read image successfully: )/.test(tool.output)) {
+    return fileTarget(path, workspace);
+  }
+  const first = positiveLine(Number(/^(\d+): /.exec(tool.output)?.[1]));
+  if (tool.output && !first && !tool.output.startsWith('[End of file.')) return null;
+  return fileTarget(path, workspace, positiveLine(args.offset) ?? first);
+}
+
+export function reviewFileTarget(file: ReviewFile, workspace: string): FileTarget | null {
+  if (file.status === 'deleted') return null;
+  return fileTarget(file.path, workspace, changeLine(parseUnifiedDiff(file.diff)[0]));
+}
+
+export function fileTargetLabel(target: FileTarget) {
+  return 'Open ' + target.path + (target.line ? ' at line ' + target.line : '');
+}

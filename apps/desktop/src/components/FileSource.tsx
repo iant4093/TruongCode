@@ -1,6 +1,10 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { WorkspaceFileContent } from '../contract';
 import { splitFileLines } from '../lib/files';
+import type { FileFindPosition, FileHit } from '../lib/fileSearch';
+import type { FindOverlayRect } from '../lib/findDom';
+import { reviewLanguageForPath, tokenizeLines } from '../lib/reviewHighlight';
+import { HighlightedLine, useCodeHighlight } from './CodeTokens';
 import { MAX_FILE_CONTEXT_CHARS, MAX_QUOTE_DETAIL_CHARS, type QuoteDraft } from '../lib/messageQuotes';
 import { getContextMenuRequest } from './ContextMenu';
 
@@ -12,6 +16,142 @@ export interface FileContextActions {
 }
 
 type SourceRange = { anchor: number; focus: number };
+
+/** Resolve a source offset through Shiki's text nodes. A match may begin in a
+ * keyword and end in another token. Never split nodes or touch the selection. */
+function hitRange(root: HTMLElement, hit: FileHit): Range | null {
+  const code = root.children.item(hit.line - 1)?.querySelector('.file-viewer-text');
+  if (!code) return null;
+  const range = document.createRange();
+  if (typeof range.getBoundingClientRect !== 'function') return null;
+  const walker = document.createTreeWalker(code, NodeFilter.SHOW_TEXT);
+  let offset = 0;
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    const end = offset + (node.nodeValue?.length ?? 0);
+    if (hit.start >= offset && hit.start < end) range.setStart(node, hit.start - offset);
+    if (hit.end <= end) {
+      range.setEnd(node, hit.end - offset);
+      return range;
+    }
+    offset = end;
+  }
+  return null;
+}
+
+/** Binary search source order. A single logical line may occupy many rows. */
+function firstVisible(lo: number, hi: number, before: (index: number) => boolean): number {
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (before(mid)) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/** Only the active occurrence moves the file scroller. Keep other highlights
+ * passive and bound the work for extremely dense/minified sources. */
+function FileHighlights({ find, tokens, suspended, wrapLines }: {
+  find: FileFindPosition;
+  tokens: ReturnType<typeof tokenizeLines>;
+  suspended?: boolean;
+  wrapLines: boolean;
+}) {
+  const layer = useRef<HTMLDivElement>(null);
+  const last = useRef<{ find: FileFindPosition; wrapLines: boolean } | null>(null);
+  const [rects, setRects] = useState<FindOverlayRect[]>([]);
+  useLayoutEffect(() => {
+    const root = layer.current?.parentElement;
+    const scroll = root?.parentElement;
+    if (!root || !scroll || suspended) return;
+    const { hits, current } = find;
+    const range = (index: number) => hitRange(root, hits.at(index)!);
+    const bounds = (index: number) => range(index)?.getBoundingClientRect();
+    const limit = 768;
+    const redraw = () => {
+      const viewport = scroll.getBoundingClientRect();
+      const scale = (scroll.offsetWidth && viewport.width / scroll.offsetWidth) || 1;
+      const active = bounds(current);
+      if (active && (find !== last.current?.find || wrapLines !== last.current.wrapLines)) {
+        last.current = { find, wrapLines };
+        if (active.top < viewport.top + 6 || active.bottom > viewport.bottom - 6) {
+          scroll.scrollTop += (active.top - viewport.top - Math.max(8, (viewport.height - active.height) / 2)) / scale;
+        }
+        if (active.left < viewport.left + 6 || active.right > viewport.right - 6) {
+          scroll.scrollLeft += (active.left - viewport.left - Math.max(12, (viewport.width - active.width) / 2)) / scale;
+        }
+      }
+      const origin = root.getBoundingClientRect();
+      const next: FindOverlayRect[] = [];
+      const add = (index: number) => {
+        const match = range(index);
+        if (!match) return;
+        // DOM ranges split at both soft wraps and syntax spans. Merge
+        // overlapping fragments on the same row to avoid double tinting.
+        const pieces = wrapLines && typeof match.getClientRects === 'function'
+          ? Array.from(match.getClientRects()) : [match.getBoundingClientRect()];
+        for (const rect of pieces) {
+          if (rect.width <= 0 || rect.height <= 0 || next.length >= limit) continue;
+          if (pieces.length > limit && (rect.bottom < viewport.top || rect.top > viewport.bottom)) continue;
+          const left = (rect.left - origin.left) / scale;
+          const top = (rect.top - origin.top) / scale;
+          const width = rect.width / scale;
+          const height = rect.height / scale;
+          const prev = next.at(-1);
+          if (prev?.index === index && Math.abs(prev.top - top) < 1 &&
+              left <= prev.left + prev.width + 1 && left + width >= prev.left - 1) {
+            const right = Math.max(prev.left + prev.width, left + width);
+            prev.left = Math.min(prev.left, left);
+            prev.width = right - prev.left;
+          } else {
+            next.push({ index, left, top, width, height });
+          }
+        }
+      };
+      add(current);
+      const dense = hits.count > limit;
+      const first = dense ? firstVisible(0, hits.count,
+        (i) => (bounds(i)?.bottom ?? Infinity) < viewport.top) : 0;
+      const end = dense ? firstVisible(first, hits.count,
+        (i) => (bounds(i)?.top ?? -Infinity) <= viewport.bottom) : hits.count;
+      let budget = limit;
+      for (let i = first; i < end && budget > 0;) {
+        const rowEnd = Math.min(end, hits.firstOnOrAfter(hits.at(i)!.line + 1));
+        if (!wrapLines && dense && scroll.scrollLeft > 0) {
+          i = firstVisible(i, rowEnd, (j) => (bounds(j)?.right ?? Infinity) < viewport.left);
+        }
+        for (; i < rowEnd && budget > 0; i++, budget--) {
+          if (i === current) continue;
+          if (dense && !wrapLines && (bounds(i)?.left ?? 0) > viewport.right) break;
+          add(i);
+        }
+        i = rowEnd;
+      }
+      setRects(next);
+    };
+    redraw();
+    let frame = 0;
+    const schedule = () => {
+      if (!frame) frame = requestAnimationFrame(() => { frame = 0; redraw(); });
+    };
+    if (hits.count > limit || wrapLines) scroll.addEventListener('scroll', schedule);
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(schedule);
+    observer?.observe(scroll);
+    observer?.observe(root);
+    return () => {
+      scroll.removeEventListener('scroll', schedule);
+      observer?.disconnect();
+      cancelAnimationFrame(frame);
+    };
+  }, [find, tokens, suspended, wrapLines]);
+  return (
+    <div ref={layer} className="file-find-highlights" aria-hidden="true">
+      {rects.map(({ index, left, top, width, height }, fragment) => (
+        <span key={fragment} className={'find-match' + (find.current === index ? ' is-current' : '')}
+          data-file-match={index} style={{ left, top, width, height }} />
+      ))}
+    </div>
+  );
+}
 
 // Resolve line numbers from the ordered DOM range, never the clipboard text
 // (which can contain gutters and omit indentation or intervening blank lines).
@@ -27,18 +167,42 @@ function selectedRange(root: HTMLElement): SourceRange | null {
   const anchor = row(range.startContainer);
   const end = row(range.endContainer);
   if (!anchor || !end) return null;
-  const focus = end > anchor && range.endOffset === 0 ? end - 1 : end;
+  let focus = end;
+  if (end > anchor && range.endOffset === 0) {
+    // Zero in a later syntax token is inside this line. Only exclude an
+    // endpoint at the very beginning of the line, before its first token.
+    const last = root.querySelector('[data-line="' + end + '"] .file-viewer-text');
+    if (!last) return null;
+    const prefix = range.cloneRange();
+    prefix.selectNodeContents(last);
+    prefix.setEnd(range.endContainer, 0);
+    if (!prefix.toString()) focus -= 1;
+  }
   return { anchor, focus };
 }
 
-export function FileSource({ file, context, initialLine, suspended }: {
+export function FileSource({ file, context, initialLine, suspended, find, wrapLines = false }: {
   file: WorkspaceFileContent;
   context?: FileContextActions;
   initialLine?: number;
   suspended?: boolean;
+  find?: FileFindPosition | null;
+  wrapLines?: boolean;
 }) {
   const root = useRef<HTMLDivElement>(null);
   const lines = useMemo(() => splitFileLines(file.content), [file.content]);
+  // Keep large and minified sources cheap to open. No HTML is accepted
+  // from the tokenizer and selection and quoting always use the raw lines.
+  const language = useMemo(() =>
+    file.content.length <= 96 * 1024 && lines.length <= 2000 &&
+    lines.every((line) => line.length <= 2000)
+      ? reviewLanguageForPath(file.path) : null,
+  [file.content.length, file.path, lines]);
+  const { highlightReady, appearanceTick } = useCodeHighlight(language !== null);
+  const tokens = useMemo(
+    () => highlightReady && language ? tokenizeLines(lines, language) : null,
+    [lines, language, highlightReady, appearanceTick],
+  );
   const [selection, setSelection] = useState<SourceRange | null>(null);
   const [jump, setJump] = useState(initialLine);
   const [cursor, setCursor] = useState(initialLine && initialLine <= lines.length ? initialLine : 1);
@@ -127,11 +291,13 @@ export function FileSource({ file, context, initialLine, suspended }: {
           ) : (
             <span className="file-viewer-ln" aria-hidden="true">{number}</span>
           )}
-          <code className="file-viewer-text">{line}</code>
+          <code className="file-viewer-text">
+            {tokens?.[index]?.length ? <HighlightedLine segments={tokens[index]} /> : line}
+          </code>
         </div>
       );
     });
-  }, [lines, interactive, cursor, selection, start, end, jump]);
+  }, [lines, tokens, interactive, cursor, selection, start, end, jump]);
 
   function add() {
     if (!canAdd || !context) return;
@@ -146,6 +312,8 @@ export function FileSource({ file, context, initialLine, suspended }: {
     if (!context || !canAdd || suspended) return;
     function onKey(event: KeyboardEvent) {
       if (event.isComposing || event.defaultPrevented || event.repeat ||
+          (event.target instanceof Element && event.target.closest('.file-find-bar')) ||
+          document.activeElement?.closest('.file-find-bar') ||
           getContextMenuRequest() || !context?.matches(event)) return;
       event.preventDefault();
       event.stopPropagation();
@@ -163,11 +331,13 @@ export function FileSource({ file, context, initialLine, suspended }: {
         </div>
       )}
       <div className="file-viewer-code-wrap">
-        <div ref={root} className="file-viewer-code" role="region" aria-label={'Contents of ' + file.path}
+        <div ref={root} className={wrapLines ? 'file-viewer-code is-wrapped' : 'file-viewer-code'}
+          role="region" aria-label={'Contents of ' + file.path}
           tabIndex={0} onMouseDown={(event) => {
             if ((event.target as Element).closest('.file-viewer-text')) setSelection(null);
           }}>
           {rows}
+          {find && <FileHighlights find={find} tokens={tokens} suspended={suspended} wrapLines={wrapLines} />}
         </div>
       </div>
       {context && (

@@ -956,8 +956,7 @@ pub struct ModelDto {
     pub supports_thinking: bool,
     /// Whether prompt caching is supported.
     pub supports_caching: bool,
-    /// Selectable reasoning variants, `Default` first (T6.1). Non-reasoning
-    /// models expose only `Default`; reasoning models add Low–Max.
+    /// The provider default followed by the active model's selectable levels.
     pub reasoning_variants: Vec<ReasoningVariantDto>,
     /// Input price in USD per million tokens.
     pub input_cost_per_mtok: f64,
@@ -1392,6 +1391,8 @@ mod tests {
             context_window: 100_000,
             max_output: 8_192,
             supports_thinking: true,
+            reasoning_efforts: None,
+            retired_replacement: None,
             supports_caching: true,
             input_cost_per_mtok: 0.5,
             output_cost_per_mtok: 1.0,
@@ -1452,6 +1453,8 @@ mod tests {
             context_window: 200_000,
             max_output: 16_384,
             supports_thinking: true,
+            reasoning_efforts: None,
+            retired_replacement: None,
             supports_caching: true,
             input_cost_per_mtok: 3.0,
             output_cost_per_mtok: 15.0,

@@ -79,6 +79,22 @@ pub fn merge_model_catalogs(base: &ModelCatalog, overlay: &ModelCatalog) -> Mode
         }
     }
     let mut models = base.models.clone();
+    // An overlay may replace a provider without redefining its models.
+    // A proxy need not share the old route's levels or retirement dates.
+    // Explicit model overrides below retain their own declared levels.
+    for model in &mut models {
+        if let (Some(old), Some(new)) = (
+            base.provider(&model.provider),
+            overlay.provider(&model.provider),
+        ) {
+            if new.kind != old.kind
+                || new.base_url.trim_end_matches('/') != old.base_url.trim_end_matches('/')
+            {
+                model.reasoning_efforts = None;
+                model.retired_replacement = None;
+            }
+        }
+    }
     for model in &overlay.models {
         if let Some(existing) = models.iter_mut().find(|entry| entry.id == model.id) {
             *existing = model.clone();

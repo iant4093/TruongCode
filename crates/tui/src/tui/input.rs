@@ -54,10 +54,11 @@ use crate::questions::{
     validate_answers, QuestionAnswerInput, QuestionPrompt, MAX_CUSTOM_ANSWER_CHARS,
 };
 use crate::tui::display::Setting;
+use crate::tui::queue::QueueAction;
 use crate::tui::sessions::SessionAction;
 use crate::tui::state::{
     AppState, CustomCommandSubmit, Effect, NoticeKind, Overlay, QuestionModal, RelativeSession,
-    UserShell, INTERRUPT_WINDOW, MOUSE_SCROLL_LINES,
+    TabAction, UserShell, INTERRUPT_WINDOW, MOUSE_SCROLL_LINES,
 };
 
 /// Full keymap shown in the help overlay (key, action).
@@ -80,8 +81,17 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
         "Ctrl+Q or F8 / Ctrl+K",
         "Queue / restore first and pause the rest",
     ),
+    ("Ctrl+X Q or /queue", "Pause and review prompts · type to filter"),
+    ("Shift+↑ / ↓ in /queue", "Move prompt · PgUp / PgDn to read"),
+    ("Enter or Ctrl+U in /queue", "Restore draft · Del twice removes"),
     ("Ctrl+S", "Steer a running turn with the current text draft"),
     ("Ctrl+N", "Start a new session"),
+    ("Ctrl+X T / 1…0", "Browse tabs / select tab 1…10"),
+    ("Ctrl+Tab / Ctrl+Shift+Tab", "Next / previous tab"),
+    ("Ctrl+X [ / ]", "Previous / next tab"),
+    ("Alt+Shift+↑ / ↓", "Previous / next unread tab"),
+    ("Ctrl+X D / U", "Close / reopen tab"),
+    ("Ctrl+W / Alt+Backspace", "Delete previous word"),
     ("Ctrl+L / Ctrl+R", "Open the session manager"),
     ("Ctrl+U", "Undo the latest snapshot for this session"),
     ("Ctrl+O", "Toggle the selected (or latest) tool card"),
@@ -109,6 +119,10 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("F5 or /skills", "Search and insert a skill at the cursor"),
     ("Mouse wheel", "Scroll the transcript"),
     ("F2 / Shift+F2", "Next / previous recent model"),
+    ("Ctrl+X M or /model", "Find a model · Ctrl+F to favorite it"),
+    ("Ctrl+X I or /media", "View attachments · ← / → to browse"),
+    ("Ctrl+X . or Ctrl+F2", "Next favorite model"),
+    ("Ctrl+X , or Ctrl+Shift+F2", "Previous favorite model"),
     ("F3 or /view", "Verbosity, scrollbar, groups, summaries & diffs"),
     ("F6", "Hide or show thinking"),
     ("F7", "Hide or restore tool details"),
@@ -123,11 +137,11 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("@", "Fuzzy workspace file completion at the current token"),
     (
         "Sessions: F2 / Delete",
-        "Rename inline (Enter saves) · delete after inline confirmation",
+        "Rename / confirm deletion",
     ),
     (
         "Sessions: type · F5 / Ctrl+R",
-        "Filter title/mode/model/id · refresh list",
+        "Filter / refresh",
     ),
     (
         "y / a / n",
@@ -135,31 +149,31 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ),
     (
         "Question: ↑ ↓ / Space",
-        "Highlight an option or Other… / select or toggle it",
+        "Move / select an option or Other…",
     ),
     (
         "Question: Enter",
-        "Submit the question (next question, or send all answers)",
+        "Next question or submit all answers",
     ),
     (
         "Question: Esc / Ctrl+C",
-        "Skip the form (Esc in Other…: back to options) / cancel the turn",
+        "Skip the form / cancel the turn",
     ),
     (
         "Secret: type / Backspace",
-        "Type the secret into the masked prompt (one • per character) / delete the last character",
+        "Edit the masked prompt",
     ),
     (
         "Secret: Tab / ← →",
-        "Switch the save scope between Project and Global",
+        "Choose Project or Global scope",
     ),
     (
         "Secret: Enter",
-        "Save the secret to the local store (the model only sees that it was set)",
+        "Save locally without revealing the value",
     ),
     (
         "Secret: Esc / Ctrl+C",
-        "Skip the request (the agent continues without it) / cancel the turn",
+        "Skip the request / cancel the turn",
     ),
 ];
 
@@ -204,6 +218,19 @@ impl AppState {
             return self.handle_overlay_key(key);
         }
 
+        if !self.user_shell.running()
+            && ((key.modifiers == KeyModifiers::CONTROL
+                && matches!(key.code, KeyCode::Char('w' | 'W')))
+                || (key.code == KeyCode::Backspace
+                    && matches!(key.modifiers, KeyModifiers::ALT | KeyModifiers::CONTROL)))
+        {
+            self.reset_interrupt();
+            self.composer.delete_previous_word();
+            if self.user_shell == UserShell::Off {
+                self.refresh_completion_overlay();
+            }
+            return Vec::new();
+        }
         if self.user_shell != UserShell::Off {
             return self.handle_shell_key(key, now);
         }
@@ -268,17 +295,32 @@ impl AppState {
                 self.leader_at = Some(now);
                 return Vec::new();
             }
-            if !ctrl
+            let leader = !ctrl
                 && !alt
                 && prefix
-                    .is_some_and(|at| now.saturating_duration_since(at) <= Duration::from_secs(1))
-            {
+                    .is_some_and(|at| now.saturating_duration_since(at) <= Duration::from_secs(1));
+            if let Some(action) = self.tab_shortcut(key, leader) {
+                return self.tab_request(action, false);
+            }
+            if leader {
                 if matches!(key.code, KeyCode::Char('e' | 'E')) {
                     return self.request_editor(false);
                 }
                 use super::workspace::WorkspaceList;
                 match key.code {
                     KeyCode::Char('f' | 'F') => return self.review_fast(false),
+                    KeyCode::Char('i' | 'I') => return self.request_media(false),
+                    KeyCode::Char('m' | 'M') => {
+                        self.suppress_repeat = true;
+                        self.open_models();
+                        return Vec::new();
+                    }
+                    KeyCode::Char('.' | ',') => {
+                        return self.cycle_favorite_request(key.code == KeyCode::Char(','))
+                    }
+                    KeyCode::Char('q' | 'Q') => {
+                        return self.queue_request(QueueAction::Inspect { slash: false })
+                    }
                     KeyCode::Char('p' | 'P') => {
                         return self.workspace_command(
                             Some(WorkspaceList::Projects),
@@ -365,6 +407,9 @@ impl AppState {
 
         // Session-manager F2 and modal approvals have priority. No shortcut
         // should discard an unsent draft, or interrupt a running model turn.
+        if ctrl && !alt && key.kind == KeyEventKind::Press && key.code == KeyCode::F(2) {
+            return self.cycle_favorite_request(shift);
+        }
         if !ctrl && !alt && key.kind == KeyEventKind::Press {
             match key.code {
                 KeyCode::F(2) => {
@@ -472,11 +517,10 @@ impl AppState {
             {
                 "Enter plain text. Commands and completions cannot be queued or steered."
             } else if let Some(session) = self.session_id {
-                return vec![if queue_key {
-                    Effect::Queue { session }
-                } else {
-                    Effect::Steer { session }
-                }];
+                if queue_key {
+                    return self.queue_request(QueueAction::Add);
+                }
+                return vec![Effect::Steer { session }];
             } else {
                 "No active session. Your draft was kept."
             };
@@ -501,8 +545,7 @@ impl AppState {
                     return Vec::new();
                 }
                 KeyCode::Char('k' | 'K') if !alt => {
-                    self.restore_followup();
-                    return Vec::new();
+                    return self.queue_request(QueueAction::First);
                 }
                 KeyCode::Char('n') | KeyCode::Char('N') => {
                     self.overlay = Overlay::None;
@@ -725,6 +768,41 @@ impl AppState {
         Vec::new()
     }
 
+    fn tab_shortcut(&self, key: KeyEvent, leader: bool) -> Option<TabAction> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Char('t' | 'T') if leader => Some(TabAction::Browse {
+                query: String::new(),
+                focus: self.session_id,
+            }),
+            KeyCode::Char('u' | 'U') if leader => Some(TabAction::Reopen),
+            KeyCode::Char('d' | 'D') if leader => self.session_id.map(TabAction::Close),
+            KeyCode::Char('[' | ']') if leader => Some(TabAction::Cycle {
+                reverse: key.code == KeyCode::Char('['),
+                unread: false,
+            }),
+            KeyCode::Char('t' | 'T') if ctrl && shift && !alt => Some(TabAction::Reopen),
+            KeyCode::Char('w' | 'W') if ctrl && !alt && shift => {
+                self.session_id.map(TabAction::Close)
+            }
+            KeyCode::Char(ch @ '0'..='9') if leader || (ctrl && !alt && !shift) => {
+                let number = usize::from(ch as u8 - b'0');
+                Some(TabAction::Slot((number + 9) % 10))
+            }
+            KeyCode::Tab | KeyCode::BackTab if ctrl && !alt => Some(TabAction::Cycle {
+                reverse: shift || key.code == KeyCode::BackTab,
+                unread: false,
+            }),
+            KeyCode::Up | KeyCode::Down if alt && shift && !ctrl => Some(TabAction::Cycle {
+                reverse: key.code == KeyCode::Up,
+                unread: true,
+            }),
+            _ => None,
+        }
+    }
+
     // Shared by ordinary Enter and a confirmed Fast turn. Capture history
     // and file markers only after the host has accepted the paid request.
     pub(super) fn take_direct_prompt(&mut self) -> Option<String> {
@@ -768,7 +846,12 @@ impl AppState {
         }
         if matches!(
             self.overlay,
-            Overlay::Transcript { .. } | Overlay::Workspaces(_)
+            Overlay::Transcript { .. }
+                | Overlay::Model { .. }
+                | Overlay::Workspaces(_)
+                | Overlay::Tabs { .. }
+                | Overlay::Queue(_)
+                | Overlay::Media(_)
         ) {
             match kind {
                 MouseEventKind::ScrollUp => self.move_overlay_selection(-1),
@@ -1035,6 +1118,12 @@ impl AppState {
 
     fn handle_overlay_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         self.reset_interrupt();
+        if matches!(self.overlay, Overlay::Media(_)) {
+            return self.handle_media_key(key);
+        }
+        if matches!(self.overlay, Overlay::Queue(_)) {
+            return self.handle_queue_key(key);
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         if ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')) {
@@ -1127,6 +1216,51 @@ impl AppState {
                 Vec::new()
             }
             Overlay::Sessions { .. } => self.handle_sessions_overlay_key(key),
+            Overlay::Tabs {
+                query,
+                selected,
+                matches,
+            } if !alt => {
+                let focus = matches.get(*selected).copied();
+                let press = key.kind == KeyEventKind::Press;
+                match key.code {
+                    KeyCode::Esc => {
+                        self.close_overlay();
+                        self.suppress_repeat = true;
+                    }
+                    KeyCode::Up if !ctrl => self.move_overlay_selection(-1),
+                    KeyCode::Down if !ctrl => self.move_overlay_selection(1),
+                    KeyCode::Enter if !ctrl && press => return self.accept_overlay_selection(),
+                    KeyCode::Delete if !ctrl && press => {
+                        if let Some(id) = focus {
+                            return self.tab_request(TabAction::Close(id), false);
+                        }
+                    }
+                    KeyCode::F(5) if press => {
+                        return self.tab_request(
+                            TabAction::Browse {
+                                query: query.clone(),
+                                focus,
+                            },
+                            false,
+                        )
+                    }
+                    KeyCode::Char('r' | 'R') if ctrl && press => {
+                        return self.tab_request(TabAction::Reopen, false);
+                    }
+                    KeyCode::Char('t' | 'T')
+                        if ctrl && key.modifiers.contains(KeyModifiers::SHIFT) && press =>
+                    {
+                        return self.tab_request(TabAction::Reopen, false);
+                    }
+                    KeyCode::Backspace if !ctrl => self.edit_tab_query(None),
+                    KeyCode::Char(c) if !ctrl && !c.is_control() => {
+                        self.edit_tab_query(Some(&c.to_string()))
+                    }
+                    _ => {}
+                }
+                Vec::new()
+            }
             Overlay::Fast(review) => {
                 if key.kind == KeyEventKind::Press {
                     if key.modifiers == KeyModifiers::CONTROL
@@ -1184,7 +1318,8 @@ impl AppState {
                 }
                 Vec::new()
             }
-            Overlay::Model { .. } | Overlay::Agent { .. } | Overlay::Variants { .. } => {
+            Overlay::Model { .. } => self.handle_model_key(key),
+            Overlay::Agent { .. } | Overlay::Variants { .. } => {
                 if ctrl || alt {
                     return Vec::new();
                 }
@@ -2066,6 +2201,8 @@ mod tests {
                     context_window: 1000,
                     max_output: 100,
                     supports_thinking: false,
+                    reasoning_efforts: None,
+                    retired_replacement: None,
                     supports_caching: false,
                     input_cost_per_mtok: 0.0,
                     output_cost_per_mtok: 0.0,
@@ -2076,6 +2213,8 @@ mod tests {
                     context_window: 1000,
                     max_output: 100,
                     supports_thinking: false,
+                    reasoning_efforts: None,
+                    retired_replacement: None,
                     supports_caching: false,
                     input_cost_per_mtok: 0.0,
                     output_cost_per_mtok: 0.0,

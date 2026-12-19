@@ -115,6 +115,7 @@ pub mod auth;
 mod context;
 pub mod debug;
 mod display;
+pub mod distribution;
 mod interactive;
 pub use interactive::{InteractiveArgs, MiniArgs};
 pub mod doctor;
@@ -210,6 +211,10 @@ pub enum Command {
     Debug(debug::DebugCommand),
     /// Check workspace, config, model/provider, storage and MCP configuration (offline).
     Doctor(DoctorArgs),
+    /// Check for or install a signed standalone CLI release.
+    Upgrade(distribution::UpgradeArgs),
+    /// Remove the standalone CLI while keeping sessions, settings and the desktop app.
+    Uninstall(distribution::UninstallArgs),
     /// List models from the model catalog.
     Models(ModelsArgs),
     /// Manage provider credentials (store, list or remove API keys).
@@ -292,7 +297,7 @@ pub struct RunArgs {
     pub session: Option<Uuid>,
     /// Catalog ID or provider/ID, optionally followed by #variant.
     ///
-    /// Exact catalog IDs take priority. Select #low, #medium, #high,
+    /// Exact catalog IDs take priority. Select #minimal, #low, #medium, #high,
     /// #xhigh or #max on supported models, or #default for the provider
     /// default. The variant applies to this turn only.
     ///
@@ -739,8 +744,10 @@ pub async fn run(cli: Cli) -> i32 {
             }
         };
     }
-    init_logging();
     let command = cli.command.unwrap_or(Command::Tui(cli.interactive));
+    if !matches!(&command, Command::Upgrade(_) | Command::Uninstall(_)) {
+        init_logging();
+    }
     match dispatch(command).await {
         Ok(code) => code,
         Err(error) => {
@@ -775,6 +782,8 @@ async fn dispatch(command: Command) -> Result<i32, CliError> {
         Command::Commands(args) => commands_command(args).await,
         Command::Debug(args) => debug::command(args).await,
         Command::Doctor(args) => doctor_command(args).await,
+        Command::Upgrade(args) => distribution::upgrade(args).await,
+        Command::Uninstall(args) => distribution::uninstall(args),
         Command::Models(args) => models_command(args).await,
         Command::Auth(args) => auth_command(args).await,
         Command::Login(args) => login_command(args).await,
@@ -1927,7 +1936,10 @@ fn format_models_table(catalog: &ModelCatalog, default_model: Option<&str>) -> S
                 } else {
                     String::new()
                 },
-                model.id.clone(),
+                match &model.retired_replacement {
+                    Some(new) => format!("{} (retired, try {new})", model.id),
+                    None => model.id.clone(),
+                },
                 model.provider.clone(),
                 model.context_window.to_string(),
                 model.max_output.to_string(),

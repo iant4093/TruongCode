@@ -1683,6 +1683,18 @@ fn reasoning_effort_parses_default_known_variants_and_project_override() {
         Some(ReasoningEffort::Max)
     );
 
+    // An explicit project default suppresses the global preference. An
+    // absent project setting still inherits it.
+    for value in ["default", "Default", "  "] {
+        fixture.write_project(&format!("reasoning_effort = {value:?}\n"));
+        assert_eq!(fixture.load().config.reasoning_effort, None);
+    }
+    fixture.write_project("");
+    assert_eq!(
+        fixture.load().config.reasoning_effort,
+        Some(ReasoningEffort::Low)
+    );
+
     // Unrelated keys keep working next to reasoning_effort.
     let fresh = Fixture::new();
     fresh.write_global(
@@ -2230,4 +2242,52 @@ fn project_startup_bounds_text_reads_and_rejects_non_regular_files() {
     }
     fs::create_dir(&p.project_config).unwrap();
     assert!(matches!(load_config(p), Err(ConfigError::Read { .. })));
+}
+
+#[test]
+fn a_replacement_endpoint_can_keep_serving_a_retired_catalog_model() {
+    use opencode_integrations::config::merge_model_catalogs;
+    let bundled = load_model_catalog(None).unwrap();
+    let mut proxy = opencode_core::ModelCatalog::default();
+    let mut provider = bundled.provider("anthropic").unwrap().clone();
+    provider.base_url = "https://example.invalid/v1".into();
+    proxy.providers.push(provider);
+    let merged = merge_model_catalogs(&bundled, &proxy);
+    assert!(bundled
+        .model("claude-sonnet-4-5")
+        .unwrap()
+        .retirement_notice()
+        .is_some());
+    assert!(merged
+        .selectable_models()
+        .any(|model| model.id == "claude-sonnet-4-5"));
+}
+
+#[test]
+fn custom_provider_routes_do_not_inherit_endpoint_specific_effort_controls() {
+    use opencode_integrations::config::merge_model_catalogs;
+    let bundled = load_model_catalog(None).unwrap();
+    let mut custom = opencode_core::ModelCatalog::default();
+    let mut provider = bundled.provider("groq").unwrap().clone();
+    provider.base_url.push('/');
+    provider.api_key_env = "PRIVATE_GROQ".into();
+    custom.providers.push(provider);
+    let id = "openai/gpt-oss-20b";
+    let merged = merge_model_catalogs(&bundled, &custom);
+    assert_eq!(merged.model(id), bundled.model(id));
+    custom.providers[0].base_url = "https://example.invalid/v1".into();
+    let merged = merge_model_catalogs(&bundled, &custom);
+    assert_eq!(merged.model(id).unwrap().reasoning_efforts, None);
+    assert_eq!(
+        merged.model("muse-ember-1.1"),
+        bundled.model("muse-ember-1.1")
+    );
+    let mut model = bundled.model(id).unwrap().clone();
+    model.reasoning_efforts = Some(vec![ReasoningEffort::Minimal]);
+    custom.models.push(model);
+    let merged = merge_model_catalogs(&bundled, &custom);
+    assert_eq!(
+        merged.model(id).unwrap().reasoning_efforts(),
+        [ReasoningEffort::Minimal]
+    );
 }

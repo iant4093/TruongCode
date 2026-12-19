@@ -6,7 +6,6 @@ use opencode_core::{Message, MessagePart, Role};
 use opencode_storage::{history::starts_turn, repository::SessionRecord};
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
-use uuid::Uuid;
 
 impl AppState {
     pub(super) fn submit_fork(&mut self, through: Option<NonZeroUsize>) -> Vec<Effect> {
@@ -54,7 +53,7 @@ impl AppState {
         Some(Vec::new())
     }
 
-    pub(super) fn remember_fork(&mut self, id: Uuid, copied: &[Message]) {
+    pub(super) fn remember_fork(&mut self, fork: &SessionRecord, copied: &[Message]) {
         // Never add imported/model-supplied text or later source turns to
         // keyboard history. Copy only prompts the user previously submitted.
         let prompts: HashSet<_> = copied
@@ -73,7 +72,7 @@ impl AppState {
             .filter(|prompt| prompts.contains(prompt.as_str()))
             .cloned()
             .collect();
-        self.fork_histories.insert(Some(id), history);
+        self.tabs.seed_fork(fork, history);
     }
 
     pub(super) fn copy_session(

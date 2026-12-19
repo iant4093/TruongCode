@@ -69,6 +69,12 @@ use crate::tui::{redo_last_snapshot, undo_last_snapshot, TuiError, TuiOptions, U
 mod fast;
 #[path = "local_commands.rs"]
 mod local_commands;
+#[path = "media_host.rs"]
+mod media_host;
+#[path = "model_host.rs"]
+mod model_host;
+#[path = "tab_host.rs"]
+mod tab_host;
 #[path = "user_shell.rs"]
 mod user_shell;
 #[path = "workspace_host.rs"]
@@ -112,6 +118,11 @@ struct SubtaskOutcome {
 
 /// Results sent back from background turn / compaction tasks.
 enum Background {
+    Media {
+        session: Uuid,
+        selection: Uuid,
+        preview: Option<super::thumbnail::Thumbnail>,
+    },
     UserShell {
         job_id: u64,
         session: Uuid,
@@ -147,6 +158,7 @@ pub(crate) struct Host {
     events: broadcast::Receiver<AgentEvent>,
     bg_tx: mpsc::UnboundedSender<Background>,
     bg_rx: mpsc::UnboundedReceiver<Background>,
+    active_preview: Option<Uuid>,
     job_seq: u64,
     active_job: Option<u64>,
     /// T98: session's persisted primary agent (`None` = Build).
@@ -385,7 +397,14 @@ impl Host {
         let mut state = AppState::new(runtime.workspace_root.clone())
             .with_mode(session.mode)
             .with_model(runtime.model.id.clone())
-            .with_catalog(runtime.loaded.catalog.models.clone())
+            .with_catalog(
+                runtime
+                    .loaded
+                    .catalog
+                    .selectable_models()
+                    .cloned()
+                    .collect(),
+            )
             .with_commands(collect_tui_commands(&runtime.loaded.commands))
             .with_agents(agent_choices(&runtime))
             .with_workspace_files(list_workspace_files(
@@ -394,6 +413,7 @@ impl Host {
             ));
         state.mini_replay = options.mini_replay;
         state.view = super::display::TranscriptDisplay::load(&runtime.loaded.paths.data_dir);
+        state.load_favorites(&runtime.loaded.paths.data_dir);
         state.begin_session(&session, &messages);
         state.set_active_agent(agent.clone());
         // Reconstruct recents from a bounded sample of primary chats in
@@ -407,6 +427,9 @@ impl Host {
             }
         }
         state.set_model(&runtime.model.id);
+        if let Some(message) = runtime.model.retirement_notice() {
+            state.push_notice(NoticeKind::Warning, message);
+        }
         let (bg_tx, bg_rx) = mpsc::unbounded_channel();
         // T90: listen for background-shell completions in this workspace and
         // wake the host after the shared debounce window. The handler only
@@ -446,6 +469,7 @@ impl Host {
             events,
             bg_tx,
             bg_rx,
+            active_preview: None,
             job_seq: 0,
             active_job: None,
             active_agent: agent,
@@ -680,7 +704,10 @@ impl Host {
                 );
             }
             Event::Paste(text) => self.state.handle_paste(&text),
-            Event::Mouse(mouse) => self.state.handle_mouse(mouse.kind),
+            Event::Mouse(mouse) => {
+                self.state.handle_mouse(mouse.kind);
+                self.start_preview();
+            }
             Event::Resize(_, _) => {
                 // Ratatui autoresizes on the next draw; nothing else to do.
             }
@@ -689,9 +716,52 @@ impl Host {
     }
 
     async fn execute_effect(&mut self, effect: Effect) {
+        if matches!(self.state.overlay, Overlay::Media(_))
+            && !matches!(
+                effect,
+                Effect::Media { .. } | Effect::Quit | Effect::CancelTurn
+            )
+        {
+            return;
+        }
+        if matches!(self.state.overlay, Overlay::Queue(_))
+            && !matches!(effect, Effect::Queue(_) | Effect::Quit | Effect::CancelTurn)
+        {
+            // A stale send, palette selection or Fast approval must not slip
+            // through after the queue has taken ownership of the keyboard.
+            return;
+        }
+        if matches!(effect, Effect::Tab { .. }) && !self.state.overlay.is_none() {
+            return;
+        }
+        if matches!(effect, Effect::NewSession | Effect::LoadSession(_))
+            && (!self.state.tab_idle()
+                || self.active_job.is_some()
+                || self.turn_runner.is_some()
+                || self.subtask.is_some()
+                || self.terminal_action.is_some()
+                || self.quitting)
+        {
+            self.state.push_notice(
+                NoticeKind::Warning,
+                "Finish or cancel the active turn before changing chats.",
+            );
+            return;
+        }
         if matches!(self.state.overlay, Overlay::Fast(_))
             && !matches!(effect, Effect::ConfirmFast(_))
         {
+            if matches!(
+                effect,
+                Effect::Queue(_)
+                    | Effect::Media { .. }
+                    | Effect::FavoriteModel(_)
+                    | Effect::CycleFavorite { .. }
+                    | Effect::CycleModel { .. }
+                    | Effect::SwitchModel(_)
+            ) {
+                return;
+            }
             self.state.close_overlay();
         }
         // Guard host effects too, including commands coming from a picker.
@@ -709,13 +779,15 @@ impl Host {
                     | Effect::Fork { .. }
                     | Effect::SendCommand(_)
                     | Effect::AttachFile { .. }
-                    | Effect::Queue { .. }
+                    | Effect::Queue(_)
                     | Effect::Steer { .. }
                     | Effect::BackgroundShells { .. }
                     | Effect::SetMode(_)
                     | Effect::SetAgent(_)
                     | Effect::SwitchModel(_)
                     | Effect::CycleModel { .. }
+                    | Effect::FavoriteModel(_)
+                    | Effect::CycleFavorite { .. }
                     | Effect::Compact
                     | Effect::Undo
                     | Effect::Redo
@@ -725,6 +797,7 @@ impl Host {
             return;
         }
         match effect {
+            Effect::Tab { session, action } => self.tab_action(session, action).await,
             Effect::Terminal(action) => self.terminal_action = Some(action),
             Effect::Workspace { session, action } => self.workspace_action(session, action).await,
             Effect::ReviewFast { session, slash } => self.review_fast(session, slash),
@@ -738,16 +811,14 @@ impl Host {
             Effect::CycleVariant => self.cycle_variant(),
             Effect::ShowStatus => self.show_status(),
             Effect::Copy(target) => super::clipboard::copy(&mut self.state, target).await,
-            Effect::Queue { session } => {
-                if let Some(job) = self
-                    .active_job
-                    .filter(|_| self.active_parent(session).is_some())
-                {
-                    self.state.queue_draft(session, job);
-                } else {
+            Effect::Media { session, action } => self.media_action(session, action),
+            Effect::Queue(request) => {
+                if self.prompt_owner(request.session).is_some() {
+                    self.state.apply_queue_request(request, self.active_job);
+                } else if self.state.session_id == Some(request.session) {
                     self.state.push_notice(
                         NoticeKind::Warning,
-                        "Only an active parent turn can queue follow-ups. Your draft was kept.",
+                        "Wait for the current operation to finish. Your prompts were kept.",
                     );
                 }
             }
@@ -803,6 +874,7 @@ impl Host {
             Effect::SendCommand(invocation) => self.start_command_turn(invocation),
             Effect::SetAgent(agent) => self.switch_agent(agent),
             Effect::CancelTurn => {
+                self.state.interrupt_queue();
                 self.state.followups.pause();
                 // T98: command/subtask turns run on their own runner; cancel
                 // whichever runner is actually active.
@@ -864,7 +936,8 @@ impl Host {
                 };
                 match self.state.copy_session(&self.runtime, &source, through) {
                     Ok((fork, messages)) => {
-                        self.state.remember_fork(fork.id, &messages);
+                        self.state.remember_fork(&fork, &messages);
+                        self.state.composer.clear();
                         self.runtime.announce_session(&fork);
                         self.activate_session(fork, &messages).await;
                         self.state.push_notice(
@@ -887,8 +960,26 @@ impl Host {
             Effect::Undo => self.undo().await,
             Effect::Redo => self.redo().await,
             Effect::Compact => self.start_compaction(),
-            Effect::SwitchModel(model_id) => self.switch_model(model_id, true).await,
-            Effect::CycleModel { reverse } => self.cycle_model(reverse).await,
+            Effect::SwitchModel(model_id) => {
+                if self
+                    .state
+                    .model_menu
+                    .pending
+                    .take()
+                    .is_some_and(|(session, requested)| {
+                        session == self.session_id && requested == model_id
+                    })
+                {
+                    self.switch_model(model_id, true).await;
+                }
+            }
+            Effect::CycleModel { reverse } => {
+                self.cycle_model(self.session_id, reverse, false).await
+            }
+            Effect::CycleFavorite { session, reverse } => {
+                self.cycle_model(session, reverse, true).await
+            }
+            Effect::FavoriteModel(request) => self.favorite_model(request),
             Effect::AnswerPermission {
                 request_id,
                 decision,
@@ -993,6 +1084,42 @@ impl Host {
         })
     }
 
+    /// Queue review can run during an ordinary chat turn or while idle. A
+    /// shell, compaction, worker or stale workspace must never own its edits.
+    fn prompt_owner(&self, session: Uuid) -> Option<SessionRecord> {
+        if self.quitting
+            || self.terminal_action.is_some()
+            || self.subtask.is_some()
+            || self.session_id != session
+            || self.state.session_id != Some(session)
+            || self.state.worker_parent.is_some()
+            || !self.state.prompt_available()
+            || self.runner.config().session_id != session
+            || self.runner.config().workspace_root != self.runtime.workspace_root
+            || !self.workspace_identity_matches()
+        {
+            return None;
+        }
+        match (self.active_job, &self.turn_runner) {
+            (None, None) if !self.state.busy => {}
+            // The reducer may have observed TurnFinished just before the host
+            // gets its background result. Review must still pause that handoff.
+            (Some(_), Some(runner))
+                if (self.state.busy || self.state.turn_finished_seen)
+                    && !runner.is_cancelled()
+                    && runner.config().workspace_root == self.runtime.workspace_root
+                    && runner.config().session_id == session => {}
+            _ => return None,
+        }
+        self.runtime
+            .repository
+            .get_session(session)
+            .ok()?
+            .filter(|row| {
+                row.parent_id.is_none() && row.workspace_path == self.runtime.workspace_key
+            })
+    }
+
     fn steer_turn(&mut self, session: Uuid) {
         let Some(runner) = self.active_parent(session) else {
             self.state.push_notice(
@@ -1083,7 +1210,11 @@ impl Host {
     /// notices at its first step boundary (and finishes with zero steps and no
     /// provider call if they disappeared in the meantime).
     fn start_auto_resume_turn(&mut self) {
-        if self.state.worker_parent.is_some() || self.state.busy || self.quitting {
+        if self.state.worker_parent.is_some()
+            || self.state.busy
+            || self.quitting
+            || matches!(self.state.overlay, Overlay::Queue(_) | Overlay::Media(_))
+        {
             return;
         }
         if matches!(self.state.overlay, Overlay::Fast(_)) {
@@ -1119,9 +1250,9 @@ impl Host {
     }
 
     fn new_session(&mut self) {
+        self.remember_tab_update();
         self.cancel_active_work();
         self.active_job = None;
-        self.active_agent = None;
         let mode = self.state.mode;
         let new_session = NewSession::new(
             self.runtime.workspace_key.clone(),
@@ -1130,6 +1261,7 @@ impl Host {
         .with_mode(mode);
         match self.runtime.repository.create_session(&new_session) {
             Ok(session) => {
+                self.active_agent = None;
                 self.restore_variant();
                 self.runtime.announce_session(&session);
                 let runner = self.runtime.runner_for(&session);
@@ -1242,6 +1374,7 @@ impl Host {
     }
 
     async fn activate_session(&mut self, session: SessionRecord, messages: &[Message]) {
+        self.remember_tab_update();
         self.cancel_active_work();
         self.active_job = None;
         self.restore_variant();
@@ -1266,7 +1399,7 @@ impl Host {
                 .model(&session.model_id)
                 .is_some()
         {
-            if let Err(error) = self.switch_model_runtime(&session.model_id).await {
+            if let Err(error) = self.switch_model_runtime(&session.model_id, None).await {
                 self.state.push_notice(
                     NoticeKind::Warning,
                     format!(
@@ -1500,7 +1633,7 @@ impl Host {
             self.state.apply_sessions_refresh(remaining);
         }
         for removed in doomed {
-            self.state.fork_histories.remove(&Some(removed));
+            self.state.tabs.forget(removed);
         }
         self.state
             .push_notice(NoticeKind::Success, format!("Deleted session “{title}”"));
@@ -1592,64 +1725,50 @@ impl Host {
         self.set_variant(next, false);
     }
 
-    async fn switch_model(&mut self, model_id: String, promote: bool) {
-        if self.state.busy {
-            self.state.push_notice(
-                NoticeKind::Warning,
-                "Cannot switch models while a turn is running — press Esc to cancel first",
-            );
-            return;
-        }
-        if model_id == self.runtime.model.id {
-            self.state.set_model(&model_id);
-            self.state
-                .push_notice(NoticeKind::Info, format!("Already using {model_id}"));
-            return;
-        }
-        match self.switch_model_runtime(&model_id).await {
-            Ok(()) => {
-                if let Err(error) = self
-                    .runtime
-                    .repository
-                    .update_session_model(self.session_id, model_id.clone())
-                {
-                    self.state.push_notice(
-                        NoticeKind::Warning,
-                        format!(
-                            "Model switched, but the session row could not be updated: {error}"
-                        ),
-                    );
-                }
-                self.rebuild_runner();
-                self.state
-                    .catalog_models
-                    .clone_from(&self.runtime.loaded.catalog.models);
-                if promote {
-                    self.state.set_model(&model_id);
-                } else {
-                    self.state.model_id = model_id.clone();
-                }
-                self.refresh_agent_choices();
-                self.state
-                    .push_notice(NoticeKind::Success, format!("Model switched to {model_id}"));
-            }
-            Err(error) => self.state.push_notice(
-                NoticeKind::Error,
-                format!("Failed to switch model: {error}"),
-            ),
-        }
-    }
-
     /// Rebuild the shared runtime with a different catalog model while keeping
     /// the same workspace, config paths, SQLite database and state root. The
     /// previous runtime is shut down only after the replacement built
     /// successfully, so a bad model id leaves the current runtime intact.
-    async fn switch_model_runtime(&mut self, model_id: &str) -> Result<(), String> {
+    async fn switch_model_runtime(
+        &mut self,
+        model_id: &str,
+        persist: Option<Uuid>,
+    ) -> Result<(), String> {
         let options = self.options.clone().with_model(model_id.to_owned());
         let runtime_options = options.runtime_options();
         let mut new_runtime = Runtime::build(runtime_options)
             .await
             .map_err(|error| error.to_string())?;
+        if let Some(session) = persist {
+            // A credential, catalog, or active-agent edit can race an
+            // asynchronous rebuild. Only adopt the exact displayed route.
+            let provider = &new_runtime.model.provider;
+            if !self.model_owner(session)
+                || self.runtime.workspace_root != new_runtime.workspace_root
+                || self.runtime.loaded.paths.data_dir != new_runtime.loaded.paths.data_dir
+                || self.runtime.loaded.catalog.model(model_id) != Some(&new_runtime.model)
+                || self.runtime.loaded.catalog.provider(provider)
+                    != new_runtime.loaded.catalog.provider(provider)
+                || self.active_agent.as_deref().is_some_and(|name| {
+                    new_runtime.custom_primary_agent(name).is_none_or(|agent| {
+                        agent.definition.model.is_some() || agent.model != new_runtime.model
+                    })
+                })
+            {
+                new_runtime.shutdown().await;
+                return Err("Model settings changed. Use /reload and choose again.".to_owned());
+            }
+            if new_runtime
+                .repository
+                .update_session_model(session, model_id)
+                .is_err()
+            {
+                new_runtime.shutdown().await;
+                return Err(
+                    "Could not save the selection. Your previous model was kept.".to_owned(),
+                );
+            }
+        }
         // T101: the rebuilt runtime must keep the ask-user tool bound to the
         // host's long-lived broker (the old runtime is dropped below).
         new_runtime.attach_question_tool(Arc::clone(&self.questions));
@@ -1662,6 +1781,15 @@ impl Host {
         let old_runtime = std::mem::replace(&mut self.runtime, new_runtime);
         self.options = options;
         self.events = new_events;
+        self.state.catalog_models = self
+            .runtime
+            .loaded
+            .catalog
+            .selectable_models()
+            .cloned()
+            .collect();
+        self.state
+            .load_favorites(&self.runtime.loaded.paths.data_dir);
         old_runtime.shutdown().await;
         Ok(())
     }
@@ -2300,6 +2428,11 @@ impl Host {
 
     async fn handle_background(&mut self, message: Background) {
         match message {
+            Background::Media {
+                session,
+                selection,
+                preview,
+            } => self.finish_preview(session, selection, preview),
             Background::UserShell {
                 job_id,
                 session,
@@ -2309,6 +2442,18 @@ impl Host {
                 self.finish_user_shell(job_id, session, kind, text);
             }
             Background::ShellCompleted { session_id } => {
+                if session_id != self.session_id
+                    && BackgroundShells::global()
+                        .list(session_id)
+                        .iter()
+                        .any(|job| {
+                            job.workspace_root() == self.runtime.workspace_root
+                                && job.status().is_finished()
+                                && !job.notice_claimed()
+                        })
+                {
+                    self.state.tabs.mark_unread(session_id);
+                }
                 // T90: debounced completion wake-up. Only the displayed session
                 // can auto-resume in the single-session TUI, and only while it
                 // is idle; inline bash_wait/bash_kill (or a user turn that
@@ -2384,8 +2529,15 @@ impl Host {
                 let eligible = can_continue
                     && !denied
                     && self.state.queued().is_some()
-                    && matches!(self.runtime.repository.get_session(self.session_id),
-                        Ok(Some(row)) if row.parent_id.is_none() && row.workspace_path == self.runtime.workspace_key);
+                    && self.prompt_owner(self.session_id).is_some_and(|row| {
+                        row.mode == self.state.mode
+                            && self.runner.mode() == self.state.mode
+                            && row.model_id == self.state.model_id
+                            && self.state.model_id == self.runtime.model.id
+                            && self.active_agent == self.state.active_agent
+                            && matches!(self.runtime.repository.get_session_agent(self.session_id),
+                                Ok(agent) if agent == self.active_agent)
+                    });
                 if let Some(prompt) = self
                     .state
                     .finish_followups(self.session_id, job_id, eligible)
@@ -2546,6 +2698,10 @@ pub(crate) fn report_mcp_outcomes(runtime: &Runtime) {
 #[cfg(test)]
 mod tests {
     mod fast_mode;
+    mod favorites;
+    mod media;
+    mod queue;
+    mod tabs;
 
     use super::*;
     use std::collections::VecDeque;
@@ -4595,6 +4751,7 @@ mod tests {
             Background::UserShell { .. } => panic!("expected a turn result, got a local command"),
             Background::Compact { .. } => panic!("expected a turn result, got compaction"),
             Background::ShellCompleted { .. } => panic!("expected a turn result, got shell wakeup"),
+            Background::Media { .. } => panic!("expected a turn result, got a preview"),
         }
     }
 
@@ -4616,6 +4773,7 @@ mod tests {
                 panic!("expected a subtask result, got a local command")
             }
             Background::Compact { .. } => panic!("expected a subtask result, got compaction"),
+            Background::Media { .. } => panic!("expected a subtask result, got a preview"),
             Background::ShellCompleted { .. } => {
                 panic!("expected a subtask result, got shell wakeup")
             }

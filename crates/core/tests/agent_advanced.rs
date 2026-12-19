@@ -267,6 +267,8 @@ fn cheap_model() -> ModelSpec {
         context_window: 8_000,
         max_output: 1024,
         supports_thinking: false,
+        reasoning_efforts: None,
+        retired_replacement: None,
         supports_caching: false,
         input_cost_per_mtok: 0.5,
         output_cost_per_mtok: 1.5,
@@ -280,6 +282,8 @@ fn general_model() -> ModelSpec {
         context_window: 16_000,
         max_output: 2048,
         supports_thinking: false,
+        reasoning_efforts: None,
+        retired_replacement: None,
         supports_caching: false,
         input_cost_per_mtok: 1.0,
         output_cost_per_mtok: 4.0,
@@ -293,6 +297,8 @@ fn custom_model() -> ModelSpec {
         context_window: 12_000,
         max_output: 2048,
         supports_thinking: false,
+        reasoning_efforts: None,
+        retired_replacement: None,
         supports_caching: false,
         input_cost_per_mtok: 2.0,
         output_cost_per_mtok: 8.0,
@@ -306,6 +312,8 @@ fn default_model() -> ModelSpec {
         context_window: 200_000,
         max_output: 4096,
         supports_thinking: false,
+        reasoning_efforts: None,
+        retired_replacement: None,
         supports_caching: false,
         input_cost_per_mtok: 3.0,
         output_cost_per_mtok: 15.0,
@@ -3172,6 +3180,41 @@ async fn parent_cancellation_propagates_to_the_custom_child() {
 // ===========================================================================
 // 3. Auto-compaction
 // ===========================================================================
+
+#[tokio::test]
+async fn compaction_fits_its_actual_prompt_then_resets_the_previous_window_measurement() {
+    let probe = ProbeTool::new("probe");
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![
+                call_start("c-probe", "probe"),
+                call_args("c-probe", "{}"),
+                usage(25_500, 500),
+                done(),
+            ]),
+            Script::ok(vec![text("Short recap"), done()]),
+            Script::ok(vec![text("done"), usage(20, 5), done()]),
+        ])
+        .with_model(ModelSpec {
+            max_output: 32_000,
+            ..model_with_context(32_000)
+        })
+        .with_compaction_threshold(0.80)
+        .with_tools(vec![probe.tool()]),
+    );
+    let outcome = h.run(&"task".repeat(2_000)).await.unwrap();
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+    let requests = h.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[0].max_tokens < 30_000);
+    assert!(requests[1].tools.is_empty());
+    assert!((25_000..30_000).contains(&requests[1].max_tokens));
+    assert!((31_000..=31_680).contains(&requests[2].max_tokens));
+    assert!(matches!(
+        requests[2].messages[0].parts[0],
+        MessagePart::Compaction { .. }
+    ));
+}
 
 #[tokio::test]
 async fn auto_compaction_summarizes_at_threshold_and_next_request_uses_the_compacted_view() {

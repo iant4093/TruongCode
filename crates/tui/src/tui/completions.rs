@@ -212,11 +212,17 @@ pub enum BuiltinCommand {
     Reload,
     /// Review a single direct prompt for premium Fast processing.
     Fast,
+    /// Focus, close and reopen chat tabs without deleting saved sessions.
+    Tabs,
+    /// Review waiting prompts without sending them.
+    Queue,
+    /// View staged and visible attachments.
+    Media,
 }
 
 impl BuiltinCommand {
     /// Every built-in command in palette order.
-    pub const ALL: [BuiltinCommand; 30] = [
+    pub const ALL: [BuiltinCommand; 33] = [
         BuiltinCommand::Plan,
         BuiltinCommand::Build,
         BuiltinCommand::Compact,
@@ -247,6 +253,9 @@ impl BuiltinCommand {
         BuiltinCommand::Worktrees,
         BuiltinCommand::Reload,
         BuiltinCommand::Fast,
+        BuiltinCommand::Tabs,
+        BuiltinCommand::Queue,
+        BuiltinCommand::Media,
     ];
 
     pub(super) fn yields_to_custom(self) -> bool {
@@ -270,6 +279,9 @@ impl BuiltinCommand {
                 | Self::Worktrees
                 | Self::Reload
                 | Self::Fast
+                | Self::Tabs
+                | Self::Queue
+                | Self::Media
         )
     }
 
@@ -306,6 +318,9 @@ impl BuiltinCommand {
             BuiltinCommand::Worktrees => "worktrees",
             BuiltinCommand::Reload => "reload",
             BuiltinCommand::Fast => "fast",
+            BuiltinCommand::Tabs => "tabs",
+            BuiltinCommand::Queue => "queue",
+            BuiltinCommand::Media => "media",
         }
     }
 
@@ -339,6 +354,9 @@ impl BuiltinCommand {
             BuiltinCommand::Worktrees => "Browse Git worktrees · Ctrl+X W",
             BuiltinCommand::Reload => "Reload config, prompts, skills and tools · Ctrl+X R",
             BuiltinCommand::Fast => "Review one Fast turn · est. 2× token cost · Ctrl+X F",
+            BuiltinCommand::Tabs => "Browse open chats · Ctrl+X T · /tabs reopen",
+            BuiltinCommand::Queue => "Pause and edit waiting prompts · Ctrl+X Q",
+            BuiltinCommand::Media => "Browse images and PDFs · Ctrl+X I",
             BuiltinCommand::Skills => "Insert a skill mention · F5 or /skills filter",
             BuiltinCommand::Copy => "Copy last reply · /copy id or /copy chat for visible text",
             BuiltinCommand::Fork => "Copy this chat or use /fork N through turn N (starts at 1)",
@@ -682,7 +700,11 @@ pub fn filter_slash_commands(commands: &[SlashCommand], query: &str) -> Vec<usiz
     let needle = query.to_ascii_lowercase();
     let mut ranked: Vec<(usize, i64)> = Vec::new();
     for (index, command) in commands.iter().enumerate() {
-        if let Some(matched) = fuzzy_match(query, &command.name) {
+        // An exact custom command such as /q must win over a longer built-in
+        // prefix such as /queue even when the fuzzy scores are identical.
+        if command.name.eq_ignore_ascii_case(query) {
+            ranked.push((index, i64::MAX));
+        } else if let Some(matched) = fuzzy_match(query, &command.name) {
             ranked.push((index, matched.score));
         } else if command.description.to_ascii_lowercase().contains(&needle) {
             ranked.push((index, 0));
@@ -1181,7 +1203,10 @@ mod tests {
                 "open",
                 "worktrees",
                 "reload",
-                "fast"
+                "fast",
+                "tabs",
+                "queue",
+                "media"
             ]
         );
         assert!(palette.iter().all(SlashCommand::is_builtin));
@@ -1205,7 +1230,10 @@ mod tests {
         assert!(redo.contains(&4));
         let agent = filter_slash_commands(&palette, "agent");
         assert_eq!(agent, vec![8]);
-        assert_eq!(filter_slash_commands(&palette, "").len(), 30);
+        assert_eq!(filter_slash_commands(&palette, "").len(), 33);
+        assert_eq!(filter_slash_commands(&palette, "media").first(), Some(&32));
+        assert_eq!(filter_slash_commands(&palette, "queue").first(), Some(&31));
+        assert_eq!(filter_slash_commands(&palette, "tabs").first(), Some(&30));
         assert_eq!(filter_slash_commands(&palette, "fast").first(), Some(&29));
         assert_eq!(filter_slash_commands(&palette, "open").first(), Some(&26));
         assert_eq!(

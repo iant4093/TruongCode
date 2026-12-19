@@ -1,6 +1,6 @@
 // Settings (T6.3 + T8 vertical rail + T9 OpenCode-order pages). Inside the
 // rounded main panel a quiet left rail holds "← Back to workbench" and the
-// ordered OpenCode-style tabs — Preferences, Appearance, Shortcuts, Providers,
+// ordered OpenCode-style tabs — Preferences, Timeline, Appearance, Shortcuts, Providers,
 // Models, Projects, About, then our advanced Permissions and MCP servers pages
 // — with vertical tablist/panel accessibility and roving focus. The right
 // column keeps the Settings heading + version. All controls are real: UI
@@ -22,6 +22,7 @@ import {
   Info,
   Keyboard,
   KeyRound,
+  MessagesSquare,
   Palette,
   Plug,
   RadioTower,
@@ -70,11 +71,13 @@ import {
   PreferencesPanel,
   ProjectsPanel,
   ProvidersPanel,
+  TimelinePanel,
 } from './SettingsPages';
 import { Spinner } from './ui';
 
 const SETTINGS_TAB_ICONS = {
   preferences: SlidersHorizontal,
+  timeline: MessagesSquare,
   appearance: Palette,
   notifications: Bell,
   shortcuts: Keyboard,
@@ -480,6 +483,13 @@ export function SettingsView({
               onOpenWorkspace={onOpenWorkspace}
               onOpenSetup={onOpenSetup}
               canChangeSetup={canChangeSetup}
+            />
+          )}
+
+          {activeTab === 'timeline' && (
+            <TimelinePanel
+              preferences={preferences}
+              onChangePreferences={onChangePreferences}
             />
           )}
 

@@ -25,6 +25,13 @@ const sections: Record<SettingsTabId, readonly Section[]> = {
     ['Color palette', 'terminal colours theme contrast'],
     ['Workspace', 'folder directory change setup open workspace'],
   ],
+  timeline: [
+    ['Timeline width', 'transcript chat column size narrow focused comfortable wide reading composer'],
+    ['Wrap code blocks', 'lines horizontal scroll long line wrapping snippets markdown'],
+    ['Wrap file lines', 'source viewer editor files horizontal scrolling long text word wrapping'],
+    ['Collapse long messages', 'fold user prompts requests read more expand show less'],
+    ['Scroll to bottom on send', 'auto scroll submit jump latest follow stay in place'],
+  ],
   appearance: [
     ['Color scheme', 'dark light system colour'],
     ['Theme preset', 'contrast colors colours dark light'],

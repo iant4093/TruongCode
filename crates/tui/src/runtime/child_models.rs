@@ -80,6 +80,7 @@ impl ChildModelResolver for CatalogModels {
             .models
             .iter()
             .enumerate()
+            .filter(|(_, model)| model.retired_replacement.is_none())
             .filter_map(|(index, model)| {
                 let provider = self.catalog.provider(&model.provider)?;
                 let qualified = format!("{}/{}", model.provider, model.id);
@@ -139,6 +140,9 @@ impl ChildModelResolver for CatalogModels {
             }
         };
         let model = &self.catalog.models[index];
+        if let Some(message) = model.retirement_notice() {
+            return Err(ToolError::InvalidInput(message));
+        }
         let spec = self.catalog.provider(&model.provider).ok_or_else(|| {
             ToolError::InvalidInput("The child model has no configured provider.".into())
         })?;

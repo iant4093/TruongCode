@@ -648,13 +648,19 @@ describe('Selecting source in the active chat', () => {
   async function openCode() {
     const entry = { path: 'src/main.rs', name: 'main.rs', dir: 'src' };
     bridge.invoke.mockResolvedValueOnce([entry]);
-    await act(async () => {
-      window.dispatchEvent(new KeyboardEvent('keydown', {
-        key: 'p', code: 'KeyP', ctrlKey: true, bubbles: true, cancelable: true,
-      }));
-    });
-    // Flush the empty-query search (setTimeout 0).
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    // Flush Quick Open's zero-delay empty-query search on the same clock.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent('keydown', {
+          key: 'p', code: 'KeyP', ctrlKey: true, bubbles: true, cancelable: true,
+        }));
+      });
+      await act(async () => vi.advanceTimersByTimeAsync(0));
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(bridge.invoke).toHaveBeenCalledWith('search_workspace_files', { query: '', limit: 50 });
     const option = container.querySelector<HTMLElement>('[role="option"]');
     expect(option).not.toBeNull();
     bridge.invoke.mockResolvedValueOnce({

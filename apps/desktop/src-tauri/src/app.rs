@@ -133,10 +133,10 @@ use crate::settings::{
     validate_general_model, validate_subagent_model, McpServerInput,
 };
 use crate::setup::{
-    apply_onboarding_config, build_setup_info, persist_default_model, persist_reasoning_effort,
-    prepare_custom_provider, read_global_config, restore_global_config, restore_text_file,
-    serialize_global_config, validate_api_key, validate_provider_model, validate_workspace,
-    write_global_config, CustomProviderInput, SetupInfo, CUSTOM_LOCAL_KEY_PLACEHOLDER,
+    apply_onboarding_config, build_setup_info, persist_default_model, prepare_custom_provider,
+    read_global_config, restore_global_config, restore_text_file, serialize_global_config,
+    validate_api_key, validate_provider_model, validate_workspace, write_global_config,
+    CustomProviderInput, ModelConfigEdit, SetupInfo, CUSTOM_LOCAL_KEY_PLACEHOLDER,
 };
 use crate::updater::UpdateLockGuard;
 use crate::workspace_watch::{
@@ -3924,7 +3924,7 @@ impl AppRuntime {
                     id: imported.id,
                     session_id: session.id,
                     role: imported.role,
-                    parts: imported.parts.clone(),
+                    parts: opencode_tui::cli::transfer::imported_parts_for_storage(&imported.parts),
                     created_at: imported.created_at,
                 };
                 if let Err(error) = runtime.repository.append_message(&message) {
@@ -5946,7 +5946,7 @@ impl AppRuntime {
 
     /// Change the reasoning-effort variant for the active model (T6.1).
     ///
-    /// `effort` accepts the variant ids (`"default"`, `"low"`, `"medium"`,
+    /// `effort` accepts the variant ids (`"default"`, `"minimal"`, `"low"`, `"medium"`,
     /// `"high"`, `"xhigh"`, `"max"`); `None` and `"default"` both mean the
     /// `Default` variant (no explicit effort sent to providers). The variant
     /// must be supported by the active model, otherwise a clean error is
@@ -5972,7 +5972,7 @@ impl AppRuntime {
             };
             // T65: validate against the effective model of the selected agent
             // (a custom primary's model override, else the chat model).
-            let effective_model = runtime.effective_model_for_agent(&state.agent);
+            let (effective_model, active_effort, _) = effective_model_view(&runtime, &state.agent);
             if let Some(value) = requested {
                 if !effective_model.reasoning_efforts().contains(&value) {
                     return Err(format!(
@@ -5982,21 +5982,21 @@ impl AppRuntime {
                     ));
                 }
             }
-            if runtime.reasoning_effort == requested {
+            if active_effort == requested {
                 drop(state);
                 return self.snapshot().await;
             }
         }
         self.begin_transition().await?;
+        let mut rollback = None;
         let result: Result<(), String> = async {
             let runtime = self.require_runtime().await?;
-            let old_effort = runtime.reasoning_effort;
-            let paths = runtime.loaded.paths.clone();
+
             let mode = self.inner.lock().await.mode;
             let model_id = runtime.model.id.clone();
-            persist_reasoning_effort(&paths, requested)
-                .map_err(|error| format!("Could not save the reasoning variant: {error}"))?;
-            let new_runtime = match build_runtime(
+            rollback = Some(ModelConfigEdit::save(&runtime.loaded.paths, None, requested)
+                .map_err(|error| format!("Could not save the reasoning variant: {error}"))?);
+            let new_runtime = build_runtime(
                 &self.options,
                 &runtime.workspace_root,
                 Some(model_id),
@@ -6004,30 +6004,14 @@ impl AppRuntime {
                 self.shared_repository(),
                 self.shared_snapshot_for(&runtime.workspace_root),
             )
-            .await
-            {
-                Ok(new_runtime) => new_runtime,
-                Err(error) => {
-                    let _ = persist_reasoning_effort(&paths, old_effort);
-                    return Err(format!("failed to apply the reasoning variant: {error}"));
-                }
-            };
-            // The persisted choice is applied when the effective model of the
-            // selected agent (Build chat model or custom primary override)
-            // supports it; the chat model may legitimately differ.
-            let applied_agent = self.inner.lock().await.agent.clone();
-            let applied_model = new_runtime.effective_model_for_agent(&applied_agent);
-            let applied = match requested {
-                None => true,
-                Some(value) => applied_model.reasoning_efforts().contains(&value),
-            };
-            if !applied {
-                let applied_model_id = applied_model.id.clone();
+            .await.map_err(|error| format!("failed to apply the reasoning variant: {error}"))?;
+            let agent = self.inner.lock().await.agent.clone();
+            let (model, applied, _) = effective_model_view(&new_runtime, &agent);
+            if applied != requested || new_runtime.loaded.config.reasoning_effort != requested {
                 new_runtime.shutdown().await;
-                let _ = persist_reasoning_effort(&paths, old_effort);
                 return Err(format!(
-                    "reasoning effort `{}` could not be applied to model `{applied_model_id}`",
-                    requested.map_or("default", ReasoningEffort::as_str)
+                    "Reasoning effort `{}` could not be applied to model `{}`. Check the project settings in opencode.toml.",
+                    requested.map_or("default", ReasoningEffort::as_str), model.id
                 ));
             }
             let (new_runtime, new_bridge) = self.adopt_display_runtime(new_runtime);
@@ -6055,6 +6039,11 @@ impl AppRuntime {
             Ok(())
         }
         .await;
+        if result.is_err() {
+            if let Some(edit) = rollback {
+                edit.rollback();
+            }
+        }
         self.end_transition().await;
         result?;
         self.snapshot().await
@@ -6214,6 +6203,9 @@ impl AppRuntime {
             let mode = {
                 let state = self.inner.lock().await;
                 require_primary(state.session.as_ref())?;
+                if let Some(message) = runtime.loaded.catalog.model(model_id).and_then(ModelSpec::retirement_notice) {
+                    return Err(message);
+                }
                 if let Some(input) = &preset {
                     if state.session.as_ref().map(|s| s.id) != input.session_id
                         || runtime.workspace_key != input.workspace
@@ -6227,24 +6219,13 @@ impl AppRuntime {
                 state.mode
             };
             if let Some(input) = &preset {
-                input.validate(&runtime, model_id)?;
-                // One atomic config replacement and one rebuild for the pair.
-                // Preserve the original bytes for rollback on failed auth,
-                // stale catalog or a project override that prevents application.
-                let path = runtime.loaded.paths.global_config.clone();
-                let old = match std::fs::read_to_string(&path) {
-                    Ok(text) => Some(text),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                    Err(e) => return Err(format!("Could not read the global config: {e}")),
-                };
-                let mut config = read_global_config(&path)?;
-                config.insert("default_model".to_owned(), toml::Value::String(model_id.to_owned()));
-                config.insert("reasoning_effort".to_owned(), toml::Value::String(input.effort.clone()));
-                let text = serialize_global_config(&config)?;
-                write_global_config(&path, &text)?;
-                rollback = Some((path, old, text));
-            } else if let Err(error) = persist_reasoning_effort(&runtime.loaded.paths, None) {
-                tracing::warn!(%error, "failed to reset the reasoning variant for the model switch");
+                let effort = input.validate(&runtime, model_id)?;
+                rollback = Some(ModelConfigEdit::save(&runtime.loaded.paths, Some(model_id), effort)?);
+            } else {
+                match ModelConfigEdit::save(&runtime.loaded.paths, None, None) {
+                    Ok(edit) => rollback = Some(edit),
+                    Err(error) => tracing::warn!(%error, "failed to reset the reasoning variant for the model switch"),
+                }
             }
             let new_runtime = build_runtime(
                 &self.options,
@@ -6256,9 +6237,14 @@ impl AppRuntime {
             )
             .await
             .map_err(|error| format!("failed to switch to model `{model_id}`: {error}"))?;
+            if let Some(message) = new_runtime.model.retirement_notice() {
+                new_runtime.shutdown().await;
+                return Err(message);
+            }
             if let Some(input) = &preset {
                 if new_runtime.model.id != model_id
                     || input.validate(&new_runtime, model_id) != Ok(new_runtime.reasoning_effort)
+                    || new_runtime.loaded.config.reasoning_effort != new_runtime.reasoning_effort
                 {
                     new_runtime.shutdown().await;
                     return Err("The current configuration cannot apply this model preset.".to_owned());
@@ -6329,13 +6315,8 @@ impl AppRuntime {
         }
         .await;
         if result.is_err() {
-            if let Some((path, old, written)) = rollback {
-                // Don't clobber an external edit made during a failed rebuild.
-                if std::fs::read_to_string(&path).as_ref().ok() == Some(&written) {
-                    if let Err(error) = restore_global_config(&path, old.as_deref()) {
-                        tracing::warn!(%error, "failed to roll back the model preset");
-                    }
-                }
+            if let Some(edit) = rollback {
+                edit.rollback();
             }
         }
         self.end_transition().await;
@@ -6489,6 +6470,7 @@ impl AppRuntime {
             }
         };
         build_setup_info(&paths, &workspace, |name| std::env::var(name).ok())
+            .map(SetupInfo::selectable)
     }
 
     /// Complete guided onboarding in one step: validate everything, save the
@@ -7717,6 +7699,20 @@ impl AppRuntime {
         let (model, reasoning_effort, variants) = effective_model_view(&runtime, &agent);
         let mut warnings = mcp_warnings(&runtime);
         warnings.extend(custom_agent_model_warnings(&runtime));
+        if let Some(notice) = model.retirement_notice() {
+            warnings.push(notice);
+        } else if let Some(effort) = runtime
+            .loaded
+            .config
+            .reasoning_effort
+            .filter(|_| reasoning_effort.is_none())
+        {
+            warnings.push(format!(
+                "Model `{}` does not support the saved `{}` effort. Using the provider default.",
+                model.id,
+                effort.as_str()
+            ));
+        }
         let sessions = workspace_sessions(&runtime)?;
         let messages = match &session {
             Some(session) => runtime
@@ -8801,7 +8797,7 @@ fn parse_reasoning_effort_arg(raw: Option<&str>) -> Result<Option<ReasoningEffor
     }
     ReasoningEffort::parse(trimmed).map(Some).ok_or_else(|| {
         format!(
-            "unknown reasoning effort `{trimmed}`; expected one of default, low, medium, high, xhigh, max"
+            "unknown reasoning effort `{trimmed}`; expected one of default, minimal, low, medium, high, xhigh, max"
         )
     })
 }
@@ -9211,13 +9207,12 @@ impl crate::dto::FastTarget {
     }
 }
 
-/// Every catalog model in declaration order.
+/// Models available for new selections in declaration order.
 fn models(runtime: &Runtime) -> Vec<ModelDto> {
     runtime
         .loaded
         .catalog
-        .models
-        .iter()
+        .selectable_models()
         .map(|model| ModelDto {
             supports_fast: runtime.supports_fast_model(model),
             ..ModelDto::from(model)

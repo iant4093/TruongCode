@@ -9,7 +9,6 @@
 // inspector drawer) with the React 19 stack used by the other Truong apps.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { UIEvent } from 'react';
 import {
   AlertTriangle,
   AppWindow,
@@ -181,6 +180,7 @@ import {
   disableRemoteTailscale,
   enableRemoteTailscale,
   getRemoteStatus,
+  openBrowserTab,
   readWorkspaceFile,
   regenerateRemotePin,
   startRemote,
@@ -560,7 +560,9 @@ import {
 } from './lib/contextMenu';
 import { composerFallback, pointFromElement } from './lib/fieldEdit';
 import { subscribeToasts } from './lib/toastBus';
-import { isTauri } from './lib/tauri';
+import { isTauri, openExternalUrl } from './lib/tauri';
+import type { FileNavigation } from './lib/fileNavigation';
+import { normalizeBrowserUrl } from './lib/browser';
 import { isTerminalFocusTarget } from './lib/terminal';
 import {
   FALLBACK_OPEN_IN_EDITORS,
@@ -1090,6 +1092,12 @@ function initialNarrow(): boolean {
   return typeof window !== 'undefined' && typeof window.matchMedia === 'function'
     ? window.matchMedia('(max-width: 1259px)').matches
     : false;
+}
+
+/** Leave a reader's existing follow and jump controls alone when sending
+ * in place. A session switch always has its own initial scroll position. */
+function followAfterSubmit(s: AppState) {
+  return s.preferences.scrollToBottomOnSubmit ? { followLatest: true, showJump: false } : {};
 }
 
 /** Saved artifacts stay readable when creation is disabled. Never borrow a
@@ -2179,8 +2187,7 @@ export function App() {
           ...s,
           historyCursor: null,
           historyDraft: '',
-          followLatest: true,
-          showJump: false,
+          ...followAfterSubmit(s),
           ...(options.focus ? { focusSignal: s.focusSignal + 1 } : null),
         }));
         try {
@@ -2215,8 +2222,7 @@ export function App() {
         board: optimistic,
         historyCursor: null,
         historyDraft: '',
-        followLatest: true,
-        showJump: false,
+        ...followAfterSubmit(s),
         ...(options.focus ? { focusSignal: s.focusSignal + 1 } : null),
       }));
       try {
@@ -2451,8 +2457,7 @@ export function App() {
         quotes: cleared ? [] : s.quotes,
         historyCursor: null,
         historyDraft: '',
-        followLatest: true,
-        showJump: false,
+        ...followAfterSubmit(s),
         focusSignal: s.focusSignal + 1,
       };
     });
@@ -5381,8 +5386,7 @@ export function App() {
       quotes: [],
       historyCursor: null,
       historyDraft: '',
-      followLatest: true,
-      showJump: false,
+      ...followAfterSubmit(s),
       focusSignal: s.focusSignal + 1,
     }));
     try {
@@ -10161,8 +10165,11 @@ export function App() {
   }
 
   // --- Scroll / follow -----------------------------------------------------
-  function handleScroll(event: UIEvent<HTMLDivElement>) {
-    const el = event.currentTarget;
+  // A manually expanded prompt also changes the distance to the bottom.
+  // Recheck before ResizeObserver can scroll its first lines out of view.
+  const handleScroll = useCallback(() => {
+    const el = scrollerRef.current;
+    if (!el) return;
     if (promptCursor.current && Math.abs(el.scrollTop - promptCursor.current.scrollTop) >= 1) {
       promptCursor.current = null;
       update((s) => ({ ...s, messageNavAnnouncement: null }));
@@ -10173,7 +10180,7 @@ export function App() {
         ? s
         : { ...s, followLatest: near, showJump: !near },
     );
-  }
+  }, [update]);
 
   function jumpToLatest() {
     promptCursor.current = null;
@@ -11812,6 +11819,55 @@ export function App() {
       hiddenEmptyIds,
     ],
   );
+  const fileNavigation = useMemo<FileNavigation>(() => {
+    const origin = { workspacePath: board.workspacePath, activeSessionId: board.activeSessionId };
+    return {
+      workspace: origin.workspacePath,
+      open(target, anchor) {
+        const available = () => {
+          const cur = ref.current;
+          return anchor.isConnected && !anchor.closest('[inert]') &&
+            sameComposerOrigin(origin, cur.board) && canUseWorkbenchOverlay() &&
+            !cur.workspaceBusy && !cur.navigating && !cur.fileViewerOpen && !cur.quickOpenOpen &&
+            !cur.questions.pending.length && !cur.secretRequests.pending.length;
+        };
+        if (!available()) return;
+        if (target.kind === 'external') {
+          void openExternalUrl(target.url).catch(() => {
+            if (!available()) return;
+            const message = 'Could not open this external link.';
+            const destination = normalizeBrowserUrl(target.url);
+            if (!destination.ok || !destination.url.startsWith('https://')) {
+              pushToast('warning', message);
+              return;
+            }
+            // Keep the shell scope unchanged. Visiting an untrusted site
+            // inside the browser dock requires a second, explicit action.
+            const host = new URL(destination.url).host;
+            const id = pushToast('warning', message + ' ' + host, {
+              duration: 10000,
+              action: {
+                label: 'View in Browser',
+                ariaLabel: 'Open ' + host + ' in a new Browser tab',
+                onClick: () => {
+                  dismissToast(id);
+                  if (!available()) return;
+                  void openBrowserTab(destination.url).then(() => {
+                    if (available()) openBrowser(anchor);
+                  }).catch(() => {
+                    if (available()) pushToast('warning', 'Could not open a Browser tab.');
+                  });
+                },
+              },
+            });
+          });
+          return;
+        }
+        fileViewerReturnFocusRef.current = anchor;
+        void loadFileViewer(target.path, target.line);
+      },
+    };
+  }, [board.activeSessionId, board.workspacePath]);
   // T44: id → title/workspace lookup for clickable `@session:` chips. The
   // cross-workspace overview covers other projects; board sessions and the
   // active thread cover a just-created local thread before the next refresh.
@@ -12331,8 +12387,8 @@ export function App() {
     };
   }, []);
 
-  // Re-engage follow mode on a new request or session; otherwise keep the
-  // user's scroll position. `contentRevision` re-runs this on transcript flushes.
+  // Follow a new session or an opted-in request. Transcript flushes keep
+  // the reader's current scroll position when following is paused.
   useEffect(() => {
     const current = ref.current;
     if (current.phase !== 'ready') return;
@@ -12343,7 +12399,7 @@ export function App() {
     lastSessionKeyRef.current = sessionKey;
     lastTurnCountRef.current = turnCount;
     let follow = current.followLatest;
-    if (switched || added) {
+    if (switched || (added && current.preferences.scrollToBottomOnSubmit)) {
       promptCursor.current = null;
       if (current.messageNavAnnouncement) update((s) => ({ ...s, messageNavAnnouncement: null }));
       follow = true;
@@ -13334,7 +13390,11 @@ export function App() {
             onStopTabTurn={(sessionId) => void handleStopSessionTurn(sessionId)}
           />
         )}
-        <div className={`workbench-shell${emptyThread ? ' is-empty' : ''}`}>
+        <div
+          className={`workbench-shell${emptyThread ? ' is-empty' : ''}`}
+          data-timeline-width={state.preferences.timelineWidth}
+          data-wrap-code={state.preferences.wrapCodeBlocks || undefined}
+        >
           {board.alerts.length > 0 && (
             <div className="workbench-alerts" role="region" aria-label="Runtime alerts">
               <div className="view-content stack">
@@ -13413,6 +13473,10 @@ export function App() {
                           onRewindHere={handleRewindHere}
                           sessionLinks={sessionLinkIndex}
                           onOpenSessionLink={handleOpenSessionLink}
+                          navigation={fileNavigation}
+                          foldUserMessages={state.preferences.foldUserMessages}
+                          revealPrompts={state.findOpen}
+                          onPromptResize={handleScroll}
                           onQuote={handleAddQuote}
                           sendingImage={state.sendingTurnId === turn.id}
                         />
@@ -13501,6 +13565,7 @@ export function App() {
 
         <ReviewPanel
           open={reviewDockActive}
+          navigation={fileNavigation}
           sessionId={board.activeSessionId}
           workspacePath={board.workspacePath}
           refreshKey={state.reviewRefreshKey}
@@ -13745,6 +13810,8 @@ export function App() {
               onRetry={retryFileViewer}
               onRefresh={refreshFileViewer}
               watchEvent={state.fileViewerWatch}
+              wrapLines={state.preferences.wrapFileLines}
+              onWrapLinesChange={(wrapFileLines) => updatePreferences({ wrapFileLines })}
               fileContext={workerParent !== null || state.resyncing || state.pendingSessionId !== null ||
                 state.workspaceBusy ? undefined : {
                   shortcut: shortcuts.addFileSelection,

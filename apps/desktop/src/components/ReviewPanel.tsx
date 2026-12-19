@@ -87,6 +87,7 @@ import {
   FileMinus,
   FilePen,
   FilePlus,
+  FileText,
   GitBranch,
   Maximize2,
   MessageSquare,
@@ -176,6 +177,7 @@ import {
   type ReviewThread,
 } from '../lib/reviewComments';
 import { ReviewDiff } from './ReviewDiff';
+import { fileTargetLabel, reviewFileTarget, type FileNavigation } from '../lib/fileNavigation';
 import { NoticeBanner } from './Notice';
 import { Spinner } from './ui';
 
@@ -189,6 +191,7 @@ export interface ReviewPanelProps {
    * scoped per workspace path; switching workspaces filters the store.
    */
   workspacePath?: string;
+  navigation?: FileNavigation;
   /** Bumped by the shell after undo / a finished turn so an open review refreshes. */
   refreshKey: number;
   onClose: () => void;
@@ -240,6 +243,7 @@ export function ReviewPanel({
   open,
   sessionId,
   workspacePath,
+  navigation,
   refreshKey,
   onClose,
   onQuote,
@@ -249,6 +253,7 @@ export function ReviewPanel({
 }: ReviewPanelProps) {
   const [phase, setPhase] = useState<ReviewPhase>('idle');
   const [review, setReview] = useState<SessionReview | null>(null);
+  const loadedFor = useRef<{ sessionId: string | null; workspace: string } | null>(null);
   const [error, setError] = useState('');
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   // T68: source + explicit base are per-open-drawer state; reset on close,
@@ -423,6 +428,7 @@ export function ReviewPanel({
     pending
       .then((next) => {
         if (cancelled || requestRef.current !== sequence) return;
+        loadedFor.current = { sessionId, workspace };
         setReview(next);
         setPhase('ready');
         setSelectedPath((previous) => {
@@ -496,6 +502,10 @@ export function ReviewPanel({
     [flat, selectedPath],
   );
   const activeIndex = selected === null ? -1 : flat.findIndex((file) => file.path === selected.path);
+  const fileTarget = useMemo(() => selected && navigation && workspace === navigation.workspace
+    ? reviewFileTarget(selected, workspace) : null, [selected, workspace, navigation]);
+  const canOpenFile = open && phase === 'ready' && loadedFor.current?.sessionId === sessionId &&
+    loadedFor.current.workspace === workspace && (!sessionId || review?.session_id === sessionId);
 
   // --- T77: inline review comments -----------------------------------------
   // Anchors come from the selected file's real parsed diff; comments are
@@ -2214,6 +2224,13 @@ export function ReviewPanel({
                         role="group"
                         aria-label="File diff actions"
                       >
+                        {canOpenFile && fileTarget && navigation && (
+                          <button type="button" className="icon-button review-diff-action review-open-file"
+                            title={fileTargetLabel(fileTarget)} aria-label={fileTargetLabel(fileTarget)}
+                            onClick={(event) => navigation.open(fileTarget, event.currentTarget)}>
+                            <FileText size={13} aria-hidden="true" />
+                          </button>
+                        )}
                         {selectedCollapsible && (
                           <button
                             type="button"

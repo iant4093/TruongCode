@@ -77,10 +77,16 @@ mod attachments;
 mod clipboard;
 mod display;
 mod editor;
+mod favorites;
 mod followups;
 mod fork;
+mod media;
+mod models;
 mod navigation;
 mod paste;
+mod queue;
+mod tabs;
+mod thumbnail;
 
 /// Launch parameters for the interactive TUI.
 #[derive(Debug, Clone)]

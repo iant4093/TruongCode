@@ -95,6 +95,8 @@ fn shipped_model() -> ModelSpec {
         context_window: 200_000,
         max_output: 16_384,
         supports_thinking: true,
+        reasoning_efforts: None,
+        retired_replacement: None,
         supports_caching: true,
         input_cost_per_mtok: 3.0,
         output_cost_per_mtok: 15.0,

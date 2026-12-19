@@ -55,6 +55,7 @@ uuid = { version = "=1.29.3", features = ["v4", "serde"] }
 
 # Native code search
 ignore = "=0.4.35"
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 grep-searcher = "=0.1.17"
 grep-regex = "=0.1.14"
 grep-matcher = "=0.1.9"
@@ -76,6 +77,7 @@ windows-sys = { version = "=0.101.0", features = [
     "Win32_System_Console",
     "Win32_System_JobObjects",
     "Win32_System_Threading",
+    "Win32_System_SystemInformation",
     "Win32_Storage_FileSystem",
 ] }
 
@@ -138,6 +140,12 @@ tracing-subscriber = { version = "=0.3.24", features = ["env-filter"] }
 
 # Testing
 tempfile = "=3.27.0"
+
+# Standalone CLI updates use the desktop release signing key.
+minisign-verify = "=0.3.2"
+flate2 = "=1.1.11"
+tar = { version = "=0.4.47", default-features = false }
+zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2"] }
 
 [profile.release]
 lto = "thin"

@@ -4318,3 +4318,59 @@ async fn run_fast_never_substitutes_a_stale_primary_or_an_unavailable_agent_mode
     assert_eq!(server.request_count(), 0);
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn importing_a_visible_trace_does_not_replay_it_as_chat_reasoning() {
+    let env = TestEnv::new();
+    let frame = json!({"choices":[{"index":0,"delta":{"role":"assistant","content":"after import"},"finish_reason":"stop"}]});
+    let turn = json!({
+        "status":200,
+        "headers":{},
+        "sse_frames":[format!("data: {frame}\n\n"),"data: [DONE]\n\n"],
+    });
+    let server =
+        MockCassetteServer::start(write_cassette(&env, "portable", &[turn.to_string()])).await;
+    env.write_models(server.base_url());
+    env.write_project_config("ask");
+    let models = std::fs::read_to_string(&env.models_path)
+        .unwrap()
+        .replace("kind = \"anthropic\"", "kind = \"openai_compat\"");
+    std::fs::write(&env.models_path, models).unwrap();
+    let source = json!({
+        "session":{"title":"Portable session","model_id":TEST_MODEL},
+        "messages":[
+            {"role":"user","parts":[{"type":"text","text":"prior question"}]},
+            {"role":"assistant","parts":[
+                {"type":"reasoning","text":"private-display-only","signature":null},
+                {"type":"text","text":"prior answer"}
+            ]}
+        ]
+    });
+    env.write_workspace_file("portable.json", &source.to_string());
+    let imported = env
+        .run_cli(
+            &["import", "portable.json", "--json"],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&imported, 0, "import portable session");
+    let result: Value = serde_json::from_str(&stdout_of(&imported)).unwrap();
+    assert_eq!(result["parts"], 3);
+    let output = env
+        .run_cli(
+            &["run", "continue", "-c", "--json"],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&output, 0, "continue portable session");
+    let requests = server.recorded_requests();
+    assert_eq!(requests.len(), 1);
+    let messages = requests[0].json()["messages"].to_string();
+    assert!(messages.contains("prior answer"));
+    assert!(!messages.contains("private-display-only"));
+    assert!(!messages.contains("reasoning_content"));
+    assert!(!messages.contains("imported_history"));
+    server.shutdown().await;
+}

@@ -1,0 +1,268 @@
+//! The model picker orders favorites before workspace recents. Selection,
+//! rendering, filtering and favorite actions all use exactly the same rows.
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use opencode_core::model::ModelSpec;
+use uuid::Uuid;
+
+use super::state::{AppState, Effect, NoticeKind, Overlay};
+
+const FILTER_LIMIT: usize = 128;
+
+#[derive(Debug, Default)]
+pub(super) struct ModelMenu {
+    pub(super) query: String,
+    pub(super) notice: Option<&'static str>,
+    pub(super) load_failed: bool,
+    /// Historical rows can name a model no longer available in the catalog.
+    /// Preserve the loaded id so an explicit selection can repair that row
+    /// without overwriting a different terminal's more recent change.
+    pub(super) stored_model: String,
+    pub(super) pending: Option<(Uuid, String)>,
+    revision: Uuid,
+}
+
+impl ModelMenu {
+    pub(super) fn invalidate(&mut self) {
+        self.revision = Uuid::new_v4();
+        self.notice = None;
+        self.pending = None;
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum FavoriteAction {
+    Refresh,
+    Set {
+        provider: String,
+        id: String,
+        enabled: bool,
+    },
+}
+
+/// An explicit action from the currently displayed model picker.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FavoriteRequest {
+    pub(super) session: Uuid,
+    pub(super) action: FavoriteAction,
+    revision: Uuid,
+}
+
+impl AppState {
+    pub(super) fn load_favorites(&mut self, directory: &std::path::Path) -> bool {
+        let result = super::favorites::Favorites::load(directory, &self.catalog_models);
+        self.model_menu.load_failed = result.is_err();
+        if let Ok(favorites) = result {
+            self.favorites = favorites;
+            true
+        } else {
+            self.favorites.retain_catalog(&self.catalog_models);
+            false
+        }
+    }
+
+    /// Record the active model after a successful runtime rebuild.
+    pub fn set_model(&mut self, model_id: &str) {
+        self.model_id = model_id.to_owned();
+        self.remember_model(model_id);
+    }
+
+    pub(super) fn remember_model(&mut self, id: &str) {
+        if !self
+            .catalog_models
+            .iter()
+            .any(|model| model.id == id && model.retired_replacement.is_none())
+        {
+            return;
+        }
+        self.recent_models.retain(|previous| previous != id);
+        self.recent_models.insert(0, id.to_owned());
+        self.recent_models.truncate(10);
+    }
+
+    pub(super) fn model_picker_rows(&self) -> Vec<&ModelSpec> {
+        let query = self.model_menu.query.to_lowercase();
+        let mut rows: Vec<_> = self
+            .catalog_models
+            .iter()
+            .filter(|model| {
+                if model.retired_replacement.is_some() {
+                    return false;
+                }
+                if query.is_empty() {
+                    return true;
+                }
+                let text = format!("{} {}", model.id, model.provider).to_lowercase();
+                query.split_whitespace().all(|word| text.contains(word))
+            })
+            .collect();
+        rows.sort_by_cached_key(|model| {
+            if let Some(i) = self.favorites.position(model) {
+                (0, i)
+            } else if let Some(i) = self.recent_models.iter().position(|id| *id == model.id) {
+                (1, i)
+            } else {
+                (2, 0)
+            }
+        });
+        rows
+    }
+
+    /// Open the model picker with the effective agent model highlighted.
+    pub fn open_models(&mut self) {
+        self.reset_interrupt();
+        if self.worker_parent.is_some() {
+            self.worker_notice();
+            return;
+        }
+        if !self.tab_idle() || self.overlay.is_modal() {
+            self.push_notice(
+                NoticeKind::Warning,
+                "Wait for this turn to finish before switching models.",
+            );
+            return;
+        }
+        self.model_menu.query.clear();
+        self.model_menu.invalidate();
+        let rows = self.model_picker_rows();
+        if rows.is_empty() {
+            self.push_notice(
+                NoticeKind::Warning,
+                "No models are available in the loaded catalog",
+            );
+            return;
+        }
+        let selected = rows
+            .iter()
+            .position(|model| model.id == self.displayed_model())
+            .unwrap_or(0);
+        self.overlay = Overlay::Model { selected };
+    }
+
+    pub(super) fn edit_model_query(&mut self, text: Option<&str>) {
+        let Overlay::Model { selected } = &mut self.overlay else {
+            return;
+        };
+        self.model_menu.invalidate();
+        if let Some(text) = text {
+            if text.len() > FILTER_LIMIT * 4
+                || text.chars().any(char::is_control)
+                || text.chars().count() + self.model_menu.query.chars().count() > FILTER_LIMIT
+            {
+                self.model_menu.notice = Some("Use one line of up to 128 characters.");
+                return;
+            }
+            self.model_menu.query.push_str(text);
+        } else {
+            self.model_menu.query.pop();
+        }
+        *selected = 0;
+    }
+
+    pub(super) fn selected_model(&self) -> Option<&ModelSpec> {
+        let Overlay::Model { selected } = self.overlay else {
+            return None;
+        };
+        self.model_picker_rows().get(selected).copied()
+    }
+
+    pub(super) fn consume_favorite_request(&mut self, request: &FavoriteRequest) -> bool {
+        if !matches!(self.overlay, Overlay::Model { .. })
+            || self.model_menu.revision != request.revision
+            || self.session_id != Some(request.session)
+        {
+            return false;
+        }
+        self.model_menu.invalidate();
+        match &request.action {
+            FavoriteAction::Refresh => true,
+            FavoriteAction::Set {
+                provider,
+                id,
+                enabled,
+            } => self.selected_model().is_some_and(|model| {
+                &model.provider == provider
+                    && &model.id == id
+                    && self.favorites.position(model).is_none() == *enabled
+            }),
+        }
+    }
+
+    pub(super) fn cycle_favorite_request(&mut self, reverse: bool) -> Vec<Effect> {
+        self.suppress_repeat = true;
+        if self.worker_parent.is_some() {
+            self.worker_notice();
+        } else if !self.tab_idle() {
+            self.push_notice(
+                NoticeKind::Warning,
+                "Wait for this turn to finish before switching models.",
+            );
+        } else if let Some(session) = self.session_id {
+            return vec![Effect::CycleFavorite { session, reverse }];
+        }
+        Vec::new()
+    }
+
+    pub(super) fn handle_model_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let press = key.kind == KeyEventKind::Press;
+        let plain = key.modifiers.is_empty();
+        let star =
+            key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Char('f' | 'F'));
+        if press && (star || (plain && key.code == KeyCode::F(5))) {
+            let Some(session) = self.session_id else {
+                return Vec::new();
+            };
+            let action = if star {
+                let Some(model) = self.selected_model() else {
+                    return Vec::new();
+                };
+                FavoriteAction::Set {
+                    provider: model.provider.clone(),
+                    id: model.id.clone(),
+                    enabled: self.favorites.position(model).is_none(),
+                }
+            } else {
+                FavoriteAction::Refresh
+            };
+            self.suppress_repeat = true;
+            return vec![Effect::FavoriteModel(FavoriteRequest {
+                session,
+                action,
+                revision: self.model_menu.revision,
+            })];
+        }
+        if let KeyCode::Char(c) = key.code {
+            if (plain || key.modifiers == KeyModifiers::SHIFT) && !c.is_control() {
+                self.edit_model_query(Some(&c.to_string()));
+            }
+        } else if plain {
+            match key.code {
+                KeyCode::Esc => {
+                    self.close_overlay();
+                    self.refresh_completion_overlay();
+                    self.suppress_repeat = true;
+                }
+                KeyCode::Enter | KeyCode::Tab if press => {
+                    self.suppress_repeat = true;
+                    return self.accept_overlay_selection();
+                }
+                KeyCode::Backspace => self.edit_model_query(None),
+                KeyCode::Up => self.move_overlay_selection(-1),
+                KeyCode::Down => self.move_overlay_selection(1),
+                KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End => {
+                    let last = self.model_picker_rows().len().saturating_sub(1);
+                    if let Overlay::Model { selected } = &mut self.overlay {
+                        *selected = match key.code {
+                            KeyCode::Home => 0,
+                            KeyCode::End => last,
+                            KeyCode::PageUp => selected.saturating_sub(8),
+                            _ => selected.saturating_add(8).min(last),
+                        };
+                        self.model_menu.invalidate();
+                    }
+                }
+                _ => {}
+            }
+        }
+        Vec::new()
+    }
+}

@@ -77,6 +77,12 @@ export type ReduceMotionPref = 'system' | 'on' | 'off';
 export type ZoomPercent = 90 | 100 | 110 | 120;
 export type UiFontId = 'system' | 'sans' | 'serif';
 export type CodeFontId = 'system' | 'menlo' | 'sfmono' | 'consolas' | 'courier';
+export type TimelineWidth = 'focused' | 'comfortable' | 'wide';
+export const TIMELINE_WIDTH_OPTIONS: ReadonlyArray<readonly [TimelineWidth, string]> = [
+  ['focused', 'Focused'],
+  ['comfortable', 'Comfortable'],
+  ['wide', 'Wide'],
+];
 /**
  * T22 + T66 interface layout: current sidebar + tabs (default), OpenCode-style
  * Top tabs, or Inbox — the sidebar sorts sessions by what needs you.
@@ -113,6 +119,13 @@ export interface UiPreferences {
   followUpBehavior: FollowUpBehavior;
   /** T69: key that submits the agent question dock — Enter (default) or Mod+Enter. */
   questionSubmitKey: QuestionSubmitKey;
+  /** Local reading options for the transcript and its composer. */
+  timelineWidth: TimelineWidth;
+  wrapCodeBlocks: boolean;
+  /** Wrap the workspace source viewer independently of transcript code. */
+  wrapFileLines: boolean;
+  foldUserMessages: boolean;
+  scrollToBottomOnSubmit: boolean;
   /** Dark (default), Light, or System (follows prefers-color-scheme live). */
   colorScheme: ColorSchemePref;
   /** Curated dark-scheme palette (T40): default / midnight / graphite / warm. Light uses Daylight. */
@@ -195,6 +208,11 @@ export const DEFAULT_PREFERENCES: UiPreferences = {
   autoAcceptPermissions: false,
   followUpBehavior: 'steer',
   questionSubmitKey: 'enter',
+  timelineWidth: 'comfortable',
+  wrapCodeBlocks: false,
+  wrapFileLines: false,
+  foldUserMessages: false,
+  scrollToBottomOnSubmit: true,
   colorScheme: 'dark',
   themePreset: DEFAULT_THEME_PRESET,
   zoom: 100,
@@ -426,6 +444,12 @@ export function parsePreferences(raw: unknown, isMac = detectMacForPreferences()
     questionSubmitKey: submitKeyOk
       ? (raw.questionSubmitKey as QuestionSubmitKey)
       : DEFAULT_PREFERENCES.questionSubmitKey,
+    timelineWidth: TIMELINE_WIDTH_OPTIONS.find(([id]) => id === raw.timelineWidth)?.[0]
+      ?? DEFAULT_PREFERENCES.timelineWidth,
+    wrapCodeBlocks: boolOr(raw.wrapCodeBlocks, DEFAULT_PREFERENCES.wrapCodeBlocks),
+    wrapFileLines: boolOr(raw.wrapFileLines, DEFAULT_PREFERENCES.wrapFileLines),
+    foldUserMessages: boolOr(raw.foldUserMessages, DEFAULT_PREFERENCES.foldUserMessages),
+    scrollToBottomOnSubmit: boolOr(raw.scrollToBottomOnSubmit, DEFAULT_PREFERENCES.scrollToBottomOnSubmit),
     colorScheme: schemeOk ? (raw.colorScheme as ColorSchemePref) : DEFAULT_PREFERENCES.colorScheme,
     // T40: unknown/corrupt presets & packs fall back to Default; volume clamps to 0–100.
     themePreset: normalizeThemePreset(raw.themePreset),

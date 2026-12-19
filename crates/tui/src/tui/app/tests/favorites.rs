@@ -1,0 +1,364 @@
+use super::*;
+use crossterm::event::KeyEventKind;
+
+const FILE: &str = "tui-model-favorites.json";
+
+fn extra_models(fixture: &TuiFixture) {
+    let path = fixture.paths.model_catalog.as_ref().unwrap();
+    let mut catalog = std::fs::read_to_string(path).unwrap();
+    catalog.push_str(
+        r#"
+[[providers]]
+id = "missing"
+kind = "anthropic"
+base_url = "http://127.0.0.1:9"
+api_key_env = "T372_NO_SUCH_PROVIDER_KEY"
+
+[[models]]
+id = "third"
+provider = "anthropic"
+context_window = 8192
+max_output = 1024
+
+[[models]]
+id = "offline"
+provider = "missing"
+context_window = 8192
+max_output = 1024
+
+[[models]]
+id = "retired"
+provider = "anthropic"
+retired_replacement = "third"
+context_window = 8192
+max_output = 1024
+"#,
+    );
+    std::fs::write(path, catalog).unwrap();
+}
+
+fn ids(host: &Host) -> Vec<&str> {
+    host.state.favorites.ids().collect()
+}
+
+fn selected(host: &Host) -> Option<&str> {
+    host.state.selected_model().map(|model| model.id.as_str())
+}
+
+fn favorite_event(host: &mut Host) -> Effect {
+    host.state
+        .handle_key(
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+            Instant::now(),
+        )
+        .pop()
+        .unwrap()
+}
+
+async fn star(host: &mut Host) {
+    host_key(host, KeyCode::Char('f'), KeyModifiers::CONTROL).await;
+}
+
+#[tokio::test]
+async fn favorite_filtering_order_focus_and_persistence_are_independent_of_drafts() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    extra_models(&fixture);
+    let mut host = test_host(&fixture).await;
+    let path = fixture.paths.data_dir.join(FILE);
+    workspace_shortcut(&mut host, '.').await;
+    assert!(rendered_screen(&host.state).contains("No available favorites"));
+    assert!(!path.exists() && ids(&host).is_empty());
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    fixture.write_workspace_file("notes.pdf", "%PDF-1.7\nlocal\n%%EOF");
+    submit_draft(&mut host, "/attach notes.pdf").await;
+    host.state.composer.set_text("keep my draft");
+    host.state.composer.move_left();
+    let cursor = host.state.composer.cursor();
+    workspace_shortcut(&mut host, 'm').await;
+    assert_eq!(selected(&host), Some("test-model"));
+    let screen = rendered_screen(&host.state);
+    for label in ["Ctrl+F", "Type to filter", "current", "200000 ctx"] {
+        assert!(screen.contains(label), "{screen}");
+    }
+    assert!(!screen.contains("retired"));
+    host_key_plain(&mut host, KeyCode::Down).await;
+    assert_eq!(selected(&host), Some("test-cheap"));
+    let stale = favorite_event(&mut host);
+    host_key_plain(&mut host, KeyCode::Down).await;
+    host.execute_effect(stale).await;
+    assert!(!path.exists());
+    host_key_plain(&mut host, KeyCode::Up).await;
+    let once = favorite_event(&mut host);
+    host.execute_effect(once.clone()).await;
+    host.execute_effect(once).await;
+    let repeated = KeyEvent::new_with_kind(
+        KeyCode::Char('f'),
+        KeyModifiers::CONTROL,
+        KeyEventKind::Repeat,
+    );
+    assert!(host.state.handle_key(repeated, Instant::now()).is_empty());
+    assert_eq!(ids(&host), ["test-cheap"]);
+    assert_eq!(selected(&host), Some("test-cheap"));
+    assert!(rendered_screen(&host.state).contains("★"));
+    host.state.handle_paste("third\n/fast");
+    assert!(rendered_screen(&host.state).contains("one line"));
+    host.state.handle_paste("THIRD anth");
+    assert_eq!(selected(&host), Some("third"));
+    star(&mut host).await;
+    assert_eq!(ids(&host), ["third", "test-cheap"]);
+    assert_eq!(selected(&host), Some("third"));
+    assert_eq!(host.state.recent_models, ["test-model"]);
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert_eq!(host.state.composer.text(), "keep my draft");
+    assert_eq!(host.state.composer.cursor(), cursor);
+    assert_eq!(host.state.file_labels().next(), Some(("PDF", "notes.pdf")));
+    assert!(host.state.composer.history().is_empty());
+    assert!(!fixture.workspace.join(FILE).exists());
+    let file = std::fs::read_to_string(&path).unwrap();
+    for hidden in [
+        "keep my draft",
+        "notes.pdf",
+        "tui-test-key",
+        "base_url",
+        "127.0.0.1",
+    ] {
+        assert!(!file.contains(hidden));
+    }
+    let mut reloaded = test_host(&fixture).await;
+    assert_eq!(ids(&reloaded), ["third", "test-cheap"]);
+    submit_draft(&mut reloaded, "/model").await;
+    let order: Vec<_> = reloaded
+        .state
+        .model_picker_rows()
+        .iter()
+        .map(|row| row.id.as_str())
+        .collect();
+    assert_eq!(order, ["third", "test-cheap", "test-model", "offline"]);
+    assert_eq!(selected(&reloaded), Some("test-model"));
+    host_key_plain(&mut reloaded, KeyCode::Home).await;
+    assert_eq!(selected(&reloaded), Some("third"));
+    star(&mut reloaded).await;
+    assert_eq!(selected(&reloaded), Some("third"));
+    assert_eq!(ids(&reloaded), ["test-cheap"]);
+    workspace_shortcut(&mut host, 'm').await;
+    host_key_plain(&mut host, KeyCode::F(5)).await;
+    assert_eq!(ids(&host), ["test-cheap"]);
+    assert_eq!(selected(&host), Some("test-model"));
+    host_key_plain(&mut host, KeyCode::End).await;
+    assert_eq!(selected(&host), Some("offline"));
+    star(&mut host).await;
+    assert_eq!(ids(&host), ["test-cheap"]);
+    assert!(rendered_screen(&host.state).contains("No available model"));
+    host_type(&mut host, "zzzz").await;
+    assert!(selected(&host).is_none());
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(rendered_screen(&host.state).contains("No matching models"));
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn cycling_skips_unavailable_retired_and_reassigned_ids_and_keeps_queue_local() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    extra_models(&fixture);
+    let path = fixture.paths.data_dir.join(FILE);
+    let original = r#"{"favorites":[{"provider":"missing","model":"test-model"},{"provider":"anthropic","model":"retired"},{"provider":"missing","model":"offline"},{"provider":"anthropic","model":"third"},{"provider":"anthropic","model":"test-cheap"}]}"#;
+    std::fs::write(&path, original).unwrap();
+    let mut host = test_host(&fixture).await;
+    assert_eq!(ids(&host), ["offline", "third", "test-cheap"]);
+    let id = host.session_id;
+    prepare_queue_job(&mut host);
+    queue_text(&mut host, "waiting").await;
+    workspace_shortcut(&mut host, 'q').await;
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    host.handle_background(synthetic_turn(&host, TurnStopReason::Completed))
+        .await;
+    host.state.composer.set_text("private draft");
+    workspace_shortcut(&mut host, '.').await;
+    assert_eq!(host.runtime.model.id, "third");
+    assert_eq!(host.state.recent_models, ["third", "test-model"]);
+    host_key(&mut host, KeyCode::F(2), KeyModifiers::CONTROL).await;
+    assert_eq!(host.runtime.model.id, "test-cheap");
+    assert_eq!(
+        host.state.recent_models,
+        ["test-cheap", "third", "test-model"]
+    );
+    host_key(
+        &mut host,
+        KeyCode::F(2),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    )
+    .await;
+    assert_eq!(host.runtime.model.id, "third");
+    workspace_shortcut(&mut host, ',').await;
+    assert_eq!(host.runtime.model.id, "test-cheap");
+    assert_eq!(host.runner.config().model.id, "test-cheap");
+    assert_eq!(ids(&host), ["offline", "third", "test-cheap"]);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+    assert_eq!(host.state.composer.text(), "private draft");
+    assert_eq!(host.state.queued().unwrap()[0], "waiting");
+    assert!(!host.state.followups.running(id));
+    assert!(host
+        .runtime
+        .repository
+        .load_messages(id)
+        .unwrap()
+        .is_empty());
+    let record = host.runtime.repository.get_session(id).unwrap().unwrap();
+    assert_eq!(record.model_id, "test-cheap");
+    host.new_session();
+    host.execute_effect(Effect::CycleFavorite {
+        session: id,
+        reverse: false,
+    })
+    .await;
+    assert_eq!(host.runtime.model.id, "test-cheap");
+    assert!(host.state.queued().is_none());
+    host.load_session(id).await;
+    assert_eq!(host.state.queued().unwrap()[0], "waiting");
+    assert_eq!(host.state.composer.text(), "private draft");
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn failed_saves_and_ineligible_favorite_requests_keep_the_last_good_choice() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    let path = fixture.paths.data_dir.join(FILE);
+    host.state.open_models();
+    star(&mut host).await;
+    assert_eq!(ids(&host), ["test-model"]);
+    std::fs::write(&path, "broken data").unwrap();
+    host_key_plain(&mut host, KeyCode::Down).await;
+    star(&mut host).await;
+    assert!(rendered_screen(&host.state).contains("Could not save"));
+    assert_eq!(ids(&host), ["test-model"]);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "broken data");
+    std::fs::remove_file(&path).unwrap();
+    host_key_plain(&mut host, KeyCode::F(5)).await;
+    let stale = favorite_event(&mut host);
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    host.state.open_models();
+    host.execute_effect(stale).await;
+    assert!(!path.exists());
+    host.state.busy = true;
+    star(&mut host).await;
+    host.state.busy = false;
+    host.state.worker_parent = Some(Uuid::new_v4());
+    star(&mut host).await;
+    host.state.worker_parent = None;
+    host.state.user_shell = UserShell::Editing;
+    star(&mut host).await;
+    host.state.user_shell = UserShell::Off;
+    assert!(!path.exists());
+    assert!(ids(&host).is_empty());
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    prepare_queue_job(&mut host);
+    host_key(&mut host, KeyCode::F(2), KeyModifiers::CONTROL).await;
+    assert!(host.state.overlay.is_none());
+    assert_eq!(host.runtime.model.id, "test-model");
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn fixed_primary_models_remain_in_effect_and_automatic_agents_follow_favorites() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    fixture.write_project_agent(
+        "fixed",
+        "---\nmode: primary\nmodel: test-cheap\ntools: read\n---\nInspect",
+    );
+    fixture.write_project_agent("flex", "---\nmode: primary\ntools: read\n---\nInspect");
+    let mut host = test_host(&fixture).await;
+    submit_draft(&mut host, "/agent fixed").await;
+    workspace_shortcut(&mut host, 'm').await;
+    assert_eq!(selected(&host), Some("test-cheap"));
+    assert!(rendered_screen(&host.state).contains("current test-cheap"));
+    star(&mut host).await;
+    host_key_plain(&mut host, KeyCode::Down).await;
+    star(&mut host).await;
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    workspace_shortcut(&mut host, '.').await;
+    assert_eq!(host.runner.config().model.id, "test-cheap");
+    assert_eq!(host.runtime.model.id, "test-model");
+    assert_eq!(host.state.displayed_model(), "test-cheap");
+    assert!(rendered_screen(&host.state).contains("selects its own model"));
+    submit_draft(&mut host, "/agent flex").await;
+    workspace_shortcut(&mut host, '.').await;
+    assert_eq!(host.runtime.model.id, "test-cheap");
+    assert_eq!(host.runner.config().model.id, "test-cheap");
+    assert_eq!(host.state.displayed_model(), "test-cheap");
+    assert_eq!(host.active_agent.as_deref(), Some("flex"));
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn explicit_selection_repairs_an_unavailable_history_row_but_rejects_concurrent_changes() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    let repo = host.runtime.repository.clone();
+    let legacy = repo
+        .create_session(&NewSession::new(&host.runtime.workspace_key, "absent"))
+        .unwrap();
+    host.load_session(legacy.id).await;
+    assert_eq!(host.state.model_id, "test-model");
+    assert_eq!(
+        repo.get_session(legacy.id).unwrap().unwrap().model_id,
+        "absent"
+    );
+    host.state.open_models();
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(
+        repo.get_session(legacy.id).unwrap().unwrap().model_id,
+        "test-model"
+    );
+    host.state.open_models();
+    host_key_plain(&mut host, KeyCode::Down).await;
+    let stale = press_key(&mut host.state, KeyCode::Enter).pop().unwrap();
+    repo.update_session_model(legacy.id, "external").unwrap();
+    host.execute_effect(stale).await;
+    assert_eq!(host.runtime.model.id, "test-model");
+    assert_eq!(
+        repo.get_session(legacy.id).unwrap().unwrap().model_id,
+        "external"
+    );
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn reload_reads_global_stars_and_never_replays_project_preferences_or_changes_drafts() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    fixture.write_workspace_file(
+        FILE,
+        r#"{"favorites":[{"provider":"anthropic","model":"test-model"}]}"#,
+    );
+    host.state.composer.set_text("untouched");
+    let id = host.session_id;
+    let path = fixture.paths.data_dir.join(FILE);
+    std::fs::write(
+        &path,
+        r#"{"favorites":[{"provider":"anthropic","model":"test-cheap"}]}"#,
+    )
+    .unwrap();
+    workspace_shortcut(&mut host, 'r').await;
+    assert_eq!(ids(&host), ["test-cheap"]);
+    assert_eq!(host.session_id, id);
+    assert_eq!(host.state.composer.text(), "untouched");
+    std::fs::write(&path, "malformed").unwrap();
+    workspace_shortcut(&mut host, 'r').await;
+    assert_eq!(ids(&host), ["test-cheap"]);
+    assert!(host.state.model_menu.load_failed);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "malformed");
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}

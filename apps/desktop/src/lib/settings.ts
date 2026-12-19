@@ -25,6 +25,7 @@ import { modelDisplayLabel, providerLabel } from './view';
 
 export type SettingsTabId =
   | 'preferences'
+  | 'timeline'
   | 'appearance'
   | 'notifications'
   | 'shortcuts'
@@ -47,7 +48,7 @@ export interface SettingsTab {
 }
 
 /**
- * Settings nav in OpenCode's order (T9 + T10): Preferences, Appearance,
+ * Settings nav in OpenCode's order (T9 + T10): Preferences, Timeline, Appearance,
  * Notifications, Shortcuts, Providers, Models, Projects, About, then our
  * advanced Permissions and MCP servers pages (T6.3); T37 adds the real
  * Worktrees page after Projects; T79 adds the real Commands manager after
@@ -61,6 +62,7 @@ export interface SettingsTab {
  */
 export const SETTINGS_TABS: readonly SettingsTab[] = [
   { id: 'preferences', label: 'Preferences' },
+  { id: 'timeline', label: 'Timeline' },
   { id: 'appearance', label: 'Appearance' },
   { id: 'notifications', label: 'Notifications' },
   { id: 'shortcuts', label: 'Shortcuts' },

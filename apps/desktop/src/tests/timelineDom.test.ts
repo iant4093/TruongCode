@@ -1,0 +1,224 @@
+// @vitest-environment jsdom
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { App } from '../App';
+import type { AgentEvent, WorkspaceSnapshot } from '../contract';
+import { resolveQuoteSelection } from '../lib/messageQuotesDom';
+import { loadPreferences, PREFS_STORAGE_KEY, type UiPreferences } from '../lib/preferences';
+import { paletteSettings } from '../lib/settingsSearch';
+import {
+  SESSION_ID, CHILD_SESSION_ID, assistantMessage, session, snapshot, textPart, userMessage,
+} from './fixtures';
+
+const bridge = vi.hoisted(() => ({
+  invoke: vi.fn(),
+  agent: null as null | ((event: { payload: AgentEvent }) => void),
+}));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: bridge.invoke }));
+vi.mock('@tauri-apps/api/app', () => ({ getVersion: async () => '1.0.0' }));
+vi.mock('../components/TerminalPanel', () => ({ TerminalPanel: () => null }));
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: async (name: string, receive: typeof bridge.agent) => {
+    if (name === 'agent-event') bridge.agent = receive;
+    return () => {};
+  },
+}));
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const originalScroll = Element.prototype.scrollIntoView;
+const lines = (count: number) => Array.from({ length: count }, (_, i) => 'Line ' + (i + 1)).join('\n');
+const request = lines(13);
+const response = '~~~rust\nlet value = 42;\n~~~';
+let root: Root;
+let container: HTMLDivElement;
+let displayed: WorkspaceSnapshot;
+beforeEach(() => {
+  localStorage.clear();
+  vi.stubGlobal('matchMedia', () => ({
+    matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn(),
+  }));
+  Element.prototype.scrollIntoView = vi.fn();
+  bridge.agent = null;
+  bridge.invoke.mockReset().mockImplementation(async (name: string) => {
+    switch (name) {
+      case 'bootstrap': return displayed;
+      case 'send_prompt': return new Promise(() => {});
+      case 'steer_prompt': return { session_id: SESSION_ID, message_id: 'steering' };
+      case 'get_home_overview': return { workspace_path: displayed.workspace_path, projects: [], sessions: [] };
+      case 'get_composer_menu': return { files: [], commands: [], skills: [], mcp_prompts: [] };
+      case 'list_empty_sessions':
+      case 'list_projects':
+      case 'pending_questions':
+      case 'pending_secret_requests': return [];
+      default: throw new Error('Unexpected native request ' + name);
+    }
+  });
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+});
+afterEach(() => {
+  act(() => root.unmount());
+  container.remove();
+  Element.prototype.scrollIntoView = originalScroll;
+  localStorage.clear();
+  vi.unstubAllGlobals();
+});
+
+async function mount(prefs: Partial<UiPreferences> = {}, { busy = false, worker = false, text = request } = {}) {
+  const active = worker ? session({ id: CHILD_SESSION_ID, parent_id: SESSION_ID }) : session();
+  displayed = snapshot({
+    session: active, sessions: worker ? [session(), active] : [active],
+    busy, running_session_id: busy ? active.id : null, running_session_ids: busy ? [active.id] : [],
+    messages: [
+      userMessage('question', text, 1, active.id),
+      assistantMessage('answer', [textPart(response)], 2, active.id),
+    ],
+  });
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs));
+  await act(async () => root.render(createElement(App)));
+}
+
+const get = (selector: string) => container.querySelector<HTMLElement>(selector)!;
+const click = (selector: string) => act(async () => get(selector).click());
+const key = (key: string, init: KeyboardEventInit, target: EventTarget = window) => act(async () => {
+  target.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init }));
+});
+const type = (selector: string, text: string) => act(async () => {
+  const field = get(selector);
+  const proto = field instanceof HTMLInputElement ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
+  Object.getOwnPropertyDescriptor(proto, 'value')!.set!.call(field, text);
+  field.dispatchEvent(new Event('input', { bubbles: true }));
+});
+
+it('opens Timeline from the switcher and saves all four controls without touching the composer draft', async () => {
+  await mount();
+  expect(get('.workbench-shell').dataset.timelineWidth).toBe('comfortable');
+  expect(get('.workbench-shell').hasAttribute('data-wrap-code')).toBe(false);
+  expect(get('.turn-fold-toggle')).toBeNull();
+  for (const term of ['timeline', 'wide', 'wrap code', 'fold user', 'scroll on send']) {
+    expect(paletteSettings(term)[0]?.tab).toBe('timeline');
+  }
+  await type('.composer-input', 'Keep me');
+  await key('o', { code: 'KeyO', ctrlKey: true });
+  await type('.palette-search-input', 'wrap code');
+  await click('.palette-setting-row[aria-label="Wrap code blocks"]');
+  expect(get('#settings-tab-timeline').getAttribute('aria-selected')).toBe('true');
+  await click('[aria-label="Timeline width"] button:last-child');
+  for (const label of ['Wrap code blocks', 'Collapse long messages', 'Scroll to bottom on send']) {
+    await click('[role="switch"][aria-label="' + label + '"]');
+  }
+  expect(loadPreferences()).toMatchObject({
+    timelineWidth: 'wide', wrapCodeBlocks: true, foldUserMessages: true, scrollToBottomOnSubmit: false,
+  });
+  await click('.settings-back-link');
+  expect(get('.workbench-shell').dataset.timelineWidth).toBe('wide');
+  expect(get('.workbench-shell').dataset.wrapCode).toBe('true');
+  expect(get('.md-code-body code').textContent).toContain('let value = 42;');
+  expect(get('.turn-fold-toggle').getAttribute('aria-expanded')).toBe('false');
+  expect((get('.composer-input') as HTMLTextAreaElement).value).toBe('Keep me');
+});
+
+it('keeps a 12-line prompt visible without a disclosure', async () => {
+  await mount({ foldUserMessages: true }, { text: lines(12) });
+  expect(get('.turn-fold-toggle')).toBeNull();
+  expect(get('.turn-bubble-text').textContent).toBe(lines(12));
+});
+
+it('clips a longer prompt visually, preserves quote text and expands while finding hidden lines', async () => {
+  await mount({ foldUserMessages: true });
+  const body = get('.turn-bubble-text');
+  expect(body.classList.contains('is-folded')).toBe(true);
+  expect(get('.turn-fold-toggle').getAttribute('aria-controls')).toBe(body.id);
+  const range = document.createRange();
+  range.selectNodeContents(body);
+  const selection = window.getSelection()!;
+  selection.removeAllRanges();
+  selection.addRange(range);
+  expect(resolveQuoteSelection()).toMatchObject({ role: 'user', text: request, messageId: 'question' });
+  selection.removeAllRanges();
+  await key('f', { code: 'KeyF', ctrlKey: true });
+  expect(body.classList.contains('is-folded')).toBe(false);
+  await key('Escape', {});
+  expect(body.classList.contains('is-folded')).toBe(true);
+  await click('.turn-fold-toggle');
+  expect(get('.turn-fold-toggle').getAttribute('aria-expanded')).toBe('true');
+  expect(body.textContent).toBe(request);
+  await click('.turn-fold-toggle');
+  expect(body.classList.contains('is-folded')).toBe(true);
+});
+
+it('remeasures a naturally wrapped paragraph as the workbench narrows and widens', async () => {
+  const observers = new Map<Element, () => void>();
+  vi.stubGlobal('ResizeObserver', class {
+    constructor(private readonly fn: () => void) {}
+    observe(el: Element) { observers.set(el, this.fn); }
+    unobserve(el: Element) { observers.delete(el); }
+    disconnect() { for (const [el, fn] of observers) if (fn === this.fn) observers.delete(el); }
+  });
+  await mount({ foldUserMessages: true }, { text: 'A paragraph with no explicit breaks. '.repeat(30) });
+  const inner = get('.turn-bubble-text > div');
+  inner.style.lineHeight = '20px';
+  let height = 260;
+  Object.defineProperty(inner, 'offsetHeight', { get: () => height });
+  const observe = observers.get(inner)!;
+  act(() => observe());
+  expect(get('.turn-bubble-text').classList.contains('is-folded')).toBe(true);
+  height = 240;
+  act(() => observe());
+  expect(get('.turn-fold-toggle')).toBeNull();
+  expect(inner.isConnected).toBe(true);
+});
+
+it('keeps a prompt expanded while a response streams and the user edits their next draft', async () => {
+  await mount({ foldUserMessages: true, wrapCodeBlocks: true }, { busy: true });
+  await click('.turn-fold-toggle');
+  await type('.composer-input', 'Draft in progress');
+  await act(async () => {
+    bridge.agent?.({ payload: { type: 'text_delta', session_id: SESSION_ID, message_id: 'answer', delta: 'Still writing' } });
+    await new Promise<void>((done) => requestAnimationFrame(() => done()));
+  });
+  expect(get('.md-streaming')?.textContent).toContain('Still writing');
+  expect(get('.turn-fold-toggle').getAttribute('aria-expanded')).toBe('true');
+  expect((get('.composer-input') as HTMLTextAreaElement).value).toBe('Draft in progress');
+});
+
+it('reveals a session chip on keyboard focus and leaves worker chats read-only', async () => {
+  await mount({ timelineWidth: 'focused', foldUserMessages: true }, {
+    worker: true, text: request + '\n@session:' + SESSION_ID,
+  });
+  expect(get('.workbench-shell').dataset.timelineWidth).toBe('focused');
+  expect(get('.turn-bubble .is-folded')).toBeTruthy();
+  await act(async () => get('.turn-session-link').focus());
+  expect(get('.turn-bubble .is-folded')).toBeNull();
+  expect(get('.composer-input')).toBeNull();
+  expect(bridge.invoke.mock.calls.some(([name]) => name === 'send_prompt' || name === 'steer_prompt')).toBe(false);
+});
+
+it.each(['send', 'queue', 'steer'] as const)('leaves the scroll position on %s and still follows when already at the bottom', async (kind) => {
+  await mount({ scrollToBottomOnSubmit: false }, { busy: kind === 'steer' });
+  const scroll = get('.workbench-scroll');
+  Object.defineProperties(scroll, { scrollHeight: { value: 1000 }, clientHeight: { value: 300 } });
+  await act(async () => { scroll.scrollTop = 180; scroll.dispatchEvent(new Event('scroll')); });
+  expect(get('.jump-latest')).toBeTruthy();
+  await type('.composer-input', 'Next message');
+  await key('Enter', { altKey: kind === 'queue' }, get('.composer-input'));
+  expect(bridge.invoke.mock.calls.some(([name]) => name === (kind === 'steer' ? 'steer_prompt' : 'send_prompt'))).toBe(true);
+  expect(scroll.scrollTop).toBe(180);
+  expect(get('.jump-latest')).toBeTruthy();
+  await act(async () => { scroll.scrollTop = 700; scroll.dispatchEvent(new Event('scroll')); });
+  expect(get('.jump-latest')).toBeNull();
+});
+
+it('resumes following after a normal send by default', async () => {
+  await mount();
+  const scroll = get('.workbench-scroll');
+  Object.defineProperties(scroll, { scrollHeight: { value: 1000 }, clientHeight: { value: 300 } });
+  await act(async () => { scroll.scrollTop = 180; scroll.dispatchEvent(new Event('scroll')); });
+  expect(get('.jump-latest')).toBeTruthy();
+  await type('.composer-input', 'Jump to my next message');
+  await key('Enter', {}, get('.composer-input'));
+  expect(scroll.scrollTop).toBe(1000);
+  expect(get('.jump-latest')).toBeNull();
+});

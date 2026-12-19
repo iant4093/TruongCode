@@ -64,7 +64,6 @@ const DiffViewImpl: FC<{ diff: string; hideFileHeader?: boolean }> = ({
               <div className="diff-hunk" key={`${hunk.header}:${hunkIndex}`}>
                 <div className="diff-hunk-head mono">
                   {hunk.header}
-                  {hunk.section ? ` ${hunk.section}` : ''}
                 </div>
                 <div className="diff-lines" role="group" aria-label={hunk.header}>
                   {hunk.lines.map((line, lineIndex) => (

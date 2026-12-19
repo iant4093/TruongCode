@@ -390,7 +390,8 @@ struct ConfigLayer {
     default_model: Option<String>,
     compaction_threshold: Option<f64>,
     max_steps_per_turn: Option<usize>,
-    reasoning_effort: Option<ReasoningEffort>,
+    // None inherits. Some(None) explicitly asks for the provider default.
+    reasoning_effort: Option<Option<ReasoningEffort>>,
     title_model: Option<String>,
     agents: AgentModels,
     permissions: Vec<PermissionRule>,
@@ -447,8 +448,7 @@ fn parse_layer(
         .reasoning_effort
         .as_deref()
         .map(|value| parse_reasoning_effort(value, path))
-        .transpose()?
-        .flatten();
+        .transpose()?;
     let title_model = raw
         .title_model
         .map(|value| validate_model_id(value, "title_model", path))
@@ -714,7 +714,10 @@ fn merge_layers(
         .max_steps_per_turn
         .or(global.max_steps_per_turn)
         .unwrap_or(DEFAULT_MAX_STEPS_PER_TURN);
-    let reasoning_effort = project.reasoning_effort.or(global.reasoning_effort);
+    let reasoning_effort = project
+        .reasoning_effort
+        .or(global.reasoning_effort)
+        .flatten();
     let title_model = project.title_model.or(global.title_model);
     let agents = AgentModels {
         build: project.agents.build.or(global.agents.build),

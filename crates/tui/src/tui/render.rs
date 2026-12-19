@@ -47,6 +47,9 @@ use crate::tui::state::{
 };
 use crate::tui::theme::Theme;
 
+mod media;
+mod models;
+
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const MAX_TOOL_OUTPUT_LINES: usize = 40;
 const MAX_COMPACTION_LINES: usize = 16;
@@ -59,6 +62,23 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
 /// Resolve a jump only after the frame is laid out. The next wheel event and
 /// PageUp/PageDown can use ordinary scroll offsets regardless of wrapping.
 pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
+    if let Overlay::Media(menu) = &mut state.overlay {
+        menu.confirmation_visible = menu.removing()
+            && media::fits(frame.area())
+            && state.pending_permission.is_none()
+            && state.pending_question.is_none()
+            && state.pending_secret.is_none();
+    }
+    if let Overlay::Queue(menu) = &mut state.overlay {
+        let (rect, _, preview) = queue_geometry(frame.area(), menu.matches.len());
+        menu.preview_size = (usize::from(rect.width.saturating_sub(2)), preview);
+        menu.confirmation_visible = menu.deleting
+            && rect.width >= 38
+            && rect.height >= 7
+            && state.pending_permission.is_none()
+            && state.pending_question.is_none()
+            && state.pending_secret.is_none();
+    }
     if let Overlay::Fast(review) = &mut state.overlay {
         // A key cannot authorize a charge until an unobscured price review
         // fits in the interactive terminal, including after a resize.
@@ -92,22 +112,30 @@ fn draw_frame(frame: &mut Frame, state: &AppState) -> Option<Viewport> {
     frame.render_widget(Block::new().style(theme.base()), area);
 
     let status_height = 1u16.min(area.height);
+    let tabs_height = u16::from(
+        state.tabs.open.len() > 1
+            && state.mini_replay.is_none()
+            && area.height >= 12
+            && area.width >= 30,
+    );
     let footer_height = if area.height > status_height { 1 } else { 0 };
     let remaining = area
         .height
         .saturating_sub(status_height)
+        .saturating_sub(tabs_height)
         .saturating_sub(footer_height);
     let composer_height = composer_height(state, area.width).min(remaining);
     let transcript_height = remaining.saturating_sub(composer_height);
 
     let status_area = Rect::new(area.x, area.y, area.width, status_height);
+    let tabs_area = Rect::new(area.x, area.y + status_height, area.width, tabs_height);
     let transcript_area = Rect::new(
         area.x,
-        area.y + status_height,
+        area.y + status_height + tabs_height,
         area.width,
         transcript_height,
     );
-    let composer_y = area.y + status_height + transcript_height;
+    let composer_y = area.y + status_height + tabs_height + transcript_height;
     let composer_area = Rect::new(area.x, composer_y, area.width, composer_height);
     let footer_area = Rect::new(
         area.x,
@@ -117,6 +145,9 @@ fn draw_frame(frame: &mut Frame, state: &AppState) -> Option<Viewport> {
     );
 
     render_status(frame, status_area, state, &theme);
+    if tabs_height > 0 {
+        render_tab_strip(frame, tabs_area, state, &theme);
+    }
     let offset = render_transcript(frame, transcript_area, state, &theme);
     render_composer(frame, composer_area, state, &theme);
     render_footer(frame, footer_area, state, &theme);
@@ -1009,7 +1040,10 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Them
     } else if state.has_fast_prefix() {
         " Fast · estimated 2× token cost · Enter to review ".to_owned()
     } else if state.has_files() {
-        format!(" {} staged · /detach N ", state.pending_files.iter().len())
+        format!(
+            " {} staged · Ctrl+X I view · /detach N ",
+            state.pending_files.iter().len()
+        )
     } else if state.overlay.is_completion() {
         " prompt · completion open ".to_owned()
     } else {
@@ -1059,10 +1093,17 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Them
             if inner.height <= 1 {
                 break;
             }
-            let label = if index == 0 {
-                format!("{} {status} · Ctrl+K restore · ", queue.len())
-            } else {
+            let label = if index > 0 {
                 "  2 · ".to_owned()
+            } else if inner.width < 48 {
+                format!("{} {status} · ", queue.len())
+            } else if inner.width < 68 {
+                format!("{} {status} · Ctrl+X Q edit · ", queue.len())
+            } else {
+                format!(
+                    "{} {status} · Ctrl+X Q edit · Ctrl+K restore · ",
+                    queue.len()
+                )
             };
             let width = usize::from(inner.width);
             let preview = draft
@@ -1237,8 +1278,10 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
             add_key_hint(&mut spans, "Esc", "close", theme);
         }
         Overlay::Model { .. } => {
-            add_key_hint(&mut spans, "↑ ↓", "choose model", theme);
+            add_key_hint(&mut spans, "↑ ↓", "choose", theme);
+            add_key_hint(&mut spans, "Ctrl+F", "favorite", theme);
             add_key_hint(&mut spans, "Enter", "switch", theme);
+            add_key_hint(&mut spans, "F5", "refresh", theme);
             add_key_hint(&mut spans, "Esc", "cancel", theme);
         }
         Overlay::Sessions {
@@ -1302,6 +1345,39 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
             add_key_hint(&mut spans, "↑↓", "choose effort", theme);
             add_key_hint(&mut spans, "Enter", "apply", theme);
             add_key_hint(&mut spans, "Esc", "close", theme);
+        }
+        Overlay::Media(menu) => {
+            if menu.removing() {
+                add_key_hint(&mut spans, "Del", "confirm removal", theme);
+                add_key_hint(&mut spans, "Esc", "keep", theme);
+            } else {
+                add_key_hint(&mut spans, "← →", "previous / next", theme);
+                if menu
+                    .item()
+                    .is_some_and(|item| matches!(item.source, super::media::Source::Staged(_)))
+                {
+                    add_key_hint(&mut spans, "Del", "remove", theme);
+                }
+                add_key_hint(&mut spans, "Esc", "close", theme);
+            }
+        }
+        Overlay::Queue(menu) => {
+            if menu.deleting {
+                add_key_hint(&mut spans, "Del / Ctrl+D", "confirm removal", theme);
+                add_key_hint(&mut spans, "Esc", "keep", theme);
+            } else {
+                add_key_hint(&mut spans, "Enter", "restore", theme);
+                add_key_hint(&mut spans, "Shift+↑↓", "move", theme);
+                add_key_hint(&mut spans, "Del", "remove", theme);
+                add_key_hint(&mut spans, "PgUp/Dn", "read", theme);
+                add_key_hint(&mut spans, "Esc", "close", theme);
+            }
+        }
+        Overlay::Tabs { .. } => {
+            add_key_hint(&mut spans, "Enter", "switch", theme);
+            add_key_hint(&mut spans, "Del", "close tab", theme);
+            add_key_hint(&mut spans, "F5", "refresh", theme);
+            add_key_hint(&mut spans, "Esc", "back", theme);
         }
         Overlay::Fast(_) => {
             add_key_hint(&mut spans, "Esc", "keep draft", theme);
@@ -1799,9 +1875,12 @@ fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
 
 fn render_modal_overlays(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     match &state.overlay {
-        Overlay::Model { selected } => render_model_picker(frame, area, state, *selected, theme),
+        Overlay::Model { selected } => models::render_picker(frame, area, state, *selected, theme),
         Overlay::Sessions { .. } => render_session_picker(frame, area, state, theme),
         Overlay::Workspaces(menu) => render_workspaces(frame, area, menu, theme),
+        Overlay::Tabs { .. } => render_tab_picker(frame, area, state, theme),
+        Overlay::Queue(menu) => render_queue(frame, area, state, menu, theme),
+        Overlay::Media(menu) => media::render_browser(frame, area, menu, theme),
         Overlay::Fast(review) => render_fast_review(frame, area, review, theme),
         Overlay::Agent { selected } => render_agent_picker(frame, area, state, *selected, theme),
         Overlay::Skills { .. } | Overlay::Navigation { .. } => {
@@ -1888,101 +1967,6 @@ fn modal_block(title: String, color: Color, theme: &Theme) -> Block<'static> {
             Span::styled("◆ ", Style::new().fg(color).add_modifier(Modifier::BOLD)),
             Span::styled(title, Style::new().fg(color).add_modifier(Modifier::BOLD)),
         ]))
-}
-
-fn render_model_picker(
-    frame: &mut Frame,
-    area: Rect,
-    state: &AppState,
-    selected: usize,
-    theme: &Theme,
-) {
-    if area.width < 30 || area.height < 7 {
-        return;
-    }
-    let rows = state.catalog_models.len().max(1);
-    let width = area.width.saturating_sub(8).clamp(34, 76).min(area.width);
-    let max_height = area.height.saturating_sub(2).max(4);
-    let desired = u16::try_from(rows + 2).unwrap_or(u16::MAX);
-    let height = desired.min(max_height).max(4);
-    let rect = centered_rect(area, width, height);
-    frame.render_widget(Clear, rect);
-    let block = modal_block(
-        format!("switch model · current {}", state.model_id),
-        theme.accent,
-        theme,
-    );
-    let inner = block.inner(rect);
-    frame.render_widget(block, rect);
-    if inner.height == 0 || inner.width == 0 {
-        return;
-    }
-    let inner_width = usize::from(inner.width);
-    let inner_height = usize::from(inner.height);
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    if state.catalog_models.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "No models in the catalog",
-            Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
-        )));
-    } else {
-        let window = visible_window(selected, state.catalog_models.len(), inner_height);
-        for (index, model) in state
-            .model_picker_rows()
-            .iter()
-            .enumerate()
-            .skip(window)
-            .take(inner_height)
-        {
-            let is_selected = index == selected;
-            let is_current = model.id == state.model_id;
-            let marker = if is_selected {
-                "▸ "
-            } else if is_current {
-                "● "
-            } else {
-                "  "
-            };
-            let mut spans = vec![
-                Span::styled(
-                    marker,
-                    Style::new()
-                        .fg(if is_current {
-                            theme.success
-                        } else {
-                            theme.accent
-                        })
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!("{:<24}", model.id),
-                    Style::new().fg(theme.text).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!("{} · {} ctx", model.provider, model.context_window),
-                    Style::new().fg(theme.muted),
-                ),
-            ];
-            if is_current {
-                spans.push(Span::styled("  ● current", Style::new().fg(theme.success)));
-            } else if state.recent_models.contains(&model.id) {
-                spans.push(Span::styled("  recent", Style::new().fg(theme.accent_soft)));
-            }
-            let mut line = Line::from(spans);
-            if is_selected {
-                let padding = inner_width.saturating_sub(line.width());
-                if padding > 0 {
-                    line.spans.push(Span::styled(
-                        " ".repeat(padding),
-                        Style::new().bg(theme.selection_bg),
-                    ));
-                }
-                line.style = Style::new().bg(theme.selection_bg);
-            }
-            lines.push(line);
-        }
-    }
-    frame.render_widget(Paragraph::new(Text::from(lines)), inner);
 }
 
 // ---------------------------------------------------------------------------
@@ -2685,6 +2669,248 @@ fn render_view(frame: &mut Frame, area: Rect, state: &AppState, selected: usize,
             ));
         }
     }
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn render_tab_strip(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
+    let tabs = &state.tabs.open;
+    let Some(active) = tabs.iter().position(|tab| Some(tab.id) == state.session_id) else {
+        return;
+    };
+    let width = usize::from(area.width);
+    let cap = (width / 22).max(1);
+    let edge = if tabs.len() > cap {
+        tabs.len().to_string().len() + 2
+    } else {
+        0
+    };
+    let count = tabs.len().min((width.saturating_sub(edge * 2) / 20).max(1));
+    let start = visible_window(active, tabs.len(), count);
+    let slot = (width.saturating_sub(edge * 2) / count).min(32);
+    let mut line = Vec::new();
+    if start > 0 {
+        line.push(Span::styled(format!("‹{start} "), theme.muted_style()));
+    }
+    for (offset, tab) in tabs.iter().skip(start).take(count).enumerate() {
+        let index = start + offset;
+        let selected = index == active;
+        let color = if selected {
+            theme.accent
+        } else if tab.unread {
+            theme.secondary
+        } else {
+            theme.muted
+        };
+        let mut style = Style::new().fg(color);
+        if selected {
+            style = style.bg(theme.selection_bg).add_modifier(Modifier::BOLD);
+        }
+        let unread = if tab.unread { "●" } else { "" };
+        let draft = if state.tab_has_draft(tab.id) { "*" } else { "" };
+        let worker = if tab.parent.is_some() { "↳ " } else { "" };
+        let title = format!(" {}{draft}{unread} {worker}{}", index + 1, tab.title);
+        let clipped = truncate_display(&title, slot.saturating_sub(1));
+        let pad = slot.saturating_sub(Span::raw(&clipped).width());
+        line.push(Span::styled(format!("{clipped}{}", " ".repeat(pad)), style));
+    }
+    let remaining = tabs.len().saturating_sub(start + count);
+    if remaining > 0 {
+        line.push(Span::styled(format!(" {remaining}›"), theme.muted_style()));
+    }
+    frame.render_widget(Paragraph::new(Line::from(line)), area);
+}
+
+fn queue_geometry(area: Rect, matches: usize) -> (Rect, usize, usize) {
+    let rect = centered_rect(
+        area,
+        area.width.saturating_sub(2).min(92),
+        area.height.saturating_sub(2).min(14 + matches as u16),
+    );
+    let height = usize::from(rect.height.saturating_sub(2));
+    let rows = matches.max(1).min(height.saturating_sub(4).max(1));
+    (rect, rows, height.saturating_sub(rows + 3))
+}
+
+fn render_queue(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    menu: &super::queue::QueueMenu,
+    theme: &Theme,
+) {
+    let Some(queue) = state.queued() else { return };
+    let (rect, rows, preview) = queue_geometry(area, menu.matches.len());
+    let block = modal_block(
+        format!("Queued prompts · {} paused", queue.len()),
+        theme.accent,
+        theme,
+    );
+    let inner = block.inner(rect);
+    frame.render_widget(Clear, rect);
+    frame.render_widget(block, rect);
+    let width = usize::from(inner.width);
+    if width < 1 || inner.height < 3 {
+        frame.render_widget(Paragraph::new("Enlarge to review"), inner);
+        return;
+    }
+    let query = if menu.query.is_empty() {
+        "Type to filter".to_owned()
+    } else {
+        tail_display(&menu.query, width.saturating_sub(3))
+    };
+    let mut lines = vec![Line::styled(
+        format!("› {query}▌"),
+        Style::new().fg(theme.accent),
+    )];
+    if menu.matches.is_empty() {
+        lines.push(Line::styled("No matching prompts", theme.muted_style()));
+    }
+    let start = visible_window(menu.selected, menu.matches.len(), rows);
+    for (position, &index) in menu.matches.iter().enumerate().skip(start).take(rows) {
+        let Some(prompt) = queue.get(index) else {
+            continue;
+        };
+        let (marker, style) = if position == menu.selected {
+            ("›", Style::new().fg(theme.text).bg(theme.selection_bg))
+        } else {
+            (" ", Style::new().fg(theme.text))
+        };
+        let short: String = prompt
+            .chars()
+            .take(width + 1)
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .collect();
+        let row = format!("{marker} {}  {short}", index + 1);
+        lines.push(Line::styled(truncate_display(&row, width), style));
+    }
+    let (hint, color) = if menu.deleting && (rect.width < 38 || rect.height < 7) {
+        ("Enlarge to confirm removal", theme.warning)
+    } else if menu.deleting {
+        ("Del again to remove · Esc to keep", theme.warning)
+    } else if let Some(warning) = menu.warning {
+        (warning, theme.warning)
+    } else {
+        (
+            "Enter or Ctrl+U restores a draft · Closing keeps the queue paused",
+            theme.secondary,
+        )
+    };
+    lines.push(Line::styled(
+        truncate_display(hint, width),
+        Style::new().fg(color),
+    ));
+    if let Some(index) = menu.selection().filter(|_| preview > 0) {
+        if let Some(draft) = queue.get(index) {
+            let detail = render_text_block(draft, width, Style::new().fg(theme.text), &[]);
+            let count = detail.len();
+            let top = menu.offset.min(count.saturating_sub(preview));
+            let title = if count > preview {
+                format!(
+                    "Prompt {} · {}–{} of {count} lines · PgUp / PgDn",
+                    index + 1,
+                    top + 1,
+                    top + preview
+                )
+            } else {
+                format!("Prompt {}", index + 1)
+            };
+            lines.push(Line::styled(title, theme.muted_style()));
+            lines.extend(detail.into_iter().skip(top).take(preview));
+        }
+    }
+    frame.render_widget(Paragraph::new(Text::from(lines)), inner);
+}
+
+fn render_tab_picker(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
+    let Overlay::Tabs {
+        query,
+        matches,
+        selected,
+    } = &state.overlay
+    else {
+        return;
+    };
+    let unread_count = state.tabs.open.iter().filter(|t| t.unread).count();
+    let rect = centered_rect(
+        area,
+        area.width.saturating_sub(2).min(92),
+        area.height
+            .saturating_sub(2)
+            .min(matches.len().clamp(1, 12) as u16 + 4),
+    );
+    let block = modal_block(
+        format!(
+            "Open tabs · {} · {unread_count} unread",
+            state.tabs.open.len()
+        ),
+        theme.accent,
+        theme,
+    );
+    let inner = block.inner(rect);
+    frame.render_widget(Clear, rect);
+    frame.render_widget(block, rect);
+    let width = usize::from(inner.width);
+    let query = if query.is_empty() {
+        "Type to filter".to_owned()
+    } else {
+        tail_display(query, width.saturating_sub(3))
+    };
+    let mut lines = vec![Line::styled(
+        format!("› {query}▌"),
+        Style::new().fg(theme.accent),
+    )];
+    let rows = usize::from(inner.height.saturating_sub(2)).max(1);
+    let start = visible_window(*selected, matches.len(), rows);
+    if matches.is_empty() {
+        lines.push(Line::styled("No matching tabs", theme.muted_style()));
+    }
+    for (position, &id) in matches.iter().enumerate().skip(start).take(rows) {
+        let Some((index, tab)) = state
+            .tabs
+            .open
+            .iter()
+            .enumerate()
+            .find(|(_, tab)| tab.id == id)
+        else {
+            continue;
+        };
+        let current = if Some(id) == state.session_id {
+            " [current]"
+        } else {
+            ""
+        };
+        let unread = if tab.unread { " [unread]" } else { "" };
+        let draft = if state.tab_has_draft(id) {
+            " [draft]"
+        } else {
+            ""
+        };
+        let worker = if tab.parent.is_some() {
+            " [worker]"
+        } else {
+            ""
+        };
+        let (marker, style) = if position == *selected {
+            ("›", Style::new().fg(theme.text).bg(theme.selection_bg))
+        } else {
+            (" ", Style::new().fg(theme.text))
+        };
+        let row = format!(
+            "{marker} {:>2} {current}{unread}{draft}{worker}  {}",
+            index + 1,
+            tab.title
+        );
+        lines.push(Line::styled(truncate_display(&row, width), style));
+    }
+    let hint = if state.tabs.recently_closed().is_some() {
+        "Ctrl+R reopens the last closed tab"
+    } else {
+        "Closing a tab keeps the chat and unsent input"
+    };
+    lines.push(Line::styled(
+        truncate_display(hint, width),
+        theme.muted_style(),
+    ));
     frame.render_widget(Paragraph::new(lines), inner);
 }
 

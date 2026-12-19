@@ -68,6 +68,8 @@ fn model_spec(id: &str) -> ModelSpec {
         context_window: 200_000,
         max_output: 16_384,
         supports_thinking: false,
+        reasoning_efforts: None,
+        retired_replacement: None,
         supports_caching: false,
         input_cost_per_mtok: 1.0,
         output_cost_per_mtok: 2.0,

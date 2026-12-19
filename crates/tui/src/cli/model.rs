@@ -57,6 +57,9 @@ pub(super) fn resolve(
             "Ambiguous --model selection. Use unique model and provider IDs in the catalog.".into(),
         ));
     }
+    if let Some(message) = model.retirement_notice() {
+        return Err(CliError::Message(message));
+    }
     let variant = match suffix {
         None => None,
         Some("default") => Some(Variant(None)),
@@ -70,4 +73,36 @@ pub(super) fn resolve(
         }
     };
     Ok((model.id.clone(), variant))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retired_model_selection_mentions_an_available_alternative() {
+        let catalog = opencode_integrations::config::load_model_catalog(None).unwrap();
+        for route in ["claude-sonnet-4-5", "anthropic/claude-sonnet-4-5#default"] {
+            let message = resolve(&catalog, route).err().expect("retired").to_string();
+            assert!(
+                message.contains("retired") && message.contains("claude-sonnet-5-5"),
+                "{message}"
+            );
+        }
+        assert!(resolve(&catalog, "claude-sonnet-5-5").is_ok());
+    }
+
+    #[test]
+    fn effort_suffix_uses_the_resolved_bundled_model() {
+        let catalog = opencode_integrations::config::load_model_catalog(None).unwrap();
+        let (name, variant) = resolve(&catalog, "muse-ember-1.1#minimal").unwrap();
+        assert_eq!(name, "muse-ember-1.1");
+        assert_eq!(variant.unwrap().0, Some(ReasoningEffort::Minimal));
+        assert!(resolve(&catalog, "google/gemini-4-carbon#max").is_err());
+        assert!(resolve(&catalog, "groq/openai/gpt-oss-120b#max").is_err());
+        assert!(resolve(&catalog, "grok-4.20-0309-reasoning#high").is_err());
+        let (_, default) = resolve(&catalog, "grok-4.20-0309-reasoning#default").unwrap();
+        assert_eq!(default.unwrap().0, None);
+        assert!(resolve(&catalog, "gemini-3.5-flash#minimal").is_ok());
+    }
 }

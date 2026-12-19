@@ -1963,6 +1963,44 @@ async fn build_rich_export(runtime: &AppRuntime, fixture: &WorkspaceFixture) -> 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn imported_thinking_stays_visible_but_cannot_supply_messages_api_signatures() {
+    let provider = MockProvider::start(vec![ScriptedTurn::new(text_turn("follow up"))]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    let payload = json!({
+        "session":{"title":"Portable history","model_id":TEST_MODEL},
+        "messages":[
+            {"role":"user","parts":[{"type":"text","text":"original question"}]},
+            {"role":"assistant","parts":[
+                {"type":"reasoning","text":"imported-trace","signature":"untrusted-signature"},
+                {"type":"text","text":"original response"}
+            ]}
+        ]
+    });
+    let snapshot = runtime
+        .import_session_json(&payload.to_string())
+        .await
+        .unwrap();
+    assert_eq!(snapshot.messages[1].parts.len(), 2);
+    let export = runtime.export_session_json(None).await.unwrap();
+    assert!(export.contains("imported-trace"));
+    assert!(!export.contains("provider_replay") && !export.contains("imported_history"));
+    runtime.send_prompt("continue").await.unwrap();
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    let requests = provider.requests();
+    assert!(requests
+        .iter()
+        .any(|body| body.contains("original response")));
+    for body in requests {
+        assert!(!body.contains("untrusted-signature"));
+        assert!(!body.contains("imported-trace"));
+        assert!(!body.contains("imported_history"));
+    }
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn import_session_json_round_trips_every_part_into_a_fresh_workspace_session() {
     let provider = MockProvider::start(Vec::new()).await;
     let fixture = WorkspaceFixture::new(&provider.base_url);
@@ -5072,7 +5110,7 @@ async fn reasoning_variants_follow_the_catalog_and_model_switches_reset_to_defau
     let minimal = runtime
         .set_reasoning_effort(Some("minimal"))
         .await
-        .expect_err("minimal is not a desktop variant");
+        .expect_err("minimal is not available on this model");
     assert!(
         minimal.contains("reasoning effort `minimal` is not supported by model"),
         "{minimal}"
@@ -5154,6 +5192,131 @@ async fn reasoning_variants_follow_the_catalog_and_model_switches_reset_to_defau
     assert_eq!(back.reasoning_effort, None);
     assert_eq!(back.model_id, TEST_MODEL);
 
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reasoning_project_reset_rejects_a_shadowed_global_change_without_losing_the_config() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    enable_reasoning_catalog(&fixture, &provider.base_url);
+    let global = &fixture.paths.global_config;
+    std::fs::create_dir_all(global.parent().unwrap()).unwrap();
+    let original = "# keep this comment\nreasoning_effort = 'xhigh'\n";
+    std::fs::write(global, original).unwrap();
+    let project = &fixture.paths.project_config;
+    let text = format!(
+        "reasoning_effort = 'default'\n{}",
+        std::fs::read_to_string(project).unwrap()
+    );
+    std::fs::write(project, &text).unwrap();
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    let id = runtime.new_session().await.unwrap().session.id;
+    assert_eq!(runtime.bootstrap().await.unwrap().reasoning_effort, None);
+    let error = runtime
+        .set_reasoning_effort(Some("high"))
+        .await
+        .unwrap_err();
+    assert!(error.contains("opencode.toml"), "{error}");
+    let current = runtime.bootstrap().await.unwrap();
+    assert_eq!(current.session.unwrap().id, id);
+    assert_eq!(current.reasoning_effort, None);
+    assert_eq!(std::fs::read_to_string(global).unwrap(), original);
+    assert_eq!(std::fs::read_to_string(project).unwrap(), text);
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reasoning_minimal_and_default_follow_the_selected_agent_even_on_a_plain_chat_model() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    enable_reasoning_catalog(&fixture, &provider.base_url);
+    let path = fixture.paths.model_catalog.as_ref().unwrap();
+    let mut catalog = std::fs::read_to_string(path).unwrap();
+    catalog.push_str("reasoning_efforts = ['minimal', 'high']\n");
+    std::fs::write(path, catalog).unwrap();
+    write_custom_agent(
+        &fixture,
+        "coach",
+        "---\ndescription: Advice\nmode: primary\nmodel: muse-test\n---\nHelp plan a change.\n",
+    );
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    runtime.new_session().await.unwrap();
+    runtime.set_model("gpt-test").await.unwrap();
+    let agent = runtime.set_agent("coach").await.unwrap();
+    assert_eq!(agent.model_id, "muse-test");
+    assert_eq!(
+        agent
+            .reasoning_variants
+            .iter()
+            .map(|v| v.id.as_str())
+            .collect::<Vec<_>>(),
+        ["default", "minimal", "high"]
+    );
+    assert!(runtime.set_reasoning_effort(Some("max")).await.is_err());
+    let minimal = runtime.set_reasoning_effort(Some("minimal")).await.unwrap();
+    assert_eq!(minimal.reasoning_effort, Some(ReasoningEffort::Minimal));
+    assert_eq!(minimal.agent, "coach");
+    let reset = runtime.set_reasoning_effort(Some("default")).await.unwrap();
+    assert_eq!(reset.reasoning_effort, None);
+    assert_eq!(reset.agent, "coach");
+    let config = read_global_config(&fixture.paths.global_config).unwrap();
+    assert_eq!(config["reasoning_effort"].as_str(), Some("default"));
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retired_session_model_is_readable_and_requires_an_explicit_supported_selection() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let path = fixture.paths.model_catalog.as_ref().unwrap();
+    let catalog = std::fs::read_to_string(path).unwrap().replacen(
+        "[[models]]",
+        &format!("[[models]]\nretired_replacement = '{CHEAP_MODEL}'"),
+        1,
+    );
+    std::fs::write(path, catalog).unwrap();
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    let id = runtime.new_session().await.unwrap().session.id;
+    let snapshot = runtime.bootstrap().await.unwrap();
+    assert_eq!(snapshot.model_id, TEST_MODEL);
+    assert!(snapshot
+        .warnings
+        .iter()
+        .any(|m| m.contains("retired") && m.contains(CHEAP_MODEL)));
+    assert!(!snapshot.models.iter().any(|m| m.id == TEST_MODEL));
+    let selected = runtime.set_model(CHEAP_MODEL).await.unwrap();
+    assert_eq!(selected.model_id, CHEAP_MODEL);
+    assert_eq!(selected.session.unwrap().id, id);
+    let error = runtime.set_model(TEST_MODEL).await.unwrap_err();
+    assert!(
+        error.contains("retired") && error.contains(CHEAP_MODEL),
+        "{error}"
+    );
+    assert_eq!(runtime.bootstrap().await.unwrap().model_id, CHEAP_MODEL);
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_model_change_preserves_the_prior_effort_and_original_config_bytes() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    enable_reasoning_catalog(&fixture, &provider.base_url);
+    let global = &fixture.paths.global_config;
+    std::fs::create_dir_all(global.parent().unwrap()).unwrap();
+    let original = "# My preference\nreasoning_effort = 'high'\n";
+    std::fs::write(global, original).unwrap();
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    runtime.new_session().await.unwrap();
+    assert!(runtime.set_model("unavailable-model").await.is_err());
+    assert_eq!(std::fs::read_to_string(global).unwrap(), original);
+    let snapshot = runtime.bootstrap().await.unwrap();
+    assert_eq!(snapshot.model_id, TEST_MODEL);
+    assert_eq!(snapshot.reasoning_effort, Some(ReasoningEffort::High));
     runtime.shutdown().await;
     provider.shutdown().await;
 }

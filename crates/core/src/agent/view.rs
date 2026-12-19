@@ -168,29 +168,48 @@ pub(crate) fn has_uncompacted_messages(history: &[Message]) -> bool {
 /// figures, which describe the larger context before the summary was made.
 /// Stop at the summary so they cannot trigger another compaction.
 pub(crate) fn latest_step_usage(messages: &[Message]) -> Option<TokenUsage> {
-    for message in messages.iter().rev() {
-        if matches!(message.parts.as_slice(), [MessagePart::Compaction { .. }]) {
-            return None;
-        }
-        for part in message.parts.iter().rev() {
-            if let MessagePart::StepMeta {
-                input_tokens,
-                output_tokens,
-                cache_read_tokens,
-                cache_write_tokens,
-                ..
-            } = part
-            {
-                return Some(TokenUsage {
-                    input_tokens: *input_tokens,
-                    output_tokens: *output_tokens,
-                    cache_read_tokens: *cache_read_tokens,
-                    cache_write_tokens: *cache_write_tokens,
-                });
+    step_reports(messages).next().map(|(_, _, usage)| usage)
+}
+
+/// Keep the source row and model for callers that need to separate the
+/// provider's measurement from new input. Scan before compacted-view ordering.
+pub(super) fn step_reports(
+    messages: &[Message],
+) -> impl Iterator<Item = (&Message, &str, TokenUsage)> {
+    messages
+        .iter()
+        .rev()
+        .take_while(|message| {
+            !message
+                .parts
+                .iter()
+                .any(|part| matches!(part, MessagePart::Compaction { .. }))
+        })
+        .filter_map(|message| {
+            for part in message.parts.iter().rev() {
+                if let MessagePart::StepMeta {
+                    model_id,
+                    input_tokens,
+                    output_tokens,
+                    cache_read_tokens,
+                    cache_write_tokens,
+                    ..
+                } = part
+                {
+                    return Some((
+                        message,
+                        model_id.as_str(),
+                        TokenUsage {
+                            input_tokens: *input_tokens,
+                            output_tokens: *output_tokens,
+                            cache_read_tokens: *cache_read_tokens,
+                            cache_write_tokens: *cache_write_tokens,
+                        },
+                    ));
+                }
             }
-        }
-    }
-    None
+            None
+        })
 }
 
 #[cfg(test)]

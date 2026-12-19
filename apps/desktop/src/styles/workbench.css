@@ -900,6 +900,41 @@
   overflow-wrap: anywhere;
 }
 
+.turn-bubble-text.is-folded {
+  max-height: 12.4em;
+  max-height: 8lh;
+  overflow: clip;
+  -webkit-mask-image: linear-gradient(to bottom, black calc(100% - 40px), transparent);
+  mask-image: linear-gradient(to bottom, black calc(100% - 40px), transparent);
+}
+
+.turn-fold-toggle {
+  position: sticky;
+  bottom: 0;
+  display: block;
+  margin-top: 4px;
+  padding: 3px 0;
+  border: 0;
+  border-radius: 4px;
+  color: var(--text-secondary);
+  background: transparent;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.turn-fold-toggle[aria-expanded='true'] {
+  padding-inline: 7px;
+  background: var(--surface-input);
+}
+
+.turn-fold-toggle:hover {
+  color: var(--text-primary);
+  text-decoration: underline;
+}
+
 /* Assistant prose is flush with the content column — no avatar, name, time or
    streaming label. The user bubble above is the only framing. */
 .turn-response {
@@ -1318,11 +1353,26 @@
   margin: 0;
 }
 
+.md-body .md-reply-link {
+  display: inline;
+  cursor: pointer;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  text-align: inherit;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.md-body .md-reply-link,
 .md-body a {
   color: var(--info-text);
   text-decoration: none;
 }
 
+.md-body .md-reply-link:hover,
 .md-body a:hover {
   text-decoration: underline;
 }
@@ -1485,6 +1535,13 @@ html[data-resolved-scheme='light'] .md-body th {
   font-size: 12px;
   line-height: 1.55;
   white-space: pre;
+}
+
+/* Only Markdown code in the conversation. The file viewer, diffs and tools
+   keep their own whitespace and selection behavior. */
+.workbench-shell[data-wrap-code] .transcript-content .md-code-body :is(pre, code) {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 /* ------------------------------------------------------------- tool rows -- */
@@ -8326,13 +8383,21 @@ html[data-resolved-scheme='light'] .windows-captions-layer .caption-button:not(.
 }
 
 /* Narrow centered active-session column + no footer project row. */
+.workbench-shell[data-timeline-width='focused'] {
+  --timeline-width: 488px;
+}
+
+.workbench-shell[data-timeline-width='wide'] {
+  --timeline-width: 1000px;
+}
+
 .workbench-shell .workbench-scroll {
   padding: 10px 28px 20px;
 }
 
 .transcript-content,
 .composer-dock .view-content {
-  max-width: 680px;
+  max-width: var(--timeline-width, 680px);
 }
 
 .composer-dock {
@@ -8381,7 +8446,7 @@ html[data-resolved-scheme='light'] .windows-captions-layer .caption-button:not(.
 
 .new-thread-inner {
   width: 100%;
-  max-width: 680px;
+  max-width: var(--timeline-width, 680px);
   display: flex;
   flex-direction: column;
   align-items: stretch;
@@ -8401,12 +8466,12 @@ html[data-resolved-scheme='light'] .windows-captions-layer .caption-button:not(.
   background: transparent;
 }
 
-.new-thread-stage .composer-dock .view-content {
-  max-width: 680px;
+.workbench-shell.is-empty .new-thread-stage .composer-dock .view-content {
+  max-width: var(--timeline-width, 680px);
 }
 
 .new-thread-inner .empty-notices {
-  max-width: 680px;
+  max-width: var(--timeline-width, 680px);
   margin: 0;
 }
 
@@ -9034,6 +9099,24 @@ html:is([data-text-rendering='legibility'], [data-text-rendering='precision'])
   min-height: 26px;
   padding: 3px 9px;
   font-size: 11.5px;
+}
+
+.settings-timeline-width {
+  flex-wrap: wrap;
+  row-gap: 8px;
+}
+
+.settings-timeline .settings-timeline-width .settings-pref-copy {
+  flex-basis: 215px;
+}
+
+.settings-timeline .settings-timeline-width .settings-pref-control {
+  max-width: 100%;
+}
+
+.settings-timeline-width .segmented-control {
+  max-width: 100%;
+  flex-wrap: wrap;
 }
 
 .toggle-switch {
@@ -12011,6 +12094,44 @@ html[data-resolved-scheme='light'] .file-viewer-layer {
   gap: 4px;
 }
 
+.file-wrap-toggle[aria-pressed='true'],
+.file-find-toggle[aria-expanded='true'] {
+  background: var(--surface-input);
+  color: var(--text-primary);
+}
+
+.file-find-bar {
+  position: static;
+  z-index: auto;
+  flex: none;
+  align-self: flex-end;
+  margin: 6px 12px;
+  box-shadow: none;
+}
+
+.file-find-bar:focus-within {
+  border-color: var(--accent-blue);
+}
+
+@media (max-width: 640px) {
+  .file-viewer-head,
+  .file-viewer-head .file-viewer-actions {
+    flex-wrap: wrap;
+    max-width: 100%;
+  }
+
+  .file-viewer-head .file-viewer-copy span,
+  .file-viewer-head .file-viewer-icon,
+  .file-viewer-head .file-viewer-size {
+    display: none;
+  }
+
+  .file-viewer-head .file-viewer-copy {
+    width: 28px;
+    padding: 0;
+  }
+}
+
 .file-viewer-copy {
   height: 28px;
   padding: 0 9px;
@@ -12048,6 +12169,7 @@ html[data-resolved-scheme='light'] .file-viewer-layer {
 }
 
 .file-viewer-code {
+  position: relative;
   min-width: max-content;
   color: var(--text-primary);
   font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
@@ -12055,6 +12177,14 @@ html[data-resolved-scheme='light'] .file-viewer-layer {
   line-height: 1.58;
   tab-size: 2;
   outline: none;
+}
+
+.file-find-highlights {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  user-select: none;
 }
 
 .file-viewer-line {
@@ -12124,6 +12254,21 @@ button.file-viewer-ln[aria-pressed="true"] {
 .file-viewer-text {
   font: inherit;
   white-space: pre;
+}
+
+.file-viewer-code.is-wrapped {
+  min-width: 0;
+}
+
+.file-viewer-code.is-wrapped .file-viewer-line {
+  align-items: flex-start;
+}
+
+.file-viewer-code.is-wrapped .file-viewer-text {
+  flex: 1;
+  min-width: 0;
+  white-space: break-spaces;
+  overflow-wrap: anywhere;
 }
 
 .file-viewer-message {

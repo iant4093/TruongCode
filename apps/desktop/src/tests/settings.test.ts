@@ -52,6 +52,7 @@ describe('settings tabs', () => {
   it('lists OpenCode-order settings pages incl. Worktrees and Server, with our advanced pages last (T9/T14/T37/T107)', () => {
     expect(SETTINGS_TABS.map((tab) => tab.id)).toEqual([
       'preferences',
+      'timeline',
       'appearance',
       'notifications',
       'shortcuts',
@@ -70,6 +71,7 @@ describe('settings tabs', () => {
     ]);
     expect(SETTINGS_TABS.map((tab) => tab.label)).toEqual([
       'Preferences',
+      'Timeline',
       'Appearance',
       'Notifications',
       'Shortcuts',

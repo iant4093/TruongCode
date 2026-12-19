@@ -189,7 +189,7 @@ pub(crate) fn normalize_threshold(threshold: f64) -> f64 {
 /// OpenAI reports cached tokens as a breakdown of its prompt total. Other
 /// adapters such as Anthropic report disjoint input and cache buckets.
 /// Adjust only the compaction estimate, preserving usage for telemetry.
-fn context_usage(adapter: &str, mut usage: TokenUsage) -> TokenUsage {
+pub(super) fn context_usage(adapter: &str, mut usage: TokenUsage) -> TokenUsage {
     if adapter == "openai_compat" {
         usage.input_tokens = usage
             .input_tokens
@@ -426,6 +426,9 @@ async fn summarize(
     session_id: Uuid,
     cancel: &CancellationToken,
 ) -> SummarizerStop {
+    if let Some(message) = model.retirement_notice() {
+        return SummarizerStop::Failed(message);
+    }
     // Summarizers may be text-only (the cheap explore model). Never send raw
     // image or PDF bytes to them: replace every Image/Document part with a
     // short text note and strip images off ToolResult parts (recording a short
@@ -484,7 +487,7 @@ async fn summarize(
         COMPACTION_REQUEST_PROMPT,
         now_millis(),
     ));
-    let request = CompletionRequest {
+    let mut request = CompletionRequest {
         model_id: model.id.clone(),
         system_prompt: COMPACTION_SYSTEM_PROMPT.to_owned(),
         messages,
@@ -494,6 +497,7 @@ async fn summarize(
         reasoning_effort: None,
         prompt_cache_breakpoints: Vec::new(),
     };
+    super::budget::fit_summary(&mut request, model);
 
     let stream_result = tokio::select! {
         biased;

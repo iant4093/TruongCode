@@ -1,6 +1,6 @@
 // Shared by the local signed build and both native CI packaging jobs.
 import { createHash, createPublicKey, verify } from 'node:crypto';
-import { copyFileSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, lstatSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 export const mac = 'darwin-aarch64';
@@ -10,7 +10,10 @@ const desktop = {
   [windows]: 'TruongCode-Windows-Setup.exe',
 };
 const dmg = 'TruongCode-macOS.dmg';
-const cli = ['TruongCode-CLI-macOS-arm64.tar.gz', 'TruongCode-CLI-Windows-x64.zip'];
+const cli = {
+  [mac]: 'TruongCode-CLI-macOS-arm64.tar.gz',
+  [windows]: 'TruongCode-CLI-Windows-x64.zip',
+};
 
 // The run number is the patch version. Compare numerically across rollovers
 // so out-of-order jobs can still ship without moving the updater back.
@@ -39,7 +42,7 @@ export function platformKey(target, os = process.platform, arch = process.arch) 
 }
 
 function required(path) {
-  const info = statSync(path);
+  const info = lstatSync(path);
   if (!info.isFile() || !info.size) throw new Error(`Missing or empty asset: ${path}`);
   return path;
 }
@@ -77,22 +80,53 @@ export function stage(bundle, out, platform, version, signed) {
   if (signed) writeFileSync(`${target}.sig`, signatureFor(file));
 }
 
+function assetUrl(repo, version, name) {
+  return `https://github.com/${repo}/releases/download/v${version}/${name}`;
+}
+
 export function manifest(dir, repo, version, notes) {
-  for (const asset of [dmg, ...cli]) required(join(dir, asset));
-  const platforms = {};
-  for (const [platform, name] of Object.entries(desktop)) {
-    platforms[platform] = {
+  required(join(dir, dmg));
+  function packages(names) {
+    return Object.fromEntries(Object.entries(names).map(([platform, name]) => [platform, {
       signature: signatureFor(required(join(dir, name))),
-      url: `https://github.com/${repo}/releases/download/v${version}/${name}`,
-    };
+      url: assetUrl(repo, version, name),
+    }]));
   }
-  return { version, notes, pub_date: new Date().toISOString(), platforms };
+  return { version, notes, pub_date: new Date().toISOString(), platforms: packages(desktop), cli: packages(cli) };
+}
+
+// Only the two native targets can be published. Check the exact values going
+// into the public feed before discarding the temporary signature sidecars.
+export function verifyRelease(dir, repo, data, key) {
+  if (!/^\d+\.\d+\.\d+$/.test(data.version)) throw new Error('Invalid release version');
+  required(join(dir, dmg));
+  const allowed = new Set([dmg]);
+  for (const [kind, names] of [['platforms', desktop], ['cli', cli]]) {
+    const entries = data[kind];
+    if (!entries || Object.keys(entries).length !== Object.keys(names).length) {
+      throw new Error(`Unexpected ${kind} release targets`);
+    }
+    for (const [platform, name] of Object.entries(names)) {
+      const entry = entries[platform];
+      if (entry?.url !== assetUrl(repo, data.version, name) || typeof entry.signature !== 'string') {
+        throw new Error(`Unexpected ${kind} release package for ${platform}`);
+      }
+      // Desktop bundles are renamed during staging. The CLI archives are
+      // signed under their final public names, which also bind the platform.
+      verifyUpdater(join(dir, name), entry.signature, key, data.version, kind === 'cli' ? name : undefined);
+      allowed.add(name);
+      allowed.add(`${name}.sig`);
+    }
+  }
+  if (readdirSync(dir).some((name) => !allowed.has(name))) {
+    throw new Error('Unexpected release asset');
+  }
 }
 
 // Tauri wraps both Minisign text files in base64. Match the updater's
 // prehashed Ed25519 format, including the separately signed trusted comment.
 // Checking the version also catches a valid signature left by an older build.
-export function verifyUpdater(file, signature, publicKey, version) {
+export function verifyUpdater(file, signature, publicKey, version, expectedName) {
   const invalid = () => new Error(`Invalid updater signature or version for ${file}`);
   function bytes(text) {
     if (!text) throw invalid();
@@ -101,7 +135,9 @@ export function verifyUpdater(file, signature, publicKey, version) {
     return decoded;
   }
   const [, rawKey] = bytes(publicKey.trim()).toString().split(/\r?\n/);
-  const [, rawSig, comment, rawGlobal] = bytes(signature.trim()).toString().split(/\r?\n/);
+  const envelope = bytes(signature.trim()).toString().replace(/\r?\n$/, '').split(/\r?\n/);
+  if (envelope.length !== 4) throw invalid();
+  const [, rawSig, comment, rawGlobal] = envelope;
   const key = bytes(rawKey);
   const signed = bytes(rawSig);
   const global = bytes(rawGlobal);
@@ -113,8 +149,13 @@ export function verifyUpdater(file, signature, publicKey, version) {
     !comment?.startsWith(prefix)
   ) throw invalid();
   const trusted = comment.slice(prefix.length);
-  const versions = trusted.split('\t').filter((field) => field.startsWith('version:'));
+  const fields = trusted.split('\t');
+  const versions = fields.filter((field) => field.startsWith('version:'));
   if (versions.length !== 1 || versions[0] !== `version:${version}`) throw invalid();
+  if (expectedName !== undefined) {
+    const files = fields.filter((field) => field.startsWith('file:'));
+    if (files.length !== 1 || files[0] !== `file:${expectedName}`) throw invalid();
+  }
 
   const verifier = createPublicKey({
     format: 'jwk',

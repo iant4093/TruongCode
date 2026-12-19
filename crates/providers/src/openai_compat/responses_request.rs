@@ -129,9 +129,17 @@ pub(super) fn private_error(
     match status {
         401 | 403 => "Authentication failed. Check the provider profile and API key.",
         429 if private == PrivateHistory::Google => "Google Chat rate limit reached.",
+        429 if private == PrivateHistory::Mistral => "Mistral Chat rate limit reached.",
+        429 if private == PrivateHistory::OpenRouter => "OpenRouter rate limit reached.",
         429 => "Responses rate limit reached.",
         _ if private == PrivateHistory::Google => {
             "Google Chat request failed. Error details omitted to protect private history."
+        }
+        _ if private == PrivateHistory::Mistral => {
+            "Mistral Chat request failed. Error details omitted to protect private history."
+        }
+        _ if private == PrivateHistory::OpenRouter => {
+            "OpenRouter request failed. Error details omitted to protect private history."
         }
         _ => "Responses request failed. Error details omitted to protect private history.",
     }
@@ -143,7 +151,12 @@ mod tests {
 
     #[test]
     fn private_rejections_keep_only_actionable_limit_signals() {
-        for private in [PrivateHistory::Responses, PrivateHistory::Google] {
+        for private in [
+            PrivateHistory::Responses,
+            PrivateHistory::Google,
+            PrivateHistory::Mistral,
+            PrivateHistory::OpenRouter,
+        ] {
             for (status, code, message, expected) in [
                 (
                     400,

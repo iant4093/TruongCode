@@ -139,7 +139,10 @@ pub(super) async fn request_title(
     session_id: Uuid,
     timeout: Duration,
 ) -> Option<String> {
-    let request = CompletionRequest {
+    if model.retired_replacement.is_some() {
+        return None;
+    }
+    let mut request = CompletionRequest {
         model_id: model.id.clone(),
         system_prompt: TITLE_SYSTEM_PROMPT.to_owned(),
         messages: vec![Message::text(
@@ -149,11 +152,12 @@ pub(super) async fn request_title(
             now_millis(),
         )],
         tools: Vec::new(),
-        max_tokens: model.max_output.clamp(1, TITLE_MAX_TOKENS),
+        max_tokens: TITLE_MAX_TOKENS,
         temperature: None,
         reasoning_effort: None,
         prompt_cache_breakpoints: Vec::new(),
     };
+    super::budget::fit_title(&mut request, model);
     match tokio::time::timeout(timeout, collect_title(provider, request)).await {
         Ok(Some(text)) => sanitize_generated_title(&text),
         _ => None,

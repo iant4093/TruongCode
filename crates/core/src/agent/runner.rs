@@ -1321,6 +1321,12 @@ impl AgentRunner {
             return Ok(self.finish_turn(0, TurnStopReason::Cancelled, None));
         }
 
+        if let Some(message) = config.model.retirement_notice() {
+            return Err(self.abort_turn(
+                0,
+                AgentError::Provider(crate::ProviderError::Unsupported { message }),
+            ));
+        }
         let supports_fast = self.supports_fast_mode();
         if fast && attachments.is_empty() && prompt.is_none_or(|s| s.trim().is_empty()) {
             return Err(self.abort_turn(
@@ -1395,6 +1401,7 @@ impl AgentRunner {
         let first_user_prompt = first_user_prompt(&history);
         let mut steps: u32 = 0;
         let mut last_assistant: Option<Message> = None;
+        let mut previous_header = None;
         // After a summarizer failure, automatic compaction is attempted at most
         // once per turn: the turn continues with the uncompacted context.
         let mut compaction_failed = false;
@@ -1512,6 +1519,14 @@ impl AgentRunner {
                     message.role == Role::Assistant && message.parts.iter().any(responses_replay)
                 });
             let visible_media = media.prepare(&mut request, &config.model);
+            let header = super::budget::fit_step(
+                &mut request,
+                &config.model,
+                config.provider.name(),
+                &history,
+                previous_header,
+                assistant_id,
+            );
             // Open the provider stream, racing cancellation so a stalled
             // provider cannot delay a cancelled turn.
             let provider_result = tokio::select! {
@@ -1703,6 +1718,12 @@ impl AgentRunner {
                     });
                     last_assistant = Some(assistant.clone());
                     history.push(assistant);
+                    if usage.input_tokens != 0
+                        || usage.cache_read_tokens != 0
+                        || usage.cache_write_tokens != 0
+                    {
+                        previous_header = Some(header);
+                    }
 
                     // A complete JSON argument is still unsafe when the
                     // provider cut the response short. Pair all calls before

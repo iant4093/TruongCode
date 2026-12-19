@@ -1,0 +1,501 @@
+//! Media comes from the displayed transcript or the in-memory staged files.
+//! Never look up a filename, load omitted history, or reopen an attachment.
+use std::{collections::BTreeMap, fmt, sync::Arc};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use opencode_core::{
+    agent::UserAttachment,
+    image::{MAX_ENCODED_TOOL_IMAGE_LEN, MAX_TOOL_RESULT_IMAGES},
+};
+use uuid::Uuid;
+
+use super::{
+    state::{AppState, Effect, NoticeKind, Overlay, ToolStatus, TranscriptEntry},
+    thumbnail::{Thumbnail, MAX_ENCODED},
+};
+
+const HISTORY_ITEMS: usize = 128;
+const HISTORY_ENCODED: usize = 24 * 1024 * 1024;
+
+/// The indexes below refer to the current session only, never a filesystem
+/// path or a provider-supplied URI.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Source {
+    Staged(usize),
+    User(usize),
+    Tool(usize, usize),
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) struct Item {
+    pub(super) source: Source,
+    pub(super) name: String,
+    pub(super) mime: &'static str,
+    pub(super) bytes: Option<usize>,
+}
+
+impl Item {
+    fn new(source: Source, name: Option<&str>, mime: &str, data: &str, pdf: bool) -> Self {
+        let mime = match (pdf, mime) {
+            (true, "application/pdf") => "application/pdf",
+            (false, "image/png") => "image/png",
+            (false, "image/jpeg") => "image/jpeg",
+            (false, "image/gif") => "image/gif",
+            (false, "image/webp") => "image/webp",
+            _ => "unknown",
+        };
+        let fallback = if pdf { "document.pdf" } else { "image" };
+        let name = safe_name(name).unwrap_or_else(|| fallback.to_owned());
+        // Payloads are padded base64 when admitted. Do not decode PDFs or
+        // iterate over all payloads to open a list of names and sizes.
+        let bytes = (!data.is_empty() && data.len().is_multiple_of(4)).then(|| {
+            data.len() / 4 * 3
+                - usize::from(data.ends_with('='))
+                - usize::from(data.ends_with("=="))
+        });
+        Self {
+            source,
+            name,
+            mime,
+            bytes,
+        }
+    }
+
+    fn staged(index: usize, file: &UserAttachment) -> Self {
+        let source = Source::Staged(index);
+        match file {
+            UserAttachment::Image(image) => Self::new(
+                source,
+                image.name.as_deref(),
+                &image.media_type,
+                &image.data,
+                false,
+            ),
+            UserAttachment::Document(pdf) => Self::new(
+                source,
+                pdf.name.as_deref(),
+                &pdf.media_type,
+                &pdf.data,
+                true,
+            ),
+        }
+    }
+}
+
+pub(super) fn safe_name(name: Option<&str>) -> Option<String> {
+    let name: String = name?
+        .rsplit(['/', '\\'])
+        .next()?
+        .chars()
+        .filter(|ch| {
+            !ch.is_control() && !matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .take(120)
+        .collect();
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+struct Sent {
+    item: Item,
+    data: Option<Arc<str>>,
+}
+
+/// Only user-image payloads need a separate cache. Tool cards already own
+/// their snapshots. Keep metadata when an older preview exceeds the budget.
+#[derive(Default)]
+pub(super) struct MediaHistory {
+    items: BTreeMap<usize, Sent>,
+    retained: usize,
+}
+
+impl fmt::Debug for MediaHistory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MediaHistory")
+            .field("count", &self.items.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl MediaHistory {
+    pub(super) fn record(
+        &mut self,
+        entry: usize,
+        name: Option<&str>,
+        mime: &str,
+        data: &str,
+        pdf: bool,
+    ) {
+        let item = Item::new(Source::User(entry), name, mime, data, pdf);
+        let eligible =
+            item.mime.starts_with("image/") && !data.is_empty() && data.len() <= MAX_ENCODED;
+        if let Some(old) = self.items.remove(&entry).and_then(|row| row.data) {
+            self.retained -= old.len();
+        }
+        if self.items.len() >= HISTORY_ITEMS {
+            if let Some(old) = self.items.pop_first().and_then(|(_, row)| row.data) {
+                self.retained -= old.len();
+            }
+        }
+        let data = eligible.then(|| {
+            for row in self.items.values_mut() {
+                if self.retained + data.len() <= HISTORY_ENCODED {
+                    break;
+                }
+                if let Some(old) = row.data.take() {
+                    self.retained -= old.len();
+                }
+            }
+            self.retained += data.len();
+            Arc::from(data)
+        });
+        self.items.insert(entry, Sent { item, data });
+    }
+
+    pub(super) fn record_file(&mut self, entry: usize, file: &UserAttachment) {
+        match file {
+            UserAttachment::Image(image) => self.record(
+                entry,
+                image.name.as_deref(),
+                &image.media_type,
+                &image.data,
+                false,
+            ),
+            UserAttachment::Document(pdf) => {
+                self.record(entry, pdf.name.as_deref(), &pdf.media_type, &pdf.data, true)
+            }
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) enum Preview {
+    Pending,
+    Metadata,
+    Ready(Arc<Thumbnail>),
+}
+
+#[derive(Clone, PartialEq)]
+struct Removal {
+    approval: Uuid,
+    original: Arc<UserAttachment>,
+}
+
+/// Modal metadata is safe to clone. Never expose the current pixels or
+/// staged file snapshot via the normal diagnostics for TUI state.
+#[derive(Clone, PartialEq)]
+pub struct MediaViewer {
+    pub(super) session: Uuid,
+    pub(super) selection: Uuid,
+    pub(super) rows: Vec<Item>,
+    pub(super) selected: usize,
+    pub(super) preview: Preview,
+    removing: Option<Removal>,
+    pub(super) confirmation_visible: bool,
+}
+
+impl fmt::Debug for MediaViewer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MediaViewer")
+            .field("count", &self.rows.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl MediaViewer {
+    pub(super) fn item(&self) -> Option<&Item> {
+        self.rows.get(self.selected)
+    }
+
+    pub(super) fn removing(&self) -> bool {
+        self.removing.is_some()
+    }
+
+    pub(super) fn select(&mut self, index: usize) {
+        self.cancel_remove();
+        if self.selected == index || index >= self.rows.len() {
+            return;
+        }
+        self.selected = index;
+        self.selection = Uuid::new_v4();
+        self.preview = Preview::Pending;
+    }
+
+    pub(super) fn cancel_remove(&mut self) {
+        self.removing = None;
+        self.confirmation_visible = false;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MediaAction {
+    Open { slash: bool },
+    Preview,
+    Remove(Uuid),
+}
+
+impl AppState {
+    pub(super) fn request_media(&mut self, slash: bool) -> Vec<Effect> {
+        self.suppress_repeat = true;
+        let Some(session) = self.session_id else {
+            return Vec::new();
+        };
+        if !self.tab_idle() || self.overlay.is_modal() {
+            self.push_notice(
+                NoticeKind::Warning,
+                "Wait for the current turn to finish before viewing attachments.",
+            );
+            return Vec::new();
+        }
+        vec![Effect::Media {
+            session,
+            action: MediaAction::Open { slash },
+        }]
+    }
+
+    fn media_items(&self) -> Vec<Item> {
+        let mut rows = Vec::new();
+        if self.worker_parent.is_none() {
+            rows.extend(
+                self.pending_files
+                    .iter()
+                    .enumerate()
+                    .map(|(index, file)| Item::staged(index, file)),
+            );
+        }
+        let first_saved = rows.len();
+        for (entry, message) in self.transcript.iter().enumerate().rev() {
+            if rows.len() - first_saved >= HISTORY_ITEMS {
+                break;
+            }
+            match message {
+                TranscriptEntry::User { .. } => {
+                    if let Some(sent) = self.media_history.items.get(&entry) {
+                        rows.push(sent.item.clone());
+                    }
+                }
+                TranscriptEntry::Tool(card)
+                    if !self.view.hide_tool_details
+                        && card.expanded
+                        && card.status != ToolStatus::Running =>
+                {
+                    for (index, image) in card
+                        .images
+                        .iter()
+                        .take(MAX_TOOL_RESULT_IMAGES)
+                        .enumerate()
+                        .rev()
+                    {
+                        if rows.len() - first_saved >= HISTORY_ITEMS {
+                            break;
+                        }
+                        rows.push(Item::new(
+                            Source::Tool(entry, index),
+                            image.name.as_deref(),
+                            &image.media_type,
+                            &image.data,
+                            false,
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        rows[first_saved..].reverse();
+        rows
+    }
+
+    pub(super) fn open_media(&mut self, session: Uuid, slash: bool) {
+        if self.overlay.is_modal() {
+            return;
+        }
+        if slash {
+            if self.composer.has_recall_draft()
+                || self.composer.cursor() != self.composer.chars().len()
+                || !self.composer.text().starts_with('/')
+            {
+                self.push_notice(
+                    NoticeKind::Warning,
+                    "Use Ctrl+X I to keep editing this prompt.",
+                );
+                return;
+            }
+            self.composer.clear();
+            self.close_overlay();
+        }
+        let rows = self.media_items();
+        if rows.is_empty() {
+            self.push_notice(
+                NoticeKind::Info,
+                "No visible attachments. Stage an image or PDF with /attach.",
+            );
+            return;
+        }
+        let selected = if matches!(rows[0].source, Source::Staged(_)) {
+            0
+        } else {
+            rows.len() - 1
+        };
+        self.overlay = Overlay::Media(MediaViewer {
+            session,
+            selection: Uuid::new_v4(),
+            rows,
+            selected,
+            preview: Preview::Pending,
+            removing: None,
+            confirmation_visible: false,
+        });
+    }
+
+    pub(super) fn preview_source(&self, item: &Item) -> Option<Arc<str>> {
+        if !item.mime.starts_with("image/") {
+            return None;
+        }
+        match item.source {
+            Source::Staged(index) => {
+                let file = self.pending_files.iter().nth(index)?;
+                let UserAttachment::Image(image) = file else {
+                    return None;
+                };
+                (image.data.len() <= MAX_ENCODED && *item == Item::staged(index, file))
+                    .then(|| Arc::from(image.data.as_str()))
+            }
+            Source::User(entry) => {
+                let sent = self.media_history.items.get(&entry)?;
+                if sent.item != *item {
+                    return None;
+                }
+                sent.data.clone()
+            }
+            Source::Tool(entry, index) => {
+                let TranscriptEntry::Tool(card) = self.transcript.get(entry)? else {
+                    return None;
+                };
+                let image = card.images.get(index)?;
+                (card.expanded
+                    && !self.view.hide_tool_details
+                    && image.media_type == item.mime
+                    && image.data.len() <= MAX_ENCODED_TOOL_IMAGE_LEN)
+                    .then(|| Arc::from(image.data.as_str()))
+            }
+        }
+    }
+
+    pub(super) fn close_media(&mut self) {
+        self.close_overlay();
+        self.suppress_repeat = true;
+        self.refresh_completion_overlay();
+    }
+
+    pub(super) fn remove_media(&mut self, approval: Uuid) {
+        let Overlay::Media(menu) = &mut self.overlay else {
+            return;
+        };
+        if !menu.confirmation_visible
+            || !menu
+                .removing
+                .as_ref()
+                .is_some_and(|removal| removal.approval == approval)
+        {
+            return;
+        }
+        let Some(approval) = menu.removing.take() else {
+            return;
+        };
+        menu.confirmation_visible = false;
+        let Some(Source::Staged(index)) = menu.item().map(|row| row.source) else {
+            return;
+        };
+        if menu.selected != index
+            || self.worker_parent.is_some()
+            || self.pending_files.iter().nth(index) != Some(approval.original.as_ref())
+        {
+            self.close_media();
+            self.push_notice(
+                NoticeKind::Warning,
+                "The staged files changed. Reopen the browser to review them.",
+            );
+            return;
+        }
+        if self.pending_files.remove(index) {
+            menu.rows.remove(index);
+            if menu.rows.is_empty() {
+                self.close_media();
+                return;
+            }
+            for (position, row) in menu.rows.iter_mut().enumerate() {
+                if matches!(row.source, Source::Staged(_)) {
+                    row.source = Source::Staged(position);
+                }
+            }
+            menu.selected = index.min(menu.rows.len() - 1);
+            menu.selection = Uuid::new_v4();
+            menu.preview = Preview::Pending;
+        }
+    }
+
+    pub(super) fn handle_media_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let Overlay::Media(menu) = &mut self.overlay else {
+            return Vec::new();
+        };
+        let session = menu.session;
+        let plain = key.modifiers.is_empty();
+        let ctrl = key.modifiers == KeyModifiers::CONTROL;
+        let press = key.kind == KeyEventKind::Press;
+        if ctrl && matches!(key.code, KeyCode::Char('c' | 'C')) {
+            self.close_media();
+        } else if (plain && key.code == KeyCode::Delete)
+            || (ctrl && matches!(key.code, KeyCode::Char('d' | 'D')))
+        {
+            if !press || self.worker_parent.is_some() {
+                return Vec::new();
+            }
+            if let Some(removal) = &menu.removing {
+                if menu.confirmation_visible {
+                    self.suppress_repeat = true;
+                    return vec![Effect::Media {
+                        session,
+                        action: MediaAction::Remove(removal.approval),
+                    }];
+                }
+            } else if let Some(Source::Staged(index)) = menu.item().map(|row| row.source) {
+                if let Some(file) = self.pending_files.iter().nth(index) {
+                    if menu.item() == Some(&Item::staged(index, file)) {
+                        menu.removing = Some(Removal {
+                            approval: Uuid::new_v4(),
+                            original: Arc::new(file.clone()),
+                        });
+                    }
+                }
+            }
+        } else if menu.removing() {
+            menu.cancel_remove();
+            self.suppress_repeat = true;
+        } else if plain {
+            let last = menu.rows.len().saturating_sub(1);
+            let target = match key.code {
+                KeyCode::Esc | KeyCode::Enter if press => {
+                    self.close_media();
+                    return Vec::new();
+                }
+                KeyCode::Home => 0,
+                KeyCode::End => last,
+                KeyCode::Left | KeyCode::Up => menu.selected.checked_sub(1).unwrap_or(last),
+                KeyCode::Right | KeyCode::Down => {
+                    if menu.selected == last {
+                        0
+                    } else {
+                        menu.selected + 1
+                    }
+                }
+                _ => return Vec::new(),
+            };
+            menu.select(target);
+            return vec![Effect::Media {
+                session,
+                action: MediaAction::Preview,
+            }];
+        }
+        Vec::new()
+    }
+}

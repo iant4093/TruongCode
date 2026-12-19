@@ -1,0 +1,682 @@
+//! Resolve exact provider endpoints and bind provider-owned Chat metadata
+//! to the credential, route, session, preceding message and canonical reply.
+//! No private metadata can supply tool names or arguments.
+
+use super::{content, CompletionRequest, Message, MessagePart, Role, StreamChunk};
+use opencode_core::ProviderReplay;
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use uuid::Uuid;
+
+pub(super) const MAX_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const MAX_PARTS: usize = 8192;
+
+/// https://opencode.ai/docs/console/models/ lists Muse Ember Free on
+/// Responses. Explicit endpoint overrides, including Chat, remain literal.
+pub(super) fn opencode_responses(provider: &str, base: &str, model: &str) -> bool {
+    provider == "opencode"
+        && base.trim_end_matches('/') == "https://opencode.ai/inference/openai/v1"
+        && model == "muse-ember-1.1-free"
+}
+
+/// A shared or empty token cannot authenticate stored private history. For
+/// that route, limit replay to the current process. This key never changes
+/// the actual HTTP authorization header or grants access to the API.
+pub(super) fn responses_scope(
+    provider: &str,
+    endpoint: &str,
+    model: &str,
+    credential: &str,
+) -> super::Scope {
+    if endpoint
+        .strip_suffix("/responses")
+        .is_some_and(|base| opencode_responses(provider, base, model))
+        && matches!(credential.trim(), "" | "public")
+    {
+        static NONCE: std::sync::OnceLock<Uuid> = std::sync::OnceLock::new();
+        let nonce = NONCE.get_or_init(Uuid::new_v4);
+        return super::Scope::new(provider, endpoint, model, &format!("{nonce}\0{credential}"));
+    }
+    super::Scope::new(provider, endpoint, model, credential)
+}
+
+pub(super) struct Binding {
+    key: Option<[u8; 32]>,
+    session: Option<Uuid>,
+    previous: Option<[u8; 32]>,
+}
+
+impl Binding {
+    pub(super) fn new(
+        domain: &'static str,
+        provider: &str,
+        endpoint: &str,
+        model: &str,
+        credential: &str,
+    ) -> Self {
+        let key = (!credential.trim().is_empty())
+            .then(|| crate::replay_key(domain, provider, endpoint, model, credential));
+        Self {
+            key,
+            session: None,
+            previous: None,
+        }
+    }
+
+    pub(super) fn bind(&mut self, request: &CompletionRequest) {
+        let Some(previous) = request.messages.last() else {
+            return;
+        };
+        let session = previous.session_id;
+        if !session.is_nil() && request.messages.iter().all(|msg| msg.session_id == session) {
+            self.session = Some(session);
+            self.previous = self.anchor(previous);
+        }
+    }
+
+    fn anchor(&self, previous: &Message) -> Option<[u8; 32]> {
+        if previous.session_id != self.session? {
+            return None;
+        }
+        let mut mac = blake3::Hasher::new_keyed(&self.key?);
+        serde_json::to_writer(&mut mac, previous).ok()?;
+        Some(mac.finalize().into())
+    }
+
+    pub(super) fn restore<'a>(
+        &self,
+        provider: &str,
+        previous: &Message,
+        message: &'a Message,
+    ) -> Option<(&'a [MessagePart], &'a [Value])> {
+        if message.role != Role::Assistant || message.session_id != self.session? {
+            return None;
+        }
+        let parts = match message.parts.split_last()? {
+            (MessagePart::StepMeta { .. }, earlier) => earlier,
+            _ => &message.parts,
+        };
+        let (MessagePart::ProviderReplay(record), visible) = parts.split_last()? else {
+            return None;
+        };
+        if record.provider != provider || visible.len() > MAX_PARTS {
+            return None;
+        }
+        let raw = record.data["blocks"].as_array()?;
+        if raw.len() > MAX_PARTS {
+            return None;
+        }
+
+        if record.data.as_object()?.len() != 2 {
+            return None;
+        }
+        let expected = blake3::Hash::from_hex(record.data["tag"].as_str()?).ok()?;
+        if expected != tag(self.anchor(previous)?, raw, visible)? {
+            return None;
+        }
+        Some((visible, raw))
+    }
+}
+
+fn tag(anchor: [u8; 32], blocks: &[Value], parts: &[MessagePart]) -> Option<blake3::Hash> {
+    let mut mac = blake3::Hasher::new_keyed(&anchor);
+    serde_json::to_writer(&mut mac, blocks).ok()?;
+    for part in parts {
+        match part {
+            MessagePart::ToolCall {
+                call_id,
+                name,
+                arguments,
+            } => {
+                let mut args = arguments.clone();
+                args.sort_all_objects();
+                serde_json::to_writer(&mut mac, &(call_id, name, args)).ok()?;
+            }
+            MessagePart::Text { .. }
+            | MessagePart::Reasoning {
+                signature: None, ..
+            } => {
+                serde_json::to_writer(&mut mac, part).ok()?;
+            }
+            _ if content::is_origin(part) => {
+                serde_json::to_writer(&mut mac, part).ok()?;
+            }
+            _ => return None,
+        }
+    }
+    Some(mac.finalize())
+}
+
+/// Mirror only the assistant parts needed to authenticate a completed
+/// message. Capture can fail independently of ordinary text and tool output.
+
+pub(super) struct Transcript {
+    anchor: [u8; 32],
+    visible: Vec<MessagePart>,
+    calls: HashMap<String, (usize, String)>,
+    pub(super) bytes: usize,
+}
+
+impl Transcript {
+    pub(super) fn new(binding: Binding) -> Option<Self> {
+        Some(Self {
+            anchor: binding.previous?,
+            visible: Vec::new(),
+            calls: HashMap::new(),
+            bytes: MAX_BYTES,
+        })
+    }
+
+    pub(super) fn observe(&mut self, chunk: &StreamChunk) -> Option<()> {
+        match chunk {
+            StreamChunk::ProviderReplay(origin) => {
+                self.visible
+                    .push(MessagePart::ProviderReplay(origin.clone()));
+            }
+            StreamChunk::TextDelta(value) | StreamChunk::ReasoningDelta(value) => {
+                self.bytes = self.bytes.checked_sub(value.len())?;
+                let thinking = matches!(chunk, StreamChunk::ReasoningDelta(_));
+                match (thinking, self.visible.last_mut()) {
+                    (true, Some(MessagePart::Reasoning { text, .. }))
+                    | (false, Some(MessagePart::Text { text })) => text.push_str(value),
+                    (true, _) => self.visible.push(MessagePart::reasoning(value, None)),
+                    (false, _) => self.visible.push(MessagePart::text(value)),
+                }
+            }
+            StreamChunk::ToolCallStart { call_id, name } => {
+                self.bytes = self
+                    .bytes
+                    .checked_sub(call_id.len())?
+                    .checked_sub(name.len())?;
+                if self
+                    .calls
+                    .insert(call_id.clone(), (self.visible.len(), String::new()))
+                    .is_some()
+                {
+                    return None;
+                }
+                self.visible
+                    .push(MessagePart::tool_call(call_id, name, Value::Null));
+            }
+            StreamChunk::ToolCallArgsDelta { call_id, delta } => {
+                self.bytes = self.bytes.checked_sub(delta.len())?;
+                self.calls.get_mut(call_id)?.1.push_str(delta);
+            }
+            _ => {}
+        }
+        (self.visible.len() <= MAX_PARTS).then_some(())
+    }
+
+    pub(super) fn finish(mut self, provider: &str, blocks: impl Serialize) -> Option<StreamChunk> {
+        for (position, raw) in self.calls.into_values() {
+            let MessagePart::ToolCall { arguments, .. } = self.visible.get_mut(position)? else {
+                return None;
+            };
+            if !raw.trim().is_empty() {
+                *arguments = serde_json::from_str(&raw).ok()?;
+                if !arguments.is_object() {
+                    return None;
+                }
+            }
+        }
+
+        let mut blocks = serde_json::to_value(blocks).ok()?;
+        blocks.sort_all_objects();
+        let tag = tag(self.anchor, blocks.as_array()?, &self.visible)?
+            .to_hex()
+            .to_string();
+        Some(StreamChunk::ProviderReplay(ProviderReplay {
+            provider: provider.into(),
+            data: json!({"blocks":blocks,"tag":tag}),
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::openai_compat::{
+        OpenAiCompatConfig, OpenAiCompatProvider, PrivateHistory, Protocol, ProviderError,
+        ReasoningEffort, ResponseState, Scope,
+    };
+
+    const OPENCODE: &str = "https://opencode.ai/inference/openai/v1";
+    const MUSE: &str = "muse-ember-1.1-free";
+    const ROUTER: &str = "https://openrouter.ai/api/v1";
+    const MODEL: &str = "anthropic/claude-fable-5.2";
+    const KEY: &str = "test-credential";
+
+    fn client(provider: &str, url: &str, key: &str) -> OpenAiCompatProvider {
+        OpenAiCompatProvider::new(OpenAiCompatConfig {
+            base_url: url.into(),
+            api_key: key.into(),
+        })
+        .with_provider_id(provider)
+    }
+
+    fn message(id: u128, role: Role, parts: Vec<MessagePart>) -> Message {
+        Message {
+            id: Uuid::from_u128(id),
+            session_id: Uuid::from_u128(90),
+            role,
+            parts,
+            created_at: 10,
+        }
+    }
+
+    fn request(model: &str) -> CompletionRequest {
+        CompletionRequest {
+            model_id: model.into(),
+            system_prompt: "Test".into(),
+            messages: vec![message(1, Role::User, vec![MessagePart::text("Inspect")])],
+            tools: Vec::new(),
+            max_tokens: 512,
+            temperature: None,
+            reasoning_effort: Some(ReasoningEffort::Max),
+            prompt_cache_breakpoints: Vec::new(),
+        }
+    }
+
+    fn stream(client: &OpenAiCompatProvider, req: &CompletionRequest) -> ResponseState {
+        let (_, protocol, _) = client.prepare(req, false).unwrap();
+        let mut state = ResponseState::new(Box::pin(futures::stream::empty()), KEY.into());
+        state.set_protocol(protocol);
+        state
+    }
+
+    #[test]
+    fn opencode_muse_uses_responses_only_on_the_exact_bundled_route() {
+        for base in [OPENCODE.to_owned(), format!("{OPENCODE}/")] {
+            let provider = client("opencode", &base, KEY);
+            let mut req = request(MUSE);
+            req.reasoning_effort = Some(ReasoningEffort::Minimal);
+            let (endpoint, protocol, body) = provider.prepare(&req, false).unwrap();
+            assert_eq!(endpoint, format!("{OPENCODE}/responses"));
+            assert!(matches!(
+                protocol,
+                Protocol::Responses {
+                    report_tier: false,
+                    ..
+                }
+            ));
+            assert_eq!(body["store"], false);
+            assert_eq!(body["stream"], true);
+            assert_eq!(body["input"][0]["content"], "Inspect");
+            assert_eq!(
+                body["reasoning"],
+                json!({"effort":"minimal","summary":"auto"})
+            );
+            assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+            assert!(body.get("messages").is_none() && body.get("reasoning_effort").is_none());
+            assert!(provider.prepare(&req, true).is_err());
+        }
+        for (id, base, model) in [
+            ("opencode", OPENCODE, "big-pickle"),
+            ("opencode", OPENCODE, "muse-ember-1.1"),
+            ("opencode", OPENCODE, "muse-ember-1.1-free-custom"),
+            ("opencode", OPENCODE, "subq-savant-1.4-free"),
+            ("custom", OPENCODE, MUSE),
+            (
+                "opencode",
+                "https://opencode.ai/inference/openai/v1/chat/completions/",
+                MUSE,
+            ),
+            (
+                "opencode",
+                "https://opencode.ai.invalid/inference/openai/v1",
+                MUSE,
+            ),
+            ("opencode", "http://opencode.ai/inference/openai/v1", MUSE),
+            (
+                "opencode",
+                "https://opencode.ai/inference/openai/v1/custom",
+                MUSE,
+            ),
+        ] {
+            let (endpoint, protocol, body) = client(id, base, KEY)
+                .prepare(&request(model), false)
+                .unwrap();
+            assert!(endpoint.ends_with("/chat/completions"));
+            assert!(!endpoint.ends_with("/chat/completions/chat/completions"));
+            assert!(matches!(protocol, Protocol::Chat));
+            assert_eq!(body["reasoning_effort"], "max");
+            assert!(body.get("input").is_none());
+        }
+    }
+
+    #[test]
+    fn opencode_responses_replay_bound_to_credential_and_public_tokens_are_process_local() {
+        for key in [KEY, "", "public"] {
+            let mut req = request(MUSE);
+            let native = client("opencode", OPENCODE, key);
+            let mut state = stream(&native, &req);
+            state.handle_event("", &json!({"type":"response.completed","response":{
+                "status":"completed","output":[
+                    {"type":"reasoning","id":"rs_1","encrypted_content":"PRIVATE-proof","summary":[]},
+                    {"type":"message","role":"assistant","id":"msg_1","content":[{"type":"output_text","text":"Visible."}]}
+                ]
+            }}).to_string());
+            let mut parts = Vec::new();
+            for item in state.queue {
+                match item.unwrap() {
+                    StreamChunk::ProviderReplay(meta) => {
+                        parts.push(MessagePart::ProviderReplay(meta))
+                    }
+                    StreamChunk::TextDelta(text) => parts.push(MessagePart::text(text)),
+                    StreamChunk::Done { .. } => {}
+                    _ => panic!("unexpected response chunk"),
+                }
+            }
+            req.messages.push(message(2, Role::Assistant, parts));
+            let (endpoint, protocol, body) = native.prepare(&req, false).unwrap();
+            assert_eq!(body["input"][1]["encrypted_content"], "PRIVATE-proof");
+            assert!(matches!(
+                protocol.private_history(&body),
+                Some(PrivateHistory::Responses)
+            ));
+            let public_key = Scope::new("opencode", &endpoint, MUSE, key);
+            assert_eq!(public_key.restore(&req.messages[1]).is_some(), key == KEY);
+            for next in [
+                client("opencode", OPENCODE, "other"),
+                client("proxy", &endpoint, key),
+                client("opencode", "https://other.invalid/v1/responses", key),
+                client("opencode", &format!("{OPENCODE}/chat/completions"), key),
+            ] {
+                let (_, _, body) = next.prepare(&req, false).unwrap();
+                assert!(!body.to_string().contains("PRIVATE"));
+                assert!(body.to_string().contains("Visible."));
+            }
+        }
+    }
+
+    #[test]
+    fn openrouter_uses_nested_effort_only_for_direct_chat() {
+        for endpoint in [ROUTER.to_owned(), format!("{ROUTER}/chat/completions/")] {
+            let provider = client("openrouter", &endpoint, KEY);
+            for effort in [
+                None,
+                Some(ReasoningEffort::Minimal),
+                Some(ReasoningEffort::Max),
+            ] {
+                let mut req = request(MODEL);
+                req.reasoning_effort = effort;
+                let (url, protocol, body) = provider.prepare(&req, false).unwrap();
+                assert_eq!(url, format!("{ROUTER}/chat/completions"));
+                assert!(matches!(protocol, Protocol::OpenRouter(_)));
+                assert_eq!(body["stream_options"]["include_usage"], true);
+                assert_eq!(body["stream"], true);
+                assert!(body.get("reasoning_effort").is_none());
+                assert_eq!(
+                    body.get("reasoning").cloned(),
+                    effort.map(|value| json!({"effort":value}))
+                );
+            }
+        }
+        for (id, url) in [
+            ("custom", ROUTER),
+            ("openrouter", "http://openrouter.ai/api/v1"),
+            ("openrouter", "https://openrouter.ai.invalid/api/v1"),
+            ("openrouter", "https://openrouter.ai/api/v1/mine"),
+            ("openrouter", "https://openrouter.ai:444/api/v1"),
+        ] {
+            let (_, protocol, body) = client(id, url, KEY)
+                .prepare(&request(MODEL), false)
+                .unwrap();
+            assert!(matches!(protocol, Protocol::Chat));
+            assert_eq!(body["reasoning_effort"], "max");
+            assert!(body.get("reasoning").is_none());
+        }
+        let (_, protocol, body) = client("openrouter", &format!("{ROUTER}/responses/"), KEY)
+            .prepare(&request(MODEL), false)
+            .unwrap();
+        assert!(matches!(protocol, Protocol::Responses { .. }));
+        assert_eq!(body["reasoning"]["summary"], "auto");
+        assert!(body.get("messages").is_none());
+    }
+
+    fn router_history(deltas: Vec<Value>) -> CompletionRequest {
+        let mut req = request(MODEL);
+        let mut state = stream(&client("openrouter", ROUTER, KEY), &req);
+        for delta in deltas {
+            state.handle_json(&json!({"choices":[{"delta":delta}]}));
+        }
+        state.handle_json(&json!({"choices":[{
+            "delta":{"content":"Answer.","tool_calls":[
+                {"index":0,"id":"call_A","function":{"name":"read","arguments":"{}"}}
+            ]},
+            "finish_reason":"tool_calls"
+        }]}));
+        state.finalize_on_eof();
+        assert!(!format!("{:?}", state.queue).contains("PRIVATE"));
+        let mut parts = Vec::new();
+        for item in state.queue {
+            match item.unwrap() {
+                StreamChunk::ProviderReplay(record) => {
+                    parts.push(MessagePart::ProviderReplay(record))
+                }
+                StreamChunk::ReasoningDelta(text) => match parts.last_mut() {
+                    Some(MessagePart::Reasoning { text: prior, .. }) => prior.push_str(&text),
+                    _ => parts.push(MessagePart::reasoning(text, None)),
+                },
+                StreamChunk::TextDelta(text) => parts.push(MessagePart::text(text)),
+                StreamChunk::ToolCallStart { call_id, name } => {
+                    parts.push(MessagePart::tool_call(call_id, name, json!({})))
+                }
+                StreamChunk::ToolCallArgsDelta { delta, .. } => assert_eq!(delta, "{}"),
+                StreamChunk::Done { stop_reason } => assert_eq!(stop_reason, "tool_calls"),
+                _ => panic!("unexpected output"),
+            }
+        }
+        let assistant = message(2, Role::Assistant, parts);
+        let public = serde_json::to_string(&assistant.public_parts().collect::<Vec<_>>()).unwrap();
+        assert!(!public.contains("PRIVATE") && !public.contains("duplicate"));
+        let saved = serde_json::to_string(&assistant).unwrap();
+        assert!(!saved.contains(KEY));
+        req.messages.push(serde_json::from_str(&saved).unwrap());
+        req
+    }
+
+    fn structured() -> CompletionRequest {
+        router_history(vec![
+            json!({"reasoning_details":[
+                {"type":"reasoning.text","text":"Caf","index":0,"signature":null,"id":"PRIVATE-id","format":"PRIVATE-format"}
+            ], "reasoning":"duplicate"}),
+            json!({"reasoning_details":[{"type":"reasoning.text","text":"é","index":0}]}),
+            json!({"reasoning_details":[
+                {"type":"reasoning.text","signature":"PRIVATE-signature","index":0},
+                {"type":"reasoning.summary","summary":" summary","index":1,"id":null},
+                {"type":"reasoning.encrypted","data":"PRIVATE-encrypted","index":2}
+            ]}),
+        ])
+    }
+
+    #[test]
+    fn openrouter_signed_stream_merges_fragments_and_hides_opaque_details() {
+        let req = structured();
+        let (_, protocol, body) = client("openrouter", ROUTER, KEY)
+            .prepare(&req, false)
+            .unwrap();
+        assert!(matches!(
+            protocol.private_history(&body),
+            Some(PrivateHistory::OpenRouter)
+        ));
+        let assistant = &body["messages"][2];
+        assert_eq!(assistant["content"], "Answer.");
+        assert_eq!(assistant["tool_calls"][0]["id"], "call_A");
+        assert!(assistant.get("reasoning_content").is_none());
+        assert_eq!(assistant["reasoning"], "Café summary");
+        assert_eq!(
+            assistant["reasoning_details"],
+            json!([
+                {"type":"reasoning.text","text":"Café","index":0,"signature":"PRIVATE-signature","id":"PRIVATE-id","format":"PRIVATE-format"},
+                {"type":"reasoning.summary","summary":" summary","index":1,"id":null},
+                {"type":"reasoning.encrypted","data":"PRIVATE-encrypted","index":2}
+            ])
+        );
+        let Some(MessagePart::ProviderReplay(record)) = req.messages[1].parts.last() else {
+            panic!()
+        };
+        assert!(!record.data.to_string().contains("Café"));
+        assert!(!record.data.to_string().contains("Answer."));
+    }
+
+    #[test]
+    fn openrouter_drops_tampered_private_history_and_untrusted_routes_but_preserves_the_reply() {
+        let req = structured();
+        let check = |provider: OpenAiCompatProvider, request: &CompletionRequest| {
+            let (_, protocol, body) = provider.prepare(request, false).unwrap();
+            assert!(protocol.private_history(&body).is_none());
+            let raw = body.to_string();
+            assert!(raw.contains("Answer.") && raw.contains("call_A"));
+            assert!(!raw.contains("PRIVATE") && !raw.contains("Café"));
+            assert!(!raw.contains("reasoning_details") && !raw.contains("reasoning_content"));
+        };
+        for provider in [
+            client("openrouter", ROUTER, "different"),
+            client("openrouter", ROUTER, ""),
+            client("openrouter", "https://proxy.invalid/v1", KEY),
+            client("wrong", ROUTER, KEY),
+            client("openrouter", &format!("{ROUTER}/responses"), KEY),
+            client("opencode", OPENCODE, KEY),
+        ] {
+            check(provider, &req);
+        }
+        for case in 0..10 {
+            let mut req = req.clone();
+            match case {
+                0 => req.model_id = "openai/gpt-6.3-astra".into(),
+                1 => req.model_id = "openrouter/free".into(),
+                2 => req.messages[0].parts[0] = MessagePart::text("Altered"),
+                3 => req.messages[1].session_id = Uuid::from_u128(75),
+                4 => req.messages[1].parts[1] = MessagePart::reasoning("Café changed", None),
+                5 => req.messages[1].parts[3] = MessagePart::tool_call("call_A", "edit", json!({})),
+                6 => {
+                    req.messages[1].parts.pop();
+                }
+                7..=9 => {
+                    let Some(MessagePart::ProviderReplay(record)) =
+                        req.messages[1].parts.last_mut()
+                    else {
+                        panic!()
+                    };
+                    match case {
+                        7 => record.data["blocks"][2]["data"] = "PRIVATE-edited".into(),
+                        8 => record.data["blocks"][1]["summary"] = json!([4, 11]),
+                        _ => record.data["blocks"][0]["signature"] = "PRIVATE-other".into(),
+                    }
+                }
+                _ => unreachable!(),
+            }
+            check(client("openrouter", ROUTER, KEY), &req);
+        }
+    }
+
+    #[test]
+    fn openrouter_consecutive_steps_bind_each_record_to_the_correct_tool_exchange() {
+        let provider = client("openrouter", ROUTER, KEY);
+        let mut req = structured();
+        req.messages.push(message(
+            3,
+            Role::Tool,
+            vec![MessagePart::tool_result(
+                "call_A",
+                "read",
+                "Original file",
+                false,
+                false,
+            )],
+        ));
+        let mut state = stream(&provider, &req);
+        state.handle_json(&json!({"choices":[{"delta":{
+            "reasoning_details":[{"type":"reasoning.encrypted","data":"PRIVATE-second"}],
+            "content":"Second answer."
+        },"finish_reason":"stop"}]}));
+        state.finalize_on_eof();
+        let mut parts = Vec::new();
+        for item in state.queue {
+            match item.unwrap() {
+                StreamChunk::TextDelta(text) => parts.push(MessagePart::text(text)),
+                StreamChunk::ProviderReplay(record) => {
+                    parts.push(MessagePart::ProviderReplay(record))
+                }
+                StreamChunk::Done { .. } => {}
+                _ => panic!("unexpected chunk"),
+            }
+        }
+        parts.push(MessagePart::step_meta(MODEL, 123, 8, 0, 0, 0.0));
+        req.messages.push(message(4, Role::Assistant, parts));
+        req.messages
+            .push(message(5, Role::User, vec![MessagePart::text("Continue")]));
+        let (_, _, body) = provider.prepare(&req, false).unwrap();
+        let rows = &body["messages"];
+        assert_eq!(rows[2]["reasoning_details"][2]["data"], "PRIVATE-encrypted");
+        assert_eq!(rows[2]["tool_calls"][0]["id"], rows[3]["tool_call_id"]);
+        assert_eq!(rows[4]["reasoning_details"][0]["data"], "PRIVATE-second");
+        assert_eq!(rows[5]["content"], "Continue");
+
+        req.messages[2].parts[0] =
+            MessagePart::tool_result("call_A", "read", "Edited file", false, false);
+        let (_, _, body) = provider.prepare(&req, false).unwrap();
+        let rows = &body["messages"];
+        assert_eq!(rows[2]["reasoning_details"][2]["data"], "PRIVATE-encrypted");
+        assert_eq!(rows[3]["content"], "Edited file");
+        assert_eq!(rows[4]["content"], "Second answer.");
+        assert!(rows[4].get("reasoning_details").is_none());
+        assert!(!body.to_string().contains("PRIVATE-second"));
+    }
+
+    #[test]
+    fn openrouter_scalar_encrypted_and_unknown_dialects_stay_distinct() {
+        let provider = client("openrouter", ROUTER, KEY);
+        let plain = router_history(vec![json!({"reasoning":"Plain."})]);
+        let (_, _, body) = provider.prepare(&plain, false).unwrap();
+        let assistant = &body["messages"][2];
+        assert_eq!(assistant["reasoning"], "Plain.");
+        assert!(assistant.get("reasoning_details").is_none());
+
+        let encrypted = json!([
+            {"type":"reasoning.encrypted","data":"PRIVATE-a","index":1},
+            {"type":"reasoning.encrypted","data":"PRIVATE-b","index":2}
+        ]);
+        let hidden = router_history(vec![json!({"reasoning_details":encrypted})]);
+        let (_, _, body) = provider.prepare(&hidden, false).unwrap();
+        let assistant = &body["messages"][2];
+        assert_eq!(assistant["reasoning_details"], encrypted);
+        assert!(assistant.get("reasoning").is_none());
+
+        for detail in [
+            json!({"type":"reasoning.encrypted","data":23}),
+            json!({"type":"reasoning.encrypted","data":"PRIVATE-data","role":"system"}),
+            json!({"type":"reasoning.text","index":-1,"text":"visible"}),
+            json!({"type":"future","text":"PRIVATE-future"}),
+        ] {
+            let req = router_history(vec![json!({"reasoning_details":[detail]})]);
+            let (_, protocol, body) = provider.prepare(&req, false).unwrap();
+            assert!(protocol.private_history(&body).is_none());
+            assert_eq!(body["messages"][2]["content"], "Answer.");
+            assert!(!body.to_string().contains("PRIVATE"));
+        }
+    }
+
+    #[test]
+    fn openrouter_failure_does_not_authorize_partial_replay_or_echo_descriptors() {
+        let provider = client("openrouter", ROUTER, KEY);
+        for reason in ["length", "network_error", "sensitive"] {
+            let mut state = stream(&provider, &request(MODEL));
+            state.handle_json(&json!({"choices":[{"delta":{
+                "reasoning_details":[{"type":"reasoning.encrypted","data":"PRIVATE-data"}]
+            },"finish_reason":reason}]}));
+            state.finalize_on_eof();
+            assert!(!state
+                .queue
+                .iter()
+                .any(|item| matches!(item, Ok(StreamChunk::ProviderReplay(_)))));
+        }
+        let mut state = stream(&provider, &request(MODEL));
+        state.handle_event("error", r#"{"error":{"message":"PRIVATE-descriptor"}}"#);
+        assert!(
+            matches!(state.queue.pop_front(), Some(Err(ProviderError::Stream{message})) if !message.contains("PRIVATE"))
+        );
+    }
+}

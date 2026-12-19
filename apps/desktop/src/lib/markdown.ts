@@ -17,6 +17,7 @@ import type { Token, TokenizerAndRendererExtension, Tokens, TokensList } from 'm
 import DOMPurify, { type Config } from 'dompurify';
 import { isPlainLanguage, normalizeLanguage } from './highlight';
 import { SESSION_MENTION_PREFIX, matchSessionMentionAtStart } from './sessionMentions';
+import { fileTargetLabel, replyTarget } from './fileNavigation';
 
 /** Callback provided by the view: returns Shiki HTML or null for plaintext. */
 export type HighlightFn = (code: string, lang: string) => string | null;
@@ -30,6 +31,8 @@ export interface MarkdownOptions {
    * without session metadata). Labels are escaped text, never HTML.
    */
   sessionMention?: SessionMentionRenderOptions;
+  /** Transcript links route through the guarded workspace viewer. */
+  workspace?: string;
 }
 
 /** Label/tooltip providers for the Markdown session-link extension (T44). */
@@ -297,6 +300,15 @@ export function renderMarkdown(source: string, options: MarkdownOptions = {}): s
         const inner = this.parser.parseInline(tokens);
         if (!href) {
           return inner;
+        }
+        if (options.workspace !== undefined) {
+          const target = replyTarget(href, options.workspace);
+          if (!target) return inner;
+          // No native navigation on middle-click, drag or context menus.
+          // Revalidate the destination on activation, including external URLs.
+          const label = target.kind === 'file' ? fileTargetLabel(target) : target.url;
+          return '<button type="button" class="md-reply-link" data-reply-link="' + escapeHtml(href) +
+            '" title="' + escapeHtml(label) + '">' + inner + '</button>';
         }
         const titleAttr = title ? ` title="${escapeHtml(title)}"` : '';
         return `<a href="${escapeHtml(href)}"${titleAttr}>${inner}</a>`;

@@ -4,7 +4,10 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
-import { mac, windows, manifest, platformKey, shouldPromote, stage, verifyUpdater, verifyWindowsInstall } from './artifacts.mjs';
+import { mac, windows, manifest, platformKey, shouldPromote, stage, verifyRelease, verifyUpdater, verifyWindowsInstall } from './artifacts.mjs';
+
+const macCli = 'TruongCode-CLI-macOS-arm64.tar.gz';
+const windowsCli = 'TruongCode-CLI-Windows-x64.zip';
 
 function fixture(t) {
   const bundle = mkdtempSync(join(tmpdir(), 'TruongCode release '));
@@ -62,18 +65,90 @@ test('manifest requires both signed packages, DMG and CLI archives', (t) => {
   assert.throws(release, /TruongCode-CLI/);
   put('release-assets/TruongCode-CLI-macOS-arm64.tar.gz');
   put('release-assets/TruongCode-CLI-Windows-x64.zip');
+  assert.throws(release, /arm64\.tar\.gz\.sig/);
+  put('release-assets/' + macCli + '.sig', 'mac-cli-signature\n');
+  assert.throws(release, /Windows-x64\.zip\.sig/);
+  put('release-assets/' + windowsCli + '.sig', 'windows-cli-signature\n');
   const data = release();
   assert.deepEqual(data.platforms[windows], {
     url: 'https://github.com/iant4093/TruongCode/releases/download/v0.1.2/TruongCode-Windows-Setup.exe',
     signature: 'windows-signature',
   });
   assert.equal(data.platforms[mac].signature, 'mac-signature');
+  assert.deepEqual(data.cli, {
+    [mac]: {
+      url: 'https://github.com/iant4093/TruongCode/releases/download/v0.1.2/' + macCli,
+      signature: 'mac-cli-signature',
+    },
+    [windows]: {
+      url: 'https://github.com/iant4093/TruongCode/releases/download/v0.1.2/' + windowsCli,
+      signature: 'windows-cli-signature',
+    },
+  });
   assert.equal(data.notes, 'notes');
   put('release-assets/TruongCode-macOS.dmg', '');
   assert.throws(release, /empty asset/);
   put('release-assets/TruongCode-macOS.dmg');
   rmSync(join(out, 'TruongCode-Windows-Setup.exe.sig'));
   assert.throws(release, /Setup.exe.sig/);
+});
+
+test('release verification binds both CLI targets even when their payloads are identical', (t) => {
+  const { bundle, out, put } = fixture(t);
+  const repo = 'iant4093/TruongCode';
+  const version = '0.1.2';
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+  const encode = (...blocks) => Buffer.concat(blocks).toString('base64');
+  const wrap = (text) => Buffer.from('untrusted comment: fixture\n' + text + '\n').toString('base64');
+  const key = wrap(encode(Buffer.from('Ed12345678'), Buffer.from(publicKey.export({ format: 'jwk' }).x, 'base64url')));
+  function signature(name, trusted) {
+    const payload = readFileSync(join(out, name));
+    const proof = sign(null, createHash('blake2b512').update(payload).digest(), privateKey);
+    const stamp = sign(null, Buffer.concat([proof, Buffer.from(trusted)]), privateKey);
+    return wrap([encode(Buffer.from('ED12345678'), proof), 'trusted comment: ' + trusted, encode(stamp)].join('\n'));
+  }
+  stage(bundle, out, mac, version, true);
+  stage(bundle, out, windows, version, true);
+  for (const name of [macCli, windowsCli]) put('release-assets/' + name, 'same bytes');
+  for (const [name, original] of [
+    [macCli, macCli], [windowsCli, windowsCli],
+    ['TruongCode-macOS.app.tar.gz', 'TruongCode.app.tar.gz'],
+    ['TruongCode-Windows-Setup.exe', 'TruongCode_0.1.2_x64-setup.exe'],
+  ]) {
+    put('release-assets/' + name + '.sig', signature(name, 'timestamp:123\tfile:' + original + '\tversion:' + version));
+  }
+  const data = manifest(out, repo, version, 'notes');
+  const check = (feed = data) => verifyRelease(out, repo, feed, key);
+  check();
+  for (const [target, name] of [[mac, macCli], [windows, windowsCli]]) {
+    const other = target === mac ? windows : mac;
+    const change = (fields) => ({
+      ...data, cli: { ...data.cli, [target]: { ...data.cli[target], ...fields } },
+    });
+    assert.throws(() => check(change({ url: data.cli[other].url })), /Unexpected cli release package/);
+    assert.throws(() => check(change({ signature: data.cli[other].signature })), /Invalid updater/);
+    // Each bad comment has a valid global signature from the same key.
+    for (const fields of [
+      'file:' + name + '\tversion:0.1.1',
+      'file:' + name + '\tversion:0.1.2\tversion:0.1.2',
+      'file:' + name.toLowerCase() + '\tversion:0.1.2',
+      'file:subdir/' + name + '\tversion:0.1.2',
+      'file:' + name + '\tfile:extra\tversion:0.1.2',
+      'file:' + name,
+      'version:0.1.2',
+    ]) {
+      assert.throws(() => check(change({ signature: signature(name, 'timestamp:123\t' + fields) })), /Invalid updater/);
+    }
+  }
+  assert.throws(() => check({ ...data, cli: undefined }), /Unexpected cli release targets/);
+  assert.throws(() => check({ ...data, cli: { [mac]: data.cli[mac], 'windows-aarch64': data.cli[windows] } }),
+    /Unexpected cli release package/);
+  assert.throws(() => check({ ...data, cli: { ...data.cli, linux: data.cli[mac] } }), /Unexpected cli release targets/);
+  put('release-assets/stray.zip');
+  assert.throws(check, /Unexpected release asset/);
+  rmSync(join(out, 'stray.zip'));
+  put('release-assets/' + windowsCli, 'different bytes');
+  assert.throws(check, /Invalid updater/);
 });
 
 test('updater verification binds payload, key, signed comment and release version', (t) => {

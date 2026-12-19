@@ -1,0 +1,381 @@
+//! Review the current chat's waiting prompts in memory. Opening the editor
+//! permanently pauses the waiting items. No editor action sends a prompt.
+use std::{collections::VecDeque, fmt};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use uuid::Uuid;
+
+use super::state::{AppState, Effect, NoticeKind, Overlay};
+
+const QUERY_CHARS: usize = 256;
+const OCCUPIED: &str = "Empty the draft and detach files before restoring a follow-up.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum QueueAction {
+    Add,
+    Inspect { slash: bool },
+    First,
+    Restore,
+    Remove,
+    Move { earlier: bool },
+}
+
+/// A single request bound to a queue revision. A snapshot guards operations
+/// that clear the composer, and is never included in diagnostics.
+#[derive(Clone, PartialEq)]
+pub struct QueueRequest {
+    pub(super) session: Uuid,
+    revision: Uuid,
+    action: QueueAction,
+    row: Option<(usize, Uuid)>,
+    draft: Option<String>,
+}
+
+impl fmt::Debug for QueueRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QueueRequest")
+            .field("action", &self.action)
+            .field("row", &self.row)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Rows index a bounded, versioned list. Never copy queued text here.
+#[derive(Clone, PartialEq)]
+pub struct QueueMenu {
+    session: Uuid,
+    revision: Uuid,
+    selection_id: Uuid,
+    pub(super) query: String,
+    pub(super) matches: Vec<usize>,
+    pub(super) selected: usize,
+    pub(super) deleting: bool,
+    pub(super) confirmation_visible: bool,
+    pub(super) warning: Option<&'static str>,
+    pub(super) offset: usize,
+    pub(super) preview_size: (usize, usize),
+}
+
+impl fmt::Debug for QueueMenu {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QueueMenu")
+            .field("rows", &self.matches.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl QueueMenu {
+    pub(super) fn selection(&self) -> Option<usize> {
+        self.matches.get(self.selected).copied()
+    }
+
+    pub(super) fn reset_selection(&mut self) {
+        self.selection_id = Uuid::new_v4();
+        self.deleting = false;
+        self.confirmation_visible = false;
+        self.warning = None;
+        self.offset = 0;
+    }
+
+    fn filter(&mut self, queue: &VecDeque<String>) {
+        self.reset_selection();
+        let query = self.query.to_lowercase();
+        self.matches = queue
+            .iter()
+            .enumerate()
+            .filter_map(|(index, draft)| {
+                let text = draft.to_lowercase();
+                query
+                    .split_whitespace()
+                    .all(|word| text.contains(word))
+                    .then_some(index)
+            })
+            .collect();
+        self.selected = self.selected.min(self.matches.len().saturating_sub(1));
+    }
+}
+
+impl AppState {
+    /// Never let a request for approval leave a destructive confirmation
+    /// behind it, or let resolving that request restart a waiting queue.
+    pub(super) fn interrupt_queue(&mut self) {
+        if let Some(session) = self.session_id {
+            self.followups.interrupt(session);
+        }
+        if matches!(self.overlay, Overlay::Queue(_)) {
+            self.close_queue();
+        }
+    }
+
+    pub(super) fn queue_request(&mut self, action: QueueAction) -> Vec<Effect> {
+        self.suppress_repeat = true;
+        let Some(session) = self.session_id else {
+            return Vec::new();
+        };
+        if self.worker_parent.is_some() {
+            self.worker_notice();
+            return Vec::new();
+        }
+        if !self.prompt_available() || (action == QueueAction::First && self.queued().is_none()) {
+            return Vec::new();
+        }
+        let row = match action {
+            QueueAction::Restore | QueueAction::Remove | QueueAction::Move { .. } => {
+                let Overlay::Queue(menu) = &self.overlay else {
+                    return Vec::new();
+                };
+                let Some(row) = menu.selection() else {
+                    return Vec::new();
+                };
+                Some((row, menu.selection_id))
+            }
+            _ => None,
+        };
+        let draft = matches!(
+            action,
+            QueueAction::Add | QueueAction::Inspect { slash: true }
+        )
+        .then(|| self.composer.text());
+        vec![Effect::Queue(QueueRequest {
+            session,
+            revision: self.followups.revision(),
+            action,
+            row,
+            draft,
+        })]
+    }
+
+    pub(super) fn apply_queue_request(&mut self, request: QueueRequest, job: Option<u64>) {
+        let QueueRequest {
+            session,
+            revision,
+            action,
+            row,
+            draft,
+        } = request;
+        if self.session_id != Some(session)
+            || self.followups.revision() != revision
+            || draft
+                .as_ref()
+                .is_some_and(|old| old != &self.composer.text())
+        {
+            return;
+        }
+        if let Some((index, selection_id)) = row {
+            let Overlay::Queue(menu) = &self.overlay else {
+                return;
+            };
+            if menu.session != session
+                || menu.revision != revision
+                || menu.selection_id != selection_id
+                || menu.selection() != Some(index)
+                || menu.deleting != (action == QueueAction::Remove)
+                || (menu.deleting && !menu.confirmation_visible)
+            {
+                return;
+            }
+        } else if self.overlay.is_modal() {
+            return;
+        }
+        if draft.is_some() && self.composer.has_recall_draft() {
+            self.push_notice(NoticeKind::Warning, "Return to your draft with ↓ first.");
+            return;
+        }
+        let row = row.map(|(index, _)| index);
+        match action {
+            QueueAction::Add => {
+                if let Some(job) = job.filter(|_| self.busy) {
+                    self.queue_draft(session, job);
+                }
+            }
+            QueueAction::Inspect { slash } => {
+                let mut query = String::new();
+                if slash {
+                    if self.composer.cursor() != self.composer.chars().len() {
+                        self.push_notice(
+                            NoticeKind::Warning,
+                            "Move to the end of the draft or use Ctrl+X Q.",
+                        );
+                        return;
+                    }
+                    let Some(command) = draft.as_deref().and_then(|s| s.strip_prefix('/')) else {
+                        return;
+                    };
+                    if command.chars().any(char::is_control) {
+                        self.push_notice(NoticeKind::Warning, "Use one line to search the queue.");
+                        return;
+                    }
+                    if let Some((_, args)) = command.split_once(char::is_whitespace) {
+                        query.extend(args.trim().chars().take(QUERY_CHARS));
+                    }
+                    self.composer.clear();
+                    self.close_overlay();
+                }
+                if self.queued().is_none() {
+                    self.push_notice(
+                        NoticeKind::Info,
+                        "No waiting prompts. Queue text with Ctrl+Q or F8 during a turn.",
+                    );
+                    return;
+                }
+                self.followups.pause();
+                let mut menu = QueueMenu {
+                    session,
+                    revision: self.followups.revision(),
+                    selection_id: Uuid::new_v4(),
+                    query,
+                    matches: Vec::new(),
+                    selected: 0,
+                    deleting: false,
+                    confirmation_visible: false,
+                    warning: None,
+                    offset: 0,
+                    preview_size: (0, 0),
+                };
+                if let Some(queue) = self.queued() {
+                    menu.filter(queue);
+                }
+                self.overlay = Overlay::Queue(menu);
+            }
+            QueueAction::First | QueueAction::Restore => {
+                if !self.composer.is_empty() || self.has_files() || self.composer.has_recall_draft()
+                {
+                    if let Overlay::Queue(menu) = &mut self.overlay {
+                        menu.warning = Some(OCCUPIED);
+                    } else {
+                        self.followups.pause();
+                        self.push_notice(NoticeKind::Warning, OCCUPIED);
+                    }
+                    return;
+                }
+                if let Some(draft) = self.followups.remove(session, row.unwrap_or_default()) {
+                    if self.queued().is_some() {
+                        self.followups.pause();
+                    }
+                    self.close_overlay();
+                    self.composer.set_text(&draft);
+                }
+            }
+            QueueAction::Remove | QueueAction::Move { .. } => {
+                let Some(index) = row else { return };
+                let Overlay::Queue(menu) = &mut self.overlay else {
+                    return;
+                };
+                if let QueueAction::Move { earlier } = action {
+                    if !menu.query.trim().is_empty() {
+                        menu.warning = Some("Clear the filter before moving a prompt.");
+                        return;
+                    }
+                    let Some(next) = self.followups.move_prompt(session, index, earlier) else {
+                        return;
+                    };
+                    menu.selected = next;
+                } else {
+                    self.followups.remove(session, index);
+                }
+                if let Some(queue) = self.followups.list(session) {
+                    menu.revision = self.followups.revision();
+                    menu.filter(queue);
+                } else {
+                    self.close_queue();
+                }
+            }
+        }
+    }
+
+    fn close_queue(&mut self) {
+        self.close_overlay();
+        self.suppress_repeat = true;
+        self.refresh_completion_overlay();
+    }
+
+    pub(super) fn edit_queue_query(&mut self, text: Option<&str>) {
+        let Overlay::Queue(menu) = &mut self.overlay else {
+            return;
+        };
+        menu.reset_selection();
+        if let Some(text) = text {
+            if text.len() > QUERY_CHARS * 4
+                || text.chars().any(char::is_control)
+                || menu.query.chars().count() + text.chars().count() > QUERY_CHARS
+            {
+                menu.warning = Some("Use a single line of up to 256 characters.");
+                return;
+            }
+            menu.query.push_str(text);
+        } else {
+            menu.query.pop();
+        }
+        menu.selected = 0;
+        if let Some(queue) = self.followups.list(menu.session) {
+            menu.filter(queue);
+        }
+    }
+
+    pub(super) fn handle_queue_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let Overlay::Queue(menu) = &mut self.overlay else {
+            return Vec::new();
+        };
+        let press = key.kind == KeyEventKind::Press;
+        let plain = key.modifiers.is_empty();
+        let ctrl = key.modifiers == KeyModifiers::CONTROL;
+        let delete = (plain && key.code == KeyCode::Delete)
+            || (ctrl && matches!(key.code, KeyCode::Char('d' | 'D')));
+        if ctrl && matches!(key.code, KeyCode::Char('c' | 'C')) {
+            self.close_queue();
+        } else if delete {
+            if press && menu.selection().is_some() {
+                if menu.deleting && menu.confirmation_visible {
+                    return self.queue_request(QueueAction::Remove);
+                }
+                menu.deleting = true;
+                menu.warning = None;
+            }
+        } else if menu.deleting {
+            menu.reset_selection();
+            self.suppress_repeat = true;
+        } else if plain && key.code == KeyCode::Esc {
+            self.close_queue();
+        } else if press
+            && ((plain && key.code == KeyCode::Enter)
+                || (ctrl && matches!(key.code, KeyCode::Char('u' | 'U'))))
+        {
+            return self.accept_overlay_selection();
+        } else if matches!(key.code, KeyCode::Up | KeyCode::Down) {
+            let earlier = key.code == KeyCode::Up;
+            if plain {
+                self.move_overlay_selection(if earlier { -1 } else { 1 });
+            } else if press && matches!(key.modifiers, KeyModifiers::SHIFT | KeyModifiers::ALT) {
+                return self.queue_request(QueueAction::Move { earlier });
+            }
+        } else if plain && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+            let (width, rows) = menu.preview_size;
+            if let Some(draft) = self
+                .followups
+                .list(menu.session)
+                .and_then(|list| list.get(menu.selection()?))
+            {
+                let lines = super::markdown::render_text_block(
+                    draft,
+                    width.max(1),
+                    Default::default(),
+                    &[],
+                );
+                let max = lines.len().saturating_sub(rows);
+                menu.offset = menu.offset.min(max);
+                if key.code == KeyCode::PageUp {
+                    menu.offset = menu.offset.saturating_sub(rows);
+                } else {
+                    menu.offset = menu.offset.saturating_add(rows).min(max);
+                }
+            }
+        } else if plain && key.code == KeyCode::Backspace {
+            self.edit_queue_query(None);
+        } else if let KeyCode::Char(c) = key.code {
+            if (plain || key.modifiers == KeyModifiers::SHIFT) && !c.is_control() {
+                self.edit_queue_query(Some(&c.to_string()));
+            }
+        }
+        Vec::new()
+    }
+}

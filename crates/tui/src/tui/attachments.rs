@@ -76,6 +76,10 @@ impl AppState {
     }
 
     pub(super) fn show_staged_files(&mut self) {
+        for (offset, file) in self.pending_files.iter().enumerate() {
+            self.media_history
+                .record_file(self.transcript.len() + offset, file);
+        }
         let labels: Vec<_> = self
             .file_labels()
             .map(|(kind, name)| TranscriptEntry::User {

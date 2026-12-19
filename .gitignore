@@ -34,6 +34,7 @@ prototypes/
 *.local.py
 *.local.mjs
 *.log
+*.pid
 *.part
 
 # --- Secrets & Signing Keys ---

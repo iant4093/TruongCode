@@ -3,12 +3,18 @@
 //! Streams `POST {base_url}/chat/completions` SSE responses into
 //! [`opencode_core::provider::StreamChunk`]s. The adapter accumulates
 //! fragmented `delta.tool_calls` by `index`, captures scalar and structured reasoning,
-//! always requests usage (`stream_options.include_usage`), and applies the
+//! asks compatible endpoints for usage (`stream_options.include_usage`), and applies the
 //! frozen provider retry policy before any chunk is yielded.
 
+use crate::replay_key;
+
+mod content;
 mod google;
+mod mistral;
+mod openrouter;
 mod responses_request;
 mod responses_stream;
+mod routes;
 use responses_stream::replay::Scope;
 
 use crate::timeout::{
@@ -33,41 +39,50 @@ const ERROR_BODY_LIMIT: usize = 2048;
 /// Maximum number of characters kept from an error body / provider message.
 const ERROR_EXCERPT_CHARS: usize = 512;
 
-/// Derive separate keys for each protocol, catalog entry, endpoint and model.
-/// The key stays in memory. Only content-bound authentication tags are saved.
-fn replay_key(
-    domain: &'static str,
-    provider: &str,
-    endpoint: &str,
-    model: &str,
-    credential: &str,
-) -> [u8; 32] {
-    let key = blake3::derive_key(domain, credential.as_bytes());
-    let mut hasher = blake3::Hasher::new_keyed(&key);
-    for value in [provider, endpoint, model] {
-        hasher.update(&(value.len() as u64).to_le_bytes());
-        hasher.update(value.as_bytes());
-    }
-    hasher.finalize().into()
-}
-
 enum Protocol {
     Chat,
     Google(google::Scope),
+    Mistral(mistral::Scope),
+    OpenRouter(openrouter::Scope),
     Responses { scope: Scope, report_tier: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PrivateHistory {
     Google,
+    Mistral,
+    OpenRouter,
     Responses,
+}
+
+enum ChatCapture {
+    Mistral(mistral::Capture),
+    OpenRouter(openrouter::Capture),
+}
+
+impl ChatCapture {
+    fn observe(&mut self, chunk: &StreamChunk) -> Option<()> {
+        match self {
+            Self::Mistral(capture) => capture.observe(chunk),
+            Self::OpenRouter(capture) => capture.observe(chunk),
+        }
+    }
+
+    fn finish(self) -> Option<StreamChunk> {
+        match self {
+            Self::Mistral(capture) => capture.finish(),
+            Self::OpenRouter(capture) => capture.finish(),
+        }
+    }
 }
 
 impl Protocol {
     fn encode(&self, request: &CompletionRequest, endpoint: &str) -> Result<Value, ProviderError> {
         match self {
             Self::Chat => encode_for_endpoint(request, endpoint, None),
-            Self::Google(scope) => encode_for_endpoint(request, endpoint, Some(scope)),
+            Self::Google(_) | Self::Mistral(_) | Self::OpenRouter(_) => {
+                encode_for_endpoint(request, endpoint, Some(self))
+            }
             Self::Responses { scope, .. } => Ok(responses_request::encode(request, scope)),
         }
     }
@@ -86,6 +101,18 @@ impl Protocol {
                 .flatten()
                 .any(|call| call["extra_content"]["google"]["thought_signature"].is_string())
                 .then_some(PrivateHistory::Google),
+            Self::Mistral(_) => body["messages"]
+                .as_array()?
+                .iter()
+                .filter_map(|msg| msg["content"].as_array())
+                .flatten()
+                .any(|part| part["type"] == "thinking")
+                .then_some(PrivateHistory::Mistral),
+            Self::OpenRouter(_) => body["messages"]
+                .as_array()?
+                .iter()
+                .any(|msg| msg["reasoning_details"].is_array() || msg["reasoning"].is_string())
+                .then_some(PrivateHistory::OpenRouter),
             Self::Chat => None,
         }
     }
@@ -96,6 +123,7 @@ impl Protocol {
 /// `base_url` is the API prefix (for OpenAI: `https://api.openai.com/v1`); the
 /// adapter appends `/chat/completions`. An explicit endpoint ending in
 /// `/responses` selects the Responses API. A trailing `/` is ignored.
+/// At the bundled OpenCode prefix, Muse Ember Free uses Responses.
 #[derive(Clone, PartialEq, Eq)]
 pub struct OpenAiCompatConfig {
     pub base_url: String,
@@ -192,11 +220,26 @@ impl OpenAiCompatProvider {
     }
 
     fn protocol(&self, endpoint: &str, model: &str) -> Protocol {
-        if self.uses_responses() {
+        if endpoint.ends_with("/responses") {
             return Protocol::Responses {
-                scope: Scope::new(&self.provider_id, endpoint, model, &self.config.api_key),
+                scope: routes::responses_scope(
+                    &self.provider_id,
+                    endpoint,
+                    model,
+                    &self.config.api_key,
+                ),
                 report_tier: self.supports_fast_mode(model),
             };
+        }
+        if let Some(scope) =
+            openrouter::Scope::new(&self.provider_id, endpoint, model, &self.config.api_key)
+        {
+            return Protocol::OpenRouter(scope);
+        }
+        if let Some(scope) =
+            mistral::Scope::new(&self.provider_id, endpoint, model, &self.config.api_key)
+        {
+            return Protocol::Mistral(scope);
         }
         google::Scope::new(&self.provider_id, endpoint, model, &self.config.api_key)
             .map_or(Protocol::Chat, Protocol::Google)
@@ -380,8 +423,21 @@ impl OpenAiCompatProvider {
         request: &CompletionRequest,
         fast: bool,
     ) -> Result<(String, Protocol, Value), ProviderError> {
-        let url = self.endpoint();
-        let protocol = self.protocol(&url, &request.model_id);
+        let url = if routes::opencode_responses(
+            &self.provider_id,
+            &self.config.base_url,
+            &request.model_id,
+        ) {
+            format!("{}/responses", self.config.base_url.trim_end_matches('/'))
+        } else {
+            self.endpoint()
+        };
+        let mut protocol = self.protocol(&url, &request.model_id);
+        match &mut protocol {
+            Protocol::Mistral(scope) => scope.bind(request),
+            Protocol::OpenRouter(scope) => scope.bind(request),
+            _ => {}
+        }
         if fast {
             crate::fast::require_eligible(matches!(
                 protocol,
@@ -446,11 +502,23 @@ impl OpenAiCompatProvider {
 fn encode_for_endpoint(
     request: &CompletionRequest,
     endpoint: &str,
-    google: Option<&google::Scope>,
+    protocol: Option<&Protocol>,
 ) -> Result<Value, ProviderError> {
-    let mut body = serde_json::to_value(build_request_body(request, google)).map_err(|error| {
-        ProviderError::Other(format!("failed to encode completion request: {error}"))
-    })?;
+    let mut body =
+        serde_json::to_value(build_request_body(request, protocol)).map_err(|error| {
+            ProviderError::Other(format!("failed to encode completion request: {error}"))
+        })?;
+    if let Some(Protocol::Mistral(scope)) = protocol {
+        scope.options(request.reasoning_effort, &mut body)?;
+    }
+    if let Some(Protocol::OpenRouter(_)) = protocol {
+        if let Some(effort) = body
+            .as_object_mut()
+            .and_then(|body| body.remove("reasoning_effort"))
+        {
+            body["reasoning"] = serde_json::json!({"effort":effort});
+        }
+    }
     let native =
         reqwest::Url::parse(endpoint).is_ok_and(|url| url.host_str() == Some("api.openai.com"));
     if native {
@@ -488,6 +556,8 @@ struct WireMessage {
     content: Option<WireContent>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_content: Option<String>,
+    #[serde(flatten)]
+    router: Option<openrouter::History>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tool_calls: Vec<WireToolCall>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -495,13 +565,13 @@ struct WireMessage {
 }
 
 /// String for ordinary text-only messages (preserves the existing wire
-/// shape); content-part array only when a user message carries images or PDF
-/// documents.
-#[derive(Debug, Serialize)]
+/// shape); arrays for user attachments and native assistant thinking.
+#[derive(Serialize)]
 #[serde(untagged)]
 enum WireContent {
     Text(String),
     Parts(Vec<WireContentPart>),
+    Mistral(Vec<Value>),
 }
 
 #[derive(Debug, Serialize)]
@@ -564,7 +634,7 @@ struct WireToolFunction {
 
 fn build_request_body<'a>(
     request: &'a CompletionRequest,
-    google: Option<&google::Scope>,
+    protocol: Option<&Protocol>,
 ) -> ChatRequestBody<'a> {
     let tools = request
         .tools
@@ -580,7 +650,7 @@ fn build_request_body<'a>(
         .collect();
     ChatRequestBody {
         model: request.model_id.as_str(),
-        messages: convert_messages(request, google),
+        messages: convert_messages(request, protocol),
         tools,
         max_tokens: request.max_tokens,
         stream: true,
@@ -588,9 +658,10 @@ fn build_request_body<'a>(
             include_usage: true,
         },
         temperature: request.temperature,
-        reasoning_effort: request
-            .reasoning_effort
-            .map(|effort| google.map_or(effort, |scope| scope.effort(effort))),
+        reasoning_effort: request.reasoning_effort.map(|effort| match protocol {
+            Some(Protocol::Google(scope)) => scope.effort(effort),
+            _ => effort,
+        }),
     }
 }
 
@@ -662,39 +733,34 @@ fn flush_tool_result_images(
         role: "user",
         content: Some(WireContent::Parts(parts)),
         reasoning_content: None,
+        router: None,
         tool_calls: Vec::new(),
         tool_call_id: None,
     });
 }
 
-fn convert_messages(
-    request: &CompletionRequest,
-    google: Option<&google::Scope>,
-) -> Vec<WireMessage> {
+fn convert_messages(request: &CompletionRequest, protocol: Option<&Protocol>) -> Vec<WireMessage> {
     let mut wire = Vec::new();
     // `system_prompt` is always the leading system message.
     wire.push(WireMessage {
         role: "system",
         content: Some(WireContent::Text(request.system_prompt.clone())),
         reasoning_content: None,
+        router: None,
         tool_calls: Vec::new(),
         tool_call_id: None,
     });
-    append_messages(&mut wire, &request.messages, google);
+    append_messages(&mut wire, &request.messages, protocol);
     wire
 }
 
-fn append_messages(
-    wire: &mut Vec<WireMessage>,
-    messages: &[Message],
-    google: Option<&google::Scope>,
-) {
+fn append_messages(wire: &mut Vec<WireMessage>, messages: &[Message], protocol: Option<&Protocol>) {
     // T75: tool-result images are deferred until the contiguous run of
     // tool-result messages ends, so every `tool` message stays adjacent to the
     // assistant `tool_calls` message and no user message is interleaved
     // between tool results.
     let mut pending_images: Vec<WireContentPart> = Vec::new();
-    for message in messages {
+    for (index, message) in messages.iter().enumerate() {
         let has_tool_results = message
             .parts
             .iter()
@@ -702,7 +768,13 @@ fn append_messages(
         if !has_tool_results {
             flush_tool_result_images(wire, &mut pending_images);
         }
-        convert_message(message, wire, &mut pending_images, google);
+        convert_message(
+            message,
+            wire,
+            &mut pending_images,
+            protocol,
+            messages[..index].last(),
+        );
     }
     flush_tool_result_images(wire, &mut pending_images);
 }
@@ -711,7 +783,8 @@ fn convert_message(
     message: &Message,
     out: &mut Vec<WireMessage>,
     pending_images: &mut Vec<WireContentPart>,
-    google: Option<&google::Scope>,
+    protocol: Option<&Protocol>,
+    previous: Option<&Message>,
 ) {
     let role = match message.role {
         Role::System => "system",
@@ -726,7 +799,21 @@ fn convert_message(
     // attachments on assistant, tool and system rows.
     let is_user = matches!(message.role, Role::User);
     let mut aggregate = PendingWireMessage::new(role, is_assistant);
-    let signatures = google.and_then(|scope| scope.restore(message));
+    let signatures = match protocol {
+        Some(Protocol::Google(scope)) if message.parts.iter().any(content::is_origin) => {
+            // The origin record has no signature material. Keep the native
+            // Google verifier's single-record invariant for typed streams.
+            let mut original = message.clone();
+            original.parts.retain(|part| !content::is_origin(part));
+            scope.restore(&original)
+        }
+        Some(Protocol::Google(scope)) => scope.restore(message),
+        _ => None,
+    };
+    let scoped = matches!(
+        protocol,
+        Some(Protocol::Mistral(_) | Protocol::OpenRouter(_))
+    );
     let native_replay = message
         .parts
         .iter()
@@ -740,7 +827,7 @@ fn convert_message(
             MessagePart::Reasoning {
                 text,
                 signature: None,
-            } if !native_replay => {
+            } if !native_replay && !scoped => {
                 aggregate.reasoning.push(text.clone());
             }
             MessagePart::Reasoning { .. } => {}
@@ -805,14 +892,42 @@ fn convert_message(
                     role: "tool",
                     content: Some(WireContent::Text(content)),
                     reasoning_content: None,
+                    router: None,
                     tool_calls: Vec::new(),
                     tool_call_id: Some(call_id.clone()),
                 });
             }
         }
     }
-    if let Some(wire) = aggregate.take() {
+    if let (Some(Protocol::Mistral(scope)), Some(previous)) = (protocol, previous) {
+        if let Some(content) = scope.restore(previous, message) {
+            out.push(WireMessage {
+                role,
+                content: Some(content),
+                reasoning_content: None,
+                router: None,
+                tool_calls: aggregate.tool_calls,
+                tool_call_id: None,
+            });
+            return;
+        }
+    }
+    let router = match (protocol, previous) {
+        (Some(Protocol::OpenRouter(scope)), Some(previous)) => scope.restore(previous, message),
+        _ => None,
+    };
+    if let Some(mut wire) = aggregate.take() {
+        wire.router = router;
         out.push(wire);
+    } else if router.is_some() {
+        out.push(WireMessage {
+            role,
+            content: Some(WireContent::Text(String::new())),
+            reasoning_content: None,
+            router,
+            tool_calls: vec![],
+            tool_call_id: None,
+        });
     }
 }
 
@@ -915,6 +1030,7 @@ impl PendingWireMessage {
             role: self.role,
             content: wire_content,
             reasoning_content,
+            router: None,
             tool_calls: std::mem::take(&mut self.tool_calls),
             tool_call_id: None,
         })
@@ -936,6 +1052,9 @@ struct ResponseState {
     first_line: bool,
     responses: Option<responses_stream::Decoder>,
     google: Option<google::Capture>,
+    capture: Option<ChatCapture>,
+    native_chat: Option<PrivateHistory>,
+    thinking_open: bool,
     private_errors: bool,
     tools: BTreeMap<u64, PendingToolCall>,
     last_tool_index: Option<u64>,
@@ -943,6 +1062,7 @@ struct ResponseState {
     usage: Option<TokenUsage>,
     finish_reason: Option<String>,
     conflicting_finish: bool,
+    late_content: bool,
     refused: bool,
     scalar_reasoning_seen: bool,
     queue: VecDeque<Result<StreamChunk, ProviderError>>,
@@ -965,6 +1085,9 @@ impl ResponseState {
             first_line: true,
             responses: None,
             google: None,
+            capture: None,
+            native_chat: None,
+            thinking_open: false,
             private_errors: false,
             tools: BTreeMap::new(),
             last_tool_index: None,
@@ -972,6 +1095,7 @@ impl ResponseState {
             usage: None,
             finish_reason: None,
             conflicting_finish: false,
+            late_content: false,
             refused: false,
             scalar_reasoning_seen: false,
             queue: VecDeque::new(),
@@ -987,7 +1111,18 @@ impl ResponseState {
             Protocol::Responses { scope, report_tier } => {
                 self.responses = Some(responses_stream::Decoder::new(scope, report_tier))
             }
-            Protocol::Google(scope) => self.google = Some(google::Capture::new(scope)),
+            Protocol::Google(scope) => {
+                self.native_chat = Some(PrivateHistory::Google);
+                self.google = Some(google::Capture::new(scope));
+            }
+            Protocol::Mistral(scope) => {
+                self.native_chat = Some(PrivateHistory::Mistral);
+                self.capture = mistral::Capture::new(scope).map(ChatCapture::Mistral);
+            }
+            Protocol::OpenRouter(scope) => {
+                self.native_chat = Some(PrivateHistory::OpenRouter);
+                self.capture = openrouter::Capture::new(scope).map(ChatCapture::OpenRouter);
+            }
             Protocol::Chat => {}
         }
     }
@@ -1123,7 +1258,12 @@ impl ResponseState {
             let provider = if self.responses.is_some() {
                 "Responses"
             } else {
-                "Google Chat"
+                match self.native_chat {
+                    Some(PrivateHistory::Google) => "Google Chat",
+                    Some(PrivateHistory::Mistral) => "Mistral Chat",
+                    Some(PrivateHistory::OpenRouter) => "OpenRouter Chat",
+                    _ => "Chat",
+                }
             };
             self.fail_stream(format!("{provider} provider returned an error event"));
             return;
@@ -1191,7 +1331,7 @@ impl ResponseState {
         }
         if let Some(error) = object.get("error").filter(|error| !error.is_null()) {
             if self.private_errors {
-                self.fail_stream("Google Chat provider returned an error event".into());
+                self.fail_stream("Chat provider returned an error event".into());
                 return;
             }
             let detail = error_message_from_value(error)
@@ -1215,14 +1355,13 @@ impl ResponseState {
                 self.usage = Some(usage);
             }
         }
-        // A provider can send usage in a separate frame after a failed
-        // finish. Only accounting and terminal markers are meaningful then.
-        if self
-            .finish_reason
-            .as_deref()
-            .is_none_or(|reason| crate::interruption(reason).is_ok())
-        {
-            if let Some(delta) = choice.get("delta").and_then(Value::as_object) {
+        // Account for trailing usage even after a failure, but do not add
+        // content or accept a new tool after a terminal marker.
+        if let Some(delta) = choice.get("delta").and_then(Value::as_object) {
+            if let Some(reason) = self.finish_reason.as_deref() {
+                self.late_content |=
+                    matches!(crate::interruption(reason), Ok(None)) && content::has_payload(delta);
+            } else {
                 self.handle_delta(delta);
             }
         }
@@ -1246,72 +1385,140 @@ impl ResponseState {
         }
     }
 
-    fn handle_delta(&mut self, delta: &serde_json::Map<String, Value>) {
-        // Compatible gateways may send multiple aliases for the same
-        // reasoning. Choose one representation per frame, never encrypted data.
-        let scalar = ["reasoning_content", "reasoning", "reasoning_text"]
-            .iter()
-            .filter_map(|key| delta.get(*key)?.as_str())
-            .find(|text| !text.is_empty());
-        self.scalar_reasoning_seen |= scalar.is_some();
-        let details = delta
-            .get("reasoning_details")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|part| {
-                let key = match part.get("type")?.as_str()? {
-                    "reasoning.text" => "text",
-                    "reasoning.summary" => "summary",
-                    "summary" if !self.scalar_reasoning_seen => "summary",
-                    _ => return None,
-                };
-                part.get(key)?.as_str()
-            })
-            .collect::<String>();
-        let reasoning = if details.is_empty() {
-            scalar.map(str::to_owned)
-        } else {
-            Some(details)
-        };
-        if let Some(text) = reasoning {
-            if self
-                .google
-                .as_mut()
-                .is_some_and(|capture| capture.text(&text, true).is_none())
-            {
-                self.google = None;
-            }
-            self.queue.push_back(Ok(StreamChunk::ReasoningDelta(text)));
-        }
-        if let Some(content) = delta.get("content").and_then(Value::as_str) {
-            if !content.is_empty() {
-                if self
-                    .google
-                    .as_mut()
-                    .is_some_and(|capture| capture.text(content, false).is_none())
-                {
-                    self.google = None;
-                }
-                self.queue
-                    .push_back(Ok(StreamChunk::TextDelta(content.to_string())));
-            }
-        }
-        if let Some(refusal) = delta
-            .get("refusal")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
+    fn queue_content(&mut self, chunk: StreamChunk) {
+        if self
+            .capture
+            .as_mut()
+            .is_some_and(|capture| capture.observe(&chunk).is_none())
         {
-            self.refused = true;
-            self.queue
-                .push_back(Ok(StreamChunk::TextDelta(refusal.to_owned())));
+            self.capture = None;
+        }
+        self.queue.push_back(Ok(chunk));
+    }
+
+    fn emit_text(&mut self, value: &str, reasoning: bool) {
+        if value.is_empty() {
+            return;
+        }
+        if self
+            .google
+            .as_mut()
+            .is_some_and(|capture| capture.text(value, reasoning).is_none())
+        {
+            self.google = None;
+        }
+        if reasoning {
+            self.queue_content(StreamChunk::ReasoningDelta(value.into()));
+        } else {
+            self.thinking_open = false;
+            self.queue_content(StreamChunk::TextDelta(value.into()));
+        }
+    }
+
+    fn handle_delta(&mut self, delta: &serde_json::Map<String, Value>) {
+        // Keep the ordinary string path allocation-free until queueing.
+        let content = delta.get("content");
+        let fragments = content
+            .and_then(Value::as_array)
+            .map(|parts| content::fragments(parts))
+            .unwrap_or_default();
+        let alias = content::reasoning_alias(delta, &fragments, &mut self.scalar_reasoning_seen);
+        if let (Some(ChatCapture::OpenRouter(capture)), Some(details)) = (
+            &mut self.capture,
+            delta
+                .get("reasoning_details")
+                .filter(|value| !value.is_null()),
+        ) {
+            if capture
+                .details(details, alias.as_deref().unwrap_or_default())
+                .is_none()
+            {
+                self.capture = None;
+            }
+        }
+        if let Some(text) = alias {
+            if self.native_chat == Some(PrivateHistory::Mistral) {
+                // A flat alias lacks the native metadata needed for replay.
+                self.capture = None;
+            }
+            if matches!(
+                self.native_chat,
+                Some(PrivateHistory::OpenRouter | PrivateHistory::Mistral)
+            ) && !self.thinking_open
+            {
+                self.queue_content(content::origin());
+                self.thinking_open = true;
+            }
+            self.emit_text(&text, true);
+        }
+        if let Some(text) = content.and_then(Value::as_str) {
+            self.emit_text(text, false);
+        }
+        let mut typed_refusal = false;
+        for fragment in fragments {
+            match fragment {
+                content::Fragment::Text(text) => self.emit_text(text, false),
+                content::Fragment::Thinking { part, units } => {
+                    self.private_errors = true;
+                    // OpenRouter details are a separate dialect. Never
+                    // promote typed Mistral content into router metadata.
+                    if matches!(self.capture, Some(ChatCapture::OpenRouter(_))) {
+                        self.capture = None;
+                    }
+                    let boundary = matches!(&self.capture, Some(ChatCapture::Mistral(capture))
+                        if capture.starts_new_block(part));
+                    if (!self.thinking_open || boundary)
+                        && (units.iter().any(|unit| !unit.is_empty()) || self.capture.is_some())
+                    {
+                        self.queue_content(content::origin());
+                        self.thinking_open = true;
+                    }
+                    if let Some(ChatCapture::Mistral(capture)) = &mut self.capture {
+                        if capture.thinking(part, &units).is_none() {
+                            self.capture = None;
+                        }
+                    }
+                    for text in units {
+                        self.emit_text(text, true);
+                    }
+                }
+                content::Fragment::Refusal(text) => {
+                    self.refused = true;
+                    typed_refusal |= !text.is_empty();
+                    self.emit_text(text, false);
+                }
+            }
+        }
+        if !typed_refusal {
+            if let Some(refusal) = delta
+                .get("refusal")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                self.refused = true;
+                self.emit_text(refusal, false);
+            }
         }
         if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
             let batch_len = tool_calls.len();
+            let start = self.queue.len();
             for (position, item) in tool_calls.iter().enumerate() {
                 self.handle_tool_call_delta(item, position, batch_len);
                 if self.terminal {
-                    break;
+                    return;
+                }
+            }
+            // Observe only fully bound calls, in the same order as the
+            // accumulator (including buffered arguments that preceded IDs).
+            if self.queue.len() > start {
+                self.thinking_open = false;
+                if self.capture.as_mut().is_some_and(|capture| {
+                    self.queue.iter().skip(start).any(|item| {
+                        item.as_ref()
+                            .is_ok_and(|chunk| capture.observe(chunk).is_none())
+                    })
+                }) {
+                    self.capture = None;
                 }
             }
         }
@@ -1455,6 +1662,14 @@ impl ResponseState {
             self.fail_stream("Provider stream reported conflicting finish reasons.".into());
             return;
         }
+        if self.late_content {
+            self.fail_stream("Chat provider sent content after the finish reason.".into());
+            return;
+        }
+        if self.native_chat == Some(PrivateHistory::Mistral) && self.finish_reason.is_none() {
+            self.fail_stream("Mistral Chat stream ended without a finish reason.".into());
+            return;
+        }
         match crate::interruption(self.finish_reason.as_deref().unwrap_or("stop")) {
             Err(message) => {
                 self.fail_stream(message.into());
@@ -1488,6 +1703,9 @@ impl ResponseState {
             Some("stop" | "tool_calls" | "function_call")
         ) {
             if let Some(replay) = self.google.take().and_then(google::Capture::finish) {
+                self.queue.push_back(Ok(replay));
+            }
+            if let Some(replay) = self.capture.take().and_then(ChatCapture::finish) {
                 self.queue.push_back(Ok(replay));
             }
         }

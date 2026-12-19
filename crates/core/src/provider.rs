@@ -17,8 +17,8 @@ pub const RETRYABLE_STATUSES: [u16; 5] = [429, 500, 502, 503, 529];
 /// Normalized reasoning effort requested for a completion.
 ///
 /// Ordered weakest → strongest: `Minimal` < `Low` < `Medium` < `High` < `XHigh` <
-/// `Max`. `Minimal` is kept for provider-level compatibility; the desktop
-/// exposes `Default` (no explicit effort, i.e. `None`) plus `Low`–`Max`.
+/// `Max`. The desktop exposes `Default` (no explicit effort, i.e. `None`)
+/// plus the levels declared by the selected model.
 ///
 /// Wire/config spelling follows OpenAI's `reasoning_effort` values: `xhigh`
 /// (not `x_high`) and `max`, alongside `minimal`/`low`/`medium`/`high`.

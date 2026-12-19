@@ -1,0 +1,497 @@
+//! Fit an output allowance to the actual provider-visible prompt. The model
+//! catalog describes ceilings. On strict APIs the input and requested reply
+//! share one window, even on the first turn.
+
+use super::compaction::{context_usage, usage_tokens};
+use super::view::step_reports;
+use crate::{CompletionRequest, Message, MessagePart, ModelSpec, Role};
+use serde_json::Value;
+use std::fmt::{self, Write};
+use uuid::Uuid;
+
+// OpenCode session/model-request.ts and session/compaction.ts use these
+// limits, a 1% turn reserve and a 15% margin on estimated input only.
+const DEFAULT_OUTPUT: u32 = 32_000;
+const MAX_OUTPUT: u32 = 256_000;
+const MIN_OUTPUT: u64 = 1_024;
+const SUMMARY_ALLOWANCE: u64 = 32_000;
+const IMAGE_TOKENS: u64 = 1_500;
+const PDF_TOKENS: u64 = 2_000;
+
+#[derive(Clone, Copy)]
+pub(super) struct Header {
+    assistant: Uuid,
+    tokens: u64,
+}
+
+struct Input {
+    measured: u64,
+    estimated: u64,
+}
+
+impl Input {
+    fn whole(request: &CompletionRequest, header: u64) -> Self {
+        Self {
+            measured: 0,
+            estimated: header.saturating_add(messages(&request.messages)),
+        }
+    }
+
+    fn since_step(
+        request: &CompletionRequest,
+        history: &[Message],
+        adapter: &str,
+        current_header: u64,
+        previous: Option<Header>,
+    ) -> Option<Self> {
+        // Some compatible gateways omit usage intermittently. Keep the
+        // earlier valid reading and estimate all unmeasured messages since.
+        let (row, _, usage) = step_reports(history)
+            .take_while(|(_, model, _)| *model == request.model_id)
+            .find(|(row, _, usage)| {
+                row.role == Role::Assistant
+                    && (usage.input_tokens != 0
+                        || usage.cache_read_tokens != 0
+                        || usage.cache_write_tokens != 0)
+            })?;
+        let usage = context_usage(adapter, usage);
+        let measured = usage_tokens(&usage);
+        let prompt = measured.saturating_sub(u64::from(usage.output_tokens));
+        let index = request
+            .messages
+            .iter()
+            .rposition(|message| message.id == row.id)?;
+        // The previous prompt already included its instructions and tools.
+        // Count additions (e.g. a mode switch or last-step reminder) once.
+        // For a resumed session the only known upper bound on that earlier
+        // header is the provider's measured prompt.
+        let old_header = previous
+            .filter(|header| header.assistant == row.id)
+            .map_or(prompt, |header| header.tokens);
+        let added = current_header.saturating_sub(old_header);
+        Some(Self {
+            measured,
+            estimated: added.saturating_add(messages(&request.messages[index + 1..])),
+        })
+    }
+
+    fn fit(&self, window: u32, maximum: u32, summary: bool) -> u32 {
+        if window == 0 {
+            return maximum;
+        }
+        let window = u64::from(window);
+        let usable = if summary { window } else { window * 99 / 100 };
+        let padded = self.estimated.saturating_mul(115).div_ceil(100);
+        let room = usable.saturating_sub(self.measured).saturating_sub(padded);
+        // Near a full window, drop the estimate margin before squeezing
+        // the useful reply floor. A strict provider may reject even the
+        // floor itself, so also bound it to unpadded room when necessary.
+        let raw = window
+            .saturating_sub(self.measured)
+            .saturating_sub(self.estimated);
+        let floor = if summary {
+            SUMMARY_ALLOWANCE
+        } else {
+            MIN_OUTPUT
+        };
+        room.max(raw.min(floor)).max(1).min(u64::from(maximum)) as u32
+    }
+}
+
+fn ceiling(model: &ModelSpec, request: &CompletionRequest) -> u32 {
+    let configured = match model.max_output {
+        0 => DEFAULT_OUTPUT,
+        value => value,
+    };
+    let requested = match request.max_tokens {
+        0 => configured,
+        value => value,
+    };
+    configured.min(requested).min(MAX_OUTPUT)
+}
+
+/// The returned header belongs only to a completed step. A pre-stream repair
+/// must not replace the last successful measurement with a rejected request.
+pub(super) fn fit_step(
+    request: &mut CompletionRequest,
+    model: &ModelSpec,
+    adapter: &str,
+    history: &[Message],
+    previous: Option<Header>,
+    assistant: Uuid,
+) -> Header {
+    let header = Header {
+        assistant,
+        tokens: header_tokens(request),
+    };
+    let input = Input::since_step(request, history, adapter, header.tokens, previous)
+        .unwrap_or_else(|| Input::whole(request, header.tokens));
+    let maximum = ceiling(model, request);
+    request.max_tokens = input.fit(model.context_window, maximum, false);
+    // Manual Claude thinking needs at least 1,024 thinking tokens and one
+    // answer token. Keep an otherwise valid budget from becoming a local
+    // preflight failure, so the provider's normal context recovery can run.
+    if adapter == "anthropic" && request.reasoning_effort.is_some() && maximum > 1_024 {
+        request.max_tokens = request.max_tokens.max(1_025);
+    }
+    header
+}
+
+/// Summaries and titles have distinct instructions, tool sets and message
+/// projections. Counts from a normal step cannot be used for either.
+pub(super) fn fit_summary(request: &mut CompletionRequest, model: &ModelSpec) {
+    let input = Input::whole(request, header_tokens(request));
+    request.max_tokens = input.fit(model.context_window, ceiling(model, request), true);
+}
+
+pub(super) fn fit_title(request: &mut CompletionRequest, model: &ModelSpec) {
+    let input = Input::whole(request, header_tokens(request));
+    request.max_tokens = input.fit(model.context_window, ceiling(model, request), false);
+}
+
+// Match the reference's rounded four UTF-16 units per token, without
+// allocating another copy of a large transcript or any base64 payload.
+fn units(text: &str) -> u64 {
+    if text.is_ascii() {
+        text.len() as u64
+    } else {
+        text.encode_utf16().count() as u64
+    }
+}
+
+fn tokens(chars: u64) -> u64 {
+    chars.saturating_add(2) / 4
+}
+
+fn json_units(value: &Value) -> u64 {
+    struct Counter(u64);
+    impl Write for Counter {
+        fn write_str(&mut self, text: &str) -> fmt::Result {
+            self.0 = self.0.saturating_add(units(text));
+            Ok(())
+        }
+    }
+    let mut count = Counter(0);
+    if write!(&mut count, "{value}").is_err() {
+        return u64::MAX;
+    }
+    count.0
+}
+
+fn header_tokens(request: &CompletionRequest) -> u64 {
+    request
+        .tools
+        .iter()
+        .fold(tokens(units(&request.system_prompt)), |total, tool| {
+            let chars = units(&tool.name)
+                .saturating_add(units(&tool.description))
+                .saturating_add(json_units(&tool.parameters));
+            total.saturating_add(tokens(chars))
+        })
+}
+
+fn messages(rows: &[Message]) -> u64 {
+    rows.iter()
+        .flat_map(|row| &row.parts)
+        .fold(0_u64, |total, part| {
+            let count = match part {
+                MessagePart::Text { text } | MessagePart::Reasoning { text, .. } => {
+                    tokens(units(text))
+                }
+                MessagePart::Compaction { summary, .. } => tokens(units(summary)),
+                MessagePart::ToolCall {
+                    name, arguments, ..
+                } => tokens(units(name).saturating_add(json_units(arguments))),
+                MessagePart::ToolResult { output, images, .. } => tokens(units(output))
+                    .saturating_add(IMAGE_TOKENS.saturating_mul(images.len() as u64)),
+                MessagePart::Image { .. } => IMAGE_TOKENS,
+                MessagePart::Document { .. } => PDF_TOKENS,
+                MessagePart::StepMeta { .. } | MessagePart::ProviderReplay(_) => 0,
+            };
+            total.saturating_add(count)
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ProviderReplay, ReasoningEffort, ToolDefinition, ToolResultImage};
+    use serde_json::json;
+
+    fn row(id: u128, role: Role, parts: Vec<MessagePart>) -> Message {
+        Message {
+            id: Uuid::from_u128(id),
+            session_id: Uuid::from_u128(42),
+            role,
+            parts,
+            created_at: 0,
+        }
+    }
+
+    fn request(messages: Vec<Message>) -> CompletionRequest {
+        CompletionRequest {
+            model_id: "model".into(),
+            system_prompt: String::new(),
+            messages,
+            tools: Vec::new(),
+            max_tokens: 0,
+            temperature: None,
+            reasoning_effort: None,
+            prompt_cache_breakpoints: Vec::new(),
+        }
+    }
+
+    fn model(context_window: u32, max_output: u32) -> ModelSpec {
+        serde_json::from_value(json!({
+            "id":"model","provider":"mock","context_window":context_window,"max_output":max_output
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn ceilings_caps_rounding_and_near_full_windows() {
+        let mut req = request(vec![]);
+        assert_eq!(ceiling(&model(0, 0), &req), 32_000);
+        assert_eq!(ceiling(&model(0, 4_194_304), &req), 256_000);
+        req.max_tokens = 2_048;
+        assert_eq!(ceiling(&model(0, 0), &req), 2_048);
+        assert_eq!(ceiling(&model(0, 512), &req), 512);
+        let input = Input {
+            measured: 2_000,
+            estimated: 1_001,
+        };
+        assert_eq!(input.fit(0, 32_000, false), 32_000);
+        assert_eq!(input.fit(10_001, 10_000, false), 6_748);
+        assert_eq!(input.fit(10_001, 512, false), 512);
+        assert_eq!(
+            Input {
+                measured: 0,
+                estimated: 8_900
+            }
+            .fit(10_000, 10_000, false),
+            1_024
+        );
+        assert_eq!(
+            Input {
+                measured: 9_990,
+                estimated: 0
+            }
+            .fit(10_000, 10_000, false),
+            10
+        );
+        assert_eq!(
+            Input {
+                measured: u64::MAX,
+                estimated: u64::MAX
+            }
+            .fit(10_000, 10_000, false),
+            1
+        );
+    }
+
+    #[test]
+    fn first_prompt_counts_wire_text_tools_and_media_without_copying_private_payloads() {
+        let long = "x".repeat(128_000);
+        let args = json!({"path":"λ/🌱","flags":[1,true,"a\\b"]});
+        assert_eq!(json_units(&args), units(&args.to_string()));
+        assert_eq!(units("X🌱"), 3);
+        let mut req = request(vec![
+            row(
+                1,
+                Role::User,
+                vec![
+                    MessagePart::text("abcd"),
+                    MessagePart::image("image/png", &long, None),
+                    MessagePart::document("application/pdf", &long, None),
+                ],
+            ),
+            row(
+                2,
+                Role::Assistant,
+                vec![
+                    MessagePart::reasoning("word", Some(long.clone())),
+                    MessagePart::ProviderReplay(ProviderReplay {
+                        provider: "opaque".into(),
+                        data: json!({"secret":long}),
+                    }),
+                    MessagePart::tool_call("id", "read", args.clone()),
+                ],
+            ),
+            row(
+                3,
+                Role::Tool,
+                vec![MessagePart::tool_result_with_images(
+                    "id",
+                    "read",
+                    "done",
+                    false,
+                    false,
+                    vec![ToolResultImage::new("image/png", &long, None)],
+                )],
+            ),
+        ]);
+        req.system_prompt = "code".repeat(20);
+        req.tools
+            .push(ToolDefinition::new("read", "file", args.clone()));
+        let expected =
+            20 + tokens(8 + json_units(&args)) + 3 + tokens(4 + json_units(&args)) + 5_000;
+        let before = serde_json::to_value(&req.messages).unwrap();
+        fit_step(
+            &mut req,
+            &model(100_000, 100_000),
+            "mock",
+            &[],
+            None,
+            Uuid::from_u128(4),
+        );
+        assert_eq!(
+            u64::from(req.max_tokens),
+            99_000 - (expected * 115).div_ceil(100)
+        );
+        assert_eq!(serde_json::to_value(&req.messages).unwrap(), before);
+    }
+
+    #[test]
+    fn measured_usage_includes_output_adds_new_results_and_counts_cached_input_only_once() {
+        let prior = row(
+            1,
+            Role::Assistant,
+            vec![
+                MessagePart::text("old".repeat(10_000)),
+                MessagePart::step_meta("model", 4_000, 200, 1_500, 100, 0.0),
+            ],
+        );
+        let history = vec![
+            prior.clone(),
+            row(
+                2,
+                Role::Tool,
+                vec![MessagePart::tool_result(
+                    "call",
+                    "read",
+                    "file".repeat(100),
+                    false,
+                    false,
+                )],
+            ),
+        ];
+        let req = request(history.clone());
+        for (adapter, measured) in [("openai_compat", 4_200), ("anthropic", 5_800)] {
+            let input = Input::since_step(
+                &req,
+                &history,
+                adapter,
+                500,
+                Some(Header {
+                    assistant: prior.id,
+                    tokens: 200,
+                }),
+            )
+            .unwrap();
+            assert_eq!(input.measured, measured);
+            assert_eq!(input.estimated, 400);
+            let resumed = Input::since_step(&req, &history, adapter, 500, None).unwrap();
+            assert_eq!(resumed.estimated, 100);
+        }
+    }
+
+    #[test]
+    fn stale_usage_after_compaction_model_switch_or_missing_input_is_ignored() {
+        let anchor = row(
+            2,
+            Role::Assistant,
+            vec![MessagePart::step_meta("model", 9_000, 80, 0, 0, 0.0)],
+        );
+        let old = row(1, Role::User, vec![MessagePart::text("prior")]);
+        let summary = row(
+            3,
+            Role::User,
+            vec![MessagePart::compaction("recap", old.id)],
+        );
+        let history = vec![old, anchor.clone(), summary];
+        let mut req = request(crate::agent::view::provider_visible_messages(&history));
+        assert_eq!(
+            req.messages[1].id, anchor.id,
+            "retained tail precedes the persisted summary"
+        );
+        assert!(Input::since_step(&req, &history, "mock", 0, None).is_none());
+        req.model_id = "new-model".into();
+        assert!(Input::since_step(&req, &[anchor], "mock", 0, None).is_none());
+        req.messages = vec![row(
+            4,
+            Role::Assistant,
+            vec![MessagePart::step_meta("new-model", 0, 99, 0, 0, 0.0)],
+        )];
+        assert!(Input::since_step(&req, &req.messages, "mock", 0, None).is_none());
+    }
+
+    #[test]
+    fn missing_usage_estimates_the_unreported_reply_since_the_last_measurement() {
+        let req = request(vec![
+            row(
+                1,
+                Role::Assistant,
+                vec![MessagePart::step_meta("model", 4_000, 100, 0, 0, 0.0)],
+            ),
+            row(2, Role::User, vec![MessagePart::text("next")]),
+            row(
+                3,
+                Role::Assistant,
+                vec![
+                    MessagePart::text("word".repeat(30)),
+                    MessagePart::step_meta("model", 0, 0, 0, 0, 0.0),
+                ],
+            ),
+        ]);
+        let estimate = Input::since_step(&req, &req.messages, "mock", 0, None).unwrap();
+        assert_eq!(estimate.measured, 4_100);
+        assert_eq!(estimate.estimated, 31);
+    }
+
+    #[test]
+    fn auxiliary_requests_keep_their_caps_and_do_not_reuse_main_step_usage() {
+        let mut summary = request(vec![
+            row(
+                1,
+                Role::User,
+                vec![MessagePart::text("word".repeat(85_000))],
+            ),
+            row(
+                2,
+                Role::Assistant,
+                vec![MessagePart::step_meta("model", 999, 10, 0, 0, 0.0)],
+            ),
+        ]);
+        fit_summary(&mut summary, &model(100_000, 100_000));
+        assert_eq!(summary.max_tokens, 15_000);
+        let mut title = request(vec![row(
+            3,
+            Role::User,
+            vec![MessagePart::text("word".repeat(180))],
+        )]);
+        title.max_tokens = 2_048;
+        fit_title(&mut title, &model(1_500, 16_000));
+        assert_eq!(title.max_tokens, 1_278);
+        fit_title(&mut title, &model(1_500, 128));
+        assert_eq!(title.max_tokens, 128);
+    }
+
+    #[test]
+    fn explicit_anthropic_thinking_keeps_room_for_the_required_answer_token() {
+        let mut req = request(vec![row(
+            1,
+            Role::User,
+            vec![MessagePart::text("word".repeat(9_000))],
+        )]);
+        req.reasoning_effort = Some(ReasoningEffort::High);
+        fit_step(
+            &mut req,
+            &model(10_000, 10_000),
+            "anthropic",
+            &[],
+            None,
+            Uuid::from_u128(2),
+        );
+        assert_eq!(req.max_tokens, 1_025);
+    }
+}

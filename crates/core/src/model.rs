@@ -34,6 +34,14 @@ pub struct ModelSpec {
     pub max_output: u32,
     #[serde(default)]
     pub supports_thinking: bool,
+    /// Explicit selectable levels for this route. An empty list means the
+    /// provider chooses. Absence preserves the legacy catalog defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_efforts: Option<Vec<ReasoningEffort>>,
+    /// Retained for historical lookup only. The replacement is a suggestion
+    /// and must never be substituted automatically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_replacement: Option<String>,
     #[serde(default)]
     pub supports_caching: bool,
     #[serde(default)]
@@ -52,37 +60,48 @@ pub struct ModelCatalog {
 }
 
 impl ModelSpec {
-    /// Whether the desktop should offer reasoning variants for this model.
-    ///
-    /// Extended-thinking Anthropic models qualify via `supports_thinking`.
-    /// Models served by the `meta` provider (Muse Ember) reason even though the
-    /// catalog keeps `supports_thinking = false` for them, so they qualify by
-    /// provider id as well. Everything else (e.g. `gpt-4.1`) is non-reasoning
-    /// and only exposes the implicit `Default` variant.
+    /// Explain a retired catalog entry before attempting a paid request.
+    pub fn retirement_notice(&self) -> Option<String> {
+        self.retired_replacement.as_ref().map(|replacement| {
+            format!("Model `{}` has been retired by `{}`. Choose `{replacement}` or another available model.", self.id, self.provider)
+        })
+    }
+
+    /// Whether this model has any controls beyond the provider default.
     pub fn supports_reasoning_effort(&self) -> bool {
-        self.supports_thinking || self.provider == "meta"
+        match &self.reasoning_efforts {
+            Some(levels) => !levels.is_empty(),
+            None => self.supports_thinking || self.provider == "meta",
+        }
     }
 
     /// Selectable non-default reasoning efforts, weakest → strongest.
     ///
-    /// Empty for non-reasoning models. `Default` (no explicit effort) is always
-    /// implicit first and maps to `None`; the desktop DTO prepends it.
+    /// The implicit Default always omits the effort from the request.
+    /// Custom catalogs without explicit levels retain the original choices.
     pub fn reasoning_efforts(&self) -> Vec<ReasoningEffort> {
-        if self.supports_reasoning_effort() {
-            vec![
-                ReasoningEffort::Low,
-                ReasoningEffort::Medium,
-                ReasoningEffort::High,
-                ReasoningEffort::XHigh,
-                ReasoningEffort::Max,
-            ]
-        } else {
-            Vec::new()
+        use ReasoningEffort::{High, Low, Max, Medium, Minimal, XHigh};
+        let levels = [Minimal, Low, Medium, High, XHigh, Max];
+        match &self.reasoning_efforts {
+            Some(allowed) => levels
+                .into_iter()
+                .filter(|level| allowed.contains(level))
+                .collect(),
+            None if self.supports_reasoning_effort() => levels[1..].to_vec(),
+            None => Vec::new(),
         }
     }
 }
 
 impl ModelCatalog {
+    /// Models available for new work, in catalog order. Historical model
+    /// lookups and cost calculations still use the full catalog.
+    pub fn selectable_models(&self) -> impl Iterator<Item = &ModelSpec> {
+        self.models
+            .iter()
+            .filter(|model| model.retired_replacement.is_none())
+    }
+
     /// Look up a model by its stable id.
     pub fn model(&self, id: &str) -> Option<&ModelSpec> {
         self.models.iter().find(|model| model.id == id)

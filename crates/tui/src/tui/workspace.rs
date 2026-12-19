@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use uuid::Uuid;
 
-use super::state::{AppState, Effect, NoticeKind, Overlay, UserShell};
+use super::state::{AppState, Effect, NoticeKind, Overlay};
 
 /// Read-only sources for the workspace picker.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -138,15 +138,7 @@ impl AppState {
     pub(super) fn workspace_idle(&self, session: Uuid) -> bool {
         self.session_id == Some(session)
             && self.worker_parent.is_none()
-            && self.user_shell == UserShell::Off
-            && !self.busy
-            && !self.cancelling
-            && self.pending_permission.is_none()
-            && self.permission_backlog.is_empty()
-            && self.pending_question.is_none()
-            && self.question_backlog.is_empty()
-            && self.pending_secret.is_none()
-            && self.secret_backlog.is_empty()
+            && self.tab_idle()
             && !self.overlay.is_modal()
     }
 

@@ -36,6 +36,7 @@ import {
   FOLLOW_UP_BEHAVIOR_OPTIONS,
   INTERFACE_LAYOUT_OPTIONS,
   INTERFACE_LAYOUT_NOTE,
+  TIMELINE_WIDTH_OPTIONS,
   questionSubmitKeyNote,
   questionSubmitKeyOptions,
   COLOR_SCHEME_OPTIONS,
@@ -903,6 +904,69 @@ export function PreferencesPanel({
             )}
           </div>
         </div>
+      </div>
+    </section>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Timeline
+// ---------------------------------------------------------------------------
+
+export function TimelinePanel({
+  preferences,
+  onChangePreferences,
+}: {
+  preferences: UiPreferences;
+  onChangePreferences: (patch: Partial<UiPreferences>) => void;
+}) {
+  return (
+    <section aria-labelledby="settings-timeline-title">
+      <div className="settings-page-head">
+        <div>
+          <h3 id="settings-timeline-title" className="settings-page-title">Timeline</h3>
+          <p className="muted settings-page-sub">These reading preferences apply to all chats on this device.</p>
+        </div>
+      </div>
+      <div className="card settings-pref-card settings-timeline" role="group" aria-label="Timeline">
+        <Row title="Timeline width" className="settings-timeline-width"
+          description="Set the maximum width of messages and the composer.">
+          <SegmentedControl
+            label="Timeline width"
+            value={preferences.timelineWidth}
+            options={TIMELINE_WIDTH_OPTIONS}
+            onChange={(timelineWidth) => onChangePreferences({ timelineWidth })}
+          />
+        </Row>
+        <Row title="Wrap code blocks" description="Wrap long lines of code to fit the chat.">
+          <ToggleSwitch
+            label="Wrap code blocks"
+            checked={preferences.wrapCodeBlocks}
+            onChange={(wrapCodeBlocks) => onChangePreferences({ wrapCodeBlocks })}
+          />
+        </Row>
+        <Row title="Wrap file lines" description="Fit long source lines to the width of the file viewer.">
+          <ToggleSwitch
+            label="Wrap file lines"
+            checked={preferences.wrapFileLines}
+            onChange={(wrapFileLines) => onChangePreferences({ wrapFileLines })}
+          />
+        </Row>
+        <Row title="Collapse long messages" description="Show the first eight lines of your messages over 12 lines.">
+          <ToggleSwitch
+            label="Collapse long messages"
+            checked={preferences.foldUserMessages}
+            onChange={(foldUserMessages) => onChangePreferences({ foldUserMessages })}
+          />
+        </Row>
+        <Row title="Scroll to bottom on send"
+          description="Jump to the latest message when you send while reading earlier replies.">
+          <ToggleSwitch
+            label="Scroll to bottom on send"
+            checked={preferences.scrollToBottomOnSubmit}
+            onChange={(scrollToBottomOnSubmit) => onChangePreferences({ scrollToBottomOnSubmit })}
+          />
+        </Row>
       </div>
     </section>
   );

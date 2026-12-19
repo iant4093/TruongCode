@@ -14,6 +14,8 @@ const MAX_BYTES: usize = 16 * 1024;
 pub(super) struct Followups {
     drafts: HashMap<Uuid, VecDeque<String>>,
     active: Option<(Uuid, u64)>,
+    /// Invalidates position-based editor actions across mutations and turns.
+    revision: Uuid,
 }
 
 impl fmt::Debug for Followups {
@@ -26,12 +28,27 @@ impl fmt::Debug for Followups {
 
 impl Followups {
     pub(super) fn begin(&mut self, session: Uuid, job: u64, from_queue: bool) {
+        self.revision = Uuid::new_v4();
         // A normal Enter never re-arms a paused queue.
         self.active = (from_queue || !self.drafts.contains_key(&session)).then_some((session, job));
     }
 
     pub(super) fn pause(&mut self) {
+        self.revision = Uuid::new_v4();
         self.active = None;
+    }
+
+    pub(super) fn revision(&self) -> Uuid {
+        self.revision
+    }
+
+    /// Invalidate a pending add even for an empty queue. The user can still
+    /// stage the first draft after answering the request.
+    pub(super) fn interrupt(&mut self, session: Uuid) {
+        self.revision = Uuid::new_v4();
+        if self.waiting(session) {
+            self.active = None;
+        }
     }
 
     pub(super) fn forget(&mut self, session: Uuid) {
@@ -45,75 +62,86 @@ impl Followups {
         self.active.is_some_and(|(id, _)| id == session)
     }
 
-    fn pop(&mut self, session: Uuid) -> Option<String> {
+    pub(super) fn waiting(&self, session: Uuid) -> bool {
+        self.drafts.contains_key(&session)
+    }
+
+    pub(super) fn list(&self, session: Uuid) -> Option<&VecDeque<String>> {
+        self.drafts.get(&session)
+    }
+
+    pub(super) fn move_prompt(
+        &mut self,
+        session: Uuid,
+        index: usize,
+        earlier: bool,
+    ) -> Option<usize> {
         let list = self.drafts.get_mut(&session)?;
-        let prompt = list.pop_front();
+        let next = index.checked_add_signed(if earlier { -1 } else { 1 })?;
+        if index >= list.len() || next >= list.len() {
+            return None;
+        }
+        list.swap(index, next);
+        self.revision = Uuid::new_v4();
+        Some(next)
+    }
+
+    pub(super) fn remove(&mut self, session: Uuid, index: usize) -> Option<String> {
+        let list = self.drafts.get_mut(&session)?;
+        let prompt = list.remove(index)?;
+        self.revision = Uuid::new_v4();
         if list.is_empty() {
             self.drafts.remove(&session);
         }
-        prompt
+        Some(prompt)
     }
+}
+
+fn plain_prompt(draft: &str) -> bool {
+    let text = draft.trim_start();
+    !text.is_empty() && !text.starts_with(['/', '!'])
 }
 
 impl AppState {
     pub(super) fn queued(&self) -> Option<&VecDeque<String>> {
-        self.followups.drafts.get(&self.session_id?)
+        self.followups.list(self.session_id?)
     }
 
     pub(super) fn queue_draft(&mut self, session: Uuid, job: u64) {
         let draft = self.composer.text();
-        let warning = if self.followups.active != Some((session, job)) {
-            if self.queued().is_some() {
-                "Queue paused. Restore with Ctrl+K in an empty prompt."
-            } else {
-                "Only a running chat can accept follow-ups. Your draft was kept."
-            }
-        } else if draft.len() > MAX_BYTES {
-            "A follow-up can contain up to 16 KiB. Your draft was kept."
-        } else if self.queued().is_some_and(|list| list.len() >= PER_SESSION) {
-            "Five follow-ups are already queued. Your draft was kept."
-        } else if self
-            .followups
-            .drafts
-            .values()
-            .map(VecDeque::len)
-            .sum::<usize>()
-            >= TOTAL
-        {
-            "Queue full. Restore pending prompts in other sessions first."
-        } else {
-            self.followups
+        let warning =
+            if self.session_id != Some(session) || self.followups.active != Some((session, job)) {
+                if self.queued().is_some() {
+                    "Queue paused. Review with Ctrl+X Q or restore with Ctrl+K."
+                } else {
+                    "Only a running chat can accept follow-ups. Your draft was kept."
+                }
+            } else if !plain_prompt(&draft) || self.has_files() || !self.overlay.is_none() {
+                "Only plain text can be queued. Your draft was kept."
+            } else if draft.len() > MAX_BYTES {
+                "A follow-up can contain up to 16 KiB. Your draft was kept."
+            } else if self.queued().is_some_and(|list| list.len() >= PER_SESSION) {
+                "Five follow-ups are already queued. Your draft was kept."
+            } else if self
+                .followups
                 .drafts
-                .entry(session)
-                .or_default()
-                .push_back(draft);
-            self.composer.clear();
-            return;
-        };
+                .values()
+                .map(VecDeque::len)
+                .sum::<usize>()
+                >= TOTAL
+            {
+                "Queue full. Restore pending prompts in other sessions first."
+            } else {
+                self.followups
+                    .drafts
+                    .entry(session)
+                    .or_default()
+                    .push_back(draft);
+                self.followups.revision = Uuid::new_v4();
+                self.composer.clear();
+                return;
+            };
         self.push_notice(NoticeKind::Warning, warning);
-    }
-
-    pub(super) fn restore_followup(&mut self) {
-        let Some(session) = self.session_id else {
-            return;
-        };
-        if self.queued().is_none() {
-            return;
-        }
-        if !self.composer.is_empty() || self.has_files() {
-            self.push_notice(
-                NoticeKind::Warning,
-                "Empty the draft and remove staged files before restoring a follow-up.",
-            );
-            return;
-        }
-        if let Some(draft) = self.followups.pop(session) {
-            // Pause the remaining items so editing #1 never sends #2 first.
-            if self.queued().is_some() {
-                self.followups.pause();
-            }
-            self.composer.set_text(&draft);
-        }
     }
 
     pub(super) fn finish_followups(
@@ -128,17 +156,15 @@ impl AppState {
         self.followups.pause();
         if !completed
             || self.session_id != Some(session)
-            || self.busy
-            || self.cancelling
-            || self.pending_permission.is_some()
-            || self.pending_question.is_some()
-            || self.pending_secret.is_some()
+            || self.worker_parent.is_some()
+            || !self.tab_idle()
             || self.overlay.is_modal()
             || self.has_files()
+            || !plain_prompt(self.queued()?.front()?)
         {
             return None;
         }
-        let prompt = self.followups.pop(session)?.trim().to_owned();
+        let prompt = self.followups.remove(session, 0)?.trim().to_owned();
         self.composer.record_prompt(&prompt);
         self.transcript.push(TranscriptEntry::User {
             text: prompt.clone(),

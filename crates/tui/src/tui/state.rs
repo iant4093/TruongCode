@@ -141,9 +141,22 @@ pub enum TerminalAction {
     Suspend,
 }
 
+/// Navigation across currently open sessions in this workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TabAction {
+    Browse { query: String, focus: Option<Uuid> },
+    Select(Uuid),
+    Slot(usize),
+    Cycle { reverse: bool, unread: bool },
+    Close(Uuid),
+    Reopen,
+}
+
 /// One user-visible action the async host must perform against the runtime.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
+    /// Revalidate both sides before switching or closing an open session.
+    Tab { session: Uuid, action: TabAction },
     /// Ask for a local price confirmation without sending the draft.
     ReviewFast { session: Uuid, slash: bool },
     /// Authorize only the previously displayed review with this id.
@@ -168,8 +181,13 @@ pub enum Effect {
         message: Uuid,
         calls: Vec<String>,
     },
-    /// Stage a plain-text follow-up for the next successful turn boundary.
-    Queue { session: Uuid },
+    /// Revalidate the displayed session and pending prompts before editing.
+    Queue(super::queue::QueueRequest),
+    /// Browse already visible attachments or confirm removal of a staged file.
+    Media {
+        session: Uuid,
+        action: super::media::MediaAction,
+    },
     /// Stage a local image or PDF without starting a turn.
     AttachFile { session: Uuid, path: PathBuf },
     /// T98: run a typed custom command's expanded prompt with its
@@ -252,6 +270,10 @@ pub enum Effect {
     SwitchModel(String),
     /// Move through recent models without changing their order.
     CycleModel { reverse: bool },
+    /// Choose the next available favorite without altering favorite order.
+    CycleFavorite { session: Uuid, reverse: bool },
+    /// Explicit user action in the selected model picker.
+    FavoriteModel(super::models::FavoriteRequest),
     /// Answer a permission prompt through `PermissionEngine::respond`.
     AnswerPermission {
         /// Request id carried by `PermissionRequested`.
@@ -320,7 +342,7 @@ pub enum ToolStatus {
 }
 
 /// One collapsible tool-call card.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct ToolCard {
     /// Owning assistant message. Only live cards have a start instant.
     pub message_id: Option<Uuid>,
@@ -342,8 +364,8 @@ pub struct ToolCard {
     pub is_error: bool,
     /// Whether the tool output was truncated by the runtime.
     pub truncated: bool,
-    /// T75: tool-result image attachments. The TUI cannot render images, so
-    /// the card shows one `[image]` / `[image: name]` marker per image.
+    /// Tool-result images use text markers in the transcript. The media
+    /// browser can preview a visible result without reopening any paths.
     pub images: Vec<ToolResultImage>,
     /// Whether the card body is currently expanded.
     pub expanded: bool,
@@ -351,6 +373,16 @@ pub struct ToolCard {
     pub duration_ms: Option<u64>,
     /// Local receipt time of `ToolCallStarted` (for the running spinner).
     pub started_at: Option<Instant>,
+}
+
+impl std::fmt::Debug for ToolCard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ToolCard")
+            .field("message_id", &self.message_id)
+            .field("status", &self.status)
+            .field("images", &self.images.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl ToolCard {
@@ -542,6 +574,10 @@ pub struct Composer {
 }
 
 impl Composer {
+    pub(super) fn has_recall_draft(&self) -> bool {
+        self.history_pos.is_some() && !self.draft.is_empty()
+    }
+
     /// Current text.
     pub fn text(&self) -> String {
         self.chars.iter().collect()
@@ -602,6 +638,29 @@ impl Composer {
         self.chars.remove(self.cursor);
         self.history_pos = None;
         true
+    }
+
+    /// Remove the preceding whitespace-delimited word, preserving the next
+    /// word and the rest of a multiline draft. At a line break join lines.
+    pub(super) fn delete_previous_word(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let mut start = self.cursor;
+        if self.chars[start - 1] == '\n' {
+            start -= 1;
+        } else {
+            while start > 0
+                && self.chars[start - 1] != '\n'
+                && self.chars[start - 1].is_whitespace()
+            {
+                start -= 1;
+            }
+            while start > 0 && !self.chars[start - 1].is_whitespace() {
+                start -= 1;
+            }
+        }
+        self.replace_token(start, self.cursor, "");
     }
 
     /// Delete the character at the cursor; returns whether anything changed.
@@ -1060,8 +1119,18 @@ pub enum Overlay {
     None,
     /// Filter recent projects or select an existing checkout.
     Workspaces(super::workspace::WorkspaceMenu),
+    /// A live list of tab ids. Never copy parked drafts into this overlay.
+    Tabs {
+        query: String,
+        matches: Vec<Uuid>,
+        selected: usize,
+    },
     /// Price confirmation for a single direct prompt.
     Fast(Box<FastReview>),
+    /// Local, paused prompt queue. Never holds the queued prompts themselves.
+    Queue(super::queue::QueueMenu),
+    /// Visible attachments only, with a local first-frame thumbnail.
+    Media(super::media::MediaViewer),
     /// Slash-command palette filtered by `query`.
     Slash {
         /// Text typed after the leading `/`.
@@ -1172,6 +1241,9 @@ impl Overlay {
             self,
             Overlay::Model { .. }
                 | Overlay::Workspaces(_)
+                | Overlay::Tabs { .. }
+                | Overlay::Queue(_)
+                | Overlay::Media(_)
                 | Overlay::Fast(_)
                 | Overlay::Sessions { .. }
                 | Overlay::Agent { .. }
@@ -1225,6 +1297,8 @@ pub struct AppState {
     pub catalog_models: Vec<ModelSpec>,
     /// Newest explicit choices first. Cycling preserves this ordering.
     pub(super) recent_models: Vec<String>,
+    pub(super) favorites: super::favorites::Favorites,
+    pub(super) model_menu: super::models::ModelMenu,
     /// Display controls only, independent from model effort and tool execution.
     pub(super) view: super::display::TranscriptDisplay,
     /// Per-entry overrides belong to this replay only, never to settings.
@@ -1301,8 +1375,9 @@ pub struct AppState {
     /// Multi-line prompt composer.
     pub composer: Composer,
     /// Each fork has its own recall list. None stores ordinary chat history.
-    pub(super) fork_histories: HashMap<Option<Uuid>, Vec<String>>,
+    pub(super) tabs: super::tabs::Tabs,
     pub(super) followups: super::followups::Followups,
+    pub(super) media_history: super::media::MediaHistory,
     pub(super) pending_files: crate::cli::attachments::PendingFiles,
     stash: stash::Stash,
     /// First press time of an idle Esc / Ctrl+C double-tap.
@@ -1320,7 +1395,7 @@ pub struct AppState {
 #[derive(Default)]
 pub(super) struct WorkspaceInput {
     composer: Composer,
-    fork_histories: HashMap<Option<Uuid>, Vec<String>>,
+    tabs: super::tabs::Tabs,
     followups: super::followups::Followups,
     pending_files: crate::cli::attachments::PendingFiles,
     stash: stash::Stash,
@@ -1330,7 +1405,7 @@ impl AppState {
     pub(super) fn swap_workspace_input(&mut self, saved: &mut WorkspaceInput) {
         self.followups.pause();
         std::mem::swap(&mut self.composer, &mut saved.composer);
-        std::mem::swap(&mut self.fork_histories, &mut saved.fork_histories);
+        std::mem::swap(&mut self.tabs, &mut saved.tabs);
         std::mem::swap(&mut self.followups, &mut saved.followups);
         std::mem::swap(&mut self.pending_files, &mut saved.pending_files);
         std::mem::swap(&mut self.stash, &mut saved.stash);
@@ -1363,6 +1438,8 @@ impl AppState {
             model_id: String::new(),
             catalog_models: Vec::new(),
             recent_models: Vec::new(),
+            favorites: Default::default(),
+            model_menu: Default::default(),
             view: Default::default(),
             folded_summaries: HashMap::new(),
             commands: tui_builtin_commands(),
@@ -1400,8 +1477,9 @@ impl AppState {
             todos: Vec::new(),
             diagnostics: BTreeMap::new(),
             composer: Composer::default(),
-            fork_histories: HashMap::new(),
+            tabs: Default::default(),
             followups: Default::default(),
+            media_history: Default::default(),
             pending_files: Default::default(),
             stash: Default::default(),
             last_interrupt_at: None,
@@ -1425,7 +1503,10 @@ impl AppState {
 
     /// Set the catalog models offered by the model picker.
     pub fn with_catalog(mut self, models: Vec<ModelSpec>) -> Self {
-        self.catalog_models = models;
+        self.catalog_models = models
+            .into_iter()
+            .filter(|model| model.retired_replacement.is_none())
+            .collect();
         self
     }
 
@@ -1536,6 +1617,8 @@ impl AppState {
         if self.mode == mode {
             return Vec::new();
         }
+        // A prompt staged in Plan must never run automatically in Build.
+        self.interrupt_queue();
         self.mode = mode;
         vec![Effect::SetMode(mode)]
     }
@@ -1550,53 +1633,27 @@ impl AppState {
         self.set_mode(next)
     }
 
-    /// Record the active model after a successful runtime rebuild.
-    pub fn set_model(&mut self, model_id: &str) {
-        self.model_id = model_id.to_owned();
-        self.remember_model(model_id);
-    }
-
-    pub(super) fn remember_model(&mut self, id: &str) {
-        if !self.catalog_models.iter().any(|model| model.id == id) {
-            return;
-        }
-        self.recent_models.retain(|previous| previous != id);
-        self.recent_models.insert(0, id.to_owned());
-        self.recent_models.truncate(10);
-    }
-
-    /// Keep catalog order after the recent rows. Render and selection must
-    /// use the same ordering, even for an unavailable provider.
-    pub(super) fn model_picker_rows(&self) -> Vec<&ModelSpec> {
-        let mut rows: Vec<_> = self.catalog_models.iter().collect();
-        rows.sort_by_key(|model| {
-            self.recent_models
-                .iter()
-                .position(|id| id == &model.id)
-                .unwrap_or(usize::MAX)
-        });
-        rows
-    }
-
     /// Reset per-session state and load `messages` into the transcript.
     ///
     /// Used for startup, `/clear`, Ctrl+N and Ctrl+L session switches. The
-    /// prompt history survives session switches; the composer draft does not.
+    /// editor and its recall history are local to one workspace and chat.
     pub fn begin_session(&mut self, session: &SessionRecord, messages: &[Message]) {
-        if session.workspace_path != opencode_core::normalize_path(&self.workspace_root) {
+        let local = session.workspace_path == opencode_core::normalize_path(&self.workspace_root);
+        if local {
+            self.leave_tab();
+        } else {
             self.stash = Default::default();
+            self.tabs = Default::default();
+            self.followups = Default::default();
+            self.composer = Default::default();
+            self.pending_files = Default::default();
         }
         self.user_shell = UserShell::Off;
         self.followups.pause();
-        let bucket = |id| self.fork_histories.contains_key(&Some(id)).then_some(id);
-        let previous = self.session_id.and_then(bucket);
-        let next = bucket(session.id);
-        if previous != next {
-            self.fork_histories
-                .insert(previous, std::mem::take(&mut self.composer.history));
-            self.composer.history = std::mem::take(self.fork_histories.entry(next).or_default());
-        }
         self.session_id = Some(session.id);
+        self.model_menu.invalidate();
+        self.model_menu.query.clear();
+        self.model_menu.stored_model = session.model_id.clone();
         self.worker_parent = session.parent_id;
         self.session_title = session.title.clone();
         self.mode = session.mode;
@@ -1605,6 +1662,7 @@ impl AppState {
         // session explicitly selects one).
         self.active_agent = None;
         self.transcript.clear();
+        self.media_history = Default::default();
         self.folded_summaries.clear();
         self.tokens = TokenTotals::default();
         self.busy = false;
@@ -1632,8 +1690,6 @@ impl AppState {
         self.leader_at = None;
         self.last_interrupt_at = None;
         self.quit_armed = false;
-        self.composer.clear();
-        self.pending_files = Default::default();
         // Worker transcripts are explicitly opened for inspection. A replay
         // preference only limits conversations that can actually be resumed.
         let replay = match self.mini_replay {
@@ -1651,6 +1707,9 @@ impl AppState {
             _ => messages,
         };
         self.load_messages(replay);
+        if local {
+            self.enter_tab(session);
+        }
     }
 
     /// Rebuild transcript entries, tool cards and token totals from persisted
@@ -1679,15 +1738,29 @@ impl AppState {
                     }
                     (
                         Role::User,
-                        MessagePart::Image { name, .. } | MessagePart::Document { name, .. },
+                        MessagePart::Image {
+                            name,
+                            media_type,
+                            data,
+                        }
+                        | MessagePart::Document {
+                            name,
+                            media_type,
+                            data,
+                        },
                     ) => {
-                        // Only a display label, never the attachment bytes.
-                        let kind = if matches!(part, MessagePart::Document { .. }) {
-                            "PDF"
-                        } else {
-                            "image"
-                        };
-                        let text = match name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        let pdf = matches!(part, MessagePart::Document { .. });
+                        if self.session_id == Some(message.session_id) {
+                            self.media_history.record(
+                                self.transcript.len(),
+                                name.as_deref(),
+                                media_type,
+                                data,
+                                pdf,
+                            );
+                        }
+                        let kind = if pdf { "PDF" } else { "image" };
+                        let text = match super::media::safe_name(name.as_deref()) {
                             Some(name) => format!("[{kind}: {name}]"),
                             None => format!("[{kind}]"),
                         };
@@ -1783,12 +1856,13 @@ impl AppState {
 
     /// Fold one [`AgentEvent`] into the state.
     ///
-    /// Events whose session id differs from the active session are ignored so
-    /// a cancelled background turn can never leak into a newly selected
-    /// session. Events without a session id (`PermissionResolved`, global
+    /// Inactive tabs record activity only. A cancelled background turn must
+    /// never leak messages into another session.
+    /// Events without a session id (`PermissionResolved`, global
     /// `Error`) are always considered.
     pub fn apply_event(&mut self, event: &AgentEvent) {
         if let (Some(current), Some(event_session)) = (self.session_id, event_session(event)) {
+            self.tabs.observe(event, current, event_session);
             if current != event_session {
                 return;
             }
@@ -1891,14 +1965,7 @@ impl AppState {
                 }
             }
             AgentEvent::PermissionRequested { request } => {
-                if self.pending_permission.is_none() {
-                    self.pending_permission = Some(PermissionModal {
-                        request: request.clone(),
-                        answered: None,
-                    });
-                } else {
-                    self.permission_backlog.push_back(request.clone());
-                }
+                self.present_permission(request.clone());
             }
             AgentEvent::PermissionResolved { request_id, .. } => {
                 let matches_pending = self
@@ -2296,24 +2363,6 @@ impl AppState {
         self.scroll_back = 0;
     }
 
-    /// Open the model picker (from `/model`).
-    pub fn open_models(&mut self) {
-        self.reset_interrupt();
-        if self.catalog_models.is_empty() {
-            self.push_notice(
-                NoticeKind::Warning,
-                "No models are available in the loaded catalog",
-            );
-            return;
-        }
-        let selected = self
-            .model_picker_rows()
-            .iter()
-            .position(|model| model.id == self.model_id)
-            .unwrap_or(0);
-        self.overlay = Overlay::Model { selected };
-    }
-
     /// Open the T117 session manager with sessions already loaded (newest
     /// first). Starts in browse mode with an empty filter; typing any
     /// printable character begins filtering immediately.
@@ -2593,6 +2642,7 @@ impl AppState {
     /// renamed row selected, leave rename mode, and push a success notice.
     /// Works whether or not the overlay is still open.
     pub fn session_renamed(&mut self, updated: &SessionRecord) {
+        self.tabs.rename(updated);
         if self.session_id == Some(updated.id) {
             self.session_title = updated.title.clone();
         }
@@ -3163,12 +3213,21 @@ impl AppState {
         }
     }
 
+    fn interrupt_review(&mut self) {
+        self.interrupt_queue();
+        self.model_menu.invalidate();
+        if matches!(self.overlay, Overlay::Media(_)) {
+            self.close_media();
+        }
+    }
+
     /// T98: present a permission prompt from the active subtask child (its
     /// session id differs from the displayed parent). Mirrors the
     /// `PermissionRequested` branch of [`Self::apply_event`] without the
     /// session filter; `PermissionResolved` clears it through the normal
     /// reducer because that event carries no session id.
     pub fn present_permission(&mut self, request: PermissionRequest) {
+        self.interrupt_review();
         if self.pending_permission.is_none() {
             self.pending_permission = Some(PermissionModal {
                 request,
@@ -3182,6 +3241,7 @@ impl AppState {
     /// T101: open an announced ask-user form (or queue it behind the active
     /// one). Called by the host when the broker emits `QuestionEvent::Asked`.
     pub fn present_question(&mut self, pending: PendingQuestion) {
+        self.interrupt_review();
         if self.pending_question.is_none() {
             self.pending_question = Some(QuestionModal::open(pending));
         } else {
@@ -3251,6 +3311,7 @@ impl AppState {
     /// active one). Called by the host when the broker emits
     /// `SecretRequestEvent::Requested`.
     pub fn present_secret_request(&mut self, pending: PendingSecretRequest) {
+        self.interrupt_review();
         if self.pending_secret.is_none() {
             self.pending_secret = Some(SecretModal::open(pending));
         } else {
@@ -3346,6 +3407,13 @@ impl AppState {
     /// Move the selected row of the active popup/picker by `delta` rows,
     /// wrapping around the ends.
     pub fn move_overlay_selection(&mut self, delta: isize) {
+        if let Overlay::Model { selected } = self.overlay {
+            self.overlay = Overlay::Model {
+                selected: wrap_index(selected, self.model_picker_rows().len(), delta),
+            };
+            self.model_menu.invalidate();
+            return;
+        }
         let agent_rows = self.primary_agent_indices().len();
         let stashed = self.stash_len();
         match &mut self.overlay {
@@ -3365,12 +3433,21 @@ impl AppState {
                 let len = matches.len();
                 *selected = wrap_index(*selected, len, delta);
             }
-            Overlay::Model { selected } => {
-                let len = self.catalog_models.len();
-                *selected = wrap_index(*selected, len, delta);
-            }
+            Overlay::Model { .. } => {}
             Overlay::Workspaces(menu) => {
                 menu.selected = wrap_index(menu.selected, menu.matches.len(), delta);
+            }
+            Overlay::Queue(menu) => {
+                menu.selected = wrap_index(menu.selected, menu.matches.len(), delta);
+                menu.reset_selection();
+            }
+            Overlay::Media(menu) => {
+                menu.select(wrap_index(menu.selected, menu.rows.len(), delta));
+            }
+            Overlay::Tabs {
+                selected, matches, ..
+            } => {
+                *selected = wrap_index(*selected, matches.len(), delta);
             }
             Overlay::Sessions {
                 selected, matches, ..
@@ -3402,6 +3479,18 @@ impl AppState {
     /// it triggers (running a command, switching model/session, inserting a
     /// completed file path).
     pub fn accept_overlay_selection(&mut self) -> Vec<Effect> {
+        if matches!(self.overlay, Overlay::Queue(_)) {
+            return self.queue_request(super::queue::QueueAction::Restore);
+        }
+        if let Overlay::Tabs {
+            matches, selected, ..
+        } = &self.overlay
+        {
+            let Some(&id) = matches.get(*selected) else {
+                return Vec::new();
+            };
+            return self.tab_request(TabAction::Select(id), false);
+        }
         if let Overlay::Workspaces(menu) = &self.overlay {
             let Some(row) = menu.selection() else {
                 return Vec::new();
@@ -3467,16 +3556,23 @@ impl AppState {
                 Vec::new()
             }
             Overlay::Model { selected } => {
-                self.overlay = Overlay::None;
-                self.model_picker_rows()
+                let Some(model) = self
+                    .model_picker_rows()
                     .get(selected)
-                    .map(|model| Effect::SwitchModel(model.id.clone()))
-                    .into_iter()
-                    .collect()
+                    .map(|model| model.id.clone())
+                else {
+                    return Vec::new();
+                };
+                self.model_menu.pending = self.session_id.map(|session| (session, model.clone()));
+                self.overlay = Overlay::None;
+                vec![Effect::SwitchModel(model)]
             }
-            Overlay::Sessions { .. } | Overlay::Skills { .. } | Overlay::Workspaces(_) => {
-                Vec::new()
-            }
+            Overlay::Sessions { .. }
+            | Overlay::Skills { .. }
+            | Overlay::Workspaces(_)
+            | Overlay::Queue(_)
+            | Overlay::Media(_)
+            | Overlay::Tabs { .. } => Vec::new(),
             Overlay::Agent { selected } => {
                 self.overlay = Overlay::None;
                 let Some(index) = self.primary_agent_indices().get(selected).copied() else {
@@ -3528,6 +3624,8 @@ impl AppState {
                 SlashCommandKind::Builtin(
                     BuiltinCommand::Clear
                         | BuiltinCommand::Sessions
+                        | BuiltinCommand::Tabs
+                        | BuiltinCommand::Media
                         | BuiltinCommand::Timeline
                         | BuiltinCommand::Find
                         | BuiltinCommand::Parent
@@ -3553,6 +3651,9 @@ impl AppState {
                         | BuiltinCommand::Worktrees
                         | BuiltinCommand::Reload
                         | BuiltinCommand::Fast
+                        | BuiltinCommand::Tabs
+                        | BuiltinCommand::Queue
+                        | BuiltinCommand::Media
                 ) {
                     self.composer.clear();
                 }
@@ -3582,6 +3683,11 @@ impl AppState {
                     ),
                     BuiltinCommand::Reload => self.workspace_command(None, String::new(), true),
                     BuiltinCommand::Fast => self.review_fast(true),
+                    BuiltinCommand::Tabs => self.tab_command(""),
+                    BuiltinCommand::Queue => {
+                        self.queue_request(super::queue::QueueAction::Inspect { slash: true })
+                    }
+                    BuiltinCommand::Media => self.request_media(true),
                     BuiltinCommand::Help => {
                         self.open_help();
                         Vec::new()
@@ -3680,7 +3786,7 @@ impl AppState {
                 NoticeKind::Warning,
                 "Wait for the current turn before opening an editor.",
             );
-        } else if self.composer.history_pos.is_some() && !self.composer.draft.is_empty() {
+        } else if self.composer.has_recall_draft() {
             self.push_notice(
                 NoticeKind::Warning,
                 "Return to your draft with ↓ before editing.",

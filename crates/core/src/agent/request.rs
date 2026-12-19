@@ -13,9 +13,10 @@ use super::view::provider_visible_messages;
 
 /// Build the provider request for one step from the full conversation history.
 ///
-/// * `model_id`, `max_tokens` (`model.max_output`), `system_prompt`, `messages`
+/// * `model_id`, the initial output ceiling, `system_prompt`, `messages`
 ///   and the tool registry definitions come straight from the runner config /
-///   model catalog.
+///   model catalog. The runner fits the final output budget after attaching
+///   working-directory guidance, step limits and any media repairs.
 /// * `messages` is the **provider-visible** history after compaction (see
 ///   [`provider_visible_messages`]): the full history when nothing was
 ///   compacted, otherwise the latest [`MessagePart::Compaction`] summary message
@@ -207,6 +208,8 @@ mod tests {
             context_window: 100_000,
             max_output: 4096,
             supports_thinking,
+            reasoning_efforts: None,
+            retired_replacement: None,
             supports_caching,
             input_cost_per_mtok: 3.0,
             output_cost_per_mtok: 15.0,

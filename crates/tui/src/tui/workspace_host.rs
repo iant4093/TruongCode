@@ -210,6 +210,12 @@ impl Host {
         }
     }
 
+    pub(super) fn workspace_identity_matches(&self) -> bool {
+        self.state.workspace_root == self.runtime.workspace_root
+            && self.workspaces.current.is_some()
+            && self.workspaces.current == directory_id(&self.runtime.workspace_root).ok()
+    }
+
     pub(super) fn check_workspace_owner(&self, session: Uuid) -> Result<SessionRecord> {
         if self.session_id != session
             || self.runner.config().session_id != session
@@ -223,9 +229,7 @@ impl Host {
         {
             return Err(BUSY);
         }
-        if self.state.workspace_root != self.runtime.workspace_root
-            || Some(directory_id(&self.runtime.workspace_root)?) != self.workspaces.current
-        {
+        if !self.workspace_identity_matches() {
             return Err(STALE);
         }
         let current = self
@@ -504,6 +508,14 @@ impl Host {
             next.state.commands = std::mem::take(&mut self.state.commands);
             next.state.agents = std::mem::take(&mut self.state.agents);
             next.state.catalog_models = std::mem::take(&mut self.state.catalog_models);
+            next.state.model_menu = std::mem::take(&mut self.state.model_menu);
+            if next.state.model_menu.load_failed {
+                next.state
+                    .favorites
+                    .retain_catalog(&next.state.catalog_models);
+            } else {
+                next.state.favorites = std::mem::take(&mut self.state.favorites);
+            }
             next.state.workspace_files = std::mem::take(&mut self.state.workspace_files);
             next.state
                 .recent_models

@@ -63,6 +63,28 @@ impl AppState {
             form.error = None;
             return;
         }
+        if let super::state::Overlay::Media(menu) = &mut self.overlay {
+            menu.cancel_remove();
+            return;
+        }
+        if matches!(self.overlay, super::state::Overlay::Model { .. }) {
+            if self.pending_permission.is_none() {
+                self.edit_model_query(Some(text));
+            }
+            return;
+        }
+        if matches!(self.overlay, super::state::Overlay::Queue(_)) {
+            if self.pending_permission.is_none() {
+                self.edit_queue_query(Some(text));
+            }
+            return;
+        }
+        if matches!(self.overlay, super::state::Overlay::Tabs { .. }) {
+            if self.pending_permission.is_none() && text.len() <= MAX_PASTE_BYTES {
+                self.edit_tab_query(Some(text));
+            }
+            return;
+        }
         if let super::state::Overlay::Workspaces(menu) = &mut self.overlay {
             if self.pending_permission.is_none() && text.len() <= MAX_PASTE_BYTES {
                 menu.edit(Some(text));

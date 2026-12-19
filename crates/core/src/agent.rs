@@ -135,6 +135,7 @@
 //!   the first 60 normalized characters of the first user prompt, persists it
 //!   and emits `SessionUpdated`. `run_turn` never awaits it.
 
+mod budget;
 mod call;
 mod child_models;
 mod cwd;

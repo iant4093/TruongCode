@@ -16,8 +16,8 @@
 // is never run through Markdown at all — or a truncated final answer stays
 // plain/code. User text, reasoning, compaction summaries and tool output keep
 // their existing rendering (no diagrams).
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { MouseEvent as ReactMouseEvent } from 'react';
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type { MouseEvent as ReactMouseEvent, ReactNode } from 'react';
 import {
   Check,
   ChevronRight,
@@ -59,6 +59,7 @@ import {
 import { emitToast } from '../lib/toastBus';
 import { showContextMenu, toContextSections, type ContextMenuIcon } from './ContextMenu';
 import { MarkdownView } from './MarkdownView';
+import type { FileNavigation } from '../lib/fileNavigation';
 import { NoticeBanner } from './Notice';
 import { ToolTimeline } from './ToolTimeline';
 
@@ -175,6 +176,77 @@ function UserMessageText({
   );
 }
 
+/** Keep the message in the DOM so copying, quoting and selecting it work even
+ * when only eight lines are visible. Measure the unclipped inner element so
+ * narrowing the workbench can fold a wrapped paragraph without a render loop. */
+function FoldablePrompt({ text, reveal, onResize, children }: {
+  text: string;
+  reveal: boolean;
+  onResize?: () => void;
+  children: ReactNode;
+}) {
+  const id = useId();
+  const body = useRef<HTMLDivElement>(null);
+  const toggle = useRef<HTMLButtonElement>(null);
+  const pending = useRef<{ previousTop?: number } | null>(null);
+  const [expanded, setExpanded] = useState(false);
+  const [wrapped, setWrapped] = useState(false);
+  const long = useMemo(() => text.trimEnd().split(/\r\n?|\n/, 13).length > 12, [text]);
+  const foldable = !reveal && (long || wrapped);
+  const folded = foldable && !expanded;
+
+  useLayoutEffect(() => {
+    const node = body.current;
+    if (!node || long) return;
+    function measure() {
+      if (!node) return;
+      const line = Number.parseFloat(getComputedStyle(node).lineHeight);
+      setWrapped(line > 0 && node.offsetHeight > 12 * line + 1);
+    }
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [long, text]);
+
+  useLayoutEffect(() => {
+    const intent = pending.current;
+    if (!intent) return;
+    pending.current = null;
+    // Closing a prompt from below should keep the toggle near the pointer.
+    const button = toggle.current;
+    const scroller = button?.closest<HTMLElement>('.workbench-scroll');
+    if (folded && button && scroller && intent.previousTop !== undefined) {
+      const scale = scroller.clientWidth ? scroller.getBoundingClientRect().width / scroller.clientWidth : 1;
+      scroller.scrollTop += (button.getBoundingClientRect().top - intent.previousTop) / (scale || 1);
+    }
+    onResize?.();
+  }, [expanded, folded, onResize]);
+
+  function change(next: boolean) {
+    const scroller = body.current?.closest<HTMLElement>('.workbench-scroll');
+    const above = body.current && scroller && body.current.getBoundingClientRect().top < scroller.getBoundingClientRect().top;
+    pending.current = { previousTop: !next && above ? toggle.current?.getBoundingClientRect().top : undefined };
+    setExpanded(next);
+  }
+
+  return (
+    <>
+      <div id={id} className={`turn-bubble-text${folded ? ' is-folded' : ''}`}
+        onFocusCapture={() => { if (folded) change(true); }}>
+        <div ref={body}>{children}</div>
+      </div>
+      {foldable && (
+        <button type="button" ref={toggle} className="turn-fold-toggle" data-quote-ignore="true"
+          aria-controls={id} aria-expanded={expanded} onClick={() => change(!expanded)}>
+          {expanded ? 'Show less' : 'Read more'}
+        </button>
+      )}
+    </>
+  );
+}
+
 /**
  * One user image attachment in the transcript: a constrained thumbnail button
  * that opens the lightbox. `loading` shows a quiet shimmer until the data URL
@@ -236,6 +308,10 @@ function TurnCardImpl({
   onRewindHere,
   sessionLinks,
   onOpenSessionLink,
+  navigation,
+  foldUserMessages = false,
+  revealPrompts = false,
+  onPromptResize,
   onQuote,
   sendingImage = false,
   navigationTarget = false,
@@ -251,6 +327,10 @@ function TurnCardImpl({
   sessionLinks: ReadonlyMap<string, SessionLinkTarget>;
   /** T44: open a session from a chip (stable; App switches cross-workspace). */
   onOpenSessionLink: (sessionId: string) => void;
+  navigation?: FileNavigation;
+  foldUserMessages?: boolean;
+  revealPrompts?: boolean;
+  onPromptResize?: () => void;
   /** T46: add a selected passage or whole message to the composer's quote cards. */
   onQuote: (draft: QuoteDraft) => void;
   /**
@@ -429,9 +509,10 @@ function TurnCardImpl({
       },
       'select-all': {
         onSelect: () => {
-          const scope =
-            (isRequest ? target.closest('.turn-bubble') : target.closest('.turn-feed')) ??
-            event.currentTarget;
+          const bubble = target.closest('.turn-bubble');
+          const request = bubble?.querySelector('.turn-fold-toggle')
+            ? bubble.querySelector('.turn-bubble-text') : bubble;
+          const scope = (isRequest ? request : target.closest('.turn-feed')) ?? event.currentTarget;
           selectElementText(scope);
         },
       },
@@ -468,6 +549,9 @@ function TurnCardImpl({
         : 'Copy response';
   const copyTitle =
     copyState === 'copied' ? 'Copied' : copyState === 'failed' ? 'Copy failed' : 'Copy response';
+  const prompt = turn.request?.text ? (
+    <UserMessageText text={turn.request.text} sessionLinks={sessionLinks} onOpenSessionLink={onOpenSessionLink} />
+  ) : null;
 
   return (
     <article
@@ -517,15 +601,11 @@ function TurnCardImpl({
                 ))}
               </div>
             )}
-            {turn.request.text.length > 0 && (
-              <div className="turn-bubble-text">
-                <UserMessageText
-                  text={turn.request.text}
-                  sessionLinks={sessionLinks}
-                  onOpenSessionLink={onOpenSessionLink}
-                />
-              </div>
-            )}
+            {prompt && (foldUserMessages ? (
+              <FoldablePrompt text={turn.request.text} reveal={revealPrompts} onResize={onPromptResize}>
+                {prompt}
+              </FoldablePrompt>
+            ) : <div className="turn-bubble-text">{prompt}</div>)}
           </div>
         </div>
       )}
@@ -589,6 +669,7 @@ function TurnCardImpl({
                       <div className="compaction-body">
                         <MarkdownView
                           text={item.block.summary}
+                          navigation={navigation}
                           sessionLinks={sessionLinks}
                           onOpenSessionLink={onOpenSessionLink}
                         />
@@ -601,6 +682,7 @@ function TurnCardImpl({
                       key={item.block.id}
                       text={item.block.text}
                       sessionLinks={sessionLinks}
+                      navigation={navigation}
                       onOpenSessionLink={onOpenSessionLink}
                       mermaid="closed"
                     />
@@ -609,6 +691,7 @@ function TurnCardImpl({
                   <ToolTimeline
                     key={`tools-${item.tools[0]?.callId ?? itemIndex}`}
                     tools={item.tools}
+                    navigation={navigation}
                     selectedCallId={selectedCallId}
                     onSelectTool={onSelectTool}
                   />

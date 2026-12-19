@@ -92,6 +92,7 @@ import {
   RefreshCw,
   Search,
   Workflow,
+  WrapText,
   X,
 } from 'lucide-react';
 import type { OpenInEditor, WorkspaceFileContent, WorkspaceMedia } from '../contract';
@@ -181,6 +182,7 @@ import {
 } from './ContextMenu';
 
 import { FileSource, type FileContextActions } from './FileSource';
+import { FileFindBar, FileFindButton, useFileFind } from './FileFindBar';
 import { FileTabsBar, handleFileTabKey, type FileTabControls } from './FileTabsBar';
 import type { FilePosition } from '../lib/fileTabs';
 
@@ -214,6 +216,8 @@ export function FileViewer({
   onReveal,
   onOpenFile,
   fileContext,
+  wrapLines = false,
+  onWrapLinesChange,
 }: {
   tabs?: FileTabControls;
   suspended?: boolean;
@@ -221,6 +225,8 @@ export function FileViewer({
   position?: FilePosition;
   onRemember?: (position: FilePosition) => void;
   fileContext?: FileContextActions;
+  wrapLines?: boolean;
+  onWrapLinesChange?: (enabled: boolean) => void;
   /** Requested workspace-relative path (shown while loading / on error). */
   path: string;
   file: WorkspaceFileContent | null;
@@ -252,8 +258,6 @@ export function FileViewer({
   onOpenFile: (path: string, line?: number) => void;
 }) {
   const panelRef = useRef<HTMLDivElement>(null);
-  const controlsRef = useRef({ tabs, suspended });
-  controlsRef.current = { tabs, suspended };
   const closeRef = useRef<HTMLButtonElement>(null);
   const moreRef = useRef<HTMLButtonElement>(null);
   const [copied, setCopied] = useState(false);
@@ -463,6 +467,9 @@ export function FileViewer({
 
   const restored = useRef(false);
   const ready = targetReady && file !== null;
+  const find = useFileFind(ready && mode === 'source' && !file.binary ? file : null, tabs);
+  const controlsRef = useRef({ tabs, suspended, find });
+  controlsRef.current = { tabs, suspended, find };
   useLayoutEffect(() => {
     if (!ready || !onRemember) return;
     const scroll = panelRef.current?.querySelector<HTMLElement>('.file-viewer-code-wrap, .file-preview-scroll');
@@ -656,9 +663,11 @@ export function FileViewer({
       // menu is open it owns Escape/Tab/arrows and restores focus itself.
       if (getContextMenuRequest() !== null) return;
       if (current.tabs && !imageFullscreenRef.current && handleFileTabKey(event, current.tabs)) return;
+      if (!imageFullscreenRef.current && current.find.handleKey(event)) return;
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
+        if (event.repeat) return;
         // T113: the fullscreen image overlay is the topmost layer; Esc closes
         // only that overlay and restores focus to the expand button. A second
         // Esc closes the FileViewer as before.
@@ -1428,6 +1437,14 @@ export function FileViewer({
             </div>
           </div>
           <div className="file-viewer-actions">
+            <FileFindButton find={find} />
+            {find.available && onWrapLinesChange && (
+              <button type="button" className="icon-button file-wrap-toggle" aria-label="Wrap file lines"
+                aria-pressed={wrapLines} title={wrapLines ? 'Stop wrapping file lines' : 'Wrap file lines'}
+                onClick={() => onWrapLinesChange(!wrapLines)}>
+                <WrapText size={14} aria-hidden="true" />
+              </button>
+            )}
             <button
               type="button"
               className="icon-button file-viewer-refresh"
@@ -1528,6 +1545,7 @@ export function FileViewer({
           </div>
         </header>
 
+        <FileFindBar find={find} />
         {liveStatusVisible && (
           <div
             className="file-viewer-live"
@@ -1613,7 +1631,8 @@ export function FileViewer({
                   loaded in this read-only preview.
                 </div>
               )}
-              <FileSource file={file} context={fileContext} suspended={suspended} initialLine={line} />
+              <FileSource file={file} context={fileContext} suspended={suspended} initialLine={line}
+                find={find.position} wrapLines={wrapLines} />
             </>
           ) : null}
         </div>

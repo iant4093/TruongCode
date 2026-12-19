@@ -33,6 +33,9 @@ impl AppState {
             "models" => "model",
             "projects" | "project" => "open",
             "worktree" => "worktrees",
+            "tab" => "tabs",
+            "queued-prompts" => "queue",
+            "images" => "media",
             "thinking" | "effort" => "variants",
             "usage" => "status",
             "quit" | "q" => "exit",
@@ -84,6 +87,7 @@ impl AppState {
                     | "open"
                     | "worktrees"
                     | "reload"
+                    | "media"
             )
         {
             let index = self
@@ -94,7 +98,11 @@ impl AppState {
         }
         match name.to_ascii_lowercase().as_str() {
             "fast" => return Some(self.review_fast(true)),
-            "exit" | "status" | "parent" | "help" | "view" | "reload" => {
+            "tabs" => return Some(self.tab_command(args)),
+            "queue" => {
+                return Some(self.queue_request(super::queue::QueueAction::Inspect { slash: true }))
+            }
+            "exit" | "status" | "parent" | "help" | "view" | "reload" | "media" => {
                 self.push_notice(NoticeKind::Warning, format!("/{name} takes no arguments."));
             }
             "open" | "worktrees" => {

@@ -6,8 +6,9 @@
 // inspector without expanding the group. `todowrite` rows are hidden entirely;
 // the working plan lives in the inspector. Errors show a `N failed` marker and
 // auto-expand so they are never silent.
-import { useEffect, useId, useState } from 'react';
-import { ChevronRight, CircleCheck, CircleX, GitCompare, Loader2 } from 'lucide-react';
+import { useEffect, useId, useMemo, useState } from 'react';
+import { ChevronRight, CircleCheck, CircleX, FileText, GitCompare, Loader2 } from 'lucide-react';
+import { fileTargetLabel, toolFileTarget, type FileNavigation } from '../lib/fileNavigation';
 import { visibleToolRows, type ToolStepView } from '../lib/ledger';
 import { summarizeTools } from '../lib/toolSummary';
 import { formatDuration, summarizeToolCall } from '../lib/format';
@@ -33,16 +34,21 @@ export function ToolTimeline({
   tools,
   selectedCallId,
   onSelectTool,
+  navigation,
 }: {
   tools: readonly ToolStepView[];
   selectedCallId: string | null;
   onSelectTool: (callId: string) => void;
+  navigation?: FileNavigation;
 }) {
   const listId = useId();
   const [open, setOpen] = useState(false);
   const [previews, setPreviews] = useState<Record<string, boolean>>({});
   const summary = summarizeTools(tools);
   const rows = visibleToolRows(tools);
+  const targets = useMemo(() => open && navigation
+    ? new Map(tools.map((tool) => [tool.callId, toolFileTarget(tool, navigation.workspace)]))
+    : null, [open, tools, navigation]);
   const diffCallId = summary.diffCallId;
   // T75: a run that returned images (for example browser_screenshot) opens by
   // default so the attached thumbnails are visible without an extra click.
@@ -106,6 +112,7 @@ export function ToolTimeline({
       {open && (
         <ol id={listId} className="tool-steps">
           {rows.map((tool) => {
+            const file = targets?.get(tool.callId);
             const callSummary = summarizeToolCall(tool.name, tool.arguments);
             const selected = selectedCallId === tool.callId;
             const previewOpen = previews[tool.callId] === true;
@@ -161,6 +168,17 @@ export function ToolTimeline({
                       {tool.status === 'running' ? 'running…' : formatDuration(tool.durationMs)}
                     </span>
                   </button>
+                  {file && navigation && (
+                    <button
+                      type="button"
+                      className="icon-button tool-expand tool-open-file"
+                      aria-label={fileTargetLabel(file)}
+                      title={fileTargetLabel(file)}
+                      onClick={(event) => navigation.open(file, event.currentTarget)}
+                    >
+                      <FileText size={14} aria-hidden="true" />
+                    </button>
+                  )}
                   {hasPreview && (
                     <button
                       type="button"

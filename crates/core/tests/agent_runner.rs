@@ -633,6 +633,8 @@ fn default_model() -> ModelSpec {
         context_window: 200_000,
         max_output: 4096,
         supports_thinking: false,
+        reasoning_efforts: None,
+        retired_replacement: None,
         supports_caching: false,
         input_cost_per_mtok: 3.0,
         output_cost_per_mtok: 15.0,
@@ -1230,6 +1232,26 @@ async fn fast_mode_is_per_turn_and_actual_downgrades_determine_estimated_cost() 
 }
 
 #[tokio::test]
+async fn retired_model_rejects_before_recording_messages_or_accessing_a_provider() {
+    let model = ModelSpec {
+        retired_replacement: Some("supported-model".into()),
+        ..default_model()
+    };
+    let mut h = harness(Options::new(Vec::new()).with_model(model));
+    let error = h
+        .run("do not charge a different model")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("retired") && error.contains("supported-model"),
+        "{error}"
+    );
+    assert!(h.messages().is_empty());
+    assert!(h.provider.requests().is_empty());
+}
+
+#[tokio::test]
 async fn unsupported_fast_mode_rejects_before_history_or_provider_access() {
     let h = harness(Options::new(Vec::new()));
     assert!(!h.runner.supports_fast_mode());
@@ -1563,6 +1585,47 @@ async fn multi_step_tool_loop_dispatches_tools_pairs_results_and_builds_cache_br
 // ---------------------------------------------------------------------------
 // 3. Request construction
 // ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn shared_context_output_budget_accounts_for_the_prompt_then_only_fresh_tool_results() {
+    let output = "file".repeat(1_000);
+    let (read, _) = mock_read_tool("read", &output);
+    let model = ModelSpec {
+        context_window: 32_000,
+        max_output: 32_000,
+        ..default_model()
+    };
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![
+                call_start("c-read", "read"),
+                call_args("c-read", "{}"),
+                usage(6_100, 200),
+                done(),
+            ]),
+            Script::ok(vec![text("done"), done()]),
+        ])
+        .with_model(model)
+        .with_tools(vec![read])
+        .with_max_steps(4)
+        .with_system_prompt(&"SYS ".repeat(500)),
+    );
+    let outcome = h.run(&"task".repeat(200)).await.unwrap();
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+    let requests = h.requests();
+    assert_eq!(requests.len(), 2);
+    // 99% of the window minus the 700 raw prompt tokens, the tool
+    // definition, and the estimate margin. No extra provider round trip.
+    assert!((30_000..30_875).contains(&requests[0].max_tokens));
+    assert!(requests[1]
+        .messages
+        .iter()
+        .any(|row| row.parts.iter().any(|part| {
+            matches!(part, MessagePart::ToolResult { output: text, .. } if text == &output)
+        })));
+    // 31,680 usable - 6,300 provider-measured - 1,150 fresh result.
+    assert_eq!(requests[1].max_tokens, 24_230);
+}
 
 #[tokio::test]
 async fn request_construction_forwards_config_model_and_cache_breakpoints() {
