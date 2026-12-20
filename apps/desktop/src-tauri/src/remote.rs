@@ -47,7 +47,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{watch, Mutex};
 use uuid::Uuid;
 
-use crate::app::{AppRuntime, EffortTarget, ModelPresetInput};
+use crate::app::{AppRuntime, EffortTarget, ModelPresetInput, PAIRED_PROMPT_CHANGED};
+use crate::dto::SendPromptResult;
 
 pub const DEFAULT_PORT: u16 = 38421;
 pub const COOKIE_NAME: &str = "truongcode_remote";
@@ -81,7 +82,12 @@ pub trait RemoteBackend: Send + Sync {
     fn snapshot<'a>(&'a self) -> BoxFut<'a, Value>;
     fn home_overview<'a>(&'a self) -> BoxFut<'a, Value>;
     fn pending_permissions<'a>(&'a self) -> BoxFut<'a, Vec<Value>>;
-    fn send_prompt<'a>(&'a self, prompt: String) -> BoxFut<'a, ()>;
+    fn send_prompt<'a>(
+        &'a self,
+        prompt: String,
+        owner: EffortTarget,
+        mode: AgentMode,
+    ) -> BoxFut<'a, SendPromptResult>;
     fn cancel_turn<'a>(&'a self) -> BoxFut<'a, ()>;
     fn reply_permission<'a>(
         &'a self,
@@ -129,8 +135,13 @@ impl RemoteBackend for AppRuntime {
                 .collect())
         })
     }
-    fn send_prompt<'a>(&'a self, prompt: String) -> BoxFut<'a, ()> {
-        Box::pin(async move { AppRuntime::send_prompt(self, &prompt).await.map(|_| ()) })
+    fn send_prompt<'a>(
+        &'a self,
+        prompt: String,
+        owner: EffortTarget,
+        mode: AgentMode,
+    ) -> BoxFut<'a, SendPromptResult> {
+        Box::pin(self.send_paired_prompt(prompt, owner, mode))
     }
     fn cancel_turn<'a>(&'a self) -> BoxFut<'a, ()> {
         Box::pin(async move { AppRuntime::cancel_turn(self).await.map(|_| ()) })
@@ -725,8 +736,20 @@ async fn get_state(State(ctx): State<Arc<RemoteContext>>, headers: HeaderMap) ->
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PromptBody {
     prompt: String,
+    #[serde(default, deserialize_with = "present_value")]
+    target: Option<Value>,
+    #[serde(default, deserialize_with = "present_value")]
+    mode: Option<Value>,
+}
+
+fn paired_prompt_owner(snapshot: &Value) -> Result<(EffortTarget, AgentMode), ApiError> {
+    let owner = displayed_owner(snapshot, PAIRED_PROMPT_CHANGED)?;
+    let mode = serde_json::from_value(snapshot["mode"].clone())
+        .map_err(|_| ApiError::new(StatusCode::CONFLICT, PAIRED_PROMPT_CHANGED))?;
+    Ok((owner, mode))
 }
 
 async fn post_prompt(
@@ -740,11 +763,32 @@ async fn post_prompt(
     if body.prompt.trim().is_empty() {
         return Err(ApiError::bad("Prompt cannot be empty."));
     }
-    ctx.backend
-        .send_prompt(body.prompt)
+    // A legacy page has no target. Capture the current chat once on receipt.
+    // An incomplete or malformed supplied target must never use that fallback.
+    let (owner, mode) = match (body.target, body.mode) {
+        (None, None) => {
+            let snapshot = ctx
+                .backend
+                .snapshot()
+                .await
+                .map_err(ApiError::from_backend)?;
+            paired_prompt_owner(&snapshot)?
+        }
+        (Some(target), Some(mode)) if target.get("session_id").is_some() => (
+            serde_json::from_value(target).map_err(|_| invalid_body())?,
+            serde_json::from_value(mode).map_err(|_| invalid_body())?,
+        ),
+        _ => return Err(invalid_body()),
+    };
+    let accepted = ctx
+        .backend
+        .send_prompt(body.prompt, owner, mode)
         .await
         .map_err(ApiError::from_backend)?;
-    ctx.state_response().await
+    let mut response = ctx.state_response().await?;
+    // The displayed snapshot can already belong to a different chat.
+    response.0["promptResult"] = json!(accepted);
+    Ok(response)
 }
 
 async fn post_cancel(
@@ -921,12 +965,12 @@ async fn post_project_open(
     ctx.state_response().await
 }
 
-fn deserialize_effort<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+fn present_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    // Distinguish a present JSON `null` (`Some(Value::Null)` → reset to
-    // Default) from an absent field (`None` → leave the variant untouched).
+    // Effort can be reset with an explicit null, but a prompt target
+    // cannot be cleared. Preserve the distinction from a missing field.
     Value::deserialize(deserializer).map(Some)
 }
 
@@ -939,20 +983,15 @@ struct ModelBody {
         rename = "reasoningEffort",
         alias = "reasoning_effort",
         default,
-        deserialize_with = "deserialize_effort"
+        deserialize_with = "present_value"
     )]
     reasoning_effort: Option<Value>,
 }
 
 // Older paired pages omit the target. Capture it once on receipt and
 // pass it through to the host so even those requests cannot cross a switch.
-fn model_owner(snapshot: &Value) -> Result<EffortTarget, ApiError> {
-    let stale = || {
-        ApiError::new(
-            StatusCode::CONFLICT,
-            "The active chat changed. Reopen the picker.",
-        )
-    };
+fn displayed_owner(snapshot: &Value, changed: &'static str) -> Result<EffortTarget, ApiError> {
+    let stale = || ApiError::new(StatusCode::CONFLICT, changed);
     let session_id = match snapshot.get("session") {
         None | Some(Value::Null) => None,
         Some(session) => {
@@ -967,12 +1006,6 @@ fn model_owner(snapshot: &Value) -> Result<EffortTarget, ApiError> {
             )
         }
     };
-    if snapshot["busy"].as_bool() != Some(false) {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "Finish the running turn first.",
-        ));
-    }
     Ok(EffortTarget {
         session_id,
         workspace: snapshot["workspace_path"]
@@ -982,6 +1015,17 @@ fn model_owner(snapshot: &Value) -> Result<EffortTarget, ApiError> {
         agent: snapshot["agent"].as_str().unwrap_or("build").to_owned(),
         model: snapshot["model_id"].as_str().ok_or_else(stale)?.to_owned(),
     })
+}
+
+fn model_owner(snapshot: &Value) -> Result<EffortTarget, ApiError> {
+    let owner = displayed_owner(snapshot, "The active chat changed. Reopen the picker.")?;
+    if snapshot["busy"].as_bool() != Some(false) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "Finish the running turn first.",
+        ));
+    }
+    Ok(owner)
 }
 
 async fn post_model(

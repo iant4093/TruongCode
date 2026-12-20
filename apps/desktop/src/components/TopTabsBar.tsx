@@ -29,7 +29,8 @@ import {
   type ShortcutHints,
 } from '../lib/view';
 import { BRAND_NAME, brandHomeLabel } from '../lib/brand';
-import { MAX_OPEN_TABS, tabTitleAttribute, type TabView } from '../lib/tabs';
+import { MAX_OPEN_TABS } from '../lib/tabs';
+import { useSessionTabPreview, type SessionPreviewTab } from './SessionTabPreview';
 import type { ContextMenuPoint } from '../lib/contextMenu';
 import { pointFromElement } from '../lib/fieldEdit';
 
@@ -59,7 +60,7 @@ export function TopTabsBar({
   hints?: ShortcutHints;
   /** T50: effective `aria-keyshortcuts` per editable action (unbound omitted). */
   ariaShortcuts?: ShortcutAria;
-  tabs: readonly TabView[];
+  tabs: readonly SessionPreviewTab[];
   view: AppView;
   nativeTitlebar: boolean;
   canReopen: boolean;
@@ -83,6 +84,7 @@ export function TopTabsBar({
   const [menuOpen, setMenuOpen] = useState(false);
   const menuWrapRef = useRef<HTMLDivElement>(null);
   const activeTab = tabs.find((tab) => tab.active) ?? null;
+  const preview = useSessionTabPreview(tabs, disabled || menuOpen);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -161,7 +163,7 @@ export function TopTabsBar({
                 role="tab"
                 aria-selected={tab.active}
                 tabIndex={tab.active ? 0 : -1}
-                title={tabTitleAttribute(tab)}
+                {...preview.tabProps(tab)}
                 data-tab-id={tab.id}
                 data-session-id={tab.sessionId}
                 data-busy={tab.busy ? 'true' : undefined}
@@ -187,6 +189,7 @@ export function TopTabsBar({
                   });
                 }}
                 onKeyDown={(event) => {
+                  if (event.target !== event.currentTarget) return;
                   if (event.key === 'Enter' || event.key === ' ') {
                     event.preventDefault();
                     onSelectTab(tab.id);
@@ -351,6 +354,7 @@ export function TopTabsBar({
           <SettingsIcon size={15} strokeWidth={1.7} aria-hidden="true" />
         </button>
       </div>
+      {preview.card}
     </header>
   );
 }

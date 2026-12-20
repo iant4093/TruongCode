@@ -763,7 +763,7 @@ const DESKTOP_COMMANDS: Record<string, ComposerCommand> = {
   },
   reload: {
     name: 'reload',
-    description: 'Refresh workspace state from the host',
+    description: 'Reload settings, agents and skills from disk',
     hint: null,
     template: null,
     builtin: true,

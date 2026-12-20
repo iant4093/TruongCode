@@ -210,23 +210,30 @@ impl RemoteBackend for MockBackend {
                 .clone())
         })
     }
-    fn send_prompt<'a>(&'a self, prompt: String) -> BoxFut<'a, ()> {
+    fn send_prompt<'a>(
+        &'a self,
+        prompt: String,
+        owner: EffortTarget,
+        mode: AgentMode,
+    ) -> BoxFut<'a, SendPromptResult> {
         Box::pin(async move {
-            if let Some(error) = self
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .busy_error
-                .clone()
-            {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(error) = state.busy_error.clone() {
                 return Err(error);
             }
-            self.record("send_prompt", json!(prompt));
-            self.state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .snapshot["busy"] = json!(true);
-            Ok(())
+            if paired_prompt_owner(&state.snapshot).ok().as_ref() != Some(&(owner.clone(), mode)) {
+                return Err(PAIRED_PROMPT_CHANGED.into());
+            }
+            state.calls.push(("send_prompt".to_owned(), json!(prompt)));
+            state.snapshot["busy"] = json!(true);
+            let receipt = SendPromptResult {
+                session_id: owner.session_id.unwrap_or_else(Uuid::new_v4),
+                created_workspace: owner.session_id.is_none().then_some(owner.workspace),
+            };
+            if receipt.created_workspace.is_some() {
+                state.snapshot["session"] = json!({"id":receipt.session_id, "parent_id":null});
+            }
+            Ok(receipt)
         })
     }
     fn cancel_turn<'a>(&'a self) -> BoxFut<'a, ()> {
@@ -2154,4 +2161,81 @@ async fn model_endpoint_pins_the_displayed_primary_and_accepts_only_offered_effo
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(app.backend.call_names(), vec!["set_reasoning_effort"]);
+}
+
+#[tokio::test]
+async fn paired_prompts_require_a_complete_current_target_or_capture_legacy_ownership() {
+    let app = test_app();
+    let (token, _) = login(&app).await;
+    let owner = json!({"workspace":"/work/current","agent":"build","model":"m1","session_id":null});
+    for invalid in [
+        json!({"prompt":"bad","target":null}),
+        json!({"prompt":"bad","mode":"build"}),
+        json!({"prompt":"bad","target":owner}),
+        json!({"prompt":"bad","target":owner,"mode":null}),
+        json!({"prompt":"bad","target":{"workspace":"/work/current","agent":"build","model":"m1"},"mode":"build"}),
+        json!({"prompt":"bad","target":{"workspace":"/work/current","agent":"build","model":"m1","session_id":"bad-id"},"mode":"build"}),
+    ] {
+        let (status, _) = post(&app.router, "/api/prompt", &token, invalid).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    for (key, value) in [
+        ("workspace", json!("/work/changed")),
+        ("agent", json!("other")),
+        ("model", json!("m2")),
+        ("session_id", json!(Uuid::new_v4())),
+    ] {
+        let mut stale = owner.clone();
+        stale[key] = value;
+        let (status, response) = post(
+            &app.router,
+            "/api/prompt",
+            &token,
+            json!({"prompt":"not sent","target":stale,"mode":"build"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{response}");
+    }
+    let (status, _) = post(
+        &app.router,
+        "/api/prompt",
+        &token,
+        json!({"prompt":"not sent","target":owner,"mode":"plan"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(app.backend.calls().is_empty());
+    let (status, response) = post(
+        &app.router,
+        "/api/prompt",
+        &token,
+        json!({"prompt":"first","target":owner,"mode":"build"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let id = &response["snapshot"]["session"]["id"];
+    assert!(id.is_string());
+    assert_eq!(
+        response["promptResult"],
+        json!({"session_id":id,"created_workspace":"/work/current"})
+    );
+    app.backend.state.lock().unwrap().snapshot["busy"] = json!(false);
+    let (status, stale) = post(
+        &app.router,
+        "/api/prompt",
+        &token,
+        json!({"prompt":"wrong session","target":owner,"mode":"build"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{stale}");
+    let (status, legacy) = post(
+        &app.router,
+        "/api/prompt",
+        &token,
+        json!({"prompt":"legacy"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(legacy["promptResult"], json!({"session_id":id}));
+    assert_eq!(app.backend.call_names(), vec!["send_prompt", "send_prompt"]);
 }

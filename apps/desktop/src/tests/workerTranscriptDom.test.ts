@@ -2161,3 +2161,54 @@ describe('Background a running shell', () => {
     expect(container.textContent).toContain('Command moved to the background.');
   });
 });
+
+describe('Configuration reload in the current chat', () => {
+  const requests = (command: string) => bridge.invoke.mock.calls.filter(([cmd]) => cmd === command);
+  function handleReload(callback: () => Promise<WorkspaceSnapshot>) {
+    const invoke = bridge.invoke.getMockImplementation()!;
+    bridge.invoke.mockImplementation((cmd: string, ...args: unknown[]) =>
+      cmd === 'reload_workspace' ? callback() : invoke(cmd, ...args));
+  }
+  async function reload() {
+    await typeDraft('/reload');
+    expect(container.querySelector('.composer-popup-name')?.textContent).toBe('/reload');
+    await enterDraft();
+  }
+
+  it('loads the runtime on explicit request, then refreshes the menu without posting a message', async () => {
+    await mount(false, false, 'build');
+    expect(requests('reload_workspace')).toHaveLength(0);
+    const menu = requests('get_composer_menu').length;
+    handleReload(async () => snapshot(owner, false));
+    await reload();
+    expect(requests('reload_workspace')).toEqual([['reload_workspace', {
+      target: { workspace: '/work/demo', session_id: owner.id, model: 'test', agent: 'build' },
+    }]]);
+    expect(requests('get_composer_menu').length).toBeGreaterThan(menu);
+    expect(container.textContent).toContain('Workspace settings reloaded.');
+    expectNoSubmissions();
+  });
+
+  it('keeps the chat usable after a failed reload and ignores another session in a late reply', async () => {
+    await mount(false, false, 'build');
+    handleReload(async () => { throw new Error('Check the global settings.'); });
+    await reload();
+    expect(container.textContent).toContain('Check the global settings.');
+    expect(container.textContent).not.toContain('Workspace settings reloaded.');
+    handleReload(async () => snapshot(worker, false));
+    await reload();
+    expect(requests('reload_workspace')).toHaveLength(2);
+    expect(container.textContent).not.toContain('Workspace settings reloaded.');
+    expect(container.textContent).toContain('Review the results');
+    expect((await typeDraft('Keep editing')).value).toBe('Keep editing');
+    expectNoSubmissions();
+  });
+
+  it('does not reload a running foreground turn', async () => {
+    await mount(true, false, 'build');
+    await reload();
+    expect(requests('reload_workspace')).toHaveLength(0);
+    expect(container.textContent).toContain('Wait for the running turn');
+    expectNoSubmissions();
+  });
+});

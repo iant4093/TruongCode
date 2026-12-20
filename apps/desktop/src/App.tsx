@@ -45,6 +45,7 @@ import {
   answerSecretRequest,
   applyOpencodeMcpImport,
   bootstrap,
+  reloadWorkspace,
   cancelTurn,
   checkUpdateFeed,
   closeAllBrowserTabs,
@@ -281,6 +282,7 @@ import { RewindConfirmModal } from './components/RewindConfirmModal';
 import { ReviewPanel } from './components/ReviewPanel';
 import { SearchView } from './components/SearchView';
 import { SessionTabsStrip } from './components/SessionTabsStrip';
+import { indexSessionTabs, type SessionPreviewTab } from './components/SessionTabPreview';
 import { SESSION_MENU_ID, SessionMenu } from './components/SessionMenu';
 import { SettingsView } from './components/SettingsView';
 import type { SettingHit } from './lib/settingsSearch';
@@ -441,7 +443,6 @@ import {
   tabAt,
   type AutoTabOptions,
   type OpenTab,
-  type TabView,
 } from './lib/tabs';
 import {
   generalModelLabel,
@@ -2179,21 +2180,28 @@ export function App() {
 
   // --- Resync (bootstrap is the source of truth after a turn / reconnect) --
   async function resync(preserveDisplay = false): Promise<void> {
-    if (ref.current.phase !== 'ready') return;
+    await syncWorkspace(preserveDisplay, false);
+  }
+
+  async function syncWorkspace(preserveDisplay: boolean, reload: boolean): Promise<boolean> {
+    if (ref.current.phase !== 'ready') return false;
     // Apply any buffered streaming deltas before bootstrap replaces the board.
     flushPendingDeltas();
     if (resyncInFlightRef.current) {
       resyncQueuedRef.current = true;
-      return;
+      return false;
     }
     resyncInFlightRef.current = true;
     const beforeHandoff = handoffRevision.current;
     const origin = ref.current.board;
     const keepPromptFocus = document.activeElement?.matches('textarea.composer-input') === true;
     let resyncOk = true;
+    let applied = false;
     update((s) => ({ ...s, resyncing: true, keepPromptFocus }));
     try {
-      const snapshot = await bootstrap();
+      const snapshot = reload
+        ? await reloadWorkspace(effortOwner(origin).target)
+        : await bootstrap();
       const nextSessionId = snapshot.session?.id ?? null;
       update((s) => {
         if (handoffRevision.current !== beforeHandoff) {
@@ -2207,6 +2215,7 @@ export function App() {
         }
         const switched = s.board.activeSessionId !== nextSessionId;
         const nextBoard = stateFromSnapshot(snapshot, s.board);
+        applied = true;
         return {
           ...s,
           board: nextBoard,
@@ -2240,8 +2249,10 @@ export function App() {
     }
     if (resyncQueuedRef.current) {
       resyncQueuedRef.current = false;
-      await resync(preserveDisplay || handoffRevision.current !== beforeHandoff);
-      return;
+      const settled = await syncWorkspace(
+        preserveDisplay || handoffRevision.current !== beforeHandoff, false,
+      );
+      return resyncOk && applied && settled;
     }
     // T23: auto-drain only after bootstrap has settled the workspace, never
     // against a half-updated snapshot. If the refresh failed, the queue stays
@@ -2252,6 +2263,7 @@ export function App() {
       pendingDrainRef.current = null;
       clearDrainTimer();
     }
+    return resyncOk && applied;
   }
 
   /**
@@ -8243,25 +8255,6 @@ export function App() {
 
   // --- T22 tabs & interface layout -----------------------------------------
 
-  /** Resolve a tab title from the active session, current-workspace list, or
-   *  the cross-workspace overview; fall back to the quiet "New thread". */
-  function tabTitleFor(sessionId: string): string {
-    const cur = ref.current;
-    const tidy = (title: string | null | undefined): string | null => {
-      const trimmed = typeof title === 'string' ? title.trim() : '';
-      return trimmed.length > 0 ? trimmed : null;
-    };
-    if (cur.board.activeSession?.id === sessionId) {
-      const activeTitle = tidy(cur.board.activeSession.title);
-      if (activeTitle !== null) return activeTitle;
-    }
-    const inWorkspace = cur.board.sessions.find((session) => session.id === sessionId);
-    if (inWorkspace) return tidy(inWorkspace.title) ?? 'New thread';
-    const inOverview = (cur.overview?.sessions ?? []).find((session) => session.id === sessionId);
-    if (inOverview) return tidy(inOverview.title) ?? 'New thread';
-    return 'New thread';
-  }
-
   /**
    * T73: protection context for every auto-managed tab operation — pinned
    * sessions and every running session (single T56/T64 id and/or the T70
@@ -8696,7 +8689,7 @@ export function App() {
     const tab = cur.preferences.openTabs.find((entry) => entry.id === tabId);
     if (!tab) return;
     const at = point ?? pointFromElement(anchor);
-    const title = tabTitleFor(tab.sessionId);
+    const { title } = tabDetailsFor(tab.sessionId, board.activeSession);
     const session =
       cur.board.sessions.find((entry) => entry.id === tab.sessionId) ??
       (cur.board.activeSession?.id === tab.sessionId ? cur.board.activeSession : null);
@@ -10868,8 +10861,6 @@ export function App() {
         openSettingsView('mcp');
         return;
       case 'reload':
-        // T69: real workspace refresh through the existing bootstrap/resync
-        // path (not a host config/process reload — see README honest limits).
         void handleReloadWorkspace();
         return;
       case 'model':
@@ -11134,45 +11125,32 @@ export function App() {
     update((s) => ({ ...s, terminalOpen: !s.terminalOpen }));
   }
 
-  /**
-   * T69 `/reload`: refresh workspace state from the host through the existing
-   * `bootstrap`/`resync` path (sessions, transcript, models, permissions) and
-   * re-read pending questions, projects and the composer menu. Refused while a
-   * turn runs so optimistic streaming/steer state is never clobbered. This is
-   * a state refresh, not a host config/process reload.
-   */
+  /** Explicit reload is bound to the chat that requested it. Ordinary event
+   * reconciliation uses the cached runtime, including after a failed reload. */
   async function handleReloadWorkspace() {
     const cur = ref.current;
     if (cur.phase !== 'ready' || cur.setupReconfigure) return;
-    if (cur.board.busy) {
-      pushToast('warning', 'Wait for the running turn to finish before reloading workspace state.');
+    if (selectionBusy(cur.board)) {
+      pushToast('warning', 'Wait for the running turn to finish before reloading settings.');
       return;
     }
     if (
-      cur.resyncing ||
-      cur.workspaceBusy ||
-      cur.pendingSessionId !== null ||
-      cur.selection || cur.switchingEffort ||
+      cur.resyncing || resyncInFlightRef.current || cur.workspaceBusy ||
+      cur.pendingSessionId !== null || cur.selection || cur.switchingEffort ||
       isUpdateInFlight(cur.update.phase)
     ) {
-      pushToast('info', 'Another workspace update is in progress; try again in a moment.');
+      pushToast('info', 'Another workspace update is in progress. Try again in a moment.');
       return;
     }
-    const alertsBefore = new Set(ref.current.board.alerts.map((alert) => alert.id));
-    await resync();
-    if (ref.current.phase !== 'ready') return;
-    // `resync` reports failures as an inline error alert; leave that visible
-    // instead of adding a contradictory success toast.
-    const failed = ref.current.board.alerts.some(
-      (alert) => alert.kind === 'error' && !alertsBefore.has(alert.id),
-    );
-    if (failed) return;
+    if (!(await syncWorkspace(true, true))) return;
+    const current = () => ref.current.phase === 'ready' &&
+      sameComposerOrigin(cur.board, ref.current.board);
+    if (!current()) return;
     await refreshPendingQuestions();
+    if (!current()) return;
     void refreshPendingSecretRequests();
     void refreshComposerMenu(true);
-    void refreshProjects(true);
-    void refreshHomeOverview(true);
-    pushToast('success', 'Workspace state refreshed.');
+    pushToast('success', 'Workspace settings reloaded.');
   }
 
   /** T32/T72: close the Files tab and return focus to its header toggle. */
@@ -12667,13 +12645,17 @@ export function App() {
   // strip. T56/T64/T70: any running session's tab shows the busy spinner even
   // when hidden; pinned sessions carry a pin mark; hidden finishes stay unread.
   const runningTabIds = runningSessionIdsForTabs(state.board);
-  const tabViews: TabView[] = state.preferences.openTabs.map((tab) => {
+  const tabDetailsFor = useMemo(
+    () => indexSessionTabs(board.workspacePath, board.sessions, state.overview?.sessions),
+    [board.workspacePath, board.sessions, state.overview?.sessions],
+  );
+  const tabViews: SessionPreviewTab[] = state.preferences.openTabs.map((tab) => {
     const active = tab.id === state.preferences.activeTabId;
     const muted = state.sessionUi.muted.includes(tab.sessionId);
     return {
       id: tab.id,
       sessionId: tab.sessionId,
-      title: tabTitleFor(tab.sessionId),
+      ...tabDetailsFor(tab.sessionId, board.activeSession),
       active,
       busy: runningTabIds.has(tab.sessionId),
       stopping:

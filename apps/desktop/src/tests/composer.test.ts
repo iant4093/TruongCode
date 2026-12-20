@@ -457,7 +457,7 @@ describe('desktop command list', () => {
       'Open MCP servers in Settings',
     );
     expect(visible.find((entry) => entry.name === 'reload')?.description).toBe(
-      'Refresh workspace state from the host',
+      'Reload settings, agents and skills from disk',
     );
     expect(filterCommands(commands, 'terminal').map((entry) => entry.name)).toEqual(['terminal']);
     expect(filterCommands(commands, 'mcp').map((entry) => entry.name)).toEqual(['mcp']);

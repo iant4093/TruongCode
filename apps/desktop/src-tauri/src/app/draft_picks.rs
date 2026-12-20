@@ -28,6 +28,16 @@ pub(super) struct DraftEffort {
 }
 
 impl DraftEffort {
+    /// A reload replaces the display even if its selection still matches.
+    /// A new project rule or a changed primary supersedes the old draft.
+    pub(super) fn for_reload(mut self, runtime: &Arc<Runtime>, agent: &str) -> Option<Self> {
+        if runtime.loaded.config.project_effort || self.for_turn(runtime, agent, false).is_err() {
+            return None;
+        }
+        self.display = Arc::downgrade(runtime);
+        Some(self)
+    }
+
     /// The turn runs on a new runtime. Check the primary again at admission
     /// in case the catalog or agent changed after the draft was restored.
     pub(super) fn for_turn(

@@ -1190,6 +1190,11 @@ export function bootstrap(): Promise<WorkspaceSnapshot> {
   return invoke<WorkspaceSnapshot>('bootstrap');
 }
 
+/** Rebuild just the selected display from disk. Running background turns keep their own runtime. */
+export function reloadWorkspace(target: EffortTarget): Promise<WorkspaceSnapshot> {
+  return invoke<WorkspaceSnapshot>('reload_workspace', { target });
+}
+
 /**
  * Start a turn. Refused with a clean error while another turn is running.
  *

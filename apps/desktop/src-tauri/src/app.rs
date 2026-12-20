@@ -92,6 +92,7 @@ use opencode_tui::tui::{redo_last_snapshot, undo_last_snapshot, UndoError};
 use tokio::sync::Mutex;
 
 mod draft_picks;
+mod reload;
 pub use draft_picks::DraftSelection;
 mod session_control;
 mod worktree_removal;
@@ -161,6 +162,16 @@ pub struct EffortTarget {
     pub model: String,
 }
 
+/// Direct sends that must still own the displayed chat when their runtime
+/// finishes building. Neither variant can select a different session by ID.
+enum DisplayedPrompt {
+    Fast(crate::dto::FastTarget),
+    Paired(EffortTarget, AgentMode),
+}
+
+pub(crate) const PAIRED_PROMPT_CHANGED: &str =
+    "The active chat changed. Check the project, chat, agent, model and mode before sending again.";
+
 const EFFORT_CHANGED: &str = "The chat changed. Choose the reasoning effort again.";
 const EFFORT_BUSY: &str = "Finish the running turn before changing reasoning effort.";
 
@@ -180,6 +191,28 @@ impl EffortTarget {
             return Err("The chat changed. Choose the model or agent again.".to_owned());
         }
         Ok(())
+    }
+
+    fn owns_paired_prompt(&self, mode: AgentMode, state: &Inner, runtime: &Runtime) -> bool {
+        state.mode == mode
+            && self.check(state, runtime).is_ok()
+            && state.session.as_ref().is_none_or(|session| {
+                session.parent_id.is_none()
+                    && session.workspace_path == self.workspace
+                    && session.mode == mode
+                    && runtime.repository.get_session(session.id).is_ok_and(|row| {
+                        row.is_some_and(|row| {
+                            row.parent_id.is_none()
+                                && row.workspace_path == self.workspace
+                                && row.mode == mode
+                                && row.model_id == session.model_id
+                        })
+                    })
+                    && runtime
+                        .repository
+                        .get_session_agent(session.id)
+                        .is_ok_and(|id| id.as_deref().unwrap_or(DEFAULT_AGENT_ID) == self.agent)
+            })
     }
 
     fn ensure_idle(&self, state: &Inner) -> Result<(), String> {
@@ -2001,8 +2034,38 @@ impl AppRuntime {
         overrides: Option<CommandOverridesDto>,
         fast: Option<crate::dto::FastTarget>,
     ) -> Result<SendPromptResult, String> {
-        self.start_guarded_turn(target, prompt, attachments, overrides, fast, None)
+        self.start_guarded_turn(
+            target,
+            prompt,
+            attachments,
+            overrides,
+            fast.map(DisplayedPrompt::Fast),
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn send_paired_prompt(
+        &self,
+        prompt: String,
+        target: EffortTarget,
+        mode: AgentMode,
+    ) -> Result<SendPromptResult, String> {
+        // A disconnected HTTP client must not strand a pending reservation.
+        let app = self.handle.upgrade().ok_or(PAIRED_PROMPT_CHANGED)?;
+        tokio::spawn(async move {
+            app.start_guarded_turn(
+                None,
+                Some(&prompt),
+                vec![],
+                None,
+                Some(DisplayedPrompt::Paired(target, mode)),
+                None,
+            )
             .await
+        })
+        .await
+        .map_err(|_| "The paired prompt could not be started.".to_owned())?
     }
 
     async fn start_guarded_turn(
@@ -2011,9 +2074,14 @@ impl AppRuntime {
         prompt: Option<&str>,
         attachments: Vec<AttachmentInput>,
         overrides: Option<CommandOverridesDto>,
-        fast: Option<crate::dto::FastTarget>,
+        displayed: Option<DisplayedPrompt>,
         handoff: Option<&session_control::Permit>,
     ) -> Result<SendPromptResult, String> {
+        let (fast, paired) = match displayed {
+            Some(DisplayedPrompt::Fast(choice)) => (Some(choice), None),
+            Some(DisplayedPrompt::Paired(owner, mode)) => (None, Some((owner, mode))),
+            None => (None, None),
+        };
         if fast.is_some() && (target.is_some() || prompt.is_none() || overrides.is_some()) {
             return Err("Fast mode requires a direct prompt in the displayed chat.".into());
         }
@@ -2101,6 +2169,11 @@ impl AppRuntime {
                 ),
                 None => state.session.clone(),
             };
+            if let Some((owner, mode)) = &paired {
+                if !owner.owns_paired_prompt(*mode, &state, &runtime) {
+                    return Err(PAIRED_PROMPT_CHANGED.into());
+                }
+            }
             // Covers displayed sends, explicit session queue drains, custom
             // commands, attachment-only prompts and shell auto-resume.
             require_primary(existing.as_ref())?;
@@ -2280,9 +2353,11 @@ impl AppRuntime {
         let (session, session_agent, agent, created_new) = match plan.existing.clone() {
             Some(session) => {
                 // Preserve a reviewed custom agent until revalidation. Normal
-                // selection can clear stale definitions, a handoff cannot.
+                // selection can clear stale definitions. A rejected handoff
+                // or paired prompt must leave the saved agent intact.
                 let session_agent = handoff
                     .map(session_control::Permit::agent)
+                    .or_else(|| paired.as_ref().map(|(owner, _)| owner.agent.clone()))
                     .unwrap_or_else(|| persisted_agent(&turn_runtime, &session));
                 let agent = agent_override
                     .clone()
@@ -2616,6 +2691,26 @@ impl AppRuntime {
                 drop(state);
                 retire_runtime(Some(turn_bridge), Some(turn_runtime)).await;
                 return Err(session_control::CHANGED.into());
+            }
+        }
+        if let Some((owner, mode)) = &paired {
+            if !owner.owns_paired_prompt(*mode, &state, &display_runtime)
+                || owner.session_id != (!created_new).then_some(session.id)
+                || session.parent_id.is_some()
+                || owner.workspace != turn_runtime.workspace_key
+                || owner.workspace != session.workspace_path
+                || owner.agent != agent
+                || *mode != turn_mode
+                || turn_runtime.exact_primary_model(&agent).is_none()
+                || owner.model != runner.config().model.id
+            {
+                state.sync_running_summary();
+                drop(state);
+                if created_new {
+                    let _ = turn_runtime.repository.delete_session(session.id);
+                }
+                retire_runtime(Some(turn_bridge), Some(turn_runtime)).await;
+                return Err(PAIRED_PROMPT_CHANGED.into());
             }
         }
         if let Some(choice) = &fast {
@@ -7268,92 +7363,6 @@ impl AppRuntime {
         .map_err(|error| format!("could not delete command `/{name}`: {error}"))?
         .map_err(|error| error.to_string())?;
         self.settings_overview().await
-    }
-
-    /// T82/T86: rebuild the displayed runtime after a custom-agent or
-    /// custom-skill file change so the composer primary-agent picker
-    /// (`WorkspaceSnapshot.agents`), the `subagent` tool enum and the `skill`
-    /// tool registry reflect the new definitions.
-    ///
-    /// Only runs when the displayed session is idle and no lifecycle transition
-    /// is in progress; running turns (displayed or background) are never
-    /// cancelled. Returns `Ok(true)` when the runtime was swapped and
-    /// `Ok(false)` when the refresh was deferred or the rebuild failed;
-    /// `agents_dirty`/`skills_dirty` stay set until a swap succeeds, so the
-    /// next idle [`AppRuntime::snapshot`] retries. Every new turn already builds
-    /// a fresh runtime from disk, so prompt/model/tool/skill edits apply to the
-    /// next turn even when the display refresh was deferred.
-    async fn try_refresh_manager_runtime(&self) -> Result<bool, String> {
-        {
-            let state = self.inner.lock().await;
-            if state.retired || state.busy || state.transitioning || state.display_switching {
-                return Ok(false);
-            }
-        }
-        let runtime = self.require_runtime().await?;
-        let mode = self.inner.lock().await.mode;
-        let workspace = runtime.workspace_root.clone();
-        let model_id = runtime.model.id.clone();
-        let built = match build_runtime(
-            &self.options,
-            &workspace,
-            Some(model_id),
-            mode,
-            self.shared_repository(),
-            self.shared_snapshot_for(&workspace),
-        )
-        .await
-        {
-            Ok(built) => built,
-            Err(error) => {
-                tracing::warn!(
-                    %error,
-                    "could not rebuild the runtime after a custom agent or skill change"
-                );
-                return Ok(false);
-            }
-        };
-        let (new_runtime, new_bridge) = self.adopt_display_runtime(built);
-        let (old_runtime, old_bridge) = {
-            let mut state = self.inner.lock().await;
-            if state.retired || state.busy || state.transitioning || state.display_switching {
-                drop(state);
-                retire_runtime(Some(new_bridge), Some(new_runtime)).await;
-                return Ok(false);
-            }
-            // T65: keep the selected primary agent when it is still loaded as
-            // a primary; a deleted or now subagent-only selection falls back to
-            // Build and the stale per-session selection is cleared.
-            let previous_agent = state.agent.clone();
-            let next_agent = if previous_agent == DEFAULT_AGENT_ID
-                || new_runtime.custom_primary_agent(&previous_agent).is_some()
-            {
-                previous_agent
-            } else {
-                DEFAULT_AGENT_ID.to_owned()
-            };
-            if next_agent != state.agent {
-                if let Some(session) = &state.session {
-                    if let Err(error) = new_runtime.repository.set_session_agent(session.id, None) {
-                        tracing::warn!(%error, "failed to clear the stale session agent");
-                    }
-                }
-                state.agent = next_agent.clone();
-            }
-            let old_runtime = state.runtime.replace(Arc::clone(&new_runtime));
-            let old_bridge = state.bridge.replace(new_bridge);
-            if let Some(session) = state.session.clone() {
-                let runner = build_runner(&new_runtime, &session, &next_agent, state.mode);
-                state.runner = Some(Arc::new(runner));
-            } else {
-                state.runner = None;
-            }
-            (old_runtime, old_bridge)
-        };
-        retire_runtime(old_bridge, old_runtime).await;
-        self.agents_dirty.store(false, Ordering::Release);
-        self.skills_dirty.store(false, Ordering::Release);
-        Ok(true)
     }
 
     /// T82: create or edit one custom agent Markdown file.

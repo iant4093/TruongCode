@@ -146,9 +146,10 @@
     actionInFlight: null,
     actionError: null,
     view: 'session',
-    draftKey: '__new__',
+    draftKey: null,
     drafts: {},
-    transferDraft: false,
+    draftRevision: 0,
+    sending: null,
     openDetails: {},
     pinnedToBottom: true,
     scrollAdjusting: false,
@@ -1141,7 +1142,18 @@
 
   /* ================================================================== drafts */
 
+  // A draft belongs to a project and, when present, a primary chat. An
+  // unscoped key from an older page cannot safely be assigned to a project.
+  function draftKeyFor(snap) {
+    if (!snap || !snap.workspacePath) return null;
+    var session = snap.session;
+    if (session && (session.parentId || !session.id ||
+        (session.workspacePath && session.workspacePath !== snap.workspacePath))) return null;
+    return 'v2:' + JSON.stringify([snap.workspacePath, session ? String(session.id) : null]);
+  }
+
   function loadDraft(key) {
+    if (!key) return '';
     if (Object.prototype.hasOwnProperty.call(state.drafts, key)) return state.drafts[key];
     var value = '';
     try {
@@ -1153,6 +1165,7 @@
   }
 
   function saveDraft(key, value) {
+    if (!key) return;
     var v = str(value);
     state.drafts[key] = v;
     try {
@@ -1161,11 +1174,18 @@
     } catch (_) {}
   }
 
-  function clearDraft(key) {
+  function clearDraft(key, expected) {
     delete state.drafts[key];
     try {
-      window.localStorage.removeItem(DRAFT_PREFIX + key);
+      var stored = window.localStorage.getItem(DRAFT_PREFIX + key);
+      if (stored === expected) window.localStorage.removeItem(DRAFT_PREFIX + key);
+      else if (stored != null) state.drafts[key] = stored;
     } catch (_) {}
+  }
+
+  function recordDraftEdit() {
+    state.draftRevision += 1;
+    saveDraft(state.draftKey, promptInput.value);
   }
 
   function clearAllDrafts() {
@@ -2056,7 +2076,7 @@
     opts = opts || {};
     promptInput.value = str(value);
     autoGrowComposer();
-    if (!opts.silent) saveDraft(state.draftKey, promptInput.value);
+    if (!opts.silent) recordDraftEdit();
     updateComposer();
   }
 
@@ -2067,7 +2087,9 @@
     var hasText = promptInput.value.trim().length > 0;
     var sending = state.actionInFlight === 'prompt';
     var cancelling = state.actionInFlight === 'cancel';
-    var sendAllowed = !!snap && live && !busy && hasText && state.actionInFlight === null;
+    var writable = !!draftKeyFor(snap);
+    promptInput.disabled = !writable;
+    var sendAllowed = writable && !!pickerTarget(snap) && live && hasText && state.actionInFlight === null;
 
     sendBtn.hidden = busy;
     sendBtn.disabled = !sendAllowed;
@@ -2083,6 +2105,7 @@
     var statusMsg = '';
     if (sending) statusMsg = 'Sending…';
     else if (busy) statusMsg = 'Working…';
+    else if (snap && !writable) statusMsg = 'Open a primary chat to send a prompt.';
     else if (state.authenticated && state.connection === 'offline') statusMsg = 'Offline';
     else if (state.authenticated && state.connection === 'reconnecting') statusMsg = 'Reconnecting…';
     else if (state.authenticated && state.connection === 'connecting') statusMsg = 'Connecting…';
@@ -3060,6 +3083,7 @@
     opts = opts || {};
     if (state.actionInFlight) return { ok: false, skipped: true };
     state.actionInFlight = name;
+    state.epoch += 1;
     if (!opts.keepError) clearActionError();
     refreshActionUi();
     try {
@@ -3154,8 +3178,7 @@
   // A poll can replace the desktop chat while a sheet is open or a
   // request is pending. Never send a selection to the replacement chat.
   function pickerTarget(snap) {
-    if (!snap || snap.busy || !snap.workspacePath || !snap.modelId ||
-        (snap.session && (snap.session.parentId || !snap.session.id))) return null;
+    if (!draftKeyFor(snap) || snap.busy || !snap.modelId) return null;
     return {
       workspace: snap.workspacePath,
       session_id: snap.session ? String(snap.session.id) : null,
@@ -3296,10 +3319,24 @@
     }
   }
 
+  function promptReceiptMatches(data, next, target, mode) {
+    // The desktop may have switched chats between admission and its reply.
+    // Only the actual send result can identify a newly created thread.
+    var receipt = data.promptResult;
+    if (!receipt || !next.session || !draftKeyFor(next) ||
+        typeof receipt.session_id !== 'string' || !receipt.session_id ||
+        receipt.session_id !== String(next.session.id) ||
+        next.workspacePath !== target.workspace || str(next.agent, 'build') !== target.agent ||
+        next.modelId !== target.model || next.mode !== mode) return false;
+    if (target.session_id === null) return receipt.created_workspace === target.workspace;
+    return receipt.created_workspace == null && receipt.session_id === target.session_id;
+  }
+
   async function sendPrompt() {
     if (state.actionInFlight) return;
     var snap = snapshot();
-    if (!snap || state.data.snapshot.busy) return;
+    var target = pickerTarget(snap);
+    if (!target || state.draftKey !== draftKeyFor(snap)) return;
     var rawValue = promptInput.value;
     var text = rawValue.trim();
     if (!text) return;
@@ -3309,54 +3346,62 @@
       updateComposer();
       return;
     }
-    var sentKey = state.draftKey;
-    var sessionCreated = false;
+    // Invalidate any poll that started before the button was pressed.
+    var send = { key: state.draftKey, revision: state.draftRevision, epoch: ++state.epoch };
+    state.sending = send;
     state.actionInFlight = 'prompt';
-    state.transferDraft = !snap.session;
     clearActionError();
     updateChrome();
+    function current() {
+      return state.authenticated && state.sending === send &&
+        state.epoch === send.epoch && state.draftKey === send.key;
+    }
     try {
-      if (!state.data.snapshot.session) {
-        var created = await request('/api/session/new', { method: 'POST', body: {} });
-        if (!isStatePayload(created)) throw new ApiError('bad', 'The server returned an unexpected response.', 0);
-        sessionCreated = true;
-        state.pollFailures = 0;
-        if (state.connection !== 'live') setConnection('live');
-        applyState(created);
-        if (!state.data.snapshot.session) throw new ApiError('bad', 'TruongCode could not start a new session. Please try again.', 0);
+      var data = await request('/api/prompt', {
+        method: 'POST', body: { prompt: text, target: target, mode: snap.mode },
+      });
+      if (!current()) return;
+      var next = isStatePayload(data) && buildState(data).snapshot;
+      if (!next || !promptReceiptMatches(data, next, target, snap.mode)) {
+        setActionError('The desktop did not confirm this chat. Your draft is saved. Check the chat before sending again.');
+        return;
       }
-      var data = await request('/api/prompt', { method: 'POST', body: { prompt: text } });
-      if (!isStatePayload(data)) throw new ApiError('bad', 'The server returned an unexpected response.', 0);
       state.pollFailures = 0;
       if (state.connection !== 'live') setConnection('live');
-      applyState(data);
-      if (promptInput.value === rawValue) {
+      var edited = state.draftRevision !== send.revision || promptInput.value !== rawValue;
+      if (!edited) {
+        clearDraft(send.key, rawValue);
         setComposerValue('', { silent: true });
-        clearDraft(state.draftKey);
-        clearDraft(sentKey);
+      } else if (target.session_id === null && !loadDraft(draftKeyFor(next))) {
+        // Preserve text typed during a first send, even if it was edited
+        // back to the original value. Never replace another tab's draft.
+        saveDraft(draftKeyFor(next), promptInput.value);
+        clearDraft(send.key, promptInput.value);
       }
+      applyState(data);
       state.pinnedToBottom = true;
       window.requestAnimationFrame(function () {
-        scrollToBottom(false);
+        if (state.draftKey === draftKeyFor(next)) scrollToBottom(false);
       });
       announce('Prompt sent. TruongCode is working.');
     } catch (err) {
+      if (!current()) return;
       if (err && err.kind === 'unauthorized') {
         handleUnauthorized();
         return;
       }
       if (err && (err.kind === 'network' || err.kind === 'timeout')) registerNetworkFailure(false);
       var reason = err && err.message ? err.message : 'Please try again.';
-      var prefix = sessionCreated ? 'TruongCode started a session, but couldn’t send your prompt.' : 'Couldn’t send your prompt.';
-      setActionError(prefix + ' ' + reason, 'Couldn’t send your prompt. Please try again.');
-      saveDraft(state.draftKey, promptInput.value);
+      setActionError('Couldn’t send your prompt. ' + reason, 'Couldn’t send your prompt. Please try again.');
     } finally {
-      state.transferDraft = false;
-      state.actionInFlight = null;
-      updateChrome();
-      if (state.authenticated) queueRefresh();
-      if (state.authenticated && promptInput.value === '' && state.view === 'session' && permissionOverlay.hidden) {
-        focusComposer();
+      if (state.sending === send) {
+        state.sending = null;
+        state.actionInFlight = null;
+        updateChrome();
+        if (state.authenticated) queueRefresh();
+        if (state.authenticated && promptInput.value === '' && state.view === 'session' && permissionOverlay.hidden) {
+          focusComposer();
+        }
       }
     }
   }
@@ -3473,19 +3518,12 @@
       closeModelSheet(false);
       closeVariantSheet(false);
     }
-    var nextSessionId = snap.session && snap.session.id != null ? String(snap.session.id) : null;
-    var oldKey = state.draftKey;
-    var newKey = nextSessionId || '__new__';
-    if (newKey !== oldKey) {
-      if (state.transferDraft) {
-        saveDraft(newKey, promptInput.value);
-        state.draftKey = newKey;
-      } else {
-        saveDraft(oldKey, promptInput.value);
-        state.draftKey = newKey;
-        var loaded = loadDraft(newKey);
-        setComposerValue(loaded, { silent: true });
-      }
+    var newKey = draftKeyFor(snap);
+    if (newKey !== state.draftKey) {
+      // Every edit was already saved under its owner. Re-saving the old
+      // text here could overwrite an edit from a second paired tab.
+      state.draftKey = newKey;
+      setComposerValue(loadDraft(newKey), { silent: true });
       state.pinnedToBottom = true;
       state.openDetails = {};
       state.transcriptSig = null;
@@ -3562,13 +3600,13 @@
     var epochAtStart = state.epoch;
     try {
       var data = await request('/api/state', { timeoutMs: 6500 });
-      if (!state.authenticated) return;
+      if (!state.authenticated || epochAtStart !== state.epoch || state.actionInFlight) return;
       if (!isStatePayload(data)) throw new ApiError('bad', 'The server returned an unexpected response.', 0);
-      if (epochAtStart === state.epoch) applyState(data);
+      applyState(data);
       state.pollFailures = 0;
       if (state.connection !== 'live') setConnection('live');
     } catch (err) {
-      if (!state.authenticated) return;
+      if (!state.authenticated || epochAtStart !== state.epoch || state.actionInFlight) return;
       if (err && err.kind === 'unauthorized') {
         handleUnauthorized();
         return;
@@ -3717,7 +3755,8 @@
     state.navSig = null;
     state.homeSig = null;
     state.bannerSig = null;
-    state.draftKey = '__new__';
+    state.draftKey = null;
+    state.sending = null;
     state.pinnedToBottom = true;
     state.openDetails = {};
     state.actionError = null;
@@ -3804,7 +3843,8 @@
     state.navSig = null;
     state.homeSig = null;
     state.bannerSig = null;
-    state.draftKey = '__new__';
+    state.draftKey = null;
+    state.sending = null;
     state.pinnedToBottom = true;
     state.openDetails = {};
     hideLogin();
@@ -4006,7 +4046,7 @@
 
     // Composer
     promptInput.addEventListener('input', function () {
-      saveDraft(state.draftKey, promptInput.value);
+      recordDraftEdit();
       autoGrowComposer();
       updateComposer();
     });
@@ -4061,10 +4101,9 @@
         return;
       }
       var suggestion = target.closest('[data-suggestion]');
-      if (suggestion && transcriptEl.contains(suggestion)) {
+      if (suggestion && state.draftKey && transcriptEl.contains(suggestion)) {
         var value = suggestion.getAttribute('data-suggestion') || '';
         setComposerValue(value);
-        saveDraft(state.draftKey, value);
         try {
           promptInput.focus({ preventScroll: true });
           promptInput.setSelectionRange(value.length, value.length);

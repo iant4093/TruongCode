@@ -27,7 +27,8 @@ import {
   Square,
   X,
 } from 'lucide-react';
-import { MAX_OPEN_TABS, tabTitleAttribute, type TabView } from '../lib/tabs';
+import { MAX_OPEN_TABS } from '../lib/tabs';
+import { useSessionTabPreview, type SessionPreviewTab } from './SessionTabPreview';
 import {
   shortcutTitle,
   type ShortcutAria,
@@ -57,7 +58,7 @@ export function SessionTabsStrip({
 }: {
   hints?: ShortcutHints;
   ariaShortcuts?: ShortcutAria;
-  tabs: readonly TabView[];
+  tabs: readonly SessionPreviewTab[];
   canReopen: boolean;
   disabled: boolean;
   onNewTab: () => void;
@@ -77,6 +78,7 @@ export function SessionTabsStrip({
   const menuWrapRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const activeTab = tabs.find((tab) => tab.active) ?? null;
+  const preview = useSessionTabPreview(tabs, disabled || menuOpen);
 
   // Keep the active tab visible when the strip overflows (e.g. 940×640).
   useEffect(() => {
@@ -143,7 +145,7 @@ export function SessionTabsStrip({
             role="tab"
             aria-selected={tab.active}
             tabIndex={tab.active ? 0 : -1}
-            title={tabTitleAttribute(tab)}
+            {...preview.tabProps(tab)}
             data-tab-id={tab.id}
             data-session-id={tab.sessionId}
             data-busy={tab.busy ? 'true' : undefined}
@@ -169,6 +171,7 @@ export function SessionTabsStrip({
               });
             }}
             onKeyDown={(event) => {
+              if (event.target !== event.currentTarget) return;
               if (event.key === 'Enter' || event.key === ' ') {
                 event.preventDefault();
                 onSelectTab(tab.id);
@@ -324,6 +327,7 @@ export function SessionTabsStrip({
           </div>
         )}
       </div>
+      {preview.card}
     </div>
   );
 }

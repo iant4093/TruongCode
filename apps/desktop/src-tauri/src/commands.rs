@@ -48,6 +48,15 @@ pub async fn bootstrap(state: State<'_, Arc<AppRuntime>>) -> Result<WorkspaceSna
     state.inner().bootstrap().await
 }
 
+/// Reload configuration for the reviewed display without disturbing other chats.
+#[tauri::command]
+pub async fn reload_workspace(
+    state: State<'_, Arc<AppRuntime>>,
+    target: crate::app::EffortTarget,
+) -> Result<WorkspaceSnapshot, String> {
+    state.inner().reload_workspace(target).await
+}
+
 /// Start a turn for `prompt` with optional image attachments; events stream
 /// over `"agent-event"`. `attachments` may be omitted by older callers.
 ///
