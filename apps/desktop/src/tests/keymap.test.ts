@@ -155,6 +155,7 @@ const MAC_KEYS: Record<KeymapActionId, string[]> = {
   togglePromptMode: ['⇧⌘X'],
   newSession: ['⌘T', '⌘N'],
   closeTab: ['⌘W'],
+  closeSessionTab: ['⌥⌘W'],
   reopenClosedTab: ['⇧⌘T'],
   nextTab: ['⌥⌘→', '⌃Tab'],
   prevTab: ['⌥⌘←', '⌃⇧Tab'],
@@ -217,6 +218,7 @@ const OTHER_KEYS: Record<KeymapActionId, string[]> = {
   togglePromptMode: ['Ctrl+Shift+X'],
   newSession: ['Ctrl+T', 'Ctrl+N'],
   closeTab: ['Ctrl+W'],
+  closeSessionTab: ['Ctrl+Alt+W'],
   reopenClosedTab: ['Ctrl+Shift+T'],
   nextTab: ['Ctrl+Alt+→', 'Ctrl+Tab'],
   prevTab: ['Ctrl+Alt+←', 'Ctrl+Shift+Tab'],
@@ -282,6 +284,7 @@ describe('action registry', () => {
       'nextTab',
       'prevTab',
       'closeTab',
+      'closeSessionTab',
       'reopenClosedTab',
       'cycleVariant',
       'cycleAgent',
@@ -306,7 +309,7 @@ describe('action registry', () => {
     // T271: Add selection to chat from a source file.
     // T278: Back, Forward, MCP servers and Providers.
     // T285: nine independently rebindable model presets.
-    expect(ACTION_IDS).toHaveLength(59);
+    expect(ACTION_IDS).toHaveLength(60);
     expect(KEYMAP_GROUPS.map((group) => group.title)).toEqual([
       'General',
       'Tabs',
@@ -1448,7 +1451,7 @@ describe('Settings → Shortcuts model', () => {
       'Models',
       'Terminal',
     ]);
-    expect(shortcutRowCounts(mac)).toEqual({ editable: 59, fixed: 10 });
+    expect(shortcutRowCounts(mac)).toEqual({ editable: 60, fixed: 10 });
     for (const group of mac) {
       for (const row of group.rows) {
         if (row.kind === 'action') {
@@ -1463,7 +1466,7 @@ describe('Settings → Shortcuts model', () => {
       }
     }
     const other = shortcutGroups(false);
-    expect(shortcutRowCounts(other)).toEqual({ editable: 59, fixed: 11 });
+    expect(shortcutRowCounts(other)).toEqual({ editable: 60, fixed: 11 });
     expect(other.flatMap((group) => group.rows).find((row) =>
       row.kind === 'fixed' && row.id === 'searchClosedTabs')?.keys).toEqual(['Ctrl+H']);
     for (const group of other) {
@@ -1827,6 +1830,34 @@ describe('Quick switcher shortcuts', () => {
       expect(checkKeymapChord('Mod+Alt+O', 'newSession', null, {}, mac)).toMatchObject({
         kind: 'conflict', actionId: 'selectDraftWorkspace',
       });
+    }
+  });
+
+  it('keeps panel and session close independent across overrides, collisions and upgrades', () => {
+    for (const mac of [true, false]) {
+      const resolve = (chord: string, saved = {}) =>
+        resolveKeymapAction(eventFor(chord, mac), effectiveKeymap(saved, mac), mac);
+      expect(resolve('Mod+W')).toBe('closeTab');
+      expect(resolve('Mod+Alt+W')).toBe('closeSessionTab');
+      expect(checkKeymapChord('Mod+Alt+W', 'closeTab', null, {}, mac)).toMatchObject({
+        kind: 'conflict', actionId: 'closeSessionTab',
+      });
+      expect(checkKeymapChord('Mod+W', 'closeSessionTab', null, {}, mac)).toMatchObject({
+        kind: 'conflict', actionId: 'closeTab',
+      });
+      const custom = sanitizeKeymapOverrides({ closeTab: ['F7'], closeSessionTab: ['F8'] }, mac);
+      expect(resolve('F7', custom)).toBe('closeTab');
+      expect(resolve('F8', custom)).toBe('closeSessionTab');
+      expect(resolve('Mod+W', custom)).toBeNull();
+      expect(resolve('Mod+Alt+W', custom)).toBeNull();
+      expect(resolve('Mod+Alt+W', { closeSessionTab: [] })).toBeNull();
+      for (const owner of ['closeTab', 'newSession']) {
+        const saved = { [owner]: ['Mod+Alt+W'] };
+        const migrated = sanitizeKeymapOverrides(saved, mac);
+        expect(migrated).toEqual({ ...saved, closeSessionTab: [] });
+        expect(sanitizeKeymapOverrides(migrated, mac)).toEqual(migrated);
+        expect(resolve('Mod+Alt+W', migrated)).toBe(owner);
+      }
     }
   });
 

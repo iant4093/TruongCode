@@ -41,6 +41,7 @@ impl Host {
             return Err(DRAFT);
         }
         let review = MoveReview {
+            visible: false,
             family,
             destination,
             directory: Arc::new(pin),
@@ -53,7 +54,8 @@ impl Host {
 
     async fn check_review(&self, session: Uuid, review: &MoveReview) -> Result<()> {
         let source = self.check_workspace_owner(session)?;
-        if source != *review.family.root()
+        if !review.visible
+            || source != *review.family.root()
             || review
                 .family
                 .sessions()

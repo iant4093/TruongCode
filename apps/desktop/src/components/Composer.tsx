@@ -33,6 +33,7 @@ import {
 } from 'react';
 import type {
   ChangeEvent,
+  CSSProperties,
   ClipboardEvent as ReactClipboardEvent,
   DragEvent as ReactDragEvent,
   FormEvent,
@@ -164,6 +165,7 @@ import type { FollowUpBehavior } from '../lib/preferences';
 import { isTauri } from '../lib/tauri';
 import type { ComposeTarget } from '../lib/typeToCompose';
 import { modelDisplayLabel, workspaceBasename, type ShortcutAria } from '../lib/view';
+import { placePopover } from '../lib/popover';
 import { Dropdown } from './Dropdown';
 import { PLUS_MENU_ID, PlusMenu, type PlusMenuAction } from './PlusMenu';
 import { PROJECT_MENU_ID } from './ProjectMenu';
@@ -215,6 +217,9 @@ function ComposerImpl({
   cycleAgentHint = '',
   accessMode,
   onAccessMode,
+  workspaceAccessLabel,
+  workspaceAccessBlocked,
+  onWorkspaceAccess,
   modelId,
   models,
   modelBusy,
@@ -299,6 +304,9 @@ function ComposerImpl({
   accessMode: AccessMode;
   /** T60: change the displayed chat's access mode (persisted per chat by App). */
   onAccessMode: (next: AccessMode) => void;
+  workspaceAccessLabel?: string;
+  workspaceAccessBlocked?: string;
+  onWorkspaceAccess?: () => void;
   modelId: string;
   models: readonly ModelDto[];
   /** True while `set_model` is rebuilding the runtime. */
@@ -469,6 +477,7 @@ function ComposerImpl({
   // PDF is in the mix.
   const queueErrors = documentCount > 0 ? ATTACHMENT_ERRORS : IMAGE_ERRORS;
   const [accessOpen, setAccessOpen] = useState(false);
+  const [accessPosition, setAccessPosition] = useState<CSSProperties>({});
   const accessRef = useRef<HTMLDivElement>(null);
   // T65: custom primary agent picker (shown only when `agents` is non-empty).
   const [agentOpen, setAgentOpen] = useState(false);
@@ -526,6 +535,29 @@ function ComposerImpl({
           ? COMPOSER_QUOTE_PLACEHOLDER
           : COMPOSER_PLACEHOLDER;
   const queueFull = queuedCount >= MAX_QUEUE_ITEMS;
+
+  // The workspace action makes this menu tall on compact windows. Use the
+  // same measured placement as the project picker and keep its DOM inside
+  // the composer so the frame's inert and dismissal guards still apply.
+  useLayoutEffect(() => {
+    if (!accessOpen) return;
+    const place = () => {
+      const trigger = accessTriggerRef.current;
+      if (!trigger?.isConnected) return;
+      const { left, width, top, bottom, maxHeight } = placePopover(
+        trigger.getBoundingClientRect(), { width: window.innerWidth, height: window.innerHeight },
+        { align: 'end', preferredWidth: 292, estimatedHeight: 250 },
+      );
+      setAccessPosition({ left, width, top, bottom, maxHeight });
+    };
+    place();
+    window.addEventListener('resize', place);
+    window.addEventListener('scroll', place, true);
+    return () => {
+      window.removeEventListener('resize', place);
+      window.removeEventListener('scroll', place, true);
+    };
+  }, [accessOpen]);
 
   // Close the access-mode menu on outside interaction; a locked composer
   // (viewing another session / resync) or an Explore session dismisses it too.
@@ -961,6 +993,7 @@ function ComposerImpl({
   useLayoutEffect(() => {
     setAttachmentBusy(null);
     setPlusBusy(null);
+    setAccessOpen(false);
     return () => {
       reader.current?.release();
       reader.current = null;
@@ -1181,7 +1214,9 @@ function ComposerImpl({
 
   function focusAccessOption(delta: number) {
     const options = Array.from(
-      accessRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]') ?? [],
+      accessRef.current?.querySelectorAll<HTMLButtonElement>(
+        '[role="menuitemradio"], [role="menuitem"]:enabled',
+      ) ?? [],
     );
     if (options.length === 0) return;
     const current = options.indexOf(document.activeElement as HTMLButtonElement);
@@ -2195,6 +2230,7 @@ function ComposerImpl({
                 <div
                   id={accessMenuId}
                   className="composer-access-menu"
+                  style={accessPosition}
                   role="menu"
                   aria-label="Access mode"
                   onKeyDown={handleAccessMenuKeyDown}
@@ -2221,6 +2257,17 @@ function ComposerImpl({
                       </button>
                     );
                   })}
+                  {onWorkspaceAccess && (
+                    <button type="button" role="menuitem" aria-haspopup="dialog"
+                      className="composer-access-option workspace-access-menu"
+                      disabled={!!workspaceAccessBlocked} onClick={() => {
+                        closeAccess(false);
+                        onWorkspaceAccess();
+                      }}>
+                      <span className="composer-access-option-top">Workspace auto-accept…</span>
+                      <span className="composer-access-option-desc">{workspaceAccessBlocked ?? workspaceAccessLabel}</span>
+                    </button>
+                  )}
                 </div>
               )}
             </div>

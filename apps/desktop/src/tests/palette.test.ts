@@ -53,6 +53,19 @@ function session(overrides: Partial<HomeSession> = {}): HomeSession {
 }
 
 describe('paletteCommands', () => {
+  it('lists only direct session close with its own shortcut, even during a turn', () => {
+    const close = (input: Partial<PaletteCommandInput>) => paletteCommands(commandInput(input))
+      .filter((command) => command.id.startsWith('close-'));
+    expect(close({ hasActiveTab: true, busy: true })).toEqual([
+      expect.objectContaining({ id: 'close-session-tab', shortcut: '⌥⌘W', disabled: false }),
+    ]);
+    const hints = shortcutHints(false, { closeTab: ['F7'], closeSessionTab: ['F8'] });
+    expect(close({ hasActiveTab: true, hints })[0]?.shortcut).toBe('F8');
+    expect(close({ hasActiveTab: true, closeSessionBlocked: 'Finish editing' })[0]?.disabledReason)
+      .toBe('Finish editing');
+    expect(close({ hasActiveTab: false })[0]?.disabledReason).toBe('No active tab');
+  });
+
   it('lists the everyday OpenCode actions in a fixed order with platform shortcut hints', () => {
     const commands = paletteCommands(commandInput());
     expect(commands.map((c) => c.id)).toEqual([
@@ -108,7 +121,7 @@ describe('paletteCommands', () => {
       'toggle-sidebar',
       'previous-tab',
       'next-tab',
-      'close-tab',
+      'close-session-tab',
       'reopen-tab',
       'search-closed-tabs',
       'zoom-in',
@@ -585,7 +598,7 @@ describe('paletteResults + keyboard navigation', () => {
       'copy-session-id',
       'archive-session',
       'move-session',
-      'close-tab',
+      'close-session-tab',
     ]);
     expect(filtered.sessions.map((s) => s.id)).toEqual(['aurora-1']);
     expect(filtered.entries).toHaveLength(21);
@@ -737,7 +750,7 @@ describe('Project, command and archived session scopes', () => {
 
   it('shows live availability for agent, tab, archive, attachment and stop actions', () => {
     const pending = paletteCommands(commandInput({ worker: true, busy: true, cancelling: true, hasProject: false }));
-    for (const id of ['archive-session', 'move-session', 'copy-project', 'previous-tab', 'next-tab', 'close-tab',
+    for (const id of ['archive-session', 'move-session', 'copy-project', 'previous-tab', 'next-tab', 'close-session-tab',
       'reopen-tab', 'cycle-agent', 'reverse-cycle-agent', 'open-folder', 'attach-file', 'stop-prompt']) {
       expect(pending.find((c) => c.id === id)?.disabled, id).toBe(true);
     }
@@ -745,7 +758,7 @@ describe('Project, command and archived session scopes', () => {
       archived: true, canCycleAgent: true, hasOtherTabs: true, hasActiveTab: true, canReopenTab: true, canAttachFile: true,
     }));
     expect(available.some((c) => c.id === 'archive-session')).toBe(false);
-    for (const id of ['unarchive-session', 'move-session', 'copy-project', 'previous-tab', 'next-tab', 'close-tab',
+    for (const id of ['unarchive-session', 'move-session', 'copy-project', 'previous-tab', 'next-tab', 'close-session-tab',
       'reopen-tab', 'cycle-agent', 'reverse-cycle-agent', 'open-folder', 'attach-file']) {
       expect(available.find((c) => c.id === id)?.disabled, id).toBe(false);
     }
@@ -771,4 +784,19 @@ describe('new-chat Git picker commands', () => {
       expect(pick(input).map((item) => item.disabled)).toEqual([true, true]);
     }
   });
+});
+
+it('keeps workspace permission defaults separate from the global toggle and disables risky changes', () => {
+  const commands = paletteCommands(commandInput({
+    autoAccept: false, workspaceAccess: { label: 'Accept all' },
+  }));
+  const entry = commands.find((command) => command.id === 'workspace-auto-accept');
+  expect(entry).toMatchObject({ label: 'Workspace auto-accept…', description: 'This workspace · Accept all' });
+  expect(entry?.shortcut).toBeUndefined();
+  expect(filterPaletteCommands(commands, 'permissions.autoaccept.project')).toContain(entry);
+  expect(commands.find((command) => command.id === 'toggle-auto-accept')).toMatchObject({
+    label: 'Turn on default auto-accept', shortcut: HINTS.toggleAutoAccept,
+  });
+  const blocked = paletteCommands(commandInput({ workspaceAccess: { label: 'Ask', blocked: 'Busy workspace' } }));
+  expect(blocked.find((command) => command.id === 'workspace-auto-accept')?.disabledReason).toBe('Busy workspace');
 });

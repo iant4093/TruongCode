@@ -212,7 +212,8 @@ export function SessionTabsStrip({
               type="button"
               className="session-tab-close"
               aria-label={`Close ${tab.title}`}
-              title={shortcutTitle('Close tab', hints?.closeTab ?? '')}
+              aria-keyshortcuts={tab.active ? ariaShortcuts?.closeSessionTab : undefined}
+              title={shortcutTitle('Close session tab', tab.active ? hints?.closeSessionTab ?? '' : '')}
               onClick={(event) => {
                 event.stopPropagation();
                 onCloseTab(tab.id);

@@ -234,6 +234,7 @@ describe('shortcutHints', () => {
       review: '⌥⌘B',
       browser: '⌃⌘B',
       closeTab: '⌘W',
+      closeSessionTab: '⌥⌘W',
       reopenClosedTab: '⇧⌘T',
       toggleSidebar: '⇧⌘B',
     });
@@ -283,6 +284,7 @@ describe('shortcutHints', () => {
       review: 'Ctrl+Shift+R',
       browser: 'Ctrl+Alt+B',
       closeTab: 'Ctrl+W',
+      closeSessionTab: 'Ctrl+Alt+W',
       reopenClosedTab: 'Ctrl+Shift+T',
       toggleSidebar: 'Ctrl+Shift+B',
     });
@@ -344,6 +346,7 @@ describe('shortcutAria (T50)', () => {
     expect(mac.toggleReview).toBe('Meta+Alt+B Meta+Shift+R');
     expect(mac.toggleTerminal).toBe('Meta+J Control+`');
     expect(mac.closeTab).toBe('Meta+W');
+    expect(mac.closeSessionTab).toBe('Meta+Alt+W');
     expect(mac.reopenClosedTab).toBe('Meta+Shift+T');
     expect(mac.toggleSidebar).toBe('Meta+Shift+B');
     expect(mac.openSettings).toBe('Meta+,');
@@ -358,6 +361,7 @@ describe('shortcutAria (T50)', () => {
     expect(win.pickModel).toBe("Control+'");
     expect(win.commandPalette).toBe('Control+K Control+Shift+P');
     expect(win.toggleBrowser).toBe('Control+Alt+B');
+    expect(win.closeSessionTab).toBe('Control+Alt+W');
     expect(win.focusComposer).toBe('Control+L');
     expect(win.toggleReview).toBe('Control+Shift+R');
     expect(win.toggleTerminal).toBe('Control+J Control+`');

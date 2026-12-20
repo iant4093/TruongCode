@@ -88,7 +88,7 @@ export type PaletteCommandId =
   | 'toggle-sidebar'
   | 'previous-tab'
   | 'next-tab'
-  | 'close-tab'
+  | 'close-session-tab'
   | 'reopen-tab'
   | 'search-closed-tabs'
   | 'zoom-in'
@@ -105,6 +105,7 @@ export type PaletteCommandId =
   | 'stop-prompt'
   | 'background-shells'
   | 'manage-secrets'
+  | 'workspace-auto-accept'
   | 'toggle-auto-accept';
 
 export interface PaletteCommand {
@@ -141,9 +142,11 @@ export interface PaletteCommandInput {
   archived?: boolean;
   worker?: boolean;
   autoAccept?: boolean;
+  workspaceAccess?: { label: string; blocked?: string };
   hasProject?: boolean;
   draftWorktree?: { workspace: string; branch: string; blocked?: string };
   hasActiveTab?: boolean;
+  closeSessionBlocked?: string;
   hasOtherTabs?: boolean;
   canReopenTab?: boolean;
   closedSearchShortcut?: string;
@@ -561,8 +564,11 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
     input.canToggleSidebar === false ? 'Requires Side tabs' : undefined);
   add('previous-tab', 'Previous tab', 'Switch to the previous open tab', ['tab.prev'], hints.prevTab, tabBlocked);
   add('next-tab', 'Next tab', 'Switch to the next open tab', ['tab.next'], hints.nextTab, tabBlocked);
-  add('close-tab', 'Close session tab', 'Close the active tab', ['tab.close', 'tab.closeSession'], hints.closeTab,
-    locked ?? (input.hasActiveTab ? undefined : 'No active tab'));
+  // The general close command follows the visible panel. Palette picks always
+  // identify the current session, independent of the palette's return focus.
+  add('close-session-tab', 'Close session tab', 'Close the active chat tab directly',
+    ['tab.closeSession', 'close chat'], hints.closeSessionTab,
+    locked ?? input.closeSessionBlocked ?? (input.hasActiveTab ? undefined : 'No active tab'));
   add('reopen-tab', 'Reopen closed tab', 'Restore the last closed tab', ['tab.reopenClosed'], hints.reopenClosedTab,
     locked ?? (input.canReopenTab ? undefined : 'No closed tab'));
   add('search-closed-tabs', 'Search recently closed tabs…', 'Restore a tab or open a recent chat',
@@ -593,6 +599,11 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
       ['session.background', 'detach', 'bash', 'jobs'], 'Ctrl+B', locked);
   }
   add('manage-secrets', 'Manage secrets', 'Add or edit environment variables', ['secret.set'], undefined, locked);
+  if (input.workspaceAccess) {
+    add('workspace-auto-accept', 'Workspace auto-accept…', 'This workspace · ' + input.workspaceAccess.label,
+      ['permissions.autoaccept.project', 'project permissions', 'auto approve', 'workspace access'],
+      undefined, locked ?? busyReason ?? input.workspaceAccess.blocked);
+  }
   add('toggle-auto-accept', input.autoAccept ? 'Turn off default auto-accept' : 'Turn on default auto-accept',
     'Change the fallback for chats without an access choice', ['permissions.autoaccept', 'auto approve'], hints.toggleAutoAccept, locked);
   for (const choice of input.modelPresets ?? []) {

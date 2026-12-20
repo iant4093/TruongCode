@@ -22,7 +22,7 @@ async fn review(host: &mut Host) {
         "{list}"
     );
     host_key_plain(host, KeyCode::Enter).await;
-    let confirm = rendered_screen(&host.state);
+    let confirm = fork_picker::draw(host, 120, 30);
     assert!(
         confirm.contains("Move this chat?") && confirm.contains("second project"),
         "{confirm}"
@@ -187,7 +187,7 @@ async fn terminal_move_protects_parked_inputs_and_returns_to_a_project_without_c
     workspace_shortcut(&mut host, 'p').await;
     host_type(&mut host, "second project").await;
     host_key(&mut host, KeyCode::Char('m'), KeyModifiers::CONTROL).await;
-    assert!(rendered_screen(&host.state).contains("Move this chat?"));
+    assert!(fork_picker::draw(&mut host, 120, 30).contains("Move this chat?"));
     host_key_plain(&mut host, KeyCode::Char('y')).await;
     assert_eq!(host.session_id, id);
     assert_eq!(host.runtime.workspace_root, target);
@@ -257,6 +257,7 @@ async fn terminal_move_to_an_existing_checkout_never_runs_setup_or_creates_a_spa
         "{screen}"
     );
     host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(fork_picker::draw(&mut host, 120, 30).contains("Y Move chat"));
     host_key_plain(&mut host, KeyCode::Char('y')).await;
     assert_eq!(
         host.runtime.workspace_key,
@@ -270,4 +271,32 @@ async fn terminal_move_to_an_existing_checkout_never_runs_setup_or_creates_a_spa
     assert!(provider.turn_requests().is_empty());
     host.runtime.shutdown().await;
     provider.shutdown();
+}
+
+#[tokio::test]
+async fn terminal_move_cannot_confirm_a_review_before_paint_or_after_clipping() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let target = second_workspace(&fixture);
+    seed(&mut host, &target);
+    let id = host.session_id;
+    let db = host.runtime.repository.clone();
+    submit_draft(&mut host, "/move").await;
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    let original = db.get_session(id).unwrap().unwrap();
+    host_key_plain(&mut host, KeyCode::Char('y')).await;
+    assert!(fork_picker::draw(&mut host, 120, 30).contains("Y Move chat"));
+    for (w, h) in [(32, 15), (100, 8)] {
+        let clipped = fork_picker::draw(&mut host, w, h);
+        assert!(clipped.contains("Enlarge to review") && !clipped.contains("Y Move chat"));
+        host_key_plain(&mut host, KeyCode::Char('y')).await;
+        assert_eq!(db.get_session(id).unwrap().unwrap(), original);
+        assert!(fork_picker::draw(&mut host, 120, 30).contains("Y Move chat"));
+    }
+    host_key_plain(&mut host, KeyCode::Char('y')).await;
+    assert_ne!(
+        db.get_session(id).unwrap().unwrap().workspace_path,
+        original.workspace_path
+    );
 }

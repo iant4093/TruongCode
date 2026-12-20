@@ -208,6 +208,11 @@ import { ContextMeter, UsageDialog } from './components/ContextMeter';
 import { contextDetails } from './lib/contextUsage';
 import { createDiagnosticCapture, type DiagnosticAction, type DiagnosticCapture } from './lib/diagnostics';
 import { FastModeDialog } from './components/FastModeDialog';
+import { WorkspaceAccessDialog } from './components/WorkspaceAccessDialog';
+import {
+  validAccessWorkspace, workspaceAccessLabel, workspaceFallback, workspaceRequestFallback,
+  type WorkspaceAccess, type WorkspaceAccessTarget,
+} from './lib/workspaceAccess';
 import {
   applyEffortSelection,
   effortDisabledReason,
@@ -231,6 +236,7 @@ import { BrowserPanel } from './components/BrowserPanel';
 import { CommandPalette } from './components/CommandPalette';
 import {
   ContextMenuHost,
+  getContextMenuRequest,
   hideContextMenu,
   showContextMenu,
   toContextSections,
@@ -888,6 +894,9 @@ interface AppState {
    * persisted separately from preferences; the new-thread bucket is `'new'`.
    */
   accessModes: Record<string, AccessMode>;
+  /** Volatile fallback and pending confirmation. Neither is a saved preference. */
+  workspaceAccess: WorkspaceAccess | null;
+  workspaceAccessDialog: WorkspaceAccessTarget | null;
   /** Local session UI overlay (T20): pinned + archived ids, persisted in localStorage. */
   sessionUi: SessionUiState;
   /** Settings → Providers: live setup info (connected vs available providers). */
@@ -1210,7 +1219,8 @@ function initialNarrow(): boolean {
 }
 
 function displayTransitionLocked(cur: AppState, restoring = false): boolean {
-  return cur.phase !== 'ready' || cur.setupReconfigure || (cur.navigating && !restoring) ||
+  return cur.phase !== 'ready' || cur.setupReconfigure || !!cur.workspaceAccessDialog ||
+    (cur.navigating && !restoring) ||
     cur.pendingSessionId !== null || cur.resyncing || cur.workspaceBusy || cur.enablingEditing ||
     cur.importing || cur.deleting || cur.moving || cur.workspaceOpen ||
     currentPermission(cur.board.permissions) !== null || isUpdateInFlight(cur.update.phase);
@@ -1221,6 +1231,30 @@ function selectionTransition(cur: AppState, restoring = false): boolean {
     cur.sendingTurnId !== null || cur.compacting || cur.rewinding || cur.undoing || cur.redoing ||
     cur.worktreeBusy !== null || cur.forkingMessageId !== null ||
     (cur.board.activeSessionId !== null && !!cur.pendingDelete?.hiddenIds.includes(cur.board.activeSessionId));
+}
+
+function workspaceAccessBlocked(state: AppState): string | undefined {
+  const { board } = state;
+  if (!validAccessWorkspace(board.workspacePath)) return 'Open a workspace with a verified path';
+  if (state.view !== 'workbench' || state.shellMode || workerParentId(board) !== null ||
+      (board.activeSession?.id ?? null) !== board.activeSessionId) return 'Open a primary chat';
+  if (board.busy || board.cancelling || runningSessionIdsOf(board).length || state.sendingTurnId) {
+    return 'Wait for all running chats to finish';
+  }
+  // The confirmation itself blocks navigation. Ignore that one lock when
+  // checking whether the rest of the displayed target is still idle.
+  const s = state.workspaceAccessDialog ? { ...state, workspaceAccessDialog: null } : state;
+  if (selectionTransition(s) || diagnosticsBlocked(s) || s.setupFromComposer || s.secretEditor ||
+      s.usageSession || s.diagnostics || s.switchingEffort || s.selection || s.permissionPending ||
+      s.worktreeSettingsSaving || s.sessionMenu || s.projectMenuAnchor || s.worktreeMenuAnchor ||
+      s.findOpen || s.attachmentRead || s.renameBusy) return 'Another action is in progress';
+}
+
+function ownsWorkspaceAccess(s: AppState, target: WorkspaceAccessTarget): boolean {
+  return s.workspaceAccessDialog === target && !s.paletteOpen && !workspaceAccessBlocked(s) &&
+    s.board.workspacePath === target.workspace && s.composerOwner === target.owner &&
+    s.composerRevision === target.revision && s.preferences.autoAcceptPermissions === target.global &&
+    (s.workspaceAccess?.enabled ?? null) === target.current;
 }
 
 function ownsRename(s: AppState, target: TitleTarget): boolean {
@@ -1396,6 +1430,8 @@ function initialAppState(): AppState {
     generalModelError: null,
     preferences,
     accessModes: withoutPending(loadAccessModes()),
+    workspaceAccess: null,
+    workspaceAccessDialog: null,
     sessionUi,
     settingsSetup: null,
     settingsSetupLoading: false,
@@ -1506,6 +1542,7 @@ function initialAppState(): AppState {
 export function App() {
   const [state, setState] = useState<AppState>(initialAppState);
   const ref = useRef<AppState>(state);
+  const panelClosedAt = useRef<number | null>(null);
   const [draftBook, setDraftBook] = useState(() => loadWorkspaceDrafts());
   const draftBookRef = useRef(draftBook);
   const [draftStorageFailed, setDraftStorageFailed] = useState(false);
@@ -1556,6 +1593,11 @@ export function App() {
     // same tab before the old reply arrives must not restore its authority.
     const prior = ref.current;
     const selectionOwnerChanged = !sameSelectionOwner(prior.board, next.board);
+    if (selectionOwnerChanged || prior.view !== next.view ||
+        (next.workspaceDock.open && (!prior.workspaceDock.open || next.workspaceDock.tab !== prior.workspaceDock.tab)) ||
+        (next.fileViewerOpen && !prior.fileViewerOpen) || (next.terminalOpen && !prior.terminalOpen)) {
+      panelClosedAt.current = null;
+    }
     if (next.secretEditor && (
       next.phase !== 'ready' || next.view !== 'workbench' || next.setupReconfigure ||
       next.workspaceBusy || next.pendingSessionId !== null || next.shellMode ||
@@ -1706,6 +1748,13 @@ export function App() {
         previous.view !== next.view || previous.shellMode !== next.shellMode ||
         previous.workspaceBusy !== next.workspaceBusy || previous.pendingSessionId !== next.pendingSessionId) {
       next = { ...next, composerRevision: previous.composerRevision + 1 };
+    }
+    if (next.workspaceAccess && (next.workspaceAccess.workspace !== next.board.workspacePath ||
+        next.phase !== 'ready' || next.setupReconfigure)) {
+      next = { ...next, workspaceAccess: null };
+    }
+    if (next.workspaceAccessDialog && !ownsWorkspaceAccess(next, next.workspaceAccessDialog)) {
+      next = { ...next, workspaceAccessDialog: null };
     }
     if (next.rejected && (next.rejected.activeSessionId === null
       ? !ownsRejectedDraft(next, next.rejected)
@@ -3505,9 +3554,8 @@ export function App() {
     updatePreferences({ autoAcceptPermissions: next });
     pushToast(
       next ? 'success' : 'info',
-      next
-        ? 'Auto-accept default on — chats without a chosen access mode accept all.'
-        : 'Auto-accept default off — chats without a chosen access mode ask first.',
+      (next ? 'Global default set to Accept all.' : 'Global default set to Ask.') +
+        (ref.current.workspaceAccess ? ' This workspace keeps its own default.' : ' Chat choices still apply.'),
     );
   }
 
@@ -3525,9 +3573,44 @@ export function App() {
     update((s) => ({ ...s, accessModes: next }));
   }
 
+  function accessActionPending(): boolean {
+    return !!(drainingRef.current || sendInFlightRef.current || mcpPromptBusyRef.current ||
+      firstSendRef.current || autoAcceptControllerRef.current?.inFlight());
+  }
+
+  function openWorkspaceAccess(fromPalette = false) {
+    const cur = ref.current;
+    if (cur.workspaceAccessDialog || cur.paletteOpen !== fromPalette || workspaceAccessBlocked(cur) ||
+        cur.composerOwner !== state.composerOwner || cur.composerRevision !== state.composerRevision ||
+        cur.workspaceAccess !== state.workspaceAccess) return;
+    if (accessActionPending()) {
+      pushToast('info', 'Wait for pending chat actions to finish.');
+      return;
+    }
+    if (fromPalette) closePalette(false);
+    const target: WorkspaceAccessTarget = {
+      workspace: cur.board.workspacePath, owner: cur.composerOwner, revision: cur.composerRevision,
+      current: cur.workspaceAccess?.enabled ?? null, global: cur.preferences.autoAcceptPermissions,
+    };
+    update((s) => ({ ...s, workspaceAccessDialog: target }));
+  }
+
+  function finishWorkspaceAccess(target: WorkspaceAccessTarget | null, choice?: boolean | null, confirmed = false) {
+    if (!target || target !== ref.current.workspaceAccessDialog) return;
+    const apply = choice !== undefined && choice !== target.current && ownsWorkspaceAccess(ref.current, target) &&
+      !accessActionPending() && (!(choice ?? target.global) || confirmed);
+    update((s) => ({
+      ...s, workspaceAccessDialog: null, focusSignal: s.focusSignal + 1,
+      ...(apply ? { workspaceAccess: choice === null ? null : { workspace: target.workspace, enabled: choice } } : {}),
+    }));
+    if (apply) pushToast('info', 'Workspace default · ' + workspaceAccessLabel(choice, target.global));
+    else if (choice !== undefined) pushToast('info', 'Workspace access unchanged. Review the current chat and try again.');
+  }
+
   /** T60: composer access control — change only the displayed root chat's mode. */
   function handleAccessModeChange(next: AccessMode): void {
     const cur = ref.current;
+    if (cur.workspaceAccessDialog) return;
     const rootId =
       cur.board.activeSessionId === null
         ? null
@@ -3701,6 +3784,7 @@ export function App() {
         historyDraft: sameSession ? s.historyDraft : '',
         settingsProjectAdding: false,
         settingsProjectError: null,
+        workspaceAccess: null, // Reopening even the same folder starts a new lifetime.
         workspaceOpen: false,
         workspaceBusy: false,
         workspaceError: null,
@@ -5283,6 +5367,22 @@ export function App() {
     return first && root && !first.known.has(root) ? null : root;
   }
 
+  function requestAccessMode(cur: AppState, request: PermissionRequest, root: string | null): AccessMode {
+    if (root === null) return 'ask';
+    const { workspaceAccess: choice, accessModes, board, preferences } = cur;
+    if (!choice || accessModes[root] !== undefined) {
+      return effectiveAccessMode(accessModes, root, preferences.autoAcceptPermissions);
+    }
+    // A workspace grant cannot cover idle or manual shell requests, a first
+    // send with an unverified owner, or requests received during a transition.
+    if (displayTransitionLocked(cur) || cur.shellMode || cur.setupFromComposer || cur.permissionPending ||
+        cur.questions.pending.length || cur.secretRequests.pending.length || board.permissions.length ||
+        board.cancelling || cur.rewinding || cur.undoing || cur.redoing || cur.worktreeBusy) return 'ask';
+    return defaultAccessMode(workspaceRequestFallback(
+      choice, board, hiddenRunningRef.current, runningSessionIdsOf(board), request, root, preferences.autoAcceptPermissions,
+    ));
+  }
+
   function handleAgentEvent(event: AgentEvent) {
     if (ref.current.phase !== 'ready') return;
     if (event.type === 'session_handoff') {
@@ -5406,8 +5506,7 @@ export function App() {
         return;
       }
       const requestRoot = permissionOwner(cur.board, request.session_id);
-      const requestAccess = requestRoot === null ? 'ask'
-        : effectiveAccessMode(cur.accessModes, requestRoot, cur.preferences.autoAcceptPermissions);
+      const requestAccess = requestAccessMode(cur, request, requestRoot);
       if (permissionAutoApproved(requestAccess, request)) {
         // T74: auto-accepted actions are quiet — answer allow-once with no
         // info toast, permission chime or OS notification. The composer's
@@ -8583,6 +8682,27 @@ export function App() {
     }
   }
 
+  function sessionCloseBlocked(cur: AppState): string | undefined {
+    if (settingsActionLocked(cur) || cur.worktreeBusy || cur.permissionPending) return 'Another action is in progress';
+    const { activeTabId, openTabs } = cur.preferences;
+    if (!activeTabId || !openTabs.some((tab) =>
+      tab.id === activeTabId && tab.sessionId === cur.board.activeSessionId)) return 'No active tab';
+    // Text is retained in the draft store. Inline editors and staged context
+    // belong to the current surface and cannot safely follow a switch.
+    if (document.querySelector('[data-source-editor], [data-review-comment-input]') ||
+        editingQuoteComment(cur.quotes)) return 'Save or cancel the comment first';
+    if (document.querySelector('.followup-queue-edit-input')) return 'Finish editing the queued prompt first';
+    return historySwitchBlocked(cur);
+  }
+
+  function closeActiveSessionTab() {
+    const cur = ref.current;
+    const tabId = cur.preferences.activeTabId;
+    if (cur.view !== 'workbench' || !tabId || cur.composerOwner !== state.composerOwner ||
+        tabId !== state.preferences.activeTabId) return;
+    void closeTabById(tabId);
+  }
+
   /** Close a tab: non-active closes immediately; the active tab selects its
    *  neighbour or lands on Home. T56: closing the active tab while a turn runs
    *  only changes what is displayed; the turn keeps running in the background. */
@@ -8598,10 +8718,17 @@ export function App() {
       rememberClosed([result.closed]);
       return;
     }
+    const blocked = sessionCloseBlocked(cur);
+    if (blocked) {
+      pushToast('info', blocked);
+      return;
+    }
     if (result.activeTabId !== null && result.nextSessionId !== null) {
       await activateTabRecord(result.activeTabId);
       const after = ref.current;
-      if (after.board.activeSessionId === result.nextSessionId) {
+      if (after.board.activeSessionId === result.nextSessionId &&
+          after.preferences.activeTabId === result.activeTabId &&
+          after.preferences.openTabs.some((entry) => entry.id === tabId && entry.sessionId === result.closed?.sessionId)) {
         updatePreferences({
           openTabs: after.preferences.openTabs.filter((entry) => entry.id !== tabId),
           activeTabId: result.activeTabId,
@@ -9408,11 +9535,18 @@ export function App() {
     update((s) => (s.findOpen ? { ...s, findIndex: next } : s));
   }
 
+  function editingSourceComment(): boolean {
+    if (!document.querySelector('[data-source-editor]')) return false;
+    pushToast('info', 'Save or cancel the comment first');
+    return true;
+  }
+
   /** Open the Quick Open modal (⌘P / palette). */
   function openQuickOpen() {
     const cur = ref.current;
     if (cur.quickOpenOpen) return;
-    if (!canUseWorkbenchOverlay() || cur.findOpen || cur.workspaceBusy) return;
+    if (!canUseWorkbenchOverlay() || cur.findOpen || cur.workspaceBusy ||
+        (cur.fileViewerOpen && editingSourceComment())) return;
     const active = document.activeElement;
     quickOpenReturnFocusRef.current =
       active instanceof HTMLElement && active !== document.body ? active : null;
@@ -9484,7 +9618,7 @@ export function App() {
         !sameComposerOrigin(state.board, cur.board) || state.fileViewerPath !== cur.fileViewerPath) return;
     const before = filesForBoard(cur.fileTabs, cur.board);
     const after = changeFileTabs(before, action);
-    if (before === after) return;
+    if (before === after || (after.active !== before.active && editingSourceComment())) return;
     if (after.active !== null && after.active !== cur.fileViewerPath) {
       void loadFileViewer(after.active, undefined, after);
       return;
@@ -9573,8 +9707,8 @@ export function App() {
     }
   }
 
-  function closeFileViewer() {
-    if (!ref.current.fileViewerOpen) return;
+  function closeFileViewer(restoreFocus = true) {
+    if (!ref.current.fileViewerOpen || editingSourceComment()) return;
     watchSchedulerRef.current?.cancelViewer();
     fileViewerRequestRef.current += 1;
     const anchor = fileViewerReturnFocusRef.current;
@@ -9588,7 +9722,7 @@ export function App() {
       fileViewerLoading: false,
       fileViewerError: null,
     }));
-    restoreShellFocus(anchor);
+    if (restoreFocus) restoreShellFocus(anchor);
   }
 
   function openModelPicker() {
@@ -9767,6 +9901,9 @@ export function App() {
       case 'open-project': return switchPalette('quick');
       case 'search-commands': return switchPalette('commands');
       case 'select-project': return switchPalette('projects');
+      case 'workspace-auto-accept':
+        openWorkspaceAccess(true);
+        return;
       case 'select-draft-workspace':
       case 'choose-draft-branch':
         openDraftWorktree(id === 'select-draft-workspace' ? 'location' : 'branch', true);
@@ -9884,8 +10021,8 @@ export function App() {
       case 'next-tab':
         cycleOpenTabs(id === 'next-tab' ? 1 : -1);
         return;
-      case 'close-tab':
-        if (cur.preferences.activeTabId) void closeTabById(cur.preferences.activeTabId);
+      case 'close-session-tab':
+        if (cur.paletteOpen) closeActiveSessionTab();
         return;
       case 'reopen-tab':
         void reopenClosedTab();
@@ -10252,6 +10389,7 @@ export function App() {
         draft: nextDraft,
         historyCursor: sameSession ? s.historyCursor : null,
         historyDraft: sameSession ? s.historyDraft : '',
+        workspaceAccess: null, // Reopening even the same folder starts a new lifetime.
         workspaceOpen: false,
         workspaceBusy: false,
         workspaceError: null,
@@ -10657,6 +10795,10 @@ export function App() {
 
   function closeReview(restoreFocus = true) {
     if (!dockTabOpen(ref.current.workspaceDock, 'review')) return;
+    if (document.querySelector('[data-review-comment-input]')) {
+      pushToast('info', 'Save or cancel the comment first');
+      return;
+    }
     const remembered = reviewReturnFocusRef.current;
     const anchor =
       remembered !== null && remembered.isConnected ? remembered : reviewTriggerRef.current;
@@ -10860,7 +11002,7 @@ export function App() {
    * `Up to 3 quotes.`; a re-quoted passage toasts `Already quoted.`. The live
    * selection is always cleared after the attempt — the card is the capture,
    * and leaving the selection would keep the floating Quote button visible.
-   * Quotes captured from the Terminal menu, Review diff or Browser page
+   * Quotes captured from the file viewer, Terminal, Review or Browser
    * always focus the composer (even with an existing draft) so focus never
    * strands on the menu/diff/page after the capture; transcript quotes keep
    * the T46 rule (only focus when the prompt is empty). Returns whether a
@@ -10874,11 +11016,11 @@ export function App() {
       pushToast('info', 'Open the parent chat to add context to a follow-up.');
       return false;
     }
-    const fromSurface =
+    const fromViewer = draft.role === 'file' || draft.role === 'file-comment';
+    const fromSurface = fromViewer ||
       draft.role === 'terminal' ||
       draft.role === 'review' ||
       draft.role === 'review-comment' ||
-      draft.role === 'file-comment' ||
       draft.role === 'browser';
     quoteSeqRef.current += 1;
     const result = addMessageQuote(cur.quotes, draft, { id: `quote-${quoteSeqRef.current}` });
@@ -10886,7 +11028,7 @@ export function App() {
       if (result.reason === 'limit') pushToast('info', QUOTE_LIMIT_TOAST);
       else if (result.reason === 'duplicate') pushToast('info', QUOTE_DUPLICATE_TOAST);
       clearTranscriptSelection();
-      if (fromSurface && draft.role !== 'file-comment') {
+      if (fromSurface && !fromViewer) {
         update((s) => ({ ...s, focusSignal: s.focusSignal + 1 }));
       }
       return false;
@@ -11559,13 +11701,18 @@ export function App() {
     const cur = ref.current;
     if (event.defaultPrevented || cur.phase !== 'ready' || cur.secretEditor || cur.setupFromComposer) return;
     // An IME composition owns the key event; never resolve shortcuts mid-compose.
-    if (event.isComposing || event.keyCode === 229) return;
+    if (event.isComposing || event.keyCode === 229 || event.getModifierState?.('AltGraph') ||
+        /^(Dead|Process|Unidentified|Compose)$/.test(event.key)) return;
     const mod = event.metaKey || event.ctrlKey;
     const key = event.key.toLowerCase();
     const keymap = effectiveKeymap(cur.preferences.keymapOverrides, IS_MAC_PLATFORM);
     const action = resolveKeymapAction(event, keymap, IS_MAC_PLATFORM);
+    if (action !== 'closeTab' && !['Control', 'Meta', 'Alt', 'Shift'].includes(event.key)) {
+      panelClosedAt.current = null;
+    }
 
-    if (cur.usageSession || cur.diagnostics || cur.artifactLibrary || cur.fast?.status === 'confirming') {
+    if (cur.workspaceAccessDialog || cur.usageSession || cur.diagnostics || cur.artifactLibrary ||
+        cur.fast?.status === 'confirming') {
       if (mod && !['a', 'c'].includes(key)) event.preventDefault();
       return;
     }
@@ -11616,7 +11763,13 @@ export function App() {
     // T17: Quick Open and the read-only file viewer are modal overlays; their
     // own capture handlers own Esc/Tab/arrows/Enter, so no shell shortcut may
     // fire behind them.
-    if (cur.quickOpenOpen || cur.fileViewerOpen || action === 'addFileSelection') return;
+    if (cur.quickOpenOpen || cur.fileViewerOpen || action === 'addFileSelection') {
+      // The viewer handled its own keys in capture. A suspended viewer or a
+      // rebound close must never pass the native window-close chord through.
+      const chord = chordFromEvent(event, IS_MAC_PLATFORM);
+      if (chord === 'Mod+W' || chord === 'Mod+Alt+W') event.preventDefault();
+      return;
+    }
 
     // T17 in-session find: while the find bar is open it owns Esc (close before
     // it can stop a turn), the effective find action (re-focus/select the
@@ -11676,12 +11829,47 @@ export function App() {
       return;
     }
 
+    // The modal viewer handles file and direct session close in capture.
+    // Preserve shell keys in xterm. Only terminal chrome can dismiss the
+    // panel here, and hiding it never terminates a live PTY.
+    const terminalFocus = isTerminalFocusTarget(event.target);
+    const terminalChrome = terminalFocus && event.target instanceof Element &&
+      !!event.target.closest('.terminal-tabstrip, .terminal-resize-handle');
+    if ((action === 'closeTab' || action === 'closeSessionTab') && (!terminalFocus || terminalChrome)) {
+      event.preventDefault();
+      // Match OpenCode's 500 ms quiet period after the last panel closes.
+      // Separate presses also count. An explicit session close always bypasses it.
+      if (action === 'closeTab' && panelClosedAt.current !== null) {
+        const now = performance.now();
+        const elapsed = now - panelClosedAt.current;
+        panelClosedAt.current = null;
+        if (elapsed >= 0 && elapsed < 500) {
+          panelClosedAt.current = now;
+          return;
+        }
+      }
+      if (event.repeat || cur.view !== 'workbench' || settingsActionLocked(cur) ||
+          cur.worktreeBusy || cur.permissionPending || cur.sessionMenu || cur.projectMenuAnchor ||
+          cur.worktreeMenuAnchor || getContextMenuRequest() ||
+          document.querySelector('.composer-popup, .plus-menu, .composer-access-menu, .dropdown-menu, [aria-modal="true"]')) return;
+      if (action === 'closeTab' && terminalChrome) {
+        onCloseTerminalPanelStable();
+        if (cur.terminalOpen) panelClosedAt.current = performance.now();
+      } else if (action === 'closeTab' && cur.workspaceDock.open) {
+        closeDock();
+        if (!ref.current.workspaceDock.open) panelClosedAt.current = performance.now();
+      } else {
+        closeActiveSessionTab();
+      }
+      return;
+    }
+
     // T28: while focus is inside the terminal panel the terminal owns the
     // keyboard — Ctrl+C/D/R/L, Esc, arrows and plain letters go to the shell.
     // Terminal-local shortcuts (including an optional leader) run inside the
     // panel before this handler. Only the terminal toggle stays active here.
     // Typing must never trigger an unrelated command or stop a turn.
-    if (isTerminalFocusTarget(event.target)) {
+    if (terminalFocus) {
       if (action === 'toggleTerminal') {
         event.preventDefault();
         toggleTerminalPanel();
@@ -11972,12 +12160,6 @@ export function App() {
         }
         return;
       }
-      case 'closeTab': {
-        event.preventDefault();
-        const activeTabId = cur.preferences.activeTabId;
-        if (activeTabId !== null) void closeTabById(activeTabId);
-        return;
-      }
       case 'renameSession': {
         // Default Ctrl+R (Control on every platform, matching OpenCode).
         event.preventDefault();
@@ -12259,8 +12441,8 @@ export function App() {
     pushToast('error', message);
   }, []);
   const onAccessModeStable = useCallback((next: AccessMode) => {
-    handleAccessModeChange(next);
-  }, []);
+    if (state.composerOwner === ref.current.composerOwner) handleAccessModeChange(next);
+  }, [state.composerOwner]);
   const onAgentStable = useCallback((agentId: string) => handleSetAgent(agentId), [state.selectionRevision]);
   const onOpenModelPickerStable = useCallback(() => {
     if (ref.current.selectionRevision === state.selectionRevision) openModelPicker();
@@ -12292,6 +12474,9 @@ export function App() {
       state.selectionRevision === current.selectionRevision &&
       state.composerMenu === current.composerMenu;
   }, [state.composerOwner, state.composerRevision, state.selectionRevision, state.composerMenu]);
+  const onWorkspaceAccess = useCallback(() => {
+    if (ownsAction()) openWorkspaceAccess();
+  }, [ownsAction, state.workspaceAccess]);
   const onSendStable = useCallback((source?: DirectSubmit) => {
     if (ownsAction()) void handleSend(source);
   }, [ownsAction]);
@@ -12707,14 +12892,13 @@ export function App() {
   // the draft it is computed live from the composer (text, staged attachments/quotes,
   // non-default agent/model/access); while away, the saved `new` draft text and
   // the persisted intent record keep the row visible so the draft can be resumed.
+  const fallbackAutoAccept = workspaceFallback(
+    state.workspaceAccess, board.workspacePath, state.preferences.autoAcceptPermissions,
+  );
   const newThreadDraftRow = useMemo(() => {
     const active = board.activeSessionId === null;
-    const defaultAccess = defaultAccessMode(state.preferences.autoAcceptPermissions);
-    const access = effectiveAccessMode(
-      state.accessModes,
-      null,
-      state.preferences.autoAcceptPermissions,
-    );
+    const defaultAccess = defaultAccessMode(fallbackAutoAccept);
+    const access = effectiveAccessMode(state.accessModes, null, fallbackAutoAccept);
     const baseline = newThreadBaselineModel(
       newThreadMeta,
       state.newThreadBaselineModelId,
@@ -12784,7 +12968,7 @@ export function App() {
     state.quotes.length,
     state.view,
     state.accessModes,
-    state.preferences.autoAcceptPermissions,
+    fallbackAutoAccept,
     state.newThreadBaselineModelId,
     newThreadMeta,
     draftsRevision,
@@ -12953,11 +13137,10 @@ export function App() {
   const activeAccessMode = effectiveAccessMode(
     state.accessModes,
     activeAccessRootId,
-    state.preferences.autoAcceptPermissions,
+    fallbackAutoAccept,
   );
   const permissionRoot = permissionRequest ? permissionOwner(board, permissionRequest.session_id) : null;
-  const permissionAccessMode = permissionRoot === null ? 'ask'
-    : effectiveAccessMode(state.accessModes, permissionRoot, state.preferences.autoAcceptPermissions);
+  const permissionAccessMode = permissionRequest ? requestAccessMode(state, permissionRequest, permissionRoot) : 'ask';
   // T43: the dock shows the oldest pending question; later ones surface as
   // soon as it is answered/skipped (the backend keeps them in arrival order).
   const activeQuestion = state.questions.pending[0] ?? null;
@@ -13035,6 +13218,7 @@ export function App() {
     if (!state.diagnostics) diagnosticsFocus.current = null;
   }, [state.diagnostics]);
   const modalOpen =
+    state.workspaceAccessDialog !== null ||
     state.secretEditor !== null ||
     state.fast?.status === 'confirming' ||
     state.usageSession !== null ||
@@ -13206,6 +13390,8 @@ export function App() {
   const selectionBlocked = pickerBlocked(state);
   const reasoningBlocked = effortBlocked(state);
   const speedBlocked = offersFast ? fastBlocked(state) : undefined;
+  const accessBlocked = workspaceAccessBlocked(state);
+  const workspaceChoiceLabel = workspaceAccessLabel(state.workspaceAccess?.enabled ?? null, state.preferences.autoAcceptPermissions);
   const draftBlocked = draftWorktreeBlocked(state);
   const draftShortcut = (id: 'selectDraftWorkspace' | 'chooseDraftBranch') => {
     const binding = currentKeymap.bindings[id][0];
@@ -13250,8 +13436,10 @@ export function App() {
     archived: !!board.activeSessionId && isSessionArchived(state.sessionUi, board.activeSessionId),
     worker: workerParent !== null,
     autoAccept: state.preferences.autoAcceptPermissions,
+    workspaceAccess: { label: workspaceChoiceLabel, blocked: accessBlocked },
     hasProject: !!board.workspacePath,
     hasActiveTab: !!state.preferences.activeTabId,
+    closeSessionBlocked: state.view === 'workbench' ? sessionCloseBlocked(state) : 'Return to the chat first',
     hasOtherTabs: state.preferences.openTabs.length > 1,
     canReopenTab: !!state.closedTabs.length,
     closedSearchShortcut: IS_MAC_PLATFORM ? undefined : 'Ctrl+H',
@@ -13687,7 +13875,9 @@ export function App() {
       windowFocusedRef.current = true;
       actionsRef.current.handleWindowFocus();
     };
+    const disarmPanelClose = () => { panelClosedAt.current = null; };
     const onBlur = () => {
+      disarmPanelClose();
       windowFocusedRef.current = false;
     };
     const onVisibilityForNotify = () => {
@@ -13703,6 +13893,7 @@ export function App() {
     };
     schemeQuery?.addEventListener?.('change', onSchemeChange);
     window.addEventListener('keydown', onKeydown);
+    window.addEventListener('pointerdown', disarmPanelClose, true);
     window.addEventListener('focus', onFocus);
     window.addEventListener('blur', onBlur);
     document.addEventListener('visibilitychange', onVisibilityForNotify);
@@ -13846,6 +14037,7 @@ export function App() {
       mediaQuery.removeEventListener('change', applyNarrow);
       schemeQuery?.removeEventListener?.('change', onSchemeChange);
       window.removeEventListener('keydown', onKeydown);
+      window.removeEventListener('pointerdown', disarmPanelClose, true);
       window.removeEventListener('focus', onFocus);
       window.removeEventListener('blur', onBlur);
       document.removeEventListener('visibilitychange', onVisibilityForNotify);
@@ -14379,6 +14571,16 @@ export function App() {
   const composerDock = (
     <div className="composer-dock">
       <div className="view-content">
+        {state.workspaceAccess && (
+          <button type="button" className="workspace-access-status"
+            disabled={!!accessBlocked} data-auto-accept={state.workspaceAccess.enabled}
+            title={state.workspaceAccess.workspace + (accessBlocked ? ' · ' + accessBlocked : '')}
+            onClick={onWorkspaceAccess}>
+            Workspace default · {workspaceChoiceLabel}
+            {state.accessModes[activeAccessRootId ?? NEW_CHAT_ACCESS_KEY] && ' · Chat choice takes priority'}
+            {!accessBlocked && <span>Change</span>}
+          </button>
+        )}
         {draftStorageFailed && board.activeSessionId === null && (
           <div role="status" className="draft-recovery">This draft is only available until the app closes.</div>
         )}
@@ -14487,6 +14689,9 @@ export function App() {
               cycleAgentHint={shortcuts.cycleAgent}
               accessMode={activeAccessMode}
               onAccessMode={onAccessModeStable}
+              workspaceAccessLabel={workspaceChoiceLabel}
+              workspaceAccessBlocked={accessBlocked}
+              onWorkspaceAccess={onWorkspaceAccess}
               modelId={board.modelId}
               models={board.models}
               modelBusy={state.selection?.request.kind === 'model'}
@@ -15019,6 +15224,16 @@ export function App() {
                 overrides: state.preferences.keymapOverrides,
                 onAction: handleFileTabAction,
                 onNew: openQuickOpen,
+                onCloseFileKey: (path) => {
+                  handleFileTabAction({ type: 'close', path });
+                  if (!ref.current.fileViewerOpen) panelClosedAt.current = performance.now();
+                },
+                onCloseSessionTab: () => {
+                  const cur = ref.current;
+                  if (cur.fileViewerOpen && !cur.quickOpenOpen && state.fileViewerPath === cur.fileViewerPath) {
+                    closeActiveSessionTab();
+                  }
+                },
               }}
               path={state.fileViewerPath}
               file={state.fileViewerFile}
@@ -15026,7 +15241,7 @@ export function App() {
               error={state.fileViewerError}
               editors={state.openInEditors}
               revealLabel={REVEAL_LABEL}
-              onClose={closeFileViewer}
+              onClose={() => closeFileViewer()}
               onRetry={retryFileViewer}
               onRefresh={refreshFileViewer}
               watchEvent={state.fileViewerWatch}
@@ -15047,8 +15262,9 @@ export function App() {
                     if (!currentFileContext() ||
                         (draft.role === 'file-comment' && ref.current.sourceComments !== state.sourceComments) ||
                         !handleAddQuote(draft)) return;
-                    fileViewerReturnFocusRef.current = null;
-                    closeFileViewer();
+                    // Adding context already signals the composer to focus.
+                    // A later viewer restore can steal focus from a new edit.
+                    closeFileViewer(false);
                   },
                 }}
               onOpenInEditor={(path, editorId) => {
@@ -15281,6 +15497,13 @@ export function App() {
           onToggle={handleSetMcpServerEnabled}
           onDismiss={() => closeMcpPicker()}
           onManage={() => closeMcpPicker(true)}
+        />
+      )}
+      {state.workspaceAccessDialog && (
+        <WorkspaceAccessDialog
+          target={state.workspaceAccessDialog}
+          onCancel={() => finishWorkspaceAccess(state.workspaceAccessDialog)}
+          onApply={(choice, confirmed) => finishWorkspaceAccess(state.workspaceAccessDialog, choice, confirmed)}
         />
       )}
       {state.fast?.status === 'confirming' && (

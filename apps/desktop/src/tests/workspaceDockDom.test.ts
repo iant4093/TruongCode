@@ -379,6 +379,114 @@ describe('App remembers safe panels only with explicit per-chat recall', () => {
     await act(async () => root.render(createElement(App)));
   }
 
+  const activeChat = () => element('[role="tab"][aria-selected="true"][data-tab-id]')?.dataset.sessionId;
+  const closeChoice = '[role="option"][aria-label="Close session tab"]';
+  async function closeKey(direct: boolean, options: KeyboardEventInit = {}, target: EventTarget = window) {
+    const event = new KeyboardEvent('keydown', {
+      key: 'w', code: 'KeyW', ctrlKey: true, altKey: direct, bubbles: true, cancelable: true, ...options,
+    });
+    await act(async () => { target.dispatchEvent(event); });
+    return event;
+  }
+
+  it('closes the side panel first, or the session directly, and reopens the original chat', async () => {
+    await mount(false);
+    await choose(SESSION_ID_2);
+    await activate('.dock-trigger[aria-label="Open Files tab"]');
+    const composer = element('.composer-input');
+    expect(activeChat()).toBe(SESSION_ID_2);
+    expect((await closeKey(false, {}, composer)).defaultPrevented).toBe(true);
+    expect(state()[0]).toBe('closed');
+    expect(activeChat()).toBe(SESSION_ID_2);
+    await activate('.dock-toggle');
+    expect((await closeKey(true, { repeat: true }, composer)).defaultPrevented).toBe(true);
+    expect((await closeKey(true, { isComposing: true }, composer)).defaultPrevented).toBe(false);
+    expect((await closeKey(true, { key: 'Dead' }, composer)).defaultPrevented).toBe(false);
+    const altGr = new KeyboardEvent('keydown', {
+      key: 'ŵ', code: 'KeyW', ctrlKey: true, altKey: true, bubbles: true, cancelable: true,
+    });
+    Object.defineProperty(altGr, 'getModifierState', { value: (key: string) => key === 'AltGraph' });
+    await act(async () => { composer.dispatchEvent(altGr); });
+    expect(altGr.defaultPrevented).toBe(false);
+    expect(activeChat()).toBe(SESSION_ID_2);
+    expect((await closeKey(true, {}, composer)).defaultPrevented).toBe(true);
+    expect(state()).toEqual(['open', 'files', 'false']);
+    expect(activeChat()).toBe(SESSION_ID);
+    expect(container.querySelectorAll('[role="tab"][data-tab-id]')).toHaveLength(1);
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 't', code: 'KeyT', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true,
+      }));
+    });
+    expect(activeChat()).toBe(SESSION_ID_2);
+    const now = vi.spyOn(performance, 'now').mockReturnValue(1000);
+    try {
+      await closeKey(false);
+      expect(state()[0]).toBe('closed');
+      expect(activeChat()).toBe(SESSION_ID_2);
+      // Releasing and pressing the modifier alone leaves the guard armed.
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Control', ctrlKey: true }));
+      now.mockReturnValue(1499);
+      await closeKey(false);
+      expect(activeChat()).toBe(SESSION_ID_2);
+      now.mockReturnValue(1800);
+      await closeKey(false);
+      expect(activeChat()).toBe(SESSION_ID_2);
+      now.mockReturnValue(2300);
+      await closeKey(false);
+      expect(activeChat()).toBe(SESSION_ID);
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it.each(['pointerdown', 'blur', 'keydown', 'direct'])('allows a deliberate close after %s', async (intent) => {
+    await mount(false);
+    await choose(SESSION_ID_2);
+    await activate('.dock-trigger[aria-label="Open Files tab"]');
+    await closeKey(false);
+    expect(activeChat()).toBe(SESSION_ID_2);
+    await act(async () => {
+      if (intent === 'keydown') window.dispatchEvent(new KeyboardEvent('keydown', { key: 'x' }));
+      else if (intent !== 'direct') window.dispatchEvent(new Event(intent));
+    });
+    await closeKey(intent === 'direct');
+    expect(activeChat()).toBe(SESSION_ID);
+  });
+
+  it('keeps unsaved Review text on both close bindings and disables the direct palette item', async () => {
+    await mount(false);
+    await choose(SESSION_ID_2);
+    await activate('.dock-trigger[aria-label="Open Review tab"]');
+    await activate('[data-review-comment-button]');
+    const field = element('[data-review-comment-input]') as HTMLTextAreaElement;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, 'Pending note');
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    for (const direct of [false, true]) {
+      await closeKey(direct, {}, field);
+      expect(state()[0]).toBe('open');
+      expect(activeChat()).toBe(SESSION_ID_2);
+      expect((element('[data-review-comment-input]') as HTMLTextAreaElement).value).toBe('Pending note');
+    }
+    await shortcut('k', 'KeyK');
+    expect(element(closeChoice).getAttribute('aria-disabled')).toBe('true');
+    expect(element(closeChoice).getAttribute('aria-description')).toBe('Save or cancel the comment first');
+    await activate(closeChoice);
+    await shortcut('k', 'KeyK');
+    expect(activeChat()).toBe(SESSION_ID_2);
+    expect((element('[data-review-comment-input]') as HTMLTextAreaElement).value).toBe('Pending note');
+    await activate('[data-review-comment-action="save-comment"]');
+    await shortcut('k', 'KeyK');
+    expect(element(closeChoice).textContent).toContain('Ctrl+Alt+W');
+    await activate(closeChoice);
+    expect(activeChat()).toBe(SESSION_ID);
+    expect(state()[0]).toBe('open');
+    expect(state()[1]).toBe('review');
+    expect(native.invoke.mock.calls.some(([name]) => ['send_prompt', 'delete_session', 'cancel_turn'].includes(name))).toBe(false);
+  });
+
   it('keeps the shared Files tab and ignores old per-chat preferences by default', async () => {
     writeChatDocks([{ workspace, session: SESSION_ID_2, tab: 'review', open: true }]);
     await mount(false);

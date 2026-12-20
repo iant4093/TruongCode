@@ -14,8 +14,9 @@
 //
 // The mode is stored per *root chat* (a subagent child resolves to its parent
 // root) in its own localStorage map, separate from the global UI preferences.
-// The pre-existing `autoAcceptPermissions` preference remains the fallback for
-// chats that have no explicit choice: effective = override ?? (global ? acceptAll : ask).
+// The workbench resolves a temporary workspace choice ahead of the global
+// preference for chats without an explicit mode. It never writes that default
+// into the per-chat map.
 // A per-chat choice never touches the global preference, and changing the
 // global preference never overwrites an explicit per-chat choice.
 //
@@ -157,7 +158,7 @@ export function accessModeChatKey(sessionId: string | null): string {
 
 /**
  * Effective access mode for a chat: an explicit per-chat override always wins;
- * otherwise fall back to the legacy global auto-accept preference.
+ * otherwise use the caller's scoped default.
  */
 export function effectiveAccessMode(
   modes: Readonly<Record<string, AccessMode>>,

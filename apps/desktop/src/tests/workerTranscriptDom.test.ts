@@ -718,6 +718,60 @@ describe('Opening stored primary sessions', () => {
 });
 
 describe('Reopening a closed worker transcript', () => {
+  it.each(['side', 'top'])('closes the running worker tab in %s layout without cancelling its turn', async (interfaceLayout) => {
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
+      interfaceLayout,
+      openTabs: [{ id: 'worker-tab', sessionId: worker.id }, { id: 'parent-tab', sessionId: owner.id }],
+      activeTabId: 'worker-tab',
+      keymapOverrides: { closeSessionTab: ['F8'] },
+    }));
+    await mount(true);
+    const activeClose = container.querySelector('[data-tab-id="worker-tab"] button[aria-label^="Close"]')!;
+    expect(activeClose.getAttribute('aria-keyshortcuts')).toBe('F8');
+    expect(activeClose.getAttribute('title')).toContain('F8');
+    expect(container.querySelector('[data-tab-id="parent-tab"] button[aria-keyshortcuts]')).toBeNull();
+    const direct = async (key: string, init: KeyboardEventInit = {}) => {
+      const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init });
+      await act(async () => { window.dispatchEvent(event); });
+      return event;
+    };
+    await direct('w', { ctrlKey: true, altKey: true });
+    await direct('F8', { repeat: true });
+    expect(bridge.invoke.mock.calls.some(([name]) => name === 'load_session')).toBe(false);
+    expect((await direct('F8')).defaultPrevented).toBe(true);
+    expect(bridge.invoke).toHaveBeenCalledWith('load_session', { sessionId: owner.id });
+    expect(container.querySelector('[data-tab-id="worker-tab"]')).toBeNull();
+    expect(container.querySelector('[data-tab-id="parent-tab"]')?.getAttribute('aria-selected')).toBe('true');
+    expect(container.querySelector<HTMLTextAreaElement>('.composer-input')?.value).toBe('My parent draft');
+    expect(bridge.invoke.mock.calls.some(([name]) => ['cancel_turn', 'delete_session'].includes(name))).toBe(false);
+    expectNoSubmissions();
+  });
+
+  it('ignores another close during a slow switch and rolls back a failed neighbor load', async () => {
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
+      openTabs: [{ id: 'worker-tab', sessionId: worker.id }, { id: 'parent-tab', sessionId: owner.id }],
+      activeTabId: 'worker-tab',
+    }));
+    await mount(false);
+    const close = () => act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'w', code: 'KeyW', ctrlKey: true, altKey: true, bubbles: true, cancelable: true,
+      }));
+    });
+    let reject!: (error: Error) => void;
+    bridge.invoke.mockReturnValueOnce(new Promise((_done, fail) => { reject = fail; }));
+    await close();
+    await close();
+    expect(bridge.invoke.mock.calls.filter(([name]) => name === 'load_session')).toHaveLength(1);
+    await act(async () => reject(new Error('Try again')));
+    expect(container.querySelector('[data-tab-id="worker-tab"]')?.getAttribute('aria-selected')).toBe('true');
+    expect(container.querySelector('[data-tab-id="parent-tab"]')).not.toBeNull();
+    await close();
+    expect(container.querySelector('[data-tab-id="worker-tab"]')).toBeNull();
+    expect(container.querySelector('[data-tab-id="parent-tab"]')?.getAttribute('aria-selected')).toBe('true');
+    expectNoSubmissions();
+  });
+
   async function closeWorker() {
     localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
       openTabs: [{ id: 'worker-tab', sessionId: worker.id }, { id: 'parent-tab', sessionId: owner.id }],
@@ -978,6 +1032,31 @@ describe('Selecting source in the active chat', () => {
     expect(container.querySelector('.composer-quote-text')?.textContent).toBe('  let x = 2;');
     expect(editor().value).toBe('');
     expectNoSubmissions();
+  });
+
+  it('does not steal focus from a new quote editor on the frame after closing the viewer', async () => {
+    await mount(false, false, 'build');
+    const frames: FrameRequestCallback[] = [];
+    const frame = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((callback) => frames.push(callback));
+    try {
+      await quoteSource();
+      expect(document.activeElement).toBe(editor());
+      await openNote();
+      await typeNote('Keep editing here');
+      await act(async () => { for (const callback of frames.splice(0)) callback(performance.now()); });
+      expect(document.activeElement).toBe(quoteNote());
+      expect(quoteNote().value).toBe('Keep editing here');
+      await shortcut('w', 'KeyW');
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent('keydown', {
+          key: 'w', code: 'KeyW', ctrlKey: true, altKey: true, bubbles: true, cancelable: true,
+        }));
+      });
+      expect(quoteNote().value).toBe('Keep editing here');
+      expectNoSubmissions();
+    } finally {
+      frame.mockRestore();
+    }
   });
 
   it('keeps composition, file paste, large edits and shortcuts inside the editor during a run', async () => {
@@ -1547,6 +1626,85 @@ describe('Session file tabs', () => {
     await key('Enter', { ctrlKey: false }, commentEditor()!);
     expect(commentEditor()).toBeNull();
   }
+
+  it('guards unfinished source comments and restores file tabs and text when reopening the last chat', async () => {
+    const path = 'src/edited.ts';
+    await mountReader();
+    await typeDraft('Keep this draft');
+    await open(path);
+    await commentsReady();
+    await click('[aria-label="Select line 2"]');
+    await commentAction('Comment');
+    await writeComment('Keep my edit');
+    for (const altKey of [false, true]) {
+      const event = await key('w', { altKey }, commentEditor()!);
+      expect(event.defaultPrevented).toBe(true);
+      expect(tabs()).toEqual([path]);
+      expect(commentEditor()?.value).toBe('Keep my edit');
+    }
+    await click('[aria-label="Close file src/edited.ts"]');
+    await click('.file-viewer-close');
+    expect(commentEditor()?.value).toBe('Keep my edit');
+    await commentAction('Save comment');
+    expect(commentEditor()).toBeNull();
+    await key('w', { altKey: true });
+    expect(container.querySelector('.file-viewer-layer')).toBeNull();
+    expect(container.querySelector('.composer-input')).toBeNull();
+    expect(localStorage.getItem(FILE_TABS_KEY)).toContain(path);
+    await key('t', { shiftKey: true });
+    expect(container.querySelector<HTMLTextAreaElement>('.composer-input')?.value).toBe('Keep this draft');
+    await open(path);
+    await commentsReady();
+    expect(tabs()).toEqual([path]);
+    await commentAction('Comments (1)');
+    expect(notes()[0]?.textContent).toContain('Keep my edit');
+    expectNoSubmissions();
+  });
+
+  it('leaves file and chat tabs alone under Quick Open and a pending permission', async () => {
+    await mountReader();
+    await open('src/safe.ts');
+    await picker('src/other.ts');
+    for (const altKey of [false, true]) await key('w', { altKey });
+    expect(tabs()).toEqual(['src/safe.ts']);
+    expect(container.querySelector('.quick-open-panel')).not.toBeNull();
+    await esc();
+    const request = { id: 'guarded', action: 'shell' as const, session_id: owner.id, target: 'build' };
+    await act(async () => bridge.agentEvent?.({ payload: { type: 'permission_requested', request } }));
+    expect(container.querySelector('.permission-dialog')).not.toBeNull();
+    for (const altKey of [false, true]) await key('w', { altKey });
+    expect(tabs()).toEqual(['src/safe.ts']);
+    expect(container.querySelector('.permission-dialog')).not.toBeNull();
+    expect(bridge.invoke.mock.calls.some(([name]) => name === 'reply_permission')).toBe(false);
+    await act(async () => bridge.agentEvent?.({
+      payload: { type: 'permission_resolved', request_id: request.id, decision: 'deny' },
+    }));
+    await key('w');
+    expect(tabs()).toHaveLength(0);
+    // A rapid second file-close must not fall through to closing the chat.
+    await key('w');
+    expect(container.querySelector<HTMLTextAreaElement>('.composer-input')?.value).toBe('My parent draft');
+    expectNoSubmissions();
+  });
+
+  it('keeps files open on a draft with no active session and follows rebound close shortcuts', async () => {
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
+      openTabs: [{ id: 'parent-tab', sessionId: owner.id }],
+      keymapOverrides: { closeTab: ['F7'], closeSessionTab: ['F8'] },
+    }));
+    await mountReader(false, true);
+    await typeDraft('Draft without a chat');
+    await open('src/pending.ts');
+    expect((await key('w', { altKey: true })).defaultPrevented).toBe(true);
+    expect((await key('w')).defaultPrevented).toBe(true);
+    await key('F8', { ctrlKey: false });
+    expect(tabs()).toEqual(['src/pending.ts']);
+    await key('F7', { ctrlKey: false });
+    expect(tabs()).toHaveLength(0);
+    expect(container.querySelector('[data-tab-id="parent-tab"]')).not.toBeNull();
+    expect(container.querySelector<HTMLTextAreaElement>('.composer-input')?.value).toBe('Draft without a chat');
+    expectNoSubmissions();
+  });
 
   it('keeps multiple line and range comments local and attaches only the chosen one on explicit send', async () => {
     const path = 'src/a.ts';

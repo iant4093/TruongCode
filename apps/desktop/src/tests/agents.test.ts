@@ -126,7 +126,7 @@ describe('agent cycle keymap actions (T65)', () => {
     expect(reverse?.defaults).toEqual({ mac: ['Mod+Shift+.'], other: ['Mod+Shift+.'] });
     // Editable composer controls stay separate from the agent rows in Models.
     const groups = shortcutGroups(true);
-    expect(shortcutRowCounts(groups)).toEqual({ editable: 59, fixed: 10 });
+    expect(shortcutRowCounts(groups)).toEqual({ editable: 60, fixed: 10 });
     const models = groups.find((group) => group.id === 'models');
     const actions = (models?.rows ?? [])
       .filter((row) => row.kind === 'action')

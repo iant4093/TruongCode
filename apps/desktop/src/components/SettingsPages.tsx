@@ -899,7 +899,7 @@ export function PreferencesPanel({
         )}
         <Row
           title="Auto-accept permissions by default"
-          description="Default access mode for chats without an explicit choice: Accept all instead of Ask. Per-chat access modes are unchanged; global Deny rules still apply."
+          description="Chats follow this setting unless the chat or open workspace has its own choice. Deny rules and one-time approvals still apply."
         >
           <ToggleSwitch
             checked={preferences.autoAcceptPermissions}

@@ -42,6 +42,7 @@ pub enum WorkspaceAction {
 /// The selected family and open directory survive until dismissal or confirmation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MoveReview {
+    pub(super) visible: bool,
     pub(super) family: opencode_storage::repository::SessionMoveReview,
     pub(super) destination: WorkspaceTarget,
     pub(super) directory: std::sync::Arc<crate::worktrees::WorkspaceDirectory>,
@@ -226,6 +227,9 @@ impl AppState {
         let Overlay::Workspaces(menu) = &mut self.overlay else {
             return Vec::new();
         };
+        if !menu.review.as_ref().is_some_and(|review| review.visible) {
+            return vec![];
+        }
         let Some(review) = menu.review.take() else {
             return Vec::new();
         };

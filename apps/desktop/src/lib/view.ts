@@ -99,8 +99,10 @@ export interface ShortcutHints {
   review: string;
   /** ⌃⌘B (macOS) / Ctrl+Alt+B — toggle the in-app Browser panel (T38; OpenCode browser `open`). */
   browser: string;
-  /** mod+w — close the active tab. */
+  /** mod+w — close the active file or panel before the session tab. */
   closeTab: string;
+  /** mod+alt+w — close the session tab directly. */
+  closeSessionTab: string;
   /** mod+shift+t — reopen the most recently closed tab. */
   reopenClosedTab: string;
   /** mod+shift+b — toggle the sidebar (Side tabs: full sidebar ↔ icon rail). */
@@ -166,6 +168,7 @@ export function shortcutHints(isMac: boolean, overrides: KeymapOverrides = {}): 
     review: label('toggleReview'),
     browser: label('toggleBrowser'),
     closeTab: label('closeTab'),
+    closeSessionTab: label('closeSessionTab'),
     reopenClosedTab: label('reopenClosedTab'),
     toggleSidebar: label('toggleSidebar'),
   };

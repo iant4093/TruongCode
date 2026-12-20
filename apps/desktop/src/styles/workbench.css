@@ -10335,10 +10335,9 @@ html:is([data-text-rendering='legibility'], [data-text-rendering='precision'])
 }
 
 .composer-access-menu {
-  position: absolute;
-  right: 0;
-  bottom: calc(100% + 8px);
-  z-index: 40;
+  position: fixed;
+  overflow-y: auto;
+  z-index: 1000;
   display: flex;
   flex-direction: column;
   width: 292px;
@@ -10374,6 +10373,82 @@ html:is([data-text-rendering='legibility'], [data-text-rendering='precision'])
 
 .composer-access-option.is-active {
   background: rgba(255, 255, 255, 0.05);
+}
+
+@media (max-height: 500px) {
+  .composer-access-option {
+    padding-block: 4px;
+  }
+}
+
+.workspace-access-menu {
+  margin-top: 4px;
+  border-top: 1px solid var(--border-strong);
+}
+
+.workspace-access-menu:disabled {
+  cursor: default;
+  opacity: 0.7;
+}
+
+.workspace-access-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: fit-content;
+  max-width: 100%;
+  margin-bottom: 5px;
+  padding: 4px 8px;
+  background: var(--surface-input);
+  color: var(--text-secondary);
+  border: 0;
+  border-radius: var(--radius-sm);
+  font-size: 11px;
+  text-align: left;
+}
+
+.workspace-access-status[data-auto-accept='true'],
+.workspace-access-warning {
+  color: var(--warn-text);
+  background: var(--warn-bg);
+}
+
+.workspace-access-status span {
+  text-decoration: underline;
+}
+
+.workspace-access-dialog {
+  max-height: calc(100vh - 32px);
+  overflow-y: auto;
+  line-height: 1.45;
+}
+
+.workspace-access-dialog .mono {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.workspace-access-options {
+  display: grid;
+  gap: 6px;
+}
+
+.workspace-access-options .button {
+  justify-content: space-between;
+}
+
+.workspace-access-warning {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+}
+
+.workspace-access-dialog .confirm-actions {
+  flex-wrap: wrap;
 }
 
 .composer-access-option-top {

@@ -13,6 +13,9 @@ export interface FileTabControls {
   overrides: KeymapOverrides;
   onAction: (action: FileTabAction) => void;
   onNew: () => void;
+  /** Only a keyboard close arms the guard against closing a chat after the last file. */
+  onCloseFileKey?: (path: string) => void;
+  onCloseSessionTab?: () => void;
 }
 
 /** Resolve the viewer's shortcuts before either the focus trap or session
@@ -20,10 +23,13 @@ export interface FileTabControls {
 export function handleFileTabKey(event: KeyboardEvent, controls: FileTabControls): boolean {
   const { isMac, overrides, tabs, onAction, onNew } = controls;
   const chord = chordFromEvent(event, isMac);
-  if (!chord || event.defaultPrevented || !tabs.active) return false;
+  if (!chord || event.defaultPrevented || !tabs.active || event.getModifierState?.('AltGraph') ||
+      /^(Dead|Process|Unidentified|Compose)$/.test(event.key)) return false;
   const action = resolveKeymapAction(event, effectiveKeymap(overrides, isMac), isMac);
   if (action === 'addFileSelection') return false;
-  const run = action === 'closeTab' ? () => onAction({ type: 'close', path: tabs.active! })
+  const closeFile = controls.onCloseFileKey ?? ((path: string) => onAction({ type: 'close', path }));
+  const run = action === 'closeTab' ? () => closeFile(tabs.active!)
+    : action === 'closeSessionTab' ? controls.onCloseSessionTab
     : action === 'reopenClosedTab' ? () => onAction({ type: 'reopen' })
     : action === 'quickOpen' || chord === 'Mod+T' ? onNew
     : action === 'prevTab' || chord === 'Mod+Shift+[' ? () => onAction({ type: 'step', delta: -1 })

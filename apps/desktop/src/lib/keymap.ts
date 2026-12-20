@@ -88,6 +88,7 @@ export type KeymapActionId =
   | 'openProject'
   | 'newSession'
   | 'closeTab'
+  | 'closeSessionTab'
   | 'reopenClosedTab'
   | 'nextTab'
   | 'prevTab'
@@ -288,8 +289,15 @@ export const KEYMAP_ACTIONS: readonly KeymapAction[] = [
     id: 'closeTab',
     group: 'tabs',
     label: 'Close tab',
-    description: 'Close active tab',
+    description: 'Close the open file or side panel first, then the session tab',
     defaults: { mac: ['Mod+W'], other: ['Mod+W'] },
+  },
+  {
+    id: 'closeSessionTab',
+    group: 'tabs',
+    label: 'Close session tab',
+    description: 'Close the active session tab directly, even with a file or panel open',
+    defaults: { mac: ['Mod+Alt+W'], other: ['Mod+Alt+W'] },
   },
   {
     id: 'reopenClosedTab',
@@ -1812,6 +1820,7 @@ export function sanitizeKeymapOverrides(raw: unknown, isMac: boolean): KeymapOve
   // unbind the new action if another saved action already uses its chord.
   for (const id of [
     'selectProject', 'searchCommands', 'attachFile', 'selectDraftWorkspace', 'chooseDraftBranch',
+    'closeSessionTab',
   ] as const) {
     if (candidate[id] !== undefined) continue;
     if (defaultsFor(id, isMac).some((key) => Object.entries(candidate).some(
