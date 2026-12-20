@@ -223,7 +223,9 @@ function setBucket(store: QueueStore, key: string, items: QueuedPrompt[]): Queue
   const next: QueueStore = { ...store, [key]: items };
   // Adding a new bucket must not grow the store without bound: drop the
   // oldest buckets (never the one just written).
-  const keys = Object.keys(next);
+  // The project draft is projected here at runtime and persisted separately.
+  // It must not evict one of the saved chat queues.
+  const keys = Object.keys(next).filter((bucket) => bucket !== NEW_THREAD_QUEUE_KEY);
   const overflow = keys.length - MAX_QUEUE_BUCKETS;
   if (overflow > 0) {
     for (const oldKey of keys.filter((candidate) => candidate !== key).slice(0, overflow)) {

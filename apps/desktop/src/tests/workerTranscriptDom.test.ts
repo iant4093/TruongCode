@@ -5,7 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import type { AgentEvent, ComposerCommand, ComposerMcpPrompt, SessionDto, SettingsOverview, WorkspaceSnapshot } from '../contract';
 import { draftStorageKey, saveDrafts } from '../lib/drafts';
-import { loadAccessModes, saveAccessModes } from '../lib/accessMode';
+import { loadAccessModes, saveAccessModes, type AccessMode } from '../lib/accessMode';
+import { draftAt, loadWorkspaceDrafts, projectPending, saveWorkspaceDrafts, withoutPending } from '../lib/workspaceDrafts';
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
 import { FILE_TABS_KEY } from '../lib/fileTabs';
 import { loadSourceComments, saveSourceComments, SOURCE_COMMENTS_KEY } from '../lib/sourceComments';
@@ -32,6 +33,16 @@ vi.mock('@tauri-apps/api/event', () => ({
 }));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+// A new-thread grant belongs only to the explicit fixture workspace.
+function seedDraftAccess(modes: Record<string, AccessMode>) {
+  saveAccessModes(withoutPending(modes));
+  saveWorkspaceDrafts({ entries: [{ workspace: '/work/demo', access: modes.new }] });
+}
+
+function readDraftAccess() {
+  return projectPending(loadAccessModes(), draftAt(loadWorkspaceDrafts(), '/work/demo')?.access);
+}
 
 const owner: SessionDto = {
   id: '10000000-1000-4000-8000-100000000001', parent_id: null,
@@ -187,31 +198,31 @@ describe('Draft permission ownership', () => {
   }
 
   it.each([owner.id, worker.id, unrelated])('never lends a draft setting to a hidden request from %s', async (id) => {
-    saveAccessModes({ new: 'acceptAll' });
+    seedDraftAccess({ new: 'acceptAll' });
     await mount(true, false, 'build', true);
     await emit(created(owner.id));
     await emit(created(unrelated));
     await ask(id);
     expect(replies()).toEqual([]);
     expect(modal()?.textContent).toContain('requested to shell');
-    expect(loadAccessModes()).toEqual({ new: 'acceptAll' });
+    expect(readDraftAccess()).toEqual({ new: 'acceptAll' });
     expect(activeMode()).toBe('acceptAll');
   });
 
   it('honors the hidden parent setting, even when the draft chooses a different one', async () => {
-    saveAccessModes({ new: 'ask', [owner.id]: 'acceptEdits' });
+    seedDraftAccess({ new: 'ask', [owner.id]: 'acceptEdits' });
     await mount(true, false, 'build', true);
     deferSend();
     await ask(worker.id, 'owned-edit', 'edit');
     expect(replies()).toEqual([['reply_permission', { requestId: 'owned-edit', decision: 'allow' }]]);
     await ask(worker.id, 'owned-shell');
     expect(modal()?.querySelector('[data-testid="permission-chat-access"]')?.textContent).toBe('Accept edits');
-    expect(loadAccessModes()).toEqual({ new: 'ask', [owner.id]: 'acceptEdits' });
+    expect(readDraftAccess()).toEqual({ new: 'ask', [owner.id]: 'acceptEdits' });
   });
 
   it('prompts on unknown owners even with global auto-accept and denies persistent choices', async () => {
     localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ autoAcceptPermissions: true }));
-    saveAccessModes({ new: 'acceptAll', [unrelated]: 'acceptAll' });
+    seedDraftAccess({ new: 'acceptAll', [unrelated]: 'acceptAll' });
     await mount(false, false, 'build', true);
     await ask(unrelated);
     expect(replies()).toEqual([]);
@@ -220,7 +231,7 @@ describe('Draft permission ownership', () => {
   });
 
   it.each([false, true])('transfers only to the native-created chat after competing announcements (queue %s)', async (queued) => {
-    saveAccessModes({ new: 'acceptEdits' });
+    seedDraftAccess({ new: 'acceptEdits' });
     await mount(false, false, 'build', true);
     const finish = deferSend();
     await typeDraft('Make a new chat');
@@ -230,9 +241,9 @@ describe('Draft permission ownership', () => {
     await ask(fresh, 'early', 'edit');
     expect(replies()).toEqual([]);
     expect(modal()).not.toBeNull();
-    expect(loadAccessModes()).toEqual({ new: 'acceptEdits' });
+    expect(readDraftAccess()).toEqual({ new: 'acceptEdits' });
     await finish();
-    expect(loadAccessModes()).toEqual({ [fresh]: 'acceptEdits' });
+    expect(readDraftAccess()).toEqual({ [fresh]: 'acceptEdits' });
     await ask(fresh, 'early', 'edit');
     expect(replies()).toEqual([]);
     await emit({ type: 'permission_resolved', request_id: 'early', decision: 'deny' });
@@ -240,25 +251,25 @@ describe('Draft permission ownership', () => {
     await ask(unrelated, 'verified-child', 'edit');
     expect(replies()).toEqual([['reply_permission', { requestId: 'verified-child', decision: 'allow' }]]);
     await emit(created(owner.id));
-    expect(loadAccessModes()).toEqual({ [fresh]: 'acceptEdits' });
+    expect(readDraftAccess()).toEqual({ [fresh]: 'acceptEdits' });
   });
 
   it('removes the consumed draft key when the confirmed root already has its own mode', async () => {
-    saveAccessModes({ new: 'acceptAll', [fresh]: 'ask' });
+    seedDraftAccess({ new: 'acceptAll', [fresh]: 'ask' });
     await mount(false, false, 'build', true);
     const finish = deferSend();
     await typeDraft('Start');
     await enterDraft();
     await finish();
     await emit(created(fresh));
-    expect(loadAccessModes()).toEqual({ [fresh]: 'ask' });
+    expect(readDraftAccess()).toEqual({ [fresh]: 'ask' });
     await ask(fresh);
     expect(replies()).toEqual([]);
     expect(modal()).not.toBeNull();
   });
 
   it('preserves a later draft and its own choice after a cross-tab first-send reply', async () => {
-    saveAccessModes({ new: 'acceptEdits' });
+    seedDraftAccess({ new: 'acceptEdits' });
     localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
       openTabs: [{ id: 'parent-tab', sessionId: owner.id }],
     }));
@@ -275,7 +286,7 @@ describe('Draft permission ownership', () => {
     expect(bridge.invoke).toHaveBeenCalledWith('load_session', { sessionId: owner.id });
     expect(activeMode()).toBe('ask');
     await emit(created(unrelated));
-    expect(loadAccessModes()).toEqual({ new: 'acceptEdits' });
+    expect(readDraftAccess()).toEqual({ new: 'acceptEdits' });
     await shortcut('t', 'KeyT');
     expect(bridge.invoke).toHaveBeenCalledWith('begin_new_thread');
     expect(activeMode()).toBe('ask');
@@ -283,7 +294,7 @@ describe('Draft permission ownership', () => {
     await act(async () => container.querySelector<HTMLButtonElement>('.composer-access-trigger')!.click());
     await act(async () => container.querySelector<HTMLButtonElement>('[data-access-option="acceptAll"]')!.click());
     await finish();
-    expect(loadAccessModes()).toEqual({ [fresh]: 'acceptEdits', new: 'acceptAll' });
+    expect(readDraftAccess()).toEqual({ [fresh]: 'acceptEdits', new: 'acceptAll' });
     expect(input.value).toBe('Second thread');
     expect(activeMode()).toBe('acceptAll');
     await ask(owner.id);
@@ -297,21 +308,21 @@ describe('Draft permission ownership', () => {
     bridge.invoke.mockResolvedValueOnce(false);
     await act(async () => modal()!.querySelector<HTMLButtonElement>('[data-decision="accept-all"]')!.click());
     expect(replies()).toEqual([['reply_permission', { requestId: 'approve', decision: 'allow' }]]);
-    expect(loadAccessModes()).toEqual({});
+    expect(readDraftAccess()).toEqual({});
     expect(activeMode()).toBe('ask');
   });
 
   it.each([
     [fresh, null], [fresh, '/another'], [owner.id, '/work/demo'], [worker.id, '/work/demo'],
   ])('rejects unverified transfer to %s in %s', async (id, workspace) => {
-    saveAccessModes({ new: 'acceptAll' });
+    seedDraftAccess({ new: 'acceptAll' });
     await mount(false, false, 'build', true);
     const finish = deferSend();
     await typeDraft('Start');
     await enterDraft();
     await emit(created(id!));
     await finish(id!, workspace);
-    expect(loadAccessModes()).toEqual({ new: 'acceptAll' });
+    expect(readDraftAccess()).toEqual({ new: 'acceptAll' });
     await ask(id!);
     expect(replies()).toEqual([]);
     expect(modal()).not.toBeNull();
@@ -937,6 +948,7 @@ describe('Selecting source in the active chat', () => {
     expect(recovery()).toBeNull();
     expect(queueForSession(loadQueueStore(), owner.id).map((entry) => entry.text)).toEqual(['My parent draft']);
     expect(queueForSession(loadQueueStore(), null)).toEqual([]);
+    expect(draftAt(loadWorkspaceDrafts(), '/work/demo')?.queue ?? []).toEqual([]);
     expect(sent()).toHaveLength(1);
   });
 

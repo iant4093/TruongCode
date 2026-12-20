@@ -2751,6 +2751,21 @@ export interface EffortTarget {
   model: string;
 }
 
+/** A local draft can restore display settings without changing global defaults. */
+export interface NewThreadSelection {
+  model_id: string;
+  agent: string;
+  effective_model_id?: string;
+  effort?: ReasoningVariantId;
+}
+
+export function restoreNewThreadSelection(
+  target: EffortTarget,
+  selection: NewThreadSelection,
+): Promise<WorkspaceSnapshot> {
+  return invoke<WorkspaceSnapshot>('restore_new_thread_selection', { target, selection });
+}
+
 /** Default is sent as null. Older callers can omit the target entirely. */
 export function setReasoningEffort(
   effort: ReasoningEffort | 'default' | null,

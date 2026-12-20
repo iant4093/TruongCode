@@ -69,6 +69,72 @@ pub(super) fn harden(mut cmd: Command) -> Command {
     cmd
 }
 
+// A native checkout may have inherited autocrlf from Git for Windows.
+// Blindly disabling the global and system config during removal then makes
+// an untouched CRLF file look modified when Git re-reads it. Read only these
+// two data values with Git's normal precedence. Hooks, filters and executable
+// paths stay isolated for both the status check and the actual removal.
+pub(super) struct TextSettings {
+    autocrlf: &'static str,
+    eol: &'static str,
+}
+
+impl TextSettings {
+    fn read(root: &Path) -> Result<Self, WorktreeError> {
+        Self::read_with(|| git_command(root))
+    }
+
+    fn read_with(mut git: impl FnMut() -> Command) -> Result<Self, WorktreeError> {
+        let mut get = |name: &str, default: &str| {
+            let mut cmd = git();
+            cmd.args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+            ]);
+            inspect_command(
+                cmd,
+                &["config", "-z", "--default", default, "--get", name],
+                0,
+                |out| {
+                    let mut value = Vec::new();
+                    out.take(32)
+                        .read_to_end(&mut value)
+                        .map_err(|_| unverified())?;
+                    if value.len() >= 32 || value.pop() != Some(0) {
+                        return Err(unverified());
+                    }
+                    value.make_ascii_lowercase();
+                    Ok(value)
+                },
+            )
+        };
+        let autocrlf = match get("core.autocrlf", "false")?.as_slice() {
+            b"true" | b"yes" | b"on" | b"1" => "true",
+            b"false" | b"no" | b"off" | b"0" | b"" => "false",
+            b"input" => "input",
+            _ => return Err(unverified()),
+        };
+        let eol = match get("core.eol", "native")?.as_slice() {
+            b"lf" => "lf",
+            b"crlf" => "crlf",
+            b"native" => "native",
+            _ => return Err(unverified()),
+        };
+        Ok(Self { autocrlf, eol })
+    }
+
+    fn command(&self, root: &Path) -> Command {
+        let mut cmd = command(root);
+        cmd.arg("-c")
+            .arg(format!("core.autocrlf={}", self.autocrlf))
+            .arg("-c")
+            .arg(format!("core.eol={}", self.eol));
+        cmd
+    }
+}
+
 // Stream both pipes. A warning (for instance an unreadable directory) makes
 // even a successful empty status inconclusive. Never return Git's file names.
 fn inspect<T>(
@@ -259,13 +325,13 @@ pub(super) fn pin(
         .collect()
 }
 
-/// Return true only for a genuinely missing, prunable checkout.
+/// Return None only for a genuinely missing, prunable checkout.
 pub(super) fn check(
     main: &Path,
     listed: &WorktreeList,
     entry: &WorktreeInfo,
     requested: &str,
-) -> Result<bool, WorktreeError> {
+) -> Result<Option<TextSettings>, WorktreeError> {
     let root = Path::new(&entry.path);
     if listed
         .worktrees
@@ -277,7 +343,7 @@ pub(super) fn check(
         return Err(unverified());
     }
     match fs::symlink_metadata(root) {
-        Err(error) if entry.prunable && error.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(error) if entry.prunable && error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Ok(meta) if meta.is_dir() && !link(&meta) && !entry.prunable => {}
         _ => return Err(unverified()),
     }
@@ -309,8 +375,18 @@ pub(super) fn check(
     inspect(root, &["ls-files", "--stage", "-v", "-z"], 0, |rows| {
         check_index(root, rows)
     })?;
-    inspect(
-        root,
+    let settings = TextSettings::read(root)?;
+    clean_status(root, &settings)?;
+    if canonical_path(root).map_err(|_| unverified())? != root || admin_dir(root)? != admin {
+        return Err(unverified());
+    }
+    verify_links(root, &admin)?;
+    Ok(Some(settings))
+}
+
+fn clean_status(root: &Path, settings: &TextSettings) -> Result<(), WorktreeError> {
+    inspect_command(
+        settings.command(root),
         &[
             "status",
             "--porcelain=v1",
@@ -326,17 +402,17 @@ pub(super) fn check(
             }
             Ok(())
         },
-    )?;
-    if canonical_path(root).map_err(|_| unverified())? != root || admin_dir(root)? != admin {
-        return Err(unverified());
-    }
-    verify_links(root, &admin)?;
-    Ok(false)
+    )
 }
 
 /// Keep just enough of a Git failure to recognize its typed error.
-pub(super) fn run(main: &Path, args: &[&str]) -> Result<Output, WorktreeError> {
-    let mut child = command(main)
+pub(super) fn run(
+    main: &Path,
+    settings: Option<&TextSettings>,
+    args: &[&str],
+) -> Result<Output, WorktreeError> {
+    let mut cmd = settings.map_or_else(|| command(main), |s| s.command(main));
+    let mut child = cmd
         .args(args)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -366,6 +442,83 @@ pub(super) fn run(main: &Path, args: &[&str]) -> Result<Output, WorktreeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inherited_crlf_is_clean_but_real_edits_still_block_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("checkout");
+        let global = dir.path().join("global.config");
+        fs::create_dir(&root).unwrap();
+        fs::write(&global, "[core]\n  autocrlf = true\n  eol = native\n[filter \"example\"]\n  clean = never-run\n").unwrap();
+        let git = || {
+            let mut cmd = git_command(&root);
+            cmd.env("GIT_CONFIG_GLOBAL", &global)
+                .env("GIT_CONFIG_NOSYSTEM", "1");
+            cmd
+        };
+        let file = root.join("config.toml");
+        fs::write(&file, b"key = 10\n").unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["-c", "core.autocrlf=false", "add", "config.toml"],
+            &[
+                "-c",
+                "user.name=Dev",
+                "-c",
+                "user.email=dev@example.test",
+                "commit",
+                "-qm",
+                "Start",
+            ],
+        ] {
+            let output = git().args(args).output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        // Use Git's real checkout path so the index records the physical
+        // CRLF length. Move mtime back to force an actual content check.
+        fs::remove_file(&file).unwrap();
+        let checkout = git()
+            .args(["checkout-index", "-u", "--", "config.toml"])
+            .output()
+            .unwrap();
+        assert!(checkout.status.success());
+        assert_eq!(fs::read(&file).unwrap(), b"key = 10\r\n");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
+            .unwrap();
+        let plain = TextSettings {
+            autocrlf: "false",
+            eol: "native",
+        };
+        assert_eq!(
+            clean_status(&root, &plain),
+            Err(WorktreeError::DirtyWorktree)
+        );
+        let text = TextSettings::read_with(git).unwrap();
+        assert_eq!(text.autocrlf, "true");
+        clean_status(&root, &text).unwrap();
+        let config = text
+            .command(&root)
+            .args(["config", "--get", "filter.example.clean"])
+            .output()
+            .unwrap();
+        assert_eq!(config.status.code(), Some(1));
+        fs::write(&file, b"key = 1000\r\n").unwrap();
+        assert_eq!(
+            clean_status(&root, &text),
+            Err(WorktreeError::DirtyWorktree)
+        );
+        assert_eq!(fs::read(&file).unwrap(), b"key = 1000\r\n");
+        fs::write(&global, "[core]\n  autocrlf = unsafe\n").unwrap();
+        assert!(TextSettings::read_with(git).is_err());
+    }
 
     #[test]
     fn local_index_records_are_bounded_and_truncation_fails_closed() {

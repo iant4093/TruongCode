@@ -707,7 +707,7 @@ pub fn remove_worktree_guarded<G>(
         .ok_or(WorktreeError::WorktreeInUse)?;
     let identity = removal::pin(&admin_root, entry)?;
     let _host = reserve(entry)?;
-    let missing = removal::check(&admin_root, &listed, entry, path)?;
+    let text_settings = removal::check(&admin_root, &listed, entry, path)?;
     // A reservation may take time. Verify the reviewed identity again,
     // including the branch and head, without coupling unrelated worktrees.
     let current = list_worktrees(active_workspace, data_dir)?;
@@ -719,7 +719,14 @@ pub fn remove_worktree_guarded<G>(
             "The checkout changed. Review it again.".into(),
         ));
     }
-    let output = removal::run(&admin_root, &["worktree", "remove", "--", &entry.path])?;
+    // Windows cannot finish deleting the checkout while our comparison
+    // handles still refer to it. Keep the app reservations through Git.
+    drop(identity);
+    let output = removal::run(
+        &admin_root,
+        text_settings.as_ref(),
+        &["worktree", "remove", "--", &entry.path],
+    )?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
         let lower = stderr.to_ascii_lowercase();
@@ -737,8 +744,8 @@ pub fn remove_worktree_guarded<G>(
         // A prunable/missing worktree may be unremovable by `worktree remove`
         // on older Git; `git worktree prune` only drops stale admin files and
         // never deletes files or branches.
-        if missing {
-            let _ = removal::run(&admin_root, &["worktree", "prune"])?;
+        if text_settings.is_none() {
+            let _ = removal::run(&admin_root, None, &["worktree", "prune"])?;
             let after = list_worktrees(active_workspace, data_dir)?;
             if !after.worktrees.iter().any(|row| row.path == entry.path) {
                 return Ok(after);

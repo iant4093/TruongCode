@@ -160,7 +160,7 @@ export function sameNewThreadDraftSelection(
  * reloads (runtime default = chosen model, meta baseline = the old model).
  */
 export function newThreadBaselineModel(
-  meta: NewThreadDraftMeta | null,
+  meta: Pick<NewThreadDraftMeta, 'baselineModelId'> | null,
   liveBaselineModelId: string | null,
   currentModelId: string,
 ): string {

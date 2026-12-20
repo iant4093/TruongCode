@@ -337,3 +337,32 @@ fn inventory_is_bounded_and_does_not_repeat_or_invent_checkouts() {
         assert!(parent.join(&item.name).join(".git").is_file());
     }
 }
+
+#[test]
+fn native_application_data_path_can_be_reviewed_created_and_removed() {
+    let repo = init_repo();
+    let data = repo.root.path().join("Data home").join("opencode-rs");
+    fs::create_dir_all(&data).unwrap();
+    let exact = canonical_path(&data).unwrap();
+    let first = review_worktree_create(&repo.active, &data, "native").unwrap();
+    let expected = worktree_base_dir(&exact, &repo.active).join("native");
+    assert_eq!(Path::new(first.destination()), expected);
+    #[cfg(windows)]
+    {
+        let verbatim = fs::canonicalize(&data).unwrap();
+        let alias = review_worktree_create(&repo.active, &verbatim, "native").unwrap();
+        assert_eq!(first.destination(), alias.destination());
+        let differently_cased = repo.root.path().join("DATA HOME").join("opencode-rs");
+        if differently_cased.exists() {
+            let alias = review_worktree_create(&repo.active, &differently_cased, "native").unwrap();
+            assert_eq!(first.destination(), alias.destination());
+        }
+    }
+    first.create(|| true).unwrap();
+    let listed = review_managed_worktrees(&repo.active, &data).unwrap();
+    assert_eq!(listed.entries().len(), 1);
+    listed.recheck().unwrap();
+    drop(listed);
+    remove_worktree(&repo.active, &data, &normalize_path(&expected)).unwrap();
+    assert!(!expected.exists());
+}

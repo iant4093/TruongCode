@@ -7,6 +7,7 @@ import type { AgentEvent, WorkspaceSnapshot } from '../contract';
 import { setFieldValue } from '../lib/fieldEdit';
 import { saveAccessModes } from '../lib/accessMode';
 import { draftStorageKey, loadDrafts, saveDrafts } from '../lib/drafts';
+import { draftAt, loadWorkspaceDrafts } from '../lib/workspaceDrafts';
 import { assistantMessage, session, snapshot, textPart, userMessage, SESSION_ID_2 } from './fixtures';
 
 const host = vi.hoisted(() => ({
@@ -129,7 +130,8 @@ it('does not activate a blank receiver or adopt an unrelated first-send reply in
   expect(row().querySelector('.session-row-unread-dot')).not.toBeNull();
   expect(input()).toBe(editor);
   expect(editor.value).toBe('Unsaved work');
-  expect(loadDrafts()[draftStorageKey(null)]).toBe('Unsaved work');
+  expect(draftAt(loadWorkspaceDrafts(), '/work/demo')?.text).toBe('Unsaved work');
+  expect(loadDrafts()[draftStorageKey(null)]).toBeUndefined();
   expect(calls('load_session')).toHaveLength(0);
   expect(calls('send_prompt')).toHaveLength(0);
 });

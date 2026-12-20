@@ -84,6 +84,7 @@ import {
   loadSession,
   loadForkRelative,
   beginNewThread,
+  restoreNewThreadSelection,
   listEmptySessions,
   pruneEmptySessions,
   openInEditor,
@@ -168,6 +169,7 @@ import {
   type QuestionResolvedEvent,
   type SecretRequestResolvedEvent,
   type ReasoningEffort,
+  type ReasoningVariantId,
   type SessionDto,
   type SettingsOverview,
   type SetupInfo,
@@ -210,9 +212,11 @@ import {
 } from './lib/effortSelection';
 import {
   applySelection,
+  draftSelection,
   baseModel,
   ownsSelection,
   sameSelectionOwner,
+  selectionBusy,
   selectionDisabledReason,
   type ModelSelection,
   type SelectionRequest,
@@ -497,6 +501,7 @@ import {
 } from './lib/preferences';
 import {
   clearDraftEntry,
+  MAX_DRAFT_LENGTH,
   draftForSessionId,
   draftStorageKey,
   historyStep,
@@ -517,16 +522,25 @@ import {
   type InboxInput,
 } from './lib/inbox';
 import {
-  clearNewThreadDraftMeta,
   isNewThreadStarted,
-  loadNewThreadDraftMeta,
   newThreadBaselineModel,
   newThreadChoiceFlags,
-  sameNewThreadDraftSelection,
-  saveNewThreadDraftMeta,
   type NewThreadDraftInput,
-  type NewThreadDraftMeta,
 } from './lib/newThreadDraft';
+import { DraftRecovery } from './components/DraftRecovery';
+import {
+  draftAt,
+  loadWorkspaceDrafts,
+  migrateWorkspaceDrafts,
+  patchDraft,
+  projectPending,
+  saveWorkspaceDrafts,
+  withoutPending,
+  type DraftBook,
+  type DraftContent,
+  type DraftChoice,
+  type WorkspaceDraft,
+} from './lib/workspaceDrafts';
 import {
   draftSessionIdsFromDrafts,
   filterHiddenEmptySessions,
@@ -738,6 +752,7 @@ interface FirstSend {
   handoffs?: Set<string>;
   mode?: AccessMode;
   replaced: boolean;
+  parked?: WorkspaceDraft;
   early: AgentEvent[];
   needsSync: boolean;
 }
@@ -812,6 +827,8 @@ interface AppState {
    * model-only draft survives a reload.
    */
   newThreadBaselineModelId: string | null;
+  /** Absent inherits the project/global default. 'default' is an explicit choice. */
+  draftEffort?: ReasoningVariantId;
   /** Settings → Permissions / MCP overview (T6.3). */
   settingsOverview: SettingsOverview | null;
   settingsLoading: boolean;
@@ -1337,7 +1354,7 @@ function initialAppState(): AppState {
     generalModelPending: false,
     generalModelError: null,
     preferences,
-    accessModes: loadAccessModes(),
+    accessModes: withoutPending(loadAccessModes()),
     sessionUi,
     settingsSetup: null,
     settingsSetupLoading: false,
@@ -1446,6 +1463,23 @@ function initialAppState(): AppState {
 export function App() {
   const [state, setState] = useState<AppState>(initialAppState);
   const ref = useRef<AppState>(state);
+  const [draftBook, setDraftBook] = useState(() => loadWorkspaceDrafts());
+  const draftBookRef = useRef(draftBook);
+  const [draftStorageFailed, setDraftStorageFailed] = useState(false);
+  useEffect(() => { migrateWorkspaceDrafts(draftBookRef.current); }, []);
+
+  function commitDraftBook(next: DraftBook) {
+    if (next === draftBookRef.current) return;
+    draftBookRef.current = next;
+    setDraftBook(next);
+    setDraftStorageFailed(!saveWorkspaceDrafts(next));
+  }
+
+  function rememberDraft(patch: Partial<Omit<WorkspaceDraft, 'workspace'>>, workspace = ref.current.board.workspacePath) {
+    commitDraftBook(patchDraft(draftBookRef.current, workspace, patch));
+  }
+
+  const newThreadMeta = draftAt(draftBook, state.board.workspacePath)?.choice ?? null;
   // Session creation is broadcast to every listener. Only the reply to
   // this invocation can identify which root actually received the draft.
   const firstSendRef = useRef<FirstSend | null>(null);
@@ -1461,16 +1495,17 @@ export function App() {
       // A new draft can be opened before the previous send returns. Its
       // choices and content must never be migrated by that earlier reply.
       first.replaced = true;
-      clearNewThreadIntent();
+      const sameWorkspace = next.board.workspacePath === first.workspace;
+      if (sameWorkspace) rememberDraft({ choice: undefined, access: undefined });
+      else first.parked = draftAt(draftBookRef.current, first.workspace);
       next = { ...next, sourceComments: next.sourceComments.filter((note) =>
         note.session !== null || note.workspace !== first.workspace) };
       if (next.chatDocks.some((entry) => entry.session === null)) {
         next = { ...next, chatDocks: next.chatDocks.filter((entry) => entry.session !== null) };
       }
-      if (next.accessModes[NEW_CHAT_ACCESS_KEY] !== undefined) {
+      if (sameWorkspace && next.accessModes[NEW_CHAT_ACCESS_KEY] !== undefined) {
         const accessModes = { ...next.accessModes };
         delete accessModes[NEW_CHAT_ACCESS_KEY];
-        saveAccessModes(accessModes);
         next = { ...next, accessModes };
       }
     }
@@ -1543,6 +1578,45 @@ export function App() {
     // composer. Identity alone misses a switch away and back, or edits the
     // user has since erased while a send was awaiting the host.
     const previous = ref.current;
+    const workspace = next.board.workspacePath;
+    const changedWorkspace = workspace !== previous.board.workspacePath;
+    // Project the incoming owner's pending buckets before the first paint.
+    // Named chats keep their globally unique ids through moves and switches.
+    if (changedWorkspace) {
+      const pending = draftAt(draftBookRef.current, workspace);
+      draftsRef.current = projectPending(draftsRef.current, pending?.text);
+      setDraftsRevision((revision) => revision + 1);
+      queuesRef.current = projectPending(queuesRef.current, pending?.queue);
+      setQueues(queuesRef.current);
+      heldQueuesRef.current.delete(NEW_THREAD_QUEUE_KEY);
+      if (pending?.held) heldQueuesRef.current.add(NEW_THREAD_QUEUE_KEY);
+      if (pendingDrainRef.current?.awaitingAdoption) {
+        pendingDrainRef.current = null;
+        clearDrainTimer();
+      }
+      next = {
+        ...next,
+        accessModes: projectPending(next.accessModes, pending?.access),
+        historyCursor: null, historyDraft: '', draftEffort: undefined,
+        newThreadBaselineModelId: null,
+      };
+    }
+    const enteringDraft = next.phase === 'ready' && workspace && next.board.activeSessionId === null &&
+      (changedWorkspace || previous.phase !== 'ready' || previous.board.activeSessionId !== null);
+    let restore: ModelSelection | null = null;
+    if (enteringDraft) {
+      const pending = draftAt(draftBookRef.current, workspace);
+      if (!selectionTransition(next, true) && !next.selection && !next.switchingEffort &&
+          firstSendRef.current?.workspace !== workspace) {
+        restore = draftSelection(next.board, pending?.choice);
+      }
+      next = {
+        ...next,
+        draft: pending?.text ?? '', draftEffort: undefined,
+        newThreadBaselineModelId: pending?.choice?.baselineModelId ?? baseModel(next.board),
+        selection: restore,
+      };
+    }
     const changedOwner = !sameComposerOrigin(previous.board, next.board) ||
       workerParentId(previous.board) !== workerParentId(next.board) ||
       next.phase !== previous.phase || next.setupReconfigure !== previous.setupReconfigure;
@@ -1581,6 +1655,12 @@ export function App() {
     next = reconcileChatDock(previous, next);
     ref.current = next;
     setState(next);
+    if (restore) {
+      const pending = restore;
+      queueMicrotask(() => {
+        if (ref.current.selection === pending) void finishSelection(pending);
+      });
+    }
   }, []);
   // T39: effective shortcut hints follow the persisted keymap overrides so
   // tooltips, palette shortcuts and the Settings editor all agree with the
@@ -1657,20 +1737,25 @@ export function App() {
   const [draftsRevision, setDraftsRevision] = useState(0);
   if (!draftsLoadedRef.current) {
     draftsLoadedRef.current = true;
-    draftsRef.current = loadDrafts();
+    draftsRef.current = withoutPending(loadDrafts());
     promptHistoryRef.current = loadPromptHistory();
   }
 
   /** Save/clear the draft for one session (`null` = the new-thread bucket). */
   function persistDraftForSession(sessionId: string | null, value: string): void {
-    const key = draftStorageKey(sessionId);
-    const next =
-      value.length === 0
-        ? clearDraftEntry(draftsRef.current, key)
-        : setDraftEntry(draftsRef.current, key, value);
-    if (next === draftsRef.current) return;
-    draftsRef.current = next;
-    saveDrafts(next);
+    if (value.length > MAX_DRAFT_LENGTH) return;
+    const current = draftsRef.current;
+    if (sessionId === null) {
+      if (value === (current.new ?? '')) return;
+      draftsRef.current = projectPending(current, value || undefined);
+      rememberDraft({ text: value });
+    } else {
+      const named = withoutPending(current);
+      const next = setDraftEntry(named, draftStorageKey(sessionId), value);
+      if (next === named) return;
+      draftsRef.current = projectPending(next, current.new);
+      saveDrafts(next);
+    }
     setDraftsRevision((revision) => revision + 1);
   }
 
@@ -1679,16 +1764,6 @@ export function App() {
     return draftForSessionId(draftsRef.current, sessionId);
   }
 
-  // --- T71 lazy new-thread draft intent ------------------------------------
-  // The raw text lives in the T18 `new` draft bucket; this tiny record remembers
-  // the agent/model/access selection so a started draft row can be restored
-  // (also after a reload). Cleared when the draft is sent (T23/T60 migration)
-  // or when the active draft returns to a completely untouched state.
-  const [newThreadMeta, setNewThreadMeta] = useState<NewThreadDraftMeta | null>(() =>
-    loadNewThreadDraftMeta(),
-  );
-  const newThreadMetaRef = useRef<NewThreadDraftMeta | null>(newThreadMeta);
-  newThreadMetaRef.current = newThreadMeta;
   const [archiveSync] = useState(() => new ArchiveSync(
     () => getSessionArchives(),
     (id, archived) => setSessionArchived(id, archived),
@@ -1696,25 +1771,18 @@ export function App() {
   const pruneDoneRef = useRef(false);
   const emptySessionsSeqRef = useRef(0);
 
-  /** T71: clear the persisted new-thread intent record (send / empty draft). */
-  function clearNewThreadIntent(): void {
-    if (newThreadMetaRef.current === null) return;
-    newThreadMetaRef.current = null;
-    clearNewThreadDraftMeta();
-    setNewThreadMeta(null);
-  }
-
-  // --- Queued follow-ups store (T23) ---------------------------------------
-  // Per-session FIFO queues persist in localStorage (`new` + `session:<id>`
-  // buckets; lib/followups validates every read/write). The ref mirrors state
-  // for async handlers, so a send never reads a stale queue.
-  const [queues, setQueues] = useState<QueueStore>(() => loadQueueStore());
+  // The active project's pending queue is projected into 'new' only in memory.
+  const [queues, setQueues] = useState<QueueStore>(() => withoutPending(loadQueueStore()));
   const queuesRef = useRef<QueueStore>(queues);
   const commitQueues = useCallback((next: QueueStore) => {
     if (next === queuesRef.current) return;
+    const previous = queuesRef.current;
     queuesRef.current = next;
     setQueues(next);
-    saveQueueStore(next);
+    if (next.new !== previous.new) {
+      rememberDraft({ queue: next.new, held: heldQueuesRef.current.has(NEW_THREAD_QUEUE_KEY) || undefined });
+    }
+    saveQueueStore(withoutPending(next));
   }, []);
   // Buckets whose auto-drain was suspended by an explicit Stop/cancel. A
   // manual Send next / Alt+Enter (or a new direct send) resumes them.
@@ -1758,7 +1826,7 @@ export function App() {
     }
     if (movedDraft !== draftsRef.current) {
       draftsRef.current = movedDraft;
-      saveDrafts(movedDraft);
+      saveDrafts(withoutPending(movedDraft));
       setDraftsRevision((revision) => revision + 1);
     }
     const migrated = migrateNewThreadQueue(queuesRef.current, sessionId);
@@ -1775,12 +1843,12 @@ export function App() {
       if (fileTabs !== current.fileTabs) update((s) => ({ ...s, fileTabs }));
     }
     if (adoptedAccess.modes !== ref.current.accessModes) {
-      saveAccessModes(adoptedAccess.modes);
+      saveAccessModes(withoutPending(adoptedAccess.modes));
       update((s) => ({ ...s, accessModes: adoptedAccess.modes }));
     }
     // T71: the draft is now a real session — its intent record is obsolete
     // (the session row replaces the "New thread" draft row).
-    clearNewThreadIntent();
+    rememberDraft({ text: undefined, queue: undefined, choice: undefined, access: undefined, held: undefined });
     return migrated.moved;
   }
 
@@ -1815,6 +1883,19 @@ export function App() {
       }
       if (first.replaced) {
         if (first.mode && ref.current.accessModes[id] === undefined) applyAccessMode(id, first.mode);
+        // A later send reply may adopt only its own unchanged parked draft.
+        // The incoming project's pending bucket must stay byte-for-byte intact.
+        const parked = first.parked;
+        if (parked && ref.current.board.workspacePath !== first.workspace &&
+            draftAt(draftBookRef.current, first.workspace) === parked) {
+          if (parked.text) persistDraftForSession(id, parked.text);
+          if (parked.queue) {
+            const previous = queuesRef.current;
+            const moved = migrateNewThreadQueue(projectPending(previous, parked.queue), id);
+            commitQueues(projectPending(moved.store, previous.new));
+          }
+          rememberDraft({ text: undefined, choice: undefined, queue: undefined, access: undefined }, first.workspace);
+        }
         return { ...result, migrated: 0 };
       }
       update((s) => ({
@@ -2403,7 +2484,7 @@ export function App() {
   ): Promise<void> {
     if (drainingRef.current) return;
     const cur = ref.current;
-    if (workerParentId(cur.board) !== null) return;
+    if (cur.selection || cur.switchingEffort || workerParentId(cur.board) !== null) return;
     if (
       cur.phase !== 'ready' ||
       cur.resyncing ||
@@ -2439,6 +2520,14 @@ export function App() {
       const handleHiddenFailure = (turnId: string | null) => {
         const now = ref.current;
         if (now.composerOwner === before.composerOwner) return false;
+        if (!targetSessionId && now.board.workspacePath !== before.board.workspacePath) {
+          const workspace = before.board.workspacePath;
+          const pending = draftAt(draftBookRef.current, workspace);
+          const queue = restoreQueuedPrompt({ new: pending?.queue ?? [] }, null, current).new;
+          rememberDraft({ queue, held: true }, workspace);
+          pushToast('error', 'A queued message failed. It is paused in its original project.');
+          return true;
+        }
         if (!targetSessionId || now.pendingDelete?.hiddenIds.includes(targetSessionId) ||
             workerParentId(now.board, targetSessionId) !== null) {
           pushToast('error', 'A message in a previous draft could not be sent.');
@@ -2551,6 +2640,7 @@ export function App() {
    * new-thread race) is settled once the session is adopted.
    */
   function afterSessionAdopted(sessionId: string, migrated: number): void {
+    if (migrated > 0 && heldQueuesRef.current.has(queueStorageKey(sessionId))) return;
     heldQueuesRef.current.delete(queueStorageKey(sessionId));
     const cur = ref.current;
     if (pendingDrainRef.current !== null || (migrated > 0 && !cur.board.busy)) {
@@ -2582,7 +2672,7 @@ export function App() {
   async function handleQueueDraft(intent?: QueueIntent) {
     flushPendingDeltas();
     const cur = ref.current;
-    if (cur.attachmentRead) return;
+    if (cur.attachmentRead || cur.selection || cur.switchingEffort) return;
     if (workerParentId(cur.board) !== null || cur.fast?.status === 'confirming' || consumeSpeedCommand(cur)) return;
     clearFast();
     if (consumeDirectoryCommand(cur)) return;
@@ -3272,7 +3362,8 @@ export function App() {
   function applyAccessMode(rootSessionId: string | null, mode: AccessMode): void {
     const next = setChatAccessMode(ref.current.accessModes, rootSessionId, mode);
     if (next === ref.current.accessModes) return;
-    saveAccessModes(next);
+    if (rootSessionId === null) rememberDraft({ access: next.new });
+    else saveAccessModes(withoutPending(next));
     update((s) => ({ ...s, accessModes: next }));
   }
 
@@ -5651,6 +5742,13 @@ export function App() {
     const id = failed.activeSessionId;
     const here = ownsRejectedDraft(cur, failed);
     const original = here && cur.composerOwner === failed.composerOwner;
+    if (id === null && failed.workspacePath !== cur.board.workspacePath && failed.draft &&
+        failed.draft.length <= MAX_DRAFT_LENGTH && !draftAt(draftBookRef.current, failed.workspacePath)?.text) {
+      // Do not persist attachments, composed quotes or expanded commands.
+      rememberDraft({ text: failed.draft }, failed.workspacePath);
+      pushToast('error', 'An unsent message was restored in its original project.');
+      return;
+    }
     const cached = id && hiddenRunningRef.current.get(id);
     if (id && cached && cached.workspacePath === failed.workspacePath &&
         turnId && cached.board.streamingTurnId === turnId) {
@@ -6060,63 +6158,66 @@ export function App() {
     void changeSelection({ kind: 'model', model: preset.modelId, preset }, cur.selectionRevision);
   }
 
-  /** A synchronous refusal lets the composer keep an unaccepted @mention.
-   * A successful step returns the revision for the next draft-restore step. */
-  function changeSelection(
-    request: SelectionRequest,
-    revision: number,
-    restoring = false,
-  ): Promise<number | null> | null {
+  /** A synchronous refusal lets the composer keep an unaccepted @mention. */
+  function changeSelection(request: SelectionRequest, revision: number): boolean {
     flushPendingDeltas();
     const cur = ref.current;
-    if (cur.selectionRevision !== revision || cur.selection || cur.switchingEffort ||
-        selectionTransition(cur, restoring) || cur.modelPickerOpen ||
-        (restoring ? cur.board.activeSessionId !== null : pickerBlocked(cur)) ||
+    if (cur.selectionRevision !== revision || pickerBlocked(cur) || cur.modelPickerOpen ||
         sendInFlightRef.current || mcpPromptBusyRef.current ||
-        drainingRef.current === queueStorageKey(cur.board.activeSessionId)) return null;
+        drainingRef.current === queueStorageKey(cur.board.activeSessionId)) return false;
     const { target, mode } = effortOwner(cur.board);
-    const selection = { request, target, mode, restoring, baseModel: baseModel(cur.board) };
-    if (!ownsSelection(cur.board, selection)) return null;
+    const selection = { request, target, mode, restoring: false, baseModel: baseModel(cur.board) };
+    if (!ownsSelection(cur.board, selection)) return false;
     update((s) => ({ ...s, selection }));
-    return ref.current.selection === selection ? finishSelection(selection) : null;
+    if (ref.current.selection !== selection) return false;
+    void finishSelection(selection);
+    return true;
   }
 
-  async function finishSelection(selection: ModelSelection): Promise<number | null> {
-    const { request, target, restoring } = selection;
+  async function finishSelection(selection: ModelSelection): Promise<void> {
+    const { request, target } = selection;
     try {
-      const snapshot = request.kind === 'agent'
-        ? await setAgent(request.agent, target)
-        : await setModel(request.model, request.preset && {
-          workspace: target.workspace,
-          session_id: target.session_id,
-          provider: request.preset.provider,
-          effort: request.preset.effort ?? 'default',
-        }, target);
-      const current = ref.current;
-      if (current.selection !== selection) return null;
-      const board = applySelection(current.board, selection, snapshot);
-      update((s) => ({ ...s, board, selection: null }));
-      if (board === current.board) return null;
-      if (!restoring) {
-        if (request.kind === 'agent') {
-          pushToast('success', `Agent: ${agentDisplayName(board.agent)}.`);
-        } else {
-          const preset = request.preset;
-          pushToast('success', preset ? `Preset ${preset.slot} · ${presetLabel(preset)}`
-            : `Model switched to ${modelDisplayName(board.modelId)}.`);
-        }
+      let snapshot: WorkspaceSnapshot;
+      switch (request.kind) {
+        case 'restore':
+          snapshot = await restoreNewThreadSelection(target, request.selection);
+          break;
+        case 'agent':
+          snapshot = await setAgent(request.agent, target);
+          break;
+        case 'model':
+          snapshot = await setModel(request.model, request.preset && {
+            workspace: target.workspace,
+            session_id: target.session_id,
+            provider: request.preset.provider,
+            effort: request.preset.effort ?? 'default',
+          }, target);
+          break;
       }
-      return ref.current.selectionRevision;
+      const current = ref.current;
+      if (current.selection !== selection) return;
+      const board = applySelection(current.board, selection, snapshot);
+      const draftEffort = board === current.board ? current.draftEffort
+        : request.kind === 'restore' ? request.selection.effort
+        : request.kind === 'model' && request.preset ? request.preset.effort ?? 'default' : undefined;
+      update((s) => ({ ...s, board, selection: null, draftEffort }));
+      if (board === current.board || request.kind === 'restore') return;
+      if (request.kind === 'agent') {
+        pushToast('success', `Agent: ${agentDisplayName(board.agent)}.`);
+      } else {
+        const preset = request.preset;
+        pushToast('success', preset ? `Preset ${preset.slot} · ${presetLabel(preset)}`
+          : `Model switched to ${modelDisplayName(board.modelId)}.`);
+      }
     } catch (reason) {
-      if (ref.current.selection !== selection) return null;
+      if (ref.current.selection !== selection) return;
       update((s) => ({ ...s, selection: null }));
-      if (!restoring) {
+      if (request.kind === 'restore') {
+        pushToast('warning', 'The saved draft settings are unavailable. Check the model and agent before sending.');
+      } else {
         const item = request.kind === 'agent' ? 'agent' : 'model';
         pushToast('error', `Could not switch ${item}: ${describeError(reason)}`);
       }
-      // Missing saved models keep the current base. A still-valid agent can
-      // be restored against it under a new, separately bound request.
-      return restoring ? ref.current.selectionRevision : null;
     }
   }
 
@@ -6173,7 +6274,7 @@ export function App() {
     if (state.selectionRevision !== cur.selectionRevision || pickerBlocked(cur) ||
         cur.board.mode === 'explore' || cur.modelPickerOpen) return false;
     return agent === cur.board.agent ||
-      changeSelection({ kind: 'agent', agent }, cur.selectionRevision) !== null;
+      changeSelection({ kind: 'agent', agent }, cur.selectionRevision);
   }
 
   /**
@@ -6185,7 +6286,7 @@ export function App() {
     const cur = ref.current;
     if (cur.phase !== 'ready') return;
     if (cur.board.agents.length === 0) return;
-    if (cur.board.busy || cur.board.cancelling) {
+    if (selectionBusy(cur.board) || cur.board.cancelling) {
       pushToast('error', 'Finish the running turn before switching agents.');
       return;
     }
@@ -6218,7 +6319,10 @@ export function App() {
       const current = ref.current;
       if (current.switchingEffort !== selection) return;
       const board = applyEffortSelection(current.board, selection, snapshot);
-      update((s) => ({ ...s, board, switchingEffort: null }));
+      update((s) => ({
+        ...s, board, switchingEffort: null,
+        draftEffort: board !== current.board && board.activeSessionId === null ? effort ?? 'default' : s.draftEffort,
+      }));
       if (board === current.board) return;
       const label = snapshot.reasoning_variants.find(
         (variant) => variant.id === (effort ?? 'default'),
@@ -6242,49 +6346,6 @@ export function App() {
     const next = nextReasoningVariant(cur.board.reasoningVariants, displayedEffort.previous);
     if (next === null) return;
     void handleSelectReasoningEffort(next.id === 'default' ? null : next.id);
-  }
-
-  /**
-   * T71: restore a persisted new-thread draft's non-default choices when the
-   * draft row (or New session) reopens it. Access mode is already stored under
-   * the `new` bucket; a saved model is re-applied with `set_model` (which
-   * persists it as the global default and resets the agent) and a custom
-   * primary agent with `set_agent` (kept pending backend-side until the first
-   * send creates the session). Failures (model/agent removed) are quiet: the
-   * draft text is never lost and falls back to the current defaults.
-   */
-  async function restoreNewThreadSelection(meta: NewThreadDraftMeta): Promise<void> {
-    const cur = ref.current;
-    if (cur.board.activeSessionId !== null || cur.board.activeSession || selectionTransition(cur, true) ||
-        selectionDisabledReason(cur.board)) return;
-    // Only re-apply a non-default access choice explicitly; the default is
-    // implicit (no `new` bucket entry), so restoring an `ask` draft must not
-    // leave a stray explicit `new: ask` entry behind.
-    const defaultAccess = defaultAccessMode(cur.preferences.autoAcceptPermissions);
-    if (
-      meta.accessMode !== defaultAccess &&
-      cur.accessModes[NEW_CHAT_ACCESS_KEY] !== meta.accessMode
-    ) {
-      const next = setChatAccessMode(cur.accessModes, null, meta.accessMode);
-      if (next !== cur.accessModes) {
-        saveAccessModes(next);
-        update((s) => ({ ...s, accessModes: next }));
-      }
-    }
-    let revision = cur.selectionRevision;
-    if (meta.modelId && meta.modelId !== baseModel(cur.board) &&
-        cur.board.models.some((model) => model.id === meta.modelId)) {
-      const applied = await changeSelection({ kind: 'model', model: meta.modelId }, revision, true);
-      if (applied === null) return;
-      revision = applied;
-    }
-    const live = ref.current;
-    if (live.selectionRevision !== revision || live.board.activeSessionId !== null ||
-        firstSendRef.current?.replaced) return;
-    if (meta.agent !== 'build' && live.board.agent !== meta.agent &&
-        live.board.agents.some((agent) => agent.name === meta.agent)) {
-      await changeSelection({ kind: 'agent', agent: meta.agent }, revision, true);
-    }
   }
 
   /**
@@ -6348,8 +6409,6 @@ export function App() {
         showJump: false,
         focusSignal: s.focusSignal + 1,
       }));
-      const meta = newThreadMetaRef.current;
-      if (meta !== null && !firstSendRef.current?.replaced) await restoreNewThreadSelection(meta);
       void refreshProjects(true);
       void refreshHomeOverview(true);
     } catch (reason) {
@@ -6379,6 +6438,35 @@ export function App() {
       return;
     }
     await enterNewThread();
+  }
+
+  function recoverUnassignedDraft(workspace: string, owner: number, content: DraftContent) {
+    const cur = ref.current;
+    const book = draftBookRef.current;
+    if (cur.board.workspacePath !== workspace || cur.composerOwner !== owner ||
+        cur.board.activeSessionId !== null || cur.draft || cur.quotes.length ||
+        cur.pendingAttachments.length || cur.attachmentRead || pickerBlocked(cur) ||
+        cur.modelPickerOpen || cur.paletteOpen || firstSendRef.current || sendInFlightRef.current ||
+        book.unassigned !== content || draftAt(book, workspace)) return;
+    // Assign ownership and consume the quarantine together. Never start a
+    // turn or restore a command override or permission from unscoped data.
+    const next = patchDraft({ entries: book.entries }, workspace, { ...content, held: true });
+    const saved = draftAt(next, workspace);
+    if (!saved || !saveWorkspaceDrafts(next)) {
+      pushToast('error', 'The draft could not be saved. Try again after freeing some space.');
+      return;
+    }
+    draftBookRef.current = next;
+    setDraftBook(next);
+    setDraftStorageFailed(false);
+    draftsRef.current = projectPending(draftsRef.current, saved.text);
+    setDraftsRevision((revision) => revision + 1);
+    queuesRef.current = projectPending(queuesRef.current, saved.queue);
+    setQueues(queuesRef.current);
+    if (saved.queue) heldQueuesRef.current.add(NEW_THREAD_QUEUE_KEY);
+    update((s) => ({
+      ...s, draft: saved.text ?? '', historyCursor: null, historyDraft: '', focusSignal: s.focusSignal + 1,
+    }));
   }
 
   /** T71: the rail/Inbox "New thread" draft row was clicked. */
@@ -11958,121 +12046,35 @@ export function App() {
   const tabPinnedKey = state.sessionUi.pinned.join('\u0000');
   const tabRunningKey = [...runningSessionIdsForTabs(state.board)].sort().join('\u0000');
 
-  // T71: the model baseline of the ephemeral new-thread draft. Pinned when a
-  // new thread is entered (or when a workspace/bootstrap snapshot shows no
-  // active session) and cleared as soon as a real session is displayed.
+  // Keep the selected draft's base and custom effective model distinct.
+  // Inherited effort is never persisted as an explicit user preference.
   useEffect(() => {
-    if (state.phase !== 'ready') return;
-    if (state.board.activeSessionId !== null) {
-      if (state.newThreadBaselineModelId !== null) {
-        update((s) =>
-          s.newThreadBaselineModelId === null ? s : { ...s, newThreadBaselineModelId: null },
-        );
-      }
+    if (state.phase !== 'ready' || state.board.activeSessionId !== null ||
+        state.pendingSessionId !== null || state.resyncing || state.selection ||
+        state.board.workspacePath !== ref.current.board.workspacePath ||
+        firstSendRef.current?.workspace === state.board.workspacePath) return;
+    const workspace = state.board.workspacePath;
+    const existing = draftAt(draftBookRef.current, workspace);
+    const current = existing?.choice;
+    const modelId = baseModel(state.board);
+    const baselineModelId = newThreadBaselineModel(current ?? null, state.newThreadBaselineModelId, modelId);
+    const agent = state.board.agent;
+    const effort = state.draftEffort;
+    const explicit = effort !== undefined || agent !== 'build' || modelId !== baselineModelId;
+    if (!explicit && !existing?.text && !existing?.queue?.length) {
+      if (current) rememberDraft({ choice: undefined }, workspace);
       return;
     }
-    // A restored draft keeps the model the thread originally started from
-    // (persisted in the intent record), so resetting back to that model still
-    // counts as "default" and clears the draft row when nothing else started it.
-    const persistedBaseline = newThreadMeta?.baselineModelId ?? '';
-    if (
-      persistedBaseline.length > 0 &&
-      state.newThreadBaselineModelId !== persistedBaseline &&
-      !state.resyncing
-    ) {
-      update((s) =>
-        s.newThreadBaselineModelId === persistedBaseline
-          ? s
-          : { ...s, newThreadBaselineModelId: persistedBaseline },
-      );
-      return;
-    }
-    if (
-      state.newThreadBaselineModelId === null &&
-      state.pendingSessionId === null &&
-      !state.resyncing &&
-      state.board.modelId.length > 0
-    ) {
-      update((s) =>
-        s.newThreadBaselineModelId === null
-          ? { ...s, newThreadBaselineModelId: baseModel(s.board) }
-          : s,
-      );
-    }
+    const effectiveModelId = effort === undefined ? undefined : state.board.modelId;
+    if (current && current.agent === agent && current.modelId === modelId &&
+        current.baselineModelId === baselineModelId && current.effort === effort &&
+        current.effectiveModelId === effectiveModelId) return;
+    const choice: DraftChoice = { agent, modelId, baselineModelId, effort, effectiveModelId };
+    rememberDraft({ choice }, workspace);
   }, [
-    state.phase,
-    state.board.activeSessionId,
-    state.board.modelId,
-    state.board.draftModelId,
-    state.newThreadBaselineModelId,
-    newThreadMeta,
-    state.pendingSessionId,
-    state.resyncing,
-    update,
-  ]);
-
-  // T71: persist the new-thread draft intent record while the draft is started
-  // (text/staged content OR non-default agent/model/access), and clear it when
-  // the draft returns to a completely untouched state. Sending clears it via
-  // `migrateNewThreadData`; switching away leaves the record for the draft row.
-  useEffect(() => {
-    if (state.phase !== 'ready') return;
-    if (state.board.activeSessionId !== null) return;
-    if (state.pendingSessionId !== null || state.resyncing || state.selection?.restoring) return;
-    const defaultAccess = defaultAccessMode(state.preferences.autoAcceptPermissions);
-    const accessMode = effectiveAccessMode(
-      state.accessModes,
-      null,
-      state.preferences.autoAcceptPermissions,
-    );
-    const baseline = newThreadBaselineModel(
-      newThreadMetaRef.current,
-      state.newThreadBaselineModelId,
-      baseModel(state.board),
-    );
-    const input: NewThreadDraftInput = {
-      text: state.draft,
-      imageCount: state.pendingAttachments.length,
-      quoteCount: state.quotes.length,
-      agent: state.board.agent,
-      modelId: baseModel(state.board),
-      accessMode,
-      baselineModelId: baseline,
-      defaultAccessMode: defaultAccess,
-    };
-    const existing = newThreadMetaRef.current;
-    if (isNewThreadStarted(input)) {
-      const next: NewThreadDraftMeta = {
-        agent: state.board.agent,
-        modelId: baseModel(state.board),
-        baselineModelId: baseline,
-        accessMode,
-      };
-      if (!sameNewThreadDraftSelection(existing, next)) {
-        newThreadMetaRef.current = next;
-        saveNewThreadDraftMeta(next);
-        setNewThreadMeta(next);
-      }
-    } else if (existing !== null) {
-      newThreadMetaRef.current = null;
-      clearNewThreadDraftMeta();
-      setNewThreadMeta(null);
-    }
-  }, [
-    state.phase,
-    state.board.activeSessionId,
-    state.pendingSessionId,
-    state.resyncing,
-    state.selection?.restoring,
-    state.draft,
-    state.pendingAttachments.length,
-    state.quotes.length,
-    state.board.agent,
-    state.board.modelId,
-    state.board.draftModelId,
-    state.newThreadBaselineModelId,
-    state.accessModes,
-    state.preferences.autoAcceptPermissions,
+    state.phase, state.board.activeSessionId, state.board.workspacePath, state.board.agent,
+    state.board.modelId, state.board.draftModelId, state.pendingSessionId, state.resyncing,
+    state.selection, state.draftEffort, state.newThreadBaselineModelId, state.draft, queues.new,
   ]);
 
   // T71: prune abandoned empty sessions once on ready. Everything the user
@@ -12318,7 +12320,7 @@ export function App() {
     void handleEnableEditing(board.activeSessionId, board.workspacePath);
   }, [board.activeSessionId, board.workspacePath]);
   const activeQueue = queueForSession(queues, board.activeSessionId);
-  const queueLocked = state.resyncing || state.pendingSessionId !== null;
+  const queueLocked = state.resyncing || state.pendingSessionId !== null || !!state.selection || !!state.switchingEffort;
   // T36: a rewind is refused while a turn is running or cancelling, while a
   // permission prompt is pending, during a resync/session switch or fork.
   // T78: rewind restores files in the DISPLAYED workspace, so it is also
@@ -12415,9 +12417,11 @@ export function App() {
     const savedText = draftsRef.current.new ?? '';
     const savedAccessChanged =
       state.accessModes[NEW_CHAT_ACCESS_KEY] !== undefined && access !== defaultAccess;
-    const started = active
+    const effort = active ? state.draftEffort : newThreadMeta?.effort;
+    const queued = queues.new?.length ?? 0;
+    const started = queued > 0 || effort !== undefined || (active
       ? isNewThreadStarted(input)
-      : savedText.trim().length > 0 || newThreadMeta !== null || savedAccessChanged;
+      : savedText.trim().length > 0 || newThreadMeta !== null || savedAccessChanged);
     if (!started) return null;
     const flags: string[] = [];
     if (active) {
@@ -12438,12 +12442,10 @@ export function App() {
       ) {
         flags.push(`Model: ${modelDisplayName(newThreadMeta.modelId)}`);
       }
-      if (newThreadMeta.accessMode !== defaultAccess) {
-        flags.push(accessModeLabel(newThreadMeta.accessMode));
-      }
-    } else if (savedAccessChanged) {
-      flags.push(accessModeLabel(access));
     }
+    if (!active && savedAccessChanged) flags.push(accessModeLabel(access));
+    if (queued) flags.push(`${queued} queued`);
+    if (effort !== undefined) flags.push(`Effort: ${effort}`);
     return {
       text: active ? state.draft : savedText,
       imageCount: active ? state.pendingAttachments.length : 0,
@@ -12453,6 +12455,8 @@ export function App() {
       projectName: workspaceBasename(board.workspacePath),
     };
   }, [
+    queues.new,
+    state.draftEffort,
     board.activeSessionId,
     board.agent,
     board.modelId,
@@ -14032,9 +14036,24 @@ export function App() {
     ? state.rejected : null;
   const restoreBlocked = recovery && !canRestoreDraft(state, recovery);
 
+  const unassigned = board.activeSessionId === null && !selectionBlocked && !state.modelPickerOpen &&
+    !state.paletteOpen && !state.draft && !state.attachmentRead && !state.pendingAttachments.length &&
+    !state.quotes.length && !draftAt(draftBook, board.workspacePath) ? draftBook.unassigned : undefined;
   const composerDock = (
     <div className="composer-dock">
       <div className="view-content">
+        {draftStorageFailed && board.activeSessionId === null && (
+          <div role="status" className="draft-recovery">This draft is only available until the app closes.</div>
+        )}
+        {unassigned && (
+          <DraftRecovery
+            key={state.composerOwner}
+            workspace={board.workspacePath}
+            hasText={!!unassigned.text}
+            queued={unassigned.queue?.length ?? 0}
+            onRestore={() => recoverUnassignedDraft(board.workspacePath, state.composerOwner, unassigned)}
+          />
+        )}
         {activeQuestion !== null && (
           <QuestionDock
             key={activeQuestion.id}
@@ -14123,6 +14142,7 @@ export function App() {
               onAgent={onAgentStable}
               agentPending={state.selection?.request.kind === 'agent'}
               selectionBlocked={selectionBlocked}
+              selectionBusy={selectionBusy(board)}
               selectionRevision={state.selectionRevision}
               modePending={state.enablingEditing}
               onEnableEditing={showEnableEditing(board) ? onEnableEditing : undefined}

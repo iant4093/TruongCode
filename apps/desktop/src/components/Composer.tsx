@@ -203,6 +203,7 @@ function ComposerImpl({
   onAgent = () => {},
   agentPending = false,
   selectionBlocked,
+  selectionBusy = busy,
   selectionRevision,
   modePending = false,
   onEnableEditing,
@@ -363,6 +364,7 @@ function ComposerImpl({
    */
   onAgent?: (agentId: string) => boolean | void;
   selectionBlocked?: string;
+  selectionBusy?: boolean;
   selectionRevision?: number;
   /** T65: true while `set_agent` is in flight (disables the picker). */
   agentPending?: boolean;
@@ -539,7 +541,7 @@ function ComposerImpl({
   const agentPickerDisabled =
     !!selectionBlocked ||
     locked ||
-    busy ||
+    selectionBusy ||
     cancelling ||
     mode === 'explore' ||
     modelBusy ||
@@ -570,7 +572,7 @@ function ComposerImpl({
   );
   const agentLabel = agentDisplayName(agent);
   const agentDisabledTitle =
-    busy || cancelling
+    selectionBusy || cancelling
       ? 'Finish the running turn before switching agents.'
       : mode === 'explore'
         ? 'Explore sessions run read-only'
@@ -1879,7 +1881,7 @@ function ComposerImpl({
             </div>
             {!media.command && visibleModels.length > 1 && (
               <button type="button" className="button button-quiet"
-                disabled={!!selectionBlocked || busy || cancelling || locked || modelBusy || modelPickerOpen}
+                disabled={!!selectionBlocked || selectionBusy || cancelling || locked || modelBusy || modelPickerOpen}
                 onClick={onOpenModelPicker}>
                 Change model
               </button>
@@ -2053,7 +2055,7 @@ function ComposerImpl({
               aria-keyshortcuts={ariaShortcuts?.pickModel}
               title={modelId || 'No model selected'}
               data-testid="composer-model-button"
-              disabled={!!selectionBlocked || busy || cancelling || modelBusy || locked || visibleModels.length === 0}
+              disabled={!!selectionBlocked || selectionBusy || cancelling || modelBusy || locked || visibleModels.length === 0}
               onClick={onOpenModelPicker}
             >
               <span className="composer-model-label">{modelDisplayLabel(models, modelId)}</span>
@@ -2088,7 +2090,7 @@ function ComposerImpl({
                 onChange={(next) =>
                   onReasoningEffort(next === 'default' ? null : (next as ReasoningEffort))
                 }
-                disabled={reasoningDisabled || reasoningPending || busy || cancelling || modelBusy || locked || modelPickerOpen}
+                disabled={reasoningDisabled || reasoningPending || selectionBusy || cancelling || modelBusy || locked || modelPickerOpen}
                 title={
                   reasoningPending
                     ? 'Applying reasoning variant…'

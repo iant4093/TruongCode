@@ -128,6 +128,51 @@ fn checked_input(path: &Path) -> Result<PathBuf, WorktreeError> {
     Ok(path.to_owned())
 }
 
+// Windows can give the application a short TEMP path (e.g. RUNNER~1)
+// or casing different from GetFinalPathNameByHandle. Expand only the
+// application data root. Reparse points and redirects must still fail
+// even if the resolved directory would be on the same volume.
+#[cfg(windows)]
+fn data_root(input: &Path) -> Result<PathBuf, WorktreeError> {
+    if !input.is_absolute()
+        || input
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return Err(unsafe_review());
+    }
+    let ordinary = crate::runtime::strip_verbatim_prefix(input.to_path_buf());
+    let path = checked_input(&ordinary)?;
+    let mut resolved = PathBuf::new();
+    let mut absent = false;
+    for component in path.components() {
+        let Component::Normal(name) = component else {
+            resolved.push(component);
+            continue;
+        };
+        let name = name.to_str().ok_or_else(unsafe_review)?;
+        if name.ends_with(['.', ' ']) || name.contains(':') {
+            return Err(unsafe_review());
+        }
+        let candidate = resolved.join(name);
+        if absent || missing(&candidate)? {
+            absent = true;
+            resolved = candidate;
+            continue;
+        }
+        let meta = fs::symlink_metadata(&candidate).map_err(|_| unsafe_review())?;
+        if !meta.is_dir() || removal::link(&meta) {
+            return Err(unsafe_review());
+        }
+        let canonical = canonical_path(&candidate).map_err(|_| unsafe_review())?;
+        if canonical.parent() != Some(resolved.as_path()) {
+            return Err(unsafe_review());
+        }
+        resolved = canonical;
+    }
+    Ok(resolved)
+}
+
 #[cfg(unix)]
 fn directory_id(file: &File) -> io::Result<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
@@ -240,6 +285,9 @@ fn check_link(root: &Path, owner: &Path) -> Result<Pin, WorktreeError> {
 impl Scope {
     fn capture(workspace: &Path, data: &Path) -> Result<Self, WorktreeError> {
         let active = checked_input(workspace)?;
+        #[cfg(windows)]
+        let data = data_root(data)?;
+        #[cfg(not(windows))]
         let data = checked_input(data)?;
         let mut pins = vec![Pin::open(&active)?];
         let actual_admin = admin(&active)?;

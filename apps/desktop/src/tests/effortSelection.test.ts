@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { setReasoningEffort, type AgentEvent, type WorkspaceSnapshot } from '../contract';
 import { draftStorageKey, saveDrafts } from '../lib/drafts';
-import { loadNewThreadDraftMeta, saveNewThreadDraftMeta } from '../lib/newThreadDraft';
+import { draftAt, loadWorkspaceDrafts, saveWorkspaceDrafts } from '../lib/workspaceDrafts';
 import {
   applyEffortSelection, effortDisabledReason, effortOwner, ownsEffortSelection,
 } from '../lib/effortSelection';
@@ -112,6 +112,7 @@ describe('desktop reasoning controls', () => {
         case 'bootstrap': return displayed;
         case 'set_reasoning_effort': return bridge.select(args);
         case 'cancel_turn': return true;
+        case 'restore_new_thread_selection':
         case 'set_agent':
         case 'set_model': return bridge.change(command, args);
         case 'begin_new_thread':
@@ -335,52 +336,51 @@ describe('desktop reasoning controls', () => {
     expect(agent().disabled).toBe(false);
   });
 
-  it('persists the draft base separately from a custom model and restores steps against their own target', async () => {
-    saveDrafts({ new: 'New draft' });
-    const meta = { modelId: 'override', baselineModelId: owner.model_id, agent: 'coach', accessMode: 'ask' as const };
-    saveNewThreadDraftMeta(meta);
+  it('restores a saved draft base and custom primary in one bound display change', async () => {
+    const meta = { modelId: 'override', baselineModelId: owner.model_id, agent: 'coach' };
+    saveWorkspaceDrafts({ entries: [{ workspace: target.workspace, text: 'New draft', choice: meta }] });
     await mount();
-    const first = { ...custom, session: null, agent: 'build', base_model_id: 'override' };
-    bridge.change.mockResolvedValueOnce(first).mockResolvedValueOnce({ ...first, agent: 'coach' });
+    bridge.change.mockResolvedValueOnce({ ...custom, session: null, base_model_id: 'override' });
     await shortcut('t', 'KeyT');
     const initial = { ...target, session_id: null, agent: 'build', model: owner.model_id };
     expect(bridge.change.mock.calls).toEqual([
-      ['set_model', { modelId: 'override', target: initial }],
-      ['set_agent', { agentId: 'coach', target: { ...initial, model: 'override' } }],
+      ['restore_new_thread_selection', { selection: { model_id: 'override', agent: 'coach' }, target: initial }],
     ]);
     expect(draft()).toBe('New draft');
-    expect(loadNewThreadDraftMeta()).toEqual(meta);
+    expect(draftAt(loadWorkspaceDrafts(), target.workspace)?.choice).toEqual(meta);
   });
 
   it('does not write a custom model as the global default when the draft base is unchanged', async () => {
-    saveDrafts({ new: 'Another draft' });
-    const meta = { modelId: owner.model_id, baselineModelId: owner.model_id, agent: 'coach', accessMode: 'ask' as const };
-    saveNewThreadDraftMeta(meta);
+    const meta = { modelId: owner.model_id, baselineModelId: owner.model_id, agent: 'coach' };
+    saveWorkspaceDrafts({ entries: [{ workspace: target.workspace, text: 'Another draft', choice: meta }] });
     await mount();
     bridge.change.mockResolvedValue({ ...custom, session: null });
     await shortcut('t', 'KeyT');
     expect(bridge.change.mock.calls).toEqual([
-      ['set_agent', { agentId: 'coach', target: { ...target, session_id: null, agent: 'build', model: owner.model_id } }],
+      ['restore_new_thread_selection', {
+        selection: { model_id: owner.model_id, agent: 'coach' },
+        target: { ...target, session_id: null, agent: 'build', model: owner.model_id },
+      }],
     ]);
     expect(agent().dataset.agent).toBe('coach');
-    expect(loadNewThreadDraftMeta()).toEqual(meta);
+    expect(draftAt(loadWorkspaceDrafts(), target.workspace)?.choice).toEqual(meta);
     expect(draft()).toBe('Another draft');
   });
 
-  it('stops a delayed draft restore before applying the next agent to a saved chat', async () => {
-    saveDrafts({ new: 'Draft text', [draftStorageKey(other.id)]: 'Other chat text' });
-    const meta = { modelId: 'override', baselineModelId: owner.model_id, agent: 'coach', accessMode: 'ask' as const };
-    saveNewThreadDraftMeta(meta);
+  it('discards a delayed atomic draft restore after a saved chat takes ownership', async () => {
+    saveDrafts({ [draftStorageKey(other.id)]: 'Other chat text' });
+    const meta = { modelId: 'override', baselineModelId: owner.model_id, agent: 'coach' };
+    saveWorkspaceDrafts({ entries: [{ workspace: target.workspace, text: 'Draft text', choice: meta }] });
     await mount();
     let finish!: (value: WorkspaceSnapshot) => void;
     bridge.change.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
     await shortcut('t', 'KeyT');
     expect(bridge.change).toHaveBeenCalledTimes(1);
-    expect(loadNewThreadDraftMeta()).toEqual(meta);
+    expect(draftAt(loadWorkspaceDrafts(), target.workspace)?.choice).toEqual(meta);
     await open(other.id);
-    await act(async () => finish({ ...custom, session: null, agent: 'build', base_model_id: 'override' }));
+    await act(async () => finish({ ...custom, session: null, base_model_id: 'override' }));
     expect(bridge.change).toHaveBeenCalledTimes(1);
     expect(draft()).toBe('Other chat text');
-    expect(loadNewThreadDraftMeta()).toEqual(meta);
+    expect(draftAt(loadWorkspaceDrafts(), target.workspace)?.choice).toEqual(meta);
   });
 });
