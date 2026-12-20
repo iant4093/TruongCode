@@ -5,11 +5,14 @@ import type { FileFindPosition, FileHit } from '../lib/fileSearch';
 import type { FindOverlayRect } from '../lib/findDom';
 import { reviewLanguageForPath, tokenizeLines } from '../lib/reviewHighlight';
 import { HighlightedLine, useCodeHighlight } from './CodeTokens';
-import { MAX_FILE_CONTEXT_CHARS, MAX_QUOTE_DETAIL_CHARS, type QuoteDraft } from '../lib/messageQuotes';
+import { fileQuoteDetail, MAX_FILE_CONTEXT_CHARS, type QuoteDraft } from '../lib/messageQuotes';
+import { currentSourceComment, type SourceCommentActions } from '../lib/sourceComments';
+import { SourceComments, useSourceFingerprint } from './SourceComments';
 import { getContextMenuRequest } from './ContextMenu';
 
 export interface FileContextActions {
   onAdd: (draft: QuoteDraft) => void;
+  comments?: SourceCommentActions;
   shortcut: string;
   ariaShortcut?: string;
   matches: (event: KeyboardEvent) => boolean;
@@ -181,9 +184,10 @@ function selectedRange(root: HTMLElement): SourceRange | null {
   return { anchor, focus };
 }
 
-export function FileSource({ file, context, initialLine, suspended, find, wrapLines = false }: {
+export function FileSource({ file, context, initialLine, suspended, find, wrapLines = false, commentsReady }: {
   file: WorkspaceFileContent;
   context?: FileContextActions;
+  commentsReady?: () => boolean;
   initialLine?: number;
   suspended?: boolean;
   find?: FileFindPosition | null;
@@ -204,6 +208,7 @@ export function FileSource({ file, context, initialLine, suspended, find, wrapLi
     [lines, language, highlightReady, appearanceTick],
   );
   const [selection, setSelection] = useState<SourceRange | null>(null);
+  const [editingComment, setEditingComment] = useState(false);
   const [jump, setJump] = useState(initialLine);
   const [cursor, setCursor] = useState(initialLine && initialLine <= lines.length ? initialLine : 1);
   const previousFile = useRef(file);
@@ -220,25 +225,40 @@ export function FileSource({ file, context, initialLine, suspended, find, wrapLi
   const end = selection ? Math.max(selection.anchor, selection.focus) : 0;
   const label = start === end ? String(start) : start + '–' + end;
   const text = selection ? lines.slice(start - 1, end).join('\n') : '';
+  const incomplete = file.truncated && end === lines.length && !file.content.endsWith('\n');
   const problem = !selection ? null
-    : file.truncated && end === lines.length && !file.content.endsWith('\n')
-      ? 'The last line is incomplete. Select earlier lines.'
-      : !text.trim() ? 'Select lines containing text.'
-      : Array.from(text).length > MAX_FILE_CONTEXT_CHARS ? 'Select up to 12,000 characters.'
-      : null;
+    : incomplete ? 'The last line is incomplete. Select earlier lines.'
+    : !text.trim() ? 'Select lines containing text to add to chat.'
+    : Array.from(text).length > MAX_FILE_CONTEXT_CHARS ? 'Select up to 12,000 characters to add to chat.'
+    : null;
   const interactive = context !== undefined;
-  const canAdd = Boolean(interactive && selection && !problem);
+  const canAdd = Boolean(interactive && selection && !problem && !suspended);
+  const notes = context?.comments?.items;
+  const fingerprint = useSourceFingerprint(file, notes !== undefined);
+  const markers = useMemo(() => {
+    // Keep a stable identity on unannotated files so completing the digest
+    // never rebuilds hundreds of thousands of otherwise unchanged rows.
+    if (!notes?.length || !fingerprint) return null;
+    const result = new Map<number, number>();
+    for (const note of notes) {
+      if (currentSourceComment(note, fingerprint, file, lines)) {
+        result.set(note.first, (result.get(note.first) ?? 0) + 1);
+      }
+    }
+    return result;
+  }, [notes, fingerprint, file, lines]);
 
   // A refreshed file may have different line numbering. Never silently quote
   // a new range under a selection made against an older snapshot.
-  useEffect(() => {
+  useLayoutEffect(() => {
     const previous = previousFile.current;
     previousFile.current = file;
-    if (previous.path === file.path && previous.content === file.content) return;
+    if (previous.path === file.path && previous.content === file.content &&
+        previous.truncated === file.truncated && previous.size === file.size) return;
     setJump(undefined);
     setSelection(null);
     setCursor(1);
-  }, [file.path, file.content]);
+  }, [file]);
 
   useEffect(() => {
     if (!interactive || suspended) return;
@@ -266,6 +286,7 @@ export function FileSource({ file, context, initialLine, suspended, find, wrapLi
     return lines.map((line, index) => {
       const number = index + 1;
       const selected = start <= number && number <= end;
+      const count = markers?.get(number);
       return (
         <div className="file-viewer-line" key={number} data-line={number} data-selected={selected || undefined}
           data-jump={jump === number && !selection || undefined} tabIndex={jump === number && !interactive ? -1 : undefined}>
@@ -273,8 +294,11 @@ export function FileSource({ file, context, initialLine, suspended, find, wrapLi
             <button
               type="button"
               className="file-viewer-ln"
-              title="Select line · Shift-click to extend"
+              title={(count ? count + (count === 1 ? ' comment · ' : ' comments · ') : '') +
+                'Select line · Shift-click to extend'}
+              data-source-comments={count}
               aria-label={'Select line ' + number}
+              aria-description={count ? count + (count === 1 ? ' comment' : ' comments') : undefined}
               aria-pressed={selected}
               tabIndex={cursor === number ? 0 : -1}
               onClick={(event) => select(number, event.shiftKey)}
@@ -297,23 +321,19 @@ export function FileSource({ file, context, initialLine, suspended, find, wrapLi
         </div>
       );
     });
-  }, [lines, tokens, interactive, cursor, selection, start, end, jump]);
+  }, [lines, tokens, interactive, cursor, selection, start, end, jump, markers]);
 
   function add() {
     if (!canAdd || !context) return;
-    const range = ':' + start + (end === start ? '' : '-' + end);
-    const name = Array.from(file.path);
-    const space = MAX_QUOTE_DETAIL_CHARS - range.length;
-    const path = name.length > space ? '…' + name.slice(1 - space).join('') : file.path;
-    context.onAdd({ role: 'file', detail: path + range, text, turnId: '', messageId: null });
+    context.onAdd({ role: 'file', detail: fileQuoteDetail(file.path, start, end), text, turnId: '', messageId: null });
   }
 
   useEffect(() => {
-    if (!context || !canAdd || suspended) return;
+    if (!context || !canAdd || suspended || editingComment) return;
     function onKey(event: KeyboardEvent) {
       if (event.isComposing || event.defaultPrevented || event.repeat ||
           (event.target instanceof Element && event.target.closest('.file-find-bar')) ||
-          document.activeElement?.closest('.file-find-bar') ||
+          document.activeElement?.closest('.file-find-bar, .source-comments') ||
           getContextMenuRequest() || !context?.matches(event)) return;
       event.preventDefault();
       event.stopPropagation();
@@ -342,13 +362,29 @@ export function FileSource({ file, context, initialLine, suspended, find, wrapLi
       </div>
       {context && (
         <div className="file-context-bar">
-          <span role="status">
-            {problem ?? (selection ? (start === end ? 'Line ' : 'Lines ') + label : 'Select text or Shift-click line numbers')}
-          </span>
-          <button className="button button-quiet" type="button" disabled={!canAdd}
-            aria-keyshortcuts={context.ariaShortcut} onClick={add}>
-            Add to chat {context.shortcut && <kbd>{context.shortcut}</kbd>}
-          </button>
+          {!editingComment && (
+            <>
+              <span role="status">
+                {problem ?? (selection ? (start === end ? 'Line ' : 'Lines ') + label : 'Select text or Shift-click line numbers')}
+              </span>
+              <button className="button button-quiet" type="button" disabled={!canAdd}
+                aria-keyshortcuts={context.ariaShortcut} onClick={add}>
+                Add to chat {context.shortcut && <kbd>{context.shortcut}</kbd>}
+              </button>
+            </>
+          )}
+          {context.comments && (
+            <SourceComments actions={context.comments} file={file} lines={lines} fingerprint={fingerprint}
+              range={selection && !incomplete ? { first: start, last: end } : null} suspended={suspended}
+              ready={commentsReady ?? (() => true)} onAdd={context.onAdd} onEditing={setEditingComment}
+              onLocate={({ first, last }, focus) => {
+                setSelection({ anchor: first, focus: last });
+                setCursor(first);
+                const row = root.current?.querySelector<HTMLElement>('[data-line="' + first + '"]');
+                row?.scrollIntoView?.({ block: 'center', inline: 'nearest' });
+                if (focus) row?.querySelector('button')?.focus({ preventScroll: true });
+              }} />
+          )}
         </div>
       )}
     </>

@@ -348,6 +348,11 @@ impl Tool for BashTool {
             return Err(ToolError::Cancelled);
         }
 
+        // Hold the directory through execution or transfer to a registered
+        // shell. Revalidate after acquiring it in case a removal just ended.
+        let _workdir = opencode_core::background_shells::BackgroundShells::global()
+            .claim_workdir(&workdir)
+            .ok_or_else(|| ToolError::InvalidInput("This worktree is being removed.".into()))?;
         // The working directory may have been replaced while the user
         // reviewed approval. Never launch a command in a different location.
         if guard_workspace_path(ctx, requested_directory)?.canonical != workdir || !workdir.is_dir()

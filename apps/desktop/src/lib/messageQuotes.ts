@@ -9,15 +9,13 @@
 // quotes as `Review comment · <path>:<line>` with the commented code line and
 // the comment body. It shares the layout-preserving normalization of Review
 // passages and the same cap/dedupe/limit/send pipeline.
-// File context keeps complete source lines including whitespace and is
+// File context and saved line comments keep complete source lines and are
 // rejected by the viewer if it would exceed its larger per-card cap.
 //
 // A quote is a small in-memory record of a passage the user selected (or a
 // whole message they picked from the message context menu): its role, the
 // normalized/capped text, the turn it came from and the persisted message id
-// when one exists. Quotes are *not* OpenCode's full annotations system: this
-// is selection quoting into the composer only (no browser-page annotations,
-// no file line comments, no per-quote comment thread).
+// when one exists. The captured passage lives independently of the note.
 //
 // No React/DOM/Tauri here so the normalization, caps, dedupe/limit rules,
 // composer send rule, prompt formatting and floating-button placement are all
@@ -36,6 +34,7 @@ export type QuoteRole =
   | 'assistant'
   | 'terminal'
   | 'file'
+  | 'file-comment'
   | 'review'
   | 'review-comment'
   | 'browser';
@@ -72,12 +71,20 @@ export const MAX_QUOTE_CHARS = 1200;
 /** Source selections are explicit line ranges. Reject oversized selections in the viewer. */
 export const MAX_FILE_CONTEXT_CHARS = 12_000;
 function quoteLimit(role: QuoteRole): number {
-  return role === 'file' ? MAX_FILE_CONTEXT_CHARS : MAX_QUOTE_CHARS;
+  return role === 'file' || role === 'file-comment' ? MAX_FILE_CONTEXT_CHARS : MAX_QUOTE_CHARS;
 }
 /** Per-quote source-detail cap (review path / terminal label), including `…`. */
 export const MAX_QUOTE_DETAIL_CHARS = 120;
 /** Appended when a quote is capped; never counted twice. */
 export const QUOTE_ELLIPSIS = '…';
+
+/** Preserve the line reference even for very long relative paths. */
+export function fileQuoteDetail(path: string, first: number, last: number): string {
+  const range = ':' + first + (last === first ? '' : '-' + last);
+  const name = Array.from(path);
+  const space = MAX_QUOTE_DETAIL_CHARS - range.length;
+  return (name.length > space ? '…' + name.slice(1 - space).join('') : path) + range;
+}
 /** Header the model sees before the blockquote(s) in the composed prompt. */
 export const QUOTE_CONTEXT_HEADER = 'Quoted context:';
 
@@ -155,7 +162,7 @@ export function normalizeQuotePassage(raw: string): string {
  * layout via `normalizeQuotePassage`. Unknown sources fall back to prose.
  */
 export function normalizeQuoteTextForSource(source: QuoteSource, raw: string): string {
-  if (source === 'file') return raw.trim() ? raw.replace(/\r\n?/g, '\n') : '';
+  if (source === 'file' || source === 'file-comment') return raw.trim() ? raw.replace(/\r\n?/g, '\n') : '';
   return source === 'terminal' || source === 'review' || source === 'review-comment'
     ? normalizeQuotePassage(raw)
     : normalizeQuoteText(raw);
@@ -178,6 +185,7 @@ const QUOTE_SOURCE_NAMES: Record<string, string> = {
   assistant: 'Assistant',
   terminal: 'Terminal',
   file: 'File',
+  'file-comment': 'File comment',
   review: 'Review',
   'review-comment': 'Review comment',
   browser: 'Browser',

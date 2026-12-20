@@ -1108,6 +1108,19 @@ pub async fn begin_new_thread(
     state.inner().begin_new_thread().await
 }
 
+/// Restore an unsent draft's local choices without editing global settings.
+#[tauri::command]
+pub async fn restore_new_thread_selection(
+    state: State<'_, Arc<AppRuntime>>,
+    target: crate::app::EffortTarget,
+    selection: crate::app::DraftSelection,
+) -> Result<WorkspaceSnapshot, String> {
+    state
+        .inner()
+        .restore_new_thread_selection(target, selection)
+        .await
+}
+
 /// T71: ids of abandoned empty sessions (top-level, childless, untitled, zero
 /// messages) that the WebView may hide and safely prune.
 #[tauri::command]

@@ -181,3 +181,85 @@ fn status_and_removal_never_run_local_fsmonitor_or_index_hooks() {
     remove_worktree(&repo.active, &repo.data, &tree.path).unwrap();
     assert!(!marker.exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn directory_aliases_share_the_same_worktree_claim() {
+    use opencode_core::background_shells::BackgroundShells;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("real");
+    let alias = temp.path().join("alias");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::os::unix::fs::symlink(&root, &alias).unwrap();
+    let registry = BackgroundShells::new();
+    let running = registry.claim_workdir(&alias.join("src")).unwrap();
+    assert!(registry.reserve_worktree_removal(&root).is_none());
+    drop(running);
+    let _guard = registry.reserve_worktree_removal(&alias).unwrap();
+    assert!(registry.claim_workdir(&root.join("src")).is_none());
+}
+
+#[test]
+fn registered_removal_blocks_new_directory_users_and_rechecks_reviewed_branch() {
+    use opencode_core::background_shells::BackgroundShells;
+    let repo = init_repo();
+    let target = checkout(&repo, "guarded");
+    let registry = BackgroundShells::global();
+    let path = Path::new(&target.path);
+    let result = remove_worktree_guarded(&repo.active, &repo.data, &target.path, |entry| {
+        assert_eq!(entry, &target);
+        assert!(registry.claim_workdir(path).is_none());
+        assert!(registry
+            .claim_workdir(&path.join("missing/child"))
+            .is_none());
+        assert!(registry.claim_workdir(&repo.active).is_some());
+        git_ok(path, &["branch", "-m", "changed"]);
+        Ok(())
+    });
+    assert!(
+        matches!(result, Err(WorktreeError::RemoveFailed(_))),
+        "{result:?}"
+    );
+    assert!(path.join("README.md").is_file());
+    assert!(registry.claim_workdir(path).is_some());
+    remove_worktree(&repo.active, &repo.data, &target.path).unwrap();
+}
+
+#[test]
+fn a_declined_host_reservation_preserves_the_checkout_and_releases_its_directory() {
+    let repo = init_repo();
+    let target = checkout(&repo, "refused");
+    let result = remove_worktree_guarded(&repo.active, &repo.data, &target.path, |_| {
+        Err::<(), _>(WorktreeError::WorktreeInUse)
+    });
+    assert_eq!(result.unwrap_err(), WorktreeError::WorktreeInUse);
+    assert!(Path::new(&target.path).join("README.md").is_file());
+    remove_worktree(&repo.active, &repo.data, &target.path).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn replacing_a_clean_directory_with_identical_git_metadata_invalidates_removal() {
+    let repo = init_repo();
+    let target = checkout(&repo, "identical");
+    let path = Path::new(&target.path);
+    let saved = repo.root.path().join("saved");
+    let result = remove_worktree_guarded(&repo.active, &repo.data, &target.path, |_| {
+        fs::rename(path, &saved).unwrap();
+        fs::create_dir(path).unwrap();
+        for file in [".git", "README.md"] {
+            fs::rename(saved.join(file), path.join(file)).unwrap();
+        }
+        assert!(git_ok(path, &["status", "--porcelain"]).is_empty());
+        let fresh = list_worktrees(&repo.active, &repo.data).unwrap();
+        assert_eq!(find_listed_worktree(&fresh, &target.path), Some(&target));
+        Ok(())
+    });
+    assert!(
+        matches!(result, Err(WorktreeError::RemoveFailed(_))),
+        "{result:?}"
+    );
+    assert!(path.join("README.md").is_file());
+    assert!(saved.is_dir());
+    remove_worktree(&repo.active, &repo.data, &target.path).unwrap();
+}

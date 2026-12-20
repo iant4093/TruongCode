@@ -154,7 +154,7 @@ fn directory_id(file: &File) -> io::Result<(u64, u64)> {
 
 // Keep each directory open through review so moving it away and creating
 // a different checkout at the same spelling cannot reuse its identity.
-struct Pin {
+pub(super) struct Pin {
     path: PathBuf,
     id: (u64, u64),
     _file: File,
@@ -165,7 +165,7 @@ impl PartialEq for Pin {
     }
 }
 impl Pin {
-    fn open(path: &Path) -> Result<Self, WorktreeError> {
+    pub(super) fn open(path: &Path) -> Result<Self, WorktreeError> {
         let path = exact(path)?;
         let mut options = fs::OpenOptions::new();
         options.read(true);

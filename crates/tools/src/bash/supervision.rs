@@ -40,12 +40,15 @@ impl Foreground<'_> {
     /// consumes no registry slot and creates no log or notice.
     pub fn capture(&self, pid: Option<u32>) -> Arc<Mutex<Capture>> {
         let entry = pid.filter(|_| self.handoffs.is_some()).map(|pid| {
-            let entry = Arc::new(ShellEntry::new(
-                self.ctx.session_id,
-                self.ctx.workspace_root.clone(),
-                self.redactor.redact(self.command),
-                Some(pid),
-            ));
+            let entry = Arc::new(
+                ShellEntry::new(
+                    self.ctx.session_id,
+                    self.ctx.workspace_root.clone(),
+                    self.redactor.redact(self.command),
+                    Some(pid),
+                )
+                .with_workdir(self.workdir),
+            );
             entry.set_redactor(self.redactor.clone());
             entry
         });

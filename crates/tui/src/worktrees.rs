@@ -292,6 +292,7 @@ pub enum WorktreeError {
     MainWorktree,
     ActiveWorktree,
     LockedWorktree,
+    WorktreeInUse,
     DirtyWorktree,
     CreateFailed(String),
     RemoveFailed(String),
@@ -344,6 +345,9 @@ impl fmt::Display for WorktreeError {
             ),
             Self::LockedWorktree => f.write_str(
                 "This worktree is locked. Unlock it with `git worktree unlock` before removing it.",
+            ),
+            Self::WorktreeInUse => f.write_str(
+                "This worktree is in use. Finish its turns and commands and close its terminals before removing it.",
             ),
             Self::DirtyWorktree => f.write_str(
                 "Worktree has uncommitted changes. Check for ignored files, hidden changes and submodule contents before removing it.",
@@ -570,6 +574,10 @@ fn add_checkout(
         .collect();
     let base_dir = prepare_base_dir(data_dir, &existing)?;
     let dest = base_dir.join(name);
+    // Protect a newly listed checkout through the entire startup command.
+    let _directory = opencode_core::background_shells::BackgroundShells::global()
+        .claim_workdir(&dest)
+        .ok_or(WorktreeError::WorktreeInUse)?;
 
     if fs::symlink_metadata(&dest).is_ok() {
         return Err(WorktreeError::DestinationExists(resolve_display_path(
@@ -656,13 +664,30 @@ pub fn remove_worktree(
     data_dir: &Path,
     path: &str,
 ) -> Result<WorktreeList, WorktreeError> {
+    remove_worktree_guarded(active_workspace, data_dir, path, |_| Ok(()))
+}
+
+/// Remove a listed checkout while holding the host's reservation. The host
+/// may refuse a stale workspace, or a conflicting lifecycle operation. Its
+/// returned guard and the local job reservation are both owned by the actual
+/// blocking operation, including if the requesting future gets dropped.
+pub fn remove_worktree_guarded<G>(
+    active_workspace: &Path,
+    data_dir: &Path,
+    path: &str,
+    reserve: impl FnOnce(&WorktreeInfo) -> Result<G, WorktreeError>,
+) -> Result<WorktreeList, WorktreeError> {
     let listed = list_worktrees(active_workspace, data_dir)?;
     let entry = find_listed_worktree(&listed, path)
         .ok_or_else(|| WorktreeError::UnknownWorktree(path.trim().to_owned()))?;
     if entry.is_main {
         return Err(WorktreeError::MainWorktree);
     }
-    if entry.is_current {
+    if entry.is_current
+        || canonical_path(active_workspace)
+            .map_err(|_| WorktreeError::ActiveWorktree)?
+            .starts_with(&entry.path)
+    {
         return Err(WorktreeError::ActiveWorktree);
     }
     if entry.locked {
@@ -677,7 +702,23 @@ pub fn remove_worktree(
             .map(|row| row.path.clone())
             .unwrap_or_else(|| listed.repo_root.clone()),
     );
+    let _directory = opencode_core::background_shells::BackgroundShells::global()
+        .reserve_worktree_removal(Path::new(&entry.path))
+        .ok_or(WorktreeError::WorktreeInUse)?;
+    let identity = removal::pin(&admin_root, entry)?;
+    let _host = reserve(entry)?;
     let missing = removal::check(&admin_root, &listed, entry, path)?;
+    // A reservation may take time. Verify the reviewed identity again,
+    // including the branch and head, without coupling unrelated worktrees.
+    let current = list_worktrees(active_workspace, data_dir)?;
+    if current.repo_root != listed.repo_root
+        || find_listed_worktree(&current, path) != Some(entry)
+        || removal::pin(&admin_root, entry)? != identity
+    {
+        return Err(WorktreeError::RemoveFailed(
+            "The checkout changed. Review it again.".into(),
+        ));
+    }
     let output = removal::run(&admin_root, &["worktree", "remove", "--", &entry.path])?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();

@@ -222,6 +222,43 @@ pub(super) fn verify_links(root: &Path, admin: &Path) -> Result<(), WorktreeErro
     Ok(())
 }
 
+fn linked_admin(owner: &Path, root: &Path) -> Result<PathBuf, WorktreeError> {
+    let pointer = fs::symlink_metadata(root.join(".git")).map_err(|_| unverified())?;
+    if link(&pointer) || !pointer.is_file() {
+        return Err(unverified());
+    }
+    let admin = admin_dir(root)?;
+    if admin.parent() != Some(owner.join("worktrees").as_path()) {
+        return Err(unverified());
+    }
+    verify_links(root, &admin)?;
+    Ok(admin)
+}
+
+// Preserve physical identities through host validation and Git inspection.
+// Replacing a clean checkout at the same name, branch and HEAD must still
+// require a fresh removal request.
+pub(super) fn pin(
+    main: &Path,
+    entry: &WorktreeInfo,
+) -> Result<Vec<super::reviewed::Pin>, WorktreeError> {
+    let path = Path::new(&entry.path);
+    let owner = admin_dir(main)?;
+    let mut paths = vec![main.to_owned(), owner.clone()];
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !link(&meta) && meta.is_dir() => {
+            paths.push(path.to_owned());
+            paths.push(linked_admin(&owner, path)?);
+        }
+        Err(error) if entry.prunable && error.kind() == io::ErrorKind::NotFound => {}
+        _ => return Err(unverified()),
+    }
+    paths
+        .iter()
+        .map(|path| super::reviewed::Pin::open(path).map_err(|_| unverified()))
+        .collect()
+}
+
 /// Return true only for a genuinely missing, prunable checkout.
 pub(super) fn check(
     main: &Path,
@@ -245,16 +282,10 @@ pub(super) fn check(
         _ => return Err(unverified()),
     }
     let request = fs::symlink_metadata(requested.trim()).map_err(|_| unverified())?;
-    let pointer = fs::symlink_metadata(root.join(".git")).map_err(|_| unverified())?;
-    if link(&request) || link(&pointer) || !pointer.is_file() {
+    if link(&request) {
         return Err(unverified());
     }
-    let owner = admin_dir(main)?;
-    let admin = admin_dir(root)?;
-    if admin.parent() != Some(owner.join("worktrees").as_path()) {
-        return Err(unverified());
-    }
-    verify_links(root, &admin)?;
+    let admin = linked_admin(&admin_dir(main)?, root)?;
     // Status itself can execute repository-defined conversion programs.
     // An absent key yields status 1. Treat lookup errors as unsafe too.
     inspect(

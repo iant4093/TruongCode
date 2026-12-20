@@ -441,6 +441,9 @@ impl TerminalManager {
         launch: ShellLaunch,
     ) -> Result<TerminalInfo, String> {
         let cwd = canonicalize_terminal_cwd(cwd)?;
+        let directory = opencode_core::background_shells::BackgroundShells::global()
+            .claim_workdir(&cwd)
+            .ok_or("This worktree is being removed.")?;
         #[cfg(windows)]
         let cwd = if launch.name == "cmd" {
             opencode_tools::bash::windows_shell_directory(&cwd)
@@ -543,7 +546,17 @@ impl TerminalManager {
         let spawn_result = thread::Builder::new()
             .name(format!("tc-terminal-{id}"))
             .spawn(move || {
-                run_reader(shared, reader_id, reader, child, reader_stop, process_group);
+                // Close removes a tab before the shell actually exits. Keep
+                // its directory claimed until the reader has reaped it.
+                run_reader(
+                    shared,
+                    reader_id,
+                    reader,
+                    child,
+                    reader_stop,
+                    process_group,
+                    directory,
+                );
             });
         if let Err(error) = spawn_result {
             // The closure was dropped without running; reap the shell and
@@ -1217,6 +1230,7 @@ fn run_reader(
     mut child: Box<dyn Child + Send + Sync>,
     stop: Arc<AtomicBool>,
     process_group: Option<ProcessGroup>,
+    directory: Arc<PathBuf>,
 ) {
     #[cfg(unix)]
     let status = {
@@ -1270,6 +1284,7 @@ fn run_reader(
             signal: None,
         },
     };
+    drop(directory);
     shared.sink.exit(&exit);
     shared.reader_finished();
 }

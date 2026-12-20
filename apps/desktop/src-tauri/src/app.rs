@@ -91,7 +91,10 @@ use opencode_tui::tui::completions::{collect_commands, list_workspace_files, MAX
 use opencode_tui::tui::{redo_last_snapshot, undo_last_snapshot, UndoError};
 use tokio::sync::Mutex;
 
+mod draft_picks;
+pub use draft_picks::DraftSelection;
 mod session_control;
+mod worktree_removal;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -433,6 +436,7 @@ impl DesktopOptions {
 
 /// Mutable state guarded by one short-lived Tokio mutex.
 struct Inner {
+    draft_effort: Option<draft_picks::DraftEffort>,
     runtime: Option<Arc<Runtime>>,
     /// Displayed session (may differ from the running turn's session, T56).
     session: Option<SessionRecord>,
@@ -467,6 +471,11 @@ struct Inner {
     /// turn. Sessions running in the background do not set this.
     busy: bool,
     transitioning: bool,
+    /// Owned by the worker running Git. IPC cancellation cannot release
+    /// the reservation before that worker finishes.
+    removing_worktree: std::sync::Weak<()>,
+    /// Only rows returned by the desktop Worktrees commands.
+    displayed_worktrees: HashMap<String, crate::worktrees::WorktreeInfo>,
     /// An explicit user command has its own runner, never the chat runner.
     user_shell: Option<(Uuid, AgentRunner)>,
     /// T64: a display-runtime build/install for view-while-running is in
@@ -508,6 +517,7 @@ struct Inner {
 impl Inner {
     fn new(mode: AgentMode) -> Self {
         Self {
+            draft_effort: None,
             runtime: None,
             session: None,
             runner: None,
@@ -519,6 +529,8 @@ impl Inner {
             running_session_id: None,
             busy: false,
             transitioning: false,
+            removing_worktree: std::sync::Weak::new(),
+            displayed_worktrees: HashMap::new(),
             user_shell: None,
             display_switching: false,
             mode,
@@ -628,6 +640,8 @@ const TURN_RETIRE_GRACE: std::time::Duration = std::time::Duration::from_millis(
 /// runtime (`Inner::runtime`/`bridge`) is separate; the frontend folds events
 /// by session id.
 struct RunningTurn {
+    // Acquired before reserving the pending turn, including draft sends.
+    _directory: Arc<PathBuf>,
     session_id: Uuid,
     command_parent: Option<Uuid>,
     runner: Arc<AgentRunner>,
@@ -664,6 +678,7 @@ fn apply_display(
         .parent_id
         .is_none()
         .then(|| Arc::new(build_runner(runtime, &session, agent, mode)));
+    state.draft_effort = None;
     state.session = Some(session.clone());
     state.mode = mode;
     state.agent = agent.to_owned();
@@ -1430,10 +1445,22 @@ fn create_primary_chat(
     runtime: &Runtime,
     new: &NewSession,
     agent: &str,
+    draft_effort: Option<&draft_picks::DraftEffort>,
     temporary_model: bool,
 ) -> Result<SessionRecord, String> {
     let saved_agent = (agent != DEFAULT_AGENT_ID).then_some(agent);
-    if temporary_model || runtime.loaded.config.project_effort || runtime.model.id != new.model_id {
+    if runtime.loaded.config.project_effort {
+        runtime
+            .repository
+            .create_session_with_settings(new, saved_agent, None)
+    } else if let Some(draft) = draft_effort {
+        // The temporary model is for this invocation only. Save the reviewed
+        // primary's own selection on its chat, never on the command model.
+        let (model, effort) = draft.for_turn(runtime, agent, temporary_model)?;
+        runtime
+            .repository
+            .create_session_with_effort(new, saved_agent, None, &model, effort)
+    } else if temporary_model || runtime.model.id != new.model_id {
         runtime
             .repository
             .create_session_with_settings(new, saved_agent, None)
@@ -2018,6 +2045,7 @@ impl AppRuntime {
         let prompt_text = prompt.unwrap_or("");
 
         struct TurnPlan {
+            draft_effort: Option<draft_picks::DraftEffort>,
             existing: Option<SessionRecord>,
             workspace_key: String,
             /// Model the turn runtime is built on (a command `model:` override).
@@ -2031,7 +2059,7 @@ impl AppRuntime {
         }
 
         // Phase 1: validate, check the per-session busy state + cap, reserve.
-        let plan = {
+        let (plan, directory) = {
             let mut state = self.inner.lock().await;
             if state.retired {
                 return Err("the TruongCode runtime has been shut down".to_owned());
@@ -2124,11 +2152,19 @@ impl AppRuntime {
                     "Too many turns are running (max {MAX_CONCURRENT_TURNS}). Finish or stop one first."
                 ));
             }
+            let directory = BackgroundShells::global()
+                .claim_workdir(Path::new(
+                    existing
+                        .as_ref()
+                        .map_or(&runtime.workspace_key, |session| &session.workspace_path),
+                ))
+                .ok_or("This chat's worktree is being removed.")?;
             let plan = match existing {
                 Some(session) => {
                     // T91: override only this turn's runtime model; the session's
                     // saved model stays the default for future turns.
                     let plan = TurnPlan {
+                        draft_effort: None,
                         workspace_key: session.workspace_path.clone(),
                         model_id: command
                             .model
@@ -2152,6 +2188,7 @@ impl AppRuntime {
                     }
                     state.pending_new_session = true;
                     TurnPlan {
+                        draft_effort: state.draft_effort(&runtime).cloned(),
                         workspace_key: runtime.workspace_key.clone(),
                         model_id: command
                             .model
@@ -2166,7 +2203,7 @@ impl AppRuntime {
                 }
             };
             state.sync_running_summary();
-            plan
+            (plan, directory)
         };
 
         // Cleanup helper for early exits: release the reservation and sync.
@@ -2273,6 +2310,7 @@ impl AppRuntime {
                     &turn_runtime,
                     &new_session,
                     &session_agent,
+                    plan.draft_effort.as_ref(),
                     force_runtime_model,
                 ) {
                     Ok(session) => session,
@@ -2410,6 +2448,7 @@ impl AppRuntime {
                 if state.session.is_none() {
                     // Fresh-draft subtask: adopt the created parent session as
                     // displayed (the child runs in the background).
+                    state.draft_effort = None;
                     state.session = Some(session.clone());
                     state.runner = Some(Arc::new(build_runner(
                         &display_runtime,
@@ -2448,6 +2487,7 @@ impl AppRuntime {
             state.running.insert(
                 child_session.id,
                 RunningTurn {
+                    _directory: directory,
                     session_id: child_session.id,
                     command_parent: Some(session.id),
                     runner: Arc::clone(&child_runner),
@@ -2619,6 +2659,7 @@ impl AppRuntime {
                     &session_agent,
                     plan.mode,
                 ));
+                state.draft_effort = None;
                 state.session = Some(session.clone());
                 state.runner = Some(display_runner);
                 state.mode = plan.mode;
@@ -2643,6 +2684,7 @@ impl AppRuntime {
         state.running.insert(
             session.id,
             RunningTurn {
+                _directory: directory,
                 session_id: session.id,
                 command_parent: None,
                 runner: Arc::clone(&runner),
@@ -3193,8 +3235,9 @@ impl AppRuntime {
         let new_session = NewSession::new(runtime.workspace_key.clone(), runtime.model.id.clone())
             .with_mode(mode);
         let agent = DEFAULT_AGENT_ID.to_owned();
-        let session = create_primary_chat(&runtime, &new_session, &agent, false)?;
+        let session = create_primary_chat(&runtime, &new_session, &agent, None, false)?;
         let runner = build_runner(&runtime, &session, &agent, mode);
+        state.draft_effort = None;
         state.session = Some(session.clone());
         state.runner = Some(Arc::new(runner));
         state.mode = mode;
@@ -3244,6 +3287,7 @@ impl AppRuntime {
             // No session row is created or deleted here: only the displayed
             // identity is cleared. `state.mode` (Build on desktop) and the
             // runtime model are kept so the composer shows the same model.
+            state.draft_effort = None;
             state.session = None;
             state.runner = None;
             state.agent = DEFAULT_AGENT_ID.to_owned();
@@ -3375,6 +3419,7 @@ impl AppRuntime {
             if state.retired {
                 return Err("the TruongCode runtime has been shut down".to_owned());
             }
+            state.check_worktree_removal()?;
             if state.transitioning || state.display_switching {
                 return Err(
                     "another workspace operation is in progress; try again in a moment".to_owned(),
@@ -3844,6 +3889,7 @@ impl AppRuntime {
             if state.retired {
                 return Err("the TruongCode runtime has been shut down".to_owned());
             }
+            state.check_worktree_removal()?;
             if state.transitioning || state.display_switching {
                 return Err(
                     "another workspace operation is in progress; try again in a moment".to_owned(),
@@ -4666,6 +4712,7 @@ impl AppRuntime {
                     None => {
                         // Clean new-thread state; the next prompt creates a
                         // fresh session with the current mode/model.
+                        state.draft_effort = None;
                         state.session = None;
                         state.runner = None;
                         state.agent = DEFAULT_AGENT_ID.to_owned();
@@ -6235,6 +6282,9 @@ impl AppRuntime {
             // (a custom primary's model override, else the chat model).
             let (effective_model, active_effort, _) =
                 effective_model_view(&runtime, &state.agent, state.session.as_ref());
+            let active_effort = state
+                .draft_effort(&runtime)
+                .map_or(active_effort, |draft| draft.effort);
             let current = EffortTarget::current(&state, &runtime, effective_model.id.clone());
             if state.retired
                 || state.transitioning
@@ -6332,6 +6382,7 @@ impl AppRuntime {
                         return Err(format!("Could not save the chat's reasoning effort: {error}"));
                     }
                 }
+                state.draft_effort = None;
                 let old_runtime = state.runtime.replace(Arc::clone(&new_runtime));
                 let old_bridge = state.bridge.replace(new_bridge);
                 if let Some(session) = state.session.clone() {
@@ -6453,6 +6504,7 @@ impl AppRuntime {
             // No active session yet: keep the selection pending; `send_prompt`
             // persists it when it creates the session on demand.
             let Some(session) = state.session.clone() else {
+                state.draft_effort = None;
                 state.agent = agent_id.to_owned();
                 drop(state);
                 return self.snapshot().await;
@@ -6648,6 +6700,7 @@ impl AppRuntime {
                 }
                 let old_runtime = state.runtime.replace(Arc::clone(&new_runtime));
                 let old_bridge = state.bridge.replace(new_bridge);
+                state.draft_effort = None;
                 state.session = updated_session;
                 // T65: a model pick always returns the chat to the default Build
                 // agent; a pending draft agent selection is cleared as well.
@@ -6720,8 +6773,15 @@ impl AppRuntime {
     /// `Not a git repository.` error. Git runs on a blocking worker so the
     /// runtime mutex is never held across a subprocess.
     pub async fn list_worktrees(&self) -> Result<WorktreeList, String> {
-        let (workspace, data_dir) = self.worktree_context().await?;
-        run_worktree_task(move || crate::worktrees::list_worktrees(&workspace, &data_dir)).await
+        let runtime = self.require_runtime().await?;
+        let workspace = runtime.workspace_root.clone();
+        let data_dir = self.paths_for(&workspace)?.data_dir;
+        let list =
+            run_worktree_task(move || crate::worktrees::list_worktrees(&workspace, &data_dir))
+                .await?;
+        self.remember_worktrees(&runtime, &list.worktrees, true)
+            .await;
+        Ok(list)
     }
 
     /// T37/T48: create worktree `truongcode/<name>` at the app-managed worktrees
@@ -6738,13 +6798,18 @@ impl AppRuntime {
         base: Option<&str>,
     ) -> Result<WorktreeCreateResult, String> {
         crate::worktrees::validate_worktree_name(name).map_err(|error| error.to_string())?;
-        let (workspace, data_dir) = self.worktree_context().await?;
+        let runtime = self.require_runtime().await?;
+        let workspace = runtime.workspace_root.clone();
+        let data_dir = self.paths_for(&workspace)?.data_dir;
         let name = name.trim().to_owned();
         let base = base.map(ToOwned::to_owned);
-        run_worktree_task(move || {
+        let result = run_worktree_task(move || {
             crate::worktrees::create_worktree(&workspace, &data_dir, &name, base.as_deref())
         })
-        .await
+        .await?;
+        self.remember_worktrees(&runtime, std::slice::from_ref(&result.worktree), false)
+            .await;
+        Ok(result)
     }
 
     /// T37: remove one worktree currently listed for the active repository.
@@ -6752,10 +6817,27 @@ impl AppRuntime {
     /// worktrees; never forces and keeps the branch. Resolves with the
     /// refreshed inventory.
     pub async fn remove_worktree(&self, path: &str) -> Result<WorktreeList, String> {
-        let (workspace, data_dir) = self.worktree_context().await?;
+        let runtime = self.require_runtime().await?;
+        let data_dir = self.paths_for(&runtime.workspace_root)?.data_dir;
+        let inner = Arc::clone(&self.inner);
         let path = path.to_owned();
-        run_worktree_task(move || crate::worktrees::remove_worktree(&workspace, &data_dir, &path))
-            .await
+        let reviewed = inner.lock().await.displayed_worktrees.get(&path).cloned();
+        let display = Arc::clone(&runtime);
+        let list = run_worktree_task(move || {
+            crate::worktrees::remove_worktree_guarded(
+                &runtime.workspace_root,
+                &data_dir,
+                &path,
+                |entry| {
+                    worktree_removal::verify_row(reviewed.as_ref(), entry)?;
+                    inner.blocking_lock().reserve_worktree_removal(&runtime)
+                },
+            )
+        })
+        .await?;
+        self.remember_worktrees(&display, &list.worktrees, true)
+            .await;
+        Ok(list)
     }
 
     /// T48: project-level worktree settings (the startup script) for the active
@@ -7941,6 +8023,7 @@ impl AppRuntime {
             state.running_session_id = None;
             state.runner = None;
             state.busy = false;
+            state.draft_effort = None;
             state.session = None;
             (tasks, state.bridge.take(), state.runtime.take(), turns)
         };
@@ -8027,12 +8110,14 @@ impl AppRuntime {
             agent,
             foreground_shells,
             policy,
+            draft_effort,
         ) = {
             let state = self.inner.lock().await;
             let runtime = match &state.runtime {
                 Some(runtime) => Arc::clone(runtime),
                 None => return Err(state.unavailable_error()),
             };
+            let draft_effort = state.draft_effort(&runtime).map(|draft| draft.effort);
             (
                 runtime,
                 state.session.clone(),
@@ -8043,6 +8128,7 @@ impl AppRuntime {
                 state.agent.clone(),
                 displayed_foreground_shells(&state),
                 context_policy(&state),
+                draft_effort,
             )
         };
         // T65: report the effective model/effort/variants of the selected agent
@@ -8051,6 +8137,7 @@ impl AppRuntime {
         let agent = normalize_agent(&runtime, &agent);
         let (model, reasoning_effort, variants) =
             effective_model_view(&runtime, &agent, session.as_ref());
+        let reasoning_effort = draft_effort.unwrap_or(reasoning_effort);
         let mut warnings = mcp_warnings(&runtime);
         warnings.extend(custom_agent_model_warnings(&runtime));
         if let Some(notice) = model.retirement_notice() {
@@ -8064,6 +8151,7 @@ impl AppRuntime {
             .filter(|effort| {
                 model.supports_reasoning_effort()
                     && !model.reasoning_efforts().contains(effort)
+                    && draft_effort.is_none()
                     && reasoning_effort.is_none()
             })
         {
@@ -8172,6 +8260,7 @@ impl AppRuntime {
             }
             let old_runtime = state.runtime.replace(Arc::clone(&new_runtime));
             let old_bridge = state.bridge.replace(new_bridge);
+            state.draft_effort = None;
             state.session = None;
             state.runner = None;
             state.agent = DEFAULT_AGENT_ID.to_owned();
@@ -8278,6 +8367,7 @@ impl AppRuntime {
         if state.retired {
             return Err("the TruongCode runtime has been shut down".to_owned());
         }
+        state.check_worktree_removal()?;
         if state.transitioning || state.display_switching {
             return Err(
                 "another workspace operation is in progress; try again in a moment".to_owned(),
@@ -8307,6 +8397,7 @@ impl AppRuntime {
         if state.retired {
             return Err("the TruongCode runtime has been shut down".to_owned());
         }
+        state.check_worktree_removal()?;
         if state.transitioning || state.display_switching {
             return Err(
                 "another workspace operation is in progress; try again in a moment".to_owned(),
@@ -8338,6 +8429,7 @@ impl AppRuntime {
             if state.retired {
                 return Err("the TruongCode runtime has been shut down".to_owned());
             }
+            state.check_worktree_removal()?;
             if state.transitioning || state.display_switching {
                 return Err(
                     "another workspace operation is in progress; try again in a moment".to_owned(),

@@ -627,7 +627,7 @@ export function FileViewer({
     if (target.trim().length === 0) return undefined;
     const seq = ++watchProbeRef.current;
     let cancelled = false;
-    if (previewKind === 'markdown') setCheckingPreview(true);
+    if (previewKind === 'markdown' || fileContext?.comments) setCheckingPreview(true);
     const apply = (reading: FileFreshness) => {
       if (cancelled || seq !== watchProbeRef.current || activePathRef.current !== target) return;
       if (reading === 'removed') {
@@ -681,7 +681,9 @@ export function FileViewer({
           setImageFullscreen(false);
           return;
         }
-        closeRefCallback.current();
+        const cancelComment = panelRef.current?.querySelector<HTMLButtonElement>('[data-source-cancel]');
+        if (cancelComment) cancelComment.click();
+        else closeRefCallback.current();
         return;
       }
       if (event.key !== 'Tab') return;
@@ -693,7 +695,7 @@ export function FileViewer({
       if (!scope) return;
       const focusables = Array.from(
         scope.querySelectorAll<HTMLElement>(
-          'button:not([disabled]):not([tabindex="-1"]), a[href], input:not([disabled]), [tabindex="0"]',
+          'button:not([disabled]):not([tabindex="-1"]), a[href], input:not([disabled]), textarea:not([disabled]), [tabindex="0"]',
         ),
       ).filter((element) => element.offsetParent !== null);
       if (focusables.length === 0) {
@@ -1643,6 +1645,8 @@ export function FileViewer({
                 </div>
               )}
               <FileSource file={file} context={fileContext} suspended={suspended} initialLine={line}
+                commentsReady={() => !refreshInFlightRef.current && activePathRef.current === file.path &&
+                  !refreshing && !checkingPreview && freshness === 'current'}
                 find={find.position} wrapLines={wrapLines} />
             </>
           ) : null}

@@ -60,7 +60,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
 use tokio::sync::{broadcast, watch};
@@ -340,6 +340,9 @@ pub struct ShellEntry {
     id: String,
     session_id: Uuid,
     workspace_root: PathBuf,
+    // Launch location for local removal protection. The workspace remains
+    // the lookup and permission boundary, including after a handoff.
+    workdir: PathBuf,
     command: String,
     pid: Option<u32>,
     started_at: i64,
@@ -378,10 +381,12 @@ impl ShellEntry {
         let (completion, _) = watch::channel(None);
         let (output_events, _) = watch::channel(0);
         let (kill, _) = watch::channel(None);
+        let workspace_root = workspace_root.into();
         Self {
             id: new_shell_id(),
             session_id,
-            workspace_root: workspace_root.into(),
+            workdir: directory_key(&workspace_root),
+            workspace_root,
             command: command.into(),
             pid,
             started_at: now_millis(),
@@ -411,6 +416,13 @@ impl ShellEntry {
     /// Canonical workspace root the command runs in.
     pub fn workspace_root(&self) -> &Path {
         &self.workspace_root
+    }
+
+    /// Record the approved launch directory for worktree protection without
+    /// changing session ownership or exposing it in shell events.
+    pub fn with_workdir(mut self, path: &Path) -> Self {
+        self.workdir = directory_key(path);
+        self
     }
 
     /// Original command string.
@@ -875,6 +887,9 @@ pub enum ShellRegistryError {
     /// The generated id collided with an existing entry in the session.
     #[error("background shell id `{0}` is already registered")]
     DuplicateId(String),
+    /// A user requested removal of the directory before shell registration.
+    #[error("A worktree is being removed. Wait for it to finish before running a command.")]
+    WorktreeBusy,
 }
 
 /// Shorthand for [`BackgroundShells::global`] (the process-global registry).
@@ -882,10 +897,44 @@ pub fn global() -> &'static BackgroundShells {
     BackgroundShells::global()
 }
 
+// Keep claims local to the existing registry. The owner keeps the strong
+// reference through startup, failure, cancellation and any child reaping.
+// Weak references cannot strand a checkout when an IPC future is dropped.
+#[derive(Debug, Default)]
+struct DirectoryClaims {
+    active: Vec<Weak<PathBuf>>,
+    removals: Vec<Weak<PathBuf>>,
+}
+
+fn directory_key(path: &Path) -> PathBuf {
+    // A new or stale worktree can have missing parents. Apply the nearest
+    // existing ancestor's canonical spelling to the remaining components,
+    // including macOS temporary-directory aliases and Windows drive prefixes.
+    for prefix in path.ancestors() {
+        if let Ok(base) = prefix.canonicalize() {
+            if prefix == path {
+                return base;
+            }
+            if let Ok(tail) = path.strip_prefix(prefix) {
+                return crate::path_util::normalize_lexical(&base.join(tail));
+            }
+        }
+    }
+    crate::path_util::normalize_lexical(path)
+}
+
+impl DirectoryClaims {
+    fn prune(&mut self) {
+        self.active.retain(|entry| entry.strong_count() > 0);
+        self.removals.retain(|entry| entry.strong_count() > 0);
+    }
+}
+
 /// Process-global, session-scoped background shell registry.
 #[derive(Debug)]
 pub struct BackgroundShells {
     inner: Mutex<HashMap<Uuid, Vec<Arc<ShellEntry>>>>,
+    directories: Mutex<DirectoryClaims>,
     /// T90: completion broadcast. Cloned into each registered entry so a
     /// terminal transition reaches subscribers without the registry polling.
     completions: broadcast::Sender<BackgroundCompletionEvent>,
@@ -910,6 +959,7 @@ impl BackgroundShells {
         let (completions, _) = broadcast::channel(COMPLETION_EVENT_CAPACITY.max(1));
         Self {
             inner: Mutex::new(HashMap::new()),
+            directories: Mutex::new(DirectoryClaims::default()),
             completions,
         }
     }
@@ -931,6 +981,54 @@ impl BackgroundShells {
         self.inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Keep a pending or active local job's directory alive until the
+    /// returned claim is dropped. A checkout being removed cannot gain a
+    /// new user underneath it, even before a shell has a process id.
+    #[must_use]
+    pub fn claim_workdir(&self, path: &Path) -> Option<Arc<PathBuf>> {
+        let path = Arc::new(directory_key(path));
+        let mut claims = self.directories.lock().unwrap_or_else(|e| e.into_inner());
+        claims.prune();
+        if claims
+            .removals
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|root| path.starts_with(root.as_path()))
+        {
+            return None;
+        }
+        claims.active.push(Arc::downgrade(&path));
+        Some(path)
+    }
+
+    /// Reserve a checkout and its descendants against new jobs. The same
+    /// mutex protects acquisition on both sides. Registered background
+    /// shells outlive the launching task, so check their live status too.
+    #[must_use]
+    pub fn reserve_worktree_removal(&self, root: &Path) -> Option<Arc<PathBuf>> {
+        let root = Arc::new(directory_key(root));
+        let mut claims = self.directories.lock().unwrap_or_else(|e| e.into_inner());
+        claims.prune();
+        if claims
+            .removals
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|other| other.starts_with(root.as_path()) || root.starts_with(other.as_path()))
+            || claims
+                .active
+                .iter()
+                .filter_map(Weak::upgrade)
+                .any(|path| path.starts_with(root.as_path()))
+            || self.lock().values().flatten().any(|entry| {
+                entry.status().is_running() && entry.workdir.starts_with(root.as_path())
+            })
+        {
+            return None;
+        }
+        claims.removals.push(Arc::downgrade(&root));
+        Some(root)
     }
 
     /// Make room for one more shell in `session_id`, evicting the oldest
@@ -968,6 +1066,9 @@ impl BackgroundShells {
     /// files). Installs the completion-event sink so later terminal transitions
     /// are broadcast to [`Self::subscribe_completions`] subscribers.
     pub fn register(&self, entry: Arc<ShellEntry>) -> Result<(), ShellRegistryError> {
+        let _registration = self
+            .claim_workdir(&entry.workdir)
+            .ok_or(ShellRegistryError::WorktreeBusy)?;
         let session_id = entry.session_id;
         entry.set_completion_sink(self.completions.clone());
         let mut evicted: Vec<Arc<ShellEntry>> = Vec::new();

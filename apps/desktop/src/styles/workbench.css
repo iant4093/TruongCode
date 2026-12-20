@@ -12811,6 +12811,146 @@ button.file-viewer-ln[aria-pressed="true"] {
   font: inherit;
 }
 
+.file-viewer-ln[data-source-comments] {
+  position: relative;
+  opacity: 1;
+}
+
+.file-viewer-ln[data-source-comments]::before {
+  content: '';
+  position: absolute;
+  top: 0.58em;
+  left: 6px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--info-text);
+}
+
+.file-context-bar:has(.source-comments) > [role='status'] {
+  flex: 1 1 auto;
+}
+
+.source-comments {
+  display: contents;
+}
+
+.source-comment-panel {
+  flex: 0 0 100%;
+  min-width: 0;
+  max-height: min(36vh, 288px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  border-top: 1px solid var(--border);
+  padding: 8px 2px 2px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.source-comment-panel[data-editing='true'] {
+  max-height: min(50vh, 280px);
+  padding-top: 0;
+  border: 0;
+}
+
+.source-comment-heading {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-bottom: 6px;
+  font-size: 11.5px;
+}
+
+.source-comment {
+  padding: 6px 10px 9px;
+  background: var(--surface-card);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+}
+
+.source-comment + .source-comment {
+  margin-top: 6px;
+}
+
+.source-comment p {
+  margin: 4px 0 0;
+  white-space: pre-wrap;
+  unicode-bidi: plaintext;
+  overflow-wrap: anywhere;
+  color: var(--text-primary);
+  user-select: text;
+}
+
+.source-comment[data-source-current='false'] > span,
+.source-comment-panel [role='status'] {
+  color: var(--warn-text);
+}
+
+.source-comment-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+}
+
+.source-comment-controls > :first-child {
+  margin-right: auto;
+}
+
+.source-comment-controls .button {
+  padding: 4px 8px;
+  min-height: 26px;
+  height: auto;
+  font-size: 12px;
+}
+
+.source-comment-location {
+  border: 0;
+  background: transparent;
+  padding: 4px 0;
+  font: inherit;
+  color: var(--info-text);
+  cursor: pointer;
+}
+
+.source-comment-location:disabled {
+  color: var(--text-muted);
+  cursor: default;
+}
+
+.source-comment-location:not(:disabled):hover {
+  text-decoration: underline;
+}
+
+.source-comment-label {
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.source-comment-input {
+  display: block;
+  width: 100%;
+  min-height: 48px;
+  max-height: 128px;
+  margin: 4px 0;
+  resize: vertical;
+  padding: 8px 10px;
+  font: inherit;
+  font-size: 13px;
+  color: var(--text-primary);
+  border: 1px solid var(--border-button);
+  border-radius: 8px;
+  background: var(--surface-input);
+}
+
+.source-comment-input:focus {
+  outline: 1px solid var(--border-strong);
+}
+
+.source-comment-error {
+  color: var(--danger-text);
+}
+
 .file-viewer-text {
   font: inherit;
   white-space: pre;

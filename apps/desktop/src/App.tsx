@@ -238,6 +238,10 @@ import { workerParentId } from './lib/workerTranscript';
 import { DeleteSessionModal } from './components/DeleteSessionModal';
 import { FileViewer } from './components/FileViewer';
 import {
+  adoptSourceComments, commentsForSource, loadSourceComments, replaceSourceComments,
+  saveSourceComments, type SourceComment, type StoredSourceComment,
+} from './lib/sourceComments';
+import {
   adoptDraftFiles, changeFileTabs, filesForBoard, loadFileTabs, putFileTabs,
   recentFileMatches, rememberFilePosition, saveFileTabs, validTabPath,
   type FilePosition, type FileTabAction, type FileTabs,
@@ -998,6 +1002,7 @@ interface AppState {
   fileViewerPath: string;
   fileViewerLine?: number;
   fileTabs: FileTabs[];
+  sourceComments: StoredSourceComment[];
   fileViewerFile: WorkspaceFileContent | null;
   fileViewerLoading: boolean;
   fileViewerError: string | null;
@@ -1427,6 +1432,7 @@ function initialAppState(): AppState {
     fileViewerOpen: false,
     fileViewerPath: '',
     fileTabs: loadFileTabs(),
+    sourceComments: loadSourceComments(),
     fileViewerFile: null,
     fileViewerLoading: false,
     fileViewerError: null,
@@ -1456,6 +1462,8 @@ export function App() {
       // choices and content must never be migrated by that earlier reply.
       first.replaced = true;
       clearNewThreadIntent();
+      next = { ...next, sourceComments: next.sourceComments.filter((note) =>
+        note.session !== null || note.workspace !== first.workspace) };
       if (next.chatDocks.some((entry) => entry.session === null)) {
         next = { ...next, chatDocks: next.chatDocks.filter((entry) => entry.session !== null) };
       }
@@ -1623,6 +1631,19 @@ export function App() {
     savedFileTabs.current = state.fileTabs;
     saveFileTabs(state.fileTabs);
   }, [state.fileTabs]);
+
+  const savedSourceComments = useRef(state.sourceComments);
+  useEffect(() => {
+    const before = savedSourceComments.current;
+    if (before === state.sourceComments) return;
+    savedSourceComments.current = state.sourceComments;
+    const named = state.sourceComments.filter((note) => note.session !== null);
+    const previous = before.filter((note) => note.session !== null);
+    if (named.length === previous.length && named.every((note, index) => note === previous[index])) return;
+    if (!saveSourceComments(named)) {
+      pushToast('warning', 'Could not save file comments on this device. Changes will last only in this window.');
+    }
+  }, [state.sourceComments]);
 
   // --- Composer drafts + prompt history store (T18) -----------------------
   // Loaded once synchronously at mount so the first session switch / reload
@@ -1800,6 +1821,7 @@ export function App() {
         ...s,
         board: adoptSentSession(s.board, id),
         chatDocks: adoptDraftDock(s.chatDocks, first.workspace, id),
+        sourceComments: adoptSourceComments(s.sourceComments, first.workspace, id),
       }));
       const migrated = migrateNewThreadData(id);
       // Only the confirmed root's early stream may fill this turn. An early
@@ -7403,6 +7425,7 @@ export function App() {
         ...s,
         closedTabs: excludeSessionTabs(s.closedTabs, removedIds),
         fileTabs: s.fileTabs.filter((group) => !group.root || !removedIds.has(group.root)),
+        sourceComments: s.sourceComments.filter((note) => !note.session || !removedIds.has(note.session)),
         chatDocks: s.chatDocks.filter((item) => !item.session || !removedIds.has(item.session)),
         navigation: pruneNavigation(s.navigation, s.preferences.openTabs, s.board.workspacePath, removedIds),
       }));
@@ -10538,6 +10561,7 @@ export function App() {
       draft.role === 'terminal' ||
       draft.role === 'review' ||
       draft.role === 'review-comment' ||
+      draft.role === 'file-comment' ||
       draft.role === 'browser';
     quoteSeqRef.current += 1;
     const result = addMessageQuote(cur.quotes, draft, { id: `quote-${quoteSeqRef.current}` });
@@ -10545,7 +10569,7 @@ export function App() {
       if (result.reason === 'limit') pushToast('info', QUOTE_LIMIT_TOAST);
       else if (result.reason === 'duplicate') pushToast('info', QUOTE_DUPLICATE_TOAST);
       clearTranscriptSelection();
-      if (fromSurface) {
+      if (fromSurface && draft.role !== 'file-comment') {
         update((s) => ({ ...s, focusSignal: s.focusSignal + 1 }));
       }
       return false;
@@ -12262,6 +12286,31 @@ export function App() {
     [state.fileTabs, board.workspacePath, board.activeSessionId, board.activeSession, board.sessions]);
   const recentFiles = useMemo(() => recentFileMatches(openFiles), [openFiles]);
   const filePositionKey = JSON.stringify([openFiles.workspace, openFiles.root, state.fileViewerPath]);
+  const sourceOwner = useMemo(() => ({
+    workspace: board.workspacePath, session: board.activeSessionId, path: state.fileViewerPath,
+  }), [board.workspacePath, board.activeSessionId, state.fileViewerPath]);
+  const fileComments = useMemo(() => commentsForSource(state.sourceComments, sourceOwner),
+    [state.sourceComments, sourceOwner]);
+
+  function currentFileContext() {
+    const cur = ref.current;
+    return cur.fileViewerOpen && !cur.quickOpenOpen && !cur.fileViewerLoading && cur.fileViewerFile &&
+      cur.fileViewerFile === state.fileViewerFile && cur.fileViewerPath === state.fileViewerPath &&
+      cur.fileViewerWatch.seq === state.fileViewerWatch.seq && cur.composerOwner === state.composerOwner &&
+      sameComposerOrigin(state.board, cur.board) && cur.view === 'workbench' && !cur.shellMode &&
+      !settingsActionLocked(cur) && workerParentId(cur.board) === null &&
+      !(cur.board.activeSessionId && cur.pendingDelete?.hiddenIds.includes(cur.board.activeSessionId));
+  }
+
+  function changeFileComments(items: readonly SourceComment[]): string | null {
+    if (!currentFileContext() || ref.current.sourceComments !== state.sourceComments) {
+      return 'The file or chat changed. Review the selection again.';
+    }
+    const sourceComments = replaceSourceComments(state.sourceComments, sourceOwner, items);
+    if (typeof sourceComments === 'string') return sourceComments;
+    update((s) => ({ ...s, sourceComments }));
+    return null;
+  }
   // T23: queued follow-ups for the active session (the `new` bucket before any
   // session exists). The strip renders only while non-empty.
   const workerParent = workerParentId(board);
@@ -14628,14 +14677,14 @@ export function App() {
                   matches: (event) => resolveKeymapAction(event,
                     effectiveKeymap(state.preferences.keymapOverrides, IS_MAC_PLATFORM),
                     IS_MAC_PLATFORM) === 'addFileSelection',
+                  comments: {
+                    items: fileComments,
+                    draft: sourceOwner.session === null,
+                    save: changeFileComments,
+                  },
                   onAdd: (draft) => {
-                    const cur = ref.current;
-                    if (!cur.fileViewerOpen || cur.fileViewerLoading || !cur.fileViewerFile ||
-                        cur.fileViewerFile !== state.fileViewerFile || cur.fileViewerPath !== state.fileViewerPath ||
-                        cur.fileViewerWatch.seq !== state.fileViewerWatch.seq || cur.composerOwner !== state.composerOwner ||
-                        !sameComposerOrigin(state.board, cur.board) || cur.view !== 'workbench' || cur.shellMode ||
-                        settingsActionLocked(cur) || workerParentId(cur.board) !== null ||
-                        (cur.board.activeSessionId && cur.pendingDelete?.hiddenIds.includes(cur.board.activeSessionId)) ||
+                    if (!currentFileContext() ||
+                        (draft.role === 'file-comment' && ref.current.sourceComments !== state.sourceComments) ||
                         !handleAddQuote(draft)) return;
                     fileViewerReturnFocusRef.current = null;
                     closeFileViewer();

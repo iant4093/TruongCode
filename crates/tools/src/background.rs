@@ -237,14 +237,17 @@ pub(crate) async fn spawn_background(
         }
         ShellGroup(job)
     };
-    let entry = Arc::new(ShellEntry::new(
-        session_id,
-        workspace_root.to_path_buf(),
-        // Store only the safe display form. Clipping a raw command first
-        // could expose part of a token in previews or completion notices.
-        redactor.redact(command.original),
-        pid,
-    ));
+    let entry = Arc::new(
+        ShellEntry::new(
+            session_id,
+            workspace_root.to_path_buf(),
+            // Store only the safe display form. Clipping a raw command first
+            // could expose part of a token in previews or completion notices.
+            redactor.redact(command.original),
+            pid,
+        )
+        .with_workdir(workdir),
+    );
     // T107: snapshot the redactor on the entry (tail, notices) before any
     // output can arrive. The same snapshot feeds the full-log stream below.
     entry.set_redactor(redactor.clone());

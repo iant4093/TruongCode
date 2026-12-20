@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FileSource, type FileContextActions } from '../components/FileSource';
 import type { WorkspaceFileContent } from '../contract';
 import { effectiveKeymap, resolveKeymapAction } from '../lib/keymap';
+import { sourceFingerprint } from '../lib/sourceComments';
 import {
   addMessageQuote, composePromptWithQuotes, removeMessageQuote, type QuoteDraft,
 } from '../lib/messageQuotes';
@@ -114,6 +115,30 @@ describe('File context for a chat', () => {
     act(() => attach().click());
     const { quotes } = addMessageQuote([], add.mock.calls[0]![0], { id: 's1' });
     expect(composePromptWithQuotes('?', quotes)).toContain('z'.repeat(2000));
+  });
+
+  it('allows notes on complete blank lines, blocks partial anchors and refuses to clip long comments', async () => {
+    const source = { ...file, content: '\n' + 'x'.repeat(12_001) + '\npartial', truncated: true };
+    const fingerprint = await sourceFingerprint(source);
+    const digest = vi.spyOn(crypto.subtle, 'digest');
+    const item = { first: 2, last: 2, id: '1'.repeat(32), body: 'Long line', fingerprint };
+    const save = vi.fn(() => null);
+    render(source, { ...context, comments: { draft: false, items: [item], save } });
+    await act(async () => { await Promise.all(digest.mock.results.map((result) => result.value)); });
+    const action = (id: string) => container.querySelector<HTMLButtonElement>('[data-source-focus="' + id + '"]')!;
+    act(() => line(1).click());
+    expect(attach().disabled).toBe(true);
+    expect(action('new').disabled).toBe(false);
+    act(() => line(3).click());
+    expect(attach().disabled).toBe(true);
+    expect(action('new').disabled).toBe(true);
+    act(() => action('list').click());
+    const quote = Array.from(container.querySelectorAll<HTMLButtonElement>('.source-comment button'))
+      .find((button) => button.textContent === 'Add to chat')!;
+    act(() => quote.click());
+    expect(container.querySelector('[role=alert]')?.textContent).toContain('exceed 12,000');
+    expect(add).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
   });
 
   it('keeps the original passive viewer when no chat is writable', () => {

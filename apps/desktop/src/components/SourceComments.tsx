@@ -1,0 +1,237 @@
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { MessageSquarePlus, Undo2 } from 'lucide-react';
+import type { WorkspaceFileContent } from '../contract';
+import type { QuoteDraft } from '../lib/messageQuotes';
+import { MAX_REVIEW_COMMENT_BODY, reviewCommentBodyLength, validateReviewCommentBody } from '../lib/reviewComments';
+import {
+  currentSourceComment, sourceCommentId, sourceCommentQuote, sourceFingerprint, sourceLineLabel,
+  type SourceComment, type SourceCommentActions, type SourceRange,
+} from '../lib/sourceComments';
+
+export function useSourceFingerprint(file: WorkspaceFileContent, enabled: boolean): string | null {
+  const [confirmed, setConfirmed] = useState<{ file: WorkspaceFileContent; value: string } | null>(null);
+  useEffect(() => {
+    if (!enabled) return;
+    let active = true;
+    void sourceFingerprint(file).then((value) => {
+      if (active) setConfirmed({ file, value });
+    });
+    return () => { active = false; };
+  }, [file, enabled]);
+  return confirmed?.file === file ? confirmed.value : null;
+}
+
+type Editor = { note: SourceComment; creating: boolean };
+
+/** Keep the editor out of the code rows. Native selections and find ranges
+ * must contain only the original source, including when syntax colors load. */
+export function SourceComments({
+  actions, file, lines, fingerprint, range, suspended, ready, onLocate, onAdd, onEditing,
+}: {
+  actions: SourceCommentActions;
+  file: WorkspaceFileContent;
+  lines: readonly string[];
+  fingerprint: string | null;
+  range: SourceRange | null;
+  suspended?: boolean;
+  ready: () => boolean;
+  onLocate: (range: SourceRange, focus: boolean) => void;
+  onEditing: (editing: boolean) => void;
+  onAdd: (draft: QuoteDraft) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [editor, setEditor] = useState<Editor | null>(null);
+  const [removed, setRemoved] = useState<{ note: SourceComment; index: number } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const sectionId = useId();
+  const controls = useRef<HTMLDivElement>(null);
+  const focusAfter = useRef<string | null>(null);
+  const notes = actions.items;
+  const busy = suspended || !fingerprint || !ready();
+  const current = (note: SourceComment) => currentSourceComment(note, fingerprint, file, lines);
+  const draft = editor?.note;
+  const outdated = draft && !current(draft);
+  const count = reviewCommentBodyLength(draft?.body);
+  const over = count > MAX_REVIEW_COMMENT_BODY;
+  const editing = !!editor;
+
+  // While editing, keep the raw selection shortcut and button out of the
+  // way. A typed note must never be lost to a different capture action.
+  useLayoutEffect(() => {
+    if (!editing) return;
+    onEditing(true);
+    return () => onEditing(false);
+  }, [editing, onEditing]);
+
+  useLayoutEffect(() => {
+    const key = focusAfter.current;
+    if (!key || suspended) return;
+    focusAfter.current = null;
+    if (key === 'editor' && draft && current(draft)) onLocate(draft, false);
+    controls.current?.querySelector<HTMLElement>('[data-source-focus="' + key + '"]')?.focus();
+  });
+
+  function edit(note: SourceComment, creating = false) {
+    if (suspended || !ready()) return;
+    setOpen(true);
+    setError(null);
+    setEditor({ note, creating });
+    focusAfter.current = 'editor';
+  }
+
+  function closeEditor() {
+    focusAfter.current = editor?.creating ? 'new' : editor?.note.id ?? 'list';
+    setEditor(null);
+    setError(null);
+    if (!notes.length && !removed) setOpen(false);
+  }
+
+  function commit(next: SourceComment[]) {
+    if (busy || !ready()) return false;
+    const problem = actions.save(next);
+    setError(problem);
+    return !problem;
+  }
+
+  function submit() {
+    if (!editor || !draft || !current(draft) || busy) return;
+    const result = validateReviewCommentBody(draft.body);
+    if (!result.ok) {
+      setError(result.message);
+      return;
+    }
+    const saved = { ...draft, body: result.body };
+    if (!commit(editor.creating ? [...notes, saved] : notes.map((note) => note.id === saved.id ? saved : note))) return;
+    setEditor(null);
+    setRemoved(null);
+    focusAfter.current = saved.id;
+  }
+
+  function remove(note: SourceComment, index: number) {
+    if (!commit(notes.filter((item) => item.id !== note.id))) return;
+    setRemoved({ note, index });
+    focusAfter.current = 'undo';
+  }
+
+  function undo() {
+    if (!removed) return;
+    const restored = [...notes];
+    // Restore the original fingerprint even if the file changed since deletion.
+    restored.splice(removed.index, 0, removed.note);
+    if (!commit(restored)) return;
+    focusAfter.current = removed.note.id;
+    setRemoved(null);
+  }
+
+  function attach(note: SourceComment) {
+    if (busy || !ready()) return;
+    const quote = sourceCommentQuote(note, fingerprint, file, lines);
+    if (typeof quote === 'string') setError(quote);
+    else {
+      setError(null);
+      onAdd(quote);
+    }
+  }
+
+  return (
+    <div className="source-comments" ref={controls} data-source-ready={!busy}>
+      {!editor && (
+        <button className="button button-quiet" type="button" data-source-focus="new"
+          disabled={busy || !range}
+          title={range ? 'Comment on ' + sourceLineLabel(range).toLowerCase() : 'Select source lines to comment'}
+          onClick={() => {
+            if (range && fingerprint) edit({ id: sourceCommentId(), body: '', ...range, fingerprint }, true);
+          }}>
+          <MessageSquarePlus size={14} aria-hidden /> Comment
+        </button>
+      )}
+      {!editor && (notes.length > 0 || removed) && (
+        <button className="button button-quiet" type="button" data-source-focus="list"
+          aria-expanded={open} aria-controls={open ? sectionId : undefined}
+          onClick={() => setOpen((value) => !value)}>
+          Comments ({notes.length})
+        </button>
+      )}
+      {open && (
+        <section className="source-comment-panel" id={sectionId} aria-label="File comments" data-editing={editing}>
+          <div className="source-comment-heading">
+            <span>{actions.draft ? 'Draft comments stay in this window until the chat starts.' :
+              'Saved locally for this chat. Only comments you attach are included in a prompt.'}</span>
+            {!!fingerprint && fingerprint.startsWith('live-') && (
+              <span>Reattach comments after reopening this file.</span>
+            )}
+          </div>
+          {editor && draft ? (
+            <div data-source-editor>
+              <label className="source-comment-label" htmlFor={sectionId + '-input'}>
+                {editor.creating ? 'Comment on ' : 'Edit comment on '}{sourceLineLabel(draft).toLowerCase()}
+              </label>
+              <textarea className="source-comment-input" id={sectionId + '-input'} data-source-focus="editor"
+                rows={3} value={draft.body} aria-invalid={over} aria-describedby={sectionId + '-hint'}
+                onChange={(event) => {
+                  setEditor({ ...editor, note: { ...draft, body: event.currentTarget.value } });
+                  setError(null);
+                }}
+                onKeyDown={(event) => {
+                  if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing ||
+                      event.keyCode === 229 || suspended) return;
+                  event.preventDefault();
+                  event.stopPropagation();
+                  if (!event.repeat) submit();
+                }} />
+              {outdated && !busy && (
+                <div role="status">File changed. Select the current lines to reattach this comment.</div>
+              )}
+              <div className="source-comment-controls">
+                <span className={over ? 'source-comment-error' : 'muted'} id={sectionId + '-hint'}>
+                  {count.toLocaleString()} / {MAX_REVIEW_COMMENT_BODY.toLocaleString()} · Shift+Enter for a new line
+                </span>
+                {range && (outdated || range.first !== draft.first || range.last !== draft.last) && (
+                  <button className="button button-quiet" type="button" disabled={busy} onClick={() => {
+                    if (fingerprint && ready()) edit({ ...draft, ...range, fingerprint }, editor.creating);
+                  }}>Use {sourceLineLabel(range).toLowerCase()}</button>
+                )}
+                <button className="button button-quiet" type="button" data-source-cancel onClick={closeEditor}>Cancel</button>
+                <button className="button button-primary" type="button" disabled={busy || outdated || over || !count}
+                  onClick={submit}>Save comment</button>
+              </div>
+            </div>
+          ) : (
+            <>
+              {removed && (
+                <div className="source-comment-controls">
+                  <span role="status">Comment deleted.</span>
+                  <button className="button button-quiet" data-source-focus="undo" type="button"
+                    disabled={busy} onClick={undo}><Undo2 size={14} aria-hidden /> Undo delete</button>
+                </div>
+              )}
+              {notes.map((note, index) => {
+                const attached = current(note);
+                const label = sourceLineLabel(note);
+                return (
+                  <article className="source-comment" key={note.id} data-source-current={attached}>
+                    <div className="source-comment-controls">
+                      <button className="source-comment-location" type="button" disabled={busy || !attached}
+                        title="Show these lines" onClick={() => {
+                          if (ready()) onLocate(note, true);
+                        }}>{label}</button>
+                      <button className="button button-quiet" type="button" data-source-focus={note.id}
+                        disabled={busy} onClick={() => edit(note)}>Edit</button>
+                      <button className="button button-quiet" type="button" disabled={busy}
+                        onClick={() => remove(note, index)}>Delete</button>
+                      <button className="button button-quiet" type="button" disabled={busy || !attached}
+                        onClick={() => attach(note)}>Add to chat</button>
+                    </div>
+                    {!attached && !busy && <span>File changed. Edit to reattach this comment.</span>}
+                    <p>{note.body}</p>
+                  </article>
+                );
+              })}
+            </>
+          )}
+          {error && <div role="alert" className="source-comment-error">{error}</div>}
+        </section>
+      )}
+    </div>
+  );
+}

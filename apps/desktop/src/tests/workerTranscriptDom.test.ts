@@ -8,6 +8,7 @@ import { draftStorageKey, saveDrafts } from '../lib/drafts';
 import { loadAccessModes, saveAccessModes } from '../lib/accessMode';
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
 import { FILE_TABS_KEY } from '../lib/fileTabs';
+import { loadSourceComments, saveSourceComments, SOURCE_COMMENTS_KEY } from '../lib/sourceComments';
 import { model } from './fixtures';
 import { enqueuePrompt, loadQueueStore, MAX_QUEUE_ITEMS, queueForSession, saveQueueStore } from '../lib/followups';
 
@@ -1069,11 +1070,15 @@ describe('Selecting source in the active chat', () => {
 
 describe('Session file tabs', () => {
   const originalScroll = Element.prototype.scrollIntoView;
+  const observeFingerprints = () => vi.spyOn(crypto.subtle, 'digest');
+  let fingerprints: ReturnType<typeof observeFingerprints>;
   beforeEach(() => {
+    fingerprints = observeFingerprints();
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     Element.prototype.scrollIntoView = vi.fn();
   });
   afterEach(() => {
+    fingerprints.mockRestore();
     vi.useRealTimers();
     Element.prototype.scrollIntoView = originalScroll;
   });
@@ -1085,8 +1090,8 @@ describe('Session file tabs', () => {
   });
   const read = vi.fn();
   let indexPath = '';
-  async function mountReader(asWorker = false) {
-    await mount(false, false, asWorker ? undefined : 'build');
+  async function mountReader(asWorker = false, draft = false) {
+    await mount(false, false, asWorker ? undefined : 'build', draft);
     read.mockReset();
     const host = bridge.invoke.getMockImplementation()!;
     bridge.invoke.mockImplementation((command, options) => {
@@ -1132,6 +1137,197 @@ describe('Session file tabs', () => {
     await click('.quick-open-row[data-path="' + path + '"]');
     expect(bridge.invoke).toHaveBeenCalledWith('read_workspace_file', { path });
   }
+
+  const notes = () => Array.from(container.querySelectorAll<HTMLElement>('.source-comment'));
+  const commentEditor = () => container.querySelector<HTMLTextAreaElement>('.source-comment-input');
+  const commentAction = async (label: string, scope: ParentNode = container) => {
+    const button = Array.from(scope.querySelectorAll('button')).find((item) => item.textContent?.trim() === label)!;
+    expect(button, label).toBeTruthy();
+    expect(button.disabled, label).toBe(false);
+    await act(async () => button.click());
+  };
+  async function commentsReady() {
+    // Await the real digests. Animation frames can be paused by the fake clock.
+    await act(async () => { await Promise.all(fingerprints.mock.results.map((result) => result.value)); });
+    expect(container.querySelector('[data-source-ready=true]')).not.toBeNull();
+  }
+  async function writeComment(body: string) {
+    const field = commentEditor()!;
+    expect(field).toBe(document.activeElement);
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, body);
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  }
+  async function comment(body: string, first = 2, last = first) {
+    await commentsReady();
+    await click('[aria-label="Select line ' + first + '"]');
+    if (last !== first) {
+      await act(async () => {
+        container.querySelector('[aria-label="Select line ' + last + '"]')!.dispatchEvent(
+          new MouseEvent('click', { bubbles: true, shiftKey: true }));
+      });
+    }
+    await commentAction('Comment');
+    await writeComment(body);
+    await key('Enter', { ctrlKey: false }, commentEditor()!);
+    expect(commentEditor()).toBeNull();
+  }
+
+  it('keeps multiple line and range comments local and attaches only the chosen one on explicit send', async () => {
+    const path = 'src/a.ts';
+    await mountReader();
+    await open(path);
+    await comment('First note', 1);
+    await comment('Range <script>reference</script>', 3, 2);
+    expect(notes()).toHaveLength(2);
+    expect(container.querySelector('.source-comment script')).toBeNull();
+    expect(loadSourceComments().map(({ first, last }) => [first, last])).toEqual([[1, 1], [2, 3]]);
+    expect(localStorage.getItem(SOURCE_COMMENTS_KEY)).not.toContain('private text');
+    expect(container.querySelectorAll('[data-source-comments]')).toHaveLength(2);
+    await commentAction('Edit', notes()[1]);
+    await writeComment('What changed?');
+    await commentAction('Save comment');
+    await commentAction('Lines 2–3', notes()[1]);
+    expect(document.activeElement?.getAttribute('aria-label')).toBe('Select line 2');
+    expect(container.querySelectorAll('.file-viewer-line[data-selected]')).toHaveLength(2);
+    expect(container.querySelector('.composer-quote')).toBeNull();
+    expectNoSubmissions();
+    await commentAction('Add to chat', notes()[1]);
+    expect(container.querySelector('.file-viewer-layer')).toBeNull();
+    expect(container.querySelector('.composer-quote')?.textContent).toContain('File comment · src/a.ts:2-3');
+    expect(container.querySelector('.composer-quote')?.textContent).not.toContain('First note');
+    expect(document.activeElement).toBe(container.querySelector('.composer-input'));
+    expectNoSubmissions();
+    const host = bridge.invoke.getMockImplementation()!;
+    bridge.invoke.mockImplementation(async (name, args) => name === 'send_prompt' ? { session_id: owner.id } : host(name, args));
+    await typeDraft('Explain');
+    await enterDraft();
+    expect(bridge.invoke.mock.calls.filter(([name]) => name === 'send_prompt')).toEqual([['send_prompt', {
+      prompt: 'Quoted context:\n> [File comment · src/a.ts:2-3] private text\n> last\n> Comment: What changed?\n\nExplain',
+    }]]);
+    expect(container.querySelector('.composer-quote')).toBeNull();
+    expect(loadSourceComments().map(({ body }) => body)).toEqual(['First note', 'What changed?']);
+  });
+
+  it('keeps the old anchor through delete and undo across refresh, then permits explicit reattachment', async () => {
+    await mountReader();
+    const path = 'src/a.ts';
+    await open(path);
+    await comment('Review this');
+    const [before] = loadSourceComments();
+    await commentAction('Delete', notes()[0]);
+    expect(loadSourceComments()).toEqual([]);
+    read.mockResolvedValueOnce(text(path, 'first\nchanged text\nlast'));
+    await click('[data-refresh-file]');
+    await commentsReady();
+    await commentAction('Undo delete');
+    expect(loadSourceComments()).toEqual([before]);
+    expect(notes()[0].textContent).toContain('File changed');
+    expect(notes()[0].querySelector('button')?.disabled).toBe(true);
+    expect(container.querySelector('[data-source-comments]')).toBeNull();
+    expect(container.querySelector('.file-viewer-line[data-selected]')).toBeNull();
+    await commentAction('Edit', notes()[0]);
+    const save = () => container.querySelector<HTMLButtonElement>('[data-source-editor] .button-primary')!;
+    expect(save().disabled).toBe(true);
+    await click('[aria-label="Select line 3"]');
+    expect(save().disabled).toBe(true);
+    await commentAction('Use line 3');
+    await commentAction('Save comment');
+    const [after] = loadSourceComments();
+    expect(after).toMatchObject({ first: 3, last: 3, body: before.body, id: before.id });
+    expect(after.fingerprint).not.toBe(before.fingerprint);
+    await commentAction('Add to chat', notes()[0]);
+    expect(container.querySelector('.composer-quote')?.textContent).toContain('src/a.ts:3');
+    expect(container.querySelector('.composer-quote')?.textContent).not.toContain('changed text');
+    expectNoSubmissions();
+  });
+
+  it('preserves an edit during refresh and handles IME, selection shortcuts and Escape inside the viewer', async () => {
+    await mountReader();
+    const path = 'src/a.ts';
+    await open(path);
+    await comment('Original');
+    await commentAction('Edit', notes()[0]);
+    await writeComment('Unsent edit');
+    const field = commentEditor()!;
+    for (const init of [{ isComposing: true }, { shiftKey: true }, { repeat: true }]) {
+      await key('Enter', { ctrlKey: false, ...init }, field);
+      expect(commentEditor()).toBe(field);
+    }
+    await key('L', { code: 'KeyL', shiftKey: true }, field);
+    expect(container.querySelector('.composer-quote')).toBeNull();
+    read.mockResolvedValueOnce(text(path, 'new text'));
+    await click('[data-refresh-file]');
+    await commentsReady();
+    expect(field.value).toBe('Unsent edit');
+    expect(container.textContent).toContain('Select the current lines');
+    await key('Escape', { ctrlKey: false }, field);
+    expect(commentEditor()).toBeNull();
+    expect(active()).not.toBeNull();
+    expect(loadSourceComments()[0].body).toBe('Original');
+    await esc();
+    expect(active()).toBeNull();
+    expectNoSubmissions();
+  });
+
+  it('restores only this chat and exact workspace on reload and discards stale undo controls after file changes', async () => {
+    const path = 'src/a.ts';
+    await mountReader();
+    await open(path);
+    await comment('Keep this');
+    const [first] = loadSourceComments();
+    await act(async () => root.render(null));
+    expect(saveSourceComments([first, { ...first, id: '9'.repeat(32), workspace: '/other/demo', body: 'Other project' },
+      { ...first, id: '8'.repeat(32), session: worker.id, body: 'Other chat' }])).toBe(true);
+    // Remount without seeding the pending queue a second time.
+    await act(async () => root.render(createElement(App)));
+    await open(path);
+    await commentsReady();
+    await commentAction('Comments (1)');
+    expect(notes()).toHaveLength(1);
+    expect(notes()[0].textContent).toContain('Keep this');
+    expect(container.textContent).not.toContain('Other project');
+    expect(container.textContent).not.toContain('Other chat');
+    await commentAction('Delete', notes()[0]);
+    const old = container.querySelector<HTMLElement>('[data-source-focus="undo"]')!;
+    await open('src/another.ts');
+    expect(old.isConnected).toBe(false);
+    await act(async () => old.click());
+    expect(loadSourceComments().map((note) => note.body)).toEqual(['Other project', 'Other chat']);
+    expectNoSubmissions();
+  });
+
+  it.each(['verified', 'other-workspace', 'existing'])('adopts in-memory draft comments only for the verified first send (%s)', async (kind) => {
+    await mountReader(false, true);
+    await open('src/a.ts');
+    await comment('Draft note');
+    expect(localStorage.getItem(SOURCE_COMMENTS_KEY)).toBeNull();
+    await esc();
+    expectNoSubmissions();
+    const fresh = '10000000-1000-4000-8000-100000000003';
+    let finish!: (value: { session_id: string; created_workspace: string }) => void;
+    const pending = new Promise((resolve) => { finish = resolve; });
+    const host = bridge.invoke.getMockImplementation()!;
+    bridge.invoke.mockImplementation(async (name, args) => name === 'send_prompt' ? pending : host(name, args));
+    await typeDraft('Start');
+    await enterDraft();
+    await act(async () => bridge.agentEvent?.({ payload: {
+      type: 'session_created', session_id: fresh, parent_id: null, title: 'New', mode: 'build',
+      model_id: 'test', workspace_path: '/work/demo', created_at: 10,
+    } }));
+    expect(localStorage.getItem(SOURCE_COMMENTS_KEY)).toBeNull();
+    await act(async () => finish({
+      session_id: kind === 'existing' ? owner.id : fresh,
+      created_workspace: kind === 'other-workspace' ? '/other/demo' : '/work/demo',
+    }));
+    if (kind === 'verified') {
+      expect(loadSourceComments()).toMatchObject([{ session: fresh, workspace: '/work/demo', body: 'Draft note' }]);
+    } else {
+      expect(localStorage.getItem(SOURCE_COMMENTS_KEY)).toBeNull();
+    }
+    expect(bridge.invoke.mock.calls.filter(([name]) => name === 'send_prompt')).toEqual([['send_prompt', { prompt: 'Start' }]]);
+  });
 
   async function openMarkdown(asWorker = false) {
     const path = 'src/readme.md';
