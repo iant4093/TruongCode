@@ -3691,6 +3691,70 @@ async fn run_session_cannot_promote_a_worker_to_an_unrestricted_primary() {
 }
 
 #[tokio::test]
+async fn trusted_depth_still_resumes_only_the_primary_chat_and_refuses_nested_forks() {
+    let env = TestEnv::new();
+    env.write_project_config("allow");
+    std::fs::write(
+        env.config_home.join("opencode-rs/config.toml"),
+        "[experimental]\nsubagent_depth = 2\n",
+    )
+    .unwrap();
+    let server = MockCassetteServer::start(one_text_cassette(&env, "nested", "root reply")).await;
+    env.write_models(server.base_url());
+    let db = env.repository();
+    let key = normalize_path(&env.workspace);
+    let root = db
+        .create_session(&NewSession::new(&key, TEST_MODEL).with_title("primary"))
+        .unwrap();
+    let general = db
+        .create_session(&NewSession::new(&key, TEST_MODEL).with_parent_id(root.id))
+        .unwrap();
+    let explore = db
+        .create_session(
+            &NewSession::new(&key, CHEAP_MODEL)
+                .with_parent_id(general.id)
+                .with_mode(AgentMode::Explore),
+        )
+        .unwrap();
+    let request = Message::text(explore.id, Role::User, "private nested task", 1);
+    db.append_message(&request).unwrap();
+    let before = db.list_sessions().unwrap();
+    let id = explore.id.to_string();
+    for fork in [false, true] {
+        let mut args = vec!["run", "resume", "--session", &id, "--json"];
+        if fork {
+            args.push("--fork");
+        }
+        let output = env.run_cli(&args, Some(TEST_API_KEY), None).await;
+        assert_exit(&output, 1, "nested worker");
+        assert!(stderr_of(&output).contains("requires a top-level session"));
+        assert!(!stderr_of(&output).contains("private"));
+        assert!(stdout_of(&output).is_empty());
+    }
+    assert_eq!(db.list_sessions().unwrap(), before);
+    assert_eq!(server.request_count(), 0);
+
+    let output = env
+        .run_cli(
+            &["run", "resume", "--continue", "--json"],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&output, 0, "continue parent");
+    assert_eq!(
+        first_session_id(&parse_events(&stdout_of(&output))),
+        root.id
+    );
+    assert_eq!(server.request_count(), 1);
+    assert!(!server.recorded_requests()[0]
+        .body
+        .contains("private nested task"));
+    assert_eq!(db.load_messages(explore.id).unwrap(), [request]);
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn run_fork_requires_a_validated_workspace_parent_before_creating_a_copy() {
     let env = TestEnv::new();
     env.write_project_config("allow");

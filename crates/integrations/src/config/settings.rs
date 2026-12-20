@@ -11,6 +11,8 @@
 //! * `auto_compaction = false` in either layer disables automatic summaries.
 //!   A project cannot opt back in after a global veto. Explicit thresholds
 //!   use the full model window, including an explicit value of `0.80`.
+//! * Only a global `[experimental] subagent_depth = 2` allows a built-in
+//!   General worker to delegate to Explore. Projects can reduce this to 1.
 //! * `[agents.*]` merge per field, so a project `[agents.build] model` keeps a
 //!   global `[agents.explore] model` (and a project agent without `model` keeps
 //!   the global one). `[agents.explore] model` is the Explore subagent /
@@ -184,6 +186,9 @@ pub struct Config {
     /// Explicit opt-in to separately billed classifications on the native
     /// OpenAI route. A workspace can veto but cannot turn this on.
     pub openai_decisions: bool,
+    /// Maximum delegation depth for built-in Build. Defaults to one worker
+    /// generation. A global opt-in allows General to request Explore.
+    pub subagent_depth: u8,
     /// Allow individually reviewed handoffs between local desktop sessions.
     pub session_control: bool,
     /// T48: project-level worktree preferences. Only the project
@@ -215,6 +220,7 @@ impl Default for Config {
             formatters: Vec::new(),
             local_artifacts: false,
             openai_decisions: false,
+            subagent_depth: 1,
             session_control: false,
             worktree: WorktreeConfig::default(),
             websearch_provider: WebsearchProviderSetting::Auto,
@@ -365,6 +371,7 @@ struct RawConfig {
     format_on_edit: Option<toml::Value>,
     local_artifacts: Option<toml::Value>,
     openai_decisions: Option<toml::Value>,
+    experimental: Option<toml::Value>,
     session_control: Option<toml::Value>,
     /// Raw value so a non-table `worktree` or non-string `startup` is ignored
     /// tolerantly instead of failing the whole config load.
@@ -416,6 +423,7 @@ struct ConfigLayer {
     mcp_servers: BTreeMap<String, RawMcpServer>,
     local_artifacts: bool,
     openai_decisions: Option<bool>,
+    subagent_depth: Option<u8>,
     session_control: Option<bool>,
     formatter: Option<toml::Value>,
     worktree: WorktreeConfig,
@@ -441,6 +449,7 @@ fn load_layer(
             formatter: None,
             local_artifacts: false,
             openai_decisions: None,
+            subagent_depth: None,
             session_control: None,
             worktree: WorktreeConfig::default(),
             websearch_provider: WebsearchProviderSetting::Auto,
@@ -584,6 +593,10 @@ fn parse_layer(
             .openai_decisions
             .as_ref()
             .map(|value| value.as_bool() == Some(true)),
+        subagent_depth: raw
+            .experimental
+            .as_ref()
+            .and_then(subagent_depth_from_value),
         session_control: raw
             .session_control
             .as_ref()
@@ -801,11 +814,26 @@ fn merge_layers(
         local_artifacts: global.local_artifacts,
         openai_decisions: global.openai_decisions == Some(true)
             && project.openai_decisions != Some(false),
+        subagent_depth: global
+            .subagent_depth
+            .unwrap_or(1)
+            .min(project.subagent_depth.unwrap_or(2)),
         session_control: global.session_control == Some(true)
             && project.session_control != Some(false),
         worktree,
         websearch_provider,
     })
+}
+
+// Unrelated experimental keys inherit the global limit. Malformed tables
+// and invalid values narrow to one, including project overrides.
+fn subagent_depth_from_value(experimental: &toml::Value) -> Option<u8> {
+    let Some(settings) = experimental.as_table() else {
+        return Some(1);
+    };
+    settings
+        .get("subagent_depth")
+        .map(|value| if value.as_integer() == Some(2) { 2 } else { 1 })
 }
 
 /// T116: tolerant reader for one raw `[websearch]` value. Only a table with a

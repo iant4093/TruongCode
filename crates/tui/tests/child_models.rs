@@ -625,3 +625,226 @@ async fn named_worker_keeps_launch_directory_after_parent_resets_and_runner_reop
     child.shutdown().await;
     parent.shutdown().await;
 }
+
+fn configure_depth(root: &Path, global: &str, project: &str) {
+    let paths = ConfigPaths::from_roots(root.join("cfg"), root.join("data"), root.join("project"));
+    std::fs::create_dir_all(&paths.global_agents_dir).unwrap();
+    std::fs::create_dir_all(&paths.workspace_root).unwrap();
+    std::fs::write(
+        paths.global_agents_dir.join("coach.md"),
+        "---\ndescription: Coach\nmode: primary\n---\nCOACH INSTRUCTIONS\n",
+    )
+    .unwrap();
+    for (path, depth) in [
+        (paths.global_config, global),
+        (paths.project_config, project),
+    ] {
+        if !depth.is_empty() {
+            std::fs::write(path, format!("[experimental]\nsubagent_depth = {depth}\n")).unwrap();
+        }
+    }
+}
+
+fn wire_tool<'a>(body: &'a Value, name: &str) -> Option<&'a Value> {
+    body["tools"]
+        .as_array()?
+        .iter()
+        .map(|t| &t["function"])
+        .find(|t| t["name"] == name)
+}
+
+// Simulate host-supplied tools. Even read-only implementations of these
+// names must never leak into a worker's advertised capabilities.
+struct Reserved(&'static str);
+
+#[async_trait::async_trait]
+impl opencode_core::Tool for Reserved {
+    fn name(&self) -> &str {
+        self.0
+    }
+
+    fn definition(&self) -> opencode_core::ToolDefinition {
+        opencode_core::ToolDefinition::new(
+            self.name(),
+            "reserved",
+            json!({"type":"object","properties":{}}),
+        )
+    }
+
+    fn permission_action(&self) -> Option<opencode_core::PermissionAction> {
+        (self.name() == "alias").then_some(opencode_core::PermissionAction::Subagent)
+    }
+
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    async fn execute(
+        &self,
+        _: Value,
+        _: &opencode_core::ToolContext,
+    ) -> Result<opencode_core::ToolOutput, opencode_core::ToolError> {
+        panic!("reserved tool {} executed in a worker", self.name())
+    }
+}
+
+#[tokio::test]
+async fn trusted_depth_exposes_only_explore_to_general_and_preserves_the_session_tree() {
+    let temp = TempDir::new().unwrap();
+    configure_depth(temp.path(), "2", "");
+    let mock = server(
+        temp.path(),
+        "nested",
+        &[
+            delegate("worker", json!({"agent":"general","prompt":"review"})),
+            delegate("research", json!({"agent":"explore","prompt":"inspect"})),
+            answer("research done"),
+            answer("worker done"),
+            answer("parent done"),
+        ],
+    )
+    .await;
+    let mut runtime = runtime(temp.path(), mock.base_url(), mock.base_url()).await;
+    for name in ["session_control", "classify"] {
+        runtime.tools.push(std::sync::Arc::new(Reserved(name)));
+    }
+    run(&runtime).await;
+    let requests: Vec<_> = mock.recorded_requests().iter().map(|r| r.json()).collect();
+    assert_eq!(requests.len(), 5);
+    for name in ["session_control", "classify"] {
+        assert!(wire_tool(&requests[0], name).is_some());
+        for body in &requests[1..4] {
+            assert!(wire_tool(body, name).is_none());
+        }
+    }
+    let nested = &wire_tool(&requests[1], "subagent").unwrap()["parameters"];
+    assert_eq!(nested["properties"]["agent"]["enum"], json!(["explore"]));
+    assert_eq!(nested["properties"].as_object().unwrap().len(), 2);
+    assert!(nested["properties"]["prompt"].is_object());
+    assert!(wire_tool(&requests[2], "read").is_some());
+    for name in ["write", "edit", "bash", "subagent"] {
+        assert!(wire_tool(&requests[2], name).is_none(), "{name}");
+    }
+    let rows = runtime.repository.list_sessions().unwrap();
+    assert_eq!(rows.len(), 3);
+    let parent = rows.iter().find(|row| row.parent_id.is_none()).unwrap();
+    let general = rows
+        .iter()
+        .find(|row| row.parent_id == Some(parent.id))
+        .unwrap();
+    let explore = rows
+        .iter()
+        .find(|row| row.parent_id == Some(general.id))
+        .unwrap();
+    assert_eq!(general.mode, opencode_core::AgentMode::Build);
+    assert_eq!(explore.mode, opencode_core::AgentMode::Explore);
+    assert!(rows
+        .iter()
+        .all(|row| row.workspace_path == runtime.workspace_key));
+    runtime.shutdown().await;
+    mock.shutdown().await;
+}
+
+#[tokio::test]
+async fn no_nested_tools_by_default_from_projects_or_through_a_custom_primary() {
+    for (global, project, agent) in [
+        ("", "", None),
+        ("", "2", None),
+        ("2", "1", None),
+        ("2", "3", None),
+        ("'2'", "2", None),
+        ("2", "", Some("coach")),
+        ("2", "", Some("unresolved")),
+    ] {
+        let temp = TempDir::new().unwrap();
+        configure_depth(temp.path(), global, project);
+        let mock = server(
+            temp.path(),
+            "single",
+            &[
+                delegate("worker", json!({"agent":"general","prompt":"review"})),
+                answer("worker done"),
+                answer("parent done"),
+            ],
+        )
+        .await;
+        let runtime = runtime(temp.path(), mock.base_url(), mock.base_url()).await;
+        let session = runtime
+            .repository
+            .create_session(&NewSession::new(&runtime.workspace_key, "base").with_title("existing"))
+            .unwrap();
+        runtime
+            .runner_for_agent(&session, agent)
+            .run_turn("delegate")
+            .await
+            .unwrap();
+        let requests = mock.recorded_requests();
+        assert_eq!(requests.len(), 3);
+        if agent == Some("coach") {
+            assert!(requests[0].body.contains("COACH INSTRUCTIONS"));
+        }
+        assert!(wire_tool(&requests[0].json(), "subagent").is_some());
+        assert!(
+            wire_tool(&requests[1].json(), "subagent").is_none(),
+            "global {global:?}, project {project:?}, primary {agent:?}"
+        );
+        runtime.shutdown().await;
+        mock.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn command_workers_and_reopened_children_cannot_become_new_delegation_roots() {
+    let temp = TempDir::new().unwrap();
+    configure_depth(temp.path(), "2", "2");
+    let mock = server(temp.path(), "worker", &vec![answer("done"); 6]).await;
+    let mut runtime = runtime(temp.path(), mock.base_url(), mock.base_url()).await;
+    let reserved = [
+        "session_control",
+        "classify",
+        "subagent",
+        "Classify",
+        "SESSION_CONTROL",
+        "alias",
+    ];
+    for name in reserved {
+        runtime.tools.push(std::sync::Arc::new(Reserved(name)));
+    }
+    let parent = runtime
+        .repository
+        .create_session(&NewSession::new(&runtime.workspace_key, "base").with_title("existing"))
+        .unwrap();
+    let mut worker = runtime
+        .repository
+        .create_session(
+            &NewSession::new(&runtime.workspace_key, "base")
+                .with_title("worker")
+                .with_parent_id(parent.id),
+        )
+        .unwrap();
+    for agent in ["general", "explore", "build", "coach"] {
+        let runner = runtime
+            .command_subtask_runner(&worker, agent, false)
+            .unwrap();
+        assert!(!runner.config().subagent_tool_enabled);
+        runner.run_turn("inspect").await.unwrap();
+    }
+    for stale in [false, true] {
+        if stale {
+            worker.parent_id = None;
+        }
+        let runner = runtime.runner_for(&worker);
+        assert!(!runner.config().subagent_tool_enabled);
+        runner.run_turn("reopened").await.unwrap();
+    }
+    assert_eq!(mock.request_count(), 6);
+    for request in mock.recorded_requests() {
+        assert!(wire_tool(&request.json(), "read").is_some());
+        for name in reserved {
+            assert!(wire_tool(&request.json(), name).is_none(), "{name}");
+        }
+    }
+    assert_eq!(runtime.repository.list_sessions().unwrap().len(), 2);
+    runtime.shutdown().await;
+    mock.shutdown().await;
+}

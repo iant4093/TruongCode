@@ -108,6 +108,9 @@ title_model = "private-title-model"
 max_steps_per_turn = 20
 auto_compaction = false
 reasoning_effort = "high"
+[experimental]
+subagent_depth = 2
+other = "private-experiment"
 [agents.explore]
 model = "private-agent-model"
 [permissions]
@@ -161,10 +164,15 @@ transport = "invalid"
     );
     assert_eq!(report["trust"]["mcp_servers"], "global_only");
     assert_eq!(report["trust"]["project_permissions"], "narrowing_only");
+    assert_eq!(
+        report["trust"]["subagent_depth"],
+        "global_opt_in_project_veto"
+    );
     let effective = &report["effective"];
     assert_eq!(effective["default_model_configured"], true);
     assert_eq!(effective["title_model_configured"], true);
     assert_eq!(effective["agent_model_overrides"]["explore"], true);
+    assert_eq!(effective["subagent_depth"], 2);
     assert_eq!(effective["max_steps_per_turn"], 7);
     assert_eq!(effective["auto_compaction"], false);
     assert_eq!(effective["compaction_policy"], "manual");

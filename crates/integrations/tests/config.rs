@@ -2523,6 +2523,59 @@ fn decisions_require_global_opt_in_and_allow_project_veto_only() {
 }
 
 #[test]
+fn subagent_depth_requires_a_global_integer_opt_in_and_projects_can_only_narrow() {
+    assert_eq!(Config::default().subagent_depth, 1);
+    let one = "[experimental]\nsubagent_depth = 1";
+    let two = "[experimental]\nsubagent_depth = 2";
+    for (global, project, expected) in [
+        ("", "", 1),
+        ("", two, 1),
+        (one, two, 1),
+        (two, "", 2),
+        (two, one, 1),
+        (two, two, 2),
+        (two, "[experimental]\nother = { option = true }", 2),
+        (two, "experimental = false", 1),
+        ("experimental = 2", two, 1),
+        ("subagent_depth = 2", two, 1),
+    ] {
+        let f = Fixture::new();
+        f.write_global(global);
+        f.write_project(project);
+        assert_eq!(
+            load_config(&f.paths).unwrap().subagent_depth,
+            expected,
+            "global {global:?} project {project:?}"
+        );
+    }
+}
+
+#[test]
+fn invalid_depth_is_local_to_the_setting_and_fails_closed_in_either_layer() {
+    for bad in ["0", "-1", "3", "258", "2.0", "true", "'2'", "[2]", "{}"] {
+        for invalid_in_project in [true, false] {
+            let f = Fixture::new();
+            let invalid =
+                format!("max_steps_per_turn = 17\n[experimental]\nsubagent_depth = {bad}");
+            let enabled = "[experimental]\nsubagent_depth = 2";
+            f.write_global(if invalid_in_project {
+                enabled
+            } else {
+                &invalid
+            });
+            f.write_project(if invalid_in_project {
+                &invalid
+            } else {
+                enabled
+            });
+            let config = load_config(&f.paths).unwrap();
+            assert_eq!(config.subagent_depth, 1, "invalid value {bad}");
+            assert_eq!(config.max_steps_per_turn, 17);
+        }
+    }
+}
+
+#[test]
 fn session_controls_require_global_opt_in_and_allow_project_veto_only() {
     for (global, project, enabled) in [
         ("", "", false),

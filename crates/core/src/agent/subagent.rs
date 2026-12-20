@@ -64,9 +64,9 @@
 //!
 //! Child events carry the child session id; the parent's `ToolCallStarted` /
 //! `ToolCallCompleted` events stay on the parent session. No JSON sidecar or
-//! network is involved. Children never receive the `subagent` tool and always
-//! run with `subagent: None` / `general_subagent: None` / no custom agents, so
-//! General, Explore and custom children can never recurse.
+//! network is involved. Children never inherit a delegation registry. With
+//! explicit host opt-in, General can request one further generation of
+//! read-only Explore work through a separate, restricted tool.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -93,6 +93,8 @@ use super::delegation::{Action, Delegation, State};
 use super::runner::{AgentRunner, AgentRunnerConfig};
 use super::store::{MessageStore, SessionSpec};
 use super::title::fallback_title;
+
+mod nested;
 
 /// Tool name of the built-in subagent tool.
 pub const SUBAGENT_TOOL_NAME: &str = "subagent";
@@ -429,6 +431,7 @@ pub(crate) struct SubagentTool {
     active_children: super::threads::ActiveChildren,
     threads: Arc<std::sync::Mutex<HashMap<String, ThreadSlot>>>,
     runtime: Arc<SubagentRuntime>,
+    leaf: Option<nested::Leaf>,
 }
 
 impl SubagentTool {
@@ -444,6 +447,7 @@ impl SubagentTool {
             runtime: Arc::new(runtime),
             delegation,
             threads: Arc::default(),
+            leaf: None,
         }
     }
 
@@ -580,6 +584,10 @@ impl SubagentTool {
                 .and_then(|custom| custom.permission_requester.clone()),
             AgentTarget::Explore | AgentTarget::General => None,
         };
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        let nested = nested::grant(self, task, ctx)?;
         let child_id = if let Some(id) = existing {
             if runtime
                 .store
@@ -661,8 +669,7 @@ impl SubagentTool {
             // The detached titler only runs for the top-level session; a child
             // never titles (and never inherits a title override).
             title_model: None,
-            // Never recursive: a child has no subagent configuration and no
-            // `subagent` tool in its registry.
+            // No child inherits this runner's automatic delegation wiring.
             subagent: None,
             general_subagent: None,
             custom_subagents: Vec::new(),
@@ -672,6 +679,23 @@ impl SubagentTool {
         let mut child = AgentRunner::new(child_config);
         child.locks = runtime.locks.clone();
         child.directory = runtime.directory.clone();
+        if let Some(leaf) = &self.leaf {
+            child.explore_budget = Some(leaf.budget.clone());
+            child.config.max_steps_per_turn = leaf.max_steps as usize;
+            child.config.tools.retain(|tool| {
+                tool.is_read_only()
+                    && !AgentRunner::reserved_worker_tool(tool.as_ref())
+                    && !crate::background_shells::policy_name_matches("bash", tool.name())
+                    && !matches!(
+                        tool.permission_action(),
+                        Some(PermissionAction::Edit | PermissionAction::Shell)
+                    )
+            });
+            // A short-lived helper must not incur hidden summarizer calls.
+            child.config.auto_compaction = super::AutoCompaction::Manual;
+        } else if let Some(budget) = &nested {
+            nested::install(self, &mut child, budget.clone());
+        }
 
         // Run the child in its own task so a parent tool-future drop still lets
         // the already-cancelled child finish its cancellation path cleanly.
@@ -679,7 +703,7 @@ impl SubagentTool {
         // Dropping a tool future detaches a JoinHandle. Cancel on drop,
         // and let the worker itself tear down shells in its own namespace.
         let cancel_on_drop = child_cancel.clone().drop_guard();
-        let join = tokio::spawn(async move {
+        let mut join = tokio::spawn(async move {
             let result = async {
                 let work = child.run_turn(&child_prompt);
                 tokio::pin!(work);
@@ -703,7 +727,22 @@ impl SubagentTool {
             }
             result
         });
-        let joined = join.await;
+        let joined = if let Some(budget) = nested {
+            // A mode change stops this worker and its descendants, but
+            // must not cancel the root turn now continuing in Plan.
+            tokio::select! {
+                biased;
+                _ = budget.cancel.cancelled() => {
+                    child_cancel.cancel();
+                    let _ = join.await;
+                    cancel_on_drop.disarm();
+                    return Err(nested::revoked(ctx));
+                }
+                result = &mut join => result,
+            }
+        } else {
+            join.await
+        };
         cancel_on_drop.disarm();
         let outcome = match joined {
             Ok(Ok(outcome)) => outcome,
@@ -758,6 +797,10 @@ impl SubagentTool {
                 ))
             }
             TurnStopReason::Cancelled => Err(ToolError::Cancelled),
+            TurnStopReason::MaxSteps if self.leaf.is_some() => Err(ToolError::Other(format!(
+                "Nested Explore reached the shared step limit after {} step(s).",
+                outcome.steps
+            ))),
             TurnStopReason::MaxSteps => Err(ToolError::Other(format!(
                 "{agent_name} subagent did not finish within {max_steps_per_turn} step(s)"
             ))),
@@ -824,7 +867,7 @@ impl Tool for SubagentTool {
              `explore` (default) is a fast read-only researcher: it can search, read and inspect the workspace \
              but cannot modify files, run shell commands or spawn further subagents. `general` is a write-capable \
              agent for delegated multi-step tasks: it has the full built-in toolset (including file edits and \
-             shell), works in the same workspace and cannot spawn further subagents. Use `explore` to investigate \
+             shell), works in the same workspace and may request read-only Explore help only if enabled. Use `explore` to investigate \
              without polluting the main context, and `general` to hand off implementation work.",
         );
         let agent_description = if self.runtime.custom.is_empty() {

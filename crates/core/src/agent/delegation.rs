@@ -41,7 +41,56 @@ pub(super) struct Job {
     pub(super) progress: watch::Receiver<State>,
 }
 
+/// One root turn owns the complete second-generation allowance. Holds no
+/// runner, tool or job handle, so a worker cannot keep its parent alive.
+pub(super) struct ExploreBudget {
+    pub(super) cancel: CancellationToken,
+    remaining: Mutex<Allowance>,
+}
+
+struct Allowance {
+    starts: u8,
+    steps: u32,
+}
+
+impl ExploreBudget {
+    fn new(steps: u32) -> Self {
+        Self {
+            cancel: CancellationToken::new(),
+            remaining: Mutex::new(Allowance { starts: 4, steps }),
+        }
+    }
+
+    /// Reserve a start and its first provider step together before creating
+    /// a session. Siblings race under this lock, never across an await.
+    pub(super) fn reserve(&self) -> Result<u32, ToolError> {
+        let mut left = self.remaining.lock().unwrap_or_else(|e| e.into_inner());
+        if self.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        if left.starts == 0 || left.steps == 0 {
+            return Err(ToolError::InvalidInput(
+                "The parent turn's nested Explore allowance is exhausted.".into(),
+            ));
+        }
+        let limit = left.steps;
+        left.starts -= 1;
+        left.steps -= 1;
+        Ok(limit)
+    }
+
+    pub(super) fn take_step(&self) -> bool {
+        let mut left = self.remaining.lock().unwrap_or_else(|e| e.into_inner());
+        if self.cancel.is_cancelled() || left.steps == 0 {
+            return false;
+        }
+        left.steps -= 1;
+        true
+    }
+}
+
 pub(super) struct Turn {
+    pub(super) nested: Option<Arc<ExploreBudget>>,
     pub(super) parent: Uuid,
     pub(super) workspace: PathBuf,
     pub(super) steer: Arc<SteerChannel>,
@@ -56,6 +105,9 @@ impl Drop for Guard {
     fn drop(&mut self) {
         let jobs = self.0.lock().take();
         if let Some(turn) = jobs {
+            if let Some(budget) = turn.nested {
+                budget.cancel.cancel();
+            }
             for job in turn.jobs.into_values() {
                 job.cancel.cancel();
             }
@@ -74,15 +126,27 @@ impl Delegation {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Called under AgentRunner's turn_lock. The guard drops before that
-    /// lock is released, including when the caller drops the turn future.
+    #[cfg(test)]
     pub(super) fn begin(
         &self,
         parent: Uuid,
         workspace: PathBuf,
         steer: Arc<SteerChannel>,
     ) -> Guard {
+        self.begin_with_depth(parent, workspace, steer, 0)
+    }
+
+    /// Called under AgentRunner's turn_lock. The guard drops before that
+    /// lock is released, including when the caller drops the turn future.
+    pub(super) fn begin_with_depth(
+        &self,
+        parent: Uuid,
+        workspace: PathBuf,
+        steer: Arc<SteerChannel>,
+        explore_steps: u32,
+    ) -> Guard {
         *self.lock() = Some(Turn {
+            nested: (explore_steps > 0).then(|| Arc::new(ExploreBudget::new(explore_steps))),
             parent,
             workspace,
             steer,
@@ -94,14 +158,18 @@ impl Delegation {
     /// Stop only write-capable workers on a transition to Plan/Explore.
     /// Keep the result slots available to the parent for collection.
     pub(super) fn stop_writers(&self) {
-        let tokens: Vec<_> = self
-            .lock()
-            .as_ref()
-            .into_iter()
-            .flat_map(|t| t.jobs.values())
-            .filter(|job| job.write_capable)
-            .map(|job| job.cancel.clone())
-            .collect();
+        let tokens: Vec<_> = {
+            let turn = self.lock();
+            let Some(turn) = turn.as_ref() else { return };
+            // A transition out of Build revokes every nested permit for
+            // this turn, including foreground calls awaiting permission.
+            turn.jobs
+                .values()
+                .filter(|job| job.write_capable)
+                .map(|job| job.cancel.clone())
+                .chain(turn.nested.iter().map(|budget| budget.cancel.clone()))
+                .collect()
+        };
         for token in tokens {
             token.cancel();
         }

@@ -1088,6 +1088,14 @@ impl Runtime {
         self.tool_inventory(None)
     }
 
+    // Reopened workers and command subtasks cannot become fresh delegation
+    // roots or gain access to paid classification and cross-chat handoffs.
+    fn worker_tools(&self) -> Vec<Arc<dyn Tool>> {
+        let mut tools = self.live_tools();
+        tools.retain(|tool| !AgentRunner::reserved_worker_tool(tool.as_ref()));
+        tools
+    }
+
     /// Handoff previews and forwarded prompts must be safe to display and
     /// persist verbatim. Fail closed when either secret store cannot be read.
     pub fn can_forward_verbatim(&self, text: &str) -> bool {
@@ -1463,7 +1471,25 @@ impl Runtime {
             .map(|(_, model)| model)
             .or_else(|| primary.map(|entry| &entry.model))
             .unwrap_or(&self.model);
-        let live_tools = self.tool_inventory(Some(active));
+        // A copied or stale SessionRecord must not promote a worker. Verify
+        // ownership against the local row before adding primary-only tools.
+        let root_mode = self
+            .repository
+            .get_session(session.id)
+            .ok()
+            .flatten()
+            .filter(|row| {
+                session.parent_id.is_none()
+                    && row.parent_id.is_none()
+                    && session.workspace_path == self.workspace_key
+                    && row.workspace_path == self.workspace_key
+            })
+            .map(|row| row.mode);
+        let live_tools = if root_mode.is_some() {
+            self.tool_inventory(Some(active))
+        } else {
+            self.worker_tools()
+        };
         let with_mcp = |prompt: String| -> String {
             match &mcp_section {
                 Some(section) => compose_system_prompt(&prompt, section),
@@ -1591,7 +1617,18 @@ impl Runtime {
         // T65: a custom primary whose `tools` policy excludes `subagent` must
         // not get the auto-registered tool, while Explore/General/custom child
         // wiring and compaction/titling stay exactly as wired above.
+        let subagent_tool_enabled = subagent_tool_enabled && root_mode.is_some();
         config = config.with_subagent_tool_enabled(subagent_tool_enabled);
+        let depth = if subagent_tool_enabled
+            && root_mode == Some(AgentMode::Build)
+            && session.mode == AgentMode::Build
+            && primary.is_none()
+            && matches!(agent, None | Some("build"))
+        {
+            self.loaded.config.subagent_depth
+        } else {
+            1
+        };
         // A dedicated title model overrides only the detached titler; the main
         // chat turn, compaction and Explore subagents keep their own wiring.
         if let Some((provider, model)) = &self.title_generation {
@@ -1605,6 +1642,7 @@ impl Runtime {
             Arc::new(models),
             || Arc::new(InMemoryFileTracker::new()),
         )
+        .with_subagent_depth(depth)
         .with_working_directory(Arc::new(move |id, root, launch| {
             cd::current(&cwd_repository, id, root, launch)
         }))
@@ -1824,7 +1862,7 @@ impl Runtime {
         agent: &str,
         runtime_override: Option<(Arc<dyn Provider>, ModelSpec)>,
     ) -> Result<AgentRunner, String> {
-        let live_tools = self.live_tools();
+        let live_tools = self.worker_tools();
         let mcp_section = self.mcp_instructions_section();
         let with_mcp = |prompt: String| -> String {
             match &mcp_section {
@@ -1857,7 +1895,7 @@ impl Runtime {
                 };
                 let tools: Vec<Arc<dyn Tool>> = live_tools
                     .iter()
-                    .filter(|tool| tool.is_read_only() && tool.name() != "subagent")
+                    .filter(|tool| tool.is_read_only())
                     .cloned()
                     .collect();
                 (
@@ -1882,11 +1920,6 @@ impl Runtime {
                         self.general_model.clone(),
                     ),
                 };
-                let tools: Vec<Arc<dyn Tool>> = live_tools
-                    .iter()
-                    .filter(|tool| tool.name() != "subagent")
-                    .cloned()
-                    .collect();
                 (
                     provider,
                     model.clone(),
@@ -1894,7 +1927,7 @@ impl Runtime {
                         DEFAULT_GENERAL_SYSTEM_PROMPT,
                         &model.id,
                     )),
-                    tools,
+                    live_tools,
                     AgentMode::Build,
                     self.loaded.config.max_steps_per_turn,
                     None,
@@ -1908,16 +1941,11 @@ impl Runtime {
                 let (provider, model) = runtime_model();
                 let system_prompt =
                     self.main_system_prompt_for_model(mcp_section.as_deref(), &model.id);
-                let tools: Vec<Arc<dyn Tool>> = live_tools
-                    .iter()
-                    .filter(|tool| tool.name() != "subagent")
-                    .cloned()
-                    .collect();
                 (
                     provider,
                     model,
                     system_prompt,
-                    tools,
+                    live_tools,
                     AgentMode::Build,
                     self.loaded.config.max_steps_per_turn,
                     None,
@@ -1938,8 +1966,7 @@ impl Runtime {
                     Some(override_wiring) => override_wiring,
                     None => (Arc::clone(&custom.provider), custom.model.clone()),
                 };
-                let mut tools = filter_primary_tools(&live_tools, &custom.definition.tools);
-                tools.retain(|tool| tool.name() != "subagent");
+                let tools = filter_primary_tools(&live_tools, &custom.definition.tools);
                 let read_only = tools.iter().all(|tool| tool.is_read_only());
                 // Same rule as `custom_subagent_configs`: append the MCP
                 // instructions section only when the policy leaves at
@@ -2004,6 +2031,7 @@ impl Runtime {
         };
         let config = AgentRunnerConfig::new(session.id, provider, model, system_prompt, store)
             .with_tools(tools)
+            .with_subagent_tool_enabled(false)
             .with_workspace(self.workspace_root.clone(), launch)
             .with_mode(mode)
             .with_temperature(temperature)
@@ -2087,8 +2115,7 @@ impl Runtime {
                     ));
                 };
                 let model = override_model.unwrap_or(&custom.model);
-                let mut tools = filter_primary_tools(&self.live_tools(), &custom.definition.tools);
-                tools.retain(|tool| tool.name() != "subagent");
+                let tools = filter_primary_tools(&self.worker_tools(), &custom.definition.tools);
                 let mode = if tools.iter().all(|tool| tool.is_read_only()) {
                     AgentMode::Explore
                 } else {

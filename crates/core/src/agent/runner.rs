@@ -164,7 +164,7 @@ use crate::message::{Message, MessagePart, Role, TokenUsage};
 use crate::mode::AgentMode;
 use crate::model::ModelSpec;
 use crate::now_millis;
-use crate::permission::PermissionRequester;
+use crate::permission::{PermissionAction, PermissionRequester};
 use crate::provider::{Provider, ReasoningEffort};
 use crate::snapshot::SnapshotManager;
 use crate::todo::TodoItem;
@@ -364,7 +364,8 @@ pub struct AgentRunnerConfig {
     /// child's final summary. A project `[agents.general] model` becomes this
     /// provider/model. `None` (and no general wiring) keeps `agent: "general"`
     /// a clean error while Explore is unchanged; General is refused from a
-    /// read-only Plan parent. General children never recurse.
+    /// read-only Plan parent. General receives no delegation tool by default.
+    /// See [`AgentRunner::with_subagent_depth`] for the read-only exception.
     pub general_subagent: Option<SubagentConfig>,
     /// Custom subagent definitions (T52), loaded from `.opencode/agents/*.md`
     /// (project) / `agents/*.md` (global) and wired by the TUI/desktop runtime.
@@ -587,8 +588,9 @@ impl AgentRunnerConfig {
     ///
     /// [`AgentRunner::new`] builds the tool from the **final** configuration
     /// (so every parent tool added with [`with_tools`](Self::with_tools) before
-    /// or after this call is visible to General children, except `subagent`
-    /// itself) and appends it to the registry unless a tool named `subagent` is
+    /// or after this call is visible to General children, except for tools
+    /// excluded by [`AgentRunner::reserved_worker_tool`]) and appends it to
+    /// the registry unless a tool named `subagent` is
     /// already present. When [`Self::subagent`] is not set, the Explore wiring
     /// falls back to this provider/model with
     /// [`DEFAULT_EXPLORE_SYSTEM_PROMPT`](super::DEFAULT_EXPLORE_SYSTEM_PROMPT);
@@ -793,6 +795,8 @@ pub struct AgentRunner {
     pub(crate) steer: Arc<SteerChannel>,
     active_children: super::threads::ActiveChildren,
     delegation: super::delegation::Delegation,
+    nested_explore_steps: u32,
+    pub(super) explore_budget: Option<Arc<super::delegation::ExploreBudget>>,
 }
 
 impl fmt::Debug for AgentRunner {
@@ -817,10 +821,9 @@ impl AgentRunner {
     /// [`AgentRunnerConfig::general_subagent`] is set and the registry does not
     /// already contain a tool named `subagent`, the built-in `subagent` tool is
     /// registered here from the final configuration: read-only parent tools
-    /// become available to Explore children; every parent tool except
-    /// `subagent` becomes available to General children (never `subagent`
-    /// itself, so children cannot recurse). Everything else in `config` is
-    /// retained as-is.
+    /// become available to Explore children. General inherits all eligible
+    /// parent tools. Both exclude [`Self::reserved_worker_tool`] capabilities.
+    /// Delegation is limited to one generation by default.
     pub fn new(config: AgentRunnerConfig) -> Self {
         Self::build(config, None, None, None)
     }
@@ -842,6 +845,44 @@ impl AgentRunner {
         new_tracker: fn() -> Arc<dyn FileTracker>,
     ) -> Self {
         Self::build(config, Some(resolver), Some(models), Some(new_tracker))
+    }
+
+    /// Return whether this foreground tool must be removed before preparing
+    /// a worker. Filtering by action as well as name closes delegation aliases.
+    /// The opt-in Explore helper is installed separately after this filter.
+    pub fn reserved_worker_tool(tool: &dyn Tool) -> bool {
+        tool.permission_action() == Some(PermissionAction::Subagent)
+            || [SUBAGENT_TOOL_NAME, "classify", "session_control"]
+                .iter()
+                .any(|name| tool.name().trim().eq_ignore_ascii_case(name))
+    }
+
+    /// Permit a built-in General worker to request a fresh, foreground,
+    /// read-only Explore session. The default is one generation. Only the
+    /// explicit value 2 on a Build runner with both roles configured opts in.
+    ///
+    /// Hosts must call this only for a top-level session and a trusted user
+    /// setting. An untrusted workspace may narrow that setting. A child never
+    /// inherits this builder option or a general delegation registry.
+    #[must_use]
+    pub fn with_subagent_depth(mut self, depth: u8) -> Self {
+        let config = &self.config;
+        self.nested_explore_steps = match (&config.general_subagent, &config.subagent) {
+            (Some(general), Some(explore))
+                if depth == 2
+                    && config.subagent_tool_enabled
+                    && self.mode() == AgentMode::Build =>
+            {
+                let max = config.max_steps_per_turn;
+                u32::try_from(
+                    max.min(general.max_steps_per_turn.unwrap_or(max))
+                        .min(explore.max_steps_per_turn.unwrap_or(max)),
+                )
+                .unwrap_or(u32::MAX)
+            }
+            _ => 0,
+        };
+        self
     }
 
     /// Finish titling before a one-shot host exits. Automatic titles use
@@ -896,12 +937,7 @@ impl AgentRunner {
                 let general_tools: Vec<Arc<dyn Tool>> = config
                     .tools
                     .iter()
-                    .filter(|tool| {
-                        !matches!(
-                            tool.name(),
-                            SUBAGENT_TOOL_NAME | "classify" | "session_control"
-                        )
-                    })
+                    .filter(|tool| !Self::reserved_worker_tool(tool.as_ref()))
                     .cloned()
                     .collect();
                 let read_only_tools: Vec<Arc<dyn Tool>> = general_tools
@@ -1058,6 +1094,8 @@ impl AgentRunner {
             steer: Arc::new(SteerChannel::new()),
             active_children,
             delegation,
+            nested_explore_steps: 0,
+            explore_budget: None,
         }
     }
 
@@ -1403,10 +1441,15 @@ impl AgentRunner {
         // MaxSteps, cancellation, provider/store failure or panic.
         let _steer_guard = SteerTurnGuard::begin(Arc::clone(&self.steer), max_steps);
 
-        let _children = self.delegation.begin(
+        let _children = self.delegation.begin_with_depth(
             session_id,
             config.workspace_root.clone(),
             self.steer.clone(),
+            if self.mode() == AgentMode::Build {
+                self.nested_explore_steps
+            } else {
+                0
+            },
         );
         let mut history = match config.store.load_messages(session_id) {
             Ok(messages) => messages,
@@ -1474,7 +1517,15 @@ impl AgentRunner {
                     last_assistant.as_ref(),
                 ));
             }
-            if steps >= max_steps {
+            // Nested Explore reserves step one before session creation.
+            // Every additional call draws from the same root-turn budget.
+            if steps >= max_steps
+                || (steps > 0
+                    && self
+                        .explore_budget
+                        .as_ref()
+                        .is_some_and(|budget| !budget.take_step()))
+            {
                 return Ok(self.finish_turn(
                     steps,
                     TurnStopReason::MaxSteps,

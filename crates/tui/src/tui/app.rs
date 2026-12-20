@@ -1051,6 +1051,18 @@ impl Host {
                 // `AgentRunner::set_mode` persists the mode through the SQLite
                 // message store (best-effort) and the next step sees it.
                 self.runner.set_mode(mode);
+                // A runner opened in Plan cannot opt in to nested work. Build
+                // a fresh primary on an idle, explicit transition to Build.
+                // Never replace an active runner or upgrade its permissions.
+                if mode == AgentMode::Build
+                    && self.runner.config().mode.is_read_only()
+                    && self.active_job.is_none()
+                    && self.state.worker_parent.is_none()
+                    && self.active_agent.is_none()
+                    && self.runtime.loaded.config.subagent_depth == 2
+                {
+                    self.rebuild_runner();
+                }
                 if let Some(runner) = self
                     .turn_runner
                     .as_ref()
@@ -4162,6 +4174,119 @@ mod tests {
             );
             assert_eq!(requests[2].contains("permission denied"), choice == 'n');
             assert!(!requests[3].contains("delegated-content-marker"));
+            provider.shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn nested_explore_requires_its_own_delegation_and_read_approvals() {
+        use opencode_core::{PermissionAction, PermissionRequest};
+
+        async fn next_request(host: &mut Host) -> PermissionRequest {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let event = host.events.recv().await.unwrap();
+                    let asked = matches!(event, AgentEvent::PermissionRequested { .. });
+                    host.handle_agent_event(event);
+                    if asked {
+                        return host
+                            .state
+                            .pending_permission
+                            .as_ref()
+                            .unwrap()
+                            .request
+                            .clone();
+                    }
+                }
+            })
+            .await
+            .expect("nested request reaches active prompt")
+        }
+
+        for (delegate, read) in [('n', None), ('y', Some('n')), ('y', Some('y'))] {
+            let mut script = vec![
+                tool_use_sse(
+                    "general",
+                    "subagent",
+                    &json!({"agent":"general","prompt":"review"}),
+                ),
+                tool_use_sse(
+                    "explore",
+                    "subagent",
+                    &json!({"agent":"explore","prompt":"research"}),
+                ),
+            ];
+            if read.is_some() {
+                script.push(tool_use_sse(
+                    "inspect",
+                    "read",
+                    &json!({"path":"notes.txt"}),
+                ));
+                script.push(text_sse("exploration complete"));
+            }
+            script.push(text_sse("worker done"));
+            script.push(text_sse("done"));
+            let provider = MockAnthropic::start_scripted(script).await;
+            let fixture = TuiFixture::new(&provider.base_url);
+            fixture.write_global_config(
+                "[experimental]\nsubagent_depth = 2\n[permissions]\nsubagent = \"ask\"\nread = \"ask\"\n",
+            );
+            fixture.write_workspace_file("notes.txt", "nested-read-marker");
+            let mut host = test_host(&fixture).await;
+            // Reopen in Plan, then explicitly resume Build on the same chat.
+            submit_draft(&mut host, "/plan").await;
+            host.rebuild_runner();
+            assert_eq!(host.runner.config().mode, AgentMode::Plan);
+            submit_draft(&mut host, "/build").await;
+            assert_eq!(host.runner.config().mode, AgentMode::Build);
+
+            submit_draft(&mut host, "delegate this").await;
+            let first = next_request(&mut host).await;
+            assert_eq!(first.session_id, host.session_id);
+            assert_eq!(first.action, PermissionAction::Subagent);
+            assert_eq!(first.target, "general: review");
+            host_key_plain(&mut host, KeyCode::Char('y')).await;
+
+            let second = next_request(&mut host).await;
+            assert_eq!(second.action, PermissionAction::Subagent);
+            assert_eq!(second.target, "explore: research");
+            assert_ne!(second.session_id, host.session_id);
+            assert!(host.turn_children.contains(&second.session_id));
+            assert_eq!(provider.turn_requests().len(), 2);
+            host_key_plain(&mut host, KeyCode::Char(delegate)).await;
+            if let Some(choice) = read {
+                let third = next_request(&mut host).await;
+                assert_eq!(third.action, PermissionAction::Read);
+                assert!(third.target.ends_with("notes.txt"));
+                assert!(host.turn_children.contains(&third.session_id));
+                let row = host
+                    .runtime
+                    .repository
+                    .get_session(third.session_id)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(row.parent_id, Some(second.session_id));
+                assert_eq!(row.mode, AgentMode::Explore);
+                assert_eq!(provider.turn_requests().len(), 3);
+                host_key_plain(&mut host, KeyCode::Char(choice)).await;
+            }
+            assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+            assert!(host.state.pending_permission.is_none());
+            let requests = provider.turn_requests();
+            assert_eq!(requests.len(), if read.is_some() { 6 } else { 4 });
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|r| r.contains("nested-read-marker"))
+                    .count(),
+                usize::from(read == Some('y'))
+            );
+            let answer_index = if read.is_some() { 3 } else { 2 };
+            assert_eq!(
+                requests[answer_index].contains("permission denied"),
+                read != Some('y')
+            );
+            assert!(!host.is_current_session_or_child(second.session_id));
             provider.shutdown();
         }
     }

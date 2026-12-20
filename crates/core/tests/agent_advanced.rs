@@ -6392,3 +6392,561 @@ async fn model_editing_filters_do_not_remove_agent_allowlists_or_override_read_o
         assert_eq!(tool_names(&h.requests()[0]), expected);
     }
 }
+
+mod nested_explore {
+    use super::*;
+
+    fn finish(message: &str) -> Script {
+        Script::ok(vec![text(message), done()])
+    }
+
+    fn delegate(agents: &[Value]) -> Script {
+        let mut calls = Vec::new();
+        for (i, args) in agents.iter().enumerate() {
+            let id = format!("delegate-{i}");
+            calls.extend([
+                call_start(&id, "subagent"),
+                call_args(&id, &args.to_string()),
+            ]);
+        }
+        calls.push(done());
+        Script::ok(calls)
+    }
+
+    fn options(general: Arc<dyn Provider>, explore: Arc<dyn Provider>) -> Options {
+        Options::new(vec![
+            delegate(&[json!({"agent":"general","prompt":"investigate"})]),
+            finish("root done"),
+        ])
+        .with_subagent(SubagentConfig::new(explore, cheap_model()))
+        .with_general_subagent(SubagentConfig::new(general, general_model()))
+    }
+
+    fn opted_in(options: Options) -> Harness {
+        let mut h = harness(options);
+        h.runner = h.runner.with_subagent_depth(2);
+        h
+    }
+
+    struct AliasedDelegation;
+
+    #[async_trait]
+    impl Tool for AliasedDelegation {
+        fn name(&self) -> &str {
+            "another_model"
+        }
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition::new(self.name(), "reserved action", json!({"type":"object"}))
+        }
+        fn is_read_only(&self) -> bool {
+            true
+        }
+        fn permission_action(&self) -> Option<PermissionAction> {
+            Some(PermissionAction::Subagent)
+        }
+        async fn execute(&self, _: Value, _: &ToolContext) -> Result<ToolOutput, ToolError> {
+            panic!("workers must not inherit tools with the delegation action");
+        }
+    }
+
+    #[tokio::test]
+    async fn opted_in_general_can_only_request_fresh_read_only_explore() {
+        let probe = ProbeTool::new("probe");
+        let write = WriteTool::new("write");
+        let requester = Arc::new(RecordingRequester::new(PermissionDecision::Allow));
+        let general = Arc::new(ScriptedProvider::new(vec![
+            delegate(&[json!({"agent":"explore","prompt":"inspect"})]),
+            finish("general summary"),
+        ]));
+        let explore = Arc::new(ScriptedProvider::new(vec![
+            Script::ok(vec![
+                call_start("read", "probe"),
+                call_args("read", "{}"),
+                call_start("mutate", "write"),
+                call_args("mutate", "{}"),
+                call_start("great-grandchild", "subagent"),
+                call_args("great-grandchild", r#"{"prompt":"further"}"#),
+                call_start("alias", "another_model"),
+                call_args("alias", "{}"),
+                done(),
+            ]),
+            finish("explore summary"),
+        ]));
+        let mut h = opted_in(
+            options(general.clone(), explore.clone())
+                .with_permission_requester(requester.clone())
+                .with_tools(vec![
+                    probe.tool(),
+                    write.tool(),
+                    ProbeTool::new("session_control").tool(),
+                    ProbeTool::new("CLASSIFY").tool(),
+                    ProbeTool::new("SubAgent").tool(),
+                    ProbeTool::new("bash_output").tool(),
+                    Arc::new(AliasedDelegation),
+                ]),
+        );
+        assert_eq!(
+            h.run("work").await.unwrap().final_text.as_deref(),
+            Some("root done")
+        );
+        let created = h.store.created_sessions();
+        assert_eq!(created.len(), 2);
+        let (child, leaf) = (&created[0], &created[1]);
+        assert_eq!(child.parent_id, Some(h.session_id));
+        assert_eq!(leaf.parent_id, Some(child.id));
+        assert_eq!(leaf.mode, AgentMode::Explore);
+        assert_eq!(leaf.model_id, cheap_model().id);
+        assert_eq!(leaf.workspace_path, normalize_path(&h.workspace));
+        let general_request = &general.requests()[0];
+        assert_eq!(
+            tool_names(general_request),
+            ["probe", "write", "bash_output", "subagent"]
+        );
+        assert!(!general_request
+            .system_prompt
+            .contains("never spawn further"));
+        let schema = &general_request.tools[3].parameters;
+        assert_eq!(schema["properties"]["agent"]["enum"], json!(["explore"]));
+        assert_eq!(schema["properties"].as_object().unwrap().len(), 2);
+        assert_eq!(schema["additionalProperties"], false);
+        assert_eq!(tool_names(&explore.requests()[0]), ["probe"]);
+        assert_eq!(explore.requests()[0].messages.len(), 1);
+        assert_eq!(text_of(&explore.requests()[0].messages[0]), "inspect");
+        let permission = requester.requests();
+        assert_eq!(permission.len(), 2);
+        assert_eq!(permission[1].session_id, child.id);
+        assert_eq!(permission[1].action, PermissionAction::Subagent);
+        assert_eq!(permission[1].target, "explore: inspect");
+        assert!(permission[1]
+            .description
+            .as_ref()
+            .unwrap()
+            .contains("General"));
+        let results = collect_tool_results(&h.messages(leaf.id));
+        assert_eq!(results.len(), 4);
+        assert!(results[1..].iter().all(|result| result.is_error));
+        assert_eq!(probe.snapshots()[0].agent_mode, AgentMode::Explore);
+        assert_eq!(probe.snapshots()[0].workspace_root, h.workspace);
+        assert_eq!(probe.snapshots()[0].session_id, leaf.id);
+        assert!(write.calls().is_empty());
+        assert_eq!(
+            collect_tool_results(&h.messages(child.id))[0].output,
+            "explore summary"
+        );
+        assert_eq!(
+            collect_tool_results(&h.messages(h.session_id))[0].output,
+            "general summary"
+        );
+        assert!(!h.runner.is_active_child(leaf.id));
+    }
+
+    #[tokio::test]
+    async fn rejects_escalation_and_management_before_requesting_approval() {
+        let requester = Arc::new(RecordingRequester::new(PermissionDecision::Allow));
+        let invalid = [
+            json!({"prompt":"do","agent":"general"}),
+            json!({"prompt":"do","agent":"custom"}),
+            json!({"prompt":"do","agent":"EXPLORE"}),
+            json!({"prompt":"do","agent":null}),
+            json!({"prompt":"do","action":"wait"}),
+            json!({"prompt":"do","thread":"share","resume":true}),
+            json!({"prompt":"do","model":"another"}),
+            json!({"prompt":"do","background":true,"allow_writes":true}),
+            json!({"prompt":"do","include_shells":true}),
+            json!({"prompt":"do","session_id":"foreign"}),
+            json!({"prompt":"   "}),
+        ];
+        let general = Arc::new(ScriptedProvider::new(vec![
+            delegate(&invalid),
+            finish("done"),
+        ]));
+        let explore = Arc::new(ScriptedProvider::new(vec![]));
+        let mut h = opted_in(
+            options(general, explore.clone()).with_permission_requester(requester.clone()),
+        );
+        h.run("investigate").await.unwrap();
+        let created = h.store.created_sessions();
+        assert_eq!(created.len(), 1);
+        assert_eq!(requester.requests().len(), 1);
+        assert!(explore.requests().is_empty());
+        let results = collect_tool_results(&h.messages(created[0].id));
+        assert_eq!(results.len(), invalid.len());
+        assert!(results.iter().all(|result| result.is_error));
+    }
+
+    #[tokio::test]
+    async fn unsupported_depth_or_no_explicit_explore_never_enables_nested_delegation() {
+        for (depth, wire_explore) in [(0, true), (1, true), (3, true), (255, true), (2, false)] {
+            let general = Arc::new(ScriptedProvider::new(vec![finish("finished")]));
+            let explore = Arc::new(ScriptedProvider::new(vec![]));
+            let mut setup = options(general.clone(), explore);
+            if !wire_explore {
+                setup.subagent = None;
+            }
+            let mut h = harness(setup);
+            h.runner = h.runner.with_subagent_depth(depth);
+            h.run("start").await.unwrap();
+            assert!(general.requests()[0].tools.is_empty());
+            assert_eq!(
+                general.requests()[0].system_prompt,
+                DEFAULT_GENERAL_SYSTEM_PROMPT
+            );
+        }
+    }
+
+    struct NestedPermission {
+        pending: Option<Arc<Notify>>,
+        requests: Mutex<Vec<PermissionRequest>>,
+    }
+
+    #[async_trait]
+    impl PermissionRequester for NestedPermission {
+        async fn request(
+            &self,
+            req: PermissionRequest,
+        ) -> Result<PermissionDecision, PermissionError> {
+            let nested = req.target.starts_with("explore:");
+            self.requests.lock().unwrap().push(req);
+            if !nested {
+                return Ok(PermissionDecision::Allow);
+            }
+            if let Some(entered) = &self.pending {
+                entered.notify_one();
+                std::future::pending().await
+            } else {
+                Ok(PermissionDecision::Deny)
+            }
+        }
+    }
+
+    fn request_explore() -> Arc<ScriptedProvider> {
+        Arc::new(ScriptedProvider::new(vec![
+            delegate(&[json!({"prompt":"read"})]),
+            finish("general done"),
+        ]))
+    }
+
+    #[tokio::test]
+    async fn permission_denial_and_outside_workspace_never_create_a_grandchild() {
+        for outside in [false, true] {
+            let requester = Arc::new(NestedPermission {
+                pending: None,
+                requests: Mutex::default(),
+            });
+            let leaf = Arc::new(ScriptedProvider::new(Vec::new()));
+            let mut h = opted_in(
+                options(request_explore(), leaf.clone())
+                    .with_permission_requester(requester.clone()),
+            );
+            let root = h.session_id;
+            let other = TempDir::new("other-workspace");
+            let path = other.path().to_owned();
+            h.runner = h
+                .runner
+                .with_working_directory(Arc::new(move |session, _, default| {
+                    Ok(if outside && session != root {
+                        path.clone()
+                    } else {
+                        default.to_owned()
+                    })
+                }));
+            assert_eq!(
+                h.run("work").await.unwrap().reason,
+                TurnStopReason::Completed
+            );
+            let created = h.store.created_sessions();
+            assert_eq!(created.len(), 1);
+            assert_eq!(
+                requester.requests.lock().unwrap().len(),
+                if outside { 1 } else { 2 }
+            );
+            assert!(collect_tool_results(&h.messages(created[0].id))[0].is_error);
+            assert!(leaf.requests().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn switching_mode_while_waiting_for_nested_permission_keeps_the_root_alive() {
+        let entered = Arc::new(Notify::new());
+        let requester = Arc::new(NestedPermission {
+            pending: Some(entered.clone()),
+            requests: Mutex::default(),
+        });
+        let leaf = Arc::new(ScriptedProvider::new(Vec::new()));
+        let mut h =
+            opted_in(options(request_explore(), leaf.clone()).with_permission_requester(requester));
+        let runner = h.runner.clone();
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(h.run("work"), async {
+                entered.notified().await;
+                runner.set_mode(AgentMode::Plan);
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap().reason, TurnStopReason::Completed);
+        assert_eq!(h.store.created_sessions().len(), 1);
+        assert!(leaf.requests().is_empty());
+        assert!(collect_tool_results(&h.messages(h.session_id))[0].is_error);
+    }
+
+    #[tokio::test]
+    async fn caller_cancellation_or_read_only_mode_stops_active_grandchildren() {
+        for mode in [None, Some(AgentMode::Plan), Some(AgentMode::Explore)] {
+            let stalled = Arc::new(GatedStallProvider::new());
+            let mut h = opted_in(options(request_explore(), stalled.clone()));
+            let runner = h.runner.clone();
+            let task = tokio::spawn(async move { runner.run_turn("go").await });
+            tokio::time::timeout(Duration::from_secs(5), stalled.started.notified())
+                .await
+                .unwrap();
+            let created = h.store.created_sessions();
+            let leaf = created[1].id;
+            assert!(h.runner.is_active_child(created[0].id));
+            assert!(h.runner.is_active_child(leaf));
+            if let Some(mode) = mode {
+                h.runner.set_mode(mode);
+            } else {
+                h.cancel.cancel();
+            }
+            let result = tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            h.wait_for(|event| {
+                matches!(event, AgentEvent::TurnFinished{
+                session_id,reason:TurnStopReason::Cancelled,..
+            } if *session_id==leaf)
+            })
+            .await;
+            assert_eq!(
+                result.reason,
+                if mode.is_some() {
+                    TurnStopReason::Completed
+                } else {
+                    TurnStopReason::Cancelled
+                }
+            );
+            assert!(collect_tool_results(&h.messages(h.session_id))[0].is_error);
+            assert_eq!(stalled.requests().len(), 1);
+            assert!(!h.runner.is_active_child(leaf));
+        }
+    }
+
+    struct RacingProvider {
+        gate: tokio::sync::Barrier,
+        tool: &'static str,
+        calls: AtomicUsize,
+    }
+
+    impl RacingProvider {
+        fn new(tool: &'static str) -> Self {
+            Self {
+                gate: tokio::sync::Barrier::new(2),
+                tool,
+                calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Provider for RacingProvider {
+        fn name(&self) -> &str {
+            "racing"
+        }
+
+        async fn stream(
+            &self,
+            request: CompletionRequest,
+        ) -> Result<ProviderStream, ProviderError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let mut chunks = Vec::new();
+            if request
+                .messages
+                .iter()
+                .any(|message| message.role == Role::Tool)
+            {
+                chunks.push(text("finished"));
+            } else {
+                self.gate.wait().await;
+                let count = if self.tool == "subagent" { 3 } else { 1 };
+                for n in 0..count {
+                    let id = format!("call-{n}");
+                    chunks.extend([
+                        call_start(&id, self.tool),
+                        call_args(&id, &json!({"prompt":format!("probe {n}")}).to_string()),
+                    ]);
+                }
+            }
+            chunks.push(done());
+            Ok(Box::pin(futures::stream::iter(chunks.into_iter().map(Ok))))
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_general_workers_share_launch_and_step_caps_that_reset_each_turn() {
+        for (root_steps, general_steps, leaf_steps, expected) in [
+            (50, 50, 50, 4),
+            (3, 50, 50, 3),
+            (50, 2, 50, 2),
+            (50, 50, 2, 2),
+        ] {
+            let leaf = Arc::new(ScriptedProvider::new(
+                (0..12).map(|_| finish("ok")).collect(),
+            ));
+            let general = Arc::new(RacingProvider::new("subagent"));
+            let mut root = Vec::new();
+            for turn in 0..2 {
+                root.extend([
+                    delegate(&[
+                        json!({"prompt":format!("left {turn}"),"agent":"general"}),
+                        json!({"prompt":format!("right {turn}"),"agent":"general"}),
+                    ]),
+                    finish("joined"),
+                ]);
+            }
+            let mut h = opted_in(
+                Options::new(root)
+                    .with_max_steps(root_steps)
+                    .with_general_subagent(
+                        SubagentConfig::new(general.clone(), general_model())
+                            .with_max_steps_per_turn(general_steps),
+                    )
+                    .with_subagent(
+                        SubagentConfig::new(leaf.clone(), cheap_model())
+                            .with_max_steps_per_turn(leaf_steps),
+                    ),
+            );
+            for turn in 1..=2 {
+                let result = tokio::time::timeout(Duration::from_secs(5), h.run("run"))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(result.reason, TurnStopReason::Completed);
+                assert_eq!(leaf.requests().len(), turn * expected);
+                let created = h.store.created_sessions();
+                assert_eq!(created.len(), turn * (2 + expected));
+                let results: Vec<_> = created
+                    .iter()
+                    .filter(|entry| entry.parent_id == Some(h.session_id))
+                    .flat_map(|entry| collect_tool_results(&h.messages(entry.id)))
+                    .collect();
+                assert_eq!(results.len(), 6 * turn);
+                assert_eq!(
+                    results.iter().filter(|r| !r.is_error).count(),
+                    expected * turn
+                );
+                assert!(results
+                    .iter()
+                    .filter(|r| r.is_error)
+                    .all(|r| r.output.contains("allowance is exhausted")));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn simultaneous_grandchildren_cannot_multiply_the_provider_step_limit() {
+        let general = Arc::new(ScriptedProvider::new(vec![
+            delegate(&[json!({"prompt":"left"}), json!({"prompt":"right"})]),
+            finish("general done"),
+        ]));
+        let leaf = Arc::new(RacingProvider::new("probe"));
+        let probe = ProbeTool::new("probe");
+        let mut h = opted_in(
+            options(general, leaf.clone())
+                .with_max_steps(2)
+                .with_tools(vec![probe.tool()]),
+        );
+        let result = tokio::time::timeout(Duration::from_secs(5), h.run("run"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.reason, TurnStopReason::Completed);
+        assert_eq!(probe.calls().len(), 2);
+        assert_eq!(leaf.calls.load(Ordering::SeqCst), 2);
+        let sessions = h.store.created_sessions();
+        assert_eq!(sessions.len(), 3);
+        let results = collect_tool_results(&h.messages(sessions[0].id));
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|result| result.is_error));
+        for leaf in &sessions[1..] {
+            assert_eq!(
+                turn_finished_for(h.events(), leaf.id),
+                vec![(1, TurnStopReason::MaxSteps)]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn opting_in_never_enables_custom_or_explore_recursion() {
+        for role in ["explore", "reviewer"] {
+            let custom = request_explore();
+            let explore = request_explore();
+            let general = Arc::new(ScriptedProvider::new(Vec::new()));
+            let mut setup = options(general, explore.clone())
+                .with_custom_subagents(vec![CustomSubagentConfig::new(
+                    "reviewer",
+                    "review",
+                    custom.clone(),
+                    custom_model(),
+                    "custom",
+                )])
+                .with_tools(vec![WriteTool::new("write").tool()]);
+            setup.scripts[0] = delegate(&[json!({"agent":role,"prompt":"help"})]);
+            let mut h = opted_in(setup);
+            h.run("run").await.unwrap();
+            let created = h.store.created_sessions();
+            assert_eq!(created.len(), 1);
+            assert!(collect_tool_results(&h.messages(created[0].id))[0].is_error);
+            let requests = if role == "reviewer" {
+                custom.requests()
+            } else {
+                explore.requests()
+            };
+            assert!(!tool_names(&requests[0])
+                .iter()
+                .any(|name| name == "subagent"));
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_a_background_parent_releases_the_entire_nested_tree() {
+        let general = request_explore();
+        let weak = Arc::downgrade(&general);
+        let stalled = Arc::new(GatedStallProvider::new());
+        let mut setup = options(general, stalled.clone());
+        setup.scripts = vec![
+            delegate(&[json!({
+                "agent":"general","prompt":"read","background":true,
+                "thread":"work","allow_writes":true
+            })]),
+            delegate(&[json!({"action":"wait","thread":"work"})]),
+        ];
+        let mut h = opted_in(setup);
+        let mut turn = Box::pin(h.runner.run_turn("start"));
+        tokio::select! {
+            _=stalled.started.notified()=>{},
+            result=&mut turn=>panic!("unexpected finish {result:?}"),
+            _=tokio::time::sleep(Duration::from_secs(5))=>panic!("nested worker never started"),
+        }
+        let created = h.store.created_sessions();
+        let leaf = created[1].id;
+        assert!(h.runner.is_active_child(leaf));
+        drop(turn);
+        h.wait_for(|event| {
+            matches!(event, AgentEvent::TurnFinished{
+            session_id,reason:TurnStopReason::Cancelled,..
+        } if *session_id==leaf)
+        })
+        .await;
+        drop(h);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while weak.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("worker retained a reference to its parent");
+    }
+}
