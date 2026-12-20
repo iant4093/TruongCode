@@ -199,28 +199,17 @@ pub(crate) async fn finish_title(
         None => None,
     };
     let title = generated.unwrap_or_else(|| fallback_title(&first_prompt));
-    // The user may have named or deleted the session while the title
-    // provider was streaming. Never apply a stale response or fallback.
-    match store.session_title(session_id) {
-        Ok(Some(current)) if current.trim().is_empty() => {}
-        Ok(_) => return,
-        Err(error) => {
-            events.publish(AgentEvent::Error {
-                session_id: Some(session_id),
-                message: format!("failed to recheck session title: {error}"),
-                fatal: false,
-            });
-            return;
-        }
-    }
-    match store.update_session_title(session_id, &title) {
-        Ok(()) => {
+    // The title can finish after a manual rename or archive. Publish
+    // only if the store accepted the generated value at commit time.
+    match store.set_generated_title_if_blank(session_id, &title) {
+        Ok(Some(updated_at)) => {
             events.publish(AgentEvent::SessionUpdated {
                 session_id,
                 title: Some(title),
-                updated_at: now_millis(),
+                updated_at,
             });
         }
+        Ok(None) => {}
         Err(error) => {
             events.publish(AgentEvent::Error {
                 session_id: Some(session_id),

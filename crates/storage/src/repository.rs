@@ -505,6 +505,52 @@ impl SqliteRepository {
         self.update_session_fields(id, Some(title.into()), None, None)
     }
 
+    /// Apply an individually reviewed rename. A different workspace, model,
+    /// mode, previous title, chat identity or archive decision invalidates
+    /// the approval. Concurrent messages can still advance the timestamp.
+    pub fn rename_reviewed_session(
+        &self,
+        expected: &SessionRecord,
+        title: &str,
+    ) -> Result<Option<SessionRecord>, StorageError> {
+        self.update_title_if(expected.id, title, |row| {
+            row.parent_id.is_none()
+                && expected.parent_id.is_none()
+                && row.created_at == expected.created_at
+                && row.workspace_path == expected.workspace_path
+                && row.mode == expected.mode
+                && row.model_id == expected.model_id
+                && row.title == expected.title
+        })
+    }
+
+    fn update_title_if(
+        &self,
+        id: Uuid,
+        title: &str,
+        applies: impl FnOnce(&SessionRecord) -> bool,
+    ) -> Result<Option<SessionRecord>, StorageError> {
+        if title.trim().is_empty() {
+            return Ok(None);
+        }
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let Some(mut row) = select_session(&tx, id)? else {
+            return Ok(None);
+        };
+        if !applies(&row) || row.title == title || tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM session_archives WHERE session_id = ?1 AND archived = 1)",
+            [id.to_string()], |record| record.get::<_, bool>(0),
+        )? {
+            return Ok(None);
+        }
+        row.title = title.to_owned();
+        row.updated_at = now_millis().max(row.updated_at.saturating_add(1));
+        Self::write_session_fields(&tx, &row)?;
+        tx.commit()?;
+        Ok(Some(row))
+    }
+
     /// Change a session's mode and return the updated record.
     ///
     /// Bumps `updated_at` like [`SqliteRepository::update_session_title`].
@@ -1351,6 +1397,16 @@ impl MessageStore for SqliteRepository {
     fn update_session_title(&self, session_id: Uuid, title: &str) -> Result<(), AgentError> {
         SqliteRepository::update_session_title(self, session_id, title)
             .map(|_record| ())
+            .map_err(|error| AgentError::Storage(error.to_string()))
+    }
+
+    fn set_generated_title_if_blank(
+        &self,
+        session_id: Uuid,
+        title: &str,
+    ) -> Result<Option<i64>, AgentError> {
+        self.update_title_if(session_id, title, |row| row.title.trim().is_empty())
+            .map(|change| change.map(|row| row.updated_at))
             .map_err(|error| AgentError::Storage(error.to_string()))
     }
 

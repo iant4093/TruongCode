@@ -5217,9 +5217,8 @@ export function App() {
         : null),
     }));
 
-    // Title generation (and only title generation) emits `session_updated`;
-    // refresh the project menu so its relative-time/session-count metadata
-    // tracks the renamed or newly active thread.
+    // Generated titles and approved chat renames also update background
+    // chats. Refresh the lists without switching or reloading the transcript.
     if (event.type === 'session_updated' && typeof event.title === 'string') {
       void refreshProjects(true);
       void refreshHomeOverview(true);

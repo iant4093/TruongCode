@@ -134,3 +134,87 @@ fn failed_or_ignored_settings_writes_never_publish_a_partial_chat() {
         }
     }
 }
+
+#[test]
+fn generated_and_reviewed_titles_are_compared_inside_the_writer_transaction() {
+    use opencode_core::agent::MessageStore;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("titles.db");
+    let chat = SqliteRepository::open(&path).unwrap();
+    let editor = SqliteRepository::open(&path).unwrap();
+    let blank = chat
+        .create_session(&NewSession::new("/local", "test"))
+        .unwrap();
+    let before = chat.session_title(blank.id).unwrap().unwrap();
+    assert!(before.is_empty());
+    let manual = editor.update_session_title(blank.id, "My name").unwrap();
+    assert_eq!(
+        chat.set_generated_title_if_blank(blank.id, "Too late")
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        chat.rename_reviewed_session(&blank, "Too late").unwrap(),
+        None
+    );
+    assert_eq!(chat.get_session(blank.id).unwrap().as_ref(), Some(&manual));
+    let mut different = manual.clone();
+    different.workspace_path = "/elsewhere".to_owned();
+    assert_eq!(
+        chat.rename_reviewed_session(&different, "Elsewhere")
+            .unwrap(),
+        None
+    );
+    editor.set_session_archived(blank.id, true).unwrap();
+    assert_eq!(
+        chat.rename_reviewed_session(&manual, "Archived").unwrap(),
+        None
+    );
+    editor.set_session_archived(blank.id, false).unwrap();
+    let renamed = chat
+        .rename_reviewed_session(&manual, "Accepted")
+        .unwrap()
+        .unwrap();
+    assert_eq!(renamed.title, "Accepted");
+    assert!(renamed.updated_at > manual.updated_at);
+    assert_eq!(
+        chat.rename_reviewed_session(&manual, "Replayed").unwrap(),
+        None
+    );
+    assert_eq!(editor.get_session(blank.id).unwrap(), Some(renamed));
+    let child = chat
+        .create_session(&NewSession::new("/local", "test").with_parent_id(blank.id))
+        .unwrap();
+    assert_eq!(
+        chat.rename_reviewed_session(&child, "Worker").unwrap(),
+        None
+    );
+    let other = chat
+        .create_session(&NewSession::new("/local", "test").with_title("  "))
+        .unwrap();
+    editor.set_session_archived(other.id, true).unwrap();
+    assert_eq!(
+        chat.set_generated_title_if_blank(other.id, "Later")
+            .unwrap(),
+        None
+    );
+    editor.set_session_archived(other.id, false).unwrap();
+    let saved = chat
+        .set_generated_title_if_blank(other.id, "First")
+        .unwrap()
+        .unwrap();
+    let row = editor.get_session(other.id).unwrap().unwrap();
+    assert_eq!(row.title, "First");
+    assert_eq!(row.updated_at, saved);
+    assert_eq!(
+        chat.set_generated_title_if_blank(other.id, "Second")
+            .unwrap(),
+        None
+    );
+    editor.delete_session(other.id).unwrap();
+    assert_eq!(
+        chat.set_generated_title_if_blank(other.id, "Deleted")
+            .unwrap(),
+        None
+    );
+}

@@ -1355,6 +1355,7 @@ async fn chat_control_never_inherits_a_saved_allow_and_preserves_exact_review_de
     for target in [
         "session://create",
         "session://interrupt/id",
+        "session://rename/id",
         "session://prompt/id",
     ] {
         let permit = rule(
@@ -1390,6 +1391,16 @@ async fn chat_control_never_inherits_a_saved_allow_and_preserves_exact_review_de
             assert_eq!(engine.evaluate(action, target), PermissionEffect::Deny);
         }
         let (engine, mut events) = interactive(vec![global, permit]);
+        for description in [None, Some("  ".into())] {
+            let mut incomplete = request(action, target);
+            incomplete.description = description;
+            let mut answer = Box::pin(engine.request(incomplete));
+            assert!(matches!(
+                futures::poll!(answer.as_mut()),
+                std::task::Poll::Ready(Ok(PermissionDecision::Deny))
+            ));
+            assert_no_event(&mut events);
+        }
         let mut req = request(action, target);
         req.description = Some("Chat B\nExact text to forward".into());
         let mut response = Box::pin(engine.request(req.clone()));

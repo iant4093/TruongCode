@@ -44,6 +44,10 @@ enum Action {
         model: Option<String>,
         prompt: Option<String>,
     },
+    Rename {
+        session_id: Option<Uuid>,
+        title: String,
+    },
     Prompt {
         session_id: Uuid,
         text: String,
@@ -85,6 +89,12 @@ impl Action {
                         fields.push((s, limit, multiline));
                     }
                 }
+            }
+            Self::Rename { title, .. } => {
+                if title.trim() != title {
+                    return Err(refused(FORWARD));
+                }
+                fields.push((title, super::SESSION_TITLE_MAX_CHARS, false));
             }
             Self::Prompt { text, .. } => fields.push((text, 4096, true)),
             Self::Interrupt { .. } => {}
@@ -359,11 +369,11 @@ impl Tool for SessionTool {
     }
     fn definition(&self) -> ToolDefinition {
         ToolDefinition::new(self.name(),
-            "Only when the user explicitly requests cross-chat work, create, prompt or interrupt another independent primary chat in this workspace. Each request needs individual approval. Use subagent for ordinary delegation. Create accepts optional title, existing directory, agent, catalog model and prompt. Prompt requires session_id and text, steers a running turn unless queue is true (wait up to 90 seconds). Interrupt stops the reviewed turn and its running jobs. Never forward credentials. No response is sent back automatically.",
+            "Only at the user's explicit request, manage primary chats in this workspace. Each action needs individual approval. Rename requires a short title and an optional session_id (omit for the current chat). Only create, prompt or interrupt other independent chats. Use subagent for ordinary delegation. Create accepts optional title, existing directory, agent, catalog model and prompt. Prompt requires session_id and text, steers a running turn unless queue is true (wait up to 90 seconds). Interrupt stops the reviewed turn and its running jobs. Never forward credentials. No response is sent back automatically.",
             json!({"type":"object","additionalProperties":false,"required":["action"],"properties":{
-                "action":{"type":"string","enum":["create","prompt","interrupt"]},
+                "action":{"type":"string","enum":["create","rename","prompt","interrupt"]},
                 "session_id":{"type":"string","format":"uuid"},
-                "title":{"type":"string","maxLength":120},
+                "title":{"type":"string","maxLength":super::SESSION_TITLE_MAX_CHARS},
                 "directory":{"type":"string","maxLength":1024},
                 "agent":{"type":"string","maxLength":64},
                 "model":{"type":"string","maxLength":256},
@@ -427,6 +437,9 @@ impl Tool for SessionTool {
                     .with_mode(mode);
                 create(app, origin, ctx, new, directory, route, prompt).await
             }
+            Action::Rename { session_id, title } => {
+                rename(&app, &origin, ctx, session_id.unwrap_or(origin.id), title).await
+            }
             Action::Prompt {
                 session_id,
                 text,
@@ -435,6 +448,69 @@ impl Tool for SessionTool {
             Action::Interrupt { session_id } => interrupt(&app, &origin, ctx, session_id).await,
         }
     }
+}
+
+async fn rename(
+    app: &AppRuntime,
+    origin: &Origin,
+    ctx: &ToolContext,
+    id: Uuid,
+    title: String,
+) -> Result<ToolOutput, ToolError> {
+    let row = primary(&origin.runtime, id)?;
+    let current = if row.title.is_empty() {
+        Value::Null
+    } else {
+        if !clean(&row.title, super::SESSION_TITLE_MAX_CHARS, false)
+            || row.title.trim() != row.title
+            || !origin.runtime.can_forward_verbatim(&row.title)
+        {
+            return Err(refused(FORWARD));
+        }
+        json!(row.title)
+    };
+    if row.title == title {
+        return Err(refused("The chat already has that title."));
+    }
+    // Quote both titles so punctuation and backslashes cannot change
+    // the preview or masquerade as a separate line of instructions.
+    let details = format!(
+        "Rename chat {id}\nCurrent title: {current}\nNew title: {}",
+        json!(title)
+    );
+    origin
+        .approve(ctx, &format!("rename/{id}"), details.clone())
+        .await?;
+    let mut state = app.inner.lock().await;
+    let stale = || refused("The reviewed chat changed. No title was updated.");
+    if !origin.current(&state)
+        || ctx.cancel.is_cancelled()
+        || !origin.runtime.can_forward_verbatim(&details)
+        || !origin.runtime.can_forward_verbatim(&title)
+        || (!row.title.is_empty() && !origin.runtime.can_forward_verbatim(&row.title))
+    {
+        return Err(stale());
+    }
+    let updated = origin
+        .runtime
+        .repository
+        .rename_reviewed_session(&row, &title)
+        .map_err(|_| stale())?
+        .ok_or_else(stale)?;
+    let updated_at = updated.updated_at;
+    if state
+        .session
+        .as_ref()
+        .is_some_and(|displayed| displayed.id == id)
+    {
+        state.session = Some(updated);
+    }
+    origin.runtime.events.publish(AgentEvent::SessionUpdated {
+        session_id: id,
+        title: Some(title),
+        updated_at,
+    });
+    Ok(ToolOutput::text(format!("Renamed chat {id}.")))
 }
 
 fn message(source: Uuid, text: &str) -> String {

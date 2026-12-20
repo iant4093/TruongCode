@@ -24,9 +24,9 @@
 //! * `remove_worktree` accepts only a path currently reported by
 //!   `list_worktrees` for the active repository (absolute or canonicalized to
 //!   one of those rows), refuses the main checkout and the active worktree,
-//!   refuses locked worktrees, and never passes `--force`: Git itself refuses
-//!   dirty/untracked worktrees, which maps to the short
-//!   [`WorktreeError::DirtyWorktree`] message. Missing/prunable worktrees are
+//!   refuses locked worktrees, and never passes `--force`. An independent
+//!   check protects hidden changes and ignored files before Git removes
+//!   anything. Missing/prunable worktrees are
 //!   pruned cleanly. The branch (`truongcode/<name>`) is intentionally kept so
 //!   removal can never lose commits; delete it with Git when no longer needed.
 //!
@@ -59,6 +59,8 @@
 //!
 //! No network and no writes outside the app data directory, normal Git
 //! worktree metadata and the target project's `opencode.toml`.
+
+mod removal;
 
 use std::fmt;
 use std::fs;
@@ -127,13 +129,21 @@ const STARTUP_READER_POLL_MS: libc::c_int = 50;
 const STARTUP_FINAL_DRAIN_READS: usize = 64;
 
 /// Environment variables that would redirect Git away from the `-C` directory.
-const GIT_ENV_SCRUB: [&str; 6] = [
+const GIT_ENV_SCRUB: [&str; 14] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",
     "GIT_COMMON_DIR",
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+    "GIT_EXEC_PATH",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_ATTR_SOURCE",
 ];
 
 /// One worktree row reported to the frontend.
@@ -331,7 +341,7 @@ impl fmt::Display for WorktreeError {
                 "This worktree is locked. Unlock it with `git worktree unlock` before removing it.",
             ),
             Self::DirtyWorktree => f.write_str(
-                "Worktree has uncommitted changes. Commit, stash or discard them before removing it.",
+                "Worktree has uncommitted changes. Check for ignored files, hidden changes and submodule contents before removing it.",
             ),
             Self::CreateFailed(detail) => write!(f, "Could not create the worktree: {detail}"),
             Self::RemoveFailed(detail) => write!(f, "Could not remove the worktree: {detail}"),
@@ -662,9 +672,8 @@ pub fn remove_worktree(
             .map(|row| row.path.clone())
             .unwrap_or_else(|| listed.repo_root.clone()),
     );
-    let target = PathBuf::from(&entry.path);
-    let missing = !target.exists();
-    let output = run_git(&admin_root, &["worktree", "remove", "--", &entry.path])?;
+    let missing = removal::check(&admin_root, &listed, entry, path)?;
+    let output = removal::run(&admin_root, &["worktree", "remove", "--", &entry.path])?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
         let lower = stderr.to_ascii_lowercase();
@@ -682,8 +691,8 @@ pub fn remove_worktree(
         // A prunable/missing worktree may be unremovable by `worktree remove`
         // on older Git; `git worktree prune` only drops stale admin files and
         // never deletes files or branches.
-        if entry.prunable || missing {
-            let _ = run_git(&admin_root, &["worktree", "prune"])?;
+        if missing {
+            let _ = removal::run(&admin_root, &["worktree", "prune"])?;
             let after = list_worktrees(active_workspace, data_dir)?;
             if !after.worktrees.iter().any(|row| row.path == entry.path) {
                 return Ok(after);
@@ -692,7 +701,9 @@ pub fn remove_worktree(
         if lower.contains("not a working tree") || lower.contains("not a worktree") {
             return Err(WorktreeError::UnknownWorktree(entry.path.clone()));
         }
-        return Err(WorktreeError::RemoveFailed(git_error_detail(&stderr)));
+        return Err(WorktreeError::RemoveFailed(
+            "Git could not safely remove this checkout.".into(),
+        ));
     }
 
     list_worktrees(active_workspace, data_dir)
@@ -1688,6 +1699,8 @@ mod tests {
     #[cfg(windows)]
     use crate::runtime::windows_shell::powershell;
     use tempfile::TempDir;
+
+    mod removal_guards;
 
     struct Repo {
         root: TempDir,

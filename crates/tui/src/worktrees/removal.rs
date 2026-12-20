@@ -1,0 +1,364 @@
+//! Git's own removal check uses ordinary porcelain status. That can omit
+//! ignored and untracked files, and some index flags suppress tracked edits.
+//! Inspect the exact linked checkout before allowing the ordinary Git check.
+
+use super::{canonical_path, git_command, WorktreeError, WorktreeInfo, WorktreeList};
+use std::fs;
+use std::io::{self, BufRead, BufReader, Read};
+use std::path::{Component, Path, PathBuf};
+use std::process::{ChildStdout, Command, Output, Stdio};
+
+fn unverified() -> WorktreeError {
+    WorktreeError::RemoveFailed("Could not verify the checkout and its local changes.".into())
+}
+
+fn command(root: &Path) -> Command {
+    let mut cmd = git_command(root);
+    // Do not inherit a caller's index, config overrides or executable paths.
+    // Apply these constraints to Git's own status subprocess during removal too.
+    for (name, _) in std::env::vars_os() {
+        if name
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("GIT_")
+        {
+            cmd.env_remove(name);
+        }
+    }
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_DIR", ".git")
+        .env("GIT_WORK_TREE", ".")
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.untrackedCache=false",
+            "-c",
+            "core.ignoreStat=false",
+            "-c",
+            "core.ignoreCase=false",
+            "-c",
+            "core.trustCtime=true",
+            "-c",
+            "core.checkStat=default",
+            "-c",
+            "status.showUntrackedFiles=all",
+            "-c",
+            "status.submoduleSummary=false",
+            "-c",
+            "status.verbose=false",
+            "-c",
+            "submodule.recurse=false",
+        ]);
+    #[cfg(unix)]
+    cmd.args(["-c", "core.fileMode=true"]);
+    cmd
+}
+
+// Stream both pipes. A warning (for instance an unreadable directory) makes
+// even a successful empty status inconclusive. Never return Git's file names.
+fn inspect<T>(
+    root: &Path,
+    args: &[&str],
+    expected: i32,
+    check: impl FnOnce(BufReader<ChildStdout>) -> Result<T, WorktreeError>,
+) -> Result<T, WorktreeError> {
+    let mut child = command(root)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| unverified())?;
+    let stderr = child.stderr.take();
+    let warning = std::thread::Builder::new().spawn(move || {
+        stderr.is_some_and(|mut stream| matches!(io::copy(&mut stream, &mut io::sink()), Ok(0)))
+    });
+    let Ok(warning) = warning else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(unverified());
+    };
+    let result = child
+        .stdout
+        .take()
+        .ok_or_else(unverified)
+        .and_then(|pipe| check(BufReader::new(pipe)));
+    let status = child.wait();
+    let quiet = warning.join();
+    let checked = result?;
+    if status.ok().and_then(|s| s.code()) != Some(expected) || !matches!(quiet, Ok(true)) {
+        return Err(unverified());
+    }
+    Ok(checked)
+}
+
+fn link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    meta.is_symlink()
+}
+
+fn admin_dir(root: &Path) -> Result<PathBuf, WorktreeError> {
+    inspect(root, &["rev-parse", "--absolute-git-dir"], 0, |out| {
+        let mut name = String::new();
+        out.take(65537)
+            .read_to_string(&mut name)
+            .map_err(|_| unverified())?;
+        if name.len() > 65536 || !name.ends_with('\n') {
+            return Err(unverified());
+        }
+        canonical_path(name.trim_end_matches(['\r', '\n'])).map_err(|_| unverified())
+    })
+}
+
+// Never run status inside a populated submodule. An empty, uninitialized
+// gitlink is harmless. Do not follow an ancestor link while checking it.
+fn empty_gitlink(root: &Path, name: &[u8]) -> Result<(), WorktreeError> {
+    let name = std::str::from_utf8(name).map_err(|_| unverified())?;
+    let mut path = root.to_owned();
+    for component in Path::new(name).components() {
+        let Component::Normal(part) = component else {
+            return Err(unverified());
+        };
+        path.push(part);
+        match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Ok(meta) if !link(&meta) && meta.is_dir() => {}
+            _ => return Err(unverified()),
+        }
+    }
+    if fs::read_dir(path)
+        .map_err(|_| unverified())?
+        .next()
+        .is_some()
+    {
+        return Err(WorktreeError::DirtyWorktree);
+    }
+    Ok(())
+}
+
+fn check_index(root: &Path, mut rows: impl BufRead) -> Result<(), WorktreeError> {
+    let mut row = Vec::new();
+    loop {
+        row.clear();
+        let size = rows
+            .by_ref()
+            .take(65537)
+            .read_until(0, &mut row)
+            .map_err(|_| unverified())?;
+        if size == 0 {
+            return Ok(());
+        }
+        if size > 65536 || row.pop() != Some(0) {
+            return Err(unverified());
+        }
+        // Only H is a normal cached path. In particular, skip-worktree (S)
+        // and assume-unchanged (lowercase) can hide modified files.
+        if !row.starts_with(b"H ") {
+            return Err(WorktreeError::DirtyWorktree);
+        }
+        let tab = row
+            .iter()
+            .position(|byte| *byte == b'\t')
+            .ok_or_else(unverified)?;
+        let name = &row[tab + 1..];
+        let fields = &row[..tab];
+        if name.is_empty() || !fields.ends_with(b" 0") {
+            return Err(unverified());
+        }
+        if fields.starts_with(b"H 160000 ") {
+            empty_gitlink(root, name)?;
+        }
+    }
+}
+
+// A valid .git file can still belong to a sibling checkout. Bind both
+// directions of the link, including repositories using relative gitdirs.
+fn verify_links(root: &Path, admin: &Path) -> Result<(), WorktreeError> {
+    let pointer = root.join(".git");
+    let back = admin.join("gitdir");
+    for file in [&pointer, &back, &admin.join("index")] {
+        let meta = fs::symlink_metadata(file).map_err(|_| unverified())?;
+        if link(&meta) || !meta.is_file() {
+            return Err(unverified());
+        }
+    }
+    let mut recorded = String::new();
+    fs::File::open(back)
+        .and_then(|file| file.take(65537).read_to_string(&mut recorded))
+        .map_err(|_| unverified())?;
+    let recorded = admin.join(recorded.trim_end_matches(['\r', '\n']));
+    if canonical_path(recorded).map_err(|_| unverified())? != pointer {
+        return Err(unverified());
+    }
+    Ok(())
+}
+
+/// Return true only for a genuinely missing, prunable checkout.
+pub(super) fn check(
+    main: &Path,
+    listed: &WorktreeList,
+    entry: &WorktreeInfo,
+    requested: &str,
+) -> Result<bool, WorktreeError> {
+    let root = Path::new(&entry.path);
+    if listed
+        .worktrees
+        .iter()
+        .filter(|other| other.path == entry.path)
+        .count()
+        != 1
+    {
+        return Err(unverified());
+    }
+    match fs::symlink_metadata(root) {
+        Err(error) if entry.prunable && error.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Ok(meta) if meta.is_dir() && !link(&meta) && !entry.prunable => {}
+        _ => return Err(unverified()),
+    }
+    let request = fs::symlink_metadata(requested.trim()).map_err(|_| unverified())?;
+    let pointer = fs::symlink_metadata(root.join(".git")).map_err(|_| unverified())?;
+    if link(&request) || link(&pointer) || !pointer.is_file() {
+        return Err(unverified());
+    }
+    let owner = admin_dir(main)?;
+    let admin = admin_dir(root)?;
+    if admin.parent() != Some(owner.join("worktrees").as_path()) {
+        return Err(unverified());
+    }
+    verify_links(root, &admin)?;
+    // Status itself can execute repository-defined conversion programs.
+    // An absent key yields status 1. Treat lookup errors as unsafe too.
+    inspect(
+        root,
+        &[
+            "config",
+            "--name-only",
+            "--get-regexp",
+            r"^filter\..*\.(process|clean)$",
+        ],
+        1,
+        |mut out| {
+            if !out.fill_buf().map_err(|_| unverified())?.is_empty() {
+                return Err(WorktreeError::RemoveFailed(
+                    "Local Git filters prevent a safe check.".into(),
+                ));
+            }
+            Ok(())
+        },
+    )?;
+    inspect(root, &["ls-files", "--stage", "-v", "-z"], 0, |rows| {
+        check_index(root, rows)
+    })?;
+    inspect(
+        root,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignored",
+            "--ignore-submodules=none",
+        ],
+        0,
+        |mut out| {
+            if !out.fill_buf().map_err(|_| unverified())?.is_empty() {
+                return Err(WorktreeError::DirtyWorktree);
+            }
+            Ok(())
+        },
+    )?;
+    if canonical_path(root).map_err(|_| unverified())? != root || admin_dir(root)? != admin {
+        return Err(unverified());
+    }
+    verify_links(root, &admin)?;
+    Ok(false)
+}
+
+/// Keep just enough of a Git failure to recognize its typed error.
+pub(super) fn run(main: &Path, args: &[&str]) -> Result<Output, WorktreeError> {
+    let mut child = command(main)
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| unverified())?;
+    let mut stderr = Vec::new();
+    let read = child
+        .stderr
+        .take()
+        .ok_or_else(unverified)
+        .and_then(|mut pipe| {
+            pipe.by_ref()
+                .take(4096)
+                .read_to_end(&mut stderr)
+                .map_err(|_| unverified())?;
+            io::copy(&mut pipe, &mut io::sink()).map_err(|_| unverified())
+        });
+    let status = child.wait().map_err(|_| unverified())?;
+    read?;
+    Ok(Output {
+        status,
+        stderr,
+        stdout: Vec::new(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_index_records_are_bounded_and_truncation_fails_closed() {
+        let root = tempfile::tempdir().unwrap();
+        for row in [
+            &b"H 100644 abc 0\tREADME"[..],
+            &b"H \0"[..],
+            &[b'x'; 65537][..],
+        ] {
+            assert!(check_index(root.path(), row).is_err());
+        }
+    }
+
+    #[test]
+    fn removal_commands_clear_git_overrides_disable_hooks_and_keep_status_local() {
+        let cmd = command(Path::new("checkout"));
+        let env: std::collections::HashMap<_, _> = cmd
+            .get_envs()
+            .map(|(key, val)| (key.to_string_lossy(), val.and_then(|v| v.to_str())))
+            .collect();
+        for key in [
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_INDEX_FILE",
+            "GIT_EXEC_PATH",
+        ] {
+            assert_eq!(env.get(key), Some(&None), "{key}");
+        }
+        assert_eq!(env.get("GIT_DIR"), Some(&Some(".git")));
+        assert_eq!(env.get("GIT_WORK_TREE"), Some(&Some(".")));
+        assert_eq!(env.get("GIT_NO_LAZY_FETCH"), Some(&Some("1")));
+        for setting in [
+            "core.hooksPath=/dev/null",
+            "core.fsmonitor=false",
+            "status.showUntrackedFiles=all",
+        ] {
+            assert!(cmd.get_args().any(|arg| arg == setting), "{setting}");
+        }
+    }
+}

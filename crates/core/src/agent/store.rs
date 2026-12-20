@@ -164,6 +164,26 @@ pub trait MessageStore: Send + Sync {
         Ok(None)
     }
 
+    /// Persist a generated title only while the chat is still untitled.
+    /// Return the committed timestamp, or None for a stale completion.
+    /// Shared persistent stores must override this to check and write under
+    /// one writer lock. A message-only store needs no metadata support.
+    fn set_generated_title_if_blank(
+        &self,
+        session_id: Uuid,
+        title: &str,
+    ) -> Result<Option<i64>, AgentError> {
+        if self
+            .session_title(session_id)?
+            .is_some_and(|value| value.trim().is_empty())
+        {
+            self.update_session_title(session_id, title)?;
+            Ok(Some(crate::now_millis()))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Persist an agent-mode switch for `session_id`.
     ///
     /// Called best-effort by `AgentRunner::set_mode` after updating the

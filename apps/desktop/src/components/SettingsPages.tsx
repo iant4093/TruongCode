@@ -864,6 +864,7 @@ export function PreferencesPanel({
           description={
             'Enable across projects. Agents can request actions only in desktop chats in the same workspace. ' +
             'You confirm each new chat, prompt, steering message or interruption, even with Accept all. ' +
+            'Chat renames also require your approval after you review both titles. ' +
             'Prompts may incur model charges. Interruptions can stop running jobs.' +
             (sessionControl && sessionControlBlocked ? ' This project has disabled chat handoffs.' : '')
           }

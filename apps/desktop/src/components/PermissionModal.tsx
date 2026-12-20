@@ -54,6 +54,8 @@ export function PermissionModal({
   onAcceptAllInChat?: () => Promise<{ ok: boolean; message?: string }>;
 }) {
   const handoff = isChatHandoff(request);
+  const rename = handoff && /^session:\/\/rename(?:\/|$)/.test(request.target.replaceAll('\\', '/'));
+  const missingPreview = rename && !request.description?.trim();
   const onceOnly = explicitOnceOnly || requiresOneTimeConsent(request);
   const onAcceptAllInChat = onceOnly ? undefined : acceptAll;
   const [submitting, setSubmitting] = useState(false);
@@ -72,7 +74,7 @@ export function PermissionModal({
   }
 
   async function decide(decision: PermissionDecision) {
-    if (submitting || awaiting) return;
+    if (submitting || awaiting || (missingPreview && decision !== 'deny')) return;
     setSubmitting(true);
     setChosen(decision);
     setError(null);
@@ -123,8 +125,7 @@ export function PermissionModal({
     }
   }
 
-  // Capture the previously focused element, focus the primary decision and
-  // restore focus when the dialog goes away.
+  // Review handoffs before focusing a choice. Restore focus on dismissal.
   useEffect(() => {
     destroyed.current = false;
     previousFocus.current =
@@ -157,7 +158,7 @@ export function PermissionModal({
         const inside =
           panelRef.current !== null && active instanceof Node && panelRef.current.contains(active);
         if (event.shiftKey) {
-          if (!inside || active === first) {
+          if (!inside || active === first || active === panelRef.current) {
             event.preventDefault();
             last.focus();
           }
@@ -195,10 +196,10 @@ export function PermissionModal({
     // `decide` / `decideAcceptAllInChat` close over the current
     // submitting/awaiting flags and the host callbacks.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [submitting, awaiting, onDecide, onAcceptAllInChat, onceOnly, handoff]);
+  }, [submitting, awaiting, onDecide, onAcceptAllInChat, onceOnly, handoff, missingPreview]);
 
   // Keep focus inside the dialog while every button is disabled awaiting the
-  // runtime; land back on Allow once when an error re-enables the choices.
+  // runtime. Failed handoffs need another explicit decision.
   useEffect(() => {
     if (awaiting && focusableButtons().length === 0) {
       panelRef.current?.focus();
@@ -219,7 +220,7 @@ export function PermissionModal({
         role="alertdialog"
         aria-modal="true"
         aria-labelledby="permission-title"
-        aria-describedby={handoff ? 'permission-desc permission-preview' : 'permission-desc'}
+        aria-describedby={handoff && request.description?.trim() ? 'permission-desc permission-preview' : 'permission-desc'}
         tabIndex={-1}
       >
         <div className="permission-head">
@@ -227,9 +228,11 @@ export function PermissionModal({
             <ShieldAlert size={18} />
           </span>
           <div>
-            <h3 id="permission-title">Permission required</h3>
+            <h3 id="permission-title">{rename ? 'Review chat rename' : 'Permission required'}</h3>
             <p id="permission-desc">
-              {handoff ? 'Review the destination and action before allowing this handoff.' :
+              {missingPreview ? 'Rename details are missing. Deny the request and ask the agent to try again.' :
+                rename ? 'Check the chat ID and both titles. Allow once approves only this title change.' :
+                handoff ? 'Review the destination and action before allowing this handoff.' :
                 'Paused before the action below. Choose how to continue.'}
             </p>
           </div>
@@ -239,7 +242,7 @@ export function PermissionModal({
           <div className="permission-row">
             <span className="permission-label">Action</span>
             <span className="permission-value">
-              <Badge tone="warn">{handoff ? 'Chat handoff' : permissionActionLabel(request.action)}</Badge>
+              <Badge tone="warn">{rename ? 'Chat rename' : handoff ? 'Chat handoff' : permissionActionLabel(request.action)}</Badge>
             </span>
           </div>
           <div className="permission-row">
@@ -301,7 +304,7 @@ export function PermissionModal({
                   type="button"
                   className={`${choiceClass(choice.tone)}${pendingChoice ? ' is-chosen' : ''}`}
                   data-decision={choice.decision}
-                  disabled={submitting || awaiting}
+                  disabled={submitting || awaiting || (missingPreview && choice.decision === 'allow')}
                   onClick={() => void decide(choice.decision)}
                 >
                   {!(handoff && choice.decision === 'allow') &&

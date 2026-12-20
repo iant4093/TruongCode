@@ -272,6 +272,8 @@ async fn invalid_worker_foreign_archived_self_credentials_and_unsafe_text_never_
         .create_session(&NewSession::new(&workspace, TEST_MODEL))
         .unwrap();
     db.set_session_archived(archived.id, true).unwrap();
+    db.update_session_title(target, "Private desktop-test-key")
+        .unwrap();
     let cases = [
         json!({"action":"prompt","session_id":child.id,"text":"no"}),
         json!({"action":"prompt","session_id":source,"text":"no"}),
@@ -280,6 +282,16 @@ async fn invalid_worker_foreign_archived_self_credentials_and_unsafe_text_never_
         json!({"action":"prompt","session_id":target,"text":"echo desktop-test-key"}),
         json!({"action":"create","title":"Do\u{202e} not approve"}),
         json!({"action":"prompt","session_id":target,"text":"a".repeat(4097)}),
+        json!({"action":"rename","session_id":child.id,"title":"Worker"}),
+        json!({"action":"rename","session_id":foreign.id,"title":"Foreign"}),
+        json!({"action":"rename","session_id":archived.id,"title":"Archived"}),
+        json!({"action":"rename","title":"Private desktop-test-key"}),
+        json!({"action":"rename","title":"Hidden\u{202e}control"}),
+        json!({"action":"rename","title":"Extra\nline"}),
+        json!({"action":"rename","title":" Draft "}),
+        json!({"action":"rename","title":"x".repeat(121)}),
+        json!({"action":"rename","title":"Name","prompt":"Unreviewed"}),
+        json!({"action":"rename","session_id":target,"title":"Other"}),
         json!({"action":"create","directory":"../other"}),
         json!({"action":"create","model":"not-a-model"}),
         json!({"action":"interrupt","session_id":target,"text":"ignored?"}),
@@ -516,6 +528,131 @@ async fn handoff_tool_requires_global_consent_and_build_mode_on_the_actual_wire(
             usize::from(expected),
             "host={enabled_in_host} mode={mode:?}"
         );
+        app.shutdown().await;
+        provider.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rename_reviews_both_titles_before_updating_current_or_background_chat() {
+    for own in [true, false] {
+        let provider = MockProvider::start(vec![]).await;
+        let fixture = enabled(&provider);
+        let (app, sink) = start_runtime(&fixture).await;
+        let db = repo(&fixture);
+        let target = app.new_session().await.unwrap().session.id;
+        let source = if own {
+            app.rename_session("Start \"here\"").await.unwrap();
+            target
+        } else {
+            let id = app.new_session().await.unwrap().session.id;
+            app.rename_session("Keep me active").await.unwrap();
+            id
+        };
+        let title = "Shared Δ notes";
+        let mut action = json!({"action":"rename","title":title});
+        if !own {
+            action["session_id"] = json!(target);
+        }
+        script(&provider, vec![tool(action), answer()]);
+        assert_eq!(
+            app.send_prompt("Rename the chat").await.unwrap().session_id,
+            source
+        );
+        let request = approval(&sink, source).await;
+        let original = db.get_session(target).unwrap().unwrap();
+        assert_eq!(original.title, if own { "Start \"here\"" } else { "" });
+        assert_eq!(request.target, format!("session://rename/{target}"));
+        let current = if own {
+            json!(original.title)
+        } else {
+            Value::Null
+        };
+        assert_eq!(
+            request.description,
+            Some(format!(
+                "Workspace {}\nRename chat {target}\nCurrent title: {current}\nNew title: {}",
+                original.workspace_path,
+                json!(title)
+            ))
+        );
+        allow(&app, &request).await;
+        wait_for_turn_finished(&sink, source, EVENT_TIMEOUT).await;
+        let displayed = wait_until_idle(&app, EVENT_TIMEOUT).await.session.unwrap();
+        assert_eq!(displayed.id, source);
+        assert_eq!(displayed.title, if own { title } else { "Keep me active" });
+        let saved = db.get_session(target).unwrap().unwrap();
+        assert_eq!(saved.title, title);
+        assert!(saved.updated_at > original.updated_at);
+        if !own {
+            assert!(db.load_messages(target).unwrap().is_empty());
+        }
+        assert!(sink.events().iter().any(|e| matches!(
+            e, AgentEvent::SessionUpdated{session_id, title:Some(updated),..}
+                if *session_id==target && updated==title
+        )));
+        assert!(!sink
+            .events()
+            .iter()
+            .any(|e| matches!(e, AgentEvent::SessionHandoff { .. })));
+        assert_eq!(non_title_requests(&provider).len(), 2);
+        app.shutdown().await;
+        provider.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_rename_cannot_overwrite_a_manual_title_or_outlive_review() {
+    for case in ["deny", "rename", "archive", "cancel"] {
+        let provider = MockProvider::start(vec![]).await;
+        let fixture = enabled(&provider);
+        let (app, sink) = start_runtime(&fixture).await;
+        let db = repo(&fixture);
+        let target = app.new_session().await.unwrap().session.id;
+        app.rename_session("Original").await.unwrap();
+        let source = app.new_session().await.unwrap().session.id;
+        app.rename_session("Source").await.unwrap();
+        script(
+            &provider,
+            vec![
+                tool(json!({"action":"rename","session_id":target,"title":"Requested"})),
+                answer(),
+            ],
+        );
+        app.send_prompt("Rename another chat").await.unwrap();
+        let request = approval(&sink, source).await;
+        match case {
+            "deny" => assert!(app
+                .reply_permission(&request.id.to_string(), PermissionDecision::Deny)
+                .await
+                .unwrap()),
+            "rename" => {
+                db.update_session_title(target, "Edited by hand").unwrap();
+                allow(&app, &request).await;
+            }
+            "archive" => {
+                db.set_session_archived(target, true).unwrap();
+                allow(&app, &request).await;
+            }
+            _ => {
+                app.cancel_turn().await.unwrap();
+            }
+        }
+        wait_until_idle(&app, EVENT_TIMEOUT).await;
+        let row = db.get_session(target).unwrap().unwrap();
+        assert_eq!(
+            row.title,
+            if case == "rename" {
+                "Edited by hand"
+            } else {
+                "Original"
+            }
+        );
+        assert!(!sink
+            .events()
+            .iter()
+            .any(|e| matches!(e,AgentEvent::SessionUpdated{session_id,..} if *session_id==target)));
+        assert!(db.load_messages(target).unwrap().is_empty());
         app.shutdown().await;
         provider.shutdown().await;
     }

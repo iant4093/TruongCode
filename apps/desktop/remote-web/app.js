@@ -90,6 +90,10 @@
 
   var permissionOverlay = $('permissionOverlay');
   var permissionDialog = permissionOverlay.querySelector('.permission-dialog');
+  var permissionTitle = $('permissionTitle');
+  var permissionDesc = $('permissionDesc');
+  var defaultPermissionTitle = permissionTitle.textContent;
+  var defaultPermissionDesc = permissionDesc.textContent;
   var permissionAction = $('permissionAction');
   var permissionTarget = $('permissionTarget');
   var permissionDescRow = $('permissionDescRow');
@@ -2880,9 +2884,10 @@
   function syncPermissionButtons() {
     var p = state.permission;
     var busy = p.submitting || p.awaiting;
+    var missingPreview = missingRenamePreview(pendingPermissions()[0]);
     permButtons.forEach(function (btn) {
       var chosen = p.chosen === btn.dataset.decision;
-      btn.disabled = busy;
+      btn.disabled = busy || (btn === permAllowBtn && missingPreview);
       btn.classList.toggle('is-busy', busy && chosen);
       btn.setAttribute('aria-busy', busy && chosen ? 'true' : 'false');
       var sp = btn.querySelector('.btn-spinner');
@@ -2919,6 +2924,14 @@
     return req && req.action === 'subagent' && str(req.target).replace(/\\/g, '/').startsWith('session://');
   }
 
+  function chatRename(req) {
+    return !!chatHandoff(req) && /^session:\/\/rename(?:\/|$)/.test(str(req.target).replace(/\\/g, '/'));
+  }
+
+  function missingRenamePreview(req) {
+    return chatRename(req) && !str(req.description).trim();
+  }
+
   function requiresOneTimeConsent(req) {
     return chatHandoff(req) || (req.action === 'read' && str(req.target).replace(/\\/g, '/').startsWith('history://calls/'));
   }
@@ -2951,14 +2964,21 @@
       syncInert();
     }
     permAlwaysBtn.hidden = requiresOneTimeConsent(req);
-    permissionAction.textContent = chatHandoff(req) ? 'Chat handoff' : actionLabel(req.action);
+    var rename = chatRename(req);
+    permissionTitle.textContent = rename ? 'Review chat rename' : defaultPermissionTitle;
+    permissionDesc.textContent = missingRenamePreview(req) ? 'Rename details are missing. Deny the request and ask the agent to try again.' :
+      rename ? 'Check the chat ID and both titles. Allow once approves only this title change.' : defaultPermissionDesc;
+    permissionAction.textContent = rename ? 'Chat rename' : chatHandoff(req) ? 'Chat handoff' : actionLabel(req.action);
     var target = str(req.target);
     permissionTarget.textContent = target || '(not specified)';
     permissionTarget.title = target;
     var detail = str(pick(req, 'description', 'detail', 'reason'));
     permissionDescRow.hidden = !detail;
     permissionDetail.style.whiteSpace = 'pre-wrap';
+    permissionDetail.style.unicodeBidi = 'plaintext';
     permissionDetail.textContent = detail;
+    permissionDialog.setAttribute('aria-describedby', chatHandoff(req) && detail.trim() ?
+      'permissionDesc permissionDetail' : 'permissionDesc');
     if (pending.length > 1) {
       permissionQueue.hidden = false;
       permissionQueue.textContent = '1 of ' + pending.length;
@@ -2968,14 +2988,18 @@
     }
     syncPermissionButtons();
     if (isNew) {
-      announce('Permission required: ' + actionLabel(req.action) + (target ? ' — ' + target : ''));
-      window.requestAnimationFrame(function () {
-        if (!permissionOverlay.hidden) {
-          try {
-            (chatHandoff(pendingPermissions()[0]) ? permissionDialog : permAllowBtn).focus({ preventScroll: true });
-          } catch (_) {}
-        }
-      });
+      announce('Permission required: ' + permissionAction.textContent + (target ? ' — ' + target : ''));
+      permissionDialog.scrollTop = 0;
+      // A queued handoff must never inherit focus from the previous Allow button.
+      if (chatHandoff(req)) {
+        permissionDialog.focus({ preventScroll: true });
+      } else {
+        window.requestAnimationFrame(function () {
+          if (!permissionOverlay.hidden && state.permission.requestId === reqId) {
+            permAllowBtn.focus({ preventScroll: true });
+          }
+        });
+      }
     }
   }
 
@@ -3285,6 +3309,7 @@
     var req = pending[0];
     if (!req || p.requestId !== String(req.id)) return;
     if (decision === 'allow_always' && requiresOneTimeConsent(req)) return;
+    if (decision === 'allow' && missingRenamePreview(req)) return;
     p.submitting = true;
     p.chosen = decision;
     p.error = null;
@@ -3311,15 +3336,15 @@
         return;
       }
       if (err && (err.kind === 'network' || err.kind === 'timeout')) registerNetworkFailure(false);
-      if (state.permission.open) {
+      if (state.permission.open && state.permission.requestId === String(requestId)) {
         state.permission.submitting = false;
         state.permission.awaiting = false;
         state.permission.chosen = null;
         state.permission.error = err && err.message ? err.message : 'Couldn’t send your decision. Please try again.';
         syncPermissionButtons();
         window.requestAnimationFrame(function () {
-          if (permissionOverlay.hidden) return;
-          if (!permissionOverlay.contains(document.activeElement)) {
+          if (permissionOverlay.hidden || state.permission.requestId !== String(requestId)) return;
+          if (chatHandoff(req) || !permissionOverlay.contains(document.activeElement)) {
             try {
               (chatHandoff(pendingPermissions()[0]) ? permissionDialog : permAllowBtn).focus({ preventScroll: true });
             } catch (_) {}
@@ -3876,7 +3901,16 @@
 
     // Permission alertdialog
     permButtons.forEach(function (btn) {
-      btn.addEventListener('click', function () {
+      // A poll can replace the queue head between pointer-down and release.
+      var pressedFor = null;
+      btn.addEventListener('pointerdown', function () {
+        pressedFor = state.permission.requestId;
+      });
+      btn.addEventListener('click', function (event) {
+        var stale = pressedFor !== null && pressedFor !== state.permission.requestId;
+        pressedFor = null;
+        if (event.detail && stale) return;
+        if (event.detail > 1 && chatHandoff(pendingPermissions()[0])) return;
         void submitPermission(btn.dataset.decision);
       });
     });
@@ -4048,6 +4082,10 @@
   }
 
   function onGlobalKeydown(e) {
+    if (!permissionOverlay.hidden && e.repeat && (e.key === 'Enter' || e.key === ' ')) {
+      e.preventDefault();
+      return;
+    }
     if (e.key === 'Escape') {
       if (!permissionOverlay.hidden) {
         // A pending permission is blocking: Escape must not silently deny or dismiss it.

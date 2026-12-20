@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import type { AgentEvent, WorkspaceSnapshot } from '../contract';
 import { setFieldValue } from '../lib/fieldEdit';
+import { saveAccessModes } from '../lib/accessMode';
 import { draftStorageKey, loadDrafts, saveDrafts } from '../lib/drafts';
 import { assistantMessage, session, snapshot, textPart, userMessage, SESSION_ID_2 } from './fixtures';
 
@@ -154,6 +155,107 @@ it('preserves the editor and selection across the first received prompt, streami
   expect(input().value).toBe('Still editing');
   expect(loadDrafts()[draftStorageKey(receiver.id)]).toBe('Still editing');
   expect(calls('send_prompt')).toHaveLength(0);
+});
+
+it.each(['allow', 'deny'] as const)('waits for explicit rename review under Accept all and applies remote %s', async (decision) => {
+  saveAccessModes({ [sender.id]: 'acceptAll', [receiver.id]: 'acceptAll' });
+  await mount(snapshot({
+    sessions: [sender, receiver], session: sender,
+    busy: true, running_session_ids: [sender.id], running_session_id: sender.id,
+    messages: [userMessage('source', 'In progress', 1, sender.id)],
+  }));
+  await draft('Follow-up draft');
+  const editor = input();
+  const request = {
+    id: 'pending-rename', action: 'subagent', session_id: sender.id, target: 'session://rename/' + receiver.id,
+    description: 'Workspace /work/demo\nRename chat ' + receiver.id +
+      '\nCurrent title: "Independent review"\nNew title: "Approved review"',
+  } as const;
+  await emit({ type: 'permission_requested', request });
+  const modal = get('[role=alertdialog]');
+  expect(document.activeElement).toBe(modal);
+  expect(get('#permission-preview').textContent).toBe(request.description);
+  for (const key of ['Enter', ' ', 'y', 'a', 'C']) {
+    await act(async () => {
+      modal.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+    });
+  }
+  expect(calls('reply_permission')).toHaveLength(0);
+  expect(row().textContent).toContain(receiver.title);
+  await emit({ type: 'permission_resolved', request_id: request.id, decision });
+  expect(get('[role=alertdialog]')).toBeNull();
+  // Resolution alone must not change the title. The host still has to
+  // validate the reviewed chat and commit the rename.
+  expect(row().textContent).toContain(receiver.title);
+  if (decision === 'allow') {
+    await emit({ type: 'session_updated', session_id: receiver.id, title: 'Approved review',
+      updated_at: receiver.updated_at + 5 });
+    expect(row().textContent).toContain('Approved review');
+  }
+  expect(input()).toBe(editor);
+  expect(editor.value).toBe('Follow-up draft');
+  expect(document.activeElement).toBe(editor);
+  expect(calls('load_session')).toHaveLength(0);
+  expect(calls('send_prompt')).toHaveLength(0);
+});
+
+it('updates a hidden chat title without disturbing the focused draft or either live stream', async () => {
+  await mount(snapshot({
+    sessions: [sender, receiver], session: sender,
+    busy: true, running_session_ids: [sender.id], running_session_id: sender.id,
+    messages: [userMessage('source', 'In progress', 1, sender.id)],
+  }));
+  const current = { ...delta, session_id: sender.id, message_id: 'source-answer', delta: 'Part one' };
+  await emit(handoff, delta, current);
+  await frame();
+  await draft('Draft for the original chat');
+  const editor = input();
+  editor.setSelectionRange(3, 8);
+  const updated = {
+    type: 'session_updated', session_id: receiver.id, title: 'Renamed review', updated_at: receiver.updated_at + 5,
+  } as const;
+  await emit(updated);
+  // The next control event flushes both streams, including on a hidden window.
+  await emit({ ...current, delta: ' and two' }, { ...delta, delta: ' background' },
+    { ...updated, session_id: sender.id, title: 'New source title' });
+  expect(get('.session-row[data-session-id="' + sender.id + '"]').textContent).toContain('New source title');
+  expect(row().textContent).toContain(updated.title);
+  expect(row().textContent).not.toContain(receiver.title);
+  expect(row().querySelector('.session-row-running')).not.toBeNull();
+  expect(get('.md-streaming').textContent).toContain('Part one and two');
+  expect(get('.workbench-scroll').textContent).not.toContain(delta.delta);
+  expect(input()).toBe(editor);
+  expect(document.activeElement).toBe(editor);
+  expect(editor.value).toBe('Draft for the original chat');
+  expect([editor.selectionStart, editor.selectionEnd]).toEqual([3, 8]);
+  expect(calls('bootstrap')).toHaveLength(1);
+  for (const name of ['load_session', 'send_prompt', 'rename_session']) expect(calls(name)).toHaveLength(0);
+
+  const renamed = { ...receiver, title: updated.title, updated_at: updated.updated_at };
+  const original = host.invoke.getMockImplementation()!;
+  host.invoke.mockImplementation(async (name: string, ...args: unknown[]) => name === 'load_session' ?
+    { ...admitted(), sessions: [sender, renamed], session: renamed, running_session_ids: [sender.id, receiver.id] } :
+    original(name, ...args));
+  await act(async () => row().click());
+  expect(row().textContent).toContain(updated.title);
+  expect(get('.md-streaming').textContent).toContain('Still reviewing background');
+  expect(loadDrafts()[draftStorageKey(sender.id)]).toBe('Draft for the original chat');
+});
+
+it('leaves a blank draft alone when a hidden session is renamed and ignores unknown titles', async () => {
+  await mount(snapshot({ sessions: [sender, receiver], session: null }));
+  await draft('New chat draft');
+  const editor = input();
+  const update = {
+    type: 'session_updated', session_id: receiver.id, title: 'Approved title', updated_at: receiver.updated_at + 5,
+  } as const;
+  await emit(update, { ...update, session_id: own.id, title: 'Unknown title' });
+  expect(row().textContent).toContain(update.title);
+  expect(container.textContent).not.toContain('Unknown title');
+  expect(input()).toBe(editor);
+  expect(document.activeElement).toBe(editor);
+  expect(editor.value).toBe('New chat draft');
+  expect(calls('load_session')).toHaveLength(0);
 });
 
 it('keeps shell text unsent and intact if a first prompt arrives while editing it', async () => {

@@ -3661,9 +3661,7 @@ impl AppRuntime {
         }
         {
             let mut state = self.inner.lock().await;
-            if let Some(target) = expected {
-                target.check(&state)?;
-            }
+            let reviewed = expected.map(|target| target.check(&state)).transpose()?;
             let session = state
                 .session
                 .as_ref()
@@ -3672,10 +3670,22 @@ impl AppRuntime {
                 .runtime
                 .as_ref()
                 .ok_or_else(|| state.unavailable_error())?;
-            let updated = runtime
-                .repository
-                .update_session_title(session.id, title)
-                .map_err(|error| format!("failed to rename session `{}`: {error}", session.id))?;
+            let updated = if let Some(reviewed) = reviewed {
+                if reviewed.title == title {
+                    reviewed
+                } else {
+                    runtime
+                        .repository
+                        .rename_reviewed_session(&reviewed, title)
+                        .map_err(|error| format!("Could not rename the chat: {error}"))?
+                        .ok_or("The chat changed. Request a new title suggestion.")?
+                }
+            } else {
+                runtime
+                    .repository
+                    .update_session_title(session.id, title)
+                    .map_err(|error| format!("failed to rename session {}: {error}", session.id))?
+            };
             state.session = Some(updated);
         }
         self.snapshot().await

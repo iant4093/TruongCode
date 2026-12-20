@@ -448,10 +448,17 @@ impl PermissionEngine {
             PermissionMode::Interactive => {
                 let mut request = request;
                 if let Some(description) = consent {
-                    // The desktop constructs the complete, reviewed handoff
-                    // preview. Never replace it with a generic label.
-                    if request.action != PermissionAction::Subagent || request.description.is_none()
-                    {
+                    // The host constructs a complete session preview. Without
+                    // one, a generic fallback would obscure the actual action.
+                    if request.action == PermissionAction::Subagent {
+                        if request
+                            .description
+                            .as_deref()
+                            .is_none_or(|value| value.trim().is_empty())
+                        {
+                            return Ok(PermissionDecision::Deny);
+                        }
+                    } else {
                         request.description = Some(description.into());
                     }
                 }
@@ -688,6 +695,9 @@ fn one_time_consent_description(action: PermissionAction, target: &str) -> Optio
         target
     };
     match action {
+        PermissionAction::Subagent if target.starts_with("session://rename/") => {
+            Some("Review the current and proposed chat titles before renaming this chat once.")
+        }
         PermissionAction::Subagent if target.starts_with("session://") => Some(
             "Control a different chat once. This can start a billed turn or stop running work.",
         ),

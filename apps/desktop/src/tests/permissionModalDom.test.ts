@@ -245,6 +245,59 @@ describe('PermissionModal — T60 accept all in this chat', () => {
     expect(onDecide).toHaveBeenCalledExactlyOnceWith('allow');
   });
 
+  it.each(['allow', 'deny'])('requires a deliberate chat rename decision under Accept all (%s)', async (decision) => {
+    const target = '33333333-3333-4333-8333-333333333333';
+    const description = 'Workspace /workspace\nRename chat ' + target +
+      '\nCurrent title: "Previous name"\nNew title: "<b>Next name</b>"';
+    const { onDecide, onAcceptAllInChat } = render({
+      request: { ...REQUEST, action: 'subagent', target: 'session://rename/' + target, description },
+      accessMode: 'acceptAll',
+    });
+    const dialog = container.querySelector('[role=alertdialog]');
+    const [allow, deny] = decisionButtons();
+    expect(document.activeElement).toBe(dialog);
+    expect(dialog?.getAttribute('aria-describedby')).toContain('permission-preview');
+    expect(container.querySelector('#permission-title')?.textContent).toBe('Review chat rename');
+    expect(container.querySelector('#permission-preview')?.textContent).toBe(description);
+    expect(container.querySelector('b')).toBeNull();
+    expect(container.textContent).toContain('only this title change');
+    expect(decisionButtons().map((button) => button.dataset.decision)).toEqual(['allow', 'deny']);
+    expect(allow.querySelector('kbd')).toBeNull();
+    await act(async () => {
+      for (const k of ['Enter', ' ', 'y', 'a', 'C']) key(k);
+    });
+    expect(onDecide).not.toHaveBeenCalled();
+    act(() => { dialog!.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'Tab', shiftKey: true, bubbles: true, cancelable: true,
+    })); });
+    expect(document.activeElement).toBe(deny);
+    act(() => key('Tab'));
+    expect(document.activeElement).toBe(allow);
+    for (const k of ['Enter', ' ']) {
+      const repeat = new KeyboardEvent('keydown', { key: k, repeat: true, bubbles: true, cancelable: true });
+      allow.dispatchEvent(repeat);
+      expect(repeat.defaultPrevented).toBe(true);
+    }
+    await act(async () => decision === 'allow' ? allow.click() : key('Escape'));
+    expect(onDecide).toHaveBeenCalledExactlyOnceWith(decision);
+    expect(onAcceptAllInChat).not.toHaveBeenCalled();
+  });
+
+  it('leaves a chat rename with no preview deny-only', async () => {
+    const { onDecide } = render({
+      request: { ...REQUEST, action: 'subagent', target: 'session://rename/id', description: ' ' },
+    });
+    const [allow, deny] = decisionButtons();
+    expect(container.textContent).toContain('Rename details are missing');
+    expect(allow.disabled).toBe(true);
+    await act(async () => {
+      allow.click();
+      key('y');
+      deny.click();
+    });
+    expect(onDecide).toHaveBeenCalledExactlyOnceWith('deny');
+  });
+
   it('offers only explicit decisions for tool summaries even with Accept all enabled', async () => {
     const { onDecide, onAcceptAllInChat } = render({
       accessMode: 'acceptAll',
