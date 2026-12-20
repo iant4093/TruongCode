@@ -280,7 +280,10 @@ describe('auto-approval decision matrix (mode × action)', () => {
   });
 
   it('keeps chat handoffs out of every bulk approval without changing ordinary delegation', () => {
-    for (const target of ['session://create', 'session://prompt/id', 'session://interrupt/id', 'session://rename/id']) {
+    for (const target of [
+      'session://create', 'session://prompt/id', 'session://interrupt/id', 'session://rename/id',
+      'session://worktree_list', 'session://worktree_create/task',
+    ]) {
       for (const mode of ['ask', 'acceptEdits', 'acceptAll'] as const) {
         expect(permissionAutoApproved(mode, { action: 'subagent', target })).toBe(false);
         expect(permissionAutoApproved(mode, { action: 'subagent', target: target.replaceAll('/', '\\') })).toBe(false);

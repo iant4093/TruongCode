@@ -25,6 +25,10 @@ fn command(root: &Path) -> Command {
             cmd.env_remove(name);
         }
     }
+    harden(cmd)
+}
+
+pub(super) fn harden(mut cmd: Command) -> Command {
     cmd.env("GIT_CONFIG_NOSYSTEM", "1")
         .env(
             "GIT_CONFIG_GLOBAL",
@@ -73,7 +77,16 @@ fn inspect<T>(
     expected: i32,
     check: impl FnOnce(BufReader<ChildStdout>) -> Result<T, WorktreeError>,
 ) -> Result<T, WorktreeError> {
-    let mut child = command(root)
+    inspect_command(command(root), args, expected, check)
+}
+
+pub(super) fn inspect_command<T>(
+    mut command: Command,
+    args: &[&str],
+    expected: i32,
+    check: impl FnOnce(BufReader<ChildStdout>) -> Result<T, WorktreeError>,
+) -> Result<T, WorktreeError> {
+    let mut child = command
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -102,7 +115,7 @@ fn inspect<T>(
     Ok(checked)
 }
 
-fn link(meta: &fs::Metadata) -> bool {
+pub(super) fn link(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -189,7 +202,7 @@ fn check_index(root: &Path, mut rows: impl BufRead) -> Result<(), WorktreeError>
 
 // A valid .git file can still belong to a sibling checkout. Bind both
 // directions of the link, including repositories using relative gitdirs.
-fn verify_links(root: &Path, admin: &Path) -> Result<(), WorktreeError> {
+pub(super) fn verify_links(root: &Path, admin: &Path) -> Result<(), WorktreeError> {
     let pointer = root.join(".git");
     let back = admin.join("gitdir");
     for file in [&pointer, &back, &admin.join("index")] {

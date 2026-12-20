@@ -11,7 +11,7 @@
 import { Fragment, useEffect, useRef, useState } from 'react';
 import { ShieldAlert, ShieldCheck } from 'lucide-react';
 import type { PermissionDecision, PermissionRequest } from '../contract';
-import { type AccessMode, accessModeLabel, isChatHandoff, requiresOneTimeConsent } from '../lib/accessMode';
+import { type AccessMode, accessModeLabel, isChatHandoff, requiresOneTimeConsent, sessionReview } from '../lib/accessMode';
 import {
   ACCEPT_ALL_IN_CHAT_HINT,
   PERMISSION_CHOICES,
@@ -54,8 +54,8 @@ export function PermissionModal({
   onAcceptAllInChat?: () => Promise<{ ok: boolean; message?: string }>;
 }) {
   const handoff = isChatHandoff(request);
-  const rename = handoff && /^session:\/\/rename(?:\/|$)/.test(request.target.replaceAll('\\', '/'));
-  const missingPreview = rename && !request.description?.trim();
+  const review = sessionReview(request);
+  const missingPreview = review?.missingPreview ?? false;
   const onceOnly = explicitOnceOnly || requiresOneTimeConsent(request);
   const onAcceptAllInChat = onceOnly ? undefined : acceptAll;
   const [submitting, setSubmitting] = useState(false);
@@ -228,12 +228,10 @@ export function PermissionModal({
             <ShieldAlert size={18} />
           </span>
           <div>
-            <h3 id="permission-title">{rename ? 'Review chat rename' : 'Permission required'}</h3>
+            <h3 id="permission-title">{review?.title ?? 'Permission required'}</h3>
             <p id="permission-desc">
-              {missingPreview ? 'Rename details are missing. Deny the request and ask the agent to try again.' :
-                rename ? 'Check the chat ID and both titles. Allow once approves only this title change.' :
-                handoff ? 'Review the destination and action before allowing this handoff.' :
-                'Paused before the action below. Choose how to continue.'}
+              {review?.description ?? (handoff ? 'Review the destination and action before allowing this handoff.' :
+                'Paused before the action below. Choose how to continue.')}
             </p>
           </div>
         </div>
@@ -242,7 +240,7 @@ export function PermissionModal({
           <div className="permission-row">
             <span className="permission-label">Action</span>
             <span className="permission-value">
-              <Badge tone="warn">{rename ? 'Chat rename' : handoff ? 'Chat handoff' : permissionActionLabel(request.action)}</Badge>
+              <Badge tone="warn">{review?.label ?? (handoff ? 'Chat handoff' : permissionActionLabel(request.action))}</Badge>
             </span>
           </div>
           <div className="permission-row">
@@ -305,7 +303,10 @@ export function PermissionModal({
                   className={`${choiceClass(choice.tone)}${pendingChoice ? ' is-chosen' : ''}`}
                   data-decision={choice.decision}
                   disabled={submitting || awaiting || (missingPreview && choice.decision === 'allow')}
-                  onClick={() => void decide(choice.decision)}
+                  onClick={(event) => {
+                    if (handoff && event.detail > 1) return;
+                    void decide(choice.decision);
+                  }}
                 >
                   {!(handoff && choice.decision === 'allow') &&
                     <kbd className="keycap choice-key">{choice.hint}</kbd>}

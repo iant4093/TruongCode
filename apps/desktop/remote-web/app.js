@@ -2884,10 +2884,10 @@
   function syncPermissionButtons() {
     var p = state.permission;
     var busy = p.submitting || p.awaiting;
-    var missingPreview = missingRenamePreview(pendingPermissions()[0]);
+    var review = sessionReview(pendingPermissions()[0]);
     permButtons.forEach(function (btn) {
       var chosen = p.chosen === btn.dataset.decision;
-      btn.disabled = busy || (btn === permAllowBtn && missingPreview);
+      btn.disabled = busy || !!(btn === permAllowBtn && review && review.missingPreview);
       btn.classList.toggle('is-busy', busy && chosen);
       btn.setAttribute('aria-busy', busy && chosen ? 'true' : 'false');
       var sp = btn.querySelector('.btn-spinner');
@@ -2924,12 +2924,49 @@
     return req && req.action === 'subagent' && str(req.target).replace(/\\/g, '/').startsWith('session://');
   }
 
-  function chatRename(req) {
-    return !!chatHandoff(req) && /^session:\/\/rename(?:\/|$)/.test(str(req.target).replace(/\\/g, '/'));
+  var SESSION_REVIEWS = {
+    rename: {
+      title: 'Review chat rename',
+      label: 'Chat rename',
+      description: 'Check the chat ID and both titles. Allow once approves only this title change.',
+      missing: 'Rename details are missing.',
+    },
+    worktree_list: {
+      title: 'Review worktree list',
+      label: 'List worktrees',
+      description: 'Allow once shares the listed worktree names, branches, commit IDs and status with the agent.',
+      missing: 'Worktree details are missing.',
+    },
+    worktree_create: {
+      title: 'Review worktree creation',
+      label: 'Create worktree',
+      description: 'Check the repository, name, branch, destination and base commit. Allow once creates one worktree. ' +
+        'Your chat stays here. No hooks or startup scripts run.',
+      missing: 'Worktree details are missing.',
+    },
+  };
+
+  function sessionReview(req) {
+    if (!chatHandoff(req)) return null;
+    var operation = str(req.target).replace(/\\/g, '/').split('/', 3)[2];
+    if (!Object.prototype.hasOwnProperty.call(SESSION_REVIEWS, operation)) return null;
+    var copy = SESSION_REVIEWS[operation];
+    var missingPreview = typeof req.description !== 'string' || !req.description.trim();
+    return {
+      title: copy.title,
+      label: copy.label,
+      description: missingPreview ? copy.missing + ' Deny the request and ask the agent to try again.' : copy.description,
+      missingPreview: missingPreview,
+    };
   }
 
-  function missingRenamePreview(req) {
-    return chatRename(req) && !str(req.description).trim();
+  // A pending request may survive a desktop chat switch. Review it again in
+  // its new context before accepting a tap or applying an outstanding reply.
+  function reviewContext(req) {
+    if (!sessionReview(req)) return null;
+    var snap = snapshot();
+    return JSON.stringify([snap.workspacePath, snap.session && snap.session.id,
+      pickField(req, 'sessionId', 'session_id'), req.target, req.description]);
   }
 
   function requiresOneTimeConsent(req) {
@@ -2944,7 +2981,8 @@
     }
     var req = pending[0];
     var reqId = req.id != null ? String(req.id) : '';
-    var isNew = !state.permission.open || state.permission.requestId !== reqId;
+    var context = reviewContext(req);
+    var isNew = !state.permission.open || state.permission.requestId !== reqId || state.permission.context !== context;
     if (isNew) {
       var prevFocus = document.activeElement && remoteApp.contains(document.activeElement) ? document.activeElement : null;
       closeDrawer(false);
@@ -2954,6 +2992,7 @@
       state.permission = {
         open: true,
         requestId: reqId,
+        context: context,
         submitting: false,
         awaiting: false,
         chosen: null,
@@ -2964,11 +3003,10 @@
       syncInert();
     }
     permAlwaysBtn.hidden = requiresOneTimeConsent(req);
-    var rename = chatRename(req);
-    permissionTitle.textContent = rename ? 'Review chat rename' : defaultPermissionTitle;
-    permissionDesc.textContent = missingRenamePreview(req) ? 'Rename details are missing. Deny the request and ask the agent to try again.' :
-      rename ? 'Check the chat ID and both titles. Allow once approves only this title change.' : defaultPermissionDesc;
-    permissionAction.textContent = rename ? 'Chat rename' : chatHandoff(req) ? 'Chat handoff' : actionLabel(req.action);
+    var review = sessionReview(req);
+    permissionTitle.textContent = review ? review.title : defaultPermissionTitle;
+    permissionDesc.textContent = review ? review.description : defaultPermissionDesc;
+    permissionAction.textContent = review ? review.label : chatHandoff(req) ? 'Chat handoff' : actionLabel(req.action);
     var target = str(req.target);
     permissionTarget.textContent = target || '(not specified)';
     permissionTarget.title = target;
@@ -3307,9 +3345,11 @@
     if (!p.open || p.submitting || p.awaiting) return;
     var pending = pendingPermissions();
     var req = pending[0];
-    if (!req || p.requestId !== String(req.id)) return;
+    if (!req || p.requestId !== String(req.id) || p.context !== reviewContext(req)) return;
+    if (state.actionInFlight === 'permission') return;
     if (decision === 'allow_always' && requiresOneTimeConsent(req)) return;
-    if (decision === 'allow' && missingRenamePreview(req)) return;
+    var review = sessionReview(req);
+    if (decision === 'allow' && review && review.missingPreview) return;
     p.submitting = true;
     p.chosen = decision;
     p.error = null;
@@ -3320,6 +3360,7 @@
     var requestId = req.id;
     try {
       var data = await request('/api/permission', { method: 'POST', body: { requestId: requestId, decision: decision } });
+      if (review && state.permission !== p) return;
       if (!isStatePayload(data)) throw new ApiError('bad', 'The server returned an unexpected response.', 0);
       state.pollFailures = 0;
       if (state.connection !== 'live') setConnection('live');
@@ -3336,14 +3377,14 @@
         return;
       }
       if (err && (err.kind === 'network' || err.kind === 'timeout')) registerNetworkFailure(false);
-      if (state.permission.open && state.permission.requestId === String(requestId)) {
+      if (state.permission === p && p.open) {
         state.permission.submitting = false;
         state.permission.awaiting = false;
         state.permission.chosen = null;
         state.permission.error = err && err.message ? err.message : 'Couldn’t send your decision. Please try again.';
         syncPermissionButtons();
         window.requestAnimationFrame(function () {
-          if (permissionOverlay.hidden || state.permission.requestId !== String(requestId)) return;
+          if (permissionOverlay.hidden || state.permission !== p) return;
           if (chatHandoff(req) || !permissionOverlay.contains(document.activeElement)) {
             try {
               (chatHandoff(pendingPermissions()[0]) ? permissionDialog : permAllowBtn).focus({ preventScroll: true });
@@ -3904,10 +3945,10 @@
       // A poll can replace the queue head between pointer-down and release.
       var pressedFor = null;
       btn.addEventListener('pointerdown', function () {
-        pressedFor = state.permission.requestId;
+        pressedFor = state.permission;
       });
       btn.addEventListener('click', function (event) {
-        var stale = pressedFor !== null && pressedFor !== state.permission.requestId;
+        var stale = pressedFor !== null && pressedFor !== state.permission;
         pressedFor = null;
         if (event.detail && stale) return;
         if (event.detail > 1 && chatHandoff(pendingPermissions()[0])) return;

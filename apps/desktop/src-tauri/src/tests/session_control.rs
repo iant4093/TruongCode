@@ -292,6 +292,11 @@ async fn invalid_worker_foreign_archived_self_credentials_and_unsafe_text_never_
         json!({"action":"rename","title":"x".repeat(121)}),
         json!({"action":"rename","title":"Name","prompt":"Unreviewed"}),
         json!({"action":"rename","session_id":target,"title":"Other"}),
+        json!({"action":"worktree_create","name":"../escape"}),
+        json!({"action":"worktree_create","name":"desktop-test-key"}),
+        json!({"action":"worktree_create","name":"danger","directory":"/tmp"}),
+        json!({"action":"worktree_list","name":"unknown"}),
+        json!({"action":"worktree_remove","name":"project"}),
         json!({"action":"create","directory":"../other"}),
         json!({"action":"create","model":"not-a-model"}),
         json!({"action":"interrupt","session_id":target,"text":"ignored?"}),
@@ -653,6 +658,147 @@ async fn pending_rename_cannot_overwrite_a_manual_title_or_outlive_review() {
             .iter()
             .any(|e| matches!(e,AgentEvent::SessionUpdated{session_id,..} if *session_id==target)));
         assert!(db.load_messages(target).unwrap().is_empty());
+        app.shutdown().await;
+        provider.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worktree_create_and_list_each_need_review_and_never_switch_or_send_paths() {
+    let provider = MockProvider::start(vec![]).await;
+    let fixture = enabled(&provider);
+    let project = &fixture.paths.project_config;
+    let body = std::fs::read_to_string(project).unwrap();
+    std::fs::write(
+        project,
+        format!("{body}\n[worktree]\nstartup = 'echo unsafe > started.txt'\n"),
+    )
+    .unwrap();
+    init_git_workspace(&fixture.workspace);
+    std::fs::write(
+        fixture.workspace.join("untracked.txt"),
+        "private uncommitted data",
+    )
+    .unwrap();
+    let (app, sink) = start_runtime(&fixture).await;
+    let start = app.list_worktrees().await.unwrap();
+    let head = start.worktrees[0].head.clone().unwrap();
+    let destination = Path::new(&start.worktrees_dir).join("delta");
+    let first = app.new_session().await.unwrap().session.id;
+    app.rename_session("Create").await.unwrap();
+    script(
+        &provider,
+        vec![
+            tool(json!({"action":"worktree_create","name":"delta"})),
+            answer(),
+        ],
+    );
+    app.send_prompt("Prepare a checkout").await.unwrap();
+    let request = approval(&sink, first).await;
+    assert_eq!(request.target, "session://worktree_create/delta");
+    let preview = request.description.as_deref().unwrap();
+    for expected in [
+        head.as_str(),
+        "truongcode/delta",
+        "Destination",
+        "No startup script",
+    ] {
+        assert!(preview.contains(expected), "{preview}");
+    }
+    assert!(!destination.exists());
+    assert_eq!(app.list_worktrees().await.unwrap().worktrees.len(), 1);
+    allow(&app, &request).await;
+    wait_for_turn_finished(&sink, first, EVENT_TIMEOUT).await;
+    let before = wait_until_idle(&app, EVENT_TIMEOUT).await;
+    assert_eq!(before.session.unwrap().id, first);
+    assert!(destination.join("opencode.toml").is_file());
+    assert!(!destination.join("untracked.txt").exists());
+    assert!(!destination.join("started.txt").exists());
+    let rows = app.list_worktrees().await.unwrap();
+    assert_eq!(rows.worktrees.len(), 2);
+    assert_eq!(rows.worktrees[1].head.as_deref(), Some(head.as_str()));
+    assert!(!rows.worktrees[1].is_current);
+    let second = app.new_session().await.unwrap().session.id;
+    app.rename_session("List").await.unwrap();
+    script(
+        &provider,
+        vec![tool(json!({"action":"worktree_list"})), answer()],
+    );
+    app.send_prompt("List checkouts").await.unwrap();
+    let request = approval(&sink, second).await;
+    assert_eq!(request.target, "session://worktree_list");
+    let preview = request.description.as_deref().unwrap();
+    assert!(
+        preview.contains("truongcode/delta") && preview.contains(&head),
+        "{preview}"
+    );
+    assert!(!preview.contains(&rows.worktrees_dir));
+    allow(&app, &request).await;
+    wait_for_turn_finished(&sink, second, EVENT_TIMEOUT).await;
+    let after = wait_until_idle(&app, EVENT_TIMEOUT).await;
+    assert_eq!(after.session.unwrap().id, second);
+    assert_eq!(after.workspace_path, before.workspace_path);
+    let requests = non_title_requests(&provider);
+    assert_eq!(requests.len(), 4);
+    for body in [&requests[1], &requests[3]] {
+        assert!(body.contains("truongcode/delta") && body.contains(&head));
+        assert!(!body.contains(&rows.worktrees_dir));
+        assert!(!body.contains("private uncommitted data"));
+    }
+    app.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn declined_or_invalidated_worktree_approval_never_creates_a_checkout_or_branch() {
+    for outcome in ["deny", "changed", "cancel", "race"] {
+        let provider = MockProvider::start(vec![]).await;
+        let fixture = enabled(&provider);
+        init_git_workspace(&fixture.workspace);
+        let (app, sink) = start_runtime(&fixture).await;
+        let first = app.new_session().await.unwrap().session.id;
+        app.rename_session("Prepare").await.unwrap();
+        let start = app.list_worktrees().await.unwrap();
+        let dest = Path::new(&start.worktrees_dir).join("review");
+        script(
+            &provider,
+            vec![
+                tool(json!({"action":"worktree_create","name":"review"})),
+                answer(),
+            ],
+        );
+        app.send_prompt("Prepare a checkout").await.unwrap();
+        let request = approval(&sink, first).await;
+        assert!(!dest.exists());
+        match outcome {
+            "deny" => assert!(app
+                .reply_permission(&request.id.to_string(), PermissionDecision::Deny)
+                .await
+                .unwrap()),
+            "cancel" => assert!(app.cancel_turn().await.unwrap()),
+            "race" => {
+                std::fs::create_dir_all(&dest).unwrap();
+                std::fs::write(dest.join("existing"), "keep").unwrap();
+                allow(&app, &request).await;
+            }
+            _ => {
+                std::fs::write(&fixture.paths.global_config, "session_control = false\n").unwrap();
+                allow(&app, &request).await;
+            }
+        }
+        wait_until_idle(&app, EVENT_TIMEOUT).await;
+        let rows = app.list_worktrees().await.unwrap();
+        assert_eq!(rows.worktrees.len(), 1);
+        assert_eq!(rows.branches, start.branches);
+        if outcome == "race" {
+            assert_eq!(
+                std::fs::read_to_string(dest.join("existing")).unwrap(),
+                "keep"
+            );
+            assert!(!dest.join(".git").exists());
+        } else {
+            assert!(!dest.exists());
+        }
         app.shutdown().await;
         provider.shutdown().await;
     }

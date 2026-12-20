@@ -1356,6 +1356,8 @@ async fn chat_control_never_inherits_a_saved_allow_and_preserves_exact_review_de
         "session://create",
         "session://interrupt/id",
         "session://rename/id",
+        "session://worktree_list",
+        "session://worktree_create/topic",
         "session://prompt/id",
     ] {
         let permit = rule(

@@ -450,6 +450,7 @@ import {
   requiresOneTimeConsent,
   rootSessionIdFor,
   saveAccessModes,
+  sessionReview,
   setChatAccessMode,
   type AccessMode,
 } from './lib/accessMode';
@@ -1514,6 +1515,11 @@ export function App() {
       next = {
         ...next, findOpen: false, findQuery: '', findIndex: 0, findTotal: 0, findRects: [], findPreviewRows: [],
       };
+    }
+    // A display switch can finish while a permission is under review. The
+    // dialog owns focus until dismissal, which already restores the composer.
+    if (next.focusSignal !== previous.focusSignal && currentPermission(next.board.permissions)) {
+      next = { ...next, focusSignal: previous.focusSignal };
     }
     if (changedOwner) {
       next = {
@@ -10188,17 +10194,28 @@ export function App() {
     request: PermissionRequest,
     decision: PermissionDecision,
   ): Promise<{ ok: boolean; message?: string }> {
+    const review = sessionReview(request);
+    if (review) {
+      const current = ref.current;
+      if (currentPermission(current.board.permissions) !== request) {
+        return { ok: false, message: 'This request is no longer pending.' };
+      }
+      if (decision !== 'deny' && (decision !== 'allow' || review.missingPreview ||
+          current.phase !== 'ready' || current.pendingSessionId !== null || current.workspaceBusy ||
+          state.composerOwner !== current.composerOwner)) {
+        return { ok: false, message: 'Review the request again after the chat finishes loading.' };
+      }
+    }
     try {
       const delivered = await replyPermission(request.id, decision);
       if (!delivered) {
-        update((s) => ({
-          ...s,
-          board: pushAlert(
-            dismissPermission(s.board, request.id),
-            'error',
-            'That permission request is no longer pending — the runtime already resolved it.',
-          ),
-        }));
+        update((s) => {
+          if (review && !s.board.permissions.includes(request)) return s;
+          const next = dismissPermission(s.board, request.id);
+          if (review && state.composerOwner !== s.composerOwner) return { ...s, board: next };
+          return { ...s, board: pushAlert(next, 'error',
+            'That permission request is no longer pending — the runtime already resolved it.') };
+        });
         return { ok: false, message: 'This request is no longer pending.' };
       }
       return { ok: true };
@@ -14706,7 +14723,7 @@ export function App() {
 
       {permissionRequest && (
         <PermissionModal
-          key={permissionRequest.id}
+          key={sessionReview(permissionRequest) ? permissionRequest.id + ':' + state.composerOwner : permissionRequest.id}
           request={permissionRequest}
           accessMode={permissionAccessMode}
           onceOnly={localShellRequest || permissionRoot === null}

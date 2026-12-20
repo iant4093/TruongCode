@@ -31,6 +31,7 @@ async function mount(initial: typeof rename[]) {
   const dialog = doc.querySelector<HTMLElement>('[role="alertdialog"]')!;
   const replies: unknown[] = [];
   let pending = initial;
+  let snapshot: { session?: { id: string } } = {};
   const request = async (path: string, init: RequestInit) => {
     if (path === '/api/auth/status') return Response.json({ authenticated: true });
     if (path === '/api/health') return Response.json({ ok: true });
@@ -38,13 +39,14 @@ async function mount(initial: typeof rename[]) {
       replies.push(JSON.parse(String(init.body)));
       pending = pending.slice(1);
     } else if (path !== '/api/state') throw new Error('Unexpected request');
-    return Response.json({ snapshot: {}, pendingPermissions: pending });
+    return Response.json({ snapshot, pendingPermissions: pending });
   };
   const run = new Function('window', 'document', 'fetch', app);
   run(browser, doc, request);
   await vi.waitFor(() => expect(byId('permissionOverlay').hidden).toBe(false));
-  const replace = (next: typeof rename) => {
+  const replace = (next: typeof rename, sessionId?: string) => {
     pending = [next];
+    if (sessionId) snapshot = { session: { id: sessionId } };
     browser.dispatchEvent(new browser.Event('online'));
   };
   return { doc, byId, dialog, allow, always, deny, replies, replace };
@@ -103,4 +105,59 @@ it('keeps missing rename details deny-only, including at the remote submission b
   deny.click();
   await vi.waitFor(() => expect(byId('permissionOverlay').hidden).toBe(true));
   expect(replies).toEqual([{ requestId: rename.id, decision: 'deny' }]);
+});
+
+const worktrees = [
+  {
+    id: 'list', target: 'session://worktree_list', action: 'subagent',
+    description: 'Workspace /work/demo\nList managed worktrees in /work/demo\nfeature <review> abcdef clean',
+    title: 'Review worktree list', label: 'List worktrees', help: 'commit IDs and status with the agent',
+  },
+  {
+    id: 'create', target: 'session://worktree_create/review', action: 'subagent',
+    description: 'Workspace C:\\work\\demo\nCreate managed worktree review\nRepository C:\\work\\demo' +
+      '\nBranch tc/review\nDestination C:\\managed\\review\nCommit ' + 'a'.repeat(40),
+    title: 'Review worktree creation', label: 'Create worktree', help: 'No hooks or startup scripts run',
+  },
+];
+
+it.each(worktrees)('keeps the full $target preview and decision on the remote page', async (review) => {
+  const { doc, byId, dialog, allow, always, replies } = await mount([review]);
+  expect(doc.activeElement).toBe(dialog);
+  expect(byId('permissionTitle').textContent).toBe(review.title);
+  expect(byId('permissionAction').textContent).toBe(review.label);
+  expect(byId('permissionDesc').textContent).toContain(review.help);
+  expect(byId('permissionDetail').textContent).toBe(review.description);
+  expect(always.hidden).toBe(true);
+  always.click();
+  expect(replies).toEqual([]);
+  allow.click();
+  await vi.waitFor(() => expect(byId('permissionOverlay').hidden).toBe(true));
+  expect(replies).toEqual([{ requestId: review.id, decision: 'allow' }]);
+});
+
+it.each(worktrees)('disables remote $target approval without details', async (review) => {
+  const { byId, allow, deny, replies } = await mount([{
+    ...review, target: review.target.replaceAll('/', '\\'), description: '\t\n',
+  }]);
+  expect(byId('permissionDesc').textContent).toContain('Worktree details are missing');
+  expect(allow.disabled).toBe(true);
+  allow.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  deny.click();
+  await vi.waitFor(() => expect(byId('permissionOverlay').hidden).toBe(true));
+  expect(replies).toEqual([{ requestId: review.id, decision: 'deny' }]);
+});
+
+it('requires a new tap after a desktop selection change even with the same pending request', async () => {
+  const review = worktrees[1];
+  const { doc, dialog, allow, deny, byId, replies, replace } = await mount([review]);
+  allow.focus();
+  allow.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+  replace(review, 'other');
+  await vi.waitFor(() => expect(doc.activeElement).toBe(dialog));
+  allow.dispatchEvent(new MouseEvent('click', { detail: 1, bubbles: true }));
+  expect(replies).toEqual([]);
+  deny.click();
+  await vi.waitFor(() => expect(byId('permissionOverlay').hidden).toBe(true));
+  expect(replies).toEqual([{ requestId: review.id, decision: 'deny' }]);
 });

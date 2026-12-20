@@ -61,6 +61,11 @@
 //! worktree metadata and the target project's `opencode.toml`.
 
 mod removal;
+mod reviewed;
+pub use reviewed::{
+    review_managed_worktrees, review_worktree_create, ManagedWorktree, ReviewedWorktreeCreate,
+    ReviewedWorktrees,
+};
 
 use std::fmt;
 use std::fs;
@@ -1011,7 +1016,7 @@ fn apply_porcelain_line(current: &mut RawWorktree, has_path: &mut bool, line: &s
     }
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct RawWorktree {
     path: String,
     head: Option<String>,
@@ -1701,6 +1706,7 @@ mod tests {
     use tempfile::TempDir;
 
     mod removal_guards;
+    mod reviewed;
 
     struct Repo {
         root: TempDir,

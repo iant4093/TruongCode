@@ -20,6 +20,8 @@ use std::{
 };
 use uuid::Uuid;
 
+mod worktrees;
+
 pub(super) const CHANGED: &str =
     "The reviewed chat, model, permissions or running work changed. No prompt was sent.";
 const UNAVAILABLE: &str = "Choose another unarchived primary chat in the same workspace.";
@@ -43,6 +45,10 @@ enum Action {
         agent: Option<String>,
         model: Option<String>,
         prompt: Option<String>,
+    },
+    WorktreeList {},
+    WorktreeCreate {
+        name: String,
     },
     Rename {
         session_id: Option<Uuid>,
@@ -90,6 +96,15 @@ impl Action {
                     }
                 }
             }
+            Self::WorktreeList {} => {}
+            Self::WorktreeCreate { name } => {
+                if name.trim() != name || crate::worktrees::validate_worktree_name(name).is_err() {
+                    return Err(refused(
+                        "Use a short, portable worktree name without path separators.",
+                    ));
+                }
+                fields.push((name, crate::worktrees::WORKTREE_NAME_MAX_CHARS, false));
+            }
             Self::Rename { title, .. } => {
                 if title.trim() != title {
                     return Err(refused(FORWARD));
@@ -110,6 +125,7 @@ impl Action {
 
 /// A weak origin prevents a cancelled or replaced turn from completing a
 /// previously approved operation, even when the same chat starts again.
+#[derive(Clone)]
 struct Origin {
     id: Uuid,
     runner: Weak<AgentRunner>,
@@ -147,7 +163,9 @@ impl Origin {
                     && turn.runner.mode() == AgentMode::Build
             })
             && self.runtime.loaded.config.session_control
-            && load_config(&self.runtime.loaded.paths).is_ok_and(|cfg| cfg.session_control)
+            && load_config(&self.runtime.loaded.paths).is_ok_and(|cfg| {
+                cfg.session_control && cfg.permissions == self.runtime.loaded.config.permissions
+            })
             && primary(&self.runtime, self.id).is_ok()
     }
 
@@ -369,11 +387,12 @@ impl Tool for SessionTool {
     }
     fn definition(&self) -> ToolDefinition {
         ToolDefinition::new(self.name(),
-            "Only at the user's explicit request, manage primary chats in this workspace. Each action needs individual approval. Rename requires a short title and an optional session_id (omit for the current chat). Only create, prompt or interrupt other independent chats. Use subagent for ordinary delegation. Create accepts optional title, existing directory, agent, catalog model and prompt. Prompt requires session_id and text, steers a running turn unless queue is true (wait up to 90 seconds). Interrupt stops the reviewed turn and its running jobs. Never forward credentials. No response is sent back automatically.",
+            "Only at the user's explicit request, manage primary chats and managed Git worktrees here. worktree_list takes no parameters and returns approved names, branch, commit and status. worktree_create takes a short name and creates a checkout from the committed HEAD, without switching chats or running startup scripts. No worktree deletion. Each action needs individual approval. Rename requires a short title and an optional session_id (omit for the current chat). Only create, prompt or interrupt other independent chats. Use subagent for ordinary delegation. Create accepts optional title, existing directory, agent, catalog model and prompt. Prompt requires session_id and text, steers a running turn unless queue is true (wait up to 90 seconds). Interrupt stops the reviewed turn and its running jobs. Never forward credentials. No response is sent back automatically.",
             json!({"type":"object","additionalProperties":false,"required":["action"],"properties":{
-                "action":{"type":"string","enum":["create","rename","prompt","interrupt"]},
+                "action":{"type":"string","enum":["create","rename","prompt","interrupt","worktree_list","worktree_create"]},
                 "session_id":{"type":"string","format":"uuid"},
                 "title":{"type":"string","maxLength":super::SESSION_TITLE_MAX_CHARS},
+                "name":{"type":"string","maxLength":crate::worktrees::WORKTREE_NAME_MAX_CHARS},
                 "directory":{"type":"string","maxLength":1024},
                 "agent":{"type":"string","maxLength":64},
                 "model":{"type":"string","maxLength":256},
@@ -437,6 +456,8 @@ impl Tool for SessionTool {
                     .with_mode(mode);
                 create(app, origin, ctx, new, directory, route, prompt).await
             }
+            Action::WorktreeList {} => worktrees::list(&app, &origin, ctx).await,
+            Action::WorktreeCreate { name } => worktrees::create(&app, origin, ctx, name).await,
             Action::Rename { session_id, title } => {
                 rename(&app, &origin, ctx, session_id.unwrap_or(origin.id), title).await
             }

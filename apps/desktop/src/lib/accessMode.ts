@@ -267,6 +267,43 @@ export function isChatHandoff({ action, target }: PermissionTarget): boolean {
   return action === 'subagent' && target.replaceAll('\\', '/').startsWith('session://');
 }
 
+const SESSION_REVIEWS = {
+  rename: {
+    title: 'Review chat rename',
+    label: 'Chat rename',
+    description: 'Check the chat ID and both titles. Allow once approves only this title change.',
+    missing: 'Rename details are missing.',
+  },
+  worktree_list: {
+    title: 'Review worktree list',
+    label: 'List worktrees',
+    description: 'Allow once shares the listed worktree names, branches, commit IDs and status with the agent.',
+    missing: 'Worktree details are missing.',
+  },
+  worktree_create: {
+    title: 'Review worktree creation',
+    label: 'Create worktree',
+    description: 'Check the repository, name, branch, destination and base commit. Allow once creates one worktree. ' +
+      'Your chat stays here. No hooks or startup scripts run.',
+    missing: 'Worktree details are missing.',
+  },
+} as const;
+
+/** The host provides the exact preview. Never infer a preview from the target. */
+export function sessionReview(request: PermissionRequest) {
+  if (!isChatHandoff(request)) return null;
+  const operation = request.target.replaceAll('\\', '/').split('/', 3)[2];
+  if (operation !== 'rename' && operation !== 'worktree_list' && operation !== 'worktree_create') return null;
+  const copy = SESSION_REVIEWS[operation];
+  const missingPreview = typeof request.description !== 'string' || !request.description.trim();
+  return {
+    title: copy.title,
+    label: copy.label,
+    description: missingPreview ? copy.missing + ' Deny the request and ask the agent to try again.' : copy.description,
+    missingPreview,
+  };
+}
+
 /** Keep in sync with requires_one_time_consent in the permission engine. */
 export function requiresOneTimeConsent({ action, target }: PermissionTarget): boolean {
   return isChatHandoff({ action, target }) ||

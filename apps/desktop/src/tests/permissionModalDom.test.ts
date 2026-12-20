@@ -298,6 +298,60 @@ describe('PermissionModal — T60 accept all in this chat', () => {
     expect(onDecide).toHaveBeenCalledExactlyOnceWith('deny');
   });
 
+  const worktrees = [
+    {
+      target: 'session://worktree_list',
+      title: 'Review worktree list',
+      description: 'Workspace /work/demo\nList managed worktrees in /work/demo\nfeature <review> abcdef clean',
+      hints: ['List worktrees', 'commit IDs and status with the agent'],
+    },
+    {
+      target: 'session://worktree_create/review',
+      title: 'Review worktree creation',
+      description: 'Workspace C:\\work\\demo\nCreate managed worktree review\nRepository C:\\work\\demo' +
+        '\nBranch tc/review\nDestination C:\\managed\\review\nCommit ' + 'a'.repeat(40),
+      hints: ['Create worktree', 'repository, name, branch, destination and base commit',
+        'Your chat stays here', 'No hooks or startup scripts run'],
+    },
+  ];
+
+  it.each(worktrees)('requires a fresh decision for $target, including under Accept all', async (config) => {
+    const { onDecide, onAcceptAllInChat } = render({
+      request: { ...REQUEST, action: 'subagent', target: config.target, description: config.description },
+      accessMode: 'acceptAll',
+    });
+    const [allow] = decisionButtons();
+    expect(document.activeElement).toBe(container.querySelector('[role=alertdialog]'));
+    expect(container.querySelector('#permission-title')?.textContent).toBe(config.title);
+    expect(container.querySelector('#permission-preview')?.textContent).toBe(config.description);
+    for (const hint of config.hints) expect(container.textContent).toContain(hint);
+    expect(decisionButtons().map((button) => button.dataset.decision)).toEqual(['allow', 'deny']);
+    expect(allow.querySelector('kbd')).toBeNull();
+    await act(async () => {
+      for (const k of ['Enter', ' ', 'y', 'a', 'C']) key(k);
+      allow.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 2 }));
+    });
+    expect(onDecide).not.toHaveBeenCalled();
+    expect(onAcceptAllInChat).not.toHaveBeenCalled();
+    await act(async () => allow.click());
+    expect(onDecide).toHaveBeenCalledExactlyOnceWith('allow');
+  });
+
+  it.each(worktrees)('requires a preview even for a Windows-style $target', async ({ target }) => {
+    const { onDecide } = render({
+      request: { ...REQUEST, action: 'subagent', target: target.replaceAll('/', '\\'), description: '\n\t' },
+    });
+    const [allow] = decisionButtons();
+    expect(container.textContent).toContain('Worktree details are missing');
+    expect(allow.disabled).toBe(true);
+    await act(async () => {
+      allow.click();
+      key('y');
+      key('Escape');
+    });
+    expect(onDecide).toHaveBeenCalledExactlyOnceWith('deny');
+  });
+
   it('offers only explicit decisions for tool summaries even with Accept all enabled', async () => {
     const { onDecide, onAcceptAllInChat } = render({
       accessMode: 'acceptAll',
