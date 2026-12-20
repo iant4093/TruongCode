@@ -1,5 +1,6 @@
 import type { AgentMode, EffortTarget, NewThreadSelection, SessionDto, WorkspaceSnapshot } from '../contract';
 import type { ModelPreset } from './modelPresets';
+import { sessionDescendants } from './sessionTree';
 import type { WorkbenchState } from './workbench';
 import type { DraftChoice } from './workspaceDrafts';
 
@@ -18,9 +19,8 @@ function runningTurn(
   if (legacy === id || running?.includes(id)) return true;
   // A command may run in a child of this chat. Unrelated background turns
   // do not own these controls.
-  return sessions.some((row) =>
-    row.parent_id === id && (row.id === legacy || running?.includes(row.id)),
-  );
+  const owned = sessionDescendants(sessions, [id]);
+  return (legacy !== null && owned.has(legacy)) || !!running?.some((turn) => owned.has(turn));
 }
 
 /** Older snapshots can report a background turn as busy even when no

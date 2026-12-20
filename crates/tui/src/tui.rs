@@ -94,6 +94,7 @@ mod mcp;
 mod media;
 mod models;
 mod navigation;
+pub(crate) mod onboarding;
 mod palette;
 mod paste;
 mod preference_store;

@@ -15,7 +15,7 @@ const CHANGED: &str = "The destination changed. Reopen credential setup and revi
 impl Host {
     fn provider_rows(&self) -> Result<Vec<crate::tui::credentials::Provider>, &'static str> {
         let loaded = &self.runtime.loaded;
-        provider_rows(&loaded.paths, &loaded.catalog.providers)
+        provider_rows(&loaded.paths, &loaded.catalog)
     }
 
     fn credential_target(&self, command: Command) -> Result<Target, &'static str> {

@@ -47,7 +47,7 @@ use crate::tui::state::{
 };
 use crate::tui::theme::Theme;
 
-mod credentials;
+pub(super) mod credentials;
 mod diagnostics;
 mod excerpt;
 mod export;

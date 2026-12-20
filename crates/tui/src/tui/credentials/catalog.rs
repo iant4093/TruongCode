@@ -1,7 +1,7 @@
 //! Never collect a key for a catalog controlled by the open project.
-use std::{collections::HashMap, fs, io, net::IpAddr};
+use std::{collections::HashMap, fs, io, net::IpAddr, path::PathBuf};
 
-use opencode_core::{ModelCatalog, ProviderSpec};
+use opencode_core::ModelCatalog;
 use opencode_integrations::config::{catalog_for, provider_key_env_aliases, ConfigPaths};
 use zeroize::Zeroizing;
 
@@ -11,7 +11,7 @@ const UNTRUSTED: &str = "Choose a provider catalog outside the project to connec
 const UNAVAILABLE: &str =
     "Cannot read the local credential store. Check its permissions and format.";
 
-pub(in crate::tui) fn trusted_catalog(paths: &ConfigPaths) -> Result<ModelCatalog, &'static str> {
+pub(in crate::tui) fn source(paths: &ConfigPaths) -> Result<Option<PathBuf>, &'static str> {
     // Explicit catalogs can be relative to the workspace. Reject those as
     // well as user catalog symlinks leading back into the project.
     let path = paths
@@ -19,7 +19,9 @@ pub(in crate::tui) fn trusted_catalog(paths: &ConfigPaths) -> Result<ModelCatalo
         .clone()
         .unwrap_or_else(|| paths.user_model_catalog());
     match fs::symlink_metadata(&path) {
-        Err(err) if paths.model_catalog.is_none() && err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) if paths.model_catalog.is_none() && err.kind() == io::ErrorKind::NotFound => {
+            Ok(None)
+        }
         Ok(_) => {
             let root = fs::canonicalize(&paths.workspace_root).map_err(|_| UNTRUSTED)?;
             let canonical = fs::canonicalize(&path).map_err(|_| UNTRUSTED)?;
@@ -30,10 +32,10 @@ pub(in crate::tui) fn trusted_catalog(paths: &ConfigPaths) -> Result<ModelCatalo
             {
                 return Err(UNTRUSTED);
             }
+            Ok(Some(canonical))
         }
-        Err(_) => return Err(UNTRUSTED),
+        Err(_) => Err(UNTRUSTED),
     }
-    catalog_for(paths).map_err(|_| "Cannot read the provider catalog.")
 }
 
 fn origin(raw: &str) -> Option<String> {
@@ -78,15 +80,16 @@ fn env_set(id: &str, name: &str, present: impl Fn(&str) -> bool) -> bool {
 
 pub(in crate::tui) fn provider_rows(
     paths: &ConfigPaths,
-    expected: &[ProviderSpec],
+    expected: &ModelCatalog,
 ) -> Result<Vec<Provider>, &'static str> {
-    let current = trusted_catalog(paths)?;
-    if current.providers != expected {
+    source(paths)?;
+    let current = catalog_for(paths).map_err(|_| "Cannot read the provider catalog.")?;
+    if &current != expected {
         return Err("The provider catalog changed. Reload before connecting.");
     }
     let auth = paths.auth_store().load().map_err(|_| UNAVAILABLE)?;
     let mut counts = HashMap::new();
-    for spec in expected {
+    for spec in &expected.providers {
         *counts.entry(spec.id.to_ascii_lowercase()).or_insert(0usize) += 1;
     }
     let rows = current

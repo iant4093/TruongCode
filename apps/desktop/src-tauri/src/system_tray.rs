@@ -65,6 +65,9 @@ mod native {
             .on_window_event(|window, event| {
                 if let WindowEvent::CloseRequested { api, .. } = event {
                     let app = window.app_handle();
+                    if window.label() == "main" {
+                        crate::window_placement::remember(app);
+                    }
                     if super::keep_open(
                         window.label() == "main",
                         app.state::<Preference>().enabled.load(Ordering::Acquire),
@@ -82,15 +85,7 @@ mod native {
     }
 
     fn restore<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
-        let window = app
-            .get_webview_window("main")
-            .ok_or("The workbench has closed.")?;
-        window.show().map_err(|_| "Could not show the workbench.")?;
-        if window.is_minimized().unwrap_or(true) {
-            let _ = window.unminimize();
-        }
-        let _ = window.set_focus();
-        Ok(())
+        crate::window_placement::reveal(app)
     }
 
     fn create<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {

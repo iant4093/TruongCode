@@ -174,7 +174,7 @@ impl Form {
         }
     }
 
-    fn key(&mut self, key: KeyEvent) -> Vec<Effect> {
+    pub(super) fn key(&mut self, key: KeyEvent) -> Vec<Effect> {
         if self.ticket.is_some() {
             return vec![];
         }

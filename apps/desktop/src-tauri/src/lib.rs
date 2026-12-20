@@ -57,6 +57,7 @@ pub mod setup;
 mod system_tray;
 pub mod terminal;
 pub mod updater;
+mod window_placement;
 pub mod workspace_files;
 pub mod workspace_watch;
 pub mod worktrees;
@@ -91,32 +92,33 @@ pub use browser_downloads::{
 pub use commands::{
     add_permission_rule, answer_question, answer_secret_request, apply_opencode_mcp_import,
     background_session_shells, begin_new_thread, bootstrap, cancel_session_shell, cancel_turn,
-    change_session_directory, compact_now, complete_setup, create_worktree, delete_custom_agent,
-    delete_custom_command, delete_custom_skill, delete_mcp_server, delete_session,
-    discard_session_move, export_review_patch, export_sanitized_session_json, export_session_json,
-    fork_session, fork_session_from_message, generate_title, get_composer_menu, get_home_overview,
-    get_session_archives, get_settings_overview, get_setup_info, get_worktree_settings,
-    import_session_file, invoke_mcp_prompt, list_empty_sessions, list_env_secrets, list_models,
-    list_projects, list_sessions, list_workspace_tree, list_worktrees, load_fork_relative,
-    load_session, mcp_auth_status, move_session, move_session_targets, new_session, open_in_editor,
-    open_in_editors, open_session_anywhere, open_workspace, pending_questions,
-    pending_secret_requests, prepare_session_move, preview_opencode_mcp_import,
-    prune_empty_sessions, read_clipboard_text, read_image_attachment, read_pdf_attachment,
-    read_workspace_file, read_workspace_media, redo_snapshot, reload_workspace, remove_env_secret,
-    remove_permission_rule, remove_worktree, rename_session, reply_permission,
-    restore_new_thread_selection, retry_mcp_auth, reveal_in_file_manager, review_changes,
-    review_session, rewind_session_to_message, run_session_shell, save_custom_agent,
-    save_custom_command, save_custom_skill, search_sessions, search_workspace_files, send_prompt,
-    send_prompt_to_session, set_agent, set_auto_resume, set_env_secret, set_format_on_edit,
-    set_general_model, set_mcp_server_enabled, set_model, set_openai_decisions, set_permission,
-    set_reasoning_effort, set_session_archived, set_session_control, set_subagent_model,
-    set_title_model, set_websearch_provider, set_worktree_startup, sign_out_mcp, skip_question,
-    skip_secret_request, start_mcp_oauth, steer_prompt, steer_session_prompt, stop_session_turn,
-    switch_mode, test_websearch, undo_snapshot, upsert_mcp_server, workspace_file_stat,
-    workspace_relative_path, workspace_watch_status, write_session_export,
+    change_session_directory, closed_chat_owners, compact_now, complete_setup, create_worktree,
+    delete_custom_agent, delete_custom_command, delete_custom_skill, delete_mcp_server,
+    delete_session, discard_session_move, export_review_patch, export_sanitized_session_json,
+    export_session_json, fork_session, fork_session_from_message, generate_title,
+    get_composer_menu, get_home_overview, get_session_archives, get_settings_overview,
+    get_setup_info, get_worktree_settings, import_session_file, invoke_mcp_prompt,
+    list_empty_sessions, list_env_secrets, list_models, list_projects, list_sessions,
+    list_workspace_tree, list_worktrees, load_fork_relative, load_session, mcp_auth_status,
+    move_session, move_session_targets, new_session, open_in_editor, open_in_editors,
+    open_session_anywhere, open_workspace, pending_questions, pending_secret_requests,
+    prepare_session_move, preview_opencode_mcp_import, prune_empty_sessions, read_clipboard_text,
+    read_image_attachment, read_pdf_attachment, read_workspace_file, read_workspace_media,
+    redo_snapshot, reload_workspace, remove_env_secret, remove_permission_rule, remove_worktree,
+    rename_session, reply_permission, restore_new_thread_selection, retry_mcp_auth,
+    reveal_in_file_manager, review_changes, review_session, rewind_session_to_message,
+    run_session_shell, save_custom_agent, save_custom_command, save_custom_skill, search_sessions,
+    search_workspace_files, send_prompt, send_prompt_to_session, set_agent, set_auto_resume,
+    set_env_secret, set_format_on_edit, set_general_model, set_mcp_server_enabled, set_model,
+    set_openai_decisions, set_permission, set_reasoning_effort, set_session_archived,
+    set_session_control, set_subagent_model, set_title_model, set_websearch_provider,
+    set_worktree_startup, sign_out_mcp, skip_question, skip_secret_request, start_mcp_oauth,
+    steer_prompt, steer_session_prompt, stop_session_turn, switch_mode, test_websearch,
+    undo_snapshot, upsert_mcp_server, workspace_file_stat, workspace_relative_path,
+    workspace_watch_status, write_session_export,
 };
 pub use dto::{
-    ComposerCommand, ComposerMcpPrompt, ComposerMcpPromptArgument, ComposerMenu,
+    ClosedChatOwner, ComposerCommand, ComposerMcpPrompt, ComposerMcpPromptArgument, ComposerMenu,
     CustomAgentInputDto, CustomAgentRowDto, CustomCommandInputDto, CustomCommandSettingDto,
     CustomSkillInputDto, CustomSkillRowDto, HomeOverview, HomeSessionDto, McpAuthStatusDto,
     McpImportApplyResult, McpImportPreview, McpImportServerPreview, McpOAuthSettingDto,
@@ -248,6 +250,16 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .build(tauri::generate_context!())?;
 
     application.run(|handle, event| {
+        #[cfg(target_os = "macos")]
+        if matches!(
+            event,
+            tauri::RunEvent::Reopen {
+                has_visible_windows: false,
+                ..
+            }
+        ) {
+            let _ = window_placement::reveal(handle);
+        }
         if let tauri::RunEvent::Exit = event {
             if let Some(runtime) = handle.try_state::<Arc<AppRuntime>>() {
                 tauri::async_runtime::block_on(shutdown_desktop(handle, runtime.inner()));
@@ -272,6 +284,7 @@ async fn shutdown_desktop<R: tauri::Runtime>(handle: &tauri::AppHandle<R>, runti
         browser.shutdown();
     }
     runtime.shutdown().await;
+    window_placement::flush(handle).await;
 }
 
 /// Create the single `main` window with the TruongTemplate Codex Dark chrome.
@@ -290,6 +303,7 @@ fn create_main_window<R: tauri::Runtime>(
             .title("TruongCode")
             .inner_size(1280.0, 820.0)
             .min_inner_size(940.0, 620.0)
+            .visible(false)
             .decorations(!cfg!(target_os = "windows"))
             .transparent(cfg!(target_os = "windows"))
             .shadow(true)
@@ -310,8 +324,10 @@ fn create_main_window<R: tauri::Runtime>(
             }
         })
         .build()?;
+    window_placement::open(&window)?;
     let handle = app.handle().clone();
     window.on_window_event(move |event| {
+        window_placement::on_event(&handle, event);
         if matches!(event, tauri::WindowEvent::Destroyed) {
             settings_window::disconnect(&handle);
         }
@@ -372,6 +388,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             list_empty_sessions,
             list_projects,
             get_home_overview,
+            closed_chat_owners,
             open_session_anywhere,
             move_session_targets,
             prepare_session_move,

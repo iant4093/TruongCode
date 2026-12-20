@@ -872,13 +872,33 @@ pub async fn get_home_overview(state: State<'_, Arc<AppRuntime>>) -> Result<Home
     state.inner().home_overview().await
 }
 
+/// Verify at most the ten saved closed tabs outside Home's recent rows.
+#[tauri::command]
+pub async fn closed_chat_owners(
+    state: State<'_, Arc<AppRuntime>>,
+    session_ids: Vec<String>,
+) -> Result<Vec<crate::dto::ClosedChatOwner>, String> {
+    state.inner().closed_chat_owners(session_ids).await
+}
+
 /// Open a session from any workspace, switching the runtime to its project.
 #[tauri::command]
 pub async fn open_session_anywhere(
     state: State<'_, Arc<AppRuntime>>,
     session_id: String,
+    expected_workspace: Option<String>,
+    expected_created_at: Option<i64>,
 ) -> Result<WorkspaceSnapshot, String> {
-    state.inner().open_session_anywhere(&session_id).await
+    match (expected_workspace, expected_created_at) {
+        (None, None) => state.inner().open_session_anywhere(&session_id).await,
+        (Some(workspace), Some(created_at)) => {
+            state
+                .inner()
+                .reopen_closed_session(&session_id, &workspace, created_at)
+                .await
+        }
+        _ => Err("The closed chat identity is incomplete.".to_owned()),
+    }
 }
 
 /// T89: valid move targets for one session, grouped by project (project roots

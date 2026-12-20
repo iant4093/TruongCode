@@ -10,20 +10,90 @@ use crate::tui::credentials::{Form, Target};
 
 use super::{centered_rect, modal_block, render_text_block, truncate_display, Frame, Rect, Theme};
 
-fn content(area: Rect, form: &Form, theme: &Theme) -> Vec<Line<'static>> {
+pub(in crate::tui) struct Startup<'a> {
+    pub model: &'a str,
+    pub switch_model: bool,
+    pub automatic: bool,
+    pub prompt: bool,
+    pub default: Option<(&'a std::path::Path, bool)>,
+}
+
+fn content(
+    area: Rect,
+    form: &Form,
+    theme: &Theme,
+    startup: Option<&Startup<'_>>,
+) -> Vec<Line<'static>> {
     let width = usize::from(area.width.saturating_sub(4).clamp(1, 78));
     let accent = Style::new().fg(theme.accent).add_modifier(Modifier::BOLD);
     let normal = Style::new().fg(theme.text);
     let quiet = theme.muted_style();
     let mut lines = Vec::new();
     let mut add = |text: &str, style| lines.extend(render_text_block(text, width, style, &[]));
+    if let Some(launch) = startup {
+        add(
+            &format!(
+                "Workspace · {}",
+                opencode_core::normalize_path(&form.workspace).escape_debug()
+            ),
+            quiet,
+        );
+        add(&format!("Model · {}", launch.model), accent);
+        if let Some((path, enabled)) = launch.default {
+            if enabled {
+                add(
+                    &format!(
+                        "Save global default · {}",
+                        opencode_core::normalize_path(&crate::runtime::strip_verbatim_prefix(
+                            path.to_owned()
+                        ))
+                        .escape_debug()
+                    ),
+                    normal,
+                );
+                if !form.entering_value {
+                    add("Tab Use for this chat only", quiet);
+                }
+            } else if !form.entering_value {
+                add("This chat only    Tab Remember as global default", quiet);
+            }
+        }
+        if launch.prompt {
+            add(
+                "Your startup prompt will be submitted after setup.",
+                Style::new().fg(theme.warning),
+            );
+        }
+        if launch.automatic {
+            add(
+                "Automatic approval is enabled for this launch.",
+                Style::new().fg(theme.warning),
+            );
+        }
+    }
     match &form.target {
         Target::Providers { rows, selected } if !form.entering_value => {
-            add(
-                "Select an API key destination. No test request is made.",
-                quiet,
-            );
-            let count = usize::from(area.height.saturating_sub(9)).clamp(1, 8);
+            let count = if startup.is_some() {
+                let Some(row) = rows.get(*selected) else {
+                    return vec![];
+                };
+                add(&format!("Provider · {} · {}", row.id, row.origin), normal);
+                if row.stored || row.environment {
+                    add("A key is configured. No new key is needed.", quiet);
+                } else {
+                    add(
+                        "This model needs an API key. No test request is made.",
+                        quiet,
+                    );
+                }
+                usize::from(area.height.saturating_sub(16)).clamp(1, 6)
+            } else {
+                add(
+                    "Select an API key destination. No test request is made.",
+                    quiet,
+                );
+                usize::from(area.height.saturating_sub(9)).clamp(1, 8)
+            };
             let start = selected
                 .saturating_sub(count / 2)
                 .min(rows.len().saturating_sub(count));
@@ -42,7 +112,38 @@ fn content(area: Rect, form: &Form, theme: &Theme) -> Vec<Line<'static>> {
                     if current { accent } else { normal },
                 );
             }
-            add("↑ ↓ Select    Enter Continue    Esc Cancel", quiet);
+            if let Some(launch) = startup {
+                if rows.len() > 1 || launch.switch_model {
+                    let providers = if rows.len() > 1 {
+                        "↑ ↓ Provider"
+                    } else {
+                        ""
+                    };
+                    let models = if launch.switch_model {
+                        "← → Model"
+                    } else {
+                        ""
+                    };
+                    add(format!("{providers}    {models}").trim(), quiet);
+                }
+                let configured = rows
+                    .get(*selected)
+                    .is_some_and(|row| row.stored || row.environment);
+                add(
+                    if configured {
+                        if matches!(launch.default, Some((_, true))) {
+                            "Enter Save and start    Esc Cancel"
+                        } else {
+                            "Enter Start chat    Esc Cancel"
+                        }
+                    } else {
+                        "Enter Continue    Esc Cancel"
+                    },
+                    quiet,
+                );
+            } else {
+                add("↑ ↓ Select    Enter Continue    Esc Cancel", quiet);
+            }
             return lines;
         }
         Target::Providers { rows, selected } => {
@@ -67,7 +168,7 @@ fn content(area: Rect, form: &Form, theme: &Theme) -> Vec<Line<'static>> {
                     "An environment key takes precedence over this key.",
                     Style::new().fg(theme.warning),
                 );
-            } else {
+            } else if startup.is_none() {
                 add(
                     "Use /reload to apply the key to the current provider.",
                     quiet,
@@ -135,7 +236,9 @@ fn content(area: Rect, form: &Form, theme: &Theme) -> Vec<Line<'static>> {
         add(error, Style::new().fg(theme.warning));
     }
     add(
-        if form.entering_value {
+        if startup.is_some() {
+            "Enter Save and start    Esc Cancel"
+        } else if form.entering_value {
             "Enter Save locally    Esc Cancel"
         } else {
             "Enter Continue    Esc Cancel"
@@ -145,9 +248,20 @@ fn content(area: Rect, form: &Form, theme: &Theme) -> Vec<Line<'static>> {
     lines
 }
 
-pub(super) fn fits(area: Rect, form: &Form) -> bool {
-    let lines = content(area, form, &Theme::default());
+fn visible(area: Rect, lines: &[Line<'_>]) -> bool {
     area.width >= 32 && !lines.is_empty() && lines.len() + 4 <= usize::from(area.height)
+}
+
+pub(super) fn fits(area: Rect, form: &Form) -> bool {
+    visible(area, &content(area, form, &Theme::default(), None))
+}
+
+pub(in crate::tui) fn draw_startup(frame: &mut Frame, form: &mut Form, startup: Startup<'_>) {
+    let theme = Theme::default();
+    let area = frame.area();
+    let lines = content(area, form, &theme, Some(&startup));
+    form.visible = visible(area, &lines);
+    draw_dialog(frame, area, "Set up TruongCode", lines, &theme);
 }
 
 pub(super) fn draw(frame: &mut Frame, area: Rect, form: &Form, theme: &Theme) {
@@ -155,11 +269,19 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, form: &Form, theme: &Theme) {
         Target::Providers { .. } => "Connect a provider",
         Target::Secret { .. } => "Save a shell secret",
     };
-    let lines = if fits(area, form) {
-        content(area, form, theme)
-    } else {
-        vec![Line::raw("Enlarge window · Esc Cancel")]
-    };
+    draw_dialog(frame, area, title, content(area, form, theme, None), theme);
+}
+
+fn draw_dialog(
+    frame: &mut Frame,
+    area: Rect,
+    title: &str,
+    mut lines: Vec<Line<'static>>,
+    theme: &Theme,
+) {
+    if !visible(area, &lines) {
+        lines = vec![Line::raw("Enlarge window · Esc Cancel")];
+    }
     let rect = centered_rect(
         area,
         area.width.saturating_sub(2).min(80),

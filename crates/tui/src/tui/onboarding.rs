@@ -1,0 +1,374 @@
+//! Missing-key onboarding for interactive CLI launches. No runtime, agent,
+//! session or tool is active while the credential form owns the terminal.
+use std::{
+    collections::HashMap,
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+use crossterm::event::{Event, EventStream, KeyCode, KeyEventKind, KeyModifiers};
+use futures::StreamExt;
+use opencode_integrations::config::{ConfigError, ConfigPaths, LoadedConfig};
+use ratatui::Frame;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use super::{
+    app::workspace_host::directory_id,
+    credentials::{catalog, Form, Provider, Target},
+    render::credentials::{draw_startup, Startup},
+    terminal::{enter_terminal, TerminalGuard, TuiTerminal},
+    workspace::DirectoryId,
+};
+use crate::{cli::CliError, runtime};
+
+mod default_model;
+
+#[cfg(test)]
+mod tests;
+
+const CHANGED: &str = "The workspace or provider changed. Restart to review setup again.";
+const INVALID: &str = "This model has no trusted provider for setup. Check the global catalog.";
+const AUTH: &str = "Cannot save this key. Check the local auth store and try again.";
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Launch {
+    pub alternatives: bool,
+    pub prompt: bool,
+    pub automatic: bool,
+}
+
+pub(crate) struct Ready {
+    pub model: String,
+    pub terminal: Option<(TerminalGuard, TuiTerminal)>,
+}
+
+#[derive(PartialEq)]
+struct Destination {
+    workspace: DirectoryId,
+    source: Option<PathBuf>,
+    auth: PathBuf,
+}
+
+impl Destination {
+    fn read(paths: &ConfigPaths) -> Result<Self, &'static str> {
+        let auth = user_destination(&paths.auth_file)?;
+        if !paths.auth_file.starts_with(&paths.workspace_root)
+            && auth.starts_with(fs::canonicalize(&paths.workspace_root).map_err(|_| CHANGED)?)
+        {
+            return Err(AUTH);
+        }
+        Ok(Self {
+            workspace: directory_id(&paths.workspace_root).map_err(|_| CHANGED)?,
+            source: catalog::source(paths)?,
+            auth,
+        })
+    }
+}
+
+// An empty first-run data directory need not exist yet. Pin the resolved
+// parent path without creating anything, including on Escape.
+fn user_destination(path: &Path) -> Result<PathBuf, &'static str> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+    {
+        return Err(AUTH);
+    }
+    match fs::symlink_metadata(path) {
+        Ok(info) if info.is_file() => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        _ => return Err(AUTH),
+    }
+    for parent in path.ancestors().skip(1) {
+        match fs::canonicalize(parent) {
+            Ok(dir) if dir.is_dir() => {
+                return Ok(dir.join(path.strip_prefix(parent).map_err(|_| AUTH)?));
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            _ => return Err(AUTH),
+        }
+    }
+    Err(AUTH)
+}
+
+struct Setup {
+    destination: Destination,
+    launch: Launch,
+    form: Form,
+    models: HashMap<String, Vec<String>>,
+    model_index: usize,
+    default: Option<default_model::Offer>,
+}
+
+#[derive(Debug, PartialEq)]
+enum Step {
+    Redraw,
+    Cancel,
+    Start,
+}
+
+impl Setup {
+    fn new(
+        loaded: &LoadedConfig,
+        requested: Option<&str>,
+        launch: Launch,
+    ) -> Result<Self, &'static str> {
+        let destination = Destination::read(&loaded.paths)?;
+        let mut rows = catalog::provider_rows(&loaded.paths, &loaded.catalog)?;
+        let mut counts = HashMap::new();
+        for model in &loaded.catalog.models {
+            *counts.entry(model.id.as_str()).or_insert(0usize) += 1;
+        }
+        let mut models = HashMap::<String, Vec<String>>::new();
+        let mut first = None;
+        for model in &loaded.catalog.models {
+            if (!launch.alternatives && requested.is_some_and(|id| model.id != id))
+                || model.retired_replacement.is_some()
+                || counts.get(model.id.as_str()) != Some(&1)
+                || model.id.is_empty()
+                || model.id.len() > 256
+                || !model.id.bytes().all(|b| b.is_ascii_graphic())
+            {
+                continue;
+            }
+            let list = models.entry(model.provider.clone()).or_default();
+            if Some(model.id.as_str()) == requested {
+                first = Some(model.provider.as_str());
+                list.insert(0, model.id.clone());
+            } else {
+                list.push(model.id.clone());
+            }
+        }
+        rows.retain(|provider| models.contains_key(&provider.id));
+        if rows.is_empty() {
+            return Err(INVALID);
+        }
+        let selected = if requested.is_some() {
+            let first = first.ok_or(INVALID)?;
+            let index = rows.iter().position(|row| row.id == first).ok_or(INVALID)?;
+            if rows[index].stored || rows[index].environment {
+                return Err(CHANGED);
+            }
+            index
+        } else {
+            // An empty installation has no mode default yet. Prefer an
+            // already connected account, then the catalog recommendation.
+            rows.iter()
+                .position(|row| row.stored || row.environment)
+                .unwrap_or(0)
+        };
+        let default = if requested.is_none() && loaded.config.default_model.is_none() {
+            default_model::Offer::review(&loaded.paths)
+        } else {
+            None
+        };
+        Ok(Self {
+            destination,
+            default,
+            launch,
+            form: Form::new(
+                Uuid::nil(),
+                loaded.paths.workspace_root.clone(),
+                Target::Providers { rows, selected },
+            ),
+            models,
+            model_index: 0,
+        })
+    }
+
+    fn provider(&self) -> Option<&Provider> {
+        match &self.form.target {
+            Target::Providers { rows, selected } => rows.get(*selected),
+            _ => None,
+        }
+    }
+
+    fn choices(&self) -> Option<&[String]> {
+        self.models.get(&self.provider()?.id).map(Vec::as_slice)
+    }
+
+    fn draw(&mut self, frame: &mut Frame) {
+        let Some(choices) = self.provider().and_then(|row| self.models.get(&row.id)) else {
+            self.form.visible = false;
+            return;
+        };
+        let Some(model) = choices.get(self.model_index) else {
+            self.form.visible = false;
+            return;
+        };
+        draw_startup(
+            frame,
+            &mut self.form,
+            Startup {
+                model,
+                switch_model: choices.len() > 1,
+                automatic: self.launch.automatic,
+                prompt: self.launch.prompt,
+                default: self
+                    .default
+                    .as_ref()
+                    .map(|target| (target.path(), target.enabled)),
+            },
+        );
+    }
+
+    fn input(&mut self, event: Event) -> Step {
+        let key = match event {
+            Event::Paste(text) => {
+                let text = Zeroizing::new(text);
+                if self.form.entering_value {
+                    self.form.edit(&text);
+                }
+                return Step::Redraw;
+            }
+            Event::Key(key) if key.kind != KeyEventKind::Release => key,
+            _ => return Step::Redraw,
+        };
+        if key.code == KeyCode::Esc
+            || (key.modifiers == KeyModifiers::CONTROL
+                && matches!(key.code, KeyCode::Char('c' | 'C')))
+        {
+            return Step::Cancel;
+        }
+        if !self.form.entering_value && key.modifiers.is_empty() {
+            match key.code {
+                KeyCode::Enter
+                    if key.kind == KeyEventKind::Press
+                        && self.form.visible
+                        && self.provider().is_some_and(|p| p.stored || p.environment) =>
+                {
+                    return Step::Start
+                }
+                KeyCode::Tab if key.kind == KeyEventKind::Press => {
+                    if let Some(target) = self
+                        .default
+                        .as_mut()
+                        .filter(|offer| self.form.visible || offer.enabled)
+                    {
+                        target.enabled = !target.enabled;
+                        self.form.visible = false;
+                    }
+                    return Step::Redraw;
+                }
+                KeyCode::Left | KeyCode::Right => {
+                    let len = self.choices().map_or(0, <[_]>::len);
+                    if len > 1 {
+                        let shift = if key.code == KeyCode::Right {
+                            1
+                        } else {
+                            len - 1
+                        };
+                        self.model_index = (self.model_index + shift) % len;
+                        self.form.visible = false;
+                    }
+                    return Step::Redraw;
+                }
+                KeyCode::Up | KeyCode::Down => self.model_index = 0,
+                _ => {}
+            }
+        }
+        self.form.key(key);
+        if self.form.ticket.is_some() {
+            Step::Start
+        } else {
+            Step::Redraw
+        }
+    }
+
+    // Consume the one reviewed form. Recheck the destination, keeping the
+    // same catalog snapshot for the runtime that starts this conversation.
+    fn finish(self, loaded: &LoadedConfig, current: &ConfigPaths) -> Result<String, &'static str> {
+        if !self.form.visible
+            || current != &loaded.paths
+            || Destination::read(current)? != self.destination
+        {
+            return Err(CHANGED);
+        }
+        let provider = self.provider().ok_or(CHANGED)?;
+        let model = self
+            .choices()
+            .and_then(|list| list.get(self.model_index))
+            .ok_or(CHANGED)?;
+        let pending = self
+            .default
+            .as_ref()
+            .filter(|offer| offer.enabled)
+            .map(|offer| offer.stage(loaded, model))
+            .transpose()?;
+        // Staging a default can involve disk I/O. Check the catalog and
+        // credential metadata at the write boundary, after that work.
+        if !catalog::provider_rows(current, &loaded.catalog)?.contains(provider)
+            || Destination::read(current)? != self.destination
+        {
+            return Err(CHANGED);
+        }
+        let new_key = !provider.stored && !provider.environment;
+        if new_key {
+            if self.form.ticket.is_none() {
+                return Err(CHANGED);
+            }
+            let value = self.form.validated_value()?;
+            current
+                .auth_store()
+                .save_api_key(&provider.id, value)
+                .map_err(|_| AUTH)?;
+        }
+        if let Some(pending) = pending {
+            pending.commit(new_key)?;
+        }
+        Ok(model.clone())
+    }
+}
+
+fn message(reason: &'static str) -> CliError {
+    CliError::Message(reason.to_owned())
+}
+
+pub(crate) async fn prepare(
+    loaded: &LoadedConfig,
+    model: Option<String>,
+    launch: Launch,
+) -> Result<Option<Ready>, CliError> {
+    if let Some(id) = model.as_deref() {
+        let resolved = loaded.resolve_model(id)?;
+        match loaded
+            .resolve_api_key_for_provider(&resolved.provider.id)
+            .map(Zeroizing::new)
+        {
+            Ok(_) => {
+                return Ok(Some(Ready {
+                    model: id.to_owned(),
+                    terminal: None,
+                }))
+            }
+            Err(ConfigError::MissingApiKey(_)) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let mut setup = Setup::new(loaded, model.as_deref(), launch).map_err(message)?;
+    let (guard, mut terminal) = enter_terminal()?;
+    let mut input = EventStream::new();
+    loop {
+        terminal.draw(|frame| setup.draw(frame))?;
+        let Some(event) = input.next().await else {
+            return Ok(None);
+        };
+        match setup.input(event?) {
+            Step::Redraw => {}
+            Step::Cancel => return Ok(None),
+            Step::Start => {
+                let paths = runtime::config_paths(&loaded.paths.workspace_root)?;
+                let model = setup.finish(loaded, &paths).map_err(message)?;
+                // Keep raw mode and bracketed paste through startup. Never
+                // expose a cooked shell echo between credential and chat UI.
+                terminal.clear()?;
+                return Ok(Some(Ready {
+                    model,
+                    terminal: Some((guard, terminal)),
+                }));
+            }
+        }
+    }
+}

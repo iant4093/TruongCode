@@ -2,8 +2,8 @@
 //! A permit belongs to one running source and one reviewed destination. The
 //! tool never owns the host, a detached scheduler or a destination transcript.
 use super::{
-    subtree_session_ids, AgentMode, AgentRunner, AppRuntime, BackgroundShells, Inner, NewSession,
-    ReasoningEffort, Runtime, SessionRecord, DEFAULT_AGENT_ID,
+    AgentMode, AgentRunner, AppRuntime, BackgroundShells, Inner, NewSession, ReasoningEffort,
+    Runtime, SessionRecord, DEFAULT_AGENT_ID,
 };
 use opencode_core::{
     background_shells::{KillReason, ShellEntry},
@@ -820,7 +820,16 @@ impl Work {
         if origin.id == id {
             return Err(refused(UNAVAILABLE));
         }
-        let ids = subtree_session_ids(&origin.runtime, id);
+        // This is the explicitly reviewed whole-chat interrupt. Include
+        // running commands, but never traverse a link into another project.
+        let mut ids = vec![id];
+        ids.extend(
+            origin
+                .runtime
+                .repository
+                .owned_worker_ids(id, &origin.runtime.workspace_key, &Default::default())
+                .map_err(|_| changed())?,
+        );
         if ids.contains(&origin.id) || ids.iter().any(|id| state.pending_turns.contains(id)) {
             return Err(changed());
         }
@@ -850,7 +859,8 @@ impl Work {
     }
 
     fn matches(&self, current: &Self) -> bool {
-        self.runners.len() == current.runners.len()
+        self.ids == current.ids
+            && self.runners.len() == current.runners.len()
             && self.jobs.len() == current.jobs.len()
             && current
                 .runners

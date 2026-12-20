@@ -19,7 +19,40 @@ pub(crate) fn ensure_table(db: &Connection) -> Result<(), StorageError> {
     Ok(())
 }
 
+fn unarchived_filter(db: &Connection) -> Result<&'static str, StorageError> {
+    if db.is_readonly(rusqlite::MAIN_DB)? && !db.table_exists(None, "session_archives")? {
+        Ok("")
+    } else {
+        Ok("AND NOT EXISTS(SELECT 1 FROM session_archives WHERE session_id=s.id AND archived=1)")
+    }
+}
+
 impl SqliteRepository {
+    /// Resolve only requested primary session identities. Recovery across
+    /// projects can omit empty chats without reading message text or parts.
+    /// In-workspace tabs may also represent a deliberately empty fork.
+    pub fn unarchived_session_owners(
+        &self,
+        ids: &[Uuid],
+        require_messages: bool,
+    ) -> Result<Vec<(Uuid, String, i64)>, StorageError> {
+        let db = self.lock()?;
+        let filter = unarchived_filter(&db)?;
+        let mut query = db.prepare_cached(&format!(
+            "SELECT s.workspace_path, s.created_at FROM sessions s
+             WHERE s.id=?1 AND s.parent_id IS NULL {filter}
+             AND (?2=0 OR EXISTS(SELECT 1 FROM messages m WHERE m.session_id=s.id))"
+        ))?;
+        let mut owners = Vec::new();
+        for id in ids {
+            let mut rows = query.query(params![id.to_string(), require_messages])?;
+            if let Some(row) = rows.next()? {
+                owners.push((*id, row.get(0)?, row.get(1)?));
+            }
+        }
+        Ok(owners)
+    }
+
     /// Explicit archive and restore decisions for top-level conversations,
     /// across all local projects. Does not read any transcript.
     pub fn session_archives(&self) -> Result<BTreeMap<Uuid, bool>, StorageError> {
@@ -86,13 +119,7 @@ impl SqliteRepository {
     /// cleanup. Avoid reading message content or decoding any media.
     pub fn empty_session_candidates(&self) -> Result<Vec<(Uuid, String)>, StorageError> {
         let db = self.lock()?;
-        let filter = if db.is_readonly(rusqlite::MAIN_DB)?
-            && !db.table_exists(None, "session_archives")?
-        {
-            ""
-        } else {
-            "AND NOT EXISTS(SELECT 1 FROM session_archives WHERE session_id=s.id AND archived=1)"
-        };
+        let filter = unarchived_filter(&db)?;
         // A deliberate branch before the first prompt may have no messages.
         // Protect both ends of that relationship from automatic cleanup.
         let forks = if !crate::fork_origin::available(&db)? {

@@ -1,0 +1,149 @@
+// @vitest-environment jsdom
+import { afterEach, expect, it, vi } from 'vitest';
+import {
+  CLOSED_TABS_KEY, CLOSED_TAB_AGE, availableClosedTabs, closedOwner, closedWorkspaceId, closedWorkspacePaths,
+  loadClosedTabs, matchesRestoredSnapshot, restoredOwner, retainedClosedTabs, saveClosedTabs, type ClosedTab,
+} from '../lib/closedTabHistory';
+import { closedSearchRows } from '../lib/closedTabs';
+import { MESSAGE_ID, NOW, SESSION_ID, SESSION_ID_2, session, snapshot, userMessage } from './fixtures';
+
+const chat = session({ created_at: NOW - CLOSED_TAB_AGE - 1000 });
+const workspace = 'C:/Users/Private Folder/project';
+const owner = { workspace, createdAt: chat.created_at };
+const id = 'tab:' + chat.id;
+const receipt = { id, sessionId: chat.id, workspaceId: 'c'.repeat(64), createdAt: chat.created_at, closedAt: NOW };
+const restored = { id, sessionId: chat.id, restored: receipt };
+const live = { id, sessionId: chat.id, closedAt: NOW, owner };
+const scope = (closedTabs: ClosedTab[] = [restored]) => ({
+  closedTabs, closedMetadataReady: true, closedWorkspaceIds: new Map([[workspace, receipt.workspaceId]]),
+  board: { workspacePath: workspace, sessions: [chat], activeSession: null },
+  overview: null,
+  sessionUi: { hidden: [], archived: [] },
+  emptySessionIds: [], pendingDelete: null, preferences: { openTabs: [] },
+});
+const store = (value: unknown) => localStorage.setItem(CLOSED_TABS_KEY, JSON.stringify(value));
+const read = () => localStorage.getItem(CLOSED_TABS_KEY);
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  localStorage.clear();
+});
+
+it('persists only a canonical tab ID, opaque chat/workspace IDs and timestamps', async () => {
+  const workspaceId = await closedWorkspaceId(workspace);
+  expect(workspaceId).toMatch(/^[a-f0-9]{64}$/);
+  expect(await closedWorkspaceId(workspace)).toBe(workspaceId);
+  expect(await closedWorkspaceId(workspace + '2')).not.toBe(workspaceId);
+  expect(await closedWorkspaceId('relative/projects')).toBeNull();
+  const extra = { ...live, title: 'Secret', draft: 'with API key', file: 'image.png', lastUsedAt: 17 };
+  saveClosedTabs({
+    ...scope([extra, { ...live, id: 'portable title' }, { ...live, id: id + '~2', worker: true }]),
+    closedWorkspaceIds: new Map([[workspace, workspaceId]]),
+  }, NOW);
+  expect(JSON.parse(read()!)).toEqual([{ ...receipt, workspaceId }]);
+  expect(loadClosedTabs(NOW)).toEqual([{ ...restored, restored: { ...receipt, workspaceId } }]);
+});
+
+it('retains the latest ten distinct views in close order, including duplicate chat tabs', () => {
+  const views = Array.from({ length: 13 }, (_, i) => ({ ...receipt, closedAt: NOW - i, id: id + '~' + (i + 2) }));
+  store([...views, { ...views[0], closedAt: NOW - 100 }, { ...views[1], draft: 'ignore' }]);
+  const loaded = loadClosedTabs(NOW);
+  expect(loaded.map((x) => x.restored)).toEqual(views.slice(0, 10).reverse());
+  saveClosedTabs(scope(loaded), NOW);
+  expect(JSON.parse(read()!)).toEqual(views.slice(0, 10).reverse());
+});
+
+it('keeps seven days inclusive without refreshing the close time, even across reloads', () => {
+  saveClosedTabs(scope([live]), NOW);
+  expect(loadClosedTabs(NOW + CLOSED_TAB_AGE)).toEqual([restored]);
+  saveClosedTabs(scope(loadClosedTabs(NOW)), NOW + 100);
+  expect(loadClosedTabs(NOW + CLOSED_TAB_AGE + 1)).toEqual([]);
+  expect(availableClosedTabs(scope(), NOW + CLOSED_TAB_AGE + 1)).toEqual([]);
+  expect(availableClosedTabs(scope([live]), NOW + CLOSED_TAB_AGE + 1)).toEqual([live]);
+  saveClosedTabs(scope([live]), NOW + CLOSED_TAB_AGE + 1);
+  expect(read()).toBeNull();
+});
+
+it('ignores corrupt, oversized, mismatched, future, pre-creation and legacy records', () => {
+  for (const raw of ['[', 'null', '{}', ' '.repeat(16384) + JSON.stringify([receipt])]) {
+    localStorage.setItem(CLOSED_TABS_KEY, raw);
+    expect(loadClosedTabs(NOW)).toEqual([]);
+  }
+  store([null, false, [], live, {}, ...[
+    { id: 'tab:' + SESSION_ID_2 }, { id: 'secret' }, { id: id + '~01' }, { id: id + '~99' },
+    { id: 'tab:/a', sessionId: '/a' }, { workspaceId: workspace }, { workspaceId: 11 },
+    { createdAt: NOW + 1 }, { createdAt: -1 }, { createdAt: '199' }, { createdAt: 0.11 },
+    { closedAt: NOW + 10 }, { closedAt: NOW - CLOSED_TAB_AGE - 1 }, { closedAt: null },
+  ].map((extra) => ({ ...receipt, ...extra }))]);
+  expect(loadClosedTabs(NOW)).toEqual([]);
+});
+
+it('keeps same-launch history usable with denied storage, quota errors and unavailable digests', async () => {
+  vi.spyOn(Storage.prototype, 'getItem').mockImplementationOnce(() => { throw new Error('disabled'); });
+  expect(loadClosedTabs(NOW)).toEqual([]);
+  vi.spyOn(Storage.prototype, 'setItem').mockImplementationOnce(() => { throw new Error('quota'); });
+  expect(() => saveClosedTabs(scope([live]), NOW)).not.toThrow();
+  vi.spyOn(crypto.subtle, 'digest').mockRejectedValueOnce(new Error('unsupported'));
+  expect(await closedWorkspaceId(workspace)).toBeNull();
+  const s = { ...scope([live, restored]), closedWorkspaceIds: new Map([[workspace, null]]) };
+  expect(availableClosedTabs(s, NOW)).toEqual([live]);
+  expect(retainedClosedTabs(s, NOW)).toEqual([live, restored]);
+});
+
+it('keeps unresolved rows private until a visible project and a matching current owner exist', () => {
+  const outside = { ...scope(), board: { workspacePath: '/other', sessions: [], activeSession: null } };
+  const overview = {
+    workspace_path: '/other', sessions: [{ ...chat, workspace_path: workspace }],
+    projects: [{ path: workspace, name: 'project', session_count: 1, updated_at: NOW }],
+  };
+  expect(closedOwner(outside, chat.id)).toBeUndefined();
+  expect(retainedClosedTabs(outside, NOW)).toEqual([restored]);
+  expect(availableClosedTabs(outside, NOW)).toEqual([]);
+  expect(closedSearchRows([], '', { open: [], closed: [restored], activeSessionId: null, excluded: new Set() })).toEqual([]);
+  expect(availableClosedTabs({ ...outside, overview: { ...overview, projects: [] } }, NOW)).toEqual([]);
+  const resolved = { ...outside, overview };
+  expect(restoredOwner(resolved, restored, NOW)).toEqual(owner);
+  expect(closedWorkspacePaths(resolved)).toEqual(new Set(['/other', workspace]));
+  expect(availableClosedTabs(resolved, NOW)[0]).toBe(restored);
+  expect(availableClosedTabs({ ...resolved, closedMetadataReady: false }, NOW)).toEqual([]);
+  expect(availableClosedTabs({ ...resolved, closedWorkspaceIds: new Map() }, NOW)).toEqual([]);
+  expect(availableClosedTabs({ ...resolved, pendingDelete: { hiddenIds: [chat.id] } }, NOW)).toEqual([]);
+  expect(retainedClosedTabs({ ...resolved, pendingDelete: { hiddenIds: [chat.id] } }, NOW)).toEqual([restored]);
+});
+
+it('drops workers, conflicting or moved projects, replaced chats, already open, archived, empty or hidden views', () => {
+  const s = scope();
+  for (const invalid of [
+    { ...s, board: { ...s.board, sessions: [{ ...chat, parent_id: SESSION_ID_2 }] } },
+    { ...s, board: { ...s.board, sessions: [{ ...chat, created_at: NOW - 1 }] } },
+    { ...s, board: { ...s.board, workspacePath: '/new' }, closedWorkspaceIds: new Map([['/new', 'd'.repeat(64)]]) },
+    { ...s, overview: { workspace_path: '/other', sessions: [{ ...chat, workspace_path: '/other' }],
+      projects: [{ path: '/other', session_count: 1, name: 'other', updated_at: NOW }] } },
+    { ...s, board: { ...s.board, sessions: [] }, overview: {
+      workspace_path: workspace, sessions: [{ ...chat, workspace_path: workspace }], projects: [],
+    } },
+    { ...s, preferences: { openTabs: [live] } },
+    { ...s, sessionUi: { hidden: [chat.id], archived: [] } },
+    { ...s, sessionUi: { hidden: [], archived: [chat.id] } },
+    { ...s, emptySessionIds: [chat.id] },
+  ]) {
+    expect(availableClosedTabs(invalid, NOW)).toEqual([]);
+    expect(retainedClosedTabs(invalid, NOW)).toEqual([]);
+  }
+  expect(availableClosedTabs({ ...s, preferences: { openTabs: [{ ...live, id: id + '~2' }] } }, NOW)).toEqual([restored]);
+});
+
+it('rejects stale or mixed host replies before adopting the transcript', () => {
+  const valid = snapshot({ workspace_path: workspace, session: chat, sessions: [chat],
+    messages: [userMessage(MESSAGE_ID, 'message', NOW, SESSION_ID)] });
+  expect(matchesRestoredSnapshot(valid, SESSION_ID, owner)).toBe(true);
+  for (const changed of [
+    { ...valid, workspace_path: '/changed' },
+    { ...valid, session: { ...chat, id: SESSION_ID_2 } },
+    { ...valid, session: { ...chat, created_at: NOW } },
+    { ...valid, session: { ...chat, parent_id: SESSION_ID_2 } },
+    { ...valid, sessions: [] },
+    { ...valid, sessions: [chat, { ...chat, created_at: NOW }] },
+    { ...valid, messages: [userMessage(MESSAGE_ID, 'wrong', NOW, SESSION_ID_2)] },
+  ]) expect(matchesRestoredSnapshot(changed, SESSION_ID, owner)).toBeFalsy();
+});

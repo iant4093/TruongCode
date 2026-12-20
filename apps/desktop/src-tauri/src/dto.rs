@@ -115,6 +115,17 @@ impl From<&SessionRecord> for HomeSessionDto {
     }
 }
 
+/// Identity for verifying a saved closed tab outside Home's recent rows.
+#[derive(Debug, Clone, Serialize)]
+pub struct ClosedChatOwner {
+    /// A primary session requested by the workbench.
+    pub id: Uuid,
+    /// The recorded project must still be available in Home.
+    pub workspace_path: String,
+    /// Birth time, not the date of the last edit.
+    pub created_at: i64,
+}
+
 /// Home overview returned by `get_home_overview`.
 ///
 /// `projects` uses the same grouping/order as `list_projects`; `sessions` is

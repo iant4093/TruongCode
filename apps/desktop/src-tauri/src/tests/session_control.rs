@@ -424,7 +424,7 @@ async fn interrupt_reviews_exact_jobs_including_children_and_does_not_wake_them_
         BackgroundShells, KillReason, ShellCompletion, ShellEntry, ShellStatus,
     };
 
-    for replace in [false, true] {
+    for (replace, add_worker) in [(false, false), (true, false), (true, true)] {
         let provider = MockProvider::start(Vec::new()).await;
         let fixture = enabled(&provider);
         let (app, sink) = start_runtime(&fixture).await;
@@ -436,6 +436,8 @@ async fn interrupt_reviews_exact_jobs_including_children_and_does_not_wake_them_
             .create_session(&NewSession::new(&root, TEST_MODEL).with_parent_id(target))
             .unwrap()
             .id;
+        let detached = create_history_child(&fixture, "/foreign", "Detached", target);
+        let reentered = create_history_child(&fixture, &root, "Foreign-owned", detached);
         let jobs = BackgroundShells::global();
         let start = |id, dir: &str| {
             let job = Arc::new(ShellEntry::new(id, PathBuf::from(dir), "opaque job", None));
@@ -446,6 +448,7 @@ async fn interrupt_reviews_exact_jobs_including_children_and_does_not_wake_them_
         let child_job = start(child, &root);
         let other_job = start(source, &root);
         let foreign = start(target, "/not-the-active-workspace");
+        let foreign_worker = start(reentered, &root);
         script(
             &provider,
             vec![
@@ -465,7 +468,9 @@ async fn interrupt_reviews_exact_jobs_including_children_and_does_not_wake_them_
         assert!(!request.description.as_ref().unwrap().contains("opaque job"));
         assert_eq!(child_job.kill_reason(), None);
         let mut extra = None;
-        if replace {
+        if add_worker {
+            create_history_child(&fixture, &root, "Late worker", target);
+        } else if replace {
             extra = Some(start(target, &root));
         }
         allow(&app, &request).await;
@@ -483,7 +488,8 @@ async fn interrupt_reviews_exact_jobs_including_children_and_does_not_wake_them_
         }
         assert_eq!(other_job.kill_reason(), None);
         assert_eq!(foreign.kill_reason(), None);
-        for job in [parent_job, child_job, other_job, foreign]
+        assert_eq!(foreign_worker.kill_reason(), None);
+        for job in [parent_job, child_job, other_job, foreign, foreign_worker]
             .into_iter()
             .chain(extra)
         {

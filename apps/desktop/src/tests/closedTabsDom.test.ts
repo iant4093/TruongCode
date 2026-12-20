@@ -6,15 +6,22 @@ import { App } from '../App';
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
 import { draftStorageKey, loadDrafts } from '../lib/drafts';
 import { SESSION_STATE_STORAGE_KEY } from '../lib/sessionState';
-import { session, snapshot } from './fixtures';
+import { CLOSED_TABS_KEY, CLOSED_TAB_AGE, loadClosedTabs } from '../lib/closedTabHistory';
+import { NOW, session, snapshot, userMessage, MESSAGE_ID } from './fixtures';
 
 const bridge = vi.hoisted(() => ({
   invoke: async (_name: string, _args?: unknown): Promise<unknown> => undefined,
   open: vi.fn(),
+  agent: null as ((event: { payload: unknown }) => void) | null,
 }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: (name: string, args?: unknown) => bridge.invoke(name, args) }));
 vi.mock('@tauri-apps/api/app', () => ({ getVersion: async () => '1.0.0' }));
-vi.mock('@tauri-apps/api/event', () => ({ listen: async () => () => {} }));
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: async (name: string, receive: typeof bridge.agent) => {
+    if (name === 'agent-event') bridge.agent = receive;
+    return () => { if (bridge.agent === receive) bridge.agent = null; };
+  },
+}));
 vi.mock('../components/TerminalPanel', () => ({ TerminalPanel: () => null }));
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -84,6 +91,7 @@ afterEach(() => {
   Element.prototype.scrollIntoView = originalScroll;
   localStorage.clear();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 const mount = () => act(async () => root.render(createElement(App)));
@@ -224,4 +232,153 @@ it('blocks switching away with local-only files while leaving the prompt intact'
   expect(bridge.open).not.toHaveBeenCalled();
   expect((field as HTMLTextAreaElement).value).toBe('Inspect later');
   expect(get('.composer-attachment')).not.toBeNull();
+});
+
+const reopen = () => key('t', window, { ctrlKey: true, shiftKey: true, code: 'KeyT' });
+const liveTab = 'tab:' + main.id;
+const localTab = 'tab:' + local.id;
+const otherTab = 'tab:' + other.id;
+
+// Mount a real App twice. Only persisted data survives the restart.
+async function closeForRestart(tabs = [{ id: localTab, sessionId: local.id }]) {
+  const now = vi.spyOn(Date, 'now').mockReturnValue(NOW);
+  const digests = vi.spyOn(crypto.subtle, 'digest');
+  const original = bridge.invoke;
+  const opens: unknown[] = [];
+  bridge.invoke = async (name, args) => {
+    if (name === 'get_home_overview') return {
+      workspace_path: workspace,
+      projects: [{ path: remote, name: 'workspace-two', session_count: 1, updated_at: NOW }],
+      sessions: [{ ...other, workspace_path: remote }, { ...main, workspace_path: workspace }],
+    };
+    if (name === 'open_session_anywhere') opens.push(args);
+    return original(name, args);
+  };
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
+    openTabs: [...tabs, { id: liveTab, sessionId: main.id }], activeTabId: liveTab,
+  }));
+  const start = async () => {
+    await mount();
+    await act(async () => { await Promise.all(digests.mock.results.map((result) => result.value)); });
+  };
+  await start();
+  await type(get('.composer-input'), 'Private draft');
+  for (const item of tabs) await close(item.id);
+  expect(loadClosedTabs().map((entry) => entry.id)).toEqual(tabs.map((t) => t.id));
+  expect(localStorage.getItem(CLOSED_TABS_KEY)).not.toMatch(/Private|Local changes|Other project|classified|demo/);
+  const restart = async () => {
+    act(() => root.unmount());
+    root = createRoot(container);
+    await start();
+    expect(tab(liveTab).getAttribute('aria-selected')).toBe('true');
+    expect((get('.composer-input') as HTMLTextAreaElement).value).toBe('Private draft');
+  };
+  return { restart, now, opens };
+}
+
+it('reopens duplicate views in order across launches and consumes only the successful exact record', async () => {
+  const copy = localTab + '~2';
+  const { restart, opens } = await closeForRestart([localTab, copy].map((id) => ({ id, sessionId: local.id })));
+  await restart();
+  expect(opens).toHaveLength(0);
+  await history();
+  expect(closed()).toHaveLength(2);
+  await key('Escape', query());
+  await reopen();
+  expect(tab(copy).getAttribute('aria-selected')).toBe('true');
+  expect(tab(localTab)).toBeNull();
+  expect(loadClosedTabs().map((item) => item.id)).toEqual([localTab]);
+  await history();
+  await click(closed()[0]!);
+  expect(tab(localTab).getAttribute('aria-selected')).toBe('true');
+  expect(tab(copy)).not.toBeNull();
+  expect(opens).toEqual([{ sessionId: local.id, expectedWorkspace: workspace, expectedCreatedAt: local.created_at }]);
+  expect(localStorage.getItem(CLOSED_TABS_KEY)).toBeNull();
+  await restart();
+  await reopen();
+  expect(opens).toHaveLength(1);
+});
+
+it('restores a listed foreign workspace after a retry and rechecks provenance on both calls', async () => {
+  const { restart, opens } = await closeForRestart([{ id: otherTab, sessionId: other.id }]);
+  await restart();
+  await history();
+  expect(closed()[0]?.textContent).toContain(other.title);
+  expect(panel().outerHTML).not.toContain(remote);
+  bridge.open.mockRejectedValueOnce(new Error('Try again later'));
+  await key('Enter', query());
+  expect(tab(liveTab).getAttribute('aria-selected')).toBe('true');
+  expect(loadClosedTabs()).toHaveLength(1);
+  await reopen();
+  const expected = { sessionId: other.id, expectedWorkspace: remote, expectedCreatedAt: other.created_at };
+  expect(opens).toEqual([expected, expected]);
+  expect(tab(otherTab).getAttribute('aria-selected')).toBe('true');
+  expect(loadDrafts()[draftStorageKey(main.id)]).toBe('Private draft');
+  expect(loadClosedTabs()).toHaveLength(0);
+});
+
+it.each(['moved', 'replaced', 'deleted', 'hidden', 'archived', 'expired', 'worker'])(
+  'skips a %s target before host navigation', async (change) => {
+    const { restart, now, opens } = await closeForRestart();
+    const call = bridge.invoke;
+    bridge.invoke = async (name, args) => {
+      if (name === 'get_session_archives' && change === 'archived') return { [local.id]: true };
+      if (name !== 'bootstrap') return call(name, args);
+      const current = displayed(main.id);
+      if (change === 'deleted') current.sessions = current.sessions.filter((row) => row.id !== local.id);
+      if (change === 'moved') current.workspace_path = '/other/workspace';
+      current.sessions = current.sessions.map((row) => row.id !== local.id ? row :
+        change === 'replaced' ? { ...row, created_at: row.created_at + 1 } :
+        change === 'worker' ? { ...row, parent_id: main.id } : row);
+      return current;
+    };
+    if (change === 'hidden') localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ hidden: [local.id] }));
+    if (change === 'expired') now.mockReturnValue(NOW + CLOSED_TAB_AGE + 1);
+    await restart();
+    await reopen();
+    await history();
+    expect(closed()).toHaveLength(0);
+    expect(opens).toHaveLength(0);
+    expect(tab(liveTab).getAttribute('aria-selected')).toBe('true');
+    if (change !== 'deleted') expect(loadClosedTabs()).toHaveLength(0);
+  },
+);
+
+it.each(['changed', 'deleted', 'mixed reply'])('rejects a stale restore after navigation starts (%s)', async (change) => {
+  const { restart, opens } = await closeForRestart();
+  await restart();
+  if (change === 'mixed reply') bridge.open.mockResolvedValueOnce({
+    ...displayed(local.id), messages: [userMessage(MESSAGE_ID, 'Wrong workspace', NOW, main.id)],
+  });
+  else bridge.open.mockRejectedValueOnce(new Error(change === 'changed' ?
+    'Host: The closed chat has moved or changed.' : 'session `' + local.id + '` was not found'));
+  await reopen();
+  await reopen();
+  expect(opens).toHaveLength(1);
+  expect(loadClosedTabs()).toHaveLength(0);
+  expect(tab(liveTab).getAttribute('aria-selected')).toBe('true');
+  expect(container.textContent).not.toContain('Wrong workspace');
+  expect((get('.composer-input') as HTMLTextAreaElement).value).toBe('Private draft');
+});
+
+it('preserves a permission request when a delayed restore resolves, and blocks repeat attempts', async () => {
+  const { restart, opens } = await closeForRestart();
+  await restart();
+  let resolve!: (reply: unknown) => void;
+  bridge.open.mockReturnValueOnce(new Promise((done) => { resolve = done; }));
+  await reopen();
+  await reopen();
+  await act(async () => bridge.agent?.({ payload: {
+    type: 'permission_requested',
+    request: { id: 'waiting', action: 'edit', session_id: main.id, target: 'main.rs' },
+  } }));
+  await act(async () => resolve(displayed(local.id)));
+  await reopen();
+  await history();
+  expect(get('.permission-dialog')).not.toBeNull();
+  expect(panel()).toBeNull();
+  expect(tab(liveTab).getAttribute('aria-selected')).toBe('true');
+  expect(loadClosedTabs()).toHaveLength(1);
+  expect(opens).toHaveLength(1);
+  expect(requests).not.toContain('reply_permission');
 });

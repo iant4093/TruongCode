@@ -2,10 +2,11 @@ import type { KeyboardEvent } from 'react';
 import type { HomeSession } from '../contract';
 import { homeSessionProject, homeSessionTitle, sortHomeSessions } from './home';
 import { MAX_CLOSED_TABS, type OpenTab } from './tabs';
+import type { ClosedTab } from './closedTabHistory';
 
 export interface ClosedSearch {
   open: readonly OpenTab[];
-  closed: readonly (OpenTab & { worker?: boolean })[];
+  closed: readonly ClosedTab[];
   /** Includes pending deletes, hidden, archived, worker and empty chats. */
   excluded: ReadonlySet<string>;
   activeSessionId: string | null;
@@ -15,7 +16,7 @@ export interface ClosedSearch {
 
 export interface ClosedHit {
   /** Keep the exact record, not an index into the mutable history stack. */
-  tab?: OpenTab;
+  tab?: ClosedTab;
   sessionId: string;
   workspace?: string;
   project: string;
@@ -24,9 +25,9 @@ export interface ClosedHit {
   disabledReason?: string;
 }
 
-/** Resolve only against current, visible titles. Never persist closed-tab
- * metadata, project paths or prompt content. A tab outside the bounded Home
- * index can still be retried by identity through open_session_anywhere. */
+/** Resolve labels only against live metadata. Same-launch tabs outside
+ * the Home index can still be retried by identity. Restored tabs require
+ * a verified owner before they can enter the picker. */
 export function closedSearchRows(
   sessions: readonly HomeSession[],
   query: string,
@@ -43,7 +44,7 @@ export function closedSearchRows(
   const rows: ClosedHit[] = [];
   const seen = new Set(scope.open.map((tab) => tab.id));
   const listed = new Set(scope.open.map((tab) => tab.sessionId));
-  function add(sessionId: string, tab?: OpenTab, position?: number) {
+  function add(sessionId: string, tab?: ClosedTab, position?: number) {
     if (excluded.has(sessionId) || rows.length >= MAX_CLOSED_TABS) return;
     const session = visible.get(sessionId);
     const title = session ? homeSessionTitle(session) : 'Closed tab';
@@ -59,7 +60,8 @@ export function closedSearchRows(
   const closed = scope.closed.slice(-MAX_CLOSED_TABS).reverse();
   let position = 0;
   for (const tab of closed) {
-    if (seen.has(tab.id) || tab.worker || excluded.has(tab.sessionId)) continue;
+    if (seen.has(tab.id) || tab.worker || excluded.has(tab.sessionId) ||
+        (tab.restored && !visible.has(tab.sessionId))) continue;
     seen.add(tab.id);
     listed.add(tab.sessionId);
     add(tab.sessionId, tab, ++position);

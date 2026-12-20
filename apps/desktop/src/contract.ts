@@ -2648,8 +2648,13 @@ export function importSessionFile(path: string, fromOpencode = false): Promise<W
  * project the host rebuilds the runtime for that project first; resolves with
  * the ready `WorkspaceSnapshot` (same shape as `open_workspace`).
  */
-export function openSessionAnywhere(sessionId: string): Promise<WorkspaceSnapshot> {
-  return invoke<WorkspaceSnapshot>('open_session_anywhere', { sessionId });
+export function openSessionAnywhere(
+  sessionId: string,
+  expected?: { expectedWorkspace: string; expectedCreatedAt: number },
+): Promise<WorkspaceSnapshot> {
+  return invoke<WorkspaceSnapshot>('open_session_anywhere', expected
+    ? { sessionId, expectedWorkspace: expected.expectedWorkspace, expectedCreatedAt: expected.expectedCreatedAt }
+    : { sessionId });
 }
 
 /**

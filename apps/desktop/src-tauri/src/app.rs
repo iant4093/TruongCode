@@ -2996,7 +2996,7 @@ impl AppRuntime {
             return Ok(false);
         };
         turn.runner.cancel();
-        let subtree = subtree_session_ids(&turn.runtime, turn.session_id);
+        let subtree = subtree_session_ids(&state, turn);
         // Keep paired cleanup bound to this turn until its questions and
         // secret requests are gone. Preserve native Stop's lock lifetime.
         if expected.is_none() {
@@ -3027,7 +3027,7 @@ impl AppRuntime {
             match state.running.get(&id) {
                 Some(turn) => {
                     turn.runner.cancel();
-                    subtree_session_ids(&turn.runtime, turn.session_id)
+                    subtree_session_ids(&state, turn)
                 }
                 None => return Err("No turn is running in this session.".to_owned()),
             }
@@ -3376,6 +3376,45 @@ impl AppRuntime {
         Ok(overview)
     }
 
+    /// Only callers restoring saved tabs need to look beyond Home. Bound
+    /// reads to specific IDs and apply Home's existing-project policy.
+    pub(crate) async fn closed_chat_owners(
+        &self,
+        session_ids: Vec<String>,
+    ) -> Result<Vec<crate::dto::ClosedChatOwner>, String> {
+        const INVALID: &str = "Invalid closed tab list.";
+        if !(1..=10).contains(&session_ids.len()) {
+            return Err(INVALID.to_owned());
+        }
+        let mut ids = Vec::with_capacity(session_ids.len());
+        for raw in session_ids {
+            let id = Uuid::parse_str(&raw).map_err(|_| INVALID.to_owned())?;
+            if id.is_nil() || id.to_string() != raw || ids.contains(&id) {
+                return Err(INVALID.to_owned());
+            }
+            ids.push(id);
+        }
+        let runtime = self.require_runtime().await?;
+        let records = runtime
+            .repository
+            .unarchived_session_owners(&ids, true)
+            .map_err(|_| "Cannot verify closed chats.".to_owned())?;
+        Ok(records
+            .into_iter()
+            .filter(|(_, path, _)| {
+                path == &runtime.workspace_key
+                    || (Path::new(path).is_absolute() && Path::new(path).is_dir())
+            })
+            .map(
+                |(id, workspace_path, created_at)| crate::dto::ClosedChatOwner {
+                    id,
+                    workspace_path,
+                    created_at,
+                },
+            )
+            .collect())
+    }
+
     /// T24: full-text search across top-level session titles and stored
     /// transcripts in every visible project.
     ///
@@ -3419,7 +3458,27 @@ impl AppRuntime {
         session_id: &str,
     ) -> Result<WorkspaceSnapshot, String> {
         let id = parse_session_id(session_id)?;
-        self.switch_display(id, None).await?;
+        self.switch_display(id, DisplayTarget::Any).await?;
+        self.snapshot().await
+    }
+
+    /// A persisted closed tab can only reopen the exact primary session it
+    /// recorded. Check before building a runtime for a different workspace.
+    pub(crate) async fn reopen_closed_session(
+        &self,
+        session_id: &str,
+        workspace: &str,
+        created_at: i64,
+    ) -> Result<WorkspaceSnapshot, String> {
+        let id = parse_session_id(session_id)?;
+        self.switch_display(
+            id,
+            DisplayTarget::Closed {
+                workspace,
+                created_at,
+            },
+        )
+        .await?;
         self.snapshot().await
     }
 
@@ -3606,7 +3665,7 @@ impl AppRuntime {
     /// cross-model targets work whether or not anything is running.
     pub async fn load_session(&self, session_id: &str) -> Result<SessionDetail, String> {
         let id = parse_session_id(session_id)?;
-        self.switch_display(id, None).await
+        self.switch_display(id, DisplayTarget::Any).await
     }
 
     /// Navigate only along a still-local, direct fork relationship.
@@ -3620,7 +3679,7 @@ impl AppRuntime {
             from: parse_session_id(from_session_id)?,
             workspace,
         };
-        self.switch_display(parse_session_id(session_id)?, Some(link))
+        self.switch_display(parse_session_id(session_id)?, DisplayTarget::Fork(link))
             .await
     }
 
@@ -3629,10 +3688,10 @@ impl AppRuntime {
     async fn switch_display(
         &self,
         id: Uuid,
-        link: Option<ForkLink<'_>>,
+        target: DisplayTarget<'_>,
     ) -> Result<SessionDetail, String> {
         let missing = || {
-            if link.is_some() {
+            if matches!(target, DisplayTarget::Fork(_)) {
                 FORK_UNAVAILABLE.to_owned()
             } else {
                 format!("session `{id}` was not found")
@@ -3661,12 +3720,7 @@ impl AppRuntime {
                 .get_session(id)
                 .map_err(|error| format!("failed to load session `{id}`: {error}"))?
                 .ok_or_else(missing)?;
-            if link
-                .as_ref()
-                .is_some_and(|edge| !edge.current(&state, &display, &session))
-            {
-                return Err(FORK_UNAVAILABLE.to_owned());
-            }
+            target.check(&state, &display, &session)?;
             let agent = persisted_agent(&display, &session);
             if runtime_fits_session(&display, &session, &agent) {
                 return apply_display(&mut state, &display, session, &agent);
@@ -3727,16 +3781,18 @@ impl AppRuntime {
                 return Err(format!("failed to load session `{id}`: {error}"));
             }
         };
+        if let Err(error) = target.check(&state, &new_runtime, &session) {
+            drop(state);
+            retire_runtime(Some(new_bridge), Some(new_runtime)).await;
+            return Err(error);
+        }
         if session.workspace_path != new_runtime.workspace_key
             || session.model_id != build.1
             || session.mode != build.2
-            || link
-                .as_ref()
-                .is_some_and(|edge| !edge.current(&state, &new_runtime, &session))
         {
             drop(state);
             retire_runtime(Some(new_bridge), Some(new_runtime)).await;
-            return Err(if link.is_some() {
+            return Err(if matches!(target, DisplayTarget::Fork(_)) {
                 FORK_UNAVAILABLE.to_owned()
             } else {
                 "The chat changed while opening it. Refresh and try again.".to_owned()
@@ -8646,7 +8702,7 @@ impl AppRuntime {
             if let Some(id) = displayed {
                 if let Some(entry) = state.running.remove(&id) {
                     entry.runner.cancel();
-                    subtree = subtree_session_ids(&entry.runtime, entry.session_id);
+                    subtree = subtree_session_ids(&state, &entry);
                     task = state.turn_tasks.remove(&id);
                     state.auto_resumed.remove(&id);
                     turn = Some(entry);
@@ -9374,6 +9430,48 @@ fn local_session_row(runtime: &Runtime, session: &SessionRecord) -> SessionDto {
 
 const FORK_UNAVAILABLE: &str = "These chats are no longer linked in this workspace.";
 
+/// Keep history and lineage constraints mutually exclusive. Both must be
+/// checked again after a runtime build that released the state lock.
+enum DisplayTarget<'a> {
+    Any,
+    Fork(ForkLink<'a>),
+    Closed { workspace: &'a str, created_at: i64 },
+}
+
+impl DisplayTarget<'_> {
+    fn check(
+        &self,
+        state: &Inner,
+        runtime: &Runtime,
+        session: &SessionRecord,
+    ) -> Result<(), String> {
+        match self {
+            Self::Fork(edge) if !edge.current(state, runtime, session) => {
+                Err(FORK_UNAVAILABLE.to_owned())
+            }
+            Self::Closed {
+                workspace,
+                created_at,
+            } => {
+                let owners = runtime
+                    .repository
+                    .unarchived_session_owners(&[session.id], false)
+                    .map_err(|_| "Cannot verify closed chats.".to_owned())?;
+                if session.parent_id.is_some()
+                    || workspace.trim().is_empty()
+                    || session.workspace_path != *workspace
+                    || session.created_at != *created_at
+                    || !matches!(owners.as_slice(), [(_, path, at)] if path == workspace && at == created_at)
+                {
+                    return Err("The closed chat has moved or changed.".to_owned());
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 /// An origin link grants no cross-workspace jump. Verify from the live
 /// displayed chat and current database each time, including after a rebuild.
 struct ForkLink<'a> {
@@ -9997,22 +10095,22 @@ fn mcp_warnings(runtime: &Runtime) -> Vec<String> {
         .collect()
 }
 
-/// T70: `root` plus every descendant session id (subagent children) from the
-/// repository. Used to clear only that turn's pending questions on Stop.
-fn subtree_session_ids(runtime: &Runtime, root: Uuid) -> Vec<Uuid> {
-    let mut ids = vec![root];
-    let Ok(sessions) = runtime.repository.list_sessions() else {
-        return ids;
-    };
-    let mut index = 0;
-    while index < ids.len() {
-        let parent = ids[index];
-        for session in &sessions {
-            if session.parent_id == Some(parent) && !ids.contains(&session.id) {
-                ids.push(session.id);
-            }
-        }
-        index += 1;
+/// Stop owns the parent even when its storage row is no longer readable.
+/// Separately admitted turns and foreign workspaces own their own prompts.
+fn subtree_session_ids(state: &Inner, turn: &RunningTurn) -> Vec<Uuid> {
+    let independent = state
+        .running
+        .keys()
+        .chain(&state.pending_turns)
+        .copied()
+        .collect();
+    let mut ids = vec![turn.session_id];
+    if let Ok(workers) = turn.runtime.repository.owned_worker_ids(
+        turn.session_id,
+        &turn.runtime.workspace_key,
+        &independent,
+    ) {
+        ids.extend(workers);
     }
     ids
 }

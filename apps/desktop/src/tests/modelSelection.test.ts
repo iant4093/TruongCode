@@ -80,6 +80,18 @@ describe('model and primary selection', () => {
     ]) expect(applySelection(board, choice, { ...changed, ...patch })).toBe(board);
   });
 
+  it('locks model, agent and effort changes across multiple worker levels on send and reply', () => {
+    const nested = session({ id: 'nested', parent_id: child.id });
+    const sessions = [nested, other, child]; // primary is only in activeSession
+    const active = { ...board, sessions };
+    expect(ownsSelection(active, choice)).toBe(true);
+    expect(ownsSelection({ ...active, runningSessionIds: [other.id, nested.id] }, choice)).toBe(false);
+    expect(ownsSelection({ ...active, runningSessionId: nested.id }, choice)).toBe(false);
+    expect(applySelection(active, choice, { ...changed, sessions, running_session_ids: [nested.id] })).toBe(active);
+    const unrelated = [nested, { ...child, parent_id: nested.id }, other];
+    expect(ownsSelection({ ...active, sessions: unrelated, runningSessionIds: [nested.id] }, choice)).toBe(true);
+  });
+
   it('checks the result of a preset and the effective model of an automatic or overridden agent', () => {
     const preset: ModelSelection = {
       ...choice, request: { kind: 'model', model: 'override',

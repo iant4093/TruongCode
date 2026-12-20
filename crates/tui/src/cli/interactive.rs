@@ -8,8 +8,8 @@ use clap::Args;
 use uuid::Uuid;
 
 use super::{
-    build_run_runtime, display, model, normalize_path, resolve_continued_session, runtime,
-    select_session, tui, CliError, CliMode, ConfigLoader, Runtime, SqliteRepository, TuiOptions,
+    display, model, normalize_path, resolve_continued_session, runtime, select_session, tui,
+    CliError, CliMode, ConfigError, ConfigLoader, Runtime, SqliteRepository, TuiOptions,
 };
 
 /// Options accepted by both the root command and the explicit TUI subcommand.
@@ -122,18 +122,45 @@ async fn launch_with_layout(
     options.auto_approve = auto;
     let runtime_options = options.runtime_options().with_repository(repository);
     tui::terminal::install_panic_hook();
-    let (mut runtime, variant) = if let Some(model) = &args.model {
-        let loaded = ConfigLoader::new(paths).load()?;
+    // Resolve the explicit variant, continued chat or mode default once.
+    // The same immutable snapshot owns both key setup and the live runtime.
+    let loaded = ConfigLoader::new(paths).load()?;
+    let (id, variant) = if let Some(model) = &args.model {
         let (id, variant) = model::resolve(&loaded.catalog, model)?;
-        let runtime = Runtime::build_loaded(runtime_options.with_model(id), loaded).await?;
-        (runtime, variant)
+        (Some(id), variant)
     } else {
-        let (runtime, warning) = build_run_runtime(runtime_options, existing.as_ref()).await?;
-        if let Some(note) = warning {
-            eprintln!("warning: {}", display::prose(&note));
+        let mut id = None;
+        if let Some(session) = existing.as_ref() {
+            match loaded.resolve_model(&session.model_id) {
+                Ok(found) => id = Some(found.model.id.clone()),
+                Err(ConfigError::UnknownModel { .. } | ConfigError::UnknownProvider { .. }) => {
+                    eprintln!("warning: session `{}` was recorded with model `{}`, which is no longer in the model catalog; using the configured mode model instead", session.id, display::prose(&session.model_id));
+                }
+                Err(error) => return Err(error.into()),
+            }
         }
-        (runtime, None)
+        if id.is_none() {
+            id = match loaded.resolve_mode_model(mode) {
+                Ok(found) => Some(found.model.id.clone()),
+                Err(ConfigError::NoModelConfigured { .. }) if existing.is_none() => None,
+                Err(error) => return Err(error.into()),
+            };
+        }
+        (id, None)
     };
+    let launch = tui::onboarding::Launch {
+        alternatives: existing.is_none()
+            && args.model.is_none()
+            && args.prompt.is_none()
+            && args.agent.is_none(),
+        automatic: auto,
+        prompt: args.prompt.is_some(),
+    };
+    let Some(ready) = Box::pin(tui::onboarding::prepare(&loaded, id, launch)).await? else {
+        return Ok(runtime::EXIT_CANCELLED);
+    };
+    let mut runtime =
+        Runtime::build_loaded(runtime_options.with_model(ready.model), loaded).await?;
     tui::app::report_mcp_outcomes(&runtime);
     let selected = select_session(
         &runtime,
@@ -156,7 +183,10 @@ async fn launch_with_layout(
         args.model.as_deref(),
         variant,
     );
-    let (guard, terminal) = match tui::terminal::enter_terminal() {
+    let (guard, terminal) = match ready
+        .terminal
+        .map_or_else(tui::terminal::enter_terminal, Ok)
+    {
         Ok(pair) => pair,
         Err(error) => {
             runtime.shutdown().await;

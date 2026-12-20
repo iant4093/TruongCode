@@ -436,6 +436,10 @@ import {
 import { paletteCommands, type PaletteCommandId, type PaletteMode } from './lib/palette';
 import { closedSearchRows, sameClosedHit, type ClosedHit, type ClosedSearch } from './lib/closedTabs';
 import {
+  CLOSED_TAB_AGE, availableClosedTabs, closedOwner, closedWorkspaceId, closedWorkspacePaths, loadClosedTabs,
+  matchesRestoredSnapshot, restoredOwner, retainedClosedTabs, saveClosedTabs, type ClosedTab,
+} from './lib/closedTabHistory';
+import {
   applyQuestionResolved,
   initialQuestionsState,
   isNewQuestionArrival,
@@ -1039,8 +1043,10 @@ interface AppState {
   toasts: Toast[];
   followLatest: boolean;
   showJump: boolean;
-  /** T22 closed-tab stack (in-memory; newest last) for ⇧⌘T reopen. */
-  closedTabs: OpenTab[];
+  /** Newest last. Older launches need verified metadata to become available. */
+  closedTabs: ClosedTab[];
+  closedWorkspaceIds: ReadonlyMap<string, string | null>;
+  closedMetadataReady: boolean;
   tabSections: TabSection[];
   tabSelection: TabSelection | null;
   tabSectionDialog: TabSectionTarget | null;
@@ -1546,7 +1552,9 @@ function initialAppState(): AppState {
     toasts: [],
     followLatest: true,
     showJump: false,
-    closedTabs: [],
+    closedTabs: loadClosedTabs(),
+    closedWorkspaceIds: new Map(),
+    closedMetadataReady: false,
     tabSections: loadTabSections(),
     tabSelection: null,
     tabSectionDialog: null,
@@ -3483,7 +3491,7 @@ export function App() {
     const seq = (overviewSeqRef.current += 1);
     // This refresh also runs at bootstrap, after setup and on focus resync.
     // Keep it independent from overview failures and startup readiness.
-    void archiveSync.refresh((overrides, protectedIds) => {
+    const archives = archiveSync.refresh((overrides, protectedIds) => {
       const current = ref.current.sessionUi;
       const next = mergeSessionArchives(current, overrides, protectedIds);
       if (next !== current) commitSessionUi(next);
@@ -3493,7 +3501,11 @@ export function App() {
       // The legacy empty-session list is independent of the overview. Start
       // both once, in parallel, even if the overview fails or stalls.
       const request = getHomeOverview();
-      void refreshEmptySessions();
+      void Promise.all([refreshEmptySessions(), archives]).then(() => {
+        if (seq === overviewSeqRef.current) {
+          update((s) => s.phase !== 'ready' || s.closedMetadataReady ? s : { ...s, closedMetadataReady: true });
+        }
+      });
       const overview = await request;
       if (seq !== overviewSeqRef.current) return;
       const pending = movedChats.current;
@@ -8402,10 +8414,17 @@ export function App() {
   // stale rows disappear.
   async function handleOpenSession(
     sessionId: string,
-    options: { fromMention?: boolean; restoreArchived?: boolean; fromHistory?: boolean } = {},
+    options: {
+      fromMention?: boolean;
+      restoreArchived?: boolean;
+      fromHistory?: boolean;
+      restoredTab?: ClosedTab;
+    } = {},
   ) {
     const fromMention = options.fromMention === true;
+    const restored = options.restoredTab;
     let cur = ref.current;
+    const originOwner = cur.composerOwner;
     const origin = cur.board;
     if (
       cur.phase !== 'ready' ||
@@ -8431,6 +8450,9 @@ export function App() {
       cur = ref.current;
       if (cur.pendingSessionId !== null || cur.resyncing || cur.workspaceBusy) return;
     }
+    const expected = restored && restoredOwner(cur, restored);
+    if (restored && (!expected || cur.composerOwner !== originOwner || restored.sessionId !== sessionId ||
+        !cur.closedTabs.includes(restored))) return;
     if (options.fromHistory && (!sameComposerOrigin(cur.board, origin) || settingsActionLocked(cur) ||
         (sessionId !== cur.board.activeSessionId && historySwitchBlocked(cur)))) {
       pushToast('info', 'The chat or draft changed. Try again.');
@@ -8450,7 +8472,24 @@ export function App() {
       worktreeMenuAnchor: null,
     }));
     try {
-      const snapshot = await openSessionAnywhere(sessionId);
+      const snapshot = await openSessionAnywhere(sessionId, expected && {
+        expectedWorkspace: expected.workspace, expectedCreatedAt: expected.createdAt,
+      });
+      if (restored && expected) {
+        const latest = ref.current;
+        if (latest.pendingSessionId !== sessionId) return;
+        if (latest.composerOwner !== originOwner || !latest.closedTabs.includes(restored) ||
+            restoredOwner(latest, restored)?.workspace !== expected.workspace ||
+            currentPermission(latest.board.permissions) || latest.questions.pending.length ||
+            latest.secretRequests.pending.length || historySwitchBlocked(latest)) {
+          update((s) => ({ ...s, pendingSessionId: null }));
+          pushToast('info', 'The chat or draft changed. Try again.');
+          return;
+        }
+        if (!matchesRestoredSnapshot(snapshot, sessionId, expected)) {
+          throw new Error('The closed chat has moved or changed.');
+        }
+      }
       lastResyncAtRef.current = Date.now();
       lastTurnCountRef.current = 0;
       lastSessionKeyRef.current = null;
@@ -8495,13 +8534,17 @@ export function App() {
       void refreshHomeOverview(true);
     } catch (reason) {
       const message = describeError(reason);
+      if (restored && ref.current.pendingSessionId !== sessionId) return;
+      const changed = restored && message.includes('The closed chat has moved or changed.');
       // A session can be deleted by another client while its tab is closed.
       // Keep the history for a retry on other errors (e.g. a detached drive).
       const missing = message === `session \`${sessionId}\` was not found`;
       update((s) => ({
         ...s,
         pendingSessionId: null,
-        closedTabs: missing ? excludeSessionTabs(s.closedTabs, new Set([sessionId])) : s.closedTabs,
+        closedTabs: missing ? excludeSessionTabs(s.closedTabs, new Set([sessionId]))
+          : changed ? s.closedTabs.filter((tab) => tab.sessionId !== sessionId || !tab.restored)
+          : s.closedTabs,
         navigation: missing
           ? pruneNavigation(s.navigation, s.preferences.openTabs, s.board.workspacePath, new Set([sessionId]))
           : s.navigation,
@@ -8512,7 +8555,8 @@ export function App() {
         // never "unavailable") and keep the running turn + displayed session.
         pushToast('info', message);
       } else if (options.fromHistory) {
-        pushToast('error', missing ? 'This chat was deleted. Removed from closed tabs.' :
+        pushToast('error', changed ? 'This chat moved or changed. Removed from closed tabs.' :
+          missing ? 'This chat was deleted. Removed from closed tabs.' :
           'Could not open the chat. You can try again from Recently closed.');
       } else if (fromMention) {
         // T44: clickable session links surface a clean message for deleted or
@@ -8862,7 +8906,7 @@ export function App() {
     // The navigation succeeded. Reuse the original records and leave every
     // live turn and draft alone. Reopen restores the active tab first.
     updatePreferences({ openTabs: ref.current.preferences.openTabs.filter((tab) => !ids.has(tab.id)) });
-    rememberClosed(active ? [...closing.filter((tab) => tab !== active), active] : closing);
+    rememberClosed(active ? [...closing.filter((tab) => tab !== active), active] : closing, cur);
   }
 
   function sectionMenuItems(cur: AppState, tab: OpenTab, anchor: HTMLElement): ContextMenuItem[] {
@@ -8938,14 +8982,16 @@ export function App() {
     }
   }
 
-  function rememberClosed(records: readonly OpenTab[]) {
+  function rememberClosed(records: readonly OpenTab[], source: AppState) {
     if (records.length === 0) return;
-    update((s) => ({
-      ...s,
-      closedTabs: [...s.closedTabs, ...records.map((tab) => ({
-        ...tab, worker: workerParentId(s.board, tab.sessionId) !== null,
-      }))].slice(-MAX_CLOSED_TABS),
+    // Capture the original board. Closing the active tab may have already
+    // crossed workspaces by the time the neighbour finished opening.
+    const closedAt = Date.now();
+    const additions = records.map((tab) => ({
+      ...tab, closedAt, owner: closedOwner(source, tab.sessionId) ?? undefined,
+      worker: workerParentId(source.board, tab.sessionId) !== null,
     }));
+    update((s) => ({ ...s, closedTabs: [...s.closedTabs, ...additions].slice(-MAX_CLOSED_TABS) }));
   }
 
   /** Switch to a tab by id. T56/T64: switching tabs while a turn runs is
@@ -9058,7 +9104,7 @@ export function App() {
     if (result.closed === null) return;
     if (tabId !== prefs.activeTabId) {
       updatePreferences({ openTabs: result.tabs });
-      rememberClosed([result.closed]);
+      rememberClosed([result.closed], cur);
       return;
     }
     const blocked = sessionCloseBlocked(cur);
@@ -9076,13 +9122,13 @@ export function App() {
           openTabs: after.preferences.openTabs.filter((entry) => entry.id !== tabId),
           activeTabId: result.activeTabId,
         });
-        rememberClosed([result.closed]);
+        rememberClosed([result.closed], cur);
       }
       return;
     }
     // Last tab closed → Home with no active tab (the loaded session stays in
     // the sidebar; clicking it opens a fresh tab).
-    rememberClosed([result.closed]);
+    rememberClosed([result.closed], cur);
     updatePreferences({ openTabs: [], activeTabId: null });
     update((s) => ({
       ...s,
@@ -9218,7 +9264,7 @@ export function App() {
       sessions,
       scope: {
         open: cur.preferences.openTabs,
-        closed: cur.closedTabs,
+        closed: availableClosedTabs(cur),
         activeSessionId: cur.board.activeSessionId,
         blocked: settingsActionLocked(cur) ? 'Another action is in progress' : undefined,
         switchBlocked: historySwitchBlocked(cur),
@@ -9244,7 +9290,7 @@ export function App() {
     else void handleOpenSession(hit.sessionId, { fromHistory: true });
   }
 
-  async function reopenClosedTab(chosen?: OpenTab) {
+  async function reopenClosedTab(chosen?: ClosedTab) {
     if (ref.current.navigating) return;
     const cur = ref.current;
     if (
@@ -9252,8 +9298,9 @@ export function App() {
       cur.resyncing || cur.workspaceBusy || isUpdateInFlight(cur.update.phase) ||
       reopeningTabRef.current !== null
     ) return;
-    const last = chosen ?? cur.closedTabs.at(-1);
-    if (chosen && !cur.closedTabs.includes(chosen)) return;
+    const available = availableClosedTabs(cur);
+    const last = chosen ?? available.at(-1);
+    if (chosen && !available.includes(chosen)) return;
     if (!last) {
       pushToast('info', 'No closed tabs.');
       return;
@@ -9269,14 +9316,15 @@ export function App() {
       return;
     }
     // A failed reopen must not consume the history item or evict a live tab.
-    // Open through the global route, including for sessions moved since close.
+    // Only a tab closed during this launch can follow an explicit move.
+    // A relaunch also asks the host to verify the owner before switching.
     reopeningTabRef.current = last;
     try {
       if (last.sessionId !== cur.board.activeSessionId) {
-        await handleOpenSession(last.sessionId, { fromHistory: true });
+        await handleOpenSession(last.sessionId, { fromHistory: true, restoredTab: last.restored ? last : undefined });
       }
       const after = ref.current;
-      if (after.board.activeSessionId !== last.sessionId || !after.closedTabs.includes(last)) return;
+      if (after.board.activeSessionId !== last.sessionId || !availableClosedTabs(after).includes(last)) return;
       const reopened = reopenTabModel(
         after.preferences.openTabs,
         after.preferences.activeTabId,
@@ -9351,7 +9399,7 @@ export function App() {
     const result = closeOtherTabs(cur.preferences.openTabs, cur.preferences.activeTabId, tabId);
     if (result.closed.length === 0) return;
     updatePreferences({ openTabs: result.state.tabs, activeTabId: result.state.activeTabId });
-    rememberClosed(result.closed);
+    rememberClosed(result.closed, cur);
   }
 
   function closeOtherTabsAction() {
@@ -9374,7 +9422,7 @@ export function App() {
       ? [...result.closed.filter((tab) => tab.id !== activeTab.id), activeTab]
       : result.closed;
     updatePreferences({ openTabs: [], activeTabId: null });
-    rememberClosed(ordered);
+    rememberClosed(ordered, cur);
     update((s) => ({
       ...s,
       view: 'home',
@@ -9409,7 +9457,7 @@ export function App() {
     const specs = tabMenuSections({
       isActive: cur.preferences.activeTabId === tab.id,
       tabCount: cur.preferences.openTabs.length,
-      canReopen: cur.closedTabs.length > 0,
+      canReopen: availableClosedTabs(cur).length > 0,
       canOpenSession: session !== null,
       tabRunning,
       tabStopping,
@@ -13058,6 +13106,52 @@ export function App() {
     if (state.preferences.rememberChatPanels) writeChatDocks(state.chatDocks);
   }, [state.chatDocks, state.preferences.rememberChatPanels]);
 
+  // Resolve workspace provenance without copying paths into reopen history.
+  // Ignore an obsolete digest if a workspace change or another close races it.
+  useEffect(() => {
+    if (state.phase !== 'ready') return;
+    const paths = closedWorkspacePaths(state);
+    const ids = state.closedWorkspaceIds;
+    if (paths.size === ids.size && [...paths].every((path) => ids.has(path))) return;
+    let cancelled = false;
+    void Promise.all([...paths].map(async (path) =>
+      [path, ids.has(path) ? ids.get(path)! : await closedWorkspaceId(path)] as const,
+    )).then((entries) => {
+      if (!cancelled) update((s) => ({ ...s, closedWorkspaceIds: new Map(entries) }));
+    });
+    return () => { cancelled = true; };
+  }, [state.phase, state.closedTabs, state.closedWorkspaceIds, state.preferences.openTabs,
+    state.board.activeSession, state.board.sessions, state.board.workspacePath, state.overview]);
+
+  useEffect(() => {
+    if (state.phase !== 'ready') return;
+    let timer: number | undefined;
+    function sync() {
+      const cur = ref.current;
+      const now = Date.now();
+      const kept = retainedClosedTabs(cur, now);
+      if (kept.length !== cur.closedTabs.length) {
+        update((s) => ({ ...s, closedTabs: kept }));
+        return;
+      }
+      saveClosedTabs(cur, now);
+      // Keep the full same-launch stack. Age out its disk copies and any
+      // restored tabs even if the workbench is left idle for a week.
+      const deadlines = kept.map((tab) => (tab.restored?.closedAt ?? tab.closedAt ?? 0) +
+        CLOSED_TAB_AGE + 1).filter((at) => at > now);
+      if (deadlines.length) timer = window.setTimeout(sync, Math.min(...deadlines) - now);
+    }
+    sync();
+    return () => window.clearTimeout(timer);
+  }, [state.phase, state.closedTabs, state.closedWorkspaceIds, state.preferences.openTabs,
+    state.board.activeSession, state.board.sessions, state.board.workspacePath, state.overview,
+    state.pendingDelete, state.sessionUi, state.emptySessionIds, state.closedMetadataReady]);
+
+  const canReopenClosed = useMemo(() => availableClosedTabs(state).length > 0,
+    [state.closedTabs, state.closedWorkspaceIds, state.preferences.openTabs, state.board.activeSession,
+      state.board.sessions, state.board.workspacePath, state.overview, state.pendingDelete,
+      state.sessionUi, state.emptySessionIds, state.closedMetadataReady]);
+
   // T22: keep persisted tabs/active tab in step with the live backend session.
   // Explicit tab actions set activeTabId first; this effect adds/reuses tabs
   // for every other route (sidebar, Home, Search, new session, fork, delete).
@@ -13932,7 +14026,7 @@ export function App() {
     hasActiveTab: !!state.preferences.activeTabId,
     closeSessionBlocked: state.view === 'workbench' ? sessionCloseBlocked(state) : 'Return to the chat first',
     hasOtherTabs: visibleSessionTabs(state).length > 1,
-    canReopenTab: !!state.closedTabs.length,
+    canReopenTab: canReopenClosed,
     closedSearchShortcut: IS_MAC_PLATFORM ? undefined : 'Ctrl+H',
     canToggleSidebar: state.preferences.interfaceLayout === 'side',
     canCycleAgent: workerParent === null && board.mode !== 'explore' && board.agents.length > 0,
@@ -15288,7 +15382,7 @@ export function App() {
             hints={shortcuts}
             ariaShortcuts={shortcutAriaMap}
             tabs={tabViews}
-            canReopen={state.closedTabs.length > 0}
+            canReopen={canReopenClosed}
             disabled={updateBusy || state.setupReconfigure}
             onNewTab={() => void handleNewSession()}
             onSelectTab={(tabId) => {
@@ -15614,7 +15708,7 @@ export function App() {
             tabs={tabViews}
             view={state.view}
             nativeTitlebar={nativeMacTitlebar}
-            canReopen={state.closedTabs.length > 0}
+            canReopen={canReopenClosed}
             disabled={updateBusy || state.setupReconfigure}
             onHome={handleOpenHome}
             onSearch={() => handleOpenSearch('')}
