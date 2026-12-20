@@ -13,7 +13,7 @@ use super::prompts::{self, McpPromptInfo, McpPromptResult};
 use super::protocol::{self, McpToolDescriptor, ToolCallOutcome};
 use super::resources::{self, McpResourceInfo, McpResourceRead, McpResourceTemplateInfo};
 use super::transport::RpcTransport;
-use super::{modern, McpError, MCP_PROTOCOL_VERSION, MODERN_PROTOCOL_VERSION};
+use super::{modern, McpError, McpTransport, MCP_PROTOCOL_VERSION, MODERN_PROTOCOL_VERSION};
 
 const MAX_TOOL_PAGES: usize = 64;
 
@@ -38,14 +38,21 @@ pub(crate) struct InitializeOutcome {
 pub(crate) struct McpClient {
     server: String,
     transport: Arc<dyn RpcTransport>,
+    pub(super) transport_kind: McpTransport,
     modern: bool,
 }
 
 impl McpClient {
-    pub(crate) fn new(server: String, transport: Arc<dyn RpcTransport>, modern: bool) -> Self {
+    pub(crate) fn new(
+        server: String,
+        transport: Arc<dyn RpcTransport>,
+        transport_kind: McpTransport,
+        modern: bool,
+    ) -> Self {
         Self {
             server,
             transport,
+            transport_kind,
             modern,
         }
     }

@@ -1115,7 +1115,12 @@ impl McpManager {
                     // not enqueue a second copy of every burst notification.
                     let _ = tx.try_send(());
                 })));
-                let client = Arc::new(McpClient::new(name.to_owned(), transport, modern));
+                let client = Arc::new(McpClient::new(
+                    name.to_owned(),
+                    transport,
+                    config.transport,
+                    modern,
+                ));
                 let handshake = if modern && retry {
                     tokio::time::timeout(timeout / 2, client.initialize())
                         .await

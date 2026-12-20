@@ -285,6 +285,13 @@ export interface HomeSession {
   updated_at: number;
 }
 
+/** Content-free identity for a saved chat outside the recent session list. */
+export interface ClosedChatOwner {
+  id: string;
+  workspace_path: string;
+  created_at: number;
+}
+
 /** Cross-workspace Home overview returned by `get_home_overview` (T5.1). */
 export interface HomeOverview {
   /** Normalized canonical path of the active workspace. */
@@ -2641,6 +2648,11 @@ export async function pickSessionImportPath(fromOpencode = false): Promise<strin
  */
 export function importSessionFile(path: string, fromOpencode = false): Promise<WorkspaceSnapshot> {
   return invoke<WorkspaceSnapshot>('import_session_file', fromOpencode ? { path, fromOpencode } : { path });
+}
+
+/** Resolve up to ten distinct chat IDs in a single bounded native lookup. */
+export function closedChatOwners(sessionIds: string[]): Promise<ClosedChatOwner[]> {
+  return invoke<ClosedChatOwner[]>('closed_chat_owners', { sessionIds });
 }
 
 /**

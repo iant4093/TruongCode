@@ -382,3 +382,98 @@ it('preserves a permission request when a delayed restore resolves, and blocks r
   expect(opens).toHaveLength(1);
   expect(requests).not.toContain('reply_permission');
 });
+
+const olderOwner = { id: other.id, workspace_path: remote, created_at: other.created_at };
+async function olderChat(duplicate = false) {
+  const tabs = [{ id: otherTab, sessionId: other.id }];
+  if (duplicate) tabs.push({ id: otherTab + '~2', sessionId: other.id });
+  const state = await closeForRestart(tabs);
+  const call = bridge.invoke;
+  const lookup = vi.fn().mockResolvedValue([olderOwner]);
+  let listed = true;
+  let known = false;
+  bridge.invoke = async (name, args) => {
+    if (name === 'closed_chat_owners') return lookup(args);
+    if (name === 'get_home_overview') return {
+      workspace_path: workspace,
+      projects: listed ? [{ path: remote, name: 'workspace-two', session_count: 300, updated_at: NOW }] : [],
+      sessions: [{ ...main, workspace_path: workspace }, ...(known ? [{ ...other, workspace_path: remote }] : [])],
+    };
+    return call(name, args);
+  };
+  return { ...state, lookup, hideProject: () => { listed = false; }, provideHome: () => { known = true; } };
+}
+
+it('recovers duplicate older views in one batch and shows only a verified project label', async () => {
+  const { restart, opens, lookup } = await olderChat(true);
+  await restart();
+  expect(lookup).toHaveBeenCalledExactlyOnceWith({ sessionIds: [other.id] });
+  expect(opens).toEqual([]);
+  await history();
+  expect(closed()).toHaveLength(2);
+  expect(closed()[0]?.textContent).toContain('Closed tab');
+  expect(closed()[0]?.textContent).toContain('workspace-two');
+  expect(panel().outerHTML).not.toContain(remote);
+  expect(panel().outerHTML).not.toContain(other.title);
+  expect(localStorage.getItem(CLOSED_TABS_KEY)).not.toContain(remote);
+  expect(lookup).toHaveBeenCalledTimes(1);
+  await key('Enter', query());
+  expect(opens).toEqual([{ sessionId: other.id, expectedWorkspace: remote, expectedCreatedAt: other.created_at }]);
+  expect(tab(otherTab + '~2').getAttribute('aria-selected')).toBe('true');
+  expect(loadClosedTabs().map((item) => item.id)).toEqual([otherTab]);
+  expect(loadDrafts()[draftStorageKey(main.id)]).toBe('Private draft');
+});
+
+it.each(['already listed', 'unlisted project', 'archived', 'empty', 'hidden', 'expired'])(
+  'avoids the extra IPC for a saved chat that is %s', async (state) => {
+    const { restart, lookup, hideProject, provideHome, now } = await olderChat();
+    if (state === 'already listed') provideHome();
+    if (state === 'unlisted project') hideProject();
+    if (state === 'hidden') localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ hidden: [other.id] }));
+    if (state === 'expired') now.mockReturnValue(NOW + CLOSED_TAB_AGE + 1);
+    const request = bridge.invoke;
+    bridge.invoke = async (name, args) => {
+      if (name === 'get_session_archives' && state === 'archived') return { [other.id]: true };
+      if (name === 'list_empty_sessions' && state === 'empty') return [other.id];
+      return request(name, args);
+    };
+    await restart();
+    await history();
+    expect(lookup).not.toHaveBeenCalled();
+    expect(closed()).toHaveLength(state === 'already listed' ? 1 : 0);
+    expect(bridge.open).not.toHaveBeenCalled();
+  },
+);
+
+it('keeps the original draft and retries the bounded lookup after an older-host error', async () => {
+  const { restart, opens, lookup } = await olderChat();
+  lookup.mockRejectedValueOnce(new Error('unsupported'));
+  await restart();
+  await reopen();
+  expect(opens).toEqual([]);
+  expect(loadClosedTabs()).toHaveLength(1);
+  expect((get('.composer-input') as HTMLTextAreaElement).value).toBe('Private draft');
+  await history();
+  expect(closed()).toHaveLength(1);
+  expect(lookup).toHaveBeenCalledTimes(2);
+  await key('Escape', query());
+  await reopen();
+  expect(opens).toEqual([{ sessionId: other.id, expectedWorkspace: remote, expectedCreatedAt: other.created_at }]);
+});
+
+it('ignores a late older-chat result after a project disappears while the lookup is pending', async () => {
+  const { restart, lookup, hideProject } = await olderChat();
+  let finish!: (value: unknown) => void;
+  lookup.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+  await restart();
+  expect(lookup).toHaveBeenCalledTimes(1);
+  hideProject();
+  await history();
+  await act(async () => finish([olderOwner]));
+  expect(closed()).toHaveLength(0);
+  await key('Escape', query());
+  await reopen();
+  expect(lookup).toHaveBeenCalledTimes(1);
+  expect(bridge.open).not.toHaveBeenCalled();
+  expect(tab(liveTab).getAttribute('aria-selected')).toBe('true');
+});

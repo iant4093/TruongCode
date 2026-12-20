@@ -65,6 +65,7 @@ import {
   forkSessionFromMessage,
   getAppVersion,
   getComposerMenu,
+  closedChatOwners,
   getHomeOverview,
   getSessionArchives,
   getSettingsOverview,
@@ -437,7 +438,8 @@ import { paletteCommands, type PaletteCommandId, type PaletteMode } from './lib/
 import { closedSearchRows, sameClosedHit, type ClosedHit, type ClosedSearch } from './lib/closedTabs';
 import {
   CLOSED_TAB_AGE, availableClosedTabs, closedOwner, closedWorkspaceId, closedWorkspacePaths, loadClosedTabs,
-  matchesRestoredSnapshot, restoredOwner, retainedClosedTabs, saveClosedTabs, type ClosedTab,
+  matchesRestoredSnapshot, missingClosedTabs, resolveClosedLookup, restoredOwner, retainClosedLookup,
+  retainedClosedTabs, saveClosedTabs, type ClosedLookup, type ClosedTab,
 } from './lib/closedTabHistory';
 import {
   applyQuestionResolved,
@@ -1047,6 +1049,7 @@ interface AppState {
   closedTabs: ClosedTab[];
   closedWorkspaceIds: ReadonlyMap<string, string | null>;
   closedMetadataReady: boolean;
+  closedLookup: ClosedLookup | null;
   tabSections: TabSection[];
   tabSelection: TabSelection | null;
   tabSectionDialog: TabSectionTarget | null;
@@ -1555,6 +1558,7 @@ function initialAppState(): AppState {
     closedTabs: loadClosedTabs(),
     closedWorkspaceIds: new Map(),
     closedMetadataReady: false,
+    closedLookup: null,
     tabSections: loadTabSections(),
     tabSelection: null,
     tabSectionDialog: null,
@@ -3501,7 +3505,8 @@ export function App() {
       // The legacy empty-session list is independent of the overview. Start
       // both once, in parallel, even if the overview fails or stalls.
       const request = getHomeOverview();
-      void Promise.all([refreshEmptySessions(), archives]).then(() => {
+      const visibility = Promise.all([refreshEmptySessions(), archives]);
+      void visibility.then(() => {
         if (seq === overviewSeqRef.current) {
           update((s) => s.phase !== 'ready' || s.closedMetadataReady ? s : { ...s, closedMetadataReady: true });
         }
@@ -3519,11 +3524,17 @@ export function App() {
           : null;
         return {
           ...s, overview, overviewLoading: false, overviewError: null,
+          closedLookup: retainClosedLookup(s, overview),
           board: departed?.size
             ? { ...board, sessions: board.sessions.filter((row) => !departed.has(row.id)) }
             : board,
         };
       });
+      // A missing foreign chat may be older than Home's 200 rows. Wait
+      // for visibility overlays, without delaying Home or the workbench.
+      if (ref.current.closedTabs.some((tab) => tab.restored)) {
+        void visibility.then(() => refreshClosedOwners(overview, seq));
+      }
     } catch (reason) {
       if (seq !== overviewSeqRef.current) return;
       update((s) =>
@@ -3531,6 +3542,27 @@ export function App() {
           ? { ...s, overviewLoading: false, overviewError: describeError(reason) }
           : s,
       );
+    }
+  }
+
+  async function refreshClosedOwners(overview: HomeOverview, seq: number) {
+    const origin = ref.current;
+    const current = (s: AppState) => seq === overviewSeqRef.current && s.overview === overview &&
+      s.composerOwner === origin.composerOwner && s.phase === 'ready' && !s.setupReconfigure &&
+      !s.workspaceBusy && !s.resyncing && s.pendingSessionId === null;
+    if (!current(origin)) return;
+    const request = missingClosedTabs(origin);
+    if (!request) return;
+    try {
+      const rows = await closedChatOwners(request.sessionIds);
+      update((s) => {
+        if (!current(s)) return s;
+        const closedLookup = resolveClosedLookup(s, request, rows);
+        return closedLookup?.owners.size ? { ...s, closedLookup } : s;
+      });
+    } catch {
+      // A transient error or an older native host leaves only verified
+      // Home and active-workspace rows. The next refresh can retry.
     }
   }
 
@@ -9260,11 +9292,18 @@ export function App() {
       ...(cur.overview?.sessions ?? []),
       ...cur.board.sessions.map((row) => ({ ...row, workspace_path: cur.board.workspacePath })),
     ];
+    const closed = availableClosedTabs(cur);
+    const resolved = new Map<ClosedTab, string>();
+    for (const tab of closed) {
+      if (!cur.closedLookup?.owners.has(tab)) continue;
+      const owner = restoredOwner(cur, tab);
+      if (owner) resolved.set(tab, owner.workspace);
+    }
     return {
       sessions,
       scope: {
         open: cur.preferences.openTabs,
-        closed: availableClosedTabs(cur),
+        closed, resolved,
         activeSessionId: cur.board.activeSessionId,
         blocked: settingsActionLocked(cur) ? 'Another action is in progress' : undefined,
         switchBlocked: historySwitchBlocked(cur),
@@ -13120,8 +13159,8 @@ export function App() {
       if (!cancelled) update((s) => ({ ...s, closedWorkspaceIds: new Map(entries) }));
     });
     return () => { cancelled = true; };
-  }, [state.phase, state.closedTabs, state.closedWorkspaceIds, state.preferences.openTabs,
-    state.board.activeSession, state.board.sessions, state.board.workspacePath, state.overview]);
+  }, [state.phase, state.closedTabs, state.closedWorkspaceIds, state.closedLookup, state.preferences.openTabs,
+    state.board.activeSessionId, state.board.activeSession, state.board.sessions, state.board.workspacePath, state.overview]);
 
   useEffect(() => {
     if (state.phase !== 'ready') return;
@@ -13143,13 +13182,13 @@ export function App() {
     }
     sync();
     return () => window.clearTimeout(timer);
-  }, [state.phase, state.closedTabs, state.closedWorkspaceIds, state.preferences.openTabs,
-    state.board.activeSession, state.board.sessions, state.board.workspacePath, state.overview,
+  }, [state.phase, state.closedTabs, state.closedWorkspaceIds, state.closedLookup, state.preferences.openTabs,
+    state.board.activeSessionId, state.board.activeSession, state.board.sessions, state.board.workspacePath, state.overview,
     state.pendingDelete, state.sessionUi, state.emptySessionIds, state.closedMetadataReady]);
 
   const canReopenClosed = useMemo(() => availableClosedTabs(state).length > 0,
-    [state.closedTabs, state.closedWorkspaceIds, state.preferences.openTabs, state.board.activeSession,
-      state.board.sessions, state.board.workspacePath, state.overview, state.pendingDelete,
+    [state.closedTabs, state.closedWorkspaceIds, state.closedLookup, state.preferences.openTabs, state.board.activeSession,
+      state.board.activeSessionId, state.board.sessions, state.board.workspacePath, state.overview, state.pendingDelete,
       state.sessionUi, state.emptySessionIds, state.closedMetadataReady]);
 
   // T22: keep persisted tabs/active tab in step with the live backend session.

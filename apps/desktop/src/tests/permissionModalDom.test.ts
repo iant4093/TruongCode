@@ -74,6 +74,22 @@ describe('PermissionModal — T60 accept all in this chat', () => {
     return Array.from(container.querySelectorAll<HTMLButtonElement>('button[data-decision]'));
   }
 
+  it('describes an MCP action and its preview without changing the policy target or decisions', () => {
+    const request: PermissionRequest = {
+      ...REQUEST, action: 'mcp', target: 'Docs_search',
+      description: 'Call “search” on “Docs” through an HTTP connection.\nSends 1 text value. Values are hidden.',
+    };
+    const { onDecide } = render({ request, accessMode: 'ask' });
+    expect(container.querySelector('#permission-title')?.textContent).toBe('Allow this MCP action?');
+    expect(container.querySelector('#permission-desc')?.textContent).toContain('server’s permissions');
+    expect(container.querySelector('[role="alertdialog"]')?.getAttribute('aria-describedby'))
+      .toBe('permission-desc permission-preview');
+    expect(container.querySelector('#permission-preview')?.textContent).toBe(request.description);
+    expect(container.querySelector('.permission-target')?.textContent).toBe(request.target);
+    expect(decisionButtons().map((row) => row.dataset.decision)).toEqual(['allow', 'allow_always', 'accept-all', 'deny']);
+    expect(onDecide).not.toHaveBeenCalled();
+  });
+
   it('renders Deny / Allow once / Always allow / Accept all in a sensible order with access context', () => {
     render({ accessMode: 'ask' });
     expect(decisionButtons().map((button) => button.dataset.decision)).toEqual([

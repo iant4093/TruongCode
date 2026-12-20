@@ -132,7 +132,8 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("Ctrl+X L or /problems", "Filter live diagnostics · Tab by severity"),
     ("Ctrl+X . or Ctrl+F2", "Next favorite model"),
     ("Ctrl+X , or Ctrl+Shift+F2", "Previous favorite model"),
-    ("F3 or /view", "Display and input settings · also /settings"),
+    ("F3 or /view", "Display and input settings · /settings [filter]"),
+    ("Settings · / or Ctrl+F", "Find by name or keyword · Ctrl+R resets one after review"),
     ("F6", "Hide or show thinking"),
     ("F7", "Hide or restore tool details"),
     ("F9 / Shift+F9 / F10", "Stash / restore / list drafts in memory"),
@@ -965,6 +966,7 @@ impl AppState {
         if matches!(
             self.overlay,
             Overlay::Transcript { .. }
+                | Overlay::Settings(_)
                 | Overlay::Model { .. }
                 | Overlay::Palette(_)
                 | Overlay::Stats(_)
@@ -1267,6 +1269,9 @@ impl AppState {
 
     fn handle_overlay_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         self.reset_interrupt();
+        if self.settings_key(key) {
+            return Vec::new();
+        }
         if matches!(self.overlay, Overlay::Excerpt(_)) {
             return self.excerpt_key(key);
         }

@@ -1758,6 +1758,8 @@ async fn stdio_connect_lists_tools_and_calls_them() {
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].action, PermissionAction::Mcp);
     assert_eq!(requests[0].target, "Mock_Stdio_echo");
+    assert_eq!(requests[0].description.as_deref(),
+        Some("Call “echo” on “Mock Stdio” through a local process.\nSends 1 text value. Values are hidden."));
     assert_eq!(requests[0].session_id, ctx.session_id);
 
     // The original MCP name (with punctuation) is used for `tools/call`.
@@ -2901,6 +2903,8 @@ async fn http_permission_denial_prevents_tools_call() {
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].action, PermissionAction::Mcp);
     assert_eq!(requests[0].target, "Guarded_HTTP_echo");
+    assert_eq!(requests[0].description.as_deref(),
+        Some("Call “echo” on “Guarded HTTP” through an HTTP connection.\nSends 1 text value. Values are hidden."));
 
     // The server must never have seen a tools/call request.
     let before_allow = mock.recorded();
@@ -4513,6 +4517,19 @@ async fn resource_subscription_errors_and_agent_tools_follow_mcp_permission_and_
     assert_eq!(recorded[0].target, "mcp subscribe: live:file:///demo.txt");
     assert_eq!(recorded[1].action, PermissionAction::Mcp);
     assert_eq!(recorded[1].target, "mcp unsubscribe: live:file:///demo.txt");
+    assert!(recorded[0]
+        .description
+        .as_deref()
+        .unwrap()
+        .contains("notify this session"));
+    assert!(recorded[1]
+        .description
+        .as_deref()
+        .unwrap()
+        .contains("stop sending updates"));
+    assert!(recorded
+        .iter()
+        .all(|row| !row.description.as_deref().unwrap().contains("file:")));
 
     // Invalid arguments keep the contract message shape.
     let invalid = subscribe

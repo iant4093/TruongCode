@@ -8,6 +8,8 @@ use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+pub(super) mod settings;
+
 const SETTINGS: &str = "tui-view.json";
 const LOCK: &str = ".tui-view.lock";
 const MAX_SETTINGS_BYTES: u64 = 4096;
@@ -459,10 +461,14 @@ impl AppState {
     }
 
     pub(super) fn change_view(&mut self, option: Setting, reverse: bool) {
+        self.view.change(option, reverse);
+        self.view_changed(option);
+    }
+
+    fn view_changed(&mut self, option: Setting) {
         if matches!(option, Setting::Verbosity | Setting::Summaries) {
             self.folded_summaries.clear();
         }
-        self.view.change(option, reverse);
         if matches!(
             option,
             Setting::Verbosity

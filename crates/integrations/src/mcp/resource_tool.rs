@@ -96,8 +96,15 @@ impl Tool for ListMcpEventsTool {
             .ok_or_else(|| {
             ToolError::InvalidArguments("Invalid arguments: expected an MCP server name".into())
         })?;
-        ctx.check_permission(PermissionAction::Mcp, format!("mcp events: {server}"))
-            .await?;
+        ctx.check_permission_with_description(
+            PermissionAction::Mcp,
+            format!("mcp events: {server}"),
+            Some(
+                "List the event types this server offers. This does not subscribe to events."
+                    .to_owned(),
+            ),
+        )
+        .await?;
         let mut result = self
             .manager
             .event_catalog(server)
@@ -351,9 +358,13 @@ impl Tool for SubscribeMcpResourceTool {
             ));
         }
         ctx.ensure_writable()?;
-        ctx.check_permission(
+        ctx.check_permission_with_description(
             PermissionAction::Mcp,
             format!("mcp subscribe: {server}:{uri}"),
+            Some(
+                "Ask the server to notify this session when the target resource changes."
+                    .to_owned(),
+            ),
         )
         .await?;
         self.manager
@@ -429,9 +440,10 @@ impl Tool for UnsubscribeMcpResourceTool {
             ));
         }
         ctx.ensure_writable()?;
-        ctx.check_permission(
+        ctx.check_permission_with_description(
             PermissionAction::Mcp,
             format!("mcp unsubscribe: {server}:{uri}"),
+            Some("Ask the server to stop sending updates for the target resource.".to_owned()),
         )
         .await?;
         self.manager

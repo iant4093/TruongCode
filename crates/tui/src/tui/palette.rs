@@ -150,6 +150,12 @@ impl Row {
         } else {
             query
         };
+        if let Action::Setting(index) = self.action {
+            let query = query.strip_prefix("settings ").unwrap_or(query);
+            if let Some(score) = Setting::ALL.get(index).and_then(|entry| entry.score(query)) {
+                return Some(score);
+            }
+        }
         let title = self.title.to_lowercase();
         if title == query {
             return Some(9_000);
@@ -309,7 +315,7 @@ pub(super) fn shortcut(key: KeyEvent) -> bool {
         || (matches!(key.code, KeyCode::Char('k' | 'K')) && key.modifiers == KeyModifiers::SUPER)
 }
 
-fn unsafe_character(c: char) -> bool {
+pub(super) fn unsafe_character(c: char) -> bool {
     c.is_control()
         || matches!(c,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
 }

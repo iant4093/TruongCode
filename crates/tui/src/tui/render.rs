@@ -57,6 +57,7 @@ mod media;
 mod models;
 mod move_session;
 mod palette;
+mod settings;
 mod stats;
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -85,6 +86,12 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
 }
 
 fn draw_chat(frame: &mut Frame, state: &mut AppState) {
+    if let Overlay::Settings(menu) = &mut state.overlay {
+        menu.visible = state.pending_permission.is_none()
+            && state.pending_question.is_none()
+            && state.pending_secret.is_none()
+            && settings::fits(frame.area(), menu, state.view);
+    }
     if matches!(state.overlay, Overlay::Credentials(_)) {
         let owner = state.credential_owner();
         if let Overlay::Credentials(form) = &mut state.overlay {
@@ -1760,11 +1767,25 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
             add_key_hint(&mut spans, "Esc", "close", theme);
         }
         Overlay::Transcript { .. } => {
-            add_key_hint(&mut spans, "↑↓", "choose", theme);
+            add_key_hint(&mut spans, "/", "search", theme);
             add_key_hint(&mut spans, "←→", "change", theme);
-            add_key_hint(&mut spans, "R", "reset", theme);
+            add_key_hint(&mut spans, "Ctrl+R", "reset one", theme);
+            add_key_hint(&mut spans, "R", "reset all", theme);
             add_key_hint(&mut spans, "Esc", "done", theme);
+            add_key_hint(&mut spans, "↑↓", "choose", theme);
             add_key_hint(&mut spans, "PgUp/Dn", "page", theme);
+        }
+        Overlay::Settings(menu) => {
+            if menu.review.is_some() {
+                add_key_hint(&mut spans, "Esc", "cancel", theme);
+            } else {
+                add_key_hint(&mut spans, "Enter", "select", theme);
+                add_key_hint(&mut spans, "←→", "change", theme);
+                add_key_hint(&mut spans, "Ctrl+R", "reset one", theme);
+                add_key_hint(&mut spans, "Ctrl+U", "clear", theme);
+                add_key_hint(&mut spans, "Esc", "back", theme);
+            }
+            add_key_hint(&mut spans, "F3", "close settings", theme);
         }
         Overlay::Help => {
             add_key_hint(&mut spans, "PgUp / PgDn", "scroll", theme);
@@ -2319,6 +2340,7 @@ fn render_modal_overlays(frame: &mut Frame, area: Rect, state: &AppState, theme:
             frame.render_widget(Paragraph::new("y Exit · n / Esc Stay\nQueued prompts, stashes and staged files will be discarded.\nRunning background shells will stop.").wrap(ratatui::widgets::Wrap { trim: true }),inner);
         }
         Overlay::Transcript { selected } => render_view(frame, area, state, *selected, theme),
+        Overlay::Settings(menu) => settings::draw(frame, area, menu, state.view, theme),
         Overlay::Help => render_help(frame, area, state, theme),
         _ => {}
     }
@@ -3011,7 +3033,11 @@ fn render_view(frame: &mut Frame, area: Rect, state: &AppState, selected: usize,
             .saturating_sub(2)
             .min(Setting::ALL.len() as u16 + 5),
     );
-    let block = modal_block("Transcript display · F3".to_owned(), theme.accent, theme);
+    let block = modal_block(
+        "Transcript display · F3 · / Search".to_owned(),
+        theme.accent,
+        theme,
+    );
     let inner = block.inner(rect);
     frame.render_widget(Clear, rect);
     frame.render_widget(block, rect);
@@ -3022,30 +3048,13 @@ fn render_view(frame: &mut Frame, area: Rect, state: &AppState, selected: usize,
     let start = visible_window(selected, Setting::ALL.len(), rows);
     let mut lines = Vec::new();
     for (index, option) in Setting::ALL.into_iter().enumerate().skip(start).take(rows) {
-        let active = index == selected;
-        let label = option.label();
-        let value = state.view.value(option);
-        let left = truncate_display(label, width.saturating_sub(value.len() + 4));
-        let gap = width.saturating_sub(Span::raw(&left).width() + value.len() + 3);
-        let marker = if active { "› " } else { "  " };
-        let style = if active {
-            Style::new().fg(theme.text).bg(theme.selection_bg)
-        } else {
-            theme.base()
-        };
-        lines.push(Line::from(vec![
-            Span::styled(marker, style.fg(theme.accent)),
-            Span::styled(left, style),
-            Span::styled(" ".repeat(gap), style),
-            Span::styled(
-                format!("{value} "),
-                style.fg(if active {
-                    theme.accent
-                } else {
-                    theme.secondary
-                }),
-            ),
-        ]));
+        lines.push(settings::row(
+            option,
+            index == selected,
+            state.view,
+            width,
+            theme,
+        ));
     }
     if with_hint {
         if let Some(option) = Setting::ALL.get(selected) {

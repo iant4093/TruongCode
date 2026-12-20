@@ -7,6 +7,9 @@ import type { ClosedTab } from './closedTabHistory';
 export interface ClosedSearch {
   open: readonly OpenTab[];
   closed: readonly ClosedTab[];
+  /** Verified, currently listed workspaces for rows outside Home. Never use
+   * an orphaned tab ID as display text or invent a session title. */
+  resolved?: ReadonlyMap<ClosedTab, string>;
   /** Includes pending deletes, hidden, archived, worker and empty chats. */
   excluded: ReadonlySet<string>;
   activeSessionId: string | null;
@@ -47,11 +50,12 @@ export function closedSearchRows(
   function add(sessionId: string, tab?: ClosedTab, position?: number) {
     if (excluded.has(sessionId) || rows.length >= MAX_CLOSED_TABS) return;
     const session = visible.get(sessionId);
+    const workspace = session?.workspace_path ?? (tab ? scope.resolved?.get(tab) : undefined);
     const title = session ? homeSessionTitle(session) : 'Closed tab';
-    const project = session ? homeSessionProject(session) : '';
+    const project = workspace ? homeSessionProject({ workspace_path: workspace }) : '';
     if (needle && ![title, project].some((text) => text.normalize().toLowerCase().includes(needle))) return;
     rows.push({
-      sessionId, tab, title, project, position, workspace: session?.workspace_path,
+      sessionId, tab, title, project, position, workspace,
       disabledReason: scope.blocked ?? (scope.activeSessionId !== sessionId ? scope.switchBlocked : undefined),
     });
   }
@@ -61,7 +65,7 @@ export function closedSearchRows(
   let position = 0;
   for (const tab of closed) {
     if (seen.has(tab.id) || tab.worker || excluded.has(tab.sessionId) ||
-        (tab.restored && !visible.has(tab.sessionId))) continue;
+        (tab.restored && !visible.has(tab.sessionId) && !scope.resolved?.has(tab))) continue;
     seen.add(tab.id);
     listed.add(tab.sessionId);
     add(tab.sessionId, tab, ++position);

@@ -65,6 +65,15 @@ impl AppState {
         if body == name && self.overlay.is_completion() {
             return None;
         }
+        // Only the settings alias accepts a filter. The /view command and
+        // project-defined commands keep their existing argument semantics.
+        if name.eq_ignore_ascii_case("settings")
+            && self.local_alias(name) == Some("view")
+            && !args.trim().is_empty()
+        {
+            self.typed_settings(args);
+            return Some(Vec::new());
+        }
         let folder = name.eq_ignore_ascii_case("open");
         let name = self.local_alias(name).unwrap_or(name);
         if !self

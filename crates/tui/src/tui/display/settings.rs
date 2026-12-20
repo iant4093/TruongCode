@@ -1,0 +1,340 @@
+//! Ephemeral search and single-setting reset review for F3. Search text
+//! stays out of the prompt, history and the preferences file.
+use std::fmt;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+use super::{AppState, Overlay, Setting, TranscriptDisplay};
+use crate::tui::{palette::unsafe_character, state::NoticeKind};
+
+const LIMIT: usize = 96;
+
+impl Setting {
+    fn keywords(self) -> &'static str {
+        match self {
+            Self::Verbosity => "messages detail density compact",
+            Self::Scrollbar => "scroll bar viewport position",
+            Self::Exploration => "exploration collapse files searches read grep",
+            Self::Summaries => "fold summaries condensed context",
+            Self::Thinking => "reasoning thoughts visibility",
+            Self::Tools => "tool calls output arguments results",
+            Self::Markdown => "render raw text plain source",
+            Self::Diffs => "patch edit word line wrap",
+            Self::OnSend => "follow latest jump keep position",
+            Self::Animations => "motion spinner progress",
+            Self::Hints => "keyboard keybindings footer",
+            Self::Tabs => "tab bar visibility",
+            Self::Mouse => "selection copy capture pointer",
+            Self::Speed => "mouse wheel lines sensitivity",
+            Self::Acceleration => "mouse wheel momentum",
+            Self::Leader => "keyboard leader chord delay prefix shortcut",
+            Self::Title => "terminal window activity",
+            Self::FileContext => "editor selection source references",
+            Self::PasteSummary => "clipboard multiline folded text",
+        }
+    }
+
+    // Both the settings picker and command palette use this ranking.
+    pub(in crate::tui) fn score(self, query: &str) -> Option<i64> {
+        if query.is_empty() {
+            return Some(0);
+        }
+        let label = self.label().to_lowercase();
+        if label == query {
+            return Some(9_000);
+        }
+        if label.starts_with(query) {
+            return Some(8_000);
+        }
+        let names = format!("{label} {}", self.keywords());
+        if query.split_whitespace().all(|word| names.contains(word)) {
+            return Some(5_000);
+        }
+        let details = self.hint(TranscriptDisplay::default()).to_lowercase();
+        query
+            .split_whitespace()
+            .all(|word| names.contains(word) || details.contains(word))
+            .then_some(4_500)
+    }
+}
+
+impl TranscriptDisplay {
+    fn reset(&mut self, option: Setting) {
+        let initial = Self::default();
+        match option {
+            Setting::Verbosity => self.verbosity = initial.verbosity,
+            Setting::Scrollbar => self.scrollbar = initial.scrollbar,
+            Setting::Exploration => self.separate_exploration = initial.separate_exploration,
+            Setting::Summaries => self.summaries = initial.summaries,
+            Setting::Thinking => self.hide_thinking = initial.hide_thinking,
+            Setting::Tools => self.hide_tool_details = initial.hide_tool_details,
+            Setting::Markdown => self.markdown_source = initial.markdown_source,
+            Setting::Diffs => self.diff_wrap = initial.diff_wrap,
+            Setting::OnSend => self.keep_position = initial.keep_position,
+            Setting::Animations => self.animations = initial.animations,
+            Setting::Hints => self.prompt_hints = initial.prompt_hints,
+            Setting::Tabs => self.tab_strip = initial.tab_strip,
+            Setting::Mouse => self.mouse_capture = initial.mouse_capture,
+            Setting::Speed => self.wheel_quarters = initial.wheel_quarters,
+            Setting::Acceleration => self.acceleration = initial.acceleration,
+            Setting::Leader => self.leader_ms = initial.leader_ms,
+            Setting::Title => self.terminal_title = initial.terminal_title,
+            Setting::FileContext => self.file_context = initial.file_context,
+            Setting::PasteSummary => self.paste_summary = initial.paste_summary,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub struct Menu {
+    anchor: usize,
+    search: bool,
+    pub(in crate::tui) query: String,
+    pub(in crate::tui) matches: Vec<usize>,
+    pub(in crate::tui) selected: usize,
+    pub(in crate::tui) invalid: bool,
+    pub(in crate::tui) visible: bool,
+    pub(in crate::tui) review: Option<(Setting, TranscriptDisplay)>,
+}
+
+impl fmt::Debug for Menu {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Settings")
+            .field("matches", &self.matches.len())
+            .finish_non_exhaustive()
+    }
+}
+
+fn valid(text: &str) -> bool {
+    text.len() <= 4 * LIMIT && text.chars().count() <= LIMIT && !text.chars().any(unsafe_character)
+}
+
+impl Menu {
+    fn new(anchor: usize, search: bool) -> Self {
+        Self {
+            anchor,
+            search,
+            query: String::new(),
+            matches: (0..Setting::ALL.len()).collect(),
+            selected: anchor,
+            invalid: false,
+            visible: false,
+            review: None,
+        }
+    }
+
+    pub(in crate::tui) fn choice(&self) -> Option<Setting> {
+        if self.invalid {
+            return None;
+        }
+        self.matches
+            .get(self.selected)
+            .and_then(|&i| Setting::ALL.get(i))
+            .copied()
+    }
+
+    pub(in crate::tui) fn navigate(&mut self, delta: isize) {
+        if self.review.is_none() && !self.matches.is_empty() {
+            let count = self.matches.len();
+            self.selected = (self.selected + delta.rem_euclid(count as isize) as usize) % count;
+            self.visible = false;
+        }
+    }
+
+    pub(in crate::tui) fn edit(&mut self, text: Option<&str>) {
+        if self.review.is_some() {
+            self.visible = false;
+            return;
+        }
+        if let Some(text) = text {
+            if !valid(text) || self.query.chars().count() + text.chars().count() > LIMIT {
+                self.invalid = true;
+                self.visible = false;
+                return;
+            }
+            self.query.push_str(text);
+        } else {
+            self.query.pop();
+        }
+        self.invalid = false;
+        self.visible = false;
+        let query = self.query.trim().to_lowercase();
+        let mut ranked: Vec<_> = Setting::ALL
+            .iter()
+            .enumerate()
+            .filter_map(|(i, setting)| setting.score(&query).map(|score| (i, score)))
+            .collect();
+        ranked.sort_by_key(|(_, score)| std::cmp::Reverse(*score));
+        self.matches = ranked.into_iter().map(|(i, _)| i).collect();
+        self.selected = if query.is_empty() { self.anchor } else { 0 };
+    }
+}
+
+impl AppState {
+    pub(in crate::tui) fn typed_settings(&mut self, query: &str) {
+        self.suppress_repeat = true;
+        if !valid(query)
+            || self.composer.has_recall_draft()
+            || self.composer.cursor() != self.composer.chars().len()
+            || self.composer.chars().iter().any(|c| c.is_control())
+        {
+            self.push_notice(
+                NoticeKind::Warning,
+                "Draft kept. Press F3 then / to search settings.",
+            );
+            return;
+        }
+        let mut menu = Menu::new(0, true);
+        menu.edit(Some(query.trim()));
+        self.composer.clear();
+        self.reset_interrupt();
+        self.overlay = Overlay::Settings(Box::new(menu));
+    }
+
+    pub(in crate::tui) fn settings_key(&mut self, key: KeyEvent) -> bool {
+        let ctrl = key.modifiers == KeyModifiers::CONTROL;
+        let plain = key.modifiers.is_empty();
+        let press = key.kind == KeyEventKind::Press;
+        let reset = ctrl && matches!(key.code, KeyCode::Char('r' | 'R'));
+        if let Overlay::Transcript { selected } = self.overlay {
+            let find = plain && key.code == KeyCode::Char('/')
+                || ctrl && matches!(key.code, KeyCode::Char('f' | 'F'));
+            if !press || !(find || reset) {
+                return false;
+            }
+            let mut menu = Menu::new(selected, find);
+            if reset {
+                menu.review = menu.choice().map(|choice| (choice, self.view));
+            }
+            self.overlay = Overlay::Settings(Box::new(menu));
+            return true;
+        }
+        let Overlay::Settings(menu) = &mut self.overlay else {
+            return false;
+        };
+        if (ctrl && matches!(key.code, KeyCode::Char('c' | 'C')))
+            || (plain && key.code == KeyCode::F(3))
+        {
+            self.close_overlay();
+            self.suppress_repeat = true;
+            return true;
+        }
+        let escape = press && plain && key.code == KeyCode::Esc;
+        let enter = press && plain && key.code == KeyCode::Enter;
+        if let Some((setting, before)) = menu.review {
+            let confirm =
+                enter && menu.visible && before == self.view && menu.choice() == Some(setting);
+            if escape || confirm {
+                menu.review = None;
+                menu.visible = false;
+                if !menu.search {
+                    self.overlay = Overlay::Transcript {
+                        selected: menu.anchor,
+                    };
+                }
+                if confirm {
+                    self.view.reset(setting);
+                    if self.view != before {
+                        self.view_changed(setting);
+                    }
+                }
+                self.suppress_repeat = true;
+            }
+        } else if escape {
+            self.overlay = Overlay::Transcript {
+                selected: menu.anchor,
+            };
+            self.suppress_repeat = true;
+        } else if enter {
+            if let Some(&selected) = menu
+                .matches
+                .get(menu.selected)
+                .filter(|_| menu.visible && !menu.invalid)
+            {
+                self.overlay = Overlay::Transcript { selected };
+                self.suppress_repeat = true;
+            }
+        } else if plain
+            && press
+            && menu.visible
+            && matches!(key.code, KeyCode::Left | KeyCode::Right)
+        {
+            if let Some(setting) = menu.choice() {
+                menu.visible = false;
+                self.change_view(setting, key.code == KeyCode::Left);
+            }
+        } else if reset && press && menu.visible {
+            menu.review = menu.choice().map(|choice| (choice, self.view));
+            menu.visible = false;
+        } else if ctrl && matches!(key.code, KeyCode::Char('u' | 'U')) {
+            menu.query.clear();
+            menu.edit(None);
+        } else if plain || key.modifiers == KeyModifiers::SHIFT {
+            let last = menu.matches.len().saturating_sub(1);
+            match key.code {
+                KeyCode::Up | KeyCode::BackTab => menu.navigate(-1),
+                KeyCode::Down | KeyCode::Tab => menu.navigate(1),
+                KeyCode::Home | KeyCode::End | KeyCode::PageUp | KeyCode::PageDown => {
+                    menu.selected = match key.code {
+                        KeyCode::Home => 0,
+                        KeyCode::End => last,
+                        KeyCode::PageUp => menu.selected.saturating_sub(8),
+                        _ => menu.selected.saturating_add(8).min(last),
+                    };
+                    menu.visible = false;
+                }
+                KeyCode::Backspace => menu.edit(None),
+                KeyCode::Char(c) => menu.edit(Some(c.encode_utf8(&mut [0; 4]))),
+                _ => {}
+            }
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_reset_restores_each_field_without_changing_any_other_setting() {
+        let initial = TranscriptDisplay::default();
+        for reset in Setting::ALL {
+            let mut all = initial;
+            let mut expected = initial;
+            for option in Setting::ALL {
+                all.change(option, false);
+                if option != reset {
+                    expected.change(option, false);
+                }
+            }
+            assert_ne!(all.value(reset), initial.value(reset), "{reset:?}");
+            all.reset(reset);
+            assert_eq!(all, expected, "{reset:?}");
+        }
+    }
+
+    #[test]
+    fn reset_review_is_invalidated_if_the_value_changes_before_confirmation() {
+        use std::time::Instant;
+        let mut state = AppState::new(".");
+        state.open_view();
+        state.change_view(Setting::Verbosity, false);
+        state.handle_key(
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+            Instant::now(),
+        );
+        let Overlay::Settings(menu) = &mut state.overlay else {
+            panic!("expected review")
+        };
+        menu.visible = true;
+        state.change_view(Setting::Verbosity, false);
+        let before = state.view;
+        state.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            Instant::now(),
+        );
+        assert_eq!(state.view, before);
+        assert!(matches!(state.overlay, Overlay::Settings(_)));
+    }
+}

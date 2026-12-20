@@ -1302,6 +1302,8 @@ pub enum Overlay {
     },
     /// Terminal-only display controls.
     Transcript { selected: usize },
+    /// Local setting search or a single-value reset review.
+    Settings(Box<super::display::settings::Menu>),
     /// Full keymap + slash command help.
     Help,
 }
@@ -1346,6 +1348,7 @@ impl Overlay {
                 | Overlay::Skills { .. }
                 | Overlay::Navigation { .. }
                 | Overlay::Transcript { .. }
+                | Overlay::Settings(_)
                 | Overlay::Help
         )
     }
@@ -3402,6 +3405,7 @@ impl AppState {
         if matches!(
             self.overlay,
             Overlay::Diagnostics(_)
+                | Overlay::Settings(_)
                 | Overlay::Export(_)
                 | Overlay::Fork(_)
                 | Overlay::Stats(_)
@@ -3633,6 +3637,7 @@ impl AppState {
             }
             Overlay::Model { .. } => {}
             Overlay::Credentials(_) => {}
+            Overlay::Settings(menu) => menu.navigate(delta),
             Overlay::Mcp(menu) => menu.select(wrap_index(menu.selected, menu.matches.len(), delta)),
             Overlay::Workspaces(menu) => {
                 menu.selected = wrap_index(menu.selected, menu.matches.len(), delta);
@@ -3829,7 +3834,11 @@ impl AppState {
                 }
                 Vec::new()
             }
-            Overlay::Help | Overlay::None | Overlay::ConfirmExit | Overlay::Fast(_) => Vec::new(),
+            Overlay::Help
+            | Overlay::None
+            | Overlay::ConfirmExit
+            | Overlay::Settings(_)
+            | Overlay::Fast(_) => Vec::new(),
         }
     }
 

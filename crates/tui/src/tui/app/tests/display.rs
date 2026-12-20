@@ -234,3 +234,206 @@ async fn docs_is_offline_until_a_deliberate_key_and_honors_custom_commands() {
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+async fn settings_ctrl(host: &mut Host, ch: char) {
+    host.handle_terminal_event(Event::Key(KeyEvent::new(
+        KeyCode::Char(ch),
+        KeyModifiers::CONTROL,
+    )))
+    .await;
+}
+
+fn settings_screen(host: &mut Host) -> String {
+    fork_picker::draw(host, 104, 30)
+}
+
+#[tokio::test]
+async fn settings_filter_matches_palette_keywords_without_saving_or_touching_a_draft() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let prefs = fixture.paths.data_dir.join("tui-view.json");
+    host.state.composer.set_text("keep the draft and cursor");
+    host.state.composer.move_left();
+    let before = host.state.composer.clone();
+    press(&mut host, KeyCode::F(3)).await;
+    press(&mut host, KeyCode::Char('/')).await;
+    host_type(&mut host, "reasoning").await;
+    let result = settings_screen(&mut host);
+    for label in [
+        "Search settings",
+        "Thinking · F6",
+        "Default",
+        "Low verbosity",
+    ] {
+        assert!(result.contains(label), "{label}");
+    }
+    assert!(!format!("{:?}", host.state.overlay).contains("reasoning"));
+    press(&mut host, KeyCode::Enter).await;
+    assert!(matches!(
+        host.state.overlay,
+        Overlay::Transcript { selected: 4 }
+    ));
+    settings_ctrl(&mut host, 'f').await;
+    host.handle_terminal_event(Event::Paste("leader prefix".into()))
+        .await;
+    assert!(settings_screen(&mut host).contains("Ctrl+X timeout"));
+    press(&mut host, KeyCode::Enter).await;
+    assert!(matches!(
+        host.state.overlay,
+        Overlay::Transcript { selected: 15 }
+    ));
+    press(&mut host, KeyCode::Esc).await;
+    settings_ctrl(&mut host, 'p').await;
+    host_type(&mut host, "settings leader prefix").await;
+    press(&mut host, KeyCode::Enter).await;
+    assert!(matches!(
+        host.state.overlay,
+        Overlay::Transcript { selected: 15 }
+    ));
+    press(&mut host, KeyCode::Esc).await;
+    assert_eq!(host.state.composer.text(), before.text());
+    assert_eq!(host.state.composer.cursor(), before.cursor());
+    assert_eq!(format!("{:?}", host.state.composer), format!("{before:?}"));
+    assert!(host.state.composer.history().is_empty());
+    assert!(!prefs.exists());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn settings_reset_requires_visible_review_and_preserves_concurrent_unrelated_changes() {
+    use crate::tui::display::TranscriptDisplay;
+    use crossterm::event::KeyEventKind;
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    press(&mut host, KeyCode::F(6)).await;
+    press(&mut host, KeyCode::F(7)).await;
+    let before = host.state.view;
+    let file = fixture.paths.data_dir.join("tui-view.json");
+    let saved = std::fs::read(&file).unwrap();
+    assert!(before.hide_tool_details && before.hide_thinking);
+    submit_draft(&mut host, "/settings reasoning").await;
+    assert!(settings_screen(&mut host).contains("Thinking · F6"));
+    settings_ctrl(&mut host, 'r').await;
+    press(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.state.view, before);
+    for (width, height) in [(2, 2), (22, 16), (90, 6)] {
+        fork_picker::draw(&mut host, width, height);
+        press(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.state.view, before);
+    }
+    let review = settings_screen(&mut host);
+    for label in [
+        "Reset one setting",
+        "Current · Hidden",
+        "Default · Shown",
+        "Enter Reset this setting",
+    ] {
+        assert!(review.contains(label), "{label}");
+    }
+    for kind in [KeyEventKind::Release, KeyEventKind::Repeat] {
+        let mut event = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        event.kind = kind;
+        host.handle_terminal_event(Event::Key(event)).await;
+        assert_eq!(host.state.view, before);
+    }
+    press(&mut host, KeyCode::Esc).await;
+    assert!(settings_screen(&mut host).contains("Search settings"));
+    assert_eq!(std::fs::read(&file).unwrap(), saved);
+    let mut concurrent = before;
+    concurrent.terminal_title = true;
+    concurrent
+        .save(&fixture.paths.data_dir, Some(before))
+        .unwrap();
+    settings_ctrl(&mut host, 'r').await;
+    settings_screen(&mut host);
+    press(&mut host, KeyCode::Enter).await;
+    let mut expected = before;
+    expected.hide_thinking = false;
+    assert_eq!(host.state.view, expected);
+    expected.terminal_title = true;
+    assert_eq!(TranscriptDisplay::load(&fixture.paths.data_dir), expected);
+    assert!(!std::fs::read_to_string(&file)
+        .unwrap()
+        .contains("reasoning"));
+    assert!(host.state.composer.history().is_empty() && host.state.composer.is_empty());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn settings_invalid_queries_empty_matches_and_interruptions_do_not_fall_through() {
+    use opencode_core::permission::{PermissionAction, PermissionRequest};
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    press(&mut host, KeyCode::F(3)).await;
+    press(&mut host, KeyCode::Down).await;
+    settings_ctrl(&mut host, 'f').await;
+    for invalid in ["bad\nr".to_owned(), "bad\u{202e}".into(), "x".repeat(97)] {
+        host.handle_terminal_event(Event::Paste(invalid)).await;
+        assert!(settings_screen(&mut host).contains("Use one line"));
+        press(&mut host, KeyCode::Enter).await;
+        settings_ctrl(&mut host, 'u').await;
+    }
+    host_type(&mut host, "absent setting").await;
+    assert!(settings_screen(&mut host).contains("No matching settings"));
+    settings_ctrl(&mut host, 'r').await;
+    press(&mut host, KeyCode::Enter).await;
+    assert!(matches!(host.state.overlay, Overlay::Settings(_)));
+    settings_ctrl(&mut host, 'u').await;
+    host_type(&mut host, "mouse wheel").await;
+    settings_screen(&mut host);
+    host.state
+        .handle_mouse(crossterm::event::MouseEventKind::ScrollDown);
+    settings_screen(&mut host);
+    let Overlay::Settings(menu) = &host.state.overlay else {
+        panic!("search closed");
+    };
+    assert_eq!(menu.choice(), Some(Setting::Acceleration));
+    press(&mut host, KeyCode::Esc).await;
+    assert!(matches!(
+        host.state.overlay,
+        Overlay::Transcript { selected: 1 }
+    ));
+    settings_ctrl(&mut host, 'r').await;
+    assert!(settings_screen(&mut host).contains("Already at default"));
+    host.state.present_permission(PermissionRequest {
+        id: Uuid::new_v4(),
+        session_id: host.session_id,
+        action: PermissionAction::Read,
+        target: "file".into(),
+        description: None,
+    });
+    assert!(!host.state.overlay.is_modal());
+    assert!(host.state.pending_permission.is_some());
+    assert!(host.state.composer.history().is_empty());
+    assert!(!fixture.paths.data_dir.join("tui-view.json").exists());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn settings_arrows_change_only_the_visible_result_and_keep_the_filter() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let before = host.state.view;
+    submit_draft(&mut host, "/settings leader prefix").await;
+    press(&mut host, KeyCode::Right).await;
+    assert_eq!(host.state.view, before);
+    let first = settings_screen(&mut host);
+    assert!(first.contains("2000 ms") && first.contains("leader prefix"));
+    press(&mut host, KeyCode::Right).await;
+    assert_eq!(host.state.view.value(Setting::Leader), "2250 ms");
+    let updated = settings_screen(&mut host);
+    assert!(updated.contains("2250 ms") && updated.contains("leader prefix"));
+    press(&mut host, KeyCode::Left).await;
+    assert_eq!(host.state.view, before);
+    press(&mut host, KeyCode::F(3)).await;
+    assert!(host.state.overlay.is_none());
+    assert!(host.state.composer.history().is_empty() && provider.turn_requests().is_empty());
+    provider.shutdown();
+}

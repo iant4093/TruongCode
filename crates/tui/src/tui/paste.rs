@@ -97,6 +97,12 @@ impl AppState {
             review.grant_visible = None;
             return;
         }
+        if let super::state::Overlay::Settings(menu) = &mut self.overlay {
+            if self.pending_permission.is_none() {
+                menu.edit(Some(text));
+            }
+            return;
+        }
         if matches!(self.overlay, super::state::Overlay::Palette(_)) {
             if self.pending_permission.is_none() {
                 self.edit_palette_query(Some(text));

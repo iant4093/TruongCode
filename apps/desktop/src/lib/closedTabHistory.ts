@@ -31,8 +31,19 @@ export interface ClosedTab extends OpenTab {
   restored?: Receipt;
 }
 
+export interface ClosedLookup {
+  overview: HomeOverview;
+  owners: ReadonlyMap<ClosedTab, Owner>;
+}
+
 interface Scope {
-  board: { workspacePath: string; sessions: readonly SessionDto[]; activeSession: SessionDto | null };
+  board: {
+    workspacePath: string;
+    sessions: readonly SessionDto[];
+    activeSession: SessionDto | null;
+    activeSessionId?: string | null;
+  };
+  closedLookup?: ClosedLookup | null;
   overview: HomeOverview | null;
   sessionUi: { hidden: readonly string[]; archived: readonly string[] };
   emptySessionIds: readonly string[];
@@ -50,20 +61,26 @@ function fresh(at: number, now: number) {
 // Portable legacy tab IDs can be arbitrary strings. Never write them to
 // history or trust a restored view whose ID names a different session.
 function canonical(id: string, session: string) {
-  if (typeof session !== 'string' || !UUID.test(session) || typeof id !== 'string') return false;
+  if (typeof session !== 'string' || !UUID.test(session) || session === '00000000-0000-0000-0000-000000000000' ||
+      typeof id !== 'string') return false;
   const base = 'tab:' + session;
   if (id === base) return true;
   const n = Number(id.slice(base.length + 1));
   return Number.isInteger(n) && n >= 2 && n <= HARD_MAX_OPEN_TABS && id === base + '~' + n;
 }
 
+function validReceipt(row: unknown, now: number): row is Receipt {
+  if (!row || typeof row !== 'object') return false;
+  const { id, sessionId, workspaceId, createdAt, closedAt } = row as Receipt;
+  return canonical(id, sessionId) && typeof workspaceId === 'string' && DIGEST.test(workspaceId) &&
+    fresh(closedAt, now) && Number.isSafeInteger(createdAt) && createdAt > 0 && createdAt <= closedAt;
+}
+
 function receipts(rows: unknown[], now: number): Receipt[] {
   const newest = new Map<string, Receipt>();
   for (const row of rows) {
-    if (!row || typeof row !== 'object') continue;
-    const { id, sessionId, workspaceId, createdAt, closedAt } = row as Receipt;
-    if (!canonical(id, sessionId) || typeof workspaceId !== 'string' || !DIGEST.test(workspaceId) ||
-        !fresh(closedAt, now) || !Number.isSafeInteger(createdAt) || createdAt <= 0 || createdAt > closedAt) continue;
+    if (!validReceipt(row, now)) continue;
+    const { id, sessionId, workspaceId, createdAt, closedAt } = row;
     if ((newest.get(id)?.closedAt ?? 0) > closedAt) continue;
     newest.delete(id);
     newest.set(id, { id, sessionId, workspaceId, createdAt, closedAt });
@@ -122,11 +139,93 @@ export function closedOwner(s: Pick<Scope, 'board' | 'overview'>, id: string): O
   return owner;
 }
 
+function listed(overview: HomeOverview, workspace: string) {
+  return workspace !== overview.workspace_path && validAccessWorkspace(workspace) &&
+    overview.projects.some((project) => project.path === workspace);
+}
+
+/** Only saved, otherwise eligible views missing from both live sources
+ * need a lookup. Distinct duplicate tabs share one native ID. */
+export function missingClosedTabs(s: Scope, now = Date.now()) {
+  const overview = s.overview;
+  if (!s.closedMetadataReady || !overview || overview.workspace_path !== s.board.workspacePath ||
+      !s.closedTabs.some((tab) => tab.restored)) return;
+  const tabs = s.closedTabs.filter((tab) => {
+    const saved = tab.restored;
+    return validReceipt(saved, now) && tab.id === saved.id && tab.sessionId === saved.sessionId &&
+      tab.sessionId !== s.board.activeSessionId && !excluded(s, tab.sessionId) &&
+      !s.preferences.openTabs.some((open) => open.id === tab.id) && ownerForView(s, tab) === undefined;
+  });
+  const sessionIds = [...new Set(tabs.map((tab) => tab.sessionId))];
+  if (!sessionIds.length || sessionIds.length > KEEP ||
+      !overview.projects.some((p) => p.path !== overview.workspace_path && validAccessWorkspace(p.path))) return;
+  return { overview, tabs, sessionIds };
+}
+
+type LookupRequest = NonNullable<ReturnType<typeof missingClosedTabs>>;
+
+/** Check the response against the original batch and the exact still-closed
+ * view objects. Ignore a superseded refresh, even on a round trip back to
+ * the same workspace. A malformed reply grants no previously missing row. */
+export function resolveClosedLookup(
+  s: Scope, request: LookupRequest, rows: unknown, now = Date.now(),
+): ClosedLookup | null {
+  const fresh = missingClosedTabs(s, now);
+  if (!fresh || fresh.overview !== request.overview || !Array.isArray(rows) ||
+      rows.length > request.sessionIds.length) return null;
+  const found = new Map<string, Owner>();
+  for (const row of rows) {
+    if (!row || typeof row !== 'object' || Array.isArray(row) || Object.keys(row).length !== 3 ||
+        !Object.hasOwn(row, 'id') || !Object.hasOwn(row, 'created_at') || !Object.hasOwn(row, 'workspace_path') ||
+        !request.sessionIds.includes(row.id) || found.has(row.id) ||
+        !Number.isSafeInteger(row.created_at) || row.created_at <= 0 ||
+        !validAccessWorkspace(row.workspace_path)) return null;
+    if (!listed(fresh.overview, row.workspace_path)) return null;
+    found.set(row.id, { workspace: row.workspace_path, createdAt: row.created_at });
+  }
+  const owners = new Map(s.closedLookup?.overview === fresh.overview ? s.closedLookup.owners : []);
+  for (const tab of request.tabs) {
+    const owner = found.get(tab.sessionId);
+    if (owner && fresh.tabs.includes(tab)) owners.set(tab, owner);
+  }
+  return { overview: fresh.overview, owners };
+}
+
+// Opening the picker itself refreshes Home. Carry verified rows across
+// an unchanged project refresh so the keyboard selection stays put. A
+// project activity change requires a fresh check. The host still verifies
+// the exact primary, workspace and creation time on every navigation.
+export function retainClosedLookup(s: Scope, overview: HomeOverview, now = Date.now()): ClosedLookup | null {
+  const previous = s.closedLookup;
+  if (!previous || previous.overview !== s.overview || overview.workspace_path !== s.board.workspacePath ||
+      previous.overview.workspace_path !== overview.workspace_path) return null;
+  const owners = new Map<ClosedTab, Owner>();
+  for (const [tab, owner] of previous.owners) {
+    if (!s.closedTabs.includes(tab) || restoredOwner(s, tab, now) !== owner ||
+        closedOwner({ board: s.board, overview }, tab.sessionId) !== undefined) continue;
+    const prior = previous.overview.projects.find((p) => p.path === owner.workspace);
+    const current = overview.projects.find((p) => p.path === owner.workspace);
+    if (prior && current && Number.isSafeInteger(prior.updated_at) && Number.isSafeInteger(prior.session_count) &&
+        prior.session_count === current.session_count && prior.updated_at === current.updated_at) owners.set(tab, owner);
+  }
+  return owners.size ? { overview, owners } : null;
+}
+
+function ownerForView(s: Scope, tab: ClosedTab) {
+  const primary = closedOwner(s, tab.sessionId);
+  if (primary !== undefined) return primary;
+  const lookup = s.closedLookup;
+  if (!tab.restored || !lookup || lookup.overview !== s.overview ||
+      s.board.workspacePath !== lookup.overview.workspace_path || s.board.activeSessionId === tab.sessionId) return;
+  const owner = lookup.owners.get(tab);
+  if (owner && listed(lookup.overview, owner.workspace)) return owner;
+}
+
 export function closedWorkspacePaths(s: Scope) {
   const paths = new Set<string>();
   if (s.board.workspacePath) paths.add(s.board.workspacePath);
   for (const tab of s.closedTabs) {
-    const owner = tab.owner ?? closedOwner(s, tab.sessionId);
+    const owner = tab.owner ?? ownerForView(s, tab);
     if (owner) paths.add(owner.workspace);
   }
   // Warm the small open set so a close immediately followed by quit can
@@ -147,7 +246,7 @@ export function restoredOwner(s: Scope, tab: ClosedTab, now = Date.now()): Owner
   const saved = tab.restored;
   if (!saved || !s.closedMetadataReady || !fresh(saved.closedAt, now) || excluded(s, tab.sessionId) ||
       s.preferences.openTabs.some((open) => open.id === tab.id)) return;
-  const owner = closedOwner(s, tab.sessionId);
+  const owner = ownerForView(s, tab);
   if (owner && saved.createdAt === owner.createdAt &&
       s.closedWorkspaceIds.get(owner.workspace) === saved.workspaceId) return owner;
 }
@@ -172,7 +271,7 @@ export function retainedClosedTabs(s: Scope, now = Date.now()) {
     if (!fresh(saved.closedAt, now) || s.sessionUi.hidden.includes(tab.sessionId) ||
         s.sessionUi.archived.includes(tab.sessionId) || s.emptySessionIds.includes(tab.sessionId) ||
         s.preferences.openTabs.some((open) => open.id === tab.id)) return false;
-    const owner = closedOwner(s, tab.sessionId);
+    const owner = ownerForView(s, tab);
     if (owner === undefined) return true;
     if (!owner || owner.createdAt !== saved.createdAt) return false;
     const workspaceId = s.closedWorkspaceIds.get(owner.workspace);

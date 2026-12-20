@@ -57,6 +57,7 @@ export function PermissionModal({
   onAcceptAllInChat?: () => Promise<{ ok: boolean; message?: string }>;
 }) {
   const handoff = isChatHandoff(request);
+  const mcp = request.action === 'mcp';
   const review = sessionReview(request);
   const approvalDisabled = !!approvalBlocked || !!review?.missingPreview;
   const onceOnly = explicitOnceOnly || requiresOneTimeConsent(request);
@@ -223,7 +224,7 @@ export function PermissionModal({
         role="alertdialog"
         aria-modal="true"
         aria-labelledby="permission-title"
-        aria-describedby={handoff && request.description?.trim() ? 'permission-desc permission-preview' : 'permission-desc'}
+        aria-describedby={(handoff || mcp) && request.description?.trim() ? 'permission-desc permission-preview' : 'permission-desc'}
         tabIndex={-1}
       >
         <div className="permission-head">
@@ -231,9 +232,10 @@ export function PermissionModal({
             <ShieldAlert size={18} />
           </span>
           <div>
-            <h3 id="permission-title">{review?.title ?? 'Permission required'}</h3>
+            <h3 id="permission-title">{review?.title ?? (mcp ? 'Allow this MCP action?' : 'Permission required')}</h3>
             <p id="permission-desc">
-              {approvalBlocked ?? review?.description ?? (handoff ? 'Review the destination and action before allowing this handoff.' :
+              {approvalBlocked ?? review?.description ?? (mcp ? 'MCP tools can read data or make changes using the server’s permissions.' :
+                handoff ? 'Review the destination and action before allowing this handoff.' :
                 'Paused before the action below. Choose how to continue.')}
             </p>
           </div>

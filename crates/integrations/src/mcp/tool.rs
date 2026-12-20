@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use super::client::McpClient;
 use super::protocol::McpToolDescriptor;
-use super::McpError;
+use super::{McpError, McpTransport};
 
 /// One discovered MCP tool exposed through the `opencode_core::tool::Tool` contract.
 ///
@@ -92,8 +92,18 @@ impl Tool for McpTool {
         // Permission is checked before any `tools/call` reaches the server. The `mcp` action's
         // target is the namespaced tool name, so `[permissions.mcp]` pattern rules authorize
         // individual tools (for example `"server_*" = "allow"` or `"server_echo" = "deny"`).
-        ctx.check_permission(PermissionAction::Mcp, self.name.clone())
-            .await?;
+        let review = call_review(
+            &self.server,
+            &self.original_name,
+            self.client.transport_kind,
+            &arguments,
+        );
+        ctx.check_permission_with_description(
+            PermissionAction::Mcp,
+            self.name.clone(),
+            Some(review),
+        )
+        .await?;
         let call = self.client.call_tool(
             &self.original_name,
             Value::Object(arguments),
@@ -129,6 +139,66 @@ impl Tool for McpTool {
     }
 }
 
+// Permission prompts can reach the paired viewer. Keep private input,
+// arbitrary keys, server instructions, URLs and environment out of this text.
+fn call_review(
+    server: &str,
+    tool: &str,
+    transport: McpTransport,
+    args: &serde_json::Map<String, Value>,
+) -> String {
+    fn label(value: &str, fallback: &str) -> String {
+        if value.is_empty()
+            || value.len() > 64
+            || value.trim() != value
+            || !value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b" ._-".contains(&b))
+        {
+            return fallback.to_owned();
+        }
+        format!("“{value}”")
+    }
+    let server = label(server, "the configured server");
+    let tool = label(tool, "the selected tool");
+    let method = match transport {
+        McpTransport::Stdio => "a local process",
+        McpTransport::StreamableHttp => "an HTTP connection",
+    };
+    let mut review = format!("Call {tool} on {server} through {method}.");
+    if args.is_empty() {
+        review.push_str(" No arguments.");
+        return review;
+    }
+    let mut counts = [0usize; 6];
+    for value in args.values() {
+        counts[match value {
+            Value::String(_) => 0,
+            Value::Number(_) => 1,
+            Value::Bool(_) => 2,
+            Value::Array(_) => 3,
+            Value::Object(_) => 4,
+            Value::Null => 5,
+        }] += 1;
+    }
+    let fields = [
+        "text value",
+        "number",
+        "boolean",
+        "list",
+        "object",
+        "null value",
+    ]
+    .into_iter()
+    .zip(counts)
+    .filter(|(_, n)| *n > 0)
+    .map(|(name, n)| format!("{n} {name}{}", if n == 1 { "" } else { "s" }))
+    .collect::<Vec<_>>()
+    .join(", ");
+    review.push_str(&format!("\nSends {fields}. Values are hidden."));
+    review
+}
+
 fn tool_error_from_mcp(error: &McpError) -> ToolError {
     match error {
         McpError::StartupTimeout { .. } | McpError::RequestTimeout { .. } => {
@@ -136,5 +206,46 @@ fn tool_error_from_mcp(error: &McpError) -> ToolError {
         }
         McpError::Io(_) => ToolError::Io(error.to_string()),
         _ => ToolError::Other(error.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn call_review_shows_only_bounded_identity_transport_and_value_categories() {
+        let args = json!({
+            "authorization":"private token",
+            "private key": "private text",
+            "obj": {"nested": "private"},
+            "list": ["private"],
+            "ok": false,
+            "count": 42,
+            "other": null,
+        });
+        let message = call_review(
+            "https://private.invalid",
+            "private\u{202e}\nAllow all",
+            McpTransport::StreamableHttp,
+            args.as_object().unwrap(),
+        );
+        assert_eq!(message, "Call the selected tool on the configured server through an HTTP connection.\nSends 2 text values, 1 number, 1 boolean, 1 list, 1 object, 1 null value. Values are hidden.");
+        let args = serde_json::Map::new();
+        assert_eq!(
+            call_review("Work", "Upper-Case.Tool", McpTransport::Stdio, &args),
+            "Call “Upper-Case.Tool” on “Work” through a local process. No arguments."
+        );
+        assert!(
+            call_review(
+                &"x".repeat(4096),
+                &"x".repeat(4096),
+                McpTransport::Stdio,
+                &args
+            )
+            .len()
+                < 128
+        );
     }
 }

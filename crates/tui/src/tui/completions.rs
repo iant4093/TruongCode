@@ -394,7 +394,7 @@ impl BuiltinCommand {
             BuiltinCommand::Exit => "Confirm exit · /quit or /q",
             BuiltinCommand::Editor => "Edit a draft in VISUAL or EDITOR · Ctrl+X E",
             BuiltinCommand::Child => "First worker · /child next or prev for siblings",
-            BuiltinCommand::View => "Display, scrolling and input · F3 or /settings",
+            BuiltinCommand::View => "Display and input · F3 or /settings [filter]",
             BuiltinCommand::Open => "Recent projects · /projects or /open <folder>",
             BuiltinCommand::Worktrees => "Browse Git worktrees · Ctrl+X W",
             BuiltinCommand::Mcps => "View or toggle global MCP servers for this workspace",
