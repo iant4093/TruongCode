@@ -383,22 +383,31 @@ impl Inner {
             }
         }
 
+        if staging::CHECK_CASE {
+            for file in &mut files {
+                if let staging::DiskEntry::Name(spelling) =
+                    staging::disk_entry(&self.canonical_workspace_root, file)?
+                {
+                    *file = spelling;
+                }
+            }
+        }
         self.ensure_git_dir()?;
         #[cfg(target_os = "macos")]
         {
             let aliases = self.git_spellings(&files)?;
-            if !aliases.is_empty() {
-                seen.clear();
-                files.retain_mut(|path| {
-                    if let Some(spelling) = aliases.get(path) {
-                        path.clone_from(spelling);
-                    }
-                    seen.insert(path.clone())
-                });
+            for path in &mut files {
+                if let Some(spelling) = aliases.get(path) {
+                    path.clone_from(spelling);
+                }
             }
         }
+        if staging::CHECK_CASE {
+            seen.clear();
+            files.retain(|path| seen.insert(path.clone()));
+        }
         drop(seen);
-        self.stage_snapshot_paths(&files)?;
+        self.stage_snapshot_paths(&mut files)?;
         let git_tree_oid = write_tree_id(|| self.run_git(&["write-tree"]))?;
 
         let record = SnapshotRecord {
@@ -429,7 +438,7 @@ impl Inner {
     ///
     /// `--literal-pathspecs` keeps file names containing glob characters
     /// (`*`, `?`, `[`) from being interpreted as pathspec patterns.
-    fn stage_snapshot_paths(&self, files: &[String]) -> Result<(), SnapshotError> {
+    fn stage_snapshot_paths(&self, files: &mut [String]) -> Result<(), SnapshotError> {
         let index = staging::metadata(&self.git_dir.join("index"))?;
         let seed = index.is_none() || files.is_empty();
         if index.is_some_and(|meta| !meta.is_file()) {
@@ -437,9 +446,9 @@ impl Inner {
                 "snapshot index is not a regular file".into(),
             ));
         }
-        let mut stageable = Vec::new();
         let mut missing = HashSet::new();
-        for relative in files {
+        let mut links = false;
+        for (idx, relative) in files.iter().enumerate() {
             let path = self.canonical_workspace_root.join(relative);
             match staging::metadata(&path)? {
                 Some(meta) if meta.is_dir() || (meta.is_symlink() && path.is_dir()) => {
@@ -447,36 +456,44 @@ impl Inner {
                         "path {relative} is a directory; snapshots track files only"
                     )));
                 }
-                Some(_) if !seed => stageable.push(relative.clone()),
-                None if !seed => {
-                    missing.insert(relative.as_str());
+                Some(meta) => links |= meta.is_symlink(),
+                None => {
+                    missing.insert(idx);
                 }
-                _ => {}
             }
         }
         if seed {
             self.run_git_in(&["add", "-A"], None)?;
-            return Ok(());
+            if !links || !staging::CHECK_CASE {
+                return Ok(());
+            }
         }
 
-        // Missing paths can be tracked deletions or future creations. Only
-        // the former belong in this add. Git may also list descendants of
-        // a missing directory, so keep only exact matches.
-        let queries = missing
-            .iter()
-            .copied()
-            .map(staging::lookup_name)
-            .collect::<Result<Vec<_>, _>>()?;
-        for batch in staging::batches(&queries) {
-            let mut args = vec!["--literal-pathspecs", "ls-files", "-z", "--"];
-            args.extend_from_slice(batch);
-            let output = self.run_git(&args)?;
-            for entry in output.split(|byte| *byte == 0) {
-                if let Ok(name) = std::str::from_utf8(entry) {
-                    if missing.remove(name) {
-                        stageable.push(name.to_owned());
-                    }
-                }
+        // Git may retain the previous capitalization after a case-only
+        // rename. Stage by that exact index key, otherwise add can succeed
+        // without capturing the changed bytes.
+        let tracked = self.tracked_names(
+            files
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| staging::CHECK_CASE || missing.contains(idx))
+                .map(|(_, name)| name.as_str()),
+        )?;
+        let aliases = staging::case_aliases(
+            &self.canonical_workspace_root,
+            files
+                .iter()
+                .filter(|name| !tracked.contains(*name))
+                .map(String::as_str),
+            tracked.iter().map(String::as_str),
+        )?;
+        let mut stageable = Vec::new();
+        for (idx, name) in files.iter_mut().enumerate() {
+            if let Some(alias) = aliases.get(name) {
+                name.clone_from(alias);
+            }
+            if !seed && (!missing.contains(&idx) || tracked.contains(name)) {
+                stageable.push(name.clone());
             }
         }
         if stageable.is_empty() {
@@ -528,22 +545,44 @@ impl Inner {
             plan.push((relative, absolute, entries.get(relative.as_bytes())));
         }
         #[cfg(target_os = "macos")]
-        {
-            let aliases = self.git_spellings(&record.files)?;
-            for (relative, _, entry) in &mut plan {
-                if let Some(stored) = aliases
-                    .get(relative.as_str())
-                    .and_then(|key| entries.get(key.as_bytes()))
-                {
-                    if entry.is_some() {
-                        return Err(SnapshotError::Other(format!(
-                            "ambiguous Unicode spelling for snapshot path {relative}"
-                        )));
-                    }
-                    *entry = Some(stored);
+        let aliases = self.git_spellings(&record.files)?;
+        #[cfg(not(target_os = "macos"))]
+        let aliases = HashMap::<String, String>::new();
+        for (relative, _, entry) in &mut plan {
+            if let Some(stored) = aliases
+                .get(relative.as_str())
+                .and_then(|key| entries.get(key.as_bytes()))
+            {
+                if entry.is_some() {
+                    return Err(SnapshotError::Other(format!(
+                        "ambiguous Unicode spelling for snapshot path {relative}"
+                    )));
                 }
+                *entry = Some(stored);
             }
         }
+        let case_aliases = staging::case_aliases(
+            &self.canonical_workspace_root,
+            plan.iter()
+                .filter(|(_, _, entry)| entry.is_none())
+                .map(|(name, _, _)| aliases.get(name.as_str()).unwrap_or(name).as_str()),
+            entries
+                .keys()
+                .filter_map(|raw| std::str::from_utf8(raw).ok()),
+        )?;
+        for (relative, _, entry) in &mut plan {
+            let key = aliases.get(relative.as_str()).unwrap_or(relative);
+            if let Some(spelling) = case_aliases.get(key) {
+                *entry = entries.get(spelling.as_bytes());
+            }
+        }
+        staging::check_restore_case(
+            &self.canonical_workspace_root,
+            plan.iter().map(|(name, _, entry)| {
+                let key = aliases.get(name.as_str()).unwrap_or(name);
+                (key.as_str(), entry.map(|blob| blob.oid.as_str()))
+            }),
+        )?;
         #[cfg(unix)]
         {
             // Older captures persisted Unix backslashes as separators and
@@ -1460,7 +1499,7 @@ fn unsafe_windows_snapshot(relative: &Path) -> bool {
 fn touches_git_metadata(relative: &Path) -> bool {
     relative
         .components()
-        .any(|component| matches!(component, Component::Normal(part) if part == ".git"))
+        .any(|component| matches!(component, Component::Normal(part) if part.eq_ignore_ascii_case(".git")))
 }
 
 type RawSnapshotRow = (String, String, String, String, String, i64);

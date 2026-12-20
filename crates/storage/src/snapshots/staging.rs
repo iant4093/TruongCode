@@ -2,7 +2,7 @@
 //! core.longpaths takes effect. For deep roots, give Git a short real directory
 //! containing only the inputs to this operation. The persistent index and all
 //! objects still belong to the hidden repository. No user file is hard-linked.
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -18,6 +18,14 @@ use super::{
 /// CreateProcess ceiling. UTF-8 bytes bound UTF-16 units, and normalized
 /// Windows paths need at most two wrapping quotes and a separator.
 const PATH_ARG_BUDGET: usize = 16 * 1024;
+// Git uses byte-exact index names even on case-insensitive desktops.
+// Match candidates literally. No pathspec magic from the caller is parsed.
+pub(super) const CHECK_CASE: bool = cfg!(any(windows, target_os = "macos"));
+const INDEX_PREFIX: &str = if CHECK_CASE {
+    ":(literal,icase)"
+} else {
+    ":(literal)"
+};
 
 pub(super) fn fits_argv(names: &[String]) -> bool {
     names.iter().map(|name| name.len() + 3).sum::<usize>() <= PATH_ARG_BUDGET
@@ -27,13 +35,174 @@ pub(super) fn fits_argv(names: &[String]) -> bool {
 /// Query its nearest representable parent and let the caller intersect the
 /// result with the exact requested names. Never broaden an add this way.
 pub(super) fn lookup_name(name: &str) -> Result<&str, SnapshotError> {
-    if name.len() + 3 <= PATH_ARG_BUDGET {
+    if name.len() + 3 + INDEX_PREFIX.len() <= PATH_ARG_BUDGET {
         return Ok(name);
     }
     name.rmatch_indices('/')
-        .find(|(offset, _)| *offset > 0 && offset + 3 <= PATH_ARG_BUDGET)
+        .find(|(offset, _)| *offset > 0 && offset + 3 + INDEX_PREFIX.len() <= PATH_ARG_BUDGET)
         .map(|(offset, _)| &name[..offset])
         .ok_or_else(|| SnapshotError::Other("snapshot file name is too long for Git".into()))
+}
+
+impl super::Inner {
+    /// Query the hidden index only, in bounded batches. A missing directory
+    /// can yield descendants. Only exact names or verified aliases are ever
+    /// used in an add.
+    pub(super) fn tracked_names<'a>(
+        &self,
+        names: impl Iterator<Item = &'a str>,
+    ) -> Result<HashSet<String>, SnapshotError> {
+        let key = |name: &str| {
+            if CHECK_CASE {
+                name.to_lowercase()
+            } else {
+                name.to_owned()
+            }
+        };
+        let mut requested = HashSet::new();
+        let mut queries = Vec::new();
+        for name in names {
+            requested.insert(key(name));
+            queries.push(format!("{INDEX_PREFIX}{}", lookup_name(name)?));
+            // Git's icase matching can be limited to ASCII. Include
+            // literal upper and lower forms for non-ASCII names, still
+            // requiring filesystem proof before accepting an alias.
+            if CHECK_CASE && !name.is_ascii() {
+                for other in [name.to_lowercase(), name.to_uppercase()] {
+                    if !other.eq_ignore_ascii_case(name) {
+                        queries.push(format!("{INDEX_PREFIX}{}", lookup_name(&other)?));
+                    }
+                }
+            }
+        }
+        let refs = queries.iter().map(String::as_str).collect::<Vec<_>>();
+        let mut tracked = HashSet::new();
+        for batch in batches(&refs) {
+            let mut args = vec!["ls-files", "-z", "--"];
+            args.extend_from_slice(batch);
+            let output = self.run_git(&args)?;
+            for raw in output
+                .split(|byte| *byte == 0)
+                .filter(|raw| !raw.is_empty())
+            {
+                if let Ok(name) = std::str::from_utf8(raw) {
+                    if requested.contains(&key(name)) {
+                        tracked.insert(name.to_owned());
+                    }
+                }
+            }
+        }
+        Ok(tracked)
+    }
+}
+
+fn ambiguous_case(name: &str) -> SnapshotError {
+    SnapshotError::Other(format!("ambiguous snapshot case for path {name}"))
+}
+
+pub(super) enum DiskEntry {
+    Missing,
+    Link,
+    Name(String),
+}
+
+/// Ask the filesystem for the spelling of an existing file. Never list a
+/// parent directory or canonicalize through a link. An ordinary symlink can
+/// still be snapshotted by exact name, but cannot prove an alias.
+pub(super) fn disk_entry(root: &Path, name: &str) -> Result<DiskEntry, SnapshotError> {
+    let relative = validate_relative_path(name)?;
+    let mut path = root.to_path_buf();
+    let mut parts = relative.components().peekable();
+    while let Some(part) = parts.next() {
+        path.push(part);
+        let Some(meta) = metadata(&path)? else {
+            return Ok(DiskEntry::Missing);
+        };
+        if link(&meta) {
+            if parts.peek().is_none() {
+                return Ok(DiskEntry::Link);
+            }
+            return Err(ambiguous_case(name));
+        }
+    }
+    let physical = fs::canonicalize(path)
+        .map_err(|error| SnapshotError::Io(format!("resolve snapshot path {name}: {error}")))?;
+    let suffix = physical
+        .strip_prefix(root)
+        .map_err(|_| ambiguous_case(name))?;
+    if suffix.to_str().is_none()
+        || (!cfg!(windows) && suffix.as_os_str().as_encoded_bytes().contains(&b'\\'))
+    {
+        return Err(ambiguous_case(name));
+    }
+    let normalized = normalize_path(suffix);
+    validate_relative_path(&normalized)?;
+    Ok(DiskEntry::Name(normalized))
+}
+
+/// Case folding finds candidates, never proof of equivalence. A separately
+/// named hard link on a case-sensitive volume must also stay independent.
+pub(super) fn case_aliases<'a, 'b>(
+    root: &Path,
+    wanted: impl Iterator<Item = &'a str>,
+    entries: impl Iterator<Item = &'b str>,
+) -> Result<HashMap<String, String>, SnapshotError> {
+    let mut aliases = HashMap::new();
+    if !CHECK_CASE {
+        return Ok(aliases);
+    }
+    let missing = wanted.collect::<Vec<_>>();
+    if missing.is_empty() {
+        return Ok(aliases);
+    }
+    let mut matches = missing
+        .iter()
+        .map(|name| (name.to_lowercase(), None))
+        .collect::<HashMap<_, _>>();
+    for candidate in entries {
+        if let Some(entry) = matches.get_mut(&candidate.to_lowercase()) {
+            if entry.replace(candidate).is_some() {
+                return Err(ambiguous_case(candidate));
+            }
+        }
+    }
+    for name in missing {
+        let Some(&Some(candidate)) = matches.get(&name.to_lowercase()) else {
+            continue;
+        };
+        if same_case_target(root, name, candidate)? {
+            aliases.insert(name.to_owned(), candidate.to_owned());
+        }
+    }
+    Ok(aliases)
+}
+
+fn same_case_target(root: &Path, name: &str, candidate: &str) -> Result<bool, SnapshotError> {
+    match (disk_entry(root, name)?, disk_entry(root, candidate)?) {
+        (DiskEntry::Name(a), DiskEntry::Name(b)) => Ok(a == b),
+        (DiskEntry::Missing, DiskEntry::Missing) => Err(ambiguous_case(name)),
+        (DiskEntry::Missing, _) | (_, DiskEntry::Missing) => Ok(false),
+        _ => Err(ambiguous_case(name)),
+    }
+}
+
+/// A tree made on a case-sensitive volume can contain two different blobs
+/// that would now overwrite one another. Resolve conflicts before any write.
+pub(super) fn check_restore_case<'a>(
+    root: &Path,
+    targets: impl Iterator<Item = (&'a str, Option<&'a str>)>,
+) -> Result<(), SnapshotError> {
+    if CHECK_CASE {
+        let mut seen = HashMap::new();
+        for (name, oid) in targets {
+            if let Some((previous, other)) = seen.insert(name.to_lowercase(), (name, oid)) {
+                if oid != other && same_case_target(root, name, previous)? {
+                    return Err(ambiguous_case(name));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Index queries such as ls-files cannot read NUL-delimited pathspecs

@@ -802,3 +802,341 @@ async fn older_lossy_record_cannot_delete_unrelated_slash_path() {
     assert_eq!(fixture.read("real/name"), "unrelated");
     assert_eq!(fixture.read(r"real\name"), "literal");
 }
+
+#[tokio::test]
+async fn case_aliases_round_trip_without_merging_distinct_files() {
+    let fixture = fixture().await;
+    let name = "Src/[Readme].txt";
+    let alias = "sRC/[README].TXT";
+    let file = fixture.write(name, "before");
+    let second = fixture.workspace.join(alias);
+    let same = second.exists();
+    if !same {
+        fixture.write(alias, "independent");
+    }
+    let paths = [second.clone(), file.clone(), PathBuf::from(name)];
+    let seed = fixture
+        .manager
+        .snapshot(fixture.session_id, Uuid::new_v4(), &paths)
+        .await
+        .unwrap();
+    if same {
+        assert_eq!(seed.files, [name]);
+    } else {
+        assert_eq!(seed.files, [alias, name]);
+    }
+    fixture.write(alias, "edited");
+    let warm = fixture
+        .manager
+        .snapshot(
+            fixture.session_id,
+            Uuid::new_v4(),
+            std::slice::from_ref(&second),
+        )
+        .await
+        .unwrap();
+    let selected = if same { name } else { alias };
+    assert_eq!(warm.files, [selected]);
+    assert_eq!(fixture.tree_file(&warm.git_tree_oid, selected), "edited");
+    fixture.write(alias, "other");
+    fixture.manager.restore(seed.id).await.unwrap();
+    assert_eq!(fixture.read(name), "before");
+    assert_eq!(
+        fixture.read(alias),
+        if same { "before" } else { "independent" }
+    );
+    fixture.manager.restore(warm.id).await.unwrap();
+    assert_eq!(fixture.read(alias), "edited");
+    assert_eq!(fixture.read(name), if same { "edited" } else { "before" });
+
+    emulate_older_record(&fixture, seed.id, &[alias]);
+    fixture.manager.restore(seed.id).await.unwrap();
+    assert_eq!(fixture.read(name), "before");
+    assert_eq!(
+        fixture.read(alias),
+        if same { "before" } else { "independent" }
+    );
+    assert!(!fixture.workspace.join(".git").exists());
+}
+
+#[tokio::test]
+async fn case_only_rename_and_untracked_spelling_capture_current_bytes() {
+    let fixture = fixture().await;
+    let old = fixture.write("Readme", "old");
+    let new = fixture.workspace.join("README");
+    let same = new.exists();
+    fixture
+        .manager
+        .snapshot(fixture.session_id, Uuid::new_v4(), &[])
+        .await
+        .unwrap();
+    let target = if same { "Readme" } else { "README" };
+    std::fs::rename(&old, &new).unwrap();
+    fixture.write("README", "new");
+    let extra = fixture.write("Notes", "notes");
+    let second = if same { PathBuf::from("NOTES") } else { extra };
+    let warm = fixture
+        .manager
+        .snapshot(fixture.session_id, Uuid::new_v4(), &[new.clone(), second])
+        .await
+        .unwrap();
+    assert_eq!(warm.files, [target, "Notes"]);
+    assert_eq!(fixture.tree_file(&warm.git_tree_oid, target), "new");
+    assert_eq!(fixture.tree_file(&warm.git_tree_oid, "Notes"), "notes");
+    std::fs::remove_file(&new).unwrap();
+    fixture.manager.restore(warm.id).await.unwrap();
+    assert_eq!(fixture.read("README"), "new");
+}
+
+#[tokio::test]
+async fn missing_case_variant_never_deletes_an_unrelated_file() {
+    let fixture = fixture().await;
+    let exact = fixture.write("Readme", "saved");
+    let alias = fixture.workspace.join("README");
+    let same = alias.exists();
+    let seed = fixture
+        .manager
+        .snapshot(
+            fixture.session_id,
+            Uuid::new_v4(),
+            std::slice::from_ref(&exact),
+        )
+        .await
+        .unwrap();
+    if same {
+        std::fs::remove_file(&exact).unwrap();
+        let err = fixture
+            .manager
+            .snapshot(
+                fixture.session_id,
+                Uuid::new_v4(),
+                std::slice::from_ref(&alias),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("ambiguous snapshot case"),
+            "{err:?}"
+        );
+        fixture.write("future", "keep");
+        emulate_older_record(&fixture, seed.id, &["future", "README"]);
+        let err = fixture.manager.restore(seed.id).await.unwrap_err();
+        assert!(
+            err.to_string().contains("ambiguous snapshot case"),
+            "{err:?}"
+        );
+        assert_eq!(fixture.read("future"), "keep");
+        assert!(!exact.exists());
+    } else {
+        let future = fixture
+            .manager
+            .snapshot(
+                fixture.session_id,
+                Uuid::new_v4(),
+                std::slice::from_ref(&alias),
+            )
+            .await
+            .unwrap();
+        assert_eq!(future.files, ["README"]);
+        fixture.write("README", "new");
+        fixture.manager.restore(future.id).await.unwrap();
+        assert!(!alias.exists());
+        assert_eq!(fixture.read("Readme"), "saved");
+    }
+}
+
+#[tokio::test]
+async fn differently_cased_git_metadata_is_never_a_snapshot_target() {
+    let fixture = fixture().await;
+    let seed = fixture
+        .manager
+        .snapshot(fixture.session_id, Uuid::new_v4(), &[])
+        .await
+        .unwrap();
+    fixture.write(".git/HEAD", "unchanged");
+    fixture.write("future", "keep");
+    let err = fixture
+        .manager
+        .snapshot(
+            fixture.session_id,
+            Uuid::new_v4(),
+            &[PathBuf::from(".GiT/HEAD")],
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SnapshotError::Other(_)), "{err:?}");
+    emulate_older_record(&fixture, seed.id, &["future", ".GiT/HEAD"]);
+    assert!(matches!(
+        fixture.manager.restore(seed.id).await,
+        Err(SnapshotError::Other(_))
+    ));
+    assert_eq!(fixture.read(".git/HEAD"), "unchanged");
+    assert_eq!(fixture.read("future"), "keep");
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn legacy_case_spelling_also_resolves_decomposed_unicode() {
+    let fixture = fixture().await;
+    let original = fixture.write("Café.txt", "saved");
+    let alias = fixture.workspace.join("CAFÉ.txt");
+    let seed = fixture
+        .manager
+        .snapshot(fixture.session_id, Uuid::new_v4(), &[original])
+        .await
+        .unwrap();
+    let same = alias.exists();
+    emulate_older_record(&fixture, seed.id, &["CAFE\u{301}.txt"]);
+    fixture.write("CAFÉ.txt", "edited");
+    fixture.manager.restore(seed.id).await.unwrap();
+    assert_eq!(fixture.read("Café.txt"), "saved");
+    assert_eq!(alias.exists(), same);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn legacy_case_link_never_proves_a_filesystem_alias() {
+    let fixture = fixture().await;
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("outside");
+    std::fs::write(&target, "untouched").unwrap();
+    let link = fixture.workspace.join("Ref");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let alias = fixture.workspace.join("REF");
+    let same = alias.exists();
+    let saved = fixture
+        .manager
+        .snapshot(
+            fixture.session_id,
+            Uuid::new_v4(),
+            std::slice::from_ref(&link),
+        )
+        .await
+        .unwrap();
+    emulate_older_record(&fixture, saved.id, &["future", "REF"]);
+    fixture.write("future", "keep");
+    let result = fixture.manager.restore(saved.id).await;
+    if same {
+        assert!(matches!(result, Err(SnapshotError::Other(_))), "{result:?}");
+        assert_eq!(fixture.read("future"), "keep");
+        let captured = fixture
+            .manager
+            .snapshot(fixture.session_id, Uuid::new_v4(), &[alias])
+            .await;
+        assert!(
+            matches!(captured, Err(SnapshotError::Other(_))),
+            "{captured:?}"
+        );
+    } else {
+        result.unwrap();
+        assert!(!fixture.exists("future"));
+    }
+    assert!(link.is_symlink());
+    assert_eq!(std::fs::read_to_string(target).unwrap(), "untouched");
+}
+
+#[tokio::test]
+async fn conflicting_stored_case_aliases_never_overwrite_each_other() {
+    let fixture = fixture().await;
+    fixture.write("Readme", "one");
+    fixture.write("other", "two");
+    let same = fixture.exists("README");
+    let saved = fixture
+        .manager
+        .snapshot(fixture.session_id, Uuid::new_v4(), &[])
+        .await
+        .unwrap();
+    // Build a tree with two distinct names and blobs, as if captured on
+    // a byte-sensitive volume, entirely in this temporary hidden index.
+    let blob = fixture.git(&["rev-parse", ":other"]);
+    fixture.git(&[
+        "-c",
+        "core.ignorecase=false",
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        &format!("100644,{},README", blob.trim()),
+    ]);
+    let tree = fixture.git(&["write-tree"]);
+    let db = rusqlite::Connection::open(fixture.manager.db_path()).unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE snapshots SET git_tree_oid=?1 WHERE id=?2",
+            rusqlite::params![tree.trim(), saved.id.to_string()]
+        )
+        .unwrap(),
+        1
+    );
+    emulate_older_record(&fixture, saved.id, &["future", "Readme", "README"]);
+    fixture.write("Readme", "unchanged");
+    fixture.write("future", "keep");
+    let result = fixture.manager.restore(saved.id).await;
+    if same {
+        assert!(matches!(result, Err(SnapshotError::Other(_))), "{result:?}");
+        assert_eq!(fixture.read("Readme"), "unchanged");
+        assert_eq!(fixture.read("future"), "keep");
+    } else {
+        result.unwrap();
+        assert_eq!(fixture.read("Readme"), "one");
+        assert_eq!(fixture.read("README"), "two");
+        assert!(!fixture.exists("future"));
+    }
+}
+
+#[tokio::test]
+async fn unicode_case_only_rename_uses_the_index_spelling() {
+    let fixture = fixture().await;
+    let original = fixture.write("École.txt", "old");
+    let alias = fixture.workspace.join("école.txt");
+    let same = alias.exists();
+    fixture
+        .manager
+        .snapshot(fixture.session_id, Uuid::new_v4(), &[])
+        .await
+        .unwrap();
+    std::fs::rename(&original, &alias).unwrap();
+    fixture.write("école.txt", "edited");
+    let saved = fixture
+        .manager
+        .snapshot(
+            fixture.session_id,
+            Uuid::new_v4(),
+            std::slice::from_ref(&alias),
+        )
+        .await
+        .unwrap();
+    let stored = if same { "École.txt" } else { "école.txt" };
+    assert_eq!(saved.files, [stored]);
+    assert_eq!(fixture.tree_file(&saved.git_tree_oid, stored), "edited");
+    fixture.write("école.txt", "other");
+    fixture.manager.restore(saved.id).await.unwrap();
+    assert_eq!(fixture.read("école.txt"), "edited");
+}
+
+#[tokio::test]
+async fn missing_parent_does_not_stage_deletions_of_its_indexed_children() {
+    let fixture = fixture().await;
+    fixture.write("folder/child", "keep");
+    let seed = fixture
+        .manager
+        .snapshot(fixture.session_id, Uuid::new_v4(), &[])
+        .await
+        .unwrap();
+    std::fs::remove_file(fixture.workspace.join("folder/child")).unwrap();
+    std::fs::remove_dir(fixture.workspace.join("folder")).unwrap();
+    let delta = fixture
+        .manager
+        .snapshot(
+            fixture.session_id,
+            Uuid::new_v4(),
+            &[PathBuf::from("folder")],
+        )
+        .await
+        .unwrap();
+    assert_eq!(delta.files, ["folder"]);
+    assert_eq!(delta.git_tree_oid, seed.git_tree_oid);
+    assert_eq!(
+        fixture.tree_file(&delta.git_tree_oid, "folder/child"),
+        "keep"
+    );
+}
