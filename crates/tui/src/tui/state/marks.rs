@@ -154,6 +154,9 @@ impl AppState {
         let composer = &self.composer;
         let mut hints = Vec::new();
         if self.view.file_context {
+            if let Some(selection) = self.current_editor() {
+                hints.push(selection.hint());
+            }
             let selected = composer
                 .files()
                 .rfind(|m| m.span.start <= composer.cursor)

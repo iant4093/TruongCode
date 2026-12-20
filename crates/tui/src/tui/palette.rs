@@ -24,6 +24,7 @@ enum Action {
     Native(Builtin),
     Custom(usize),
     Setting(usize),
+    Editor(super::editor_context::Action, Uuid),
     Debug(&'static str),
     Locate(Uuid),
     Stash,
@@ -165,6 +166,14 @@ impl Row {
 
     pub(super) fn blocked(&self, state: &AppState) -> Option<&'static str> {
         use Builtin::*;
+        if let Action::Editor(_, id) = self.action {
+            if state
+                .current_editor()
+                .is_none_or(|selection| selection.id != id)
+            {
+                return Some("Editor selection changed. Reopen the palette.");
+            }
+        }
         if !state.prompt_available() {
             return Some("Finish the pending decision first.");
         }
@@ -251,6 +260,9 @@ impl Row {
 
     pub(super) fn hint(&self) -> &'static str {
         match self.action {
+            Action::Editor(super::editor_context::Action::Review, _) => {
+                "Preview saved file lines before including them in this draft."
+            }
             Action::Setting(_) => "Open the setting without changing it.",
             Action::Locate(_) => "Find this exact session ID in the current workspace.",
             Action::Native(Builtin::Fast) => {
@@ -388,6 +400,29 @@ impl AppState {
             "System",
             "",
         ));
+        if let Some(selection) = self.current_editor() {
+            use super::editor_context::Action as Editor;
+            add(Row::new(
+                Action::Editor(Editor::Review, selection.id),
+                "Review editor selection",
+                "Prompt",
+                "Ctrl+X A",
+            ));
+            if selection.multiple() {
+                add(Row::new(
+                    Action::Editor(Editor::Next, selection.id),
+                    "Next editor selection",
+                    "Prompt",
+                    "Ctrl+X N",
+                ));
+            }
+            add(Row::new(
+                Action::Editor(Editor::Clear, selection.id),
+                "Clear editor context",
+                "Prompt",
+                "Ctrl+X H",
+            ));
+        }
         for (action, title, key) in [
             (Action::Stash, "Browse stashed drafts", "F10"),
             (Action::Latest, "Follow latest message", "Ctrl+End"),
@@ -605,6 +640,7 @@ impl AppState {
             Action::Debug(target) => return self.open_debug(target, false),
             Action::Setting(selected) => self.overlay = Overlay::Transcript { selected },
             Action::Locate(id) => return vec![Effect::FindSession { session, id }],
+            Action::Editor(action, id) => return self.editor_action(action, Some(id)),
             Action::Stash => self.open_stash(),
             Action::Latest => {
                 self.selected_tool = None;

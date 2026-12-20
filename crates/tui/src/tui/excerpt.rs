@@ -31,6 +31,27 @@ pub(super) struct Lines {
     through: Option<usize>,
 }
 
+impl Lines {
+    pub(super) fn bounded(first: u32, last: u32) -> Option<Self> {
+        if first == 0 || last < first || (last - first) as usize >= MAX_LINES {
+            return None;
+        }
+        Some(Self {
+            first: first as usize,
+            through: Some(last as usize),
+        })
+    }
+
+    pub(super) fn label(&self) -> String {
+        let first = self.first;
+        match self.through {
+            Some(last) if last == first => format!("#{first}"),
+            Some(last) => format!("#{first}-{last}"),
+            None => format!("#{first}-"),
+        }
+    }
+}
+
 pub(super) fn parse(query: &str) -> (&str, Option<Result<Lines, &'static str>>) {
     let Some((path, range)) = query.rsplit_once('#') else {
         return (query, None);
@@ -95,13 +116,7 @@ pub(super) struct Ticket {
 
 impl Ticket {
     pub(super) fn label(&self) -> String {
-        let first = self.lines.first;
-        let end = match self.lines.through {
-            Some(last) if last == first => String::new(),
-            Some(last) => format!("-{last}"),
-            None => "-".into(),
-        };
-        format!("{}#{first}{end}", self.path)
+        format!("{}{}", self.path, self.lines.label())
     }
 
     pub(super) fn current(&self, state: &AppState) -> bool {
@@ -260,6 +275,42 @@ impl AppState {
             );
             return;
         }
+        self.show_excerpt(session, path, lines, token_start, selected, draft);
+    }
+
+    pub(super) fn review_editor_lines(&mut self, session: Uuid, path: &str, lines: Lines) {
+        let draft = self.composer.text();
+        let cursor = self.composer.cursor();
+        if !self.workspace_idle(session)
+            || !self.overlay.is_none()
+            || self.composer.has_recall_draft()
+            || cursor != self.composer.chars().len()
+            || draft.len() > DRAFT_LIMIT
+            || draft.trim_start().starts_with(['/', '!'])
+            || !valid_relative(path)
+            || !self.workspace_files.iter().any(|p| p == path)
+        {
+            self.push_notice(
+                NoticeKind::Warning,
+                "Review editor lines at the end of a normal draft in an idle chat.",
+            );
+            return;
+        }
+        // Empty replacement span. Cancelling leaves every draft character,
+        // pasted fold, attachment and file reference intact.
+        self.show_excerpt(session, path, lines, cursor, 0, draft);
+    }
+
+    fn show_excerpt(
+        &mut self,
+        session: Uuid,
+        path: &str,
+        lines: Lines,
+        token_start: usize,
+        selected: usize,
+        draft: String,
+    ) {
+        let cursor = self.composer.cursor();
         let ticket = Ticket {
             id: Uuid::new_v4(),
             session,

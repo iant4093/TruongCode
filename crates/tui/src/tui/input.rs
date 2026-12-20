@@ -114,6 +114,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("Ctrl+X P / W / R", "Projects / Git worktrees / reload workspace"),
     ("/move", "Review moving this chat · Ctrl+M in a workspace list"),
     ("Ctrl+X C", "Expand or fold the current or latest summary"),
+    ("Ctrl+X A / N / H", "Review, cycle or clear a connected editor selection"),
     ("Ctrl+X G", "Jump to a selected file or reviewed range in this draft"),
     ("Ctrl+X V", "Show or fold long pastes in this draft"),
     ("Ctrl+X ↓ / ↑", "First worker / parent chat"),
@@ -332,6 +333,18 @@ impl AppState {
                 match key.code {
                     KeyCode::Char('f' | 'F') => return self.review_fast(false),
                     KeyCode::Char('i' | 'I') => return self.request_media(false),
+                    KeyCode::Char(ch @ ('a' | 'A' | 'n' | 'N' | 'h' | 'H'))
+                        if key.kind == KeyEventKind::Press =>
+                    {
+                        use super::editor_context::Action;
+                        let action = match ch.to_ascii_lowercase() {
+                            'a' => Action::Review,
+                            'n' => Action::Next,
+                            _ => Action::Clear,
+                        };
+                        let id = self.current_editor().map(|selection| selection.id);
+                        return self.editor_action(action, id);
+                    }
                     KeyCode::Char('g' | 'G') => {
                         if self.overlay.is_none() {
                             self.jump_file_reference();

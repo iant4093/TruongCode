@@ -190,7 +190,7 @@ impl Setting {
             Self::Speed => "Lines per wheel tick, from 0.25 to 10. Fractions accumulate until a full line is reached.",
             Self::Acceleration => "Quick wheel gestures scroll farther. Pickers still move one item at a time.",
             Self::Title => "Show TruongCode and current activity in the terminal title. Chat names and paths stay private.",
-            Self::FileContext => "Show selected file references and included lines in the draft. Ctrl+X G jumps to a reference.",
+            Self::FileContext => "Show file references and local editor selections. Ctrl+X A reviews saved lines. Ctrl+X H clears the selection.",
             Self::PasteSummary => "Fold large pastes while editing. Ctrl+X V reveals them. The prompt keeps the full text.",
             Self::Leader => "Wait 250 to 10000 milliseconds for a shortcut after Ctrl+X.",
         }

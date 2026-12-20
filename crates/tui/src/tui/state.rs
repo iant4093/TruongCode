@@ -163,6 +163,8 @@ pub enum Effect {
     ReviewFast { session: Uuid, slash: bool },
     /// Authorize only the previously displayed review with this id.
     ConfirmFast(Uuid),
+    /// Review the same editor selection shown by the composer.
+    EditorLines(Uuid),
     /// Inspect only the global server definitions already loaded by this runtime.
     OpenMcp { session: Uuid, query: String },
     /// Apply only the currently armed, displayed review.
@@ -1407,6 +1409,7 @@ pub struct AppState {
     pub active_agent: Option<String>,
     /// Workspace files indexed for `@file` completion.
     pub workspace_files: Vec<String>,
+    pub(super) editor_context: Option<super::editor_context::Context>,
     pub(super) file_menu: super::file_search::Menu,
     /// Summed token usage and cost for the active session.
     pub tokens: TokenTotals,
@@ -1551,6 +1554,7 @@ impl AppState {
             agents: Vec::new(),
             active_agent: None,
             workspace_files: Vec::new(),
+            editor_context: None,
             file_menu: Default::default(),
             tokens: TokenTotals::default(),
             usage: Default::default(),
@@ -1749,6 +1753,7 @@ impl AppState {
     /// editor and its recall history are local to one workspace and chat.
     pub fn begin_session(&mut self, session: &SessionRecord, messages: &[Message]) {
         self.variant_request = None;
+        self.editor_context = None;
         self.debug.reset_session();
         self.file_menu.reset();
         let local = session.workspace_path == opencode_core::normalize_path(&self.workspace_root);

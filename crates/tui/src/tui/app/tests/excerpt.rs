@@ -38,12 +38,12 @@ async fn select(host: &mut Host, text: &str) {
     assert!(host.active_excerpt.is_none());
 }
 
-async fn confirm(host: &mut Host) {
+pub(super) async fn confirm(host: &mut Host) {
     assert!(display(host, 110, 26).contains("Read file lines?"));
     host_key_plain(host, KeyCode::Enter).await;
 }
 
-async fn approval(host: &mut Host) {
+pub(super) async fn approval(host: &mut Host) {
     tokio::time::timeout(Duration::from_secs(5), async {
         while host.state.pending_permission.is_none() {
             let event = host.events.recv().await.unwrap();
@@ -63,14 +63,14 @@ async fn next_message(host: &mut Host) -> Background {
     event
 }
 
-async fn finish(host: &mut Host) {
+pub(super) async fn finish(host: &mut Host) {
     while host.active_excerpt.is_some() {
         let event = next_message(host).await;
         host.handle_background(event).await;
     }
 }
 
-async fn insert(host: &mut Host) {
+pub(super) async fn insert(host: &mut Host) {
     host_key(host, KeyCode::Char('y'), KeyModifiers::CONTROL).await;
 }
 

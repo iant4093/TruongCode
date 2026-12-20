@@ -846,10 +846,22 @@ fn init_logging() {
     };
     let filter = tracing_subscriber::EnvFilter::try_from_env("OPENCODE_RS_LOG")
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt()
-        .with_writer(file)
-        .with_ansi(false)
-        .with_env_filter(filter)
+    // Editor frames can contain unsaved buffer text. Keep frame traces out
+    // of the file even when an explicit log directive enables trace output.
+    use tracing_subscriber::{filter::filter_fn, layer::SubscriberExt, util::SubscriberInitExt};
+    let _ = tracing_subscriber::registry()
+        .with(filter)
+        .with(filter_fn(|metadata| {
+            !matches!(
+                metadata.target().split("::").next(),
+                Some("tungstenite" | "tokio_tungstenite")
+            )
+        }))
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(file)
+                .with_ansi(false),
+        )
         .try_init();
 }
 

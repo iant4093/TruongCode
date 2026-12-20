@@ -302,6 +302,50 @@ impl Host {
         *matches = ranked;
     }
 
+    pub(super) fn receive_editor_selection(
+        &mut self,
+        incoming: Option<crate::tui::editor_context::Incoming>,
+    ) -> bool {
+        let next = incoming
+            .filter(|_| {
+                self.state.view.file_context
+                    && self.state.worker_parent.is_none()
+                    && self.state.workspace_root == self.runtime.workspace_root
+            })
+            .and_then(|update| update.resolve(&self.runtime.workspace_root))
+            .filter(|selection| {
+                self.check_excerpt_text(&[&selection.path]).is_ok()
+                    && Access::new(&self.runner).is_some_and(|access| access.file(&selection.path))
+            });
+        let changed = next.is_some() || self.state.editor_context.is_some();
+        self.state.editor_context = next;
+        changed
+    }
+
+    pub(super) fn review_editor_selection(&mut self, id: Uuid) {
+        let Some(ctx) = self
+            .state
+            .current_editor()
+            .filter(|ctx| ctx.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        if self.check_workspace_owner(self.session_id).is_err()
+            || !Access::new(&self.runner).is_some_and(|access| access.file(&ctx.path))
+            || self.check_excerpt_text(&[&ctx.path]).is_err()
+        {
+            self.state.push_notice(
+                NoticeKind::Warning,
+                "Editor selection unavailable. Select the file again.",
+            );
+            return;
+        }
+        self.remember_file(&ctx.path);
+        self.state
+            .review_editor_lines(self.session_id, &ctx.path, ctx.lines());
+    }
+
     pub(super) fn choose_workspace_file(&mut self, id: Uuid) {
         let Some((target, index, path)) = self.state.file_menu.consume(id) else {
             return;

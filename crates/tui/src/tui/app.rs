@@ -623,6 +623,10 @@ impl Host {
     }
 
     async fn event_loop(&mut self, terminal: &mut TuiTerminal) -> Result<i32, TuiError> {
+        use super::editor_context::connection::{launch_port, Client};
+        let port = launch_port();
+        let start_root = self.runtime.workspace_root.clone();
+        let mut client = None;
         let mut input = EventStream::new();
         let mut ticker = tokio::time::interval(TICK_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -631,6 +635,14 @@ impl Host {
         let mut mouse_capture = true;
         let mut title_failed = false;
         loop {
+            if self.state.view.file_context && self.runtime.workspace_root == start_root {
+                if client.is_none() {
+                    client = port.map(Client::start);
+                }
+            } else {
+                client = None;
+                self.state.editor_context = None;
+            }
             if dirty {
                 self.sync_file_search();
                 if !title_failed && super::terminal::title::update(&self.state).is_err() {
@@ -718,6 +730,9 @@ impl Host {
                         self.handle_background(message).await;
                         dirty = true;
                     }
+                }
+                incoming = Client::next(&mut client) => {
+                    dirty = self.receive_editor_selection(incoming);
                 }
                 _ = ticker.tick(), if self.state.busy => {
                     // Without animations, refresh elapsed tool time about
@@ -896,6 +911,7 @@ impl Host {
             && matches!(
                 effect,
                 Effect::SendPrompt(_)
+                    | Effect::EditorLines(_)
                     | Effect::OpenMcp { .. }
                     | Effect::ToggleMcp(_)
                     | Effect::Workspace { .. }
@@ -940,6 +956,7 @@ impl Host {
             Effect::Terminal(action) => self.terminal_action = Some(action),
             // Workspace replacement temporarily owns two hosts. Keep that
             // uncommon future off every keypress and tab's stack on Windows.
+            Effect::EditorLines(id) => self.review_editor_selection(id),
             Effect::OpenMcp { session, query } => self.show_mcp(session, query),
             Effect::ToggleMcp(ticket) => self.toggle_mcp(ticket),
             Effect::Workspace { session, action } => {
@@ -3013,6 +3030,7 @@ mod tests {
     mod debug;
     mod diagnostics;
     mod display;
+    mod editor_context;
     mod excerpt;
     mod export;
     mod fast_mode;

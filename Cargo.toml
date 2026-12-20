@@ -45,6 +45,8 @@ reqwest = { version = "=0.13.5", default-features = false, features = [
     "system-proxy",
 ] }
 eventsource-stream = "=0.2.3"
+# Local editor client over an already-connected loopback stream.
+tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"] }
 
 # Serialization & config
 serde = { version = "=1.0.230", features = ["derive"] }

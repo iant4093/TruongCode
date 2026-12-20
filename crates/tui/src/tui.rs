@@ -80,6 +80,7 @@ mod diagnostics;
 mod display;
 mod docs;
 mod editor;
+mod editor_context;
 mod excerpt;
 mod export;
 mod favorites;
