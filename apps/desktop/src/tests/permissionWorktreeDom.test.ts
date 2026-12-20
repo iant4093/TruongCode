@@ -1,4 +1,7 @@
 // @vitest-environment jsdom
+import { moveRequest, childId } from './moveReviewFixtures';
+import { saveDrafts } from '../lib/drafts';
+import { saveQueueStore } from '../lib/followups';
 import { removals } from './worktreeRemovalFixtures';
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -49,6 +52,7 @@ let root: Root;
 const get = (selector: string) => container.querySelector<HTMLElement>(selector)!;
 const calls = (command: string) => host.invoke.mock.calls.filter(([name]) => name === command);
 const switchChat = () => act(async () => get('.session-row[data-session-id="' + other.id + '"]').click());
+let relocated: boolean;
 let finishSwitch: (result: WorkspaceSnapshot) => void;
 let finishReply: (delivered: boolean) => void;
 
@@ -57,6 +61,7 @@ beforeEach(async () => {
   saveAccessModes({ [owner.id]: 'acceptAll', [other.id]: 'acceptAll' });
   vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
   Element.prototype.scrollIntoView = vi.fn();
+  relocated = false;
   host.event = null;
   const loading = new Promise<WorkspaceSnapshot>((resolve) => { finishSwitch = resolve; });
   const replying = new Promise<boolean>((resolve) => { finishReply = resolve; });
@@ -65,7 +70,8 @@ beforeEach(async () => {
       case 'bootstrap': return initial;
       case 'load_session': return loading;
       case 'reply_permission': return replying;
-      case 'get_home_overview': return { workspace_path: initial.workspace_path, projects: [], sessions: [] };
+      case 'get_home_overview': return { workspace_path: initial.workspace_path, projects: [],
+        sessions: relocated ? [{ ...other, workspace_path: '/local data/managed/review', updated_at: other.updated_at + 1 }] : [] };
       case 'get_composer_menu': return { files: [], commands: [], skills: [], mcp_prompts: [] };
       case 'list_empty_sessions':
       case 'list_projects':
@@ -134,4 +140,43 @@ it('keeps late worktree replies out of another chat and its next prompt', async 
   expect(document.activeElement).toBe(get('[role=alertdialog]'));
   expect(container.textContent).not.toContain('no longer pending');
   expect(calls('reply_permission')).toHaveLength(1);
+});
+
+it.each(['draft', 'queue', 'worker'])('refuses to move a chat with unsent work in its %s', async (kind) => {
+  await act(async () => root.unmount());
+  if (kind === 'draft') saveDrafts({ ['session:' + other.id]: 'My private draft' });
+  else saveQueueStore({
+    ['session:' + (kind === 'worker' ? childId : other.id)]: [{ id: 'queued', text: 'Private queue', createdAt: 1 }],
+  });
+  root = createRoot(container);
+  await act(async () => root.render(createElement(App)));
+  await emit({ type: 'permission_requested', request: moveRequest });
+  expect(get('#permission-desc').textContent).toContain('has unsent work');
+  expect(get('[role=alertdialog]').textContent).not.toContain('Private queue');
+  const allow = get('[data-decision="allow"]') as HTMLButtonElement;
+  expect(allow.disabled).toBe(true);
+  await act(async () => allow.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+  expect(calls('reply_permission')).toHaveLength(0);
+  await act(async () => get('[data-decision="deny"]').click());
+  expect(calls('reply_permission')).toEqual([['reply_permission', { requestId: 'move', decision: 'deny' }]]);
+  await act(async () => finishReply(true));
+});
+
+it('requires a fresh move decision and refreshes project lists after commit without reloading chat', async () => {
+  await emit({ type: 'permission_requested', request: moveRequest });
+  expect(get('#permission-title').textContent).toBe('Review chat move');
+  expect(get('#permission-preview').textContent).toBe(moveRequest.description);
+  expect(container.querySelector('[data-decision=allow_always], [data-decision=accept-all]')).toBeNull();
+  expect(calls('reply_permission')).toHaveLength(0);
+  await act(async () => get('[data-decision="allow"]').click());
+  expect(calls('reply_permission')).toEqual([['reply_permission', { requestId: 'move', decision: 'allow' }]]);
+  await act(async () => finishReply(true));
+  await emit({ type: 'permission_resolved', request_id: 'move', decision: 'allow' });
+  const before = calls('get_home_overview').length;
+  relocated = true;
+  await emit({ type: 'session_updated', session_id: other.id, updated_at: other.updated_at + 1 });
+  expect(calls('get_home_overview')).toHaveLength(before + 1);
+  expect(calls('bootstrap')).toHaveLength(1);
+  expect(calls('load_session')).toHaveLength(0);
+  expect(get('.turn-bubble-text').textContent).toBe('Create a worktree');
 });

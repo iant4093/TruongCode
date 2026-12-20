@@ -108,6 +108,20 @@ it('keeps missing rename details deny-only, including at the remote submission b
   expect(replies).toEqual([{ requestId: rename.id, decision: 'deny' }]);
 });
 
+it('lets a paired client deny a chat move but reserves approval for desktop queue checks', async () => {
+  const { allow, always, deny, replies, byId } = await mount([{
+    id: 'move', action: 'subagent', target: 'session://move/chat/review', description: 'Chat move',
+  }]);
+  expect(byId('permissionDesc').textContent).toContain('check drafts and queued prompts');
+  expect(always.hidden).toBe(true);
+  expect(allow.disabled).toBe(true);
+  for (const button of [allow, always]) button.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  expect(replies).toEqual([]);
+  deny.click();
+  await vi.waitFor(() => expect(byId('permissionOverlay').hidden).toBe(true));
+  expect(replies).toEqual([{ requestId: 'move', decision: 'deny' }]);
+});
+
 const worktrees = [
   {
     id: 'list', target: 'session://worktree_list', action: 'subagent',

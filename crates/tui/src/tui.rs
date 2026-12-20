@@ -75,6 +75,7 @@ pub mod workspace;
 pub(crate) mod app;
 mod attachments;
 mod clipboard;
+mod credentials;
 mod debug;
 mod diagnostics;
 mod display;

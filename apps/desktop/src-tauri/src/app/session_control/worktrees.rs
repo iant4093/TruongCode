@@ -17,11 +17,11 @@ fn safe(origin: &Origin, value: &str) -> bool {
     clean(value, 4096, false) && origin.runtime.can_forward_verbatim(value)
 }
 
-fn allowed(origin: &Origin, action: PermissionAction, target: &str) -> bool {
+pub(super) fn allowed(origin: &Origin, action: PermissionAction, target: &str) -> bool {
     origin.runtime.permission_engine.evaluate(action, target) != PermissionEffect::Deny
 }
 
-fn can_inspect(origin: &Origin) -> bool {
+pub(super) fn can_inspect(origin: &Origin) -> bool {
     allowed(origin, PermissionAction::Read, ".git/worktrees")
         && allowed(origin, PermissionAction::Shell, "git worktree list")
 }

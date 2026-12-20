@@ -13,6 +13,14 @@ impl AppState {
     /// request, invoke a shortcut, or submit a turn.
     pub fn handle_paste(&mut self, text: &str) {
         self.reset_interrupt();
+        if matches!(self.overlay, super::state::Overlay::Credentials(_)) {
+            if !self.credential_owner() {
+                self.close_overlay();
+            } else if let super::state::Overlay::Credentials(form) = &mut self.overlay {
+                form.edit(text);
+            }
+            return;
+        }
         if text.is_empty() || self.pending_secret.is_some() && self.pending_question.is_some() {
             return;
         }
@@ -169,7 +177,10 @@ impl AppState {
         };
         self.close_overlay();
         if self.user_shell == super::state::UserShell::Off {
-            self.composer.insert_paste(&text);
+            if !self.composer.rejected_setup {
+                self.composer.insert_paste(&text);
+                self.discard_inline_credentials();
+            }
         } else {
             self.composer.insert_str(&text);
         }

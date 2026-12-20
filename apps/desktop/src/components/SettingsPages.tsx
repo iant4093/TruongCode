@@ -865,6 +865,7 @@ export function PreferencesPanel({
             'Enable across projects. Agents can request actions only in desktop chats in the same workspace. ' +
             'You confirm each new chat, prompt, steering message or interruption, even with Accept all. ' +
             'Chat renames also require your approval after you review both titles. ' +
+            'Moves to managed worktrees require desktop approval for the chat, workers and history reset. ' +
             'Prompts may incur model charges. Interruptions can stop running jobs. ' +
             'You review each managed worktree list before sharing it with the agent and each worktree before creation. ' +
             'Creation keeps your chat open and skips hooks and startup scripts. Removal stays manual. ' +

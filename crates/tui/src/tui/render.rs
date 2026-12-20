@@ -47,6 +47,7 @@ use crate::tui::state::{
 };
 use crate::tui::theme::Theme;
 
+mod credentials;
 mod diagnostics;
 mod excerpt;
 mod export;
@@ -84,6 +85,12 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
 }
 
 fn draw_chat(frame: &mut Frame, state: &mut AppState) {
+    if matches!(state.overlay, Overlay::Credentials(_)) {
+        let owner = state.credential_owner();
+        if let Overlay::Credentials(form) = &mut state.overlay {
+            form.visible = owner && credentials::fits(frame.area(), form);
+        }
+    }
     if matches!(state.overlay, Overlay::Files { .. }) {
         // A result may have re-ordered the menu between an input event
         // and the next frame. Wait until the highlighted row can be seen.
@@ -1642,7 +1649,7 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
             add_key_hint(&mut spans, "Ctrl+U", "clear filter", theme);
             add_key_hint(&mut spans, "PgUp/Dn", "page", theme);
         }
-        Overlay::Debug(_) => {}
+        Overlay::Debug(_) | Overlay::Credentials(_) => {}
         Overlay::Lineage(_) => {
             add_key_hint(&mut spans, "↑↓", "select", theme);
             add_key_hint(&mut spans, "Enter", "open chat", theme);
@@ -2245,6 +2252,9 @@ fn render_modal_overlays(frame: &mut Frame, area: Rect, state: &AppState, theme:
     match &state.overlay {
         Overlay::Model { selected } => models::render_picker(frame, area, state, *selected, theme),
         Overlay::Sessions { .. } => render_session_picker(frame, area, state, theme),
+        Overlay::Credentials(form) if state.credential_owner() => {
+            credentials::draw(frame, area, form, theme)
+        }
         Overlay::Mcp(menu) => mcp::draw(frame, area, menu, theme),
         Overlay::Workspaces(menu) => render_workspaces(frame, area, menu, theme),
         Overlay::Tabs { .. } => render_tab_picker(frame, area, state, theme),

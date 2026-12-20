@@ -70,6 +70,8 @@ impl Row {
             Open => ("Open a project", "Workspace", "Ctrl+X P"),
             Worktrees => ("Browse Git worktrees", "Workspace", "Ctrl+X W"),
             Mcps => ("Manage MCP servers", "Assistant", ""),
+            Connect => ("Connect a provider", "Assistant", ""),
+            Secret => ("Save a shell secret", "Workspace", ""),
             Move => ("Move current chat", "Workspace", ""),
             Cd => ("Change working directory", "Workspace", ""),
             Reload => ("Reload workspace", "Workspace", "Ctrl+X R"),
@@ -613,6 +615,7 @@ impl AppState {
                     )
                 }
                 Mcps => return self.request_mcp("", false),
+                Connect | Secret => return self.request_credentials(native, false),
                 Move => {
                     return self.workspace_command(Some(WorkspaceList::Move), String::new(), false)
                 }

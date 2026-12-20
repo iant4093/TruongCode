@@ -2,7 +2,7 @@
 //! family again after user confirmation or staging the destination runtime.
 use std::collections::{HashSet, VecDeque};
 
-use rusqlite::{params, Connection, TransactionBehavior};
+use rusqlite::{params, types::ValueRef, Connection, Row, TransactionBehavior};
 use uuid::Uuid;
 
 use super::{
@@ -17,6 +17,7 @@ pub struct SessionMoveReview {
     root: SessionRecord,
     descendants: Vec<SessionRecord>,
     snapshots: usize,
+    independent: bool,
     revision: blake3::Hash,
 }
 
@@ -36,8 +37,14 @@ impl SessionMoveReview {
         self.snapshots
     }
 
+    /// Whether the entire family is local, unarchived and free of named
+    /// worker leases. The caller must also check live and pending activity.
+    pub fn is_independent(&self) -> bool {
+        self.independent
+    }
+
     fn read(db: &Connection, root: SessionRecord) -> Result<Self, StorageError> {
-        let descendants = descendants(db, &root)?;
+        let (descendants, mut independent) = descendants(db, &root)?;
         let mut revision = blake3::Hasher::new();
         let mut snapshots = 0usize;
         // Appending a message need not change the session timestamp. A
@@ -49,8 +56,30 @@ impl SessionMoveReview {
              WHERE m.session_id = ?1 ORDER BY m.seq, p.seq",
         )?;
         let mut checkpoints = db.prepare_cached(
-            "SELECT id, git_tree_oid FROM snapshots WHERE session_id = ?1 ORDER BY created_at, id",
+            "SELECT id, git_tree_oid, message_id, files_json, created_at
+             FROM snapshots WHERE session_id = ?1 ORDER BY created_at, id",
         )?;
+        // A move resets sidecar records through triggers even when the
+        // session timestamp is unchanged. Bind every affected row to the
+        // same review. Older read-only databases may lack these tables.
+        let mut related = Vec::new();
+        for (table, query) in [
+            ("session_archives", "SELECT archived FROM session_archives WHERE session_id=?1"),
+            ("session_efforts", "SELECT agent_id, effective_model, effort FROM session_efforts
+                WHERE session_id=?1 ORDER BY agent_id"),
+            ("session_cwd", "SELECT caller, workspace, directory FROM session_cwd
+                WHERE session_id=?1 ORDER BY caller"),
+            ("session_manual_cwd", "SELECT workspace, directory FROM session_manual_cwd
+                WHERE session_id=?1"),
+            ("child_threads", "SELECT lease, parent, label, agent, model, workspace, caller, child,
+                answer, updated_at FROM child_threads WHERE parent=?1 OR child=?1 ORDER BY parent, label"),
+            ("worker_edits", "SELECT e.snapshot_id, e.child FROM worker_edits e
+                JOIN snapshots s ON s.id=e.snapshot_id WHERE s.session_id=?1 ORDER BY e.snapshot_id"),
+        ] {
+            if db.table_exists(None, table)? {
+                related.push((table, db.prepare_cached(query)?));
+            }
+        }
         for row in std::iter::once(&root).chain(&descendants) {
             let id = row.id.to_string();
             revision.update(row.id.as_bytes());
@@ -71,18 +100,54 @@ impl SessionMoveReview {
             let mut trees = checkpoints.query([&id])?;
             while let Some(tree) = trees.next()? {
                 revision.update(b"S");
-                field(&mut revision, &tree.get::<_, String>(0)?);
-                field(&mut revision, &tree.get::<_, String>(1)?);
+                hash_row(&mut revision, tree, root.id)?;
                 snapshots = snapshots.saturating_add(1);
+            }
+            for (table, statement) in &mut related {
+                let mut items = statement.query([&id])?;
+                while let Some(item) = items.next()? {
+                    if (*table == "child_threads" && item.get_ref(0)? != ValueRef::Null)
+                        || (*table == "session_archives" && item.get::<_, bool>(0)?)
+                    {
+                        independent = false;
+                    }
+                    revision.update(b"R");
+                    field(&mut revision, table);
+                    hash_row(&mut revision, item, root.id)?;
+                }
             }
         }
         Ok(Self {
             root,
             descendants,
             snapshots,
+            independent,
             revision: revision.finalize(),
         })
     }
+}
+
+// Bind typed, length-prefixed columns. In particular, a NULL effort is a
+// deliberate default and differs from an absent choice or an empty string.
+fn hash_row(revision: &mut blake3::Hasher, row: &Row<'_>, id: Uuid) -> Result<(), StorageError> {
+    for column in 0..row.as_ref().column_count() {
+        match row.get_ref(column)? {
+            ValueRef::Null => {
+                revision.update(b"N");
+            }
+            ValueRef::Integer(value) => {
+                revision.update(b"I");
+                revision.update(&value.to_le_bytes());
+            }
+            ValueRef::Text(value) => {
+                revision.update(b"T");
+                revision.update(&(value.len() as u64).to_le_bytes());
+                revision.update(value);
+            }
+            _ => return Err(StorageError::SessionMoveChanged(id)),
+        }
+    }
+    Ok(())
 }
 
 fn field(revision: &mut blake3::Hasher, value: &str) {
@@ -92,13 +157,17 @@ fn field(revision: &mut blake3::Hasher, value: &str) {
 
 /// Walk the indexed parent edges once per reachable row. Visit foreign
 /// parents to reach any of their children still in the source workspace.
-fn descendants(db: &Connection, root: &SessionRecord) -> Result<Vec<SessionRecord>, StorageError> {
+fn descendants(
+    db: &Connection,
+    root: &SessionRecord,
+) -> Result<(Vec<SessionRecord>, bool), StorageError> {
     let mut children = db.prepare_cached(
         "SELECT id, parent_id, title, workspace_path, mode, model_id, created_at, updated_at
          FROM sessions WHERE parent_id = ?1 ORDER BY id",
     )?;
     let mut queue = VecDeque::from([root.id]);
     let mut seen = HashSet::from([root.id]);
+    let mut independent = root.parent_id.is_none();
     let mut moved = Vec::new();
     while let Some(parent) = queue.pop_front() {
         for item in children.query_map([parent.to_string()], raw_session)? {
@@ -109,10 +178,12 @@ fn descendants(db: &Connection, root: &SessionRecord) -> Result<Vec<SessionRecor
             queue.push_back(row.id);
             if row.workspace_path == root.workspace_path {
                 moved.push(row);
+            } else {
+                independent = false;
             }
         }
     }
-    Ok(moved)
+    Ok((moved, independent))
 }
 
 impl SqliteRepository {
@@ -136,11 +207,45 @@ impl SqliteRepository {
         self.commit_move(review.root.id, workspace_path.into(), Some(review))
     }
 
+    /// A move on behalf of another primary must start from a Build chat
+    /// still in the same workspace. Recheck its identity and the target
+    /// family in one writer transaction. The final guard runs under the
+    /// write lock and must not make nested database calls or await input.
+    pub fn move_session_if_allowed(
+        &self,
+        requester: Uuid,
+        review: &SessionMoveReview,
+        workspace_path: impl Into<String>,
+        still_allowed: impl FnOnce() -> bool,
+    ) -> Result<SessionMoveOutcome, StorageError> {
+        if requester == review.root.id || !review.is_independent() {
+            return Err(StorageError::SessionMoveChanged(review.root.id));
+        }
+        self.guarded_move(
+            review.root.id,
+            workspace_path.into(),
+            Some(review),
+            Some(requester),
+            still_allowed,
+        )
+    }
+
     pub(super) fn commit_move(
         &self,
         id: Uuid,
         workspace_path: String,
         expected: Option<&SessionMoveReview>,
+    ) -> Result<SessionMoveOutcome, StorageError> {
+        self.guarded_move(id, workspace_path, expected, None, || true)
+    }
+
+    fn guarded_move(
+        &self,
+        id: Uuid,
+        workspace_path: String,
+        expected: Option<&SessionMoveReview>,
+        requester: Option<Uuid>,
+        still_allowed: impl FnOnce() -> bool,
     ) -> Result<SessionMoveOutcome, StorageError> {
         if workspace_path.trim().is_empty() {
             return Err(StorageError::InvalidWorkspacePath);
@@ -149,6 +254,19 @@ impl SqliteRepository {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut root = select_session(&tx, id)?.ok_or(StorageError::SessionNotFound(id))?;
         let previous_workspace_path = root.workspace_path.clone();
+        if let Some(source) = requester {
+            let allowed: bool = tx.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM sessions s LEFT JOIN session_archives a ON a.session_id=s.id
+                     WHERE s.id=?1 AND s.workspace_path=?2 AND s.parent_id IS NULL
+                       AND s.mode='build' AND COALESCE(a.archived,0)=0)",
+                params![source.to_string(), previous_workspace_path],
+                |row| row.get(0),
+            )?;
+            if !allowed || workspace_path == previous_workspace_path {
+                return Err(StorageError::SessionMoveChanged(id));
+            }
+        }
         let checked = if let Some(review) = expected {
             if review.root != root || &SessionMoveReview::read(&tx, root.clone())? != review {
                 return Err(StorageError::SessionMoveChanged(id));
@@ -171,7 +289,7 @@ impl SqliteRepository {
         let affected = match checked {
             Some(rows) => rows,
             None => {
-                discovered = descendants(&tx, &root)?;
+                discovered = descendants(&tx, &root)?.0;
                 &discovered
             }
         };
@@ -192,6 +310,9 @@ impl SqliteRepository {
                 detached_snapshots = detached_snapshots.saturating_add(detach.execute([key])?);
                 moved_session_ids.push(row.id);
             }
+        }
+        if !still_allowed() {
+            return Err(StorageError::SessionMoveChanged(id));
         }
         tx.commit()?;
         root.workspace_path = workspace_path;

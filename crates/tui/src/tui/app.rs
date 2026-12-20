@@ -65,6 +65,8 @@ use crate::tui::state::{
 use crate::tui::terminal::TuiTerminal;
 use crate::tui::{redo_last_snapshot, undo_last_snapshot, TuiError, TuiOptions, UndoError};
 
+#[path = "credentials_host.rs"]
+mod credentials_host;
 #[path = "excerpt_host.rs"]
 mod excerpt_host;
 #[path = "export_host.rs"]
@@ -525,6 +527,13 @@ impl Host {
     /// prefixes. Interactive permission prompts still use the normal event loop.
     pub(crate) async fn submit_initial(&mut self, prompt: &str) {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        if super::credentials::reserved(prompt) {
+            self.state.push_notice(
+                NoticeKind::Warning,
+                "Open /connect or /secret in the terminal. Startup arguments are not accepted.",
+            );
+            return;
+        }
         self.state.composer.set_text(prompt);
         if self.state.fast_prompt(prompt).is_some() {
             self.state.push_notice(
@@ -780,7 +789,7 @@ impl Host {
                     "Paste a single command without line breaks.",
                 );
             }
-            Event::Paste(text) => self.state.handle_paste(&text),
+            Event::Paste(text) => self.state.handle_paste(&zeroize::Zeroizing::new(text)),
             Event::Mouse(mouse) if self.state.view.mouse_capture => {
                 self.state.handle_mouse(mouse.kind);
                 self.start_preview();
@@ -794,6 +803,11 @@ impl Host {
     }
 
     async fn execute_effect(&mut self, effect: Effect) {
+        if matches!(self.state.overlay, Overlay::Credentials(_))
+            && !matches!(effect, Effect::SaveCredentials(_) | Effect::Quit)
+        {
+            return;
+        }
         if matches!(self.state.overlay, Overlay::Debug(_))
             && !matches!(
                 effect,
@@ -957,6 +971,8 @@ impl Host {
             // Workspace replacement temporarily owns two hosts. Keep that
             // uncommon future off every keypress and tab's stack on Windows.
             Effect::EditorLines(id) => self.review_editor_selection(id),
+            Effect::OpenCredentials { session, command } => self.open_credentials(session, command),
+            Effect::SaveCredentials(ticket) => self.save_credentials(ticket),
             Effect::OpenMcp { session, query } => self.show_mcp(session, query),
             Effect::ToggleMcp(ticket) => self.toggle_mcp(ticket),
             Effect::Workspace { session, action } => {
@@ -1469,6 +1485,7 @@ impl Host {
             || matches!(
                 self.state.overlay,
                 Overlay::Queue(_)
+                    | Overlay::Credentials(_)
                     | Overlay::Media(_)
                     | Overlay::Diagnostics(_)
                     | Overlay::Stats(_)
@@ -3027,6 +3044,7 @@ pub(crate) fn report_mcp_outcomes(runtime: &Runtime) {
 
 #[cfg(test)]
 mod tests {
+    mod credentials;
     mod debug;
     mod diagnostics;
     mod display;

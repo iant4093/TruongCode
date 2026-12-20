@@ -234,11 +234,15 @@ pub enum BuiltinCommand {
     Move,
     /// Browse live, globally configured MCP servers.
     Mcps,
+    /// Store a provider API key locally via a masked field.
+    Connect,
+    /// Add or rotate a shell secret in a separate masked field.
+    Secret,
 }
 
 impl BuiltinCommand {
     /// Every built-in command in palette order.
-    pub const ALL: [BuiltinCommand; 40] = [
+    pub const ALL: [BuiltinCommand; 42] = [
         BuiltinCommand::Plan,
         BuiltinCommand::Build,
         BuiltinCommand::Compact,
@@ -279,6 +283,8 @@ impl BuiltinCommand {
         BuiltinCommand::Debug,
         BuiltinCommand::Move,
         BuiltinCommand::Mcps,
+        BuiltinCommand::Connect,
+        BuiltinCommand::Secret,
     ];
 
     pub(super) fn yields_to_custom(self) -> bool {
@@ -347,6 +353,8 @@ impl BuiltinCommand {
             BuiltinCommand::Open => "open",
             BuiltinCommand::Worktrees => "worktrees",
             BuiltinCommand::Mcps => "mcps",
+            BuiltinCommand::Connect => "connect",
+            BuiltinCommand::Secret => "secret",
             BuiltinCommand::Move => "move",
             BuiltinCommand::Reload => "reload",
             BuiltinCommand::Fast => "fast",
@@ -390,6 +398,10 @@ impl BuiltinCommand {
             BuiltinCommand::Open => "Recent projects · /projects or /open <folder>",
             BuiltinCommand::Worktrees => "Browse Git worktrees · Ctrl+X W",
             BuiltinCommand::Mcps => "View or toggle global MCP servers for this workspace",
+            BuiltinCommand::Connect => "Save a provider API key in a masked local form",
+            BuiltinCommand::Secret => {
+                "Save a shell secret · /secret [NAME] then enter its value privately"
+            }
             BuiltinCommand::Move => "Move chat to a project or Git worktree after review",
             BuiltinCommand::Reload => "Reload config, prompts, skills and tools · Ctrl+X R",
             BuiltinCommand::Fast => "Review one Fast turn · est. 2× token cost · Ctrl+X F",
@@ -541,6 +553,8 @@ pub fn builtin_commands() -> Vec<SlashCommand> {
                         | BuiltinCommand::Attach
                         | BuiltinCommand::Detach
                         | BuiltinCommand::Fork
+                        | BuiltinCommand::Connect
+                        | BuiltinCommand::Secret
                 )
         })
         .copied()
@@ -584,9 +598,14 @@ pub fn collect_tui_commands(commands: &BTreeMap<String, CommandDefinition>) -> V
         commands
             .values()
             .filter(|definition| {
-                !BuiltinCommand::ALL
-                    .iter()
-                    .any(|builtin| !builtin.yields_to_custom() && builtin.name() == definition.name)
+                !BuiltinCommand::ALL.iter().any(|builtin| {
+                    !builtin.yields_to_custom()
+                        && (builtin.name() == definition.name
+                            || (matches!(
+                                builtin,
+                                BuiltinCommand::Connect | BuiltinCommand::Secret
+                            ) && builtin.name().eq_ignore_ascii_case(&definition.name)))
+                })
             })
             .map(SlashCommand::from_definition),
     );
@@ -1396,7 +1415,9 @@ mod tests {
                 "lineage",
                 "debug",
                 "move",
-                "mcps"
+                "mcps",
+                "connect",
+                "secret"
             ]
         );
         assert!(palette.iter().all(SlashCommand::is_builtin));
@@ -1420,7 +1441,7 @@ mod tests {
         assert!(redo.contains(&4));
         let agent = filter_slash_commands(&palette, "agent");
         assert_eq!(agent, vec![8]);
-        assert_eq!(filter_slash_commands(&palette, "").len(), 40);
+        assert_eq!(filter_slash_commands(&palette, "").len(), 42);
         assert_eq!(filter_slash_commands(&palette, "mcps").first(), Some(&39));
         assert_eq!(filter_slash_commands(&palette, "debug").first(), Some(&37));
         assert_eq!(

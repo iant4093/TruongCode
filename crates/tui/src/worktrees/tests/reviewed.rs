@@ -382,3 +382,63 @@ fn staging_another_directory_at_the_same_path_invalidates_the_original_handle() 
     assert!(!reviewed.is_current());
     assert!(WorkspaceDirectory::open(&path).unwrap().is_current());
 }
+
+#[test]
+fn move_destination_tracks_exact_checkout_branch_commit_and_lock() {
+    let repo = init_repo();
+    for name in ["missing", "../elsewhere", " alias", "a/b"] {
+        assert!(review_worktree_move(&repo.active, &repo.data, name).is_err());
+    }
+    let draft = review(&repo, "feature");
+    let destination = PathBuf::from(draft.destination());
+    draft.create(|| true).unwrap();
+    let target = || review_worktree_move(&repo.active, &repo.data, "feature");
+    let verified = target().unwrap();
+    assert_eq!(verified.entry().name, "feature");
+    assert_eq!(verified.entry().branch, "truongcode/feature");
+    assert_eq!(verified.destination(), normalize_path(&destination));
+    assert_eq!(verified.repo_root(), normalize_path(&repo.repo));
+    verified.recheck().unwrap();
+    assert!(review_worktree_move(&destination, &repo.data, "feature").is_err());
+    assert!(review_worktree_move(&repo.active, &repo.data, "Feature").is_err());
+    git_ok(&repo.repo, &["worktree", "lock", verified.destination()]);
+    assert!(!verified.is_current());
+    assert!(verified.recheck().is_err());
+    assert!(target().is_err());
+    git_ok(&repo.repo, &["worktree", "unlock", verified.destination()]);
+    git_ok(&repo.repo, &["pack-refs", "--all"]);
+    let packed = target().unwrap();
+    assert_eq!(packed.entry().head, verified.entry().head);
+    assert!(packed.is_current());
+    fs::write(destination.join("README.md"), "new commit\n").unwrap();
+    git_commit(&destination, "later");
+    assert!(!packed.is_current());
+    assert!(packed.recheck().is_err());
+    let newer = target().unwrap();
+    assert_ne!(newer.entry().head, verified.entry().head);
+    git_ok(&destination, &["checkout", "--detach"]);
+    assert!(!newer.is_current());
+    assert!(target().is_err());
+}
+
+#[test]
+fn move_destination_refuses_replaced_directory_even_with_matching_git_pointer() {
+    let repo = init_repo();
+    let draft = review(&repo, "feature");
+    let root = PathBuf::from(draft.destination());
+    draft.create(|| true).unwrap();
+    let verified = review_worktree_move(&repo.active, &repo.data, "feature").unwrap();
+    let backup = repo.data.join("backup");
+    fs::rename(&root, &backup).unwrap();
+    fs::create_dir(&root).unwrap();
+    fs::copy(backup.join(".git"), root.join(".git")).unwrap();
+    assert!(!verified.is_current());
+    assert!(verified.recheck().is_err());
+    #[cfg(unix)]
+    {
+        fs::remove_file(root.join(".git")).unwrap();
+        fs::remove_dir(&root).unwrap();
+        std::os::unix::fs::symlink(backup, &root).unwrap();
+        assert!(review_worktree_move(&repo.active, &repo.data, "feature").is_err());
+    }
+}

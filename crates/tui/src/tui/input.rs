@@ -209,6 +209,24 @@ impl AppState {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
+        if matches!(self.overlay, Overlay::Credentials(_)) {
+            return self.credential_key(key);
+        }
+        if self.prompt_available() && !self.overlay.is_modal() {
+            if self.composer.rejected_setup {
+                if key.kind == KeyEventKind::Press
+                    && (matches!(key.code, KeyCode::Esc | KeyCode::Backspace | KeyCode::Enter)
+                        || ctrl && matches!(key.code, KeyCode::Char('c' | 'C')))
+                {
+                    self.composer.clear();
+                    self.suppress_repeat = true;
+                }
+                return Vec::new();
+            }
+            if self.discard_inline_credentials() {
+                return Vec::new();
+            }
+        }
         // A shortcut must never end up in a masked value, a form or a
         // shell draft, including the Super+K variant on enhanced terminals.
         if super::palette::shortcut(key) && !matches!(self.overlay, Overlay::Palette(_)) {
@@ -650,6 +668,12 @@ impl AppState {
             }
         }
 
+        if key.code == KeyCode::Enter && !alt && !shift {
+            if let Some(effects) = self.typed_credentials() {
+                return effects;
+            }
+        }
+
         // 7. A file completion owns Enter even inside a slash-command draft.
         // Choosing a filename must never also run /cd or request Fast mode.
         let popup_open = self.overlay.is_completion();
@@ -872,6 +896,9 @@ impl AppState {
     // Shared by ordinary Enter and a confirmed Fast turn. Capture history
     // and file markers only after the host has accepted the paid request.
     pub(super) fn take_direct_prompt(&mut self) -> Option<String> {
+        if super::credentials::reserved(&self.composer.text()) || self.composer.rejected_setup {
+            return None;
+        }
         if !self.files_compatible() {
             return None;
         }
@@ -906,6 +933,7 @@ impl AppState {
     /// events (clicks, drags) are intentionally ignored.
     pub fn handle_mouse(&mut self, kind: MouseEventKind) {
         if !self.view.mouse_capture
+            || matches!(self.overlay, Overlay::Credentials(_))
             || self.pending_question.is_some()
             || self.pending_permission.is_some()
             || self.pending_secret.is_some()

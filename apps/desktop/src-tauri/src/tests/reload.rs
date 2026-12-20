@@ -148,3 +148,86 @@ async fn reload_refuses_a_displayed_turn_but_keeps_background_work_running() {
     app.shutdown().await;
     provider.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_first_idle_snapshots_include_both_deferred_manager_edits() {
+    let (turn, release) = ScriptedTurn::gated(text_turn("Done"));
+    let provider = MockProvider::start(vec![turn]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (app, _) = start_runtime(&fixture).await;
+    let id = app.new_session().await.unwrap().session.id;
+    app.send_prompt("hold the turn").await.unwrap();
+    wait_for_turn_requests(&provider, 1, EVENT_TIMEOUT).await;
+    app.save_custom_agent(custom_agent_input("arrived", "project"))
+        .await
+        .unwrap();
+    app.save_custom_skill(custom_skill_input("written", "project"))
+        .await
+        .unwrap();
+    let (busy, token) = app.snapshot_with_turn().await.unwrap();
+    assert!(busy.busy && token.is_some());
+    assert!(busy.agents.is_empty());
+
+    let mut readers = tokio::task::JoinSet::new();
+    let barrier = Arc::new(tokio::sync::Barrier::new(13));
+    for _ in 0..12 {
+        let ready = Arc::clone(&barrier);
+        let reader = Arc::clone(&app);
+        readers.spawn(async move {
+            ready.wait().await;
+            loop {
+                let (snapshot, token) = reader.snapshot_with_turn().await.unwrap();
+                assert_eq!(snapshot.session.as_ref().map(|row| row.id), Some(id));
+                if !snapshot.busy {
+                    assert!(token.is_none());
+                    assert!(snapshot.agents.iter().any(|a| a.name == "arrived"));
+                    return;
+                }
+                assert!(token.is_some());
+                tokio::task::yield_now().await;
+            }
+        });
+    }
+    barrier.wait().await;
+    release.send(()).unwrap();
+    tokio::time::timeout(EVENT_TIMEOUT, async {
+        while let Some(result) = readers.join_next().await {
+            result.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert!(app
+        .composer_menu()
+        .await
+        .unwrap()
+        .skills
+        .iter()
+        .any(|item| item.id == "written"));
+    assert_eq!(app.set_agent("arrived").await.unwrap().agent, "arrived");
+    app.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_deferred_refresh_keeps_the_previous_display_and_retries_after_repair() {
+    let provider = MockProvider::start(vec![]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (app, _) = start_runtime(&fixture).await;
+    let initial = app.bootstrap().await.unwrap();
+    let config = &fixture.paths.project_config;
+    let original = std::fs::read_to_string(config).unwrap();
+    std::fs::write(config, "invalid [config").unwrap();
+    app.save_custom_agent(custom_agent_input("restored", "project"))
+        .await
+        .unwrap();
+    let intact = app.snapshot().await.unwrap();
+    assert_eq!(target(&intact), target(&initial));
+    assert!(intact.agents.is_empty());
+    std::fs::write(config, original).unwrap();
+    let recovered = app.snapshot().await.unwrap();
+    assert!(recovered.agents.iter().any(|a| a.name == "restored"));
+    assert_eq!(target(&recovered), target(&initial));
+    app.shutdown().await;
+    provider.shutdown().await;
+}

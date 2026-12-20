@@ -91,7 +91,7 @@ it('makes the global opt-in and per-action consequences discoverable before savi
     'Chat renames also require your approval', 'review both titles', 'model charges', 'stop running jobs',
     'review each managed worktree list before sharing it with the agent', 'each worktree before creation',
     'keeps your chat open', 'skips hooks and startup scripts', 'Removal stays manual',
-    'confirm each removal of a clean, unused checkout', 'branch and commits stay',
+    'Moves to managed worktrees require desktop approval', 'confirm each removal of a clean, unused checkout', 'branch and commits stay',
   ]) expect(description).toContain(phrase);
   expect(description).not.toContain('This project has disabled');
   expect(paletteSettings('settings session_control')[0]).toMatchObject({ tab: 'preferences', label: 'Chat handoffs' });

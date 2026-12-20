@@ -478,6 +478,7 @@ import {
   validateSubagentModel,
   type SettingsTabId,
 } from './lib/settings';
+import { movedFamily, type MoveReview } from './lib/moveReview';
 import { permissionActionLabel } from './lib/permission';
 import {
   ACCEPT_ALL_IN_CHAT_TOAST,
@@ -3456,6 +3457,9 @@ export function App() {
   // last good overview stays visible while refreshing.
   const overviewAtRef = useRef(0);
   const overviewSeqRef = useRef(0);
+  // Coalesced overview requests may supersede a move refresh. Keep the
+  // affected IDs until the next authoritative overview reaches the renderer.
+  const movedChats = useRef(new Set<string>());
   /** Element focused before the command palette opened (restored on dismiss). */
   const paletteReturnFocusRef = useRef<HTMLElement | null>(null);
   async function refreshHomeOverview(force = false): Promise<void> {
@@ -3479,11 +3483,22 @@ export function App() {
       void refreshEmptySessions();
       const overview = await request;
       if (seq !== overviewSeqRef.current) return;
-      update((s) =>
-        s.phase === 'ready'
-          ? { ...s, overview, overviewLoading: false, overviewError: null }
-          : s,
-      );
+      const pending = movedChats.current;
+      movedChats.current = new Set();
+      update((s) => {
+        if (s.phase !== 'ready') return s;
+        const board = s.board;
+        const departed = pending.size && board.workspacePath === overview.workspace_path
+          ? movedFamily(board.sessions, overview.sessions, board.workspacePath, pending,
+              new Set([...runningSessionIdsOf(board), board.activeSessionId ?? '', s.pendingSessionId ?? '']))
+          : null;
+        return {
+          ...s, overview, overviewLoading: false, overviewError: null,
+          board: departed?.size
+            ? { ...board, sessions: board.sessions.filter((row) => !departed.has(row.id)) }
+            : board,
+        };
+      });
     } catch (reason) {
       if (seq !== overviewSeqRef.current) return;
       update((s) =>
@@ -5715,7 +5730,10 @@ export function App() {
 
     // Generated titles and approved chat renames also update background
     // chats. Refresh the lists without switching or reloading the transcript.
-    if (event.type === 'session_updated' && typeof event.title === 'string') {
+    if (event.type === 'session_updated') {
+      // A title-less update can announce a committed move. Never infer it
+      // from the approval itself or replace the current draft or transcript.
+      if (event.title == null) movedChats.current.add(event.session_id);
       void refreshProjects(true);
       void refreshHomeOverview(true);
     }
@@ -10975,6 +10993,32 @@ export function App() {
     }
   }
 
+  function moveApprovalBlock(move?: MoveReview | null): string | undefined {
+    if (!move) return;
+    const current = ref.current;
+    const board = current.board;
+    if (current.phase !== 'ready' || current.workspaceBusy || current.pendingSessionId ||
+        current.deleting || current.moving || current.resyncing || current.navigating ||
+        current.setupReconfigure || current.importing || isUpdateInFlight(current.update.phase) ||
+        move.workspace !== board.workspacePath ||
+        !board.sessions.some((row) => row.id === move.ids[0] && row.parent_id === null)) {
+      return 'The source chat is unavailable. Deny this request and review it again in its workspace.';
+    }
+    const running = runningSessionIdsOf(board);
+    for (const id of move.ids) {
+      if (id === board.activeSessionId || running.includes(id) || current.stoppingSessionIds.includes(id) ||
+          current.pendingDelete?.hiddenIds.includes(id)) {
+        return 'One of these chats is open or busy. Deny this request and try again when it is idle.';
+      }
+      const key = queueStorageKey(id);
+      if (draftForSession(id) || queueForSession(queuesRef.current, id).length ||
+          heldQueuesRef.current.has(key) || drainingRef.current === key ||
+          hiddenDrainInFlightRef.current.has(id) || pendingDrainRef.current?.sessionId === id) {
+        return 'This chat or one of its workers has unsent work. Deny the move and review its draft or queue first.';
+      }
+    }
+  }
+
   async function handlePermissionDecision(
     request: PermissionRequest,
     decision: PermissionDecision,
@@ -10985,6 +11029,8 @@ export function App() {
       if (currentPermission(current.board.permissions) !== request) {
         return { ok: false, message: 'This request is no longer pending.' };
       }
+      const blocked = moveApprovalBlock(review.move);
+      if (decision !== 'deny' && blocked) return { ok: false, message: blocked };
       if (decision !== 'deny' && (decision !== 'allow' || review.missingPreview ||
           current.phase !== 'ready' || current.pendingSessionId !== null || current.workspaceBusy ||
           state.composerOwner !== current.composerOwner)) {
@@ -15738,6 +15784,7 @@ export function App() {
           key={sessionReview(permissionRequest) ? permissionRequest.id + ':' + state.composerOwner : permissionRequest.id}
           request={permissionRequest}
           accessMode={permissionAccessMode}
+          approvalBlocked={moveApprovalBlock(sessionReview(permissionRequest)?.move)}
           onceOnly={localShellRequest || permissionRoot === null}
           onAcceptAllInChat={localShellRequest || permissionRoot === null ? undefined : () => handlePermissionAcceptAllInChat(permissionRequest)}
           onDecide={(decision) => handlePermissionDecision(permissionRequest, decision)}

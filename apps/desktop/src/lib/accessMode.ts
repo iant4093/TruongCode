@@ -29,6 +29,7 @@
 // Everything here is pure (no React/Tauri) so Vitest can lock the behavior.
 
 import type { PermissionRequest, SessionDto } from '../contract';
+import { completeRemoval, readMoveReview } from './moveReview';
 import type { PreferenceStorage } from './preferences';
 
 export type AccessMode = 'ask' | 'acceptEdits' | 'acceptAll';
@@ -269,6 +270,12 @@ export function isChatHandoff({ action, target }: PermissionTarget): boolean {
 }
 
 const SESSION_REVIEWS = {
+  move: {
+    title: 'Review chat move',
+    label: 'Move chat',
+    description: 'Check the chat, worktree and history changes. Allow once moves this chat and its listed workers.',
+    missing: 'Chat move details are missing or inconsistent.',
+  },
   rename: {
     title: 'Review chat rename',
     label: 'Chat rename',
@@ -296,38 +303,23 @@ const SESSION_REVIEWS = {
   },
 } as const;
 
-// Destructive approvals need the host's entire review, including the exact
-// branch, checkout and revision. Recheck on both display and submission.
-function completeRemoval(target: string, description: string): boolean {
-  const name = target.replaceAll('\\', '/').slice('session://worktree_remove/'.length);
-  if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(name) ||
-      name.includes('..') || /(?:\.|\.lock)$/i.test(name)) return false;
-  if (/[\x00-\x09\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/.test(description)) return false;
-  const lines = description.split('\n');
-  return lines.length === 7 &&
-    /^Workspace (?:[A-Za-z]:)?\//.test(lines[0]) &&
-    lines[1] === 'Remove managed worktree ' + name &&
-    /^Repository (?:[A-Za-z]:)?\//.test(lines[2]) &&
-    lines[3] === 'Branch truongcode/' + name &&
-    /^Destination (?:[A-Za-z]:)?\//.test(lines[4]) && lines[4].endsWith('/' + name) &&
-    /^Commit [0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(lines[5]) &&
-    lines[6] === 'Only this clean checkout will be removed. The branch and commits will be kept. This cannot be undone.';
-}
-
 /** The host provides the exact preview. Never infer a preview from the target. */
 export function sessionReview(request: PermissionRequest) {
   if (!isChatHandoff(request)) return null;
   const operation = request.target.replaceAll('\\', '/').split('/', 3)[2];
   if (operation !== 'rename' && operation !== 'worktree_list' && operation !== 'worktree_create' &&
-      operation !== 'worktree_remove') return null;
+      operation !== 'worktree_remove' && operation !== 'move') return null;
   const copy = SESSION_REVIEWS[operation];
+  const move = operation === 'move' ? readMoveReview(request) : null;
   const missingPreview = typeof request.description !== 'string' || !request.description.trim() ||
+    (operation === 'move' && !move) ||
     (operation === 'worktree_remove' && !completeRemoval(request.target, request.description));
   return {
     title: copy.title,
     label: copy.label,
     description: missingPreview ? copy.missing + ' Deny the request and ask the agent to try again.' : copy.description,
     missingPreview,
+    move,
   };
 }
 

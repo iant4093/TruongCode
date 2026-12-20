@@ -924,6 +924,28 @@ async fn prompt_validation_busy_and_state() {
     assert!(app.backend.call_names().contains(&"cancel_turn".to_owned()));
 }
 
+#[test]
+fn only_chat_moves_require_desktop_state_before_approval() {
+    let mut request = PermissionRequest {
+        id: Uuid::new_v4(),
+        session_id: Uuid::new_v4(),
+        action: opencode_core::permission::PermissionAction::Subagent,
+        target: "session://move/chat/review".into(),
+        description: None,
+    };
+    assert!(desktop_review_required(&request));
+    request.target = request.target.replace('/', "\\");
+    assert!(desktop_review_required(&request));
+    for target in [
+        "session://rename/chat",
+        "session://worktree_remove/review",
+        "general",
+    ] {
+        request.target = target.into();
+        assert!(!desktop_review_required(&request));
+    }
+}
+
 #[tokio::test]
 async fn permission_decisions_validate_and_report_stale_requests() {
     let app = test_app();

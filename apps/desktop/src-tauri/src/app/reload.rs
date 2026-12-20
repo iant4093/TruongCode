@@ -6,6 +6,7 @@ use super::{
     RuntimeError, WorkspaceSnapshot, DEFAULT_AGENT_ID,
 };
 use std::sync::{atomic::Ordering, Arc};
+use tokio::sync::{MutexGuard, OwnedMutexGuard};
 
 const CHANGED: &str = "The active chat changed. Reload the current workspace again.";
 const BUSY: &str = "Finish the active turn or shell before reloading the workspace.";
@@ -27,19 +28,60 @@ impl AppRuntime {
         &self,
         target: EffortTarget,
     ) -> Result<WorkspaceSnapshot, String> {
+        let serial = self.display_refresh.clone().lock_owned().await;
         self.begin_scoped_idle_transition(&[], BUSY).await?;
-        self.refresh_display(Some(&target)).await?;
+        self.finish_refresh(serial, Some(target)).await?;
         self.snapshot().await
     }
 
-    /// An agent or skill edit may arrive while its displayed turn is running.
-    /// The next idle snapshot retries. The same reservation as a manual reload
-    /// prevents an older build from overwriting a newly selected project.
+    fn pending_refresh(&self) -> bool {
+        self.agents_dirty.load(Ordering::Acquire) || self.skills_dirty.load(Ordering::Acquire)
+    }
+
+    /// The turn can finish at any await. Inspect its busy bit and decide
+    /// whether to refresh while holding the very same guard used to capture
+    /// the view. A busy snapshot stays busy until we copy its turn identity.
+    pub(super) async fn snapshot_state(&self) -> MutexGuard<'_, super::Inner> {
+        let serial = self.display_refresh.clone().lock_owned().await;
+        let mut state = self.inner.lock().await;
+        if !self.pending_refresh()
+            || state.user_shell.is_some()
+            || Self::claim_idle_transition(&mut state, &[], BUSY).is_err()
+        {
+            return state;
+        }
+        drop(state);
+        if let Err(error) = self.finish_refresh(serial, None).await {
+            tracing::warn!(%error, "could not apply the deferred custom-agent/custom-skill refresh");
+        }
+        self.inner.lock().await
+    }
+
     pub(super) async fn try_refresh_manager_runtime(&self) -> Result<bool, String> {
-        if self.begin_scoped_idle_transition(&[], BUSY).await.is_err() {
+        let serial = self.display_refresh.clone().lock_owned().await;
+        if !self.pending_refresh() || self.begin_scoped_idle_transition(&[], BUSY).await.is_err() {
             return Ok(false);
         }
-        self.refresh_display(None).await.map(|_| true)
+        self.finish_refresh(serial, None).await.map(|_| true)
+    }
+
+    /// A paired request or a webview may disappear while the build is in
+    /// progress. The task owns the reservation through rollback or adoption.
+    async fn finish_refresh(
+        &self,
+        serial: OwnedMutexGuard<()>,
+        target: Option<EffortTarget>,
+    ) -> Result<(), String> {
+        let Some(owner) = self.handle.upgrade() else {
+            self.end_transition().await;
+            return Err(CHANGED.into());
+        };
+        tokio::spawn(async move {
+            let _serial = serial;
+            owner.refresh_display(target.as_ref()).await
+        })
+        .await
+        .map_err(|_| CONFIG.to_owned())?
     }
 
     async fn refresh_display(&self, target: Option<&EffortTarget>) -> Result<(), String> {

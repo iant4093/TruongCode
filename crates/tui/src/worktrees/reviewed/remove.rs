@@ -3,8 +3,8 @@
 //! There is no fallback to pruning, deleting a branch or forcing Git.
 
 use super::{
-    check_config, exact, git, line, missing, normalize_path, removal, run, unsafe_review,
-    validate_worktree_name, ManagedWorktree, Pin, Scope, WorktreeError,
+    check_mapping, exact, git, one_line, removal, reviewed_target, run, unsafe_review,
+    ManagedWorktree, Pin, ReviewedWorktreeMove, Scope, WorktreeError,
 };
 use opencode_core::background_shells::BackgroundShells;
 use opencode_storage::repository::SqliteRepository;
@@ -16,40 +16,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn one_line(path: &Path) -> Result<String, WorktreeError> {
-    let mut text = String::new();
-    let path = exact(path)?;
-    if !path.is_file() {
-        return Err(unsafe_review());
-    }
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let file = options.open(path).map_err(|_| unsafe_review())?;
-    let meta = file.metadata().map_err(|_| unsafe_review())?;
-    if !meta.is_file() || removal::link(&meta) {
-        return Err(unsafe_review());
-    }
-    file.take(8193)
-        .read_to_string(&mut text)
-        .map_err(|_| unsafe_review())?;
-    let value = text.strip_suffix('\n').unwrap_or(&text);
-    let value = value.strip_suffix('\r').unwrap_or(value);
-    if text.len() > 8192 || value.is_empty() || value.chars().any(char::is_control) {
-        return Err(unsafe_review());
-    }
-    Ok(value.to_owned())
-}
-
 // Git removes the private administrative directory too. Refuse extra files
 // (including local config, operation state, private refs and unknown backups)
 // even when porcelain reports a clean checkout.
@@ -59,15 +25,7 @@ fn check_admin(
     owner: &Path,
     entry: &ManagedWorktree,
 ) -> Result<Option<String>, WorktreeError> {
-    if admin != owner.join("worktrees").join(&entry.name)
-        || !missing(&owner.join("config.worktree"))?
-        || one_line(&admin.join("commondir"))? != "../.."
-        || one_line(&admin.join("HEAD"))? != format!("ref: refs/heads/{}", entry.branch)
-        || one_line(&checkout.join(".git"))? != format!("gitdir: {}", normalize_path(admin))
-        || one_line(&admin.join("gitdir"))? != normalize_path(&checkout.join(".git"))
-    {
-        return Err(unsafe_review());
-    }
+    check_mapping(checkout, admin, owner, entry)?;
     let mut original = None;
     let private = fs::read_dir(admin).map_err(|_| unsafe_review())?;
     for child in private {
@@ -116,46 +74,17 @@ pub fn review_worktree_remove(
     data: &Path,
     name: &str,
 ) -> Result<ReviewedWorktreeRemove, WorktreeError> {
-    validate_worktree_name(name)?;
-    if name.trim() != name {
-        return Err(WorktreeError::NameInvalid);
-    }
-    let scope = Scope::capture(workspace, data)?;
-    if !scope.pending.is_empty() {
-        return Err(unsafe_review());
-    }
+    let ReviewedWorktreeMove {
+        scope,
+        entry,
+        destination,
+        checkout,
+        admin,
+    } = reviewed_target(workspace, data, name)?;
     let root = scope.base.join(name);
-    let destination = normalize_path(&root);
-    let row = scope
-        .rows
-        .iter()
-        .find(|r| r.path == destination)
-        .ok_or_else(unsafe_review)?;
-    if scope.eligible(row).as_deref() != Some(name) || row.locked || scope.active.starts_with(&root)
-    {
-        return Err(unsafe_review());
-    }
-    if scope.rows.iter().any(|other| {
-        other.path != destination
-            && (other.path.eq_ignore_ascii_case(&destination)
-                || other.branch == row.branch
-                || Path::new(&other.path).starts_with(&root)
-                || root.starts_with(&other.path))
-    }) {
-        return Err(unsafe_review());
-    }
-    let (entry, checkout, admin) = scope.verify(row, name.to_owned())?;
     let main = Path::new(&scope.main);
-    check_config(&root)?;
     let owner = main.join(".git");
     let original = check_admin(&root, &admin.path, &owner, &entry)?;
-    if Path::new(&line(
-        &root,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )?) != owner
-    {
-        return Err(unsafe_review());
-    }
     if let Some(id) = original.as_deref().filter(|id| *id != entry.head) {
         run(&root, &["merge-base", "--is-ancestor", id, &entry.head], 0)?;
     }

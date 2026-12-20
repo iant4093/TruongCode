@@ -521,6 +521,9 @@ struct Inner {
     /// T70: sessions whose send is currently building its turn runtime (the
     /// per-session busy check and the cap count these reservations).
     pending_turns: BTreeSet<Uuid>,
+    /// Weak lifetimes include cross-chat sends reviewing or waiting on a
+    /// prior turn. They cannot keep a cancelled tool or its runner alive.
+    pending_handoffs: Vec<(Uuid, std::sync::Weak<()>)>,
     /// T70: an on-demand new-session send (no session id yet) is building.
     pending_new_session: bool,
     /// T70: legacy single-session running id. When the displayed session is
@@ -586,6 +589,7 @@ impl Inner {
             turn_tasks: BTreeMap::new(),
             retiring_tasks: Vec::new(),
             pending_turns: BTreeSet::new(),
+            pending_handoffs: Vec::new(),
             pending_new_session: false,
             running_session_id: None,
             busy: false,
@@ -850,6 +854,9 @@ pub struct AppRuntime {
     /// the composer picker and `subagent` tool schema catch up; every new turn
     /// already builds a fresh runtime from the saved files.
     agents_dirty: AtomicBool,
+    /// Serialize display rebuilds with snapshot admission. A reader arriving
+    /// during a rebuild must see its result, including restored dirty flags.
+    display_refresh: Arc<Mutex<()>>,
     /// T86: set when a custom-skill save/delete could not refresh the displayed
     /// runtime immediately (a displayed turn was running, or the rebuild
     /// failed). The next idle [`AppRuntime::snapshot`] retries the rebuild so
@@ -1736,6 +1743,7 @@ impl AppRuntime {
             oauth_opener,
             update_in_progress: Arc::new(AtomicBool::new(false)),
             agents_dirty: AtomicBool::new(false),
+            display_refresh: Arc::new(Mutex::new(())),
             skills_dirty: AtomicBool::new(false),
             shared_repository: std::sync::Mutex::new(initial_repository),
             shared_snapshots: std::sync::Mutex::new(initial_snapshots),
@@ -8145,6 +8153,7 @@ impl AppRuntime {
                 .into_values()
                 .collect();
             state.pending_turns.clear();
+            state.pending_handoffs.clear();
             state.pending_new_session = false;
             state.auto_scheduled.clear();
             state.auto_resumed.clear();
@@ -8224,18 +8233,6 @@ impl AppRuntime {
     pub(crate) async fn snapshot_with_turn(
         &self,
     ) -> Result<(WorkspaceSnapshot, Option<Uuid>), String> {
-        // T82/T86: apply a deferred custom-agent/custom-skill runtime refresh
-        // before building the snapshot (a save/delete while a displayed turn
-        // ran defers it here, so the picker, `subagent` schema and `skill`
-        // registry catch up once idle).
-        if self.agents_dirty.load(Ordering::Acquire) || self.skills_dirty.load(Ordering::Acquire) {
-            if let Err(error) = self.try_refresh_manager_runtime().await {
-                tracing::warn!(
-                    %error,
-                    "could not apply the deferred custom-agent/custom-skill refresh"
-                );
-            }
-        }
         let (
             runtime,
             session,
@@ -8249,7 +8246,7 @@ impl AppRuntime {
             policy,
             draft_effort,
         ) = {
-            let state = self.inner.lock().await;
+            let state = self.snapshot_state().await;
             let runtime = match &state.runtime {
                 Some(runtime) => Arc::clone(runtime),
                 None => return Err(state.unavailable_error()),
@@ -8503,6 +8500,14 @@ impl AppRuntime {
         busy_error: &str,
     ) -> Result<(), String> {
         let mut state = self.inner.lock().await;
+        Self::claim_idle_transition(&mut state, target_ids, busy_error)
+    }
+
+    fn claim_idle_transition(
+        state: &mut Inner,
+        target_ids: &[Uuid],
+        busy_error: &str,
+    ) -> Result<(), String> {
         if state.retired {
             return Err("the TruongCode runtime has been shut down".to_owned());
         }

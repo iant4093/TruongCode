@@ -808,4 +808,5 @@ async fn declined_or_invalidated_worktree_approval_never_creates_a_checkout_or_b
     }
 }
 
+mod move_chat;
 mod worktree_remove;

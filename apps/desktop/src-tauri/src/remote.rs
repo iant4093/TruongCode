@@ -168,7 +168,25 @@ impl RemoteBackend for AppRuntime {
         request_id: String,
         decision: PermissionDecision,
     ) -> BoxFut<'a, bool> {
-        Box::pin(async move { AppRuntime::reply_permission(self, &request_id, decision).await })
+        Box::pin(async move {
+            // Only the desktop can check unsent drafts and paused queues.
+            // Look up the exact UUID on the host even for custom paired clients.
+            if decision != PermissionDecision::Deny {
+                let id = Uuid::parse_str(request_id.trim())
+                    .map_err(|_| "Invalid permission request ID.".to_owned())?;
+                let pending = self.pending_permissions().await;
+                let Some(request) = pending.iter().find(|request| request.id == id) else {
+                    return Ok(false);
+                };
+                if desktop_review_required(request) {
+                    return Err(
+                        "Review this move in the desktop app so it can check unsent work."
+                            .to_owned(),
+                    );
+                }
+            }
+            AppRuntime::reply_permission(self, &request_id, decision).await
+        })
     }
     fn open_session_anywhere<'a>(&'a self, session_id: String) -> BoxFut<'a, ()> {
         Box::pin(async move {
@@ -211,6 +229,16 @@ impl RemoteBackend for AppRuntime {
     fn switch_mode<'a>(&'a self, mode: AgentMode, target: PairedAction) -> BoxFut<'a, ()> {
         Box::pin(async move { self.switch_paired_mode(mode, &target).await.map(|_| ()) })
     }
+}
+
+fn desktop_review_required(request: &PermissionRequest) -> bool {
+    request.action == opencode_core::permission::PermissionAction::Subagent
+        && request
+            .target
+            .replace('\\', "/")
+            .split('/')
+            .take(3)
+            .eq(["session:", "", "move"])
 }
 
 /// API shape for a pending permission prompt. Includes the core snake_case

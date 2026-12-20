@@ -37,11 +37,14 @@ export function PermissionModal({
   request,
   onDecide,
   onceOnly: explicitOnceOnly = false,
+  approvalBlocked,
   accessMode,
   onAcceptAllInChat: acceptAll,
 }: {
   request: PermissionRequest;
   onceOnly?: boolean;
+  /** A live desktop constraint, such as unsent work in the proposed move. */
+  approvalBlocked?: string;
   onDecide: (
     decision: PermissionDecision,
   ) => Promise<{ ok: boolean; message?: string }>;
@@ -55,7 +58,7 @@ export function PermissionModal({
 }) {
   const handoff = isChatHandoff(request);
   const review = sessionReview(request);
-  const missingPreview = review?.missingPreview ?? false;
+  const approvalDisabled = !!approvalBlocked || !!review?.missingPreview;
   const onceOnly = explicitOnceOnly || requiresOneTimeConsent(request);
   const onAcceptAllInChat = onceOnly ? undefined : acceptAll;
   const [submitting, setSubmitting] = useState(false);
@@ -74,7 +77,7 @@ export function PermissionModal({
   }
 
   async function decide(decision: PermissionDecision) {
-    if (submitting || awaiting || (missingPreview && decision !== 'deny')) return;
+    if (submitting || awaiting || (approvalDisabled && decision !== 'deny')) return;
     setSubmitting(true);
     setChosen(decision);
     setError(null);
@@ -196,7 +199,7 @@ export function PermissionModal({
     // `decide` / `decideAcceptAllInChat` close over the current
     // submitting/awaiting flags and the host callbacks.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [submitting, awaiting, onDecide, onAcceptAllInChat, onceOnly, handoff, missingPreview]);
+  }, [submitting, awaiting, onDecide, onAcceptAllInChat, onceOnly, handoff, approvalDisabled]);
 
   // Keep focus inside the dialog while every button is disabled awaiting the
   // runtime. Failed handoffs need another explicit decision.
@@ -230,7 +233,7 @@ export function PermissionModal({
           <div>
             <h3 id="permission-title">{review?.title ?? 'Permission required'}</h3>
             <p id="permission-desc">
-              {review?.description ?? (handoff ? 'Review the destination and action before allowing this handoff.' :
+              {approvalBlocked ?? review?.description ?? (handoff ? 'Review the destination and action before allowing this handoff.' :
                 'Paused before the action below. Choose how to continue.')}
             </p>
           </div>
@@ -302,7 +305,7 @@ export function PermissionModal({
                   type="button"
                   className={`${choiceClass(choice.tone)}${pendingChoice ? ' is-chosen' : ''}`}
                   data-decision={choice.decision}
-                  disabled={submitting || awaiting || (missingPreview && choice.decision === 'allow')}
+                  disabled={submitting || awaiting || (approvalDisabled && choice.decision === 'allow')}
                   onClick={(event) => {
                     if (handoff && event.detail > 1) return;
                     void decide(choice.decision);

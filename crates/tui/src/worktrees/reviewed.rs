@@ -651,3 +651,190 @@ pub fn review_worktree_create(
         destination: normalize_path(&destination),
     })
 }
+
+fn small_metadata(path: &Path, limit: u64) -> Result<String, WorktreeError> {
+    let mut text = String::new();
+    let path = exact(path)?;
+    if !path.is_file() {
+        return Err(unsafe_review());
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path).map_err(|_| unsafe_review())?;
+    let meta = file.metadata().map_err(|_| unsafe_review())?;
+    if !meta.is_file() || removal::link(&meta) {
+        return Err(unsafe_review());
+    }
+    file.take(limit + 1)
+        .read_to_string(&mut text)
+        .map_err(|_| unsafe_review())?;
+    if text.len() as u64 > limit {
+        return Err(unsafe_review());
+    }
+    Ok(text)
+}
+
+fn one_line(path: &Path) -> Result<String, WorktreeError> {
+    let text = small_metadata(path, 8192)?;
+    let value = text.strip_suffix('\n').unwrap_or(&text);
+    let value = value.strip_suffix('\r').unwrap_or(value);
+    if value.is_empty() || value.chars().any(char::is_control) {
+        return Err(unsafe_review());
+    }
+    Ok(value.to_owned())
+}
+
+fn check_mapping(
+    checkout: &Path,
+    admin: &Path,
+    owner: &Path,
+    entry: &ManagedWorktree,
+) -> Result<(), WorktreeError> {
+    if admin != owner.join("worktrees").join(&entry.name)
+        || !missing(&owner.join("config.worktree"))?
+        || one_line(&admin.join("commondir"))? != "../.."
+        || one_line(&admin.join("HEAD"))? != format!("ref: refs/heads/{}", entry.branch)
+        || one_line(&checkout.join(".git"))? != format!("gitdir: {}", normalize_path(admin))
+        || one_line(&admin.join("gitdir"))? != normalize_path(&checkout.join(".git"))
+    {
+        return Err(unsafe_review());
+    }
+    Ok(())
+}
+
+/// An exact managed checkout with its source, destination and Git metadata
+/// pinned during a review. No file from a moved conversation is copied here.
+#[derive(PartialEq)]
+pub struct ReviewedWorktreeMove {
+    scope: Scope,
+    checkout: Pin,
+    admin: Pin,
+    entry: ManagedWorktree,
+    destination: String,
+}
+
+fn reviewed_target(
+    workspace: &Path,
+    data: &Path,
+    name: &str,
+) -> Result<ReviewedWorktreeMove, WorktreeError> {
+    validate_worktree_name(name)?;
+    if name.trim() != name {
+        return Err(WorktreeError::NameInvalid);
+    }
+    let scope = Scope::capture(workspace, data)?;
+    if !scope.pending.is_empty() {
+        return Err(unsafe_review());
+    }
+    let root = scope.base.join(name);
+    let destination = normalize_path(&root);
+    let row = scope
+        .rows
+        .iter()
+        .find(|r| r.path == destination)
+        .ok_or_else(unsafe_review)?;
+    if scope.eligible(row).as_deref() != Some(name) || row.locked || scope.active.starts_with(&root)
+    {
+        return Err(unsafe_review());
+    }
+    if scope.rows.iter().any(|other| {
+        other.path != destination
+            && (other.path.eq_ignore_ascii_case(&destination)
+                || other.branch == row.branch
+                || Path::new(&other.path).starts_with(&root)
+                || root.starts_with(&other.path))
+    }) {
+        return Err(unsafe_review());
+    }
+    let (entry, checkout, admin) = scope.verify(row, name.to_owned())?;
+    let main = Path::new(&scope.main);
+    check_config(&root)?;
+    let owner = main.join(".git");
+    check_mapping(&root, &admin.path, &owner, &entry)?;
+    if Path::new(&line(
+        &root,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?) != owner
+    {
+        return Err(unsafe_review());
+    }
+    Ok(ReviewedWorktreeMove {
+        scope,
+        checkout,
+        admin,
+        entry,
+        destination,
+    })
+}
+
+/// Inspect a named checkout without loading its project configuration,
+/// running startup commands, or changing any worktree files.
+pub fn review_worktree_move(
+    workspace: &Path,
+    data: &Path,
+    name: &str,
+) -> Result<ReviewedWorktreeMove, WorktreeError> {
+    let review = reviewed_target(workspace, data, name)?;
+    if !review.is_current() {
+        return Err(unsafe_review());
+    }
+    Ok(review)
+}
+
+impl ReviewedWorktreeMove {
+    pub fn repo_root(&self) -> &str {
+        &self.scope.main
+    }
+    pub fn destination(&self) -> &str {
+        &self.destination
+    }
+    pub fn entry(&self) -> &ManagedWorktree {
+        &self.entry
+    }
+
+    /// Rerun the full Git validation after the permission round trip.
+    pub fn recheck(&self) -> Result<(), WorktreeError> {
+        if self != &review_worktree_move(&self.scope.active, &self.scope.data, &self.entry.name)? {
+            return Err(unsafe_review());
+        }
+        Ok(())
+    }
+
+    /// A short final check after waiting for the database writer. Do not
+    /// spawn Git or load settings while the transaction is open.
+    pub fn is_current(&self) -> bool {
+        let owner = Path::new(&self.scope.main).join(".git");
+        self.scope.pins.iter().all(Pin::is_current)
+            && self.checkout.is_current()
+            && self.admin.is_current()
+            && check_mapping(&self.checkout.path, &self.admin.path, &owner, &self.entry).is_ok()
+            && missing(&self.admin.path.join("locked")).is_ok_and(|absent| absent)
+            && self.branch_current(&owner).is_ok_and(|current| current)
+    }
+
+    fn branch_current(&self, owner: &Path) -> Result<bool, WorktreeError> {
+        let reference = format!("refs/heads/{}", self.entry.branch);
+        let path = owner.join(&reference);
+        if !missing(&path)? {
+            return Ok(one_line(&path)? == self.entry.head);
+        }
+        // A regular Git maintenance run can pack an otherwise unchanged
+        // branch. Only accept a unique, exact reference to the reviewed tip.
+        let packed = small_metadata(&owner.join("packed-refs"), MAX_GIT_BYTES)?;
+        let mut refs = packed.lines().filter_map(|line| {
+            let (oid, name) = line.split_once(' ')?;
+            (name == reference).then_some(oid)
+        });
+        Ok(refs.next() == Some(self.entry.head.as_str()) && refs.next().is_none())
+    }
+}

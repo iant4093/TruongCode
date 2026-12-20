@@ -165,6 +165,13 @@ pub enum Effect {
     ConfirmFast(Uuid),
     /// Review the same editor selection shown by the composer.
     EditorLines(Uuid),
+    /// Open a write-only local form. A secret name is the only accepted argument.
+    OpenCredentials {
+        session: Uuid,
+        command: super::credentials::Command,
+    },
+    /// The typed value stays in its form until the host verifies this ticket.
+    SaveCredentials(Uuid),
     /// Inspect only the global server definitions already loaded by this runtime.
     OpenMcp { session: Uuid, query: String },
     /// Apply only the currently armed, displayed review.
@@ -602,6 +609,7 @@ mod marks;
 /// Multi-line prompt composer with cursor and prompt history.
 #[derive(Debug, Clone, Default)]
 pub struct Composer {
+    pub(super) rejected_setup: bool,
     marks: marks::Marks,
     draft_marks: marks::Marks,
     chars: Vec<char>,
@@ -638,6 +646,7 @@ impl Composer {
 
     /// Replace the whole text and put the cursor at the end.
     pub fn set_text(&mut self, text: &str) {
+        self.rejected_setup = false;
         self.marks = Default::default();
         self.draft_marks = Default::default();
         self.chars = text.chars().collect();
@@ -647,6 +656,7 @@ impl Composer {
 
     /// Clear the text, draft and history cursor (history itself is kept).
     pub fn clear(&mut self) {
+        self.rejected_setup = false;
         self.marks = Default::default();
         self.draft_marks = Default::default();
         self.chars.clear();
@@ -1170,6 +1180,8 @@ impl std::fmt::Debug for FastReview {
 pub enum Overlay {
     /// No popup.
     None,
+    /// A write-only credential form. No values enter the composer.
+    Credentials(Box<super::credentials::Form>),
     /// Inspect and manage MCP connections for the loaded workspace.
     Mcp(Box<super::mcp::Picker>),
     /// Filter recent projects or select an existing checkout.
@@ -1312,6 +1324,7 @@ impl Overlay {
             self,
             Overlay::Model { .. }
                 | Overlay::Mcp(_)
+                | Overlay::Credentials(_)
                 | Overlay::Workspaces(_)
                 | Overlay::Tabs { .. }
                 | Overlay::Queue(_)
@@ -3166,6 +3179,13 @@ impl AppState {
             return CustomCommandSubmit::NotCommand;
         };
         let prompt = expand_command_template(&template, parsed.args_text);
+        if super::credentials::reserved(&prompt) {
+            self.push_notice(
+                NoticeKind::Warning,
+                "Use /connect or /secret directly. No prompt was sent.",
+            );
+            return CustomCommandSubmit::Rejected;
+        }
         if prompt.trim().is_empty() {
             self.push_notice(
                 NoticeKind::Error,
@@ -3612,6 +3632,7 @@ impl AppState {
                 self.file_menu.navigate(len > 0);
             }
             Overlay::Model { .. } => {}
+            Overlay::Credentials(_) => {}
             Overlay::Mcp(menu) => menu.select(wrap_index(menu.selected, menu.matches.len(), delta)),
             Overlay::Workspaces(menu) => {
                 menu.selected = wrap_index(menu.selected, menu.matches.len(), delta);
@@ -3755,6 +3776,7 @@ impl AppState {
             Overlay::Sessions { .. }
             | Overlay::Skills { .. }
             | Overlay::Mcp(_)
+            | Overlay::Credentials(_)
             | Overlay::Workspaces(_)
             | Overlay::Queue(_)
             | Overlay::Media(_)
@@ -3902,6 +3924,8 @@ impl AppState {
                         | BuiltinCommand::Open
                         | BuiltinCommand::Worktrees
                         | BuiltinCommand::Mcps
+                        | BuiltinCommand::Connect
+                        | BuiltinCommand::Secret
                         | BuiltinCommand::Move
                         | BuiltinCommand::Reload
                         | BuiltinCommand::Fast
@@ -3947,6 +3971,9 @@ impl AppState {
                         true,
                     ),
                     BuiltinCommand::Mcps => self.request_mcp("", true),
+                    BuiltinCommand::Connect | BuiltinCommand::Secret => {
+                        self.request_credentials(builtin, true)
+                    }
                     BuiltinCommand::Move => self.workspace_command(
                         Some(super::workspace::WorkspaceList::Move),
                         String::new(),
@@ -4088,7 +4115,7 @@ impl AppState {
     /// Modal overlays (model picker, session switcher, help) are preserved.
     /// Called after every composer edit or cursor move.
     pub fn refresh_completion_overlay(&mut self) {
-        if self.overlay.is_modal() {
+        if self.overlay.is_modal() || self.discard_inline_credentials() {
             return;
         }
         self.file_menu.reset();

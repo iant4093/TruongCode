@@ -2931,7 +2931,7 @@
     var review = sessionReview(pendingPermissions()[0]);
     permButtons.forEach(function (btn) {
       var chosen = p.chosen === btn.dataset.decision;
-      btn.disabled = busy || !!(btn === permAllowBtn && review && review.missingPreview);
+      btn.disabled = busy || !!(btn === permAllowBtn && review && (review.missingPreview || review.desktopOnly));
       btn.classList.toggle('is-busy', busy && chosen);
       btn.setAttribute('aria-busy', busy && chosen ? 'true' : 'false');
       var sp = btn.querySelector('.btn-spinner');
@@ -2942,6 +2942,7 @@
     if (p.error) permissionFoot.textContent = 'Nothing has run yet. Choose again, or deny the request.';
     else if (p.submitting) permissionFoot.textContent = 'Sending your decision…';
     else if (p.awaiting) permissionFoot.textContent = 'Decision sent. Waiting for TruongCode to continue…';
+    else if (review && review.desktopOnly) permissionFoot.textContent = 'Approval requires the desktop app.';
     else if (permAlwaysBtn.hidden) permissionFoot.textContent = 'This request needs a one-time decision.';
     else permissionFoot.textContent = PERMISSION_DEFAULT_FOOT;
   }
@@ -3017,6 +3018,12 @@
   function sessionReview(req) {
     if (!chatHandoff(req)) return null;
     var operation = str(req.target).replace(/\\/g, '/').split('/', 3)[2];
+    if (operation === 'move') return {
+      title: 'Review chat move on desktop',
+      label: 'Move chat',
+      description: 'Only the desktop app can check drafts and queued prompts. Review the move there or deny it here.',
+      desktopOnly: true,
+    };
     if (!Object.prototype.hasOwnProperty.call(SESSION_REVIEWS, operation)) return null;
     var copy = SESSION_REVIEWS[operation];
     var missingPreview = typeof req.description !== 'string' || !req.description.trim() ||
@@ -3528,7 +3535,7 @@
     if (state.actionInFlight === 'permission') return;
     if (decision === 'allow_always' && requiresOneTimeConsent(req)) return;
     var review = sessionReview(req);
-    if (decision === 'allow' && review && review.missingPreview) return;
+    if (decision === 'allow' && review && (review.missingPreview || review.desktopOnly)) return;
     p.submitting = true;
     p.chosen = decision;
     p.error = null;
