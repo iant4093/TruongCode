@@ -200,3 +200,62 @@ test('delayed releases cannot roll back the updater feed', () => {
   assert.throws(() => shouldPromote('0.1.120', 'unknown'), /Cannot compare/);
   assert.throws(() => shouldPromote('0.1', 'v0.1.97'), /Cannot compare/);
 });
+
+test('packaging retries a busy macOS disk image with identical signed options', async () => {
+  const { bundle } = await import('./bundle.mjs');
+  const attempts = [];
+  const waits = [];
+  const config = { VERSION: '0.1.144', BUNDLES: 'app,dmg', SIGNED: 'true', TAURI_SIGNING_PRIVATE_KEY: 'test marker' };
+  const code = await bundle(config, {
+    platform: 'darwin',
+    run(args) {
+      attempts.push([...args]);
+      return attempts.length === 1
+        ? { status: 1, stderr: 'failed to run bundle_dmg.sh: hdiutil: create failed - Resource busy' }
+        : { status: 0 };
+    },
+    wait: (ms) => waits.push(ms),
+    warn() {},
+  });
+  assert.equal(code, 0);
+  assert.deepEqual(waits, [8000]);
+  assert.deepEqual(attempts, Array(2).fill([
+    'node_modules/@tauri-apps/cli/tauri.js', 'bundle', '--ci', '--bundles', 'app,dmg',
+    '--config', JSON.stringify({ version: '0.1.144', bundle: { createUpdaterArtifacts: true } }),
+  ]));
+});
+
+test('packaging preserves the last failure and never retries other failures or other platforms', async () => {
+  const { bundle } = await import('./bundle.mjs');
+  const busy = 'hdiutil: create failed - Resource busy';
+  for (const [platform, bundles, stdout, expected] of [
+    ['darwin', 'app,dmg', busy, 3],
+    ['darwin', 'app,dmg', 'hdiutil: create failed - Permission denied', 1],
+    ['darwin', 'app,dmg', 'signing key failed', 1],
+    ['darwin', 'app,dmg', 'other resource busy', 1],
+    ['win32', 'nsis', busy, 1],
+    ['win32', 'app,dmg', busy, 1],
+  ]) {
+    let calls = 0;
+    const waits = [];
+    const code = await bundle({ VERSION: '0.1.999', SIGNED: 'false', BUNDLES: bundles }, {
+      platform,
+      run(args) {
+        assert.equal(JSON.parse(args.at(-1)).bundle.createUpdaterArtifacts, false);
+        return { status: 31 + ++calls, stdout };
+      },
+      wait: (ms) => waits.push(ms),
+      warn() {},
+    });
+    assert.equal(calls, expected);
+    assert.equal(code, 31 + expected);
+    assert.deepEqual(waits, expected > 1 ? [8000, 20000] : []);
+  }
+  const input = { VERSION: '0.1.8', SIGNED: 'true', BUNDLES: 'app,dmg' };
+  await assert.rejects(bundle({ ...input, SIGNED: undefined }), /invalid CI packaging/);
+  await assert.rejects(bundle(input, {
+    platform: 'darwin',
+    run: () => ({ signal: 'SIGTERM', status: null, stderr: busy }),
+    wait: () => assert.fail('cannot retry cancellation'),
+  }), /interrupted/);
+});

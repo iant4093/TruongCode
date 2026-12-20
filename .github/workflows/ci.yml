@@ -200,8 +200,10 @@ jobs:
             echo "::error::Publishing requires a Tauri signing key"
             exit 1
           fi
-          node node_modules/@tauri-apps/cli/tauri.js bundle --ci --bundles "$BUNDLES" \
-            --config "{\"version\":\"$VERSION\",\"bundle\":{\"createUpdaterArtifacts\":$SIGNED}}"
+          node --input-type=module <<'NODE'
+          import { bundle } from './scripts/bundle.mjs';
+          process.exitCode = await bundle();
+          NODE
           if [[ "$SIGNED" == true ]]; then
             case "$RUNNER_OS-$RUNNER_ARCH" in
               macOS-ARM64) archive=TruongCode-CLI-macOS-arm64.tar.gz ;;
