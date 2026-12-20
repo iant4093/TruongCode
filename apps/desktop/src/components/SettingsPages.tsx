@@ -136,12 +136,14 @@ export function ToggleSwitch({
   checked,
   onChange,
   label,
+  descriptionId,
   disabled = false,
 }: {
   checked: boolean;
   onChange: (next: boolean) => void;
   /** Accessible name for the switch. */
   label: string;
+  descriptionId?: string;
   disabled?: boolean;
 }) {
   return (
@@ -150,6 +152,7 @@ export function ToggleSwitch({
       role="switch"
       aria-checked={checked}
       aria-label={label}
+      aria-describedby={descriptionId}
       className={`toggle-switch${checked ? ' is-on' : ''}`}
       disabled={disabled}
       onClick={() => onChange(!checked)}
@@ -629,6 +632,11 @@ export function PreferencesPanel({
   decisionsPending,
   decisionsError,
   onSetOpenaiDecisions,
+  sessionControl,
+  sessionControlBlocked,
+  sessionControlPending,
+  sessionControlError,
+  onSetSessionControl,
   onSetLocalArtifacts,
   websearchProvider = 'auto',
   websearchProviderReady = true,
@@ -668,6 +676,11 @@ export function PreferencesPanel({
   decisionsPending?: boolean;
   decisionsError?: string | null;
   onSetOpenaiDecisions?: (enabled: boolean) => void;
+  sessionControl?: boolean;
+  sessionControlBlocked?: boolean;
+  sessionControlPending?: boolean;
+  sessionControlError?: string | null;
+  onSetSessionControl?: (enabled: boolean) => void;
   onSetLocalArtifacts?: (enabled: boolean) => void;
   /** T116: saved/optimistic default web-search provider preference. */
   websearchProvider?: WebsearchProviderId;
@@ -827,6 +840,28 @@ export function PreferencesPanel({
         </Row>
         {decisionsError && (
           <div className="error-banner settings-error-row" role="alert"><span>{decisionsError}</span></div>
+        )}
+        <Row
+          title="Chat handoffs"
+          descriptionId="chat-handoffs-note"
+          description={
+            'Enable across projects. Agents can request actions only in desktop chats in the same workspace. ' +
+            'You confirm each new chat, prompt, steering message or interruption, even with Accept all. ' +
+            'Prompts may incur model charges. Interruptions can stop running jobs.' +
+            (sessionControl && sessionControlBlocked ? ' This project has disabled chat handoffs.' : '')
+          }
+        >
+          <ToggleSwitch
+            label="Chat handoffs"
+            descriptionId="chat-handoffs-note"
+            checked={sessionControl === true}
+            disabled={locked || board.busy || sessionControlPending ||
+              typeof sessionControl !== 'boolean' || typeof sessionControlBlocked !== 'boolean' || !onSetSessionControl}
+            onChange={(enabled) => onSetSessionControl?.(enabled)}
+          />
+        </Row>
+        {sessionControlError && (
+          <div className="error-banner settings-error-row" role="alert"><span>{sessionControlError}</span></div>
         )}
         <Row
           title="Local artifacts"

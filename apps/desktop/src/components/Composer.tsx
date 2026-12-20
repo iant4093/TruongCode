@@ -169,6 +169,10 @@ import { WORKTREE_MENU_ID } from './WorktreeMenu';
 const MIN_HEIGHT = 46;
 const MAX_HEIGHT = 192;
 
+function editablePrompt(field: HTMLTextAreaElement | null): field is HTMLTextAreaElement {
+  return !!field && !field.disabled && !field.readOnly;
+}
+
 type PopupItem =
   | { kind: 'command'; command: ComposerCommand }
   | { kind: 'directory'; path: string }
@@ -185,6 +189,7 @@ function ComposerImpl({
   statusText,
   canSend,
   locked,
+  keepFocusWhileLocked = false,
   lockedPlaceholder,
   lockedStatus,
   focusSignal,
@@ -264,6 +269,8 @@ function ComposerImpl({
   statusText: string;
   canSend: boolean;
   locked: boolean;
+  /** Preserve the already-focused prompt and caret during a temporary refresh. */
+  keepFocusWhileLocked?: boolean;
   /**
    * T56: placeholder while the composer is locked (for example while another
    * session's turn is running in the background). Falls back to the normal
@@ -743,7 +750,7 @@ function ComposerImpl({
   // draft into the textarea.
   useLayoutEffect(() => {
     const textarea = textareaRef.current;
-    if (!textarea || pendingCaret.current === null) return;
+    if (!editablePrompt(textarea) || pendingCaret.current === null) return;
     const position = Math.min(pendingCaret.current, textarea.value.length);
     pendingCaret.current = null;
     textarea.focus();
@@ -763,7 +770,7 @@ function ComposerImpl({
     if (focusSignal > 0) {
       queueMicrotask(() => {
         const textarea = textareaRef.current;
-        if (!textarea) return;
+        if (!editablePrompt(textarea)) return;
         // T43: the agent question dock owns focus while it is pending. A send's
         // optimistic focus bump is queued before the question event renders the
         // dock, so without this guard it would steal focus from the first option.
@@ -786,7 +793,7 @@ function ComposerImpl({
     if (historySignal === appliedHistorySignal.current) return;
     appliedHistorySignal.current = historySignal;
     const textarea = textareaRef.current;
-    if (!textarea || textarea.disabled) return;
+    if (!editablePrompt(textarea)) return;
     textarea.focus();
     const end = textarea.value.length;
     textarea.setSelectionRange(end, end);
@@ -819,7 +826,7 @@ function ComposerImpl({
       onCommand(item.command);
       queueMicrotask(() => {
         const textarea = textareaRef.current;
-        if (textarea && !textarea.disabled) textarea.focus();
+        if (editablePrompt(textarea)) textarea.focus();
       });
       return;
     }
@@ -834,7 +841,7 @@ function ComposerImpl({
       onAgent(item.agent.name);
       queueMicrotask(() => {
         const textarea = textareaRef.current;
-        if (!textarea || textarea.disabled) return;
+        if (!editablePrompt(textarea)) return;
         textarea.focus();
         const position = Math.min(removed.caret, textarea.value.length);
         textarea.setSelectionRange(position, position);
@@ -857,7 +864,7 @@ function ComposerImpl({
     onChange(inserted.value);
     queueMicrotask(() => {
       const textarea = textareaRef.current;
-      if (!textarea || textarea.disabled) return;
+      if (!editablePrompt(textarea)) return;
       textarea.focus();
       const position = Math.min(inserted.caret, textarea.value.length);
       textarea.setSelectionRange(position, position);
@@ -866,6 +873,7 @@ function ComposerImpl({
 
   // --- "+" menu (T6.2 / T34): Commands / Context / Attach file / image -----
   function applyInsert(start: number, end: number, inserted: string, base: string = value) {
+    if (!editablePrompt(textareaRef.current)) return;
     const next = base.slice(0, start) + inserted + base.slice(end);
     const caretPos = start + inserted.length;
     pendingCaret.current = caretPos;
@@ -874,7 +882,7 @@ function ComposerImpl({
     onChange(next);
     queueMicrotask(() => {
       const textarea = textareaRef.current;
-      if (!textarea || textarea.disabled) return;
+      if (!editablePrompt(textarea)) return;
       textarea.focus();
       const position = Math.min(caretPos, textarea.value.length);
       textarea.setSelectionRange(position, position);
@@ -1072,7 +1080,10 @@ function ComposerImpl({
   // Plain-text paste keeps its native behavior; a clipboard with both text and
   // an image/PDF attaches the file(s) (and suppresses the text paste).
   function handleComposerPaste(event: ReactClipboardEvent<HTMLFormElement>): void {
-    if (locked) return;
+    if (locked) {
+      if (keepFocusWhileLocked) event.preventDefault();
+      return;
+    }
     const files = clipboardAttachmentFiles(event.clipboardData);
     if (files.length === 0) return;
     event.preventDefault();
@@ -1102,6 +1113,7 @@ function ComposerImpl({
   }
 
   function handleDrop(event: ReactDragEvent<HTMLFormElement>): void {
+    if (locked && keepFocusWhileLocked) event.preventDefault();
     if (locked || !transferHasFiles(event.dataTransfer)) return;
     event.preventDefault();
     dragDepthRef.current = 0;
@@ -1282,7 +1294,15 @@ function ComposerImpl({
   }
 
   function handleKeydown(event: KeyboardEvent<HTMLTextAreaElement>) {
-    if (event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229 || locked) return;
+    if (event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229) return;
+    if (locked) {
+      if (keepFocusWhileLocked) {
+        event.stopPropagation();
+        if (event.key !== 'Tab' && !((event.metaKey || event.ctrlKey) && !event.altKey &&
+            ['a', 'c'].includes(event.key.toLowerCase()))) event.preventDefault();
+      }
+      return;
+    }
     const binding = composerKey(event.nativeEvent, keymap);
     if (binding && (agentOpen || accessOpen || plusOpen || modelPickerOpen || projectMenuOpen ||
         worktreeMenuOpen || event.currentTarget.closest('[inert]') ||
@@ -1872,6 +1892,7 @@ function ComposerImpl({
           spellCheck={spellcheck}
           value={value}
           onChange={(event) => {
+            if (locked) return;
             const textarea = event.currentTarget;
             setDismissed(false);
             setCaret(textarea.selectionStart ?? textarea.value.length);
@@ -1880,7 +1901,9 @@ function ComposerImpl({
           onKeyDown={handleKeydown}
           onSelect={syncCaret}
           onClick={syncCaret}
-          disabled={locked}
+          disabled={locked && !keepFocusWhileLocked}
+          readOnly={locked && keepFocusWhileLocked}
+          aria-disabled={locked || undefined}
         />
         {mcpPromptHint && (
           <div

@@ -90,6 +90,8 @@ use opencode_tui::runtime::{
 use opencode_tui::tui::completions::{collect_commands, list_workspace_files, MAX_WORKSPACE_FILES};
 use opencode_tui::tui::{redo_last_snapshot, undo_last_snapshot, UndoError};
 use tokio::sync::Mutex;
+
+mod session_control;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -688,6 +690,7 @@ fn session_detail_for(
 
 /// In-process desktop runtime managed as `Arc<AppRuntime>` in Tauri state.
 pub struct AppRuntime {
+    handle: std::sync::Weak<Self>,
     options: DesktopOptions,
     sink: Arc<dyn EventSink>,
     inner: Arc<Mutex<Inner>>,
@@ -765,6 +768,8 @@ fn overview_with_custom_agents(runtime: &Runtime, raw: &toml::Table) -> Settings
     overview.formatter_count = runtime.loaded.config.formatters.len();
     overview.decisions_blocked =
         overview.openai_decisions && !runtime.loaded.config.openai_decisions;
+    overview.session_control_blocked =
+        overview.session_control && !runtime.loaded.config.session_control;
     overview
 }
 
@@ -1554,7 +1559,8 @@ impl AppRuntime {
             .into_iter()
             .collect();
         let workspace_watch_sink = options.workspace_watch_sink.clone();
-        let app = Arc::new(Self {
+        let app = Arc::new_cyclic(|handle| Self {
+            handle: handle.clone(),
             options,
             sink,
             inner: Arc::new(Mutex::new(inner)),
@@ -1899,6 +1905,19 @@ impl AppRuntime {
         overrides: Option<CommandOverridesDto>,
         fast: Option<crate::dto::FastTarget>,
     ) -> Result<SendPromptResult, String> {
+        self.start_guarded_turn(target, prompt, attachments, overrides, fast, None)
+            .await
+    }
+
+    async fn start_guarded_turn(
+        &self,
+        target: Option<Uuid>,
+        prompt: Option<&str>,
+        attachments: Vec<AttachmentInput>,
+        overrides: Option<CommandOverridesDto>,
+        fast: Option<crate::dto::FastTarget>,
+        handoff: Option<&session_control::Permit>,
+    ) -> Result<SendPromptResult, String> {
         if fast.is_some() && (target.is_some() || prompt.is_none() || overrides.is_some()) {
             return Err("Fast mode requires a direct prompt in the displayed chat.".into());
         }
@@ -1988,6 +2007,11 @@ impl AppRuntime {
             // Covers displayed sends, explicit session queue drains, custom
             // commands, attachment-only prompts and shell auto-resume.
             require_primary(existing.as_ref())?;
+            if let Some(permit) = handoff {
+                if !permit.matches(&state, &runtime, existing.as_ref()) {
+                    return Err(session_control::CHANGED.into());
+                }
+            }
             if let Some(choice) = &fast {
                 if !choice.matches_display(&state, &runtime) {
                     return Err("Fast mode is unavailable or the selected chat or model changed. Confirm the current model before sending.".into());
@@ -2109,6 +2133,16 @@ impl AppRuntime {
                 return Err(format!("failed to prepare a turn runtime: {error}"));
             }
         };
+        let mut built = built;
+        if !resume
+            && !plan.command.subtask
+            && plan.mode == AgentMode::Build
+            && built.loaded.config.session_control
+        {
+            built.tools.push(Arc::new(session_control::SessionTool::new(
+                self.handle.clone(),
+            )));
+        }
         let runtime = self.adopt_runtime(built);
         let (turn_runtime, turn_bridge) = runtime;
 
@@ -2139,7 +2173,11 @@ impl AppRuntime {
 
         let (session, session_agent, agent, created_new) = match plan.existing.clone() {
             Some(session) => {
-                let session_agent = persisted_agent(&turn_runtime, &session);
+                // Preserve a reviewed custom agent until revalidation. Normal
+                // selection can clear stale definitions, a handoff cannot.
+                let session_agent = handoff
+                    .map(session_control::Permit::agent)
+                    .unwrap_or_else(|| persisted_agent(&turn_runtime, &session));
                 let agent = agent_override
                     .clone()
                     .unwrap_or_else(|| session_agent.clone());
@@ -2467,6 +2505,16 @@ impl AppRuntime {
                 );
             }
         };
+        if let Some(permit) = handoff {
+            if !permit.matches(&state, &turn_runtime, Some(&session))
+                || !permit.matches_runner(&agent, turn_mode, &runner)
+            {
+                state.sync_running_summary();
+                drop(state);
+                retire_runtime(Some(turn_bridge), Some(turn_runtime)).await;
+                return Err(session_control::CHANGED.into());
+            }
+        }
         if let Some(choice) = &fast {
             if !choice.matches_display(&state, &display_runtime)
                 || choice.agent != agent
@@ -2543,6 +2591,9 @@ impl AppRuntime {
             state.auto_resumed.insert(session.id);
         }
         state.sync_running_summary();
+        if let Some(permit) = handoff {
+            session_control::announce(&turn_runtime, &session, permit.source_id, prompt);
+        }
         let inner = Arc::clone(&self.inner);
         let turn_runner = Arc::clone(&runner);
         let turn_session_id = session.id;
@@ -5227,6 +5278,26 @@ impl AppRuntime {
                     return Ok(false);
                 }
                 table.insert("openai_decisions".to_owned(), toml::Value::Boolean(enabled));
+                Ok(true)
+            },
+        )
+        .await
+    }
+
+    /// A global opt-in only enables requests. Each action still needs consent.
+    pub async fn set_session_control(&self, enabled: bool) -> Result<SettingsOverview, String> {
+        self.mutate_live_config(
+            "Finish running turns before changing chat handoffs.",
+            "chat handoff preference",
+            |runtime, table| {
+                let saved =
+                    table.get("session_control").and_then(toml::Value::as_bool) == Some(true);
+                // If the file changed externally, disabling must still retire
+                // an enabled runtime even when the saved opt-in is already off.
+                if saved == enabled && (enabled || !runtime.loaded.config.session_control) {
+                    return Ok(false);
+                }
+                table.insert("session_control".to_owned(), toml::Value::Boolean(enabled));
                 Ok(true)
             },
         )

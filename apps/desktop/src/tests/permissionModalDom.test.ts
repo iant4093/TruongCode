@@ -223,6 +223,28 @@ describe('PermissionModal — T60 accept all in this chat', () => {
     expect(onDecide).toHaveBeenCalledWith('allow');
   });
 
+  it('requires deliberate approval after showing the complete chat handoff', async () => {
+    const description = 'Send to chat B\nModel B\n\nReview line one\n  and line two';
+    const { onDecide, onAcceptAllInChat } = render({
+      request: { ...REQUEST, action: 'subagent', target: 'session://prompt/other', description },
+      accessMode: 'acceptAll',
+    });
+    expect(document.activeElement).toBe(container.querySelector('[role=alertdialog]'));
+    expect(container.querySelector('#permission-preview')?.textContent).toBe(description);
+    expect(decisionButtons().map((button) => button.dataset.decision)).toEqual(['allow', 'deny']);
+    expect(container.textContent).toContain('Chat handoff');
+    expect(container.querySelector('.permission-foot')?.textContent).not.toContain('allow once');
+    await act(async () => {
+      key('y');
+      key('a');
+      key('C');
+    });
+    expect(onDecide).not.toHaveBeenCalled();
+    expect(onAcceptAllInChat).not.toHaveBeenCalled();
+    await act(async () => decisionButtons()[0].click());
+    expect(onDecide).toHaveBeenCalledExactlyOnceWith('allow');
+  });
+
   it('offers only explicit decisions for tool summaries even with Accept all enabled', async () => {
     const { onDecide, onAcceptAllInChat } = render({
       accessMode: 'acceptAll',

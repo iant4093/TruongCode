@@ -113,6 +113,7 @@ use opencode_tools::grep::GrepTool;
 use opencode_tools::list::ListTool;
 pub mod artifacts;
 pub(crate) mod cd;
+pub use cd::ReviewedDirectory;
 mod child_models;
 mod decisions;
 mod history;
@@ -1085,6 +1086,28 @@ impl Runtime {
     /// so the new tool list is effective on the next turn without a rebuild.
     pub fn live_tools(&self) -> Vec<Arc<dyn Tool>> {
         self.tool_inventory(None)
+    }
+
+    /// Handoff previews and forwarded prompts must be safe to display and
+    /// persist verbatim. Fail closed when either secret store cannot be read.
+    pub fn can_forward_verbatim(&self, text: &str) -> bool {
+        let Some(secrets) = &self.env_secret_provider else {
+            return false;
+        };
+        let Ok(redactor) = secrets.output_redactor(&[]) else {
+            return false;
+        };
+        redactor.redact(text) == text
+            && self
+                .loaded
+                .auth_store()
+                .load()
+                .is_ok_and(|saved| !saved.contains_saved_key(text))
+            && secrets.resolve().is_ok_and(|values| {
+                values
+                    .values()
+                    .all(|value| value.is_empty() || !text.contains(value.as_str()))
+            })
     }
 
     fn tool_inventory(&self, active: Option<&ModelSpec>) -> Vec<Arc<dyn Tool>> {

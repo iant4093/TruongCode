@@ -205,3 +205,41 @@ fn stats_missing_database_stays_missing_and_bad_ranges_fail_cleanly() {
     }
     assert!(!database_path(&lab.paths).exists());
 }
+
+#[test]
+fn stats_copies_never_repeat_original_activity_and_real_new_steps_still_count() {
+    let lab = Lab::new();
+    lab.seed();
+    let db = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let workspace = normalize_path(&lab.paths.workspace_root);
+    let before = lab.json(&["--year", "2000"]);
+    let source = db
+        .list_sessions_for_workspace(&workspace, None)
+        .unwrap()
+        .into_iter()
+        .find(|s| s.parent_id.is_none())
+        .unwrap();
+    let fork = db
+        .fork_session_copy(&source, "private-fork", None, false)
+        .unwrap();
+    assert_eq!(lab.json(&["--year", "2000"]), before);
+    let mut fresh = db
+        .load_messages(fork.session.id)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.role == Role::Assistant && m.created_at == 946_684_800_000)
+        .unwrap();
+    fresh.id = uuid::Uuid::new_v4();
+    db.append_message(&fresh).unwrap();
+    let after = lab.json(&["--year", "2000"]);
+    assert_eq!(after["sessions"], 2);
+    assert_eq!(after["usage"]["steps"], 2);
+    assert_eq!(after["usage"]["cost_usd"], 0.25);
+    assert_eq!(after["tool_calls"], 2);
+    assert_eq!(after["active_days"], 1);
+    let text = lab.run(&["--year", "2000", "--full"]);
+    assert!(text.status.success());
+    let output = String::from_utf8(text.stdout).unwrap();
+    assert!(output.contains("Recorded cost · $0.250000"));
+    assert!(!output.contains("private") && !output.contains(&fork.session.id.to_string()));
+}

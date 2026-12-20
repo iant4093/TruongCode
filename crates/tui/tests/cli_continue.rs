@@ -480,6 +480,7 @@ fn first_session_id(events: &[AgentEvent]) -> Uuid {
 fn event_session_id(event: &AgentEvent) -> Option<Uuid> {
     match event {
         AgentEvent::SessionCreated { session_id, .. }
+        | AgentEvent::SessionHandoff { session_id, .. }
         | AgentEvent::SessionUpdated { session_id, .. }
         | AgentEvent::TextDelta { session_id, .. }
         | AgentEvent::ReasoningDelta { session_id, .. }

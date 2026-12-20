@@ -406,6 +406,12 @@ pub struct SettingsOverview {
     pub openai_decisions: bool,
     #[serde(default)]
     pub decisions_blocked: bool,
+    /// Global permission to request individually reviewed desktop handoffs.
+    #[serde(default)]
+    pub session_control: bool,
+    /// The active workspace has opted out of the global preference.
+    #[serde(default)]
+    pub session_control_blocked: bool,
     #[serde(default)]
     pub formatter_count: usize,
     /// Global subagent (Explore) model setting (T41): the model used by

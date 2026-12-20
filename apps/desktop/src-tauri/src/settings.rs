@@ -1503,6 +1503,8 @@ pub fn build_settings_overview(config_path: &Path, table: &toml::Table) -> Setti
         openai_decisions: table.get("openai_decisions").and_then(toml::Value::as_bool)
             == Some(true),
         decisions_blocked: false,
+        session_control: table.get("session_control").and_then(toml::Value::as_bool) == Some(true),
+        session_control_blocked: false,
         formatter_count: 0,
         subagent_model: subagent_model_setting(table),
         general_model: general_model_setting(table),

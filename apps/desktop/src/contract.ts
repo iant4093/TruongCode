@@ -961,6 +961,19 @@ export type AgentEvent =
       created_at: number;
     }
   | {
+      /** A reviewed action in another primary chat. Never adopts a local draft. */
+      type: 'session_handoff';
+      session_id: string;
+      source_session_id: string;
+      title: string;
+      workspace_path: string;
+      mode: AgentMode;
+      model_id: string;
+      created_at: number;
+      /** Null for a newly created chat. A string is an admitted user prompt. */
+      prompt: string | null;
+    }
+  | {
       type: 'session_updated';
       session_id: string;
       title?: string;
@@ -1631,6 +1644,9 @@ export interface SettingsOverview {
   /** User opt-in and project veto, respectively. Absent on older hosts. */
   openai_decisions?: boolean;
   decisions_blocked?: boolean;
+  /** Global handoff opt-in and project veto. Both are absent on older hosts. */
+  session_control?: boolean;
+  session_control_blocked?: boolean;
   formatter_count?: number;
   /**
    * Subagent (Explore) model id (T41), read from the global
@@ -2159,6 +2175,10 @@ export function setCloseToTray(enabled: boolean): Promise<void> {
 
 export function setOpenaiDecisions(enabled: boolean): Promise<SettingsOverview> {
   return invoke<SettingsOverview>('set_openai_decisions', { enabled });
+}
+
+export function setSessionControl(enabled: boolean): Promise<SettingsOverview> {
+  return invoke<SettingsOverview>('set_session_control', { enabled });
 }
 
 export function setLocalArtifacts(enabled: boolean): Promise<SettingsOverview> {

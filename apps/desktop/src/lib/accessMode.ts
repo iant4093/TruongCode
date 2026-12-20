@@ -263,9 +263,14 @@ export function permissionRootFor(
 
 type PermissionTarget = Pick<PermissionRequest, 'action' | 'target'>;
 
+export function isChatHandoff({ action, target }: PermissionTarget): boolean {
+  return action === 'subagent' && target.replaceAll('\\', '/').startsWith('session://');
+}
+
 /** Keep in sync with requires_one_time_consent in the permission engine. */
 export function requiresOneTimeConsent({ action, target }: PermissionTarget): boolean {
-  return action === 'read' && target.replaceAll('\\', '/').startsWith('history://calls/');
+  return isChatHandoff({ action, target }) ||
+    (action === 'read' && target.replaceAll('\\', '/').startsWith('history://calls/'));
 }
 
 /**

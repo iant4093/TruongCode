@@ -1,0 +1,416 @@
+//! Exercise the real Chat decoder and dispatch loop without sending requests.
+use super::*;
+use opencode_core::agent::{
+    AgentError, AgentRunner, AgentRunnerConfig, InMemoryMessageStore, MessageStore,
+};
+use opencode_core::{
+    ModelSpec, PermissionAction, Tool, ToolContext, ToolDefinition, ToolError, ToolOutput,
+};
+use serde_json::json;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use uuid::Uuid;
+
+const ROUTER: &str = "https://openrouter.ai/api/v1";
+
+fn stream(id: &str, base: &str, sse: &str) -> ResponseState {
+    let provider = OpenAiCompatProvider::new(OpenAiCompatConfig {
+        base_url: base.into(),
+        api_key: "fixture-key".into(),
+    })
+    .with_provider_id(id);
+    let protocol = provider.protocol(&provider.endpoint(), "test/model");
+    let mut state = ResponseState::new(
+        Box::pin(futures::stream::iter([Ok(sse.as_bytes().to_vec())])),
+        "fixture-key".into(),
+    );
+    state.configure(&provider, protocol);
+    state
+}
+
+enum ToolStream {
+    Confirmed,
+    MissingFinish,
+    MalformedContinuation,
+}
+
+#[async_trait]
+impl Provider for ToolStream {
+    fn name(&self) -> &str {
+        "openrouter"
+    }
+
+    async fn stream(&self, request: CompletionRequest) -> Result<ProviderStream, ProviderError> {
+        if request
+            .messages
+            .iter()
+            .any(|message| message.role == Role::Tool)
+        {
+            return Ok(Box::pin(futures::stream::iter([
+                Ok(StreamChunk::TextDelta("done".into())),
+                Ok(StreamChunk::Done {
+                    stop_reason: "stop".into(),
+                }),
+            ])));
+        }
+        let start = json!({"choices":[{"delta":{"tool_calls":[{
+            "index":0,"id":"call_1","function":{"name":"record","arguments":"{\"n\":"}
+        }]}}]});
+        let mut calls = vec![json!({"index":0,"function":{"arguments":"1}"}})];
+        if matches!(self, Self::MalformedContinuation) {
+            // If ignored, the previous fragments already form valid JSON.
+            calls.push(json!({"index":0,"function":{"arguments":{"n":2}}}));
+        }
+        let reason = (!matches!(self, Self::MissingFinish)).then_some("tool_calls");
+        let end = json!({"choices":[{"delta":{"tool_calls":calls},"finish_reason":reason}]});
+        let usage =
+            json!({"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":7,"cost":0.125}});
+        let sse = format!("data: {start}\n\ndata: {end}\n\ndata: {usage}\n\ndata: [DONE]\n\n");
+        let state = stream(self.name(), ROUTER, &sse);
+        Ok(Box::pin(futures::stream::unfold(
+            state,
+            |mut state| async move {
+                let item = state.next_item().await?;
+                Some((item, state))
+            },
+        )))
+    }
+}
+
+#[derive(Default)]
+struct Recorder(AtomicUsize);
+
+#[async_trait]
+impl Tool for Recorder {
+    fn name(&self) -> &str {
+        "record"
+    }
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition::new(
+            "record",
+            "Test counter",
+            json!({"type":"object","properties":{"n":{"type":"integer"}}}),
+        )
+    }
+    fn permission_action(&self) -> Option<PermissionAction> {
+        None
+    }
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        ctx.ensure_writable()?;
+        assert_eq!(args, json!({"n":1}));
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(ToolOutput::text("recorded"))
+    }
+}
+
+#[tokio::test]
+async fn chat_done_sentinel_cannot_authorize_a_fragmented_tool_without_finish_reason() {
+    for stream in [
+        ToolStream::Confirmed,
+        ToolStream::MissingFinish,
+        ToolStream::MalformedContinuation,
+    ] {
+        let confirmed = matches!(stream, ToolStream::Confirmed);
+        let recorder = Arc::new(Recorder::default());
+        let session_id = Uuid::new_v4();
+        let store = Arc::new(InMemoryMessageStore::new());
+        let model = ModelSpec {
+            id: "test/model".into(),
+            provider: "openrouter".into(),
+            context_window: 200_000,
+            max_output: 4096,
+            supports_thinking: false,
+            reasoning_efforts: None,
+            retired_replacement: None,
+            input_media: None,
+            edit_tools: None,
+            supports_caching: false,
+            input_cost_per_mtok: 1.0,
+            output_cost_per_mtok: 1.0,
+        };
+        let runner = AgentRunner::new(
+            AgentRunnerConfig::new(session_id, Arc::new(stream), model, "test", store.clone())
+                .with_tools(vec![recorder.clone()])
+                .with_max_steps_per_turn(2),
+        );
+        let outcome = runner.run_turn("record").await;
+        assert_eq!(recorder.0.load(Ordering::SeqCst), usize::from(confirmed));
+        if confirmed {
+            assert!(outcome.is_ok());
+        } else {
+            assert!(matches!(
+                outcome,
+                Err(AgentError::Provider(ProviderError::Stream { .. }))
+            ));
+        }
+        let messages = store.load_messages(session_id).unwrap();
+        assert!(messages.iter().flat_map(|m| &m.parts).any(|part| matches!(
+            part,
+            MessagePart::StepMeta {
+                input_tokens: 9,
+                output_tokens: 7,
+                cost_usd: 0.125,
+                ..
+            }
+        )));
+        assert!(messages.iter().flat_map(|m|&m.parts).any(|part| matches!(
+            part, MessagePart::ToolResult {call_id,is_error,..} if call_id=="call_1" && *is_error!=confirmed
+        )));
+    }
+}
+
+#[tokio::test]
+async fn direct_chat_preserves_usage_and_rejects_missing_blank_or_untrusted_finishes() {
+    for (id, base) in [
+        ("openai", "https://api.openai.com/v1"),
+        ("opencode", "https://opencode.ai/inference/openai/v1"),
+        (
+            "google",
+            "https://generativelanguage.googleapis.com/v1beta/openai/",
+        ),
+        ("openrouter", ROUTER),
+        ("meta", "https://api.meta.ai/v1"),
+        ("deepseek", "https://api.deepseek.com/v1/chat/completions"),
+        ("deepseek", "https://api.deepseek.com"),
+        ("xai", "https://api.x.ai/v1/"),
+        ("xai", "https://api.grok.com/v1/chat/completions/"),
+        ("groq", "https://api.groq.com/openai/v1"),
+        ("mistral", "https://api.mistral.ai/v1"),
+        ("togetherai", "https://api.together.ai/v1"),
+        ("fireworks", "https://api.fireworks.ai/inference/v1"),
+        ("cerebras", "https://api.cerebras.ai/v1"),
+        ("vercel", "https://ai-gateway.vercel.sh/v1"),
+    ] {
+        for choice in [
+            json!({"delta":{"content":"answer"}}),
+            json!({"delta":{"content":"answer"},"finish_reason":"  "}),
+            json!({"delta":{"content":"answer"},"finish_reason":null,"native_finish_reason":"tool_calls"}),
+        ] {
+            let data = json!({"choices":[choice]});
+            let usage = json!({"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":3}});
+            let mut state = stream(
+                id,
+                base,
+                &format!("data: {data}\n\ndata: {usage}\n\ndata: [DONE]\n\n"),
+            );
+            assert_eq!(
+                state.next_item().await,
+                Some(Ok(StreamChunk::TextDelta("answer".into())))
+            );
+            assert!(
+                matches!(state.next_item().await,Some(Ok(StreamChunk::Usage(u))) if u.input_tokens==12 && u.output_tokens==3)
+            );
+            assert!(
+                matches!(state.next_item().await,Some(Err(ProviderError::Stream{message})) if message.contains("without a finish reason")),
+                "{id}"
+            );
+            assert!(state.next_item().await.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn chat_explicit_finishes_work_at_eof_and_custom_sentinel_behavior_is_unchanged() {
+    for reason in ["stop", "end", "length", "content_filter"] {
+        for tail in ["", "data: [DONE]\n\n"] {
+            let data = json!({"choices":[{"delta":{"content":"answer"},"finish_reason":reason}]});
+            let mut direct = stream("openrouter", ROUTER, &format!("data: {data}\n\n{tail}"));
+            assert_eq!(
+                direct.next_item().await,
+                Some(Ok(StreamChunk::TextDelta("answer".into())))
+            );
+            assert_eq!(
+                direct.next_item().await,
+                Some(Ok(StreamChunk::Done {
+                    stop_reason: reason.into()
+                }))
+            );
+            assert!(direct.next_item().await.is_none());
+        }
+    }
+    for (id, base) in [
+        ("alias", ROUTER),
+        ("openrouter", "https://openrouter.ai.invalid/api/v1"),
+        ("openrouter", "https://openrouter.ai/api/v1//"),
+        ("opencode", "http://127.0.0.1:8080/v1"),
+        ("xai", "https://api.x.ai/v1/extra"),
+        (
+            "google",
+            "https://generativelanguage.googleapis.com/v1beta/openai?key=fake",
+        ),
+    ] {
+        let data = json!({"choices":[{"delta":{"content":"answer"}}]});
+        let mut custom = stream(id, base, &format!("data: {data}\n\ndata: [DONE]\n\n"));
+        assert_eq!(
+            custom.next_item().await,
+            Some(Ok(StreamChunk::TextDelta("answer".into())))
+        );
+        assert_eq!(
+            custom.next_item().await,
+            Some(Ok(StreamChunk::Done {
+                stop_reason: "stop".into()
+            }))
+        );
+        assert!(custom.next_item().await.is_none());
+    }
+}
+
+#[tokio::test]
+async fn malformed_direct_chat_tool_fields_invalidate_the_whole_batch_and_keep_accounting() {
+    for calls in [
+        json!({"id":"private"}),
+        json!([null]),
+        json!([{"index":-1}]),
+        json!([{"index":"private"}]),
+        json!([{"id":{"raw":"private"}}]),
+        json!([{"id":"   "}]),
+        json!([{"function":"private"}]),
+        json!([{"function":{"name":["private"]}}]),
+        json!([{"function":{"name":"   "}}]),
+        json!([{"function":{"arguments":{"raw":"private"}}}]),
+        json!([{"function":{"arguments":[]}}]),
+        json!([
+            {"index":0,"id":"valid","function":{"name":"read","arguments":"{}"}},
+            {"index":1,"id":"bad","function":{"name":"read","arguments":false}},
+        ]),
+    ] {
+        let data = json!({"choices":[{"delta":{"tool_calls":calls},"finish_reason":"tool_calls"}]});
+        let late = json!({"choices":[{"delta":{"content":"private"}}]});
+        let usage =
+            json!({"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":7,"cost":0.125}});
+        for tail in ["", "data: [DONE]\n\n"] {
+            let mut direct = stream(
+                "openrouter",
+                ROUTER,
+                &format!("data: {data}\n\ndata: {late}\n\ndata: {usage}\n\n{tail}"),
+            );
+            assert_eq!(
+                direct.next_item().await,
+                Some(Ok(StreamChunk::ProviderCharge { usd: 0.125 }))
+            );
+            assert!(matches!(
+                direct.next_item().await,
+                Some(Ok(StreamChunk::Usage(usage))) if usage.input_tokens == 9 && usage.output_tokens == 7
+            ));
+            assert!(matches!(
+                direct.next_item().await,
+                Some(Err(ProviderError::Stream{message})) if message == "Chat provider sent a malformed tool call delta."
+            ));
+            assert!(direct.next_item().await.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn sparse_nullable_parallel_chat_deltas_remain_compatible() {
+    let mut sse = String::new();
+    for calls in [
+        Value::Null,
+        json!([{"future_extension":{"raw":1}}]),
+        json!([
+            {"id":"a","function":{"name":"read","arguments":"{\"n\":"}},
+            {"index":null,"id":"b","function":{"name":"read","arguments":"{\"m\":"}},
+        ]),
+        json!([{"id":null,"function":null}]),
+        json!([{"id":"","function":{"name":"","arguments":null}}]),
+        json!([{"function":{"name":null,"arguments":"2}"}}]),
+        json!([{"id":"a","function":{"arguments":"1}"}}]),
+    ] {
+        let data = json!({"choices":[{"delta":{"tool_calls":calls}}]});
+        sse.push_str(&format!("data: {data}\n\n"));
+    }
+    sse.push_str("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n");
+    let mut direct = stream("groq", "https://api.groq.com/openai/v1", &sse);
+    let start = |id: &str| StreamChunk::ToolCallStart {
+        call_id: id.into(),
+        name: "read".into(),
+    };
+    let part = |id: &str, text: &str| StreamChunk::ToolCallArgsDelta {
+        call_id: id.into(),
+        delta: text.into(),
+    };
+    for chunk in [
+        start("a"),
+        part("a", "{\"n\":"),
+        start("b"),
+        part("b", "{\"m\":"),
+        part("b", "2}"),
+        part("a", "1}"),
+        StreamChunk::Done {
+            stop_reason: "tool_calls".into(),
+        },
+    ] {
+        assert_eq!(direct.next_item().await, Some(Ok(chunk)));
+    }
+    assert!(direct.next_item().await.is_none());
+}
+
+#[tokio::test]
+async fn custom_chat_gateways_keep_their_tool_delta_extensions() {
+    let data = json!({"choices":[{
+        "delta":{"content":"answer","tool_calls":{"extension":true}},
+        "finish_reason":"stop"
+    }]});
+    for (id, endpoint) in [
+        ("alias", ROUTER),
+        ("openrouter", "https://gateway.invalid/v1"),
+        ("openrouter", "https://openrouter.ai/api/v1//"),
+    ] {
+        let mut custom = stream(id, endpoint, &format!("data: {data}\n\n"));
+        assert_eq!(
+            custom.next_item().await,
+            Some(Ok(StreamChunk::TextDelta("answer".into())))
+        );
+        assert_eq!(
+            custom.next_item().await,
+            Some(Ok(StreamChunk::Done {
+                stop_reason: "stop".into()
+            }))
+        );
+        assert!(custom.next_item().await.is_none());
+    }
+}
+
+#[tokio::test]
+async fn direct_mistral_delivers_native_object_arguments_verbatim_as_json() {
+    let arguments = json!({"city":"Paris","nested":[1,true,{"key":"value"}]});
+    let event = json!({"choices":[{
+        "delta":{"tool_calls":[{
+            "index":0,"id":"Ab12Cd34E","function":{"name":"lookup","arguments":arguments}
+        }]},
+        "finish_reason":"tool_calls"
+    }]});
+    let sse = format!("data: {event}\n\n");
+    let mut direct = stream("mistral", "https://api.mistral.ai/v1", &sse);
+    assert_eq!(
+        direct.next_item().await,
+        Some(Ok(StreamChunk::ToolCallStart {
+            call_id: "Ab12Cd34E".into(),
+            name: "lookup".into()
+        }))
+    );
+    let Some(Ok(StreamChunk::ToolCallArgsDelta { call_id, delta })) = direct.next_item().await
+    else {
+        panic!("expected a JSON fragment for native Mistral arguments");
+    };
+    assert_eq!(call_id, "Ab12Cd34E");
+    assert_eq!(serde_json::from_str::<Value>(&delta).unwrap(), arguments);
+    assert_eq!(
+        direct.next_item().await,
+        Some(Ok(StreamChunk::Done {
+            stop_reason: "tool_calls".into()
+        }))
+    );
+    assert!(direct.next_item().await.is_none());
+
+    let mut alias = stream("alias", "https://api.mistral.ai/v1", &sse);
+    assert!(matches!(
+        alias.next_item().await,
+        Some(Ok(StreamChunk::ToolCallStart { .. }))
+    ));
+    assert!(matches!(
+        alias.next_item().await,
+        Some(Ok(StreamChunk::Done { .. }))
+    ));
+    assert!(alias.next_item().await.is_none());
+}

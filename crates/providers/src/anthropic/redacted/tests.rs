@@ -81,9 +81,16 @@ async fn decode(
         .as_ref()
         .and_then(|scope| Capture::new(scope, request.messages.last()?));
     let events = futures::stream::iter(frames.into_iter().map(Ok));
-    scoped_stream(Box::pin(events), KEY, report, capture, prepared.private)
-        .collect()
-        .await
+    scoped_stream(
+        Box::pin(events),
+        KEY,
+        report,
+        capture,
+        prepared.private,
+        provider.is_direct(),
+    )
+    .collect()
+    .await
 }
 
 async fn history(model: &str) -> CompletionRequest {
@@ -428,5 +435,165 @@ async fn private_wire_errors_retain_only_safe_recovery_signals() {
             matches!(error, ProviderError::Http {status:400,ref message,..} if message==expected)
         );
         assert!(!format!("{error:?}").contains(SECRET));
+    }
+}
+
+fn tool(index: usize, id: &str) -> Event {
+    start(
+        index,
+        json!({"type":"tool_use","id":id,"name":"read","input":{}}),
+    )
+}
+
+#[tokio::test]
+async fn direct_tool_batch_with_a_malformed_second_identity_preserves_usage_but_never_commits() {
+    let req = request(MODEL);
+    let provider = client("anthropic", BASE, KEY);
+    for second in [
+        start(
+            2,
+            json!({"type":"tool_use","name":"read","input":{"path":"PRIVATE-ARG"}}),
+        ),
+        event(
+            "content_block_start",
+            json!({"content_block":{"type":"tool_use","id":"PRIVATE-ID","name":"read"}}),
+        ),
+        tool(2, ""),
+        tool(2, "   "),
+        start(2, json!({"type":"tool_use","id":"PRIVATE-ID","name":" "})),
+        start(2, json!({"type":"tool_use","id":"PRIVATE-ID"})),
+        tool(2, "call-1"),
+        tool(1, "PRIVATE-ID"),
+        tool(0, "PRIVATE-ID"),
+    ] {
+        let mut frames = Vec::from(hidden(0, SECRET));
+        frames.extend([tool(1, "call-1"), end(1), second, end(2)]);
+        frames.extend(stop("tool_use"));
+        let chunks = decode(&provider, &req, frames).await;
+        assert_rejected_batch(&chunks);
+        let detail = format!("{chunks:?}");
+        for secret in ["PRIVATE-ID", "PRIVATE-ARG", SECRET] {
+            assert!(!detail.contains(secret));
+        }
+    }
+}
+
+fn assert_rejected_batch(chunks: &[Result<StreamChunk, ProviderError>]) {
+    let [Ok(StreamChunk::ToolCallStart { call_id, .. }), Ok(StreamChunk::Usage(usage)), Err(ProviderError::Stream { .. })] =
+        chunks
+    else {
+        panic!("malformed batch must yield usage and an error, without replay or Done");
+    };
+    assert_eq!(call_id, "call-1");
+    assert_eq!(usage.output_tokens, 12);
+}
+
+fn args(index: usize, delta: &str) -> Event {
+    event(
+        "content_block_delta",
+        json!({"index":index,"delta":{"type":"input_json_delta","partial_json":delta}}),
+    )
+}
+
+#[tokio::test]
+async fn direct_tool_conflicts_and_late_fragments_never_authorize_preceding_calls() {
+    let req = request(MODEL);
+    let provider = client("anthropic", "https://api.anthropic.com/", KEY);
+    for tail in [
+        vec![tool(1, "call-2"), end(1)],
+        vec![
+            start(1, json!({"type":"text","text":"PRIVATE-ARG"})),
+            end(1),
+        ],
+        vec![end(1), args(1, "PRIVATE-ARG")],
+        vec![
+            end(1),
+            stop("tool_use")[0].clone(),
+            tool(2, "call-2"),
+            end(2),
+        ],
+        vec![stop("tool_use")[0].clone(), args(1, "PRIVATE-ARG"), end(1)],
+    ] {
+        let mut frames = vec![tool(1, "call-1")];
+        frames.extend(tail);
+        frames.extend(stop("tool_use"));
+        let chunks = decode(&provider, &req, frames).await;
+        assert_rejected_batch(&chunks);
+        assert!(!format!("{chunks:?}").contains("PRIVATE-ARG"));
+    }
+
+    let bad_index = event(
+        "content_block_start",
+        json!({
+            "index":"PRIVATE-ID", "content_block":{"type":"tool_use","name":"read","id":"call-2"}
+        }),
+    );
+    let chunks = decode(&provider, &req, vec![bad_index]).await;
+    assert!(
+        matches!(&chunks[..],[Err(ProviderError::Decode{message})] if !message.contains("PRIVATE-ID"))
+    );
+}
+
+#[tokio::test]
+async fn direct_tool_fragments_stay_distinct_and_compatible_routes_keep_their_behavior() {
+    let req = request(MODEL);
+    let provider = client("anthropic", BASE, KEY);
+    let mut frames = vec![
+        args(8, "ignored orphan"),
+        start(2, json!({"type":"future_thinking","data":{}})),
+        tool(2, "a"),
+        args(2, r#"{"a":"#),
+        tool(900_000_000, "b"),
+        args(900_000_000, r#"{"b":2}"#),
+        end(900_000_000),
+        args(2, "1}"),
+        end(2),
+    ];
+    frames.extend(stop("tool_use"));
+    let chunks = decode(&provider, &req, frames)
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let call = |id: &str| StreamChunk::ToolCallStart {
+        call_id: id.to_owned(),
+        name: "read".into(),
+    };
+    let fragment = |id: &str, data: &str| StreamChunk::ToolCallArgsDelta {
+        call_id: id.to_owned(),
+        delta: data.to_owned(),
+    };
+    assert_eq!(
+        &chunks[..5],
+        [
+            call("a"),
+            fragment("a", r#"{"a":"#),
+            call("b"),
+            fragment("b", r#"{"b":2}"#),
+            fragment("a", "1}"),
+        ]
+    );
+    assert!(matches!(
+        &chunks[5..],
+        [StreamChunk::Usage(_), StreamChunk::Done { stop_reason }] if stop_reason == "tool_use"
+    ));
+
+    for endpoint in [
+        client("alias", BASE, KEY),
+        client("anthropic", "https://example.invalid", KEY),
+        client("anthropic", "https://api.anthropic.com/proxy", KEY),
+        AnthropicProvider::new(AnthropicConfig::new(BASE, KEY)),
+    ] {
+        let mut frames = vec![tool(1, "a"), end(1), tool(2, ""), end(2)];
+        frames.extend(stop("tool_use"));
+        let chunks = decode(&endpoint, &req, frames).await;
+        assert!(matches!(
+            &chunks[..],
+            [
+                Ok(StreamChunk::ToolCallStart { call_id, .. }),
+                Ok(StreamChunk::Usage(_)),
+                Ok(StreamChunk::Done { stop_reason }),
+            ] if call_id == "a" && stop_reason == "tool_use"
+        ));
     }
 }

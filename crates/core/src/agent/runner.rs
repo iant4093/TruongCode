@@ -358,7 +358,7 @@ pub struct AgentRunnerConfig {
     /// built-in `subagent` tool is registered when either wiring is present),
     /// the tool's `agent: "general"` option runs a real child
     /// [`AgentRunner`] in [`AgentMode::Build`] with every registered parent
-    /// tool except `subagent` and `classify` (subject to its own model editing
+    /// tool except `subagent`, `classify` and `session_control` (subject to its own model editing
     /// policy, including read/write/edit/apply_patch/glob/grep/
     /// list/bash/webfetch/todowrite, skills and MCP tools) and returns only the
     /// child's final summary. A project `[agents.general] model` becomes this
@@ -896,7 +896,12 @@ impl AgentRunner {
                 let general_tools: Vec<Arc<dyn Tool>> = config
                     .tools
                     .iter()
-                    .filter(|tool| !matches!(tool.name(), SUBAGENT_TOOL_NAME | "classify"))
+                    .filter(|tool| {
+                        !matches!(
+                            tool.name(),
+                            SUBAGENT_TOOL_NAME | "classify" | "session_control"
+                        )
+                    })
                     .cloned()
                     .collect();
                 let read_only_tools: Vec<Arc<dyn Tool>> = general_tools
@@ -1694,24 +1699,27 @@ impl AgentRunner {
                 });
             }
             let usage = accumulator.usage;
-            let cost_usd =
-                if supports_fast || config.provider.uses_direct_pricing(&config.model.provider) {
-                    // Only an eligible route can report a paid speed tier. Fall
-                    // back to the requested tier when the server omits it.
-                    let tier = if supports_fast {
-                        accumulator.service_tier.unwrap_or(if fast {
-                            crate::ServiceTier::Fast
-                        } else {
-                            crate::ServiceTier::Standard
-                        })
+            let cost_usd = if let Some(charge) = accumulator.provider_charge {
+                charge
+            } else if supports_fast || config.provider.uses_direct_pricing(&config.model.provider) {
+                // Only an eligible route can report a paid speed tier. Fall
+                // back to the requested tier when the server omits it.
+                let tier = if supports_fast {
+                    accumulator.service_tier.unwrap_or(if fast {
+                        crate::ServiceTier::Fast
                     } else {
                         crate::ServiceTier::Standard
-                    };
-                    super::pricing::tier_cost_usd(&config.model, &usage, tier)
+                    })
                 } else {
-                    compute_cost_usd(&config.model, &usage)
+                    crate::ServiceTier::Standard
                 };
+                super::pricing::tier_cost_usd(&config.model, &usage, tier)
+            } else {
+                compute_cost_usd(&config.model, &usage)
+            };
 
+            let billed = (accumulator.saw_usage || accumulator.provider_charge.is_some())
+                .then_some((usage, cost_usd));
             match stop {
                 StreamStop::Cancelled => {
                     let calls = accumulator.finish_pending();
@@ -1720,7 +1728,7 @@ impl AgentRunner {
                         accumulator.parts,
                         &calls,
                         CANCELLED_BY_USER_OUTPUT,
-                        accumulator.saw_usage.then_some((usage, cost_usd)),
+                        billed,
                     );
                     match saved {
                         Ok(message) => {
@@ -1750,7 +1758,7 @@ impl AgentRunner {
                         accumulator.parts,
                         &calls,
                         &synthetic,
-                        accumulator.saw_usage.then_some((usage, cost_usd)),
+                        billed,
                     );
                     self.emit(AgentEvent::TurnFinished {
                         session_id,
@@ -2302,9 +2310,9 @@ impl AgentRunner {
     /// Persist the partial assistant message of a cancelled/failed step and
     /// synthetic tool results for every tool call it contains.
     ///
-    /// Returns `Ok(None)` when the step produced no content at all (nothing is
-    /// persisted). `StepMeta` is appended only when at least one usage chunk
-    /// was seen. All tool results are synthetic with `is_error: true`,
+    /// Returns `Ok(None)` when neither content nor billing was observed.
+    /// Even a failure before the first text delta can incur a charge.
+    /// All tool results are synthetic with `is_error: true`,
     /// `truncated: false` and `synthetic_output` as content.
     fn persist_interrupted_message(
         &self,
@@ -2314,7 +2322,7 @@ impl AgentRunner {
         synthetic_output: &str,
         billed: Option<(TokenUsage, f64)>,
     ) -> Result<Option<Message>, AgentError> {
-        if parts.is_empty() {
+        if parts.is_empty() && billed.is_none() {
             return Ok(None);
         }
         if let Some((usage, cost_usd)) = billed {

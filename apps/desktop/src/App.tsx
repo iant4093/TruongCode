@@ -114,6 +114,7 @@ import {
   setFormatOnEdit,
   setLocalArtifacts,
   setOpenaiDecisions,
+  setSessionControl,
   setCloseToTray,
   signOutMcp,
   setGeneralModel,
@@ -647,6 +648,7 @@ import {
   dismissPermission,
   initialState,
   markSessionRunning,
+  hiddenHandoffBoard,
   markHiddenAutoResumeRunning,
   nextReasoningVariant,
   pushAlert,
@@ -661,6 +663,7 @@ import {
   streamingLabel,
   type WorkbenchState,
 } from './lib/workbench';
+import { mergeHandoffTurns } from './lib/sessionControl';
 import {
   backgroundTurnNotice,
   isTransientSwitchError,
@@ -707,10 +710,11 @@ interface Toast {
 interface FirstSend {
   workspace: string;
   known: ReadonlySet<string>;
+  handoffs?: Set<string>;
   mode?: AccessMode;
   replaced: boolean;
   early: AgentEvent[];
-  overflow: boolean;
+  needsSync: boolean;
 }
 
 interface AppState {
@@ -797,8 +801,9 @@ interface AppState {
   autoResumePending: boolean;
   formatPending: boolean;
   artifactsPending: boolean;
-  decisionsPending: boolean;
+  toolOptInPending: boolean;
   decisionsError: string | null;
+  sessionControlError: string | null;
   artifactsError: string | null;
   autoResumeError: string | null;
   /** T116: default web-search provider change in flight + inline error. */
@@ -923,6 +928,7 @@ interface AppState {
   /** T58: import picker / host import in flight. */
   importing: boolean;
   resyncing: boolean;
+  keepPromptFocus?: boolean;
   /** T36: message fork in flight (the selected message id), null when idle. */
   forkingMessageId: string | null;
   /** T78: sessions with a targeted background Stop in flight ("Stopping…"). */
@@ -1262,8 +1268,9 @@ function initialAppState(): AppState {
     autoResumePending: false,
     formatPending: false,
     artifactsPending: false,
-    decisionsPending: false,
+    toolOptInPending: false,
     decisionsError: null,
+    sessionControlError: null,
     artifactsError: null,
     autoResumeError: null,
     websearchProviderPending: false,
@@ -1690,14 +1697,14 @@ export function App() {
     const first: FirstSend = {
       workspace: board.workspacePath, mode: ref.current.accessModes[NEW_CHAT_ACCESS_KEY],
       known: new Set([...board.sessions.map((session) => session.id), ...runningSessionIdsOf(board)]),
-      replaced: false, early: [], overflow: false,
+      replaced: false, early: [], needsSync: false,
     };
     firstSendRef.current = first;
     try {
       const result = await sendPrompt(...args);
       const id = result.session_id;
       const confirmed = first.workspace && result.created_workspace === first.workspace &&
-        id && id !== NEW_CHAT_ACCESS_KEY && !first.known.has(id) &&
+        id && id !== NEW_CHAT_ACCESS_KEY && !first.known.has(id) && !first.handoffs?.has(id) &&
         !ref.current.board.sessions.some((session) => session.id === id && session.parent_id !== null);
       firstSendRef.current = null;
       if (!confirmed) {
@@ -1721,7 +1728,7 @@ export function App() {
       for (const event of first.early) {
         if ('session_id' in event && event.session_id === id) handleAgentEvent(event);
       }
-      if (first.overflow) void resync();
+      if (first.needsSync) void resync();
       return { ...result, migrated };
     } finally {
       if (firstSendRef.current === first) firstSendRef.current = null;
@@ -1809,6 +1816,7 @@ export function App() {
     return s.preferences.scrollToBottomOnSubmit ? { followLatest: true, showJump: false } : {};
   }
   const lastResyncAtRef = useRef(0);
+  const handoffRevision = useRef(0);
   const resyncInFlightRef = useRef(false);
   const resyncQueuedRef = useRef(false);
   /** T63: synchronous guard so a double-click/double-Enter cannot start two sends. */
@@ -1841,7 +1849,7 @@ export function App() {
    * Multiple concurrent sessions can each keep a cache at once.
    */
   const hiddenRunningRef = useRef<
-    Map<string, { sessionId: string; workspacePath: string; board: WorkbenchState }>
+    Map<string, { sessionId: string; workspacePath: string; board: WorkbenchState; handoffOnly?: boolean }>
   >(new Map());
   /** T56: bounded retry when a background-finish resync races the turn task. */
   const backgroundResyncTimerRef = useRef<number | null>(null);
@@ -1988,7 +1996,7 @@ export function App() {
   }
 
   // --- Resync (bootstrap is the source of truth after a turn / reconnect) --
-  async function resync(): Promise<void> {
+  async function resync(preserveDisplay = false): Promise<void> {
     if (ref.current.phase !== 'ready') return;
     // Apply any buffered streaming deltas before bootstrap replaces the board.
     flushPendingDeltas();
@@ -1997,12 +2005,24 @@ export function App() {
       return;
     }
     resyncInFlightRef.current = true;
+    const beforeHandoff = handoffRevision.current;
+    const origin = ref.current.board;
+    const keepPromptFocus = document.activeElement?.matches('textarea.composer-input') === true;
     let resyncOk = true;
-    update((s) => ({ ...s, resyncing: true }));
+    update((s) => ({ ...s, resyncing: true, keepPromptFocus }));
     try {
       const snapshot = await bootstrap();
       const nextSessionId = snapshot.session?.id ?? null;
       update((s) => {
+        if (handoffRevision.current !== beforeHandoff) {
+          // A snapshot requested before admission cannot retire the new stream.
+          resyncQueuedRef.current = true;
+          return { ...s, resyncing: false };
+        }
+        if (preserveDisplay && (!sameComposerOrigin(origin, s.board) ||
+            origin.workspacePath !== snapshot.workspace_path || origin.activeSessionId !== nextSessionId)) {
+          return { ...s, resyncing: false };
+        }
         const switched = s.board.activeSessionId !== nextSessionId;
         const nextBoard = stateFromSnapshot(snapshot, s.board);
         return {
@@ -2038,7 +2058,7 @@ export function App() {
     }
     if (resyncQueuedRef.current) {
       resyncQueuedRef.current = false;
-      await resync();
+      await resync(preserveDisplay || handoffRevision.current !== beforeHandoff);
       return;
     }
     // T23: auto-drain only after bootstrap has settled the workspace, never
@@ -2059,7 +2079,14 @@ export function App() {
    * shortly after so the running indicator and the notice clear promptly.
    */
   async function resyncAfterBackgroundFinish(sessionId: string) {
-    await resync();
+    const first = firstSendRef.current;
+    if (first && ref.current.board.activeSessionId === null) {
+      // The host may already have created our root. Only the pending send's
+      // reply can adopt it and transfer the draft, so defer this refresh.
+      first.needsSync = true;
+      return;
+    }
+    await resync(true);
     const cur = ref.current;
     if (cur.phase !== 'ready' || !runningSessionIdsOf(cur.board).includes(sessionId)) return;
     if (backgroundResyncTimerRef.current !== null) {
@@ -2069,7 +2096,7 @@ export function App() {
       backgroundResyncTimerRef.current = null;
       const now = ref.current;
       if (now.phase === 'ready' && runningSessionIdsOf(now.board).includes(sessionId)) {
-        void resync();
+        void resync(true);
       }
     }, 160);
   }
@@ -3411,19 +3438,25 @@ export function App() {
     );
   }
 
-  async function handleSetOpenaiDecisions(enabled: boolean) {
+  // Both opt-ins rebuild the idle host and have project-specific vetoes. Only
+  // one may be saving, and neither switch moves until its write is confirmed.
+  async function saveToolOptIn(key: 'openai_decisions' | 'session_control', enabled: boolean) {
     const cur = ref.current;
-    if (cur.view !== 'settings' || settingsActionLocked(cur) || cur.decisionsPending ||
+    if (cur.view !== 'settings' || settingsActionLocked(cur) || cur.toolOptInPending ||
         cur.artifactsPending || cur.formatPending || cur.settingsLoading ||
         cur.board.busy || runningSessionIdsOf(cur.board).length ||
-        cur.settingsOverview?.openai_decisions === undefined ||
-        cur.settingsOverview.openai_decisions === enabled) return;
+        typeof cur.settingsOverview?.[key] !== 'boolean' ||
+        cur.settingsOverview[key] === enabled) return;
 
+    const handoffs = key === 'session_control';
+    if (handoffs && typeof cur.settingsOverview.session_control_blocked !== 'boolean') return;
+    const veto = handoffs ? 'session_control_blocked' : 'decisions_blocked';
+    const error = handoffs ? 'sessionControlError' : 'decisionsError';
     const sequence = ++settingsSeqRef.current;
-    update((s) => ({ ...s, decisionsPending: true, decisionsError: null }));
+    update((s) => ({ ...s, toolOptInPending: true, [error]: null }));
     try {
-      const saved = await setOpenaiDecisions(enabled);
-      if (saved.openai_decisions !== enabled) throw new Error();
+      const saved = await (handoffs ? setSessionControl(enabled) : setOpenaiDecisions(enabled));
+      if (saved[key] !== enabled || (handoffs && typeof saved[veto] !== 'boolean')) throw new Error();
       if (settingsSeqRef.current !== sequence || ref.current.board.workspacePath !== cur.board.workspacePath) {
         // A project's veto must never appear in another workspace.
         void refreshSettingsOverview();
@@ -3433,22 +3466,23 @@ export function App() {
         ...s,
         settingsOverview: s.settingsOverview && {
           ...s.settingsOverview,
-          openai_decisions: enabled,
-          decisions_blocked: saved.decisions_blocked,
+          [key]: enabled,
+          [veto]: saved[veto],
         },
       }));
     } catch {
       if (ref.current.board.workspacePath === cur.board.workspacePath) {
-        update((s) => ({ ...s, decisionsError: 'Could not save OpenAI classifications. Finish any running turns and try again.' }));
+        const label = handoffs ? 'chat handoffs' : 'OpenAI classifications';
+        update((s) => ({ ...s, [error]: 'Could not save ' + label + '. Finish any running turns and try again.' }));
       }
     } finally {
-      update((s) => ({ ...s, decisionsPending: false }));
+      update((s) => ({ ...s, toolOptInPending: false }));
     }
   }
 
   async function handleSetLocalArtifacts(enabled: boolean) {
     const cur = ref.current;
-    if (cur.view !== 'settings' || settingsActionLocked(cur) || cur.artifactsPending || cur.decisionsPending ||
+    if (cur.view !== 'settings' || settingsActionLocked(cur) || cur.artifactsPending || cur.toolOptInPending ||
         cur.settingsLoading || cur.board.busy || runningSessionIdsOf(cur.board).length ||
         cur.settingsOverview?.local_artifacts === undefined ||
         cur.settingsOverview.local_artifacts === enabled) return;
@@ -3472,7 +3506,7 @@ export function App() {
 
   async function handleSetFormatOnEdit(enabled: boolean) {
     const cur = ref.current;
-    if (cur.phase !== 'ready' || cur.formatPending || cur.decisionsPending || cur.board.busy ||
+    if (cur.phase !== 'ready' || cur.formatPending || cur.toolOptInPending || cur.board.busy ||
         cur.settingsOverview === null || cur.settingsOverview.format_on_edit === enabled ||
         isUpdateInFlight(cur.update.phase)) return;
     settingsSeqRef.current += 1;
@@ -4494,8 +4528,11 @@ export function App() {
       return board;
     }
     if (busy && runningSessionId !== sessionId) return board;
-    const merged = mergeLiveTurns(messages, board.turns, hidden.board);
     hiddenRunningRef.current.delete(sessionId);
+    if (hidden.handoffOnly && !busy) return board;
+    const merged = hidden.handoffOnly
+      ? mergeHandoffTurns(messages, board.turns, hidden.board)
+      : mergeLiveTurns(messages, board.turns, hidden.board);
     return {
       ...overlayLiveSessionExtras(board, hidden.board),
       turns: merged.turns,
@@ -4896,6 +4933,33 @@ export function App() {
 
   function handleAgentEvent(event: AgentEvent) {
     if (ref.current.phase !== 'ready') return;
+    if (event.type === 'session_handoff') {
+      flushPendingDeltas();
+      const current = ref.current.board;
+      const now = Date.now();
+      const board = applyAgentEvent(current, event, now);
+      if (board === current) return;
+      // A reviewed action targets an independent chat, even when it happens
+      // to land between our first send and its host reply.
+      const first = firstSendRef.current;
+      if (first && first.workspace === event.workspace_path) {
+        (first.handoffs ??= new Set()).add(event.session_id);
+      }
+      handoffRevision.current += 1;
+      const background = hiddenHandoffBoard(board, event, now);
+      if (background) {
+        hiddenRunningRef.current.set(event.session_id, {
+          sessionId: event.session_id, workspacePath: event.workspace_path,
+          board: background, handoffOnly: true,
+        });
+      }
+      update((s) => ({ ...s, board, emptySessionIds: s.emptySessionIds.filter((id) => id !== event.session_id) }));
+      if (board.sessions !== current.sessions) {
+        void refreshProjects(true);
+        void refreshHomeOverview(true);
+      }
+      return;
+    }
     const board = ref.current.board;
     if (board.activeSessionId === null && 'session_id' in event && event.session_id &&
         (event.type === 'session_created' || !runningSessionIdsOf(board).includes(event.session_id)) &&
@@ -4911,7 +4975,7 @@ export function App() {
       if (first && !first.replaced &&
           (event.type !== 'session_created' || event.workspace_path === first.workspace)) {
         if (first.early.length < 128) first.early.push(event);
-        else first.overflow = true;
+        else first.needsSync = true;
       }
       return;
     }
@@ -5083,7 +5147,7 @@ export function App() {
     // touch the displayed transcript's optimistic steers.
     const finishedOwnsBoard =
       event.type === 'turn_finished' &&
-      (cur.board.activeSessionId === null ||
+      ((!hiddenFinish && cur.board.activeSessionId === null) ||
         event.session_id === cur.board.activeSessionId);
     if (event.type === 'turn_finished') {
       if (finishedOwnsBoard) {
@@ -5328,9 +5392,14 @@ export function App() {
       // The bridge drops events on broadcast lag; bootstrap rebuilds the final
       // transcript, sessions and telemetry and clears optimistic streaming.
       if (hiddenFinish) {
+        // A partial cache has no display state to restore. Once finished,
+        // reopening the receiver should load the authoritative transcript.
+        if (hiddenRunningRef.current.get(event.session_id)?.handoffOnly) {
+          hiddenRunningRef.current.delete(event.session_id);
+        }
         void resyncAfterBackgroundFinish(event.session_id);
       } else {
-        void resync();
+        void resync(cur.board.streamingTurnId?.startsWith('handoff-'));
       }
       // T91: a `subtask: true` command's child session finishes just before
       // its result is appended to the parent transcript as a `subtask` tool
@@ -13637,6 +13706,8 @@ export function App() {
     </div>
   );
 
+  const toolOptInLocked = state.toolOptInPending || state.artifactsPending || state.formatPending ||
+    runningSessionIds.length > 0 || settingsActionLocked(state);
   const settingsView = (
     <div className="content-viewport">
       <SettingsView
@@ -13655,13 +13726,15 @@ export function App() {
         titleModelPending={state.titleModelPending}
         titleModelError={state.titleModelError}
         autoResumePending={state.autoResumePending}
-        formatPending={state.formatPending || state.decisionsPending}
+        formatPending={state.formatPending || state.toolOptInPending}
         onSetFormatOnEdit={handleSetFormatOnEdit}
-        decisionsPending={state.decisionsPending || state.artifactsPending || state.formatPending ||
-          runningSessionIds.length > 0 || settingsActionLocked(state)}
+        decisionsPending={toolOptInLocked}
         decisionsError={state.decisionsError}
-        onSetOpenaiDecisions={handleSetOpenaiDecisions}
-        artifactsPending={state.artifactsPending || state.decisionsPending || runningSessionIds.length > 0 || settingsActionLocked(state)}
+        onSetOpenaiDecisions={(enabled) => void saveToolOptIn('openai_decisions', enabled)}
+        sessionControlPending={toolOptInLocked}
+        sessionControlError={state.sessionControlError}
+        onSetSessionControl={(enabled) => void saveToolOptIn('session_control', enabled)}
+        artifactsPending={state.artifactsPending || state.toolOptInPending || runningSessionIds.length > 0 || settingsActionLocked(state)}
         artifactsError={state.artifactsError}
         onSetLocalArtifacts={handleSetLocalArtifacts}
         autoResumeError={state.autoResumeError}
@@ -13867,6 +13940,7 @@ export function App() {
               statusText={statusText}
               canSend={canSend}
               locked={state.resyncing}
+              keepFocusWhileLocked={state.resyncing && state.keepPromptFocus}
               focusSignal={state.focusSignal}
               mode={board.mode}
               agents={board.agents}
@@ -14003,31 +14077,7 @@ export function App() {
             </div>
           )}
 
-          {emptyThread ? (
-            <section className="new-thread-stage" aria-label="New thread">
-              {state.findOpen && (
-                <FindBar
-                  query={state.findQuery}
-                  current={state.findIndex}
-                  total={state.findTotal}
-                  previews={state.findPreviewRows}
-                  onPick={pickFindPreview}
-                  inputRef={findInputRef}
-                  onQueryChange={handleFindQuery}
-                  onNext={() => stepFind(1)}
-                  onPrevious={() => stepFind(-1)}
-                  onClose={closeFind}
-                />
-              )}
-              <div className="new-thread-inner">
-                <BrandWordmark />
-                {composerDock}
-                {ledgerNotices !== null && (
-                  <div className="view-content empty-notices">{ledgerNotices}</div>
-                )}
-              </div>
-            </section>
-          ) : (
+          {!emptyThread && (
             <>
               {sessionHeader}
               <div className="workbench-scroll-wrap">
@@ -14111,10 +14161,36 @@ export function App() {
                   </button>
                 )}
               </div>
-
-              {composerDock}
             </>
           )}
+
+          {/* Keep the editor mounted when a handoff adds the first turn. */}
+          <section
+            className={emptyThread ? 'new-thread-stage' : 'composer-stage'}
+            aria-label={emptyThread ? 'New thread' : undefined}
+          >
+            {emptyThread && state.findOpen && (
+              <FindBar
+                query={state.findQuery}
+                current={state.findIndex}
+                total={state.findTotal}
+                previews={state.findPreviewRows}
+                onPick={pickFindPreview}
+                inputRef={findInputRef}
+                onQueryChange={handleFindQuery}
+                onNext={() => stepFind(1)}
+                onPrevious={() => stepFind(-1)}
+                onClose={closeFind}
+              />
+            )}
+            <div className={emptyThread ? 'new-thread-inner' : undefined}>
+              {emptyThread && <BrandWordmark />}
+              {composerDock}
+              {emptyThread && ledgerNotices !== null && (
+                <div className="view-content empty-notices">{ledgerNotices}</div>
+              )}
+            </div>
+          </section>
         </div>
       </div>
 

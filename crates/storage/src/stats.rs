@@ -1,5 +1,7 @@
 //! Read-only local usage. Query message metadata, step accounting and tool
 //! names only. No transcript rehydration, attachment decoding or migrations.
+//! A known fork copy belongs to chat history, never to new local activity.
+//! History predating explicit copy markers retains the original accounting.
 use std::{
     io,
     path::Path,
@@ -155,15 +157,31 @@ fn read(
     scan.check()?;
     let tx = db.transaction()?;
     let window = params![workspace, from, to];
+    // Resolve the optional table inside the same read snapshot as all four
+    // aggregates. Never guess from dates, sequence numbers or session titles.
+    let marked: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master
+          WHERE type='table' AND name='session_fork_copies')",
+        [],
+        |row| row.get(0),
+    )?;
+    let original = if marked {
+        "AND NOT EXISTS(SELECT 1 FROM session_fork_copies c WHERE c.message_id=m.id)"
+    } else {
+        ""
+    };
+    scan.check()?;
     let mut stats = tx.query_row(
-        "SELECT count(DISTINCT CASE WHEN s.parent_id IS NULL THEN s.id END),
+        &format!(
+            "SELECT count(DISTINCT CASE WHEN s.parent_id IS NULL THEN s.id END),
                 count(DISTINCT CASE WHEN s.parent_id IS NOT NULL THEN s.id END),
                 count(CASE WHEN m.role='user' THEN 1 END),
                 count(CASE WHEN m.role='assistant' THEN 1 END),
                 count(DISTINCT m.created_at / 86400000)
          FROM sessions s JOIN messages m ON s.id=m.session_id
          WHERE (?1 IS NULL OR s.workspace_path=?1) AND m.created_at>=?2 AND m.created_at<?3
-         AND m.role IN ('user','assistant')",
+         AND m.role IN ('user','assistant') {original}"
+        ),
         window,
         |row| {
             Ok(Stats {
@@ -179,13 +197,13 @@ fn read(
 
     if calendar {
         scan.check()?;
-        let mut days = tx.prepare(
+        let mut days = tx.prepare(&format!(
             "SELECT m.created_at / 86400000 AS day,count(*)
              FROM sessions s JOIN messages m ON s.id=m.session_id
              WHERE s.workspace_path=?1 AND m.created_at>=?2 AND m.created_at<?3
-             AND m.role='assistant'
-             GROUP BY day ORDER BY day",
-        )?;
+             AND m.role='assistant' {original}
+             GROUP BY day ORDER BY day"
+        ))?;
         let rows = days.query_map(window, |row| Ok((row.get(0)?, count(row, 1)?)))?;
         for day in rows {
             scan.check()?;
@@ -197,7 +215,7 @@ fn read(
     // Only step_meta can include model usage. Tool results may carry
     // multi-megabyte images, so count assistant calls, never scan results.
     let mut query = tx.prepare(
-        "SELECT json_extract(p.payload_json,'$.model_id') AS model,count(*),
+        &format!("SELECT json_extract(p.payload_json,'$.model_id') AS model,count(*),
                 sum(coalesce(json_extract(p.payload_json,'$.input_tokens'),0)),
                 sum(coalesce(json_extract(p.payload_json,'$.output_tokens'),0)),
                 sum(coalesce(json_extract(p.payload_json,'$.cache_read_tokens'),0)),
@@ -209,8 +227,8 @@ fn read(
                     ELSE 0 END)
          FROM sessions s JOIN messages m ON s.id=m.session_id JOIN message_parts p ON p.message_id=m.id
          WHERE (?1 IS NULL OR s.workspace_path=?1) AND m.created_at>=?2 AND m.created_at<?3
-         AND m.role='assistant' AND p.kind='step_meta'
-         GROUP BY model ORDER BY count(*) DESC,model")?;
+         AND m.role='assistant' AND p.kind='step_meta' {original}
+         GROUP BY model ORDER BY count(*) DESC,model"))?;
     let rows = query.query_map(window, |row| {
         Ok(ModelUsage {
             model_id: identifier(row.get(0)?),
@@ -240,11 +258,11 @@ fn read(
 
     scan.check()?;
     let mut query = tx.prepare(
-        "SELECT json_extract(p.payload_json,'$.name') AS tool,count(*)
+        &format!("SELECT json_extract(p.payload_json,'$.name') AS tool,count(*)
          FROM sessions s JOIN messages m ON s.id=m.session_id JOIN message_parts p ON p.message_id=m.id
          WHERE (?1 IS NULL OR s.workspace_path=?1) AND m.created_at>=?2 AND m.created_at<?3
-         AND m.role='assistant' AND p.kind='tool_call'
-         GROUP BY tool ORDER BY count(*) DESC,tool")?;
+         AND m.role='assistant' AND p.kind='tool_call' {original}
+         GROUP BY tool ORDER BY count(*) DESC,tool"))?;
     let rows = query.query_map(window, |row| {
         Ok(ToolUsage {
             name: identifier(row.get(0)?),

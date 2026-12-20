@@ -93,12 +93,19 @@ impl SqliteRepository {
         } else {
             "AND NOT EXISTS(SELECT 1 FROM session_archives WHERE session_id=s.id AND archived=1)"
         };
+        // A deliberate branch before the first prompt may have no messages.
+        // Protect both ends of that relationship from automatic cleanup.
+        let forks = if !crate::fork_origin::available(&db)? {
+            ""
+        } else {
+            "AND NOT EXISTS(SELECT 1 FROM session_fork_origins WHERE session_id=s.id OR source_session_id=s.id)"
+        };
         let mut query = db.prepare(&format!(
             "SELECT s.id, s.title FROM sessions s
              WHERE s.parent_id IS NULL
                AND NOT EXISTS(SELECT 1 FROM sessions WHERE parent_id=s.id)
                AND NOT EXISTS(SELECT 1 FROM messages WHERE session_id=s.id)
-               {filter}
+               {filter} {forks}
              ORDER BY s.updated_at DESC, s.rowid DESC"
         ))?;
         let mut rows = query.query([])?;
@@ -126,6 +133,7 @@ impl SqliteRepository {
              WHERE id=?1 AND parent_id IS NULL AND title=?2
                AND NOT EXISTS(SELECT 1 FROM sessions WHERE parent_id=?1)
                AND NOT EXISTS(SELECT 1 FROM messages WHERE session_id=?1)
+               AND NOT EXISTS(SELECT 1 FROM session_fork_origins WHERE session_id=?1 OR source_session_id=?1)
                AND NOT EXISTS(SELECT 1 FROM session_archives WHERE session_id=?1 AND archived=1)",
             params![id.to_string(), title],
         )?;

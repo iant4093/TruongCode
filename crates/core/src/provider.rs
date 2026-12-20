@@ -142,6 +142,12 @@ pub enum StreamChunk {
         delta: String,
     },
     Usage(TokenUsage),
+    /// Cumulative USD billed for this step, including an explicit zero. Only
+    /// adapters with a verified billing route may emit this. Estimates and
+    /// incremental component charges must never be sent as a total.
+    ProviderCharge {
+        usd: f64,
+    },
     Done {
         stop_reason: String,
     },

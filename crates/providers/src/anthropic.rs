@@ -52,7 +52,7 @@ use crate::timeout::parse_retry_after;
 use crate::timeout::{
     http_client, response_retry_after, retry_veto, should_retry, ProviderTimeouts,
 };
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::pin::Pin;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -297,12 +297,7 @@ impl Provider for AnthropicProvider {
     }
 
     fn uses_direct_pricing(&self, provider: &str) -> bool {
-        provider == "anthropic"
-            && self.provider_id.as_deref() == Some(provider)
-            && matches!(
-                self.config.base_url.as_str(),
-                "https://api.anthropic.com" | "https://api.anthropic.com/"
-            )
+        provider == "anthropic" && self.is_direct()
     }
 
     fn supports_fast_mode(&self, model: &str) -> bool {
@@ -323,6 +318,14 @@ impl Provider for AnthropicProvider {
 }
 
 impl AnthropicProvider {
+    fn is_direct(&self) -> bool {
+        self.provider_id.as_deref() == Some("anthropic")
+            && matches!(
+                self.config.base_url.as_str(),
+                "https://api.anthropic.com" | "https://api.anthropic.com/"
+            )
+    }
+
     fn prepare(
         &self,
         request: &CompletionRequest,
@@ -363,12 +366,13 @@ impl AnthropicProvider {
             .scope
             .as_ref()
             .and_then(|scope| redacted::Capture::new(scope, request.messages.last()?));
-        Ok(self.timeouts.guard_stream(stream_from_response(
-            response,
+        Ok(self.timeouts.guard_stream(scoped_stream(
+            Box::pin(response.bytes_stream().eventsource()),
             &self.config.api_key,
             report_speed,
             capture,
             prepared.private,
+            self.is_direct(),
         )))
     }
 }
@@ -977,11 +981,50 @@ fn push_wire_message(converted: &mut Vec<WireMessage>, role: &'static str, block
 type BoxedEventStream =
     Pin<Box<dyn Stream<Item = Result<Event, EventStreamError<reqwest::Error>>> + Send>>;
 
+/// A native Messages block index identifies one block for the entire
+/// message, including after its stop. A tool id also identifies one call.
+/// Remember only sparse indices and ids, never argument fragments.
+#[derive(Default)]
+struct DirectBlocks {
+    is_tool: HashMap<usize, bool>,
+    call_ids: HashSet<String>,
+}
+
+impl DirectBlocks {
+    fn accept(&mut self, index: Option<usize>, block: &StartBlock, after_stop: bool) -> bool {
+        let tool = match block.block_type.as_str() {
+            "tool_use" => true,
+            "text" | "thinking" | "redacted_thinking" | "server_tool_use" => false,
+            _ => return true, // Unknown future block types stay ignorable.
+        };
+        let Some(index) = index else {
+            return !tool;
+        };
+        if let Some(previous_tool) = self.is_tool.insert(index, tool) {
+            if previous_tool || tool {
+                return false;
+            }
+        }
+        if !tool {
+            return true;
+        }
+        let (Some(id), Some(name)) = (&block.id, &block.name) else {
+            return false;
+        };
+        !after_stop
+            && !id.trim().is_empty()
+            && !name.trim().is_empty()
+            && self.call_ids.insert(id.clone())
+    }
+}
+
 struct StreamState {
     events: BoxedEventStream,
     api_key: String,
     pending: VecDeque<Result<StreamChunk, ProviderError>>,
     active_tools: HashMap<usize, String>,
+    direct_blocks: Option<DirectBlocks>,
+    invalid_tool: bool,
     capture: Option<redacted::Capture>,
     redacted_index: Option<usize>,
     private: bool,
@@ -996,6 +1039,14 @@ struct StreamState {
 }
 
 impl StreamState {
+    fn invalidate_tools(&mut self) {
+        // Drain only accounting and terminal events. Never authorize earlier
+        // calls or publish private replay from a partially malformed batch.
+        self.invalid_tool = true;
+        self.private = true;
+        self.capture = None;
+    }
+
     fn invalid_redaction(&mut self) {
         self.capture = None;
         self.pending.push_back(Err(ProviderError::Stream {
@@ -1013,6 +1064,9 @@ impl StreamState {
     }
 
     fn terminal_chunk(&mut self) -> Result<StreamChunk, &'static str> {
+        if self.invalid_tool {
+            return Err("Anthropic stream contained a malformed or conflicting tool block.");
+        }
         if self.conflicting_stop {
             return Err("Anthropic stream reported conflicting stop reasons.");
         }
@@ -1033,7 +1087,7 @@ impl StreamState {
 
 #[cfg(test)]
 fn event_stream(events: BoxedEventStream, api_key: &str, report_speed: bool) -> ProviderStream {
-    scoped_stream(events, api_key, report_speed, None, false)
+    scoped_stream(events, api_key, report_speed, None, false, false)
 }
 
 fn scoped_stream(
@@ -1042,12 +1096,15 @@ fn scoped_stream(
     report_speed: bool,
     capture: Option<redacted::Capture>,
     private: bool,
+    direct: bool,
 ) -> ProviderStream {
     let state = StreamState {
         events,
         api_key: api_key.to_owned(),
         pending: VecDeque::new(),
         active_tools: HashMap::new(),
+        direct_blocks: direct.then(DirectBlocks::default),
+        invalid_tool: false,
         capture,
         redacted_index: None,
         private,
@@ -1102,22 +1159,6 @@ fn scoped_stream(
     Box::pin(stream)
 }
 
-fn stream_from_response(
-    response: reqwest::Response,
-    api_key: &str,
-    report_speed: bool,
-    capture: Option<redacted::Capture>,
-    private: bool,
-) -> ProviderStream {
-    scoped_stream(
-        Box::pin(response.bytes_stream().eventsource()),
-        api_key,
-        report_speed,
-        capture,
-        private,
-    )
-}
-
 fn is_known_event(name: &str) -> bool {
     matches!(
         name,
@@ -1153,6 +1194,9 @@ fn process_event(state: &mut StreamState, event: Event) {
 }
 
 fn process_known_event(state: &mut StreamState, kind: &str, data: &str) {
+    if state.invalid_tool && !matches!(kind, "message_delta" | "message_stop" | "error") {
+        return;
+    }
     // Mark privacy before deserializing: an invalid payload can make
     // serde's type error include a literal string from the event body.
     state.private |= data.contains("redacted_thinking");
@@ -1274,7 +1318,9 @@ fn parse_event<T: DeserializeOwned>(state: &mut StreamState, kind: &str, data: &
 
 fn fail_decode(state: &mut StreamState, kind: &str, error: &serde_json::Error) {
     state.pending.push_back(Err(ProviderError::Decode {
-        message: if state.private {
+        message: if state.private
+            || (state.direct_blocks.is_some() && kind.starts_with("content_block_"))
+        {
             format!("malformed anthropic `{kind}` event")
         } else {
             format!("malformed anthropic `{kind}` event: {error}")
@@ -1287,6 +1333,14 @@ fn handle_block_start(state: &mut StreamState, event: ContentBlockStartEvent) {
     let Some(block) = event.content_block else {
         return;
     };
+    if state
+        .direct_blocks
+        .as_mut()
+        .is_some_and(|blocks| !blocks.accept(event.index, &block, state.stop_reason.is_some()))
+    {
+        state.invalidate_tools();
+        return;
+    }
     match block.block_type.as_str() {
         "redacted_thinking" => {
             state.private = true;
@@ -1387,6 +1441,16 @@ fn handle_block_delta(state: &mut StreamState, event: ContentBlockDeltaEvent) {
                 return;
             };
             if partial_json.is_empty() {
+                return;
+            }
+            // Ignore unrelated deltas for unknown or server-side blocks.
+            // A late fragment for a known client tool would silently truncate
+            // its arguments if we let the previous version execute.
+            if state.direct_blocks.as_ref().is_some_and(|blocks| {
+                blocks.is_tool.get(&index) == Some(&true)
+                    && (state.stop_reason.is_some() || !state.active_tools.contains_key(&index))
+            }) {
+                state.invalidate_tools();
                 return;
             }
             let Some(call_id) = state.active_tools.get(&index).cloned() else {

@@ -11,7 +11,7 @@
 import { Fragment, useEffect, useRef, useState } from 'react';
 import { ShieldAlert, ShieldCheck } from 'lucide-react';
 import type { PermissionDecision, PermissionRequest } from '../contract';
-import { type AccessMode, accessModeLabel, requiresOneTimeConsent } from '../lib/accessMode';
+import { type AccessMode, accessModeLabel, isChatHandoff, requiresOneTimeConsent } from '../lib/accessMode';
 import {
   ACCEPT_ALL_IN_CHAT_HINT,
   PERMISSION_CHOICES,
@@ -53,6 +53,7 @@ export function PermissionModal({
    */
   onAcceptAllInChat?: () => Promise<{ ok: boolean; message?: string }>;
 }) {
+  const handoff = isChatHandoff(request);
   const onceOnly = explicitOnceOnly || requiresOneTimeConsent(request);
   const onAcceptAllInChat = onceOnly ? undefined : acceptAll;
   const [submitting, setSubmitting] = useState(false);
@@ -128,7 +129,7 @@ export function PermissionModal({
     destroyed.current = false;
     previousFocus.current =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    allowRef.current?.focus();
+    (handoff ? panelRef : allowRef).current?.focus();
     return () => {
       destroyed.current = true;
       const previous = previousFocus.current;
@@ -136,7 +137,7 @@ export function PermissionModal({
         previous.focus();
       }
     };
-  }, []);
+  }, [handoff]);
 
   // Keyboard shortcuts + tab trap. Re-armed when the pending state changes so
   // Enter/choices cannot race an in-flight decision.
@@ -178,7 +179,8 @@ export function PermissionModal({
       if (choice) {
         event.preventDefault();
         event.stopPropagation();
-        if (onceOnly && choice.decision === 'allow_always') return;
+        if ((onceOnly && choice.decision === 'allow_always') ||
+            (handoff && choice.decision === 'allow')) return;
         void decide(choice.decision);
         return;
       }
@@ -193,7 +195,7 @@ export function PermissionModal({
     // `decide` / `decideAcceptAllInChat` close over the current
     // submitting/awaiting flags and the host callbacks.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [submitting, awaiting, onDecide, onAcceptAllInChat, onceOnly]);
+  }, [submitting, awaiting, onDecide, onAcceptAllInChat, onceOnly, handoff]);
 
   // Keep focus inside the dialog while every button is disabled awaiting the
   // runtime; land back on Allow once when an error re-enables the choices.
@@ -205,9 +207,9 @@ export function PermissionModal({
 
   useEffect(() => {
     if (error !== null) {
-      allowRef.current?.focus();
+      (handoff ? panelRef : allowRef).current?.focus();
     }
-  }, [error]);
+  }, [error, handoff]);
 
   return (
     <div className="modal-backdrop">
@@ -217,7 +219,7 @@ export function PermissionModal({
         role="alertdialog"
         aria-modal="true"
         aria-labelledby="permission-title"
-        aria-describedby="permission-desc"
+        aria-describedby={handoff ? 'permission-desc permission-preview' : 'permission-desc'}
         tabIndex={-1}
       >
         <div className="permission-head">
@@ -227,7 +229,8 @@ export function PermissionModal({
           <div>
             <h3 id="permission-title">Permission required</h3>
             <p id="permission-desc">
-              Paused before the action below. Choose how to continue.
+              {handoff ? 'Review the destination and action before allowing this handoff.' :
+                'Paused before the action below. Choose how to continue.'}
             </p>
           </div>
         </div>
@@ -236,7 +239,7 @@ export function PermissionModal({
           <div className="permission-row">
             <span className="permission-label">Action</span>
             <span className="permission-value">
-              <Badge tone="warn">{permissionActionLabel(request.action)}</Badge>
+              <Badge tone="warn">{handoff ? 'Chat handoff' : permissionActionLabel(request.action)}</Badge>
             </span>
           </div>
           <div className="permission-row">
@@ -246,7 +249,7 @@ export function PermissionModal({
           {request.description && (
             <div className="permission-row">
               <span className="permission-label">Details</span>
-              <span className="permission-desc">{request.description}</span>
+              <span className="permission-desc" id="permission-preview">{request.description}</span>
             </div>
           )}
           {!onceOnly && accessMode !== undefined && (
@@ -301,7 +304,8 @@ export function PermissionModal({
                   disabled={submitting || awaiting}
                   onClick={() => void decide(choice.decision)}
                 >
-                  <kbd className="keycap choice-key">{choice.hint}</kbd>
+                  {!(handoff && choice.decision === 'allow') &&
+                    <kbd className="keycap choice-key">{choice.hint}</kbd>}
                   <span className="choice-body">
                     <span className="choice-label">{choice.label}</span>
                     <span className="choice-desc">{choice.description}</span>
@@ -329,9 +333,11 @@ export function PermissionModal({
         )}
 
         <div className="permission-foot">
-          <span>
-            <kbd className="keycap">Y</kbd> allow once
-          </span>
+          {!handoff && (
+            <span>
+              <kbd className="keycap">Y</kbd> allow once
+            </span>
+          )}
           {!onceOnly && (
             <span>
               <kbd className="keycap">A</kbd> always allow

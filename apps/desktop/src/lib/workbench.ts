@@ -596,8 +596,15 @@ export function beginOptimisticTurn(
   now: number = Date.now(),
   attachments: readonly AttachmentInput[] = [],
 ): WorkbenchState {
+  return beginRequest(state, prompt, now, attachments, 'optimistic');
+}
+
+function beginRequest(
+  state: WorkbenchState, prompt: string, now: number,
+  attachments: readonly AttachmentInput[], origin: 'optimistic' | 'handoff',
+): WorkbenchState {
   const counter = state.counter + 1;
-  const id = `optimistic-${counter}`;
+  const id = `${origin}-${counter}`;
   const request = { id: null, text: prompt, createdAt: now, ...requestAttachments(attachments) };
   const turn = createTurn(id, request, now);
   // T70: optimistically include the displayed session in the running set (it
@@ -799,6 +806,16 @@ export function stateFromSnapshot(
     });
   }
 
+  // Another chat can finish and cause a refresh after the receiver starts
+  // streaming but before its first user message is visible in storage.
+  if (previous && !fresh && viewingRunning && previous.workspacePath === snapshot.workspace_path &&
+      previous.activeSessionId === snapshot.session?.id && previous.streamingTurnId?.startsWith('handoff-') &&
+      turns.length + 1 === previous.turns.length &&
+      turns.every((turn, index) => turn.id === previous.turns[index].id)) {
+    const received = previous.turns[turns.length];
+    if (received.id === previous.streamingTurnId) turns = [...turns, received];
+  }
+
   let streamingTurnId: string | null = null;
   if (viewingRunning && turns.length > 0) {
     const lastIndex = turns.length - 1;
@@ -984,6 +1001,46 @@ function applySessionCreated(
   };
 }
 
+type Handoff = Extract<AgentEvent, { type: 'session_handoff' }>;
+
+/** The receiver is a separate primary session, never a local first-send reply. */
+function applySessionHandoff(state: WorkbenchState, event: Handoff, now: number): WorkbenchState {
+  const { session_id: id, source_session_id: source, prompt } = event;
+  if (!state.workspacePath || event.workspace_path !== state.workspacePath || !id || !source ||
+      id === source || (prompt !== null && (typeof prompt !== 'string' || !prompt.trim())) ||
+      [state.activeSession, ...state.sessions].some((row) =>
+        row && (row.id === id || row.id === source) && row.parent_id !== null)) return state;
+
+  // The event carries the original creation time, not a title revision. Keep
+  // existing metadata, including newer local renames and the selected model.
+  const listed = state.sessions.some((session) => session.id === id);
+  const session: SessionDto = state.activeSession?.id === id ? state.activeSession : {
+    id, parent_id: null, title: event.title, mode: event.mode, model_id: event.model_id,
+    created_at: event.created_at, updated_at: event.created_at,
+  };
+  const next = listed ? state : { ...state, sessions: upsertSession(state.sessions, session) };
+  if (prompt === null) return next;
+  if (state.activeSessionId !== id) return markSessionRunning(next, id);
+  if (state.busy && state.streamingTurnId !== null) return next;
+  return { ...beginRequest(next, prompt, now, [], 'handoff'), announcement: 'Received a prompt from another chat.' };
+}
+
+/** Capture only the incoming turn. The receiver's saved history is loaded if
+ * the user opens it. Never seed its transcript from the displayed chat. */
+export function hiddenHandoffBoard(
+  state: WorkbenchState, event: Handoff, now: number,
+): WorkbenchState | null {
+  if (event.prompt === null || state.activeSessionId === event.session_id) return null;
+  const session = state.sessions.find((row) => row.id === event.session_id);
+  if (!session) return null;
+  const target = {
+    ...initialState(), workspacePath: state.workspacePath, sessions: state.sessions,
+    activeSessionId: session.id, activeSession: session,
+    modelId: session.model_id, mode: session.mode, models: state.models,
+  };
+  return applySessionHandoff(target, event, now);
+}
+
 function applySessionUpdated(
   state: WorkbenchState,
   event: Extract<AgentEvent, { type: 'session_updated' }>,
@@ -1161,8 +1218,10 @@ function applyBackgroundTurnFinished(
   const runningSessionIds = runningSessionIdsOf(state).filter(
     (id) => id !== event.session_id,
   );
-  const activeStillRunning =
-    state.activeSessionId !== null && runningSessionIds.includes(state.activeSessionId);
+  // A draft awaiting the first send reply has no id in the running set yet.
+  const activeStillRunning = state.activeSessionId === null
+    ? state.busy && state.streamingTurnId !== null
+    : runningSessionIds.includes(state.activeSessionId);
   const finishedTree = new Set(sessionSubtreeIds(state.sessions, event.session_id));
   return {
     ...state,
@@ -1252,6 +1311,8 @@ export function applyAgentEvent(
   switch (event.type) {
     case 'session_created':
       return applySessionCreated(state, event);
+    case 'session_handoff':
+      return applySessionHandoff(state, event, now);
     case 'session_updated':
       return applySessionUpdated(state, event);
     case 'permission_requested':

@@ -130,6 +130,7 @@ fn stream_chunks_round_trip_with_type_and_data_tags() {
         StreamChunk::ReasoningBoundary,
         StreamChunk::ServiceTier(opencode_core::ServiceTier::Fast),
         StreamChunk::ServiceTier(opencode_core::ServiceTier::Standard),
+        StreamChunk::ProviderCharge { usd: 0.005 },
         StreamChunk::ToolCallStart {
             call_id: "call-1".to_owned(),
             name: "read".to_owned(),
@@ -307,6 +308,16 @@ fn agent_event_wire_tags_and_round_trips_cover_every_variant() {
             model_id: "claude-sonnet-4-5".to_owned(),
             created_at: 1,
         },
+        AgentEvent::SessionHandoff {
+            session_id,
+            source_session_id: Uuid::new_v4(),
+            title: "Review".into(),
+            workspace_path: "/tmp/work".into(),
+            mode: AgentMode::Build,
+            model_id: "test".into(),
+            created_at: 1,
+            prompt: Some("Inspect changes".into()),
+        },
         AgentEvent::SessionUpdated {
             session_id,
             title: Some("renamed".to_owned()),
@@ -413,6 +424,7 @@ fn agent_event_wire_tags_and_round_trips_cover_every_variant() {
         tags,
         vec![
             "session_created",
+            "session_handoff",
             "session_updated",
             "text_delta",
             "reasoning_delta",

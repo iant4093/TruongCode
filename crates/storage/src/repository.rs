@@ -176,6 +176,7 @@ impl SqliteRepository {
         // every open (including in-memory test databases).
         crate::session_agents::ensure_table(&connection)?;
         crate::archive::ensure_table(&connection)?;
+        crate::fork_origin::ensure_table(&connection)?;
         crate::output_cache::ensure_table(&connection)?;
         crate::child_threads::ensure_table(&connection)?;
         crate::working_directory::ensure_table(&mut connection)?;
@@ -302,6 +303,24 @@ impl SqliteRepository {
     /// [`now_millis`]. When `parent_id` is set, the parent session must already
     /// exist ([`StorageError::SessionNotFound`] otherwise).
     pub fn create_session(&self, new: &NewSession) -> Result<SessionRecord, StorageError> {
+        self.create_session_with_settings(new, None, None)
+    }
+
+    /// Store an already reviewed agent and workspace-relative working
+    /// directory with a new primary chat. Other clients can only see the
+    /// fully configured chat. Directory validation belongs to the caller.
+    pub fn create_session_with_settings(
+        &self,
+        new: &NewSession,
+        agent: Option<&str>,
+        directory: Option<&str>,
+    ) -> Result<SessionRecord, StorageError> {
+        if new.parent_id.is_some() && (agent.is_some() || directory.is_some()) {
+            return Err(StorageError::InvalidData {
+                column: "parent_id",
+                value: "primary chat required".into(),
+            });
+        }
         let now = now_millis();
         let record = SessionRecord {
             id: Uuid::new_v4(),
@@ -334,6 +353,18 @@ impl SqliteRepository {
                 record.updated_at,
             ],
         )?;
+        if let Some(agent) = agent {
+            transaction.execute(
+                "INSERT INTO session_agents (session_id,agent_id,updated_at) VALUES (?1,?2,?3)",
+                params![record.id.to_string(), agent, now],
+            )?;
+        }
+        if let Some(directory) = directory {
+            transaction.execute(
+                "INSERT INTO session_manual_cwd (session_id,workspace,directory) VALUES (?1,?2,?3)",
+                params![record.id.to_string(), record.workspace_path, directory],
+            )?;
+        }
         transaction.commit()?;
         Ok(record)
     }

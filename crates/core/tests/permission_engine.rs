@@ -1348,3 +1348,63 @@ async fn history_call_consent_rejects_always_and_leaves_the_prompt_open() {
         assert_eq!(engine.evaluate(action, &target), PermissionEffect::Ask);
     }
 }
+
+#[tokio::test]
+async fn chat_control_never_inherits_a_saved_allow_and_preserves_exact_review_details() {
+    let action = PermissionAction::Subagent;
+    for target in [
+        "session://create",
+        "session://interrupt/id",
+        "session://prompt/id",
+    ] {
+        let permit = rule(
+            action,
+            target,
+            PermissionEffect::Allow,
+            PermissionScope::Global,
+        );
+        let global = rule(
+            action,
+            "*",
+            PermissionEffect::Allow,
+            PermissionScope::Global,
+        );
+        for mode in [PermissionMode::AutoApprove, PermissionMode::NonInteractive] {
+            let engine =
+                PermissionEngine::new(EventBus::new(4), vec![global.clone(), permit.clone()], mode)
+                    .unwrap();
+            assert_eq!(engine.evaluate(action, target), PermissionEffect::Ask);
+            for path in [target.to_owned(), target.replace('/', "\\")] {
+                assert_eq!(
+                    engine.request(request(action, &path)).await.unwrap(),
+                    PermissionDecision::Deny
+                );
+            }
+        }
+        for scope in [PermissionScope::Global, PermissionScope::Project] {
+            let (engine, _) = interactive(vec![
+                rule(action, target, PermissionEffect::Deny, scope),
+                global.clone(),
+                permit.clone(),
+            ]);
+            assert_eq!(engine.evaluate(action, target), PermissionEffect::Deny);
+        }
+        let (engine, mut events) = interactive(vec![global, permit]);
+        let mut req = request(action, target);
+        req.description = Some("Chat B\nExact text to forward".into());
+        let mut response = Box::pin(engine.request(req.clone()));
+        assert!(futures::poll!(response.as_mut()).is_pending());
+        assert!(
+            matches!(next_event(&mut events).await,AgentEvent::PermissionRequested{request} if request==req)
+        );
+        assert!(
+            !engine
+                .respond(req.id, PermissionDecision::AllowAlways)
+                .await
+        );
+        assert!(futures::poll!(response.as_mut()).is_pending());
+        assert!(engine.respond(req.id, PermissionDecision::Allow).await);
+        assert_eq!(response.await.unwrap(), PermissionDecision::Allow);
+        assert_eq!(engine.evaluate(action, target), PermissionEffect::Ask);
+    }
+}

@@ -448,7 +448,12 @@ impl PermissionEngine {
             PermissionMode::Interactive => {
                 let mut request = request;
                 if let Some(description) = consent {
-                    request.description = Some(description.into());
+                    // The desktop constructs the complete, reviewed handoff
+                    // preview. Never replace it with a generic label.
+                    if request.action != PermissionAction::Subagent || request.description.is_none()
+                    {
+                        request.description = Some(description.into());
+                    }
                 }
                 if is_paid_classification(request.action, &request.target) {
                     request.description = Some("Send text or JSON to OpenAI GPT-6 Luna for a separately billed classification. Always allow covers future classifications in this project.".into());
@@ -683,6 +688,9 @@ fn one_time_consent_description(action: PermissionAction, target: &str) -> Optio
         target
     };
     match action {
+        PermissionAction::Subagent if target.starts_with("session://") => Some(
+            "Control a different chat once. This can start a billed turn or stop running work.",
+        ),
         PermissionAction::Read if target.starts_with("history://calls/") => {
             Some("Show tool categories from this session once. Arguments and results stay private.")
         }
@@ -724,6 +732,11 @@ fn evaluate_rules(
         if compiled.rule.effect == PermissionEffect::Allow {
             last_allow_pattern = Some(&compiled.rule.pattern);
         }
+    }
+    // The target never contains the prompt or turn identity. Even an
+    // exact saved rule cannot approve a different message or running job.
+    if once_only && action == PermissionAction::Subagent {
+        return PermissionEffect::Ask;
     }
     let requires_exact_allow = once_only
         || (action == PermissionAction::Read && normalized_target.starts_with("history://"))

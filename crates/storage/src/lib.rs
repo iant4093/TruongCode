@@ -11,6 +11,7 @@
 
 mod archive;
 mod child_threads;
+pub mod fork_origin;
 pub mod git_review;
 pub mod history;
 pub mod migrations;

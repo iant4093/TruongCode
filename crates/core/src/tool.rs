@@ -193,13 +193,25 @@ impl ToolContext {
         action: PermissionAction,
         target: impl Into<String>,
     ) -> Result<(), ToolError> {
+        self.check_permission_with_description(action, target, None)
+            .await
+    }
+
+    /// Check a permission with a human-readable preview. The description is
+    /// never part of a rule, persisted grant or permission-denied error.
+    pub async fn check_permission_with_description(
+        &self,
+        action: PermissionAction,
+        target: impl Into<String>,
+        description: Option<String>,
+    ) -> Result<(), ToolError> {
         let target = target.into();
         let request = PermissionRequest {
             id: Uuid::new_v4(),
             session_id: self.session_id,
             action,
             target: target.clone(),
-            description: None,
+            description,
         };
         match self.permission_requester.request(request).await {
             Ok(PermissionDecision::Allow | PermissionDecision::AllowAlways) => Ok(()),

@@ -454,6 +454,15 @@ pub async fn set_openai_decisions(
     state.inner().set_openai_decisions(enabled).await
 }
 
+/// Toggle individually reviewed handoffs between local desktop chats.
+#[tauri::command]
+pub async fn set_session_control(
+    state: State<'_, Arc<AppRuntime>>,
+    enabled: bool,
+) -> Result<SettingsOverview, String> {
+    state.inner().set_session_control(enabled).await
+}
+
 /// Save the global format-on-edit preference and refresh the idle runtime.
 #[tauri::command]
 pub async fn set_format_on_edit(

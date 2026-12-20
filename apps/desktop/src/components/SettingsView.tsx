@@ -118,6 +118,9 @@ export function SettingsView({
   decisionsPending,
   decisionsError,
   onSetOpenaiDecisions,
+  sessionControlPending,
+  sessionControlError,
+  onSetSessionControl,
   onSetLocalArtifacts,
   autoResumeError,
   websearchProviderPending,
@@ -235,6 +238,9 @@ export function SettingsView({
   decisionsPending?: boolean;
   decisionsError?: string | null;
   onSetOpenaiDecisions?: (enabled: boolean) => void;
+  sessionControlPending?: boolean;
+  sessionControlError?: string | null;
+  onSetSessionControl?: (enabled: boolean) => void;
   onSetLocalArtifacts?: (enabled: boolean) => void;
   autoResumeError: string | null;
   websearchProviderPending: boolean;
@@ -486,6 +492,11 @@ export function SettingsView({
               decisionsPending={decisionsPending || overviewLoading}
               decisionsError={decisionsError}
               onSetOpenaiDecisions={onSetOpenaiDecisions}
+              sessionControl={overview?.session_control}
+              sessionControlBlocked={overview?.session_control_blocked}
+              sessionControlPending={sessionControlPending || overviewLoading}
+              sessionControlError={sessionControlError}
+              onSetSessionControl={onSetSessionControl}
               localArtifacts={overview?.local_artifacts}
               artifactsPending={artifactsPending || overviewLoading}
               artifactsError={artifactsError}

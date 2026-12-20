@@ -45,6 +45,7 @@ pub(crate) struct StepAccumulator {
     pub(crate) service_tier: Option<crate::ServiceTier>,
     pub(crate) usage: TokenUsage,
     pub(crate) saw_usage: bool,
+    pub(crate) provider_charge: Option<f64>,
 }
 
 impl StepAccumulator {
@@ -117,6 +118,13 @@ impl StepAccumulator {
                         message: "tool arguments arrived before the tool call started".into(),
                     })?;
                 call.raw_arguments.push_str(&delta);
+            }
+            StreamChunk::ProviderCharge { usd } => {
+                // Usage and billing may arrive on different frames. Ignore
+                // invalid snapshots without losing the last valid total.
+                if usd.is_finite() && usd >= 0.0 {
+                    self.provider_charge = Some(usd);
+                }
             }
             StreamChunk::Usage(usage) => {
                 // Usage chunks are cumulative snapshots of the step, not deltas.

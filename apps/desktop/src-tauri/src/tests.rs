@@ -504,6 +504,8 @@ impl ScriptedTurn {
 /// order. Requests whose body carries the detached-titling system prompt are
 /// answered immediately with a mock title and never consume a scripted turn.
 pub(crate) struct MockProvider {
+    // Some scripts must name a real session ID returned by this runtime.
+    turns: Arc<Mutex<VecDeque<ScriptedTurn>>>,
     pub(crate) base_url: String,
     requests: Arc<Mutex<Vec<String>>>,
     /// Raw HTTP request heads (incl. Authorization) for header assertions (T16).
@@ -522,12 +524,13 @@ impl MockProvider {
         let request_heads = Arc::new(Mutex::new(Vec::new()));
         let task = tokio::spawn(accept_connections(
             listener,
-            turns,
+            Arc::clone(&turns),
             Arc::clone(&requests),
             Arc::clone(&request_heads),
         ));
         Self {
             base_url: format!("http://{address}"),
+            turns,
             requests,
             request_heads,
             task,
@@ -12342,10 +12345,12 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
     let overview = invoke_ipc(&webview, "get_settings_overview", json!({}))
         .expect("get_settings_overview IPC ok");
     let object = overview.as_object().expect("overview object");
-    assert_eq!(object.len(), 22, "exact overview keys: {object:?}");
+    assert_eq!(object.len(), 24, "exact overview keys: {object:?}");
     assert_eq!(overview["local_artifacts"], false);
     assert_eq!(overview["openai_decisions"], false);
     assert_eq!(overview["decisions_blocked"], false);
+    assert_eq!(overview["session_control"], false);
+    assert_eq!(overview["session_control_blocked"], false);
     assert_eq!(overview["format_on_edit"], false);
     assert_eq!(overview["formatter_count"], 0);
     assert_eq!(overview["websearch_provider"], "auto");
@@ -35825,6 +35830,94 @@ async fn classification_preference_is_global_and_respects_the_project_veto_witho
     runtime.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_control_settings_ipc_is_global_and_projects_can_only_veto() {
+    let provider = MockProvider::start(Vec::new()).await;
+    for veto in [false, true] {
+        let fixture = WorkspaceFixture::new(&provider.base_url);
+        let project = std::fs::read_to_string(&fixture.paths.project_config).unwrap();
+        let project = format!("session_control = {}\n{project}", !veto);
+        fixture.write_workspace_file("opencode.toml", &project);
+        std::fs::create_dir_all(fixture.paths.global_config.parent().unwrap()).unwrap();
+        std::fs::write(
+            &fixture.paths.global_config,
+            "auto_resume = false\nlocal_artifacts = true\n",
+        )
+        .unwrap();
+        let app = crate::with_commands(mock_builder())
+            .build(mock_context_with_updater_plugin())
+            .unwrap();
+        let (runtime, _sink) = start_runtime(&fixture).await;
+        app.manage(Arc::clone(&runtime));
+        let view = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let id = runtime.new_session().await.unwrap().session.id;
+        assert!(invoke_ipc(&view, "set_session_control", json!({"enabled":"true"})).is_err());
+        let initial = runtime.settings_overview().await.unwrap();
+        assert!(!initial.session_control && !initial.session_control_blocked);
+        for enabled in [true, true, false] {
+            let result =
+                invoke_ipc(&view, "set_session_control", json!({"enabled":enabled})).unwrap();
+            assert_eq!(result["session_control"], enabled);
+            assert_eq!(result["session_control_blocked"], enabled && veto);
+            assert_eq!(runtime.bootstrap().await.unwrap().session.unwrap().id, id);
+            let persisted: toml::Table =
+                toml::from_str(&std::fs::read_to_string(&fixture.paths.global_config).unwrap())
+                    .unwrap();
+            assert_eq!(persisted["session_control"].as_bool(), Some(enabled));
+            assert_eq!(persisted["auto_resume"].as_bool(), Some(false));
+            assert_eq!(persisted["local_artifacts"].as_bool(), Some(true));
+            assert_eq!(
+                std::fs::read_to_string(&fixture.paths.project_config).unwrap(),
+                project
+            );
+        }
+        runtime.shutdown().await;
+    }
+    assert_eq!(provider.request_count(), 0);
+    provider.shutdown().await;
+}
+
+#[tokio::test]
+async fn session_control_settings_refuse_busy_changes_and_restore_a_failed_rebuild() {
+    let provider = MockProvider::start(vec![ScriptedTurn::delayed(
+        text_turn("still running"),
+        Duration::from_secs(10),
+    )])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let path = &fixture.paths.global_config;
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let original = "session_control = true\n";
+    std::fs::write(path, original).unwrap();
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    let id = runtime.new_session().await.unwrap().session.id;
+    runtime.send_prompt("running").await.unwrap();
+    let busy = runtime.set_session_control(false).await.unwrap_err();
+    assert!(busy.contains("Finish running turns"), "{busy}");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+    assert!(runtime.bootstrap().await.unwrap().busy);
+    runtime.cancel_turn().await.unwrap();
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+
+    // An external edit to the saved flag must not mask a stale live opt-in.
+    let broken = "session_control = false\nreasoning_effort = 'bogus'\n";
+    std::fs::write(path, broken).unwrap();
+    let error = runtime.set_session_control(false).await.unwrap_err();
+    assert!(
+        error.contains("failed to apply the chat handoff preference"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read_to_string(path).unwrap(), broken);
+    std::fs::write(path, "session_control = false\n").unwrap();
+    let disabled = runtime.set_session_control(false).await.unwrap();
+    assert!(!disabled.session_control);
+    assert_eq!(runtime.bootstrap().await.unwrap().session.unwrap().id, id);
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
 #[tokio::test]
 async fn context_policy_follows_the_selected_runner_without_creating_one_for_a_draft() {
     let provider = MockProvider::start(Vec::new()).await;
@@ -35863,3 +35956,5 @@ async fn context_policy_follows_the_selected_runner_without_creating_one_for_a_d
     assert_eq!(provider.request_count(), 0);
     runtime.shutdown().await;
 }
+
+mod session_control;

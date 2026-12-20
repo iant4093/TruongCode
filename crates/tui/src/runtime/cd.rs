@@ -176,35 +176,10 @@ async fn change_directory(
             ))
         }
     };
-    let guarded = guard_workspace_path(ctx, input)?;
-    let target = super::strip_verbatim_prefix(guarded.canonical.clone());
+    let reviewed = ReviewedDirectory::review(ctx, input).await?;
     let workspace = normalize_path(&ctx.workspace_root);
-    let relative = target
-        .strip_prefix(&ctx.workspace_root)
-        .map_err(|_| unavailable())?;
-    let relative = if relative.as_os_str().is_empty() {
-        ".".to_owned()
-    } else {
-        let raw = relative.to_str().ok_or_else(unavailable)?;
-        if raw.contains(char::is_control) || (cfg!(unix) && raw.contains('\\')) {
-            return Err(unavailable());
-        }
-        normalize_path(relative)
-    };
-    let destination = normalize_path(&target);
-    let logical = normalize_path(&guarded.logical);
-    guarded
-        .check_permission(ctx, PermissionAction::Read)
-        .await?;
-    if destination != logical {
-        ctx.check_permission(PermissionAction::Read, destination.clone())
-            .await?;
-    }
-    if !target.is_dir() {
-        return Err(ToolError::InvalidInput(
-            "cd requires an existing directory.".into(),
-        ));
-    }
+    let relative = reviewed.relative();
+    let destination = normalize_path(&reviewed.target);
     let mut output = ToolOutput::text(format!(
         "Working directory from the next step: {destination}"
     ));
@@ -220,16 +195,11 @@ async fn change_directory(
     if ctx.cancel.is_cancelled() {
         return Err(ToolError::Cancelled);
     }
-    // Recheck the granted path after all permission prompts.
-    if super::strip_verbatim_prefix(guard_workspace_path(ctx, input)?.canonical) != target
-        || !target.is_dir()
-    {
-        return Err(unavailable());
-    }
+    reviewed.recheck(ctx)?;
     let saved = if manual {
-        repo.set_manual_directory(ctx.session_id, &workspace, &relative)
+        repo.set_manual_directory(ctx.session_id, &workspace, relative)
     } else {
-        repo.set_session_directory(ctx.session_id, ctx.message_id, &workspace, &relative)
+        repo.set_session_directory(ctx.session_id, ctx.message_id, &workspace, relative)
     };
     if !saved.map_err(|_| ToolError::Other("Could not save session directory.".into()))? {
         return Err(ToolError::InvalidInput(
@@ -237,4 +207,67 @@ async fn change_directory(
         ));
     }
     Ok(output)
+}
+
+/// A directory checked under the requesting session's read policy. Recheck
+/// after any subsequent user interaction and before saving the relative path.
+pub struct ReviewedDirectory {
+    input: String,
+    target: PathBuf,
+    relative: String,
+}
+
+impl ReviewedDirectory {
+    pub async fn review(ctx: &ToolContext, input: &str) -> Result<Self, ToolError> {
+        if input.trim().is_empty() || input.contains(char::is_control) {
+            return Err(unavailable());
+        }
+        let guarded = guard_workspace_path(ctx, input)?;
+        let target = super::strip_verbatim_prefix(guarded.canonical.clone());
+        let relative = target
+            .strip_prefix(&ctx.workspace_root)
+            .map_err(|_| unavailable())?;
+        let relative = if relative.as_os_str().is_empty() {
+            ".".to_owned()
+        } else {
+            let raw = relative.to_str().ok_or_else(unavailable)?;
+            if raw.contains(char::is_control) || (cfg!(unix) && raw.contains('\\')) {
+                return Err(unavailable());
+            }
+            normalize_path(relative)
+        };
+        let destination = normalize_path(&target);
+        let logical = normalize_path(&guarded.logical);
+        guarded
+            .check_permission(ctx, PermissionAction::Read)
+            .await?;
+        if destination != logical {
+            ctx.check_permission(PermissionAction::Read, destination.clone())
+                .await?;
+        }
+        if !target.is_dir() {
+            return Err(ToolError::InvalidInput(
+                "cd requires an existing directory.".into(),
+            ));
+        }
+        Ok(Self {
+            input: input.to_owned(),
+            target,
+            relative,
+        })
+    }
+
+    pub fn relative(&self) -> &str {
+        &self.relative
+    }
+
+    pub fn recheck(&self, ctx: &ToolContext) -> Result<(), ToolError> {
+        if super::strip_verbatim_prefix(guard_workspace_path(ctx, &self.input)?.canonical)
+            != self.target
+            || !self.target.is_dir()
+        {
+            return Err(unavailable());
+        }
+        Ok(())
+    }
 }

@@ -18,6 +18,7 @@ const INVALID: &str = "Malformed Responses stream event.";
 pub(super) struct Decoder {
     scope: Option<replay::Scope>,
     report_tier: bool,
+    pub(super) billing_source: Option<super::charge::Source>,
     transcript: replay::Transcript,
     response_id: String,
     // Positions determine dispatch order. Item IDs route argument deltas,
@@ -566,6 +567,12 @@ impl Decoder {
             if let Some(tier) = tier {
                 chunks.push(StreamChunk::ServiceTier(tier));
             }
+        }
+        if let Some(charge) = self
+            .billing_source
+            .and_then(|source| source.reported(&response["usage"]))
+        {
+            chunks.push(charge);
         }
         if let Some(usage) = response["usage"].as_object() {
             let count = |n: Option<&Value>| n.and_then(super::value_as_u32).unwrap_or_default();

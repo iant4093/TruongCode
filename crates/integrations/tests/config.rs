@@ -2523,6 +2523,33 @@ fn decisions_require_global_opt_in_and_allow_project_veto_only() {
 }
 
 #[test]
+fn session_controls_require_global_opt_in_and_allow_project_veto_only() {
+    for (global, project, enabled) in [
+        ("", "", false),
+        ("", "true", false),
+        ("false", "true", false),
+        ("'yes'", "true", false),
+        ("true", "", true),
+        ("true", "true", true),
+        ("true", "false", false),
+        ("true", "'bad'", false),
+    ] {
+        let f = Fixture::new();
+        if !global.is_empty() {
+            f.write_global(&format!("session_control = {global}\n"));
+        }
+        if !project.is_empty() {
+            f.write_project(&format!("session_control = {project}\n"));
+        }
+        assert_eq!(
+            load_config(&f.paths).unwrap().session_control,
+            enabled,
+            "global {global:?} project {project:?}"
+        );
+    }
+}
+
+#[test]
 fn model_editing_strategy_is_route_specific_and_customizable() {
     use opencode_core::{EditTools, ModelCatalog};
     use opencode_integrations::config::merge_model_catalogs;

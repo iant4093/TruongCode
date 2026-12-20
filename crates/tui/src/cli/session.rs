@@ -2,6 +2,7 @@
 
 use clap::{Args, Subcommand, ValueEnum};
 use opencode_core::normalize_path;
+use opencode_storage::fork_origin::{read_session_lineage, ForkBoundary};
 use opencode_storage::repository::SqliteRepository;
 use serde_json::json;
 use uuid::Uuid;
@@ -50,6 +51,15 @@ struct ArchiveArgs {
 enum Operation {
     /// List or search top-level conversations in this workspace, newest first.
     List(ListArgs),
+    /// Show the direct fork source and copies in this workspace.
+    Lineage {
+        /// UUID of a top-level conversation.
+        #[arg(value_name = "UUID")]
+        id: Uuid,
+        /// Output fork IDs, source boundaries and copied message counts as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Export a session as JSON to stdout or a file (same as `export`).
     Export(ExportArgs),
     /// Import a JSON export as a new local session (same as `import`).
@@ -83,6 +93,7 @@ pub(super) async fn command(args: SessionArgs) -> Result<i32, CliError> {
                 .or_else(|| options.search.is_none().then_some(100));
             return sessions_command(options, true).await;
         }
+        Operation::Lineage { id, json } => return lineage_command(id, json),
         Operation::Export(args) => return export_command(args).await,
         Operation::Import(args) => return import_command(args).await,
         Operation::Archive(args) => return archive_command(args, true),
@@ -153,4 +164,51 @@ pub(super) fn set_archived(
         return Err(unavailable(id));
     }
     Ok(())
+}
+
+fn lineage_command(id: Uuid, json: bool) -> Result<i32, CliError> {
+    use std::io::{self, Write};
+
+    let workspace = runtime::current_workspace_root()?;
+    let path = runtime::database_path(&runtime::config_paths(&workspace)?);
+    let links = read_session_lineage(&path, id, &normalize_path(&workspace))?
+        .ok_or_else(|| unavailable(id))?;
+    let mut output = io::stdout().lock();
+    if json {
+        writeln!(output, "{}", serde_json::to_string(&links)?)?;
+        return Ok(EXIT_SUCCESS);
+    }
+    writeln!(output, "Session {id}")?;
+    if let Some(origin) = links.origin {
+        writeln!(
+            output,
+            "Forked from {} · {}",
+            origin.session_id,
+            boundary_label(origin.boundary, origin.copied_messages)
+        )?;
+    } else {
+        writeln!(output, "No recorded fork source in this workspace.")?;
+    }
+    if links.forks.is_empty() {
+        writeln!(output, "No direct forks in this workspace.")?;
+    }
+    for fork in links.forks {
+        writeln!(
+            output,
+            "Fork {} · {}",
+            fork.session_id,
+            boundary_label(fork.boundary, fork.copied_messages)
+        )?;
+    }
+    Ok(EXIT_SUCCESS)
+}
+
+fn boundary_label(boundary: ForkBoundary, count: u64) -> String {
+    let location = match boundary {
+        ForkBoundary::Before { message_id } => format!("before {message_id}"),
+        ForkBoundary::Through { message_id } => format!("through {message_id}"),
+        ForkBoundary::Empty => "empty source".to_owned(),
+    };
+    let noun = if count == 1 { "message" } else { "messages" };
+    format!("{location} · {count} {noun} copied")
 }

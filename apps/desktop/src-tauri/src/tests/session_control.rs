@@ -1,0 +1,506 @@
+use super::*;
+use opencode_core::PermissionRequest;
+use opencode_storage::repository::{NewSession, SqliteRepository};
+
+fn enabled(provider: &MockProvider) -> WorkspaceFixture {
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let config = &fixture.paths.global_config;
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(config, "session_control = true\n").unwrap();
+    fixture
+}
+
+fn tool(value: Value) -> ScriptedTurn {
+    ScriptedTurn::new(tool_use_turn("handoff_1", "session_control", &value))
+}
+fn script(provider: &MockProvider, turns: Vec<ScriptedTurn>) {
+    provider.turns.lock().unwrap().extend(turns);
+}
+fn answer() -> ScriptedTurn {
+    ScriptedTurn::new(text_turn("Finished."))
+}
+fn repo(f: &WorkspaceFixture) -> SqliteRepository {
+    SqliteRepository::open(import_file_path(f)).unwrap()
+}
+
+async fn approval(sink: &RecordingSink, id: Uuid) -> PermissionRequest {
+    let event=wait_for_event(sink,|event|matches!(event,AgentEvent::PermissionRequested{request} if request.session_id==id && request.target.starts_with("session://")),EVENT_TIMEOUT).await;
+    if let Some(AgentEvent::PermissionRequested { request }) = event {
+        return request;
+    }
+    panic!("Missing session approval for {id}: {:?}", sink.events());
+}
+
+async fn allow(app: &AppRuntime, request: &PermissionRequest) {
+    assert_eq!(request.action, PermissionAction::Subagent);
+    assert!(!app
+        .reply_permission(&request.id.to_string(), PermissionDecision::AllowAlways)
+        .await
+        .unwrap());
+    assert!(app
+        .reply_permission(&request.id.to_string(), PermissionDecision::Allow)
+        .await
+        .unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn create_asks_before_writing_and_announces_a_separate_primary_without_activating_it() {
+    let provider=MockProvider::start(vec![
+        tool(json!({"action":"create","title":"Review notes","directory":"docs","agent":"plan","model":CHEAP_MODEL})),
+        answer()
+    ]).await;
+    let fixture = enabled(&provider);
+    std::fs::create_dir(fixture.workspace.join("docs")).unwrap();
+    let (app, sink) = start_runtime(&fixture).await;
+    let source = app
+        .send_prompt("Set up the alternate chat")
+        .await
+        .unwrap()
+        .session_id;
+    let read=wait_for_event(&sink,|event|matches!(event,AgentEvent::PermissionRequested{request} if request.action==PermissionAction::Read),EVENT_TIMEOUT).await;
+    let Some(AgentEvent::PermissionRequested { request: read }) = read else {
+        panic!("Expected an independent folder permission")
+    };
+    assert!(read.target.ends_with("/docs"));
+    assert_eq!(repo(&fixture).list_sessions().unwrap().len(), 1);
+    assert!(app
+        .reply_permission(&read.id.to_string(), PermissionDecision::Allow)
+        .await
+        .unwrap());
+    let request = approval(&sink, source).await;
+    let details = request.description.as_deref().unwrap();
+    for expected in ["docs", "Plan", CHEAP_MODEL, "Review notes"] {
+        assert!(details.contains(expected), "{details}");
+    }
+    assert_eq!(request.target, "session://create");
+    let db = repo(&fixture);
+    assert_eq!(db.list_sessions().unwrap().len(), 1);
+    allow(&app, &request).await;
+    wait_for_turn_finished(&sink, source, EVENT_TIMEOUT).await;
+    let view = wait_until_idle(&app, EVENT_TIMEOUT).await;
+    assert_eq!(view.session.unwrap().id, source);
+    let target = db
+        .list_sessions()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.id != source)
+        .unwrap();
+    assert_eq!(target.title, "Review notes");
+    assert_eq!(target.parent_id, None);
+    assert_eq!(target.mode, AgentMode::Plan);
+    assert_eq!(target.model_id, CHEAP_MODEL);
+    assert_eq!(
+        db.session_directory(target.id, &target.workspace_path)
+            .unwrap()
+            .as_deref(),
+        Some("docs")
+    );
+    assert!(db.load_messages(target.id).unwrap().is_empty());
+    assert!(sink.events().iter().any(|e|matches!(e,AgentEvent::SessionHandoff{session_id,source_session_id,prompt:None,..} if *session_id==target.id && *source_session_id==source)));
+    assert_eq!(non_title_requests(&provider).len(), 2);
+    app.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reviewed_prompt_starts_one_attributed_turn_and_never_changes_the_active_chat() {
+    for create in [false, true] {
+        let provider = MockProvider::start(vec![]).await;
+        let fixture = enabled(&provider);
+        let (app, sink) = start_runtime(&fixture).await;
+        let id = app.new_session().await.unwrap().session.id;
+        let action = if create {
+            json!({"action":"create","title":"Test plan","prompt":"Review line one\nThen line two"})
+        } else {
+            app.new_session().await.unwrap();
+            json!({"action":"prompt","session_id":id,"text":"Review line one\nThen line two"})
+        };
+        script(&provider, vec![tool(action), answer(), answer()]);
+        let source = app
+            .send_prompt("Request the review")
+            .await
+            .unwrap()
+            .session_id;
+        let request = approval(&sink, source).await;
+        let details = request.description.as_ref().unwrap();
+        assert!(details.contains("Review line one\nThen line two"));
+        assert!(details.contains("charges"));
+        assert!(!request.target.contains("Review"));
+        assert_eq!(non_title_requests(&provider).len(), 1);
+        allow(&app, &request).await;
+        let event = wait_for_event(
+            &sink,
+            |e| {
+                matches!(
+                    e,
+                    AgentEvent::SessionHandoff {
+                        prompt: Some(_),
+                        ..
+                    }
+                )
+            },
+            EVENT_TIMEOUT,
+        )
+        .await;
+        let Some(AgentEvent::SessionHandoff {
+            session_id,
+            source_session_id,
+            prompt: Some(prompt),
+            ..
+        }) = event
+        else {
+            panic!("Missing handoff: {:?}", sink.events());
+        };
+        assert_eq!(source_session_id, source);
+        assert_ne!(session_id, source);
+        if !create {
+            assert_eq!(session_id, id);
+        }
+        assert!(prompt.contains(&source.to_string()));
+        assert!(prompt.ends_with("Review line one\nThen line two"));
+        wait_for_turn_finished(&sink, session_id, EVENT_TIMEOUT).await;
+        let view = wait_until_idle(&app, EVENT_TIMEOUT).await;
+        assert_eq!(view.session.unwrap().id, source);
+        let history = repo(&fixture).load_messages(session_id).unwrap();
+        let users: Vec<_> = history.iter().filter(|m| m.role == Role::User).collect();
+        assert_eq!(users.len(), 1);
+        assert!(matches!(users[0].parts.as_slice(),[MessagePart::Text{text}] if text==&prompt));
+        assert_eq!(non_title_requests(&provider).len(), 3);
+        app.shutdown().await;
+        provider.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_handoffs_respect_denial_opt_out_model_switch_and_source_cancellation() {
+    for case in ["deny", "veto", "stale", "cancel"] {
+        let provider = MockProvider::start(vec![]).await;
+        let fixture = enabled(&provider);
+        let (app, sink) = start_runtime(&fixture).await;
+        let target = app.new_session().await.unwrap().session.id;
+        let source = app.new_session().await.unwrap().session.id;
+        script(
+            &provider,
+            vec![
+                tool(json!({"action":"prompt","session_id":target,"text":"Run expensive checks"})),
+                answer(),
+            ],
+        );
+        assert_eq!(
+            app.send_prompt("Ask a separate chat")
+                .await
+                .unwrap()
+                .session_id,
+            source
+        );
+        let request = approval(&sink, source).await;
+        let db = repo(&fixture);
+        match case {
+            "deny" => assert!(app
+                .reply_permission(&request.id.to_string(), PermissionDecision::Deny)
+                .await
+                .unwrap()),
+            "veto" => {
+                let project = &fixture.paths.project_config;
+                let text = std::fs::read_to_string(project).unwrap();
+                std::fs::write(project, format!("session_control = false\n{text}")).unwrap();
+                allow(&app, &request).await;
+            }
+            "stale" => {
+                db.update_session_model(target, CHEAP_MODEL).unwrap();
+                allow(&app, &request).await;
+            }
+            _ => {
+                app.cancel_turn().await.unwrap();
+            }
+        }
+        wait_for_turn_finished(&sink, source, EVENT_TIMEOUT).await;
+        wait_until_idle(&app, EVENT_TIMEOUT).await;
+        assert!(db.load_messages(target).unwrap().is_empty(), "{case}");
+        assert!(
+            !sink
+                .events()
+                .iter()
+                .any(|e| matches!(e, AgentEvent::SessionHandoff { .. })),
+            "{case}"
+        );
+        assert_eq!(
+            non_title_requests(&provider).len(),
+            if case == "cancel" { 1 } else { 2 },
+            "{case}"
+        );
+        app.shutdown().await;
+        provider.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_worker_foreign_archived_self_credentials_and_unsafe_text_never_reach_review() {
+    let provider = MockProvider::start(vec![]).await;
+    let fixture = enabled(&provider);
+    let (app, sink) = start_runtime(&fixture).await;
+    let db = repo(&fixture);
+    let target = app.new_session().await.unwrap().session.id;
+    let source = app.new_session().await.unwrap().session.id;
+    let workspace = db.get_session(source).unwrap().unwrap().workspace_path;
+    let child = db
+        .create_session(&NewSession::new(&workspace, TEST_MODEL).with_parent_id(target))
+        .unwrap();
+    let foreign = db
+        .create_session(&NewSession::new(
+            fixture.add_workspace("other").to_string_lossy(),
+            TEST_MODEL,
+        ))
+        .unwrap();
+    let archived = db
+        .create_session(&NewSession::new(&workspace, TEST_MODEL))
+        .unwrap();
+    db.set_session_archived(archived.id, true).unwrap();
+    let cases = [
+        json!({"action":"prompt","session_id":child.id,"text":"no"}),
+        json!({"action":"prompt","session_id":source,"text":"no"}),
+        json!({"action":"prompt","session_id":foreign.id,"text":"no"}),
+        json!({"action":"prompt","session_id":archived.id,"text":"no"}),
+        json!({"action":"prompt","session_id":target,"text":"echo desktop-test-key"}),
+        json!({"action":"create","title":"Do\u{202e} not approve"}),
+        json!({"action":"prompt","session_id":target,"text":"a".repeat(4097)}),
+        json!({"action":"create","directory":"../other"}),
+        json!({"action":"create","model":"not-a-model"}),
+        json!({"action":"interrupt","session_id":target,"text":"ignored?"}),
+    ];
+    for action in cases {
+        let start = sink.events().len();
+        script(&provider, vec![tool(action.clone()), answer()]);
+        app.send_prompt("Check validation").await.unwrap();
+        wait_for_turn_finished_from(&sink, source, start, EVENT_TIMEOUT).await;
+        wait_until_idle(&app, EVENT_TIMEOUT).await;
+        let events = sink.events();
+        assert!(
+            !events.iter().skip(start).any(|e| matches!(
+                e,
+                AgentEvent::PermissionRequested { .. } | AgentEvent::SessionHandoff { .. }
+            )),
+            "{action}"
+        );
+        assert!(
+            events
+                .iter()
+                .skip(start)
+                .any(|e| matches!(e, AgentEvent::ToolCallCompleted { is_error: true, .. })),
+            "{action}"
+        );
+    }
+    assert_eq!(db.list_sessions().unwrap().len(), 5);
+    for id in [child.id, target, foreign.id, archived.id] {
+        assert!(db.load_messages(id).unwrap().is_empty());
+    }
+    app.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reviewed_active_chat_requests_steer_or_wait_and_cancel_without_crossing_turns() {
+    for action in ["queue", "steer", "interrupt", "cancel_wait"] {
+        let provider = MockProvider::start(vec![]).await;
+        let fixture = enabled(&provider);
+        let (app, sink) = start_runtime(&fixture).await;
+        let target = app.new_session().await.unwrap().session.id;
+        let source = app.new_session().await.unwrap().session.id;
+        let db = repo(&fixture);
+        db.update_session_title(target, "Background task").unwrap();
+        let payload = if action == "interrupt" {
+            json!({"action":"interrupt","session_id":target})
+        } else {
+            json!({"action":"prompt","session_id":target,"text":"Look again","queue":action!="steer"})
+        };
+        script(
+            &provider,
+            vec![
+                ScriptedTurn::new(write_tool_turn("pending.txt", "before")),
+                tool(payload),
+                answer(),
+                answer(),
+                answer(),
+            ],
+        );
+        app.send_prompt_to_session(&target.to_string(), "Edit this file")
+            .await
+            .unwrap();
+        let pending = wait_for_pending_permission(&app).await;
+        app.send_prompt("Pass this on").await.unwrap();
+        let request = approval(&sink, source).await;
+        assert!(request
+            .description
+            .as_deref()
+            .unwrap()
+            .contains(&target.to_string()));
+        allow(&app, &request).await;
+        if action == "interrupt" {
+            assert!(matches!(
+                wait_for_turn_finished(&sink, target, EVENT_TIMEOUT).await,
+                AgentEvent::TurnFinished {
+                    reason: TurnStopReason::Cancelled,
+                    ..
+                }
+            ));
+            assert!(!fixture.workspace.join("pending.txt").exists());
+        } else {
+            if action == "steer" {
+                wait_for_turn_finished(&sink, source, EVENT_TIMEOUT).await;
+            } else if action == "cancel_wait" {
+                app.cancel_session_turn(&source.to_string()).await.unwrap();
+                wait_for_turn_finished(&sink, source, EVENT_TIMEOUT).await;
+            }
+            assert!(!sink
+                .events()
+                .iter()
+                .any(|e| matches!(e, AgentEvent::SessionHandoff { .. })));
+            assert!(app
+                .reply_permission(&pending.id.to_string(), PermissionDecision::Allow)
+                .await
+                .unwrap());
+            if action == "queue" {
+                let delivered=wait_for_event(&sink,|e|matches!(e,AgentEvent::SessionHandoff{session_id,prompt:Some(text),..} if *session_id==target && text.contains("Look again")),EVENT_TIMEOUT).await;
+                assert!(delivered.is_some(), "{:?}", sink.events());
+            }
+        }
+        let end = wait_until_idle(&app, EVENT_TIMEOUT).await;
+        assert_eq!(end.session.unwrap().id, source);
+        let history = db.load_messages(target).unwrap();
+        let forwarded=history.iter().filter(|m|m.role==Role::User && m.parts.iter().any(|part|matches!(part,MessagePart::Text{text} if text.contains("Look again")))).count();
+        assert_eq!(
+            forwarded,
+            usize::from(matches!(action, "steer" | "queue")),
+            "{action}"
+        );
+        if action == "steer" {
+            assert!(sink.events().iter().any(|e|matches!(e,AgentEvent::SteerInjected{session_id,text,..} if *session_id==target && text.contains("Look again"))));
+        }
+        app.shutdown().await;
+        provider.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupt_reviews_exact_jobs_including_children_and_does_not_wake_them_again() {
+    use opencode_core::background_shells::{
+        BackgroundShells, KillReason, ShellCompletion, ShellEntry, ShellStatus,
+    };
+
+    for replace in [false, true] {
+        let provider = MockProvider::start(Vec::new()).await;
+        let fixture = enabled(&provider);
+        let (app, sink) = start_runtime(&fixture).await;
+        let target = app.new_session().await.unwrap().session.id;
+        let source = app.new_session().await.unwrap().session.id;
+        let db = repo(&fixture);
+        let root = db.get_session(source).unwrap().unwrap().workspace_path;
+        let child = db
+            .create_session(&NewSession::new(&root, TEST_MODEL).with_parent_id(target))
+            .unwrap()
+            .id;
+        let jobs = BackgroundShells::global();
+        let start = |id, dir: &str| {
+            let job = Arc::new(ShellEntry::new(id, PathBuf::from(dir), "opaque job", None));
+            jobs.register(job.clone()).unwrap();
+            job
+        };
+        let parent_job = start(target, &root);
+        let child_job = start(child, &root);
+        let other_job = start(source, &root);
+        let foreign = start(target, "/not-the-active-workspace");
+        script(
+            &provider,
+            vec![
+                tool(json!({"action":"interrupt","session_id":target})),
+                answer(),
+            ],
+        );
+        app.send_prompt("Stop the background tasks in the other chat")
+            .await
+            .unwrap();
+        let request = approval(&sink, source).await;
+        assert!(request
+            .description
+            .as_ref()
+            .unwrap()
+            .contains("2 running background"));
+        assert!(!request.description.as_ref().unwrap().contains("opaque job"));
+        assert_eq!(child_job.kill_reason(), None);
+        let mut extra = None;
+        if replace {
+            extra = Some(start(target, &root));
+        }
+        allow(&app, &request).await;
+        wait_for_turn_finished(&sink, source, EVENT_TIMEOUT).await;
+        for job in [&parent_job, &child_job] {
+            assert_eq!(job.kill_reason(), (!replace).then_some(KillReason::Killed));
+            assert_eq!(
+                job.claim_notice(),
+                replace,
+                "only actually stopped jobs consume their notices"
+            );
+        }
+        if let Some(job) = &extra {
+            assert_eq!(job.kill_reason(), None);
+        }
+        assert_eq!(other_job.kill_reason(), None);
+        assert_eq!(foreign.kill_reason(), None);
+        for job in [parent_job, child_job, other_job, foreign]
+            .into_iter()
+            .chain(extra)
+        {
+            job.claim_notice();
+            job.finish(ShellCompletion {
+                status: ShellStatus::Killed,
+                exit_code: None,
+                signal: None,
+                completed_at: opencode_core::now_millis(),
+            });
+        }
+        for id in [target, child, source] {
+            assert_eq!(jobs.pending_notice_count(id), 0);
+            jobs.remove_finished(id);
+        }
+        app.shutdown().await;
+        provider.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handoff_tool_requires_global_consent_and_build_mode_on_the_actual_wire() {
+    for (enabled_in_host, mode, expected) in [
+        (false, AgentMode::Build, false),
+        (true, AgentMode::Plan, false),
+        (true, AgentMode::Explore, false),
+        (true, AgentMode::Build, true),
+    ] {
+        let provider = MockProvider::start(vec![answer()]).await;
+        let fixture = if enabled_in_host {
+            enabled(&provider)
+        } else {
+            WorkspaceFixture::new(&provider.base_url)
+        };
+        let (app, sink) = start_runtime(&fixture).await;
+        let source = app.new_session().await.unwrap().session.id;
+        app.switch_mode(mode).await.unwrap();
+        app.send_prompt("Check available tools").await.unwrap();
+        wait_for_turn_finished(&sink, source, EVENT_TIMEOUT).await;
+        let requests = non_title_requests(&provider);
+        assert_eq!(requests.len(), 1);
+        let body: Value = serde_json::from_str(&requests[0]).unwrap();
+        let count = body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry["name"] == "session_control")
+            .count();
+        assert_eq!(
+            count,
+            usize::from(expected),
+            "host={enabled_in_host} mode={mode:?}"
+        );
+        app.shutdown().await;
+        provider.shutdown().await;
+    }
+}

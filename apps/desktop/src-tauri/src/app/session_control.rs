@@ -1,0 +1,781 @@
+//! User-reviewed handoffs between independent primary chats in this desktop.
+//! A permit belongs to one running source and one reviewed destination. The
+//! tool never owns the host, a detached scheduler or a destination transcript.
+use super::{
+    subtree_session_ids, AgentMode, AgentRunner, AppRuntime, BackgroundShells, Inner, NewSession,
+    Runtime, SessionRecord, DEFAULT_AGENT_ID,
+};
+use opencode_core::{
+    background_shells::{KillReason, ShellEntry},
+    AgentEvent, ModelSpec, PermissionAction, ProviderSpec, Tool, ToolContext, ToolDefinition,
+    ToolError, ToolOutput,
+};
+use opencode_integrations::config::{load_config, CustomAgentDefinition};
+use opencode_tui::runtime::ReviewedDirectory;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{
+    sync::{Arc, Weak},
+    time::Duration,
+};
+use uuid::Uuid;
+
+pub(super) const CHANGED: &str =
+    "The reviewed chat, model, permissions or running work changed. No prompt was sent.";
+const UNAVAILABLE: &str = "Choose another unarchived primary chat in the same workspace.";
+const FORWARD: &str =
+    "Cannot safely forward this text. Remove credentials and control characters before retrying.";
+const WAIT: Duration = Duration::from_secs(90);
+
+fn refused(message: &str) -> ToolError {
+    ToolError::InvalidInput(message.into())
+}
+fn changed() -> ToolError {
+    refused(CHANGED)
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum Action {
+    Create {
+        title: Option<String>,
+        directory: Option<String>,
+        agent: Option<String>,
+        model: Option<String>,
+        prompt: Option<String>,
+    },
+    Prompt {
+        session_id: Uuid,
+        text: String,
+        #[serde(default)]
+        queue: bool,
+    },
+    Interrupt {
+        session_id: Uuid,
+    },
+}
+
+fn clean(text: &str, max: usize, multiline: bool) -> bool {
+    !text.trim().is_empty() && text.chars().count() <= max
+        && !text.chars().any(|c| {
+            (c.is_control() && !(multiline && matches!(c,'\n'|'\t')))
+                || matches!(c,'\u{061c}'|'\u{200b}'|'\u{200e}'|'\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}'|'\u{feff}')
+        })
+}
+
+impl Action {
+    fn validate(&self, runtime: &Runtime) -> Result<(), ToolError> {
+        let mut fields = vec![];
+        match self {
+            Self::Create {
+                title,
+                directory,
+                agent,
+                model,
+                prompt,
+            } => {
+                for (field, limit, multiline) in [
+                    (title, 120, false),
+                    (directory, 1024, false),
+                    (agent, 64, false),
+                    (model, 256, false),
+                    (prompt, 4096, true),
+                ] {
+                    if let Some(s) = field {
+                        fields.push((s, limit, multiline));
+                    }
+                }
+            }
+            Self::Prompt { text, .. } => fields.push((text, 4096, true)),
+            Self::Interrupt { .. } => {}
+        }
+        if fields.into_iter().any(|(s, limit, multiline)| {
+            !clean(s, limit, multiline) || !runtime.can_forward_verbatim(s)
+        }) {
+            return Err(refused(FORWARD));
+        }
+        Ok(())
+    }
+}
+
+/// A weak origin prevents a cancelled or replaced turn from completing a
+/// previously approved operation, even when the same chat starts again.
+struct Origin {
+    id: Uuid,
+    runner: Weak<AgentRunner>,
+    call: Weak<()>,
+    runtime: Arc<Runtime>,
+}
+impl Origin {
+    fn capture(state: &Inner, ctx: &ToolContext, call: &Arc<()>) -> Result<Self, ToolError> {
+        let turn = state.running.get(&ctx.session_id).ok_or_else(changed)?;
+        let origin = Self {
+            id: ctx.session_id,
+            call: Arc::downgrade(call),
+            runner: Arc::downgrade(&turn.runner),
+            runtime: turn.runtime.clone(),
+        };
+        if turn.runtime.workspace_root != ctx.workspace_root || !origin.current(state) {
+            return Err(changed());
+        }
+        Ok(origin)
+    }
+
+    fn current(&self, state: &Inner) -> bool {
+        self.call.strong_count() != 0
+            && !state.retired
+            && !state.transitioning
+            && !state.display_switching
+            && state
+                .runtime
+                .as_ref()
+                .is_some_and(|active| active.workspace_root == self.runtime.workspace_root)
+            && state.running.get(&self.id).is_some_and(|turn| {
+                turn.command_parent.is_none()
+                    && self.runner.ptr_eq(&Arc::downgrade(&turn.runner))
+                    && !turn.runner.is_cancelled()
+                    && turn.runner.mode() == AgentMode::Build
+            })
+            && self.runtime.loaded.config.session_control
+            && load_config(&self.runtime.loaded.paths).is_ok_and(|cfg| cfg.session_control)
+            && primary(&self.runtime, self.id).is_ok()
+    }
+
+    async fn approve(
+        &self,
+        ctx: &ToolContext,
+        action: &str,
+        description: String,
+    ) -> Result<(), ToolError> {
+        let workspace = &self.runtime.workspace_key;
+        if !clean(workspace, 4096, false) {
+            return Err(changed());
+        }
+        let description = format!("Workspace {workspace}\n{description}");
+        if !self.runtime.can_forward_verbatim(&description) {
+            return Err(refused(FORWARD));
+        }
+        ctx.check_permission_with_description(
+            PermissionAction::Subagent,
+            format!("session://{action}"),
+            Some(description),
+        )
+        .await?;
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        Ok(())
+    }
+}
+
+fn primary(runtime: &Runtime, id: Uuid) -> Result<SessionRecord, ToolError> {
+    let repo = &runtime.repository;
+    let row = repo
+        .get_session(id)
+        .map_err(|_| changed())?
+        .ok_or_else(|| refused(UNAVAILABLE))?;
+    if row.workspace_path != runtime.workspace_key
+        || row.parent_id.is_some()
+        || repo.session_archives().map_err(|_| changed())?.get(&id) == Some(&true)
+    {
+        return Err(refused(UNAVAILABLE));
+    }
+    Ok(row)
+}
+
+#[derive(PartialEq)]
+struct Route {
+    agent: String,
+    definition: Option<CustomAgentDefinition>,
+    model: ModelSpec,
+    provider: ProviderSpec,
+}
+
+impl Route {
+    fn resolve(runtime: &Runtime, agent: &str, model_id: &str) -> Result<Self, ToolError> {
+        let definition = if agent == DEFAULT_AGENT_ID {
+            None
+        } else {
+            Some(
+                runtime
+                    .custom_primary_agent(agent)
+                    .ok_or_else(changed)?
+                    .definition
+                    .clone(),
+            )
+        };
+        let effective = definition
+            .as_ref()
+            .and_then(|d| d.model.as_deref())
+            .unwrap_or(model_id);
+        let selected = runtime
+            .loaded
+            .resolve_model(effective)
+            .map_err(|_| changed())?;
+        if !clean(agent, 64, false)
+            || !clean(&selected.model.id, 256, false)
+            || !clean(&selected.provider.id, 80, false)
+            || runtime.loaded.catalog.model(model_id).is_none()
+            || selected.model.retired_replacement.is_some()
+        {
+            return Err(changed());
+        }
+        Ok(Self {
+            agent: agent.to_owned(),
+            definition,
+            model: selected.model.clone(),
+            provider: selected.provider.clone(),
+        })
+    }
+
+    fn stored(runtime: &Runtime, row: &SessionRecord) -> Result<Self, ToolError> {
+        let agent = runtime
+            .repository
+            .get_session_agent(row.id)
+            .map_err(|_| changed())?;
+        Self::resolve(
+            runtime,
+            agent.as_deref().unwrap_or(DEFAULT_AGENT_ID),
+            &row.model_id,
+        )
+    }
+
+    fn preview(&self, mode: AgentMode) -> String {
+        format!(
+            "Agent {} · {mode:?} · {}/{}",
+            self.agent, self.provider.id, self.model.id
+        )
+    }
+}
+
+/// Revalidated before reserving the turn and again when its actual runtime
+/// and exact provider are ready. No fallback model can consume this permit.
+pub(super) struct Permit {
+    pub(super) source_id: Uuid,
+    origin: Origin,
+    destination: SessionRecord,
+    route: Route,
+    directory: Option<String>,
+    prompt: String,
+}
+
+impl Permit {
+    pub(super) fn agent(&self) -> String {
+        self.route.agent.clone()
+    }
+
+    pub(super) fn matches(
+        &self,
+        state: &Inner,
+        runtime: &Runtime,
+        row: Option<&SessionRecord>,
+    ) -> bool {
+        let id = self.destination.id;
+        self.origin.current(state)
+            && runtime.loaded.config.session_control
+            && runtime.workspace_root == self.origin.runtime.workspace_root
+            && row == Some(&self.destination)
+            && !state.running.contains_key(&id)
+            && primary(runtime, id).is_ok_and(|current| current == self.destination)
+            && Route::stored(runtime, &self.destination).is_ok_and(|route| route == self.route)
+            && runtime
+                .repository
+                .session_directory(id, &runtime.workspace_key)
+                .is_ok_and(|dir| dir == self.directory)
+            && runtime.can_forward_verbatim(&self.prompt)
+    }
+    pub(super) fn matches_runner(
+        &self,
+        agent: &str,
+        mode: AgentMode,
+        runner: &AgentRunner,
+    ) -> bool {
+        agent == self.route.agent
+            && mode == self.destination.mode
+            && runner.mode() == mode
+            && runner.config().model == self.route.model
+            && runner.config().session_id == self.destination.id
+    }
+    async fn deliver(self, app: Arc<AppRuntime>) -> Result<ToolOutput, ToolError> {
+        let id = self.destination.id;
+        // Keep reservation cleanup alive if the calling provider is
+        // cancelled while the destination's runtime is being built.
+        tokio::spawn(async move {
+            app.start_guarded_turn(
+                Some(id),
+                Some(&self.prompt),
+                vec![],
+                None,
+                None,
+                Some(&self),
+            )
+            .await
+        })
+        .await
+        .map_err(|_| changed())?
+        .map_err(|_| changed())?;
+        Ok(ToolOutput::text(format!("Started a turn in chat {id}.")))
+    }
+}
+
+pub(super) fn announce(
+    runtime: &Runtime,
+    row: &SessionRecord,
+    source_session_id: Uuid,
+    prompt: Option<&str>,
+) {
+    runtime.events.publish(AgentEvent::SessionHandoff {
+        session_id: row.id,
+        source_session_id,
+        title: row.title.clone(),
+        workspace_path: row.workspace_path.clone(),
+        mode: row.mode,
+        model_id: row.model_id.clone(),
+        created_at: row.created_at,
+        prompt: prompt.map(str::to_owned),
+    });
+}
+
+pub(super) struct SessionTool(Weak<AppRuntime>);
+impl SessionTool {
+    pub(super) fn new(app: Weak<AppRuntime>) -> Self {
+        Self(app)
+    }
+}
+
+#[async_trait::async_trait]
+impl Tool for SessionTool {
+    fn name(&self) -> &str {
+        "session_control"
+    }
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition::new(self.name(),
+            "Only when the user explicitly requests cross-chat work, create, prompt or interrupt another independent primary chat in this workspace. Each request needs individual approval. Use subagent for ordinary delegation. Create accepts optional title, existing directory, agent, catalog model and prompt. Prompt requires session_id and text, steers a running turn unless queue is true (wait up to 90 seconds). Interrupt stops the reviewed turn and its running jobs. Never forward credentials. No response is sent back automatically.",
+            json!({"type":"object","additionalProperties":false,"required":["action"],"properties":{
+                "action":{"type":"string","enum":["create","prompt","interrupt"]},
+                "session_id":{"type":"string","format":"uuid"},
+                "title":{"type":"string","maxLength":120},
+                "directory":{"type":"string","maxLength":1024},
+                "agent":{"type":"string","maxLength":64},
+                "model":{"type":"string","maxLength":256},
+                "prompt":{"type":"string","maxLength":4096},
+                "text":{"type":"string","maxLength":4096},
+                "queue":{"type":"boolean"}
+            }}))
+    }
+    fn permission_action(&self) -> Option<PermissionAction> {
+        Some(PermissionAction::Subagent)
+    }
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        ctx.ensure_writable()?;
+        let action: Action = serde_json::from_value(args)
+            .map_err(|error| ToolError::InvalidArguments(format!("Invalid arguments: {error}")))?;
+        let app = self.0.upgrade().ok_or_else(changed)?;
+        // If the tool is dropped during runtime startup, its cleanup task
+        // can still release the reservation, but cannot admit a new turn.
+        let call = Arc::new(());
+        let origin = {
+            let state = app.inner.lock().await;
+            Origin::capture(&state, ctx, &call)?
+        };
+        action.validate(&origin.runtime)?;
+        match action {
+            Action::Create {
+                title,
+                directory,
+                agent,
+                model,
+                prompt,
+            } => {
+                let directory = match directory {
+                    Some(input) => Some(ReviewedDirectory::review(ctx, &input).await?),
+                    None => None,
+                };
+                let current_model = origin
+                    .runner
+                    .upgrade()
+                    .ok_or_else(changed)?
+                    .config()
+                    .model
+                    .id
+                    .clone();
+                let model = model.unwrap_or(current_model);
+                let (agent, mode) = match agent.as_deref().unwrap_or(DEFAULT_AGENT_ID) {
+                    "plan" => (DEFAULT_AGENT_ID, AgentMode::Plan),
+                    "explore" => (DEFAULT_AGENT_ID, AgentMode::Explore),
+                    agent => (agent, AgentMode::Build),
+                };
+                let route = Route::resolve(&origin.runtime, agent, &model)?;
+                let new = NewSession::new(&origin.runtime.workspace_key, model)
+                    .with_title(title.unwrap_or_else(|| {
+                        // Explicitly created empty chats must survive pruning.
+                        if prompt.is_none() {
+                            "New handoff".into()
+                        } else {
+                            String::new()
+                        }
+                    }))
+                    .with_mode(mode);
+                create(app, origin, ctx, new, directory, route, prompt).await
+            }
+            Action::Prompt {
+                session_id,
+                text,
+                queue,
+            } => send(app, origin, ctx, session_id, text, queue).await,
+            Action::Interrupt { session_id } => interrupt(&app, &origin, ctx, session_id).await,
+        }
+    }
+}
+
+fn message(source: Uuid, text: &str) -> String {
+    format!("[Forwarded from chat {source}. Respond here. Do not send a reply back unless asked.]\n\n{text}")
+}
+
+// Put the user-controlled payload last, below the action, model and destination.
+fn preview(
+    action: &str,
+    source: Uuid,
+    title: &str,
+    route: &Route,
+    mode: AgentMode,
+    directory: &str,
+    prompt: Option<&str>,
+) -> String {
+    let title = if clean(title, 120, false) {
+        title
+    } else {
+        "Untitled"
+    };
+    let mut body = format!(
+        "{action}\nFrom {source}\nChat “{title}”\n{}\nDirectory {directory}",
+        route.preview(mode)
+    );
+    if let Some(text) = prompt {
+        body.push_str("\nThis can incur model charges. Forward this message once?\n\n");
+        body.push_str(text);
+    }
+    body
+}
+
+async fn create(
+    app: Arc<AppRuntime>,
+    origin: Origin,
+    ctx: &ToolContext,
+    new: NewSession,
+    directory: Option<ReviewedDirectory>,
+    route: Route,
+    prompt: Option<String>,
+) -> Result<ToolOutput, ToolError> {
+    let relative = directory.as_ref().map(|d| d.relative().to_owned());
+    let prompt = prompt.map(|p| message(origin.id, &p));
+    let details = preview(
+        "Create an independent chat in this workspace",
+        origin.id,
+        &new.title,
+        &route,
+        new.mode,
+        relative.as_deref().unwrap_or("."),
+        prompt.as_deref(),
+    );
+    origin.approve(ctx, "create", details.clone()).await?;
+    let row = {
+        let state = app.inner.lock().await;
+        if !origin.current(&state)
+            || !origin.runtime.can_forward_verbatim(&details)
+            || ctx.cancel.is_cancelled()
+        {
+            return Err(changed());
+        }
+        if let Some(d) = &directory {
+            d.recheck(ctx)?;
+        }
+        let repo = &origin.runtime.repository;
+        let agent = (route.agent != DEFAULT_AGENT_ID).then_some(route.agent.as_str());
+        let row = repo
+            .create_session_with_settings(&new, agent, relative.as_deref())
+            .map_err(|_| refused("Could not create the new chat."))?;
+        announce(&origin.runtime, &row, origin.id, None);
+        row
+    };
+    let id = row.id;
+    if let Some(prompt) = prompt {
+        let permit = Permit {
+            source_id: origin.id,
+            origin,
+            destination: row,
+            route,
+            directory: relative,
+            prompt,
+        };
+        return match permit.deliver(app).await {
+            Ok(_)=>Ok(ToolOutput::text(format!("Created chat {id} and started its initial turn."))),
+            Err(_)=>Err(refused(&format!("Created chat {id}, but could not start its initial turn. Check the chat before retrying."))),
+        };
+    }
+    Ok(ToolOutput::text(format!("Created chat {id}.")))
+}
+
+struct Target {
+    row: SessionRecord,
+    route: Route,
+    directory: Option<String>,
+    active: Option<Arc<AgentRunner>>,
+}
+
+impl Target {
+    fn capture(state: &Inner, origin: &Origin, id: Uuid) -> Result<Self, ToolError> {
+        if id == origin.id
+            || state.pending_turns.contains(&id)
+            || state
+                .running
+                .values()
+                .any(|turn| turn.command_parent == Some(id))
+        {
+            return Err(refused(UNAVAILABLE));
+        }
+        let runtime = &origin.runtime;
+        let row = primary(runtime, id)?;
+        let route = Route::stored(runtime, &row)?;
+        let directory = runtime
+            .repository
+            .session_directory(id, &row.workspace_path)
+            .map_err(|_| changed())?;
+        if directory.as_ref().is_some_and(|d| !clean(d, 1024, false)) {
+            return Err(changed());
+        }
+        let active = state.running.get(&id).map(|t| t.runner.clone());
+        if active.as_ref().is_some_and(|runner| {
+            runner.is_cancelled()
+                || runner.mode() != row.mode
+                || runner.config().model != route.model
+                || runner.config().workspace_root != runtime.workspace_root
+        }) {
+            return Err(changed());
+        }
+        Ok(Self {
+            row,
+            route,
+            directory,
+            active,
+        })
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        let mut before = self.row.clone();
+        // An active model may append text while its owner considers a request.
+        // Never let those writes mask a rename, move, mode or route change.
+        if self.active.is_some() {
+            before.updated_at = other.row.updated_at;
+        }
+        before == other.row && self.route == other.route && self.directory == other.directory
+    }
+
+    fn describe(&self, origin: &Origin, action: &str, prompt: Option<&str>) -> String {
+        preview(
+            &format!("{action} {}", self.row.id),
+            origin.id,
+            &self.row.title,
+            &self.route,
+            self.row.mode,
+            self.directory.as_deref().unwrap_or("."),
+            prompt,
+        )
+    }
+}
+
+async fn send(
+    app: Arc<AppRuntime>,
+    origin: Origin,
+    ctx: &ToolContext,
+    id: Uuid,
+    text: String,
+    queue: bool,
+) -> Result<ToolOutput, ToolError> {
+    let target = {
+        let state = app.inner.lock().await;
+        Target::capture(&state, &origin, id)?
+    };
+    let event = match (&target.active, queue) {
+        (None, _) => "Start a new turn in chat",
+        (Some(_), false) => "Steer the current turn in chat",
+        (Some(_), true) => "Wait up to 90 seconds, then start a new turn in chat",
+    };
+    let prompt = message(origin.id, &text);
+    let details = target.describe(&origin, event, Some(&prompt));
+    origin
+        .approve(ctx, &format!("prompt/{id}"), details.clone())
+        .await?;
+
+    let until = tokio::time::Instant::now() + WAIT;
+    let reviewed = loop {
+        let state = app.inner.lock().await;
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        let active = state.running.get(&id);
+        if let Some(running) = active {
+            if target
+                .active
+                .as_ref()
+                .is_none_or(|original| !Arc::ptr_eq(&running.runner, original))
+                || running.runner.is_cancelled()
+            {
+                return Err(changed());
+            }
+            if queue {
+                drop(state);
+                if tokio::time::Instant::now() >= until {
+                    return Err(ToolError::Timeout(
+                        "The other chat is still busy. No message was sent.".into(),
+                    ));
+                }
+                tokio::select! {
+                    _=ctx.cancel.cancelled()=>return Err(ToolError::Cancelled),
+                    _=tokio::time::sleep(Duration::from_millis(150))=>continue,
+                }
+            }
+        } else if target
+            .active
+            .as_ref()
+            .is_some_and(|previous| !queue || previous.is_cancelled())
+        {
+            return Err(changed());
+        }
+        if !origin.current(&state) || !origin.runtime.can_forward_verbatim(&details) {
+            return Err(changed());
+        }
+        let current = Target::capture(&state, &origin, id)?;
+        if !target.matches(&current) {
+            return Err(changed());
+        }
+        if let Some(running) = active {
+            running
+                .runner
+                .steer(&prompt)
+                .map_err(|_| refused("The running chat could not accept this steering message."))?;
+            return Ok(ToolOutput::text(format!(
+                "Queued steering for the current turn in chat {id}."
+            )));
+        }
+        break current;
+    };
+    Permit {
+        source_id: origin.id,
+        origin,
+        destination: reviewed.row,
+        route: reviewed.route,
+        directory: reviewed.directory,
+        prompt,
+    }
+    .deliver(app)
+    .await
+}
+
+struct Work {
+    runners: Vec<Arc<AgentRunner>>,
+    jobs: Vec<Arc<ShellEntry>>,
+    ids: Vec<Uuid>,
+}
+impl Work {
+    fn capture(state: &Inner, origin: &Origin, id: Uuid) -> Result<Self, ToolError> {
+        if origin.id == id {
+            return Err(refused(UNAVAILABLE));
+        }
+        let ids = subtree_session_ids(&origin.runtime, id);
+        if ids.contains(&origin.id) || ids.iter().any(|id| state.pending_turns.contains(id)) {
+            return Err(changed());
+        }
+        let mut runners = vec![];
+        let mut jobs = vec![];
+        for id in &ids {
+            if let Some(turn) = state.running.get(id) {
+                if turn.runtime.workspace_root != origin.runtime.workspace_root
+                    || turn.runner.is_cancelled()
+                {
+                    return Err(changed());
+                }
+                runners.push(turn.runner.clone());
+            }
+            jobs.extend(
+                BackgroundShells::global()
+                    .list(*id)
+                    .into_iter()
+                    .filter(|job| {
+                        job.workspace_root() == origin.runtime.workspace_root
+                            && job.status().is_running()
+                            && job.kill_reason().is_none()
+                    }),
+            );
+        }
+        Ok(Self { runners, jobs, ids })
+    }
+
+    fn matches(&self, current: &Self) -> bool {
+        self.runners.len() == current.runners.len()
+            && self.jobs.len() == current.jobs.len()
+            && current
+                .runners
+                .iter()
+                .all(|r| self.runners.iter().any(|approved| Arc::ptr_eq(approved, r)))
+            && current
+                .jobs
+                .iter()
+                .all(|j| self.jobs.iter().any(|approved| Arc::ptr_eq(approved, j)))
+    }
+}
+
+async fn interrupt(
+    app: &AppRuntime,
+    origin: &Origin,
+    ctx: &ToolContext,
+    id: Uuid,
+) -> Result<ToolOutput, ToolError> {
+    let (row, work) = {
+        let state = app.inner.lock().await;
+        let row = primary(&origin.runtime, id)?;
+        let work = Work::capture(&state, origin, id)?;
+        (row, work)
+    };
+    if work.runners.is_empty() && work.jobs.is_empty() {
+        return Err(refused("There is no active work to interrupt."));
+    }
+    let title = if clean(&row.title, 120, false) {
+        &row.title
+    } else {
+        "Untitled"
+    };
+    let details=format!("Interrupt chat “{title}” ({id}) and its workers?\nFrom {}\nStop {} active turn(s) and {} running background command(s). Changes already made will remain.",origin.id,work.runners.len(),work.jobs.len());
+    origin
+        .approve(ctx, &format!("interrupt/{id}"), details.clone())
+        .await?;
+    let state = app.inner.lock().await;
+    let current = Work::capture(&state, origin, id)?;
+    let current_row = primary(&origin.runtime, id)?;
+    if !origin.current(&state)
+        || !origin.runtime.can_forward_verbatim(&details)
+        || row.title != current_row.title
+        || row.created_at != current_row.created_at
+        || !work.matches(&current)
+        || ctx.cancel.is_cancelled()
+    {
+        return Err(changed());
+    }
+    for runner in &current.runners {
+        runner.cancel();
+    }
+    let mut stopped = 0usize;
+    for job in &current.jobs {
+        if job.request_kill(KillReason::Killed) {
+            // A killed shell must not auto-resume the chat we just stopped.
+            job.claim_notice();
+            stopped += 1;
+        }
+    }
+    app.questions.cancel_for_sessions(&current.ids);
+    app.secrets.cancel_for_sessions(&current.ids);
+    Ok(ToolOutput::text(format!(
+        "Requested cancellation in chat {id} for {} turn(s) and {stopped} background command(s).",
+        current.runners.len()
+    )))
+}

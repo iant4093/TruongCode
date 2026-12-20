@@ -179,6 +179,7 @@ impl AgentPermissionRequester {
         let history = action == PermissionAction::Read && target.starts_with("history://");
         let effective = if self.policy.is_narrowing_only()
             || history
+            || super::requires_one_time_consent(action, target)
             || super::is_paid_classification(action, target)
         {
             // Project agent: narrowing only. Even if a caller constructed a

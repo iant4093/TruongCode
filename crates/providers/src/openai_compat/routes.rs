@@ -12,6 +12,35 @@ use uuid::Uuid;
 pub(super) const MAX_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const MAX_PARTS: usize = 8192;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ChatArguments {
+    String,
+    StringOrObject,
+}
+
+/// Apply native Chat Completions validation only on verified direct routes.
+/// Use the configured URL before request construction trims extra slashes.
+pub(super) fn direct_chat(provider: &str, configured: &str) -> Option<ChatArguments> {
+    let base = configured.strip_suffix('/').unwrap_or(configured);
+    let base = base.strip_suffix("/chat/completions").unwrap_or(base);
+    match (provider, base) {
+        ("mistral", "https://api.mistral.ai/v1") => Some(ChatArguments::StringOrObject),
+        ("openai", "https://api.openai.com/v1")
+        | ("opencode", "https://opencode.ai/inference/openai/v1")
+        | ("google", "https://generativelanguage.googleapis.com/v1beta/openai")
+        | ("openrouter", "https://openrouter.ai/api/v1")
+        | ("meta", "https://api.meta.ai/v1")
+        | ("deepseek", "https://api.deepseek.com/v1" | "https://api.deepseek.com")
+        | ("xai", "https://api.x.ai/v1" | "https://api.grok.com/v1")
+        | ("groq", "https://api.groq.com/openai/v1")
+        | ("togetherai", "https://api.together.ai/v1")
+        | ("fireworks", "https://api.fireworks.ai/inference/v1")
+        | ("cerebras", "https://api.cerebras.ai/v1")
+        | ("vercel", "https://ai-gateway.vercel.sh/v1") => Some(ChatArguments::String),
+        _ => None,
+    }
+}
+
 /// <https://opencode.ai/docs/console/models/> lists Muse Ember Free on
 /// Responses. Explicit endpoint overrides, including Chat, remain literal.
 pub(super) fn opencode_responses(provider: &str, base: &str, model: &str) -> bool {

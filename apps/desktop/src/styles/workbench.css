@@ -3205,6 +3205,8 @@ html[data-reduce-motion='true'] .tool-result-image-loading {
 }
 
 .permission-desc {
+  white-space: pre-wrap;
+  unicode-bidi: plaintext;
   flex: 1;
   min-width: 0;
   color: var(--text-secondary);
@@ -8677,6 +8679,13 @@ html[data-resolved-scheme='light'] .windows-captions-layer .caption-button:not(.
   justify-content: center;
   gap: 0;
   padding-bottom: 0;
+}
+
+/* In a conversation, the empty-state wrappers stop participating in layout.
+   The same editor stays mounted with its selection and pending file reads. */
+.composer-stage,
+.composer-stage > div {
+  display: contents;
 }
 
 .new-thread-stage {

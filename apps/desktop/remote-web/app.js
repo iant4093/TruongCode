@@ -2915,8 +2915,12 @@
     }
   }
 
+  function chatHandoff(req) {
+    return req && req.action === 'subagent' && str(req.target).replace(/\\/g, '/').startsWith('session://');
+  }
+
   function requiresOneTimeConsent(req) {
-    return req.action === 'read' && str(req.target).replace(/\\/g, '/').startsWith('history://calls/');
+    return chatHandoff(req) || (req.action === 'read' && str(req.target).replace(/\\/g, '/').startsWith('history://calls/'));
   }
 
   function renderPermission() {
@@ -2947,12 +2951,13 @@
       syncInert();
     }
     permAlwaysBtn.hidden = requiresOneTimeConsent(req);
-    permissionAction.textContent = actionLabel(req.action);
+    permissionAction.textContent = chatHandoff(req) ? 'Chat handoff' : actionLabel(req.action);
     var target = str(req.target);
     permissionTarget.textContent = target || '(not specified)';
     permissionTarget.title = target;
     var detail = str(pick(req, 'description', 'detail', 'reason'));
     permissionDescRow.hidden = !detail;
+    permissionDetail.style.whiteSpace = 'pre-wrap';
     permissionDetail.textContent = detail;
     if (pending.length > 1) {
       permissionQueue.hidden = false;
@@ -2967,7 +2972,7 @@
       window.requestAnimationFrame(function () {
         if (!permissionOverlay.hidden) {
           try {
-            permAllowBtn.focus({ preventScroll: true });
+            (chatHandoff(pendingPermissions()[0]) ? permissionDialog : permAllowBtn).focus({ preventScroll: true });
           } catch (_) {}
         }
       });
@@ -3316,7 +3321,7 @@
           if (permissionOverlay.hidden) return;
           if (!permissionOverlay.contains(document.activeElement)) {
             try {
-              permAllowBtn.focus({ preventScroll: true });
+              (chatHandoff(pendingPermissions()[0]) ? permissionDialog : permAllowBtn).focus({ preventScroll: true });
             } catch (_) {}
           }
         });

@@ -10,6 +10,7 @@
 //!                 [--json | --format <default|json>] [--thinking]
 //! opencode-rs sessions [--json] [--full] [--archived] [--search <query>] [--limit <n>]
 //! opencode-rs session list [--json] [--full] [--archived] [--search <query>] [--limit <n>]
+//! opencode-rs session lineage <uuid> [--json]
 //! opencode-rs session archive <uuid> [--json]
 //! opencode-rs session unarchive <uuid> [--json]
 //! opencode-rs session delete <uuid> --yes [--json]
@@ -187,7 +188,7 @@ pub enum Command {
     Worktree(worktree::WorktreeCommand),
     /// List persisted sessions, most recently updated first (or search transcripts).
     Sessions(SessionsArgs),
-    /// List, archive, restore, export, import or delete local conversations.
+    /// List, trace forks, archive, restore, export, import or delete local conversations.
     Session(session::SessionArgs),
     /// List and read versioned artifacts saved in a local chat.
     #[command(subcommand)]

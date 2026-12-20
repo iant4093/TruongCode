@@ -649,28 +649,38 @@ describe('Reopening a closed worker transcript', () => {
 describe('Selecting source in the active chat', () => {
   async function openCode() {
     const entry = { path: 'src/main.rs', name: 'main.rs', dir: 'src' };
-    bridge.invoke.mockResolvedValueOnce([entry]);
-    // Flush Quick Open's zero-delay empty-query search on the same clock.
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    try {
-      await act(async () => {
-        window.dispatchEvent(new KeyboardEvent('keydown', {
-          key: 'p', code: 'KeyP', ctrlKey: true, bubbles: true, cancelable: true,
-        }));
-      });
-      await act(async () => vi.advanceTimersByTimeAsync(0));
-    } finally {
-      vi.useRealTimers();
-    }
-    expect(bridge.invoke).toHaveBeenCalledWith('search_workspace_files', { query: '', limit: 50 });
-    const option = container.querySelector<HTMLElement>('[role="option"]');
-    expect(option).not.toBeNull();
-    bridge.invoke.mockResolvedValueOnce({
-      ...entry, language: 'Rust', extension: 'rs', truncated: false, binary: false,
-      size: 32, content: 'before\n  let x = 2;\nafter',
+    // Other workbench requests may settle between opening the picker and its
+    // debounced search. Only the file commands should consume these fixtures.
+    const host = bridge.invoke.getMockImplementation()!;
+    bridge.invoke.mockImplementation(async (name: string, ...args: unknown[]) => {
+      if (name === 'search_workspace_files') return [entry];
+      if (name === 'read_workspace_file') return {
+        ...entry, language: 'Rust', extension: 'rs', truncated: false, binary: false,
+        size: 32, content: 'before\n  let x = 2;\nafter',
+      };
+      return host(name, ...args);
     });
-    await act(async () => option?.click());
-    expect(bridge.invoke).toHaveBeenCalledWith('read_workspace_file', { path: entry.path });
+    try {
+      // Flush Quick Open's zero-delay empty-query search on the same clock.
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        await act(async () => {
+          window.dispatchEvent(new KeyboardEvent('keydown', {
+            key: 'p', code: 'KeyP', ctrlKey: true, bubbles: true, cancelable: true,
+          }));
+        });
+        await act(async () => vi.advanceTimersByTimeAsync(0));
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(bridge.invoke).toHaveBeenCalledWith('search_workspace_files', { query: '', limit: 50 });
+      const option = container.querySelector<HTMLElement>('[role="option"]');
+      expect(option).not.toBeNull();
+      await act(async () => option?.click());
+      expect(bridge.invoke).toHaveBeenCalledWith('read_workspace_file', { path: entry.path });
+    } finally {
+      bridge.invoke.mockImplementation(host);
+    }
   }
 
   it('adds a range via Ctrl+Shift+L without submitting or losing the existing draft', async () => {

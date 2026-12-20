@@ -931,6 +931,7 @@ fn harness(options: Options) -> Harness {
 fn event_tag(event: &AgentEvent) -> &'static str {
     match event {
         AgentEvent::SessionCreated { .. } => "session_created",
+        AgentEvent::SessionHandoff { .. } => "session_handoff",
         AgentEvent::SessionUpdated { .. } => "session_updated",
         AgentEvent::TextDelta { .. } => "text_delta",
         AgentEvent::ReasoningDelta { .. } => "reasoning_delta",
@@ -1323,6 +1324,65 @@ async fn non_fast_cache_costs_require_a_direct_route_and_preserve_raw_buckets() 
         assert_eq!(saved.0, usage);
         assert_cost(saved.1, expected);
     }
+}
+
+#[tokio::test]
+async fn cumulative_provider_charges_override_estimates_without_replacing_token_counts() {
+    for (charges, expected) in [
+        (vec![0.1, 0.25, f64::NAN, -0.2], 0.25),
+        (vec![0.1, 0.0], 0.0),
+        (vec![-1.0, f64::NEG_INFINITY, f64::INFINITY], 0.018),
+    ] {
+        let mut chunks = vec![text("ok")];
+        chunks.extend(
+            charges
+                .into_iter()
+                .map(|usd| StreamChunk::ProviderCharge { usd }),
+        );
+        chunks.extend([usage(1000, 1000), done()]);
+        let mut h = harness(Options::new(vec![Script::ok(chunks)]));
+        h.run("billed").await.unwrap();
+        let steps = step_finished(h.events());
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].usage.input_tokens, 1000);
+        assert_eq!(steps[0].usage.output_tokens, 1000);
+        assert_cost(steps[0].cost_usd, expected);
+        let saved: Vec<_> = h
+            .messages()
+            .into_iter()
+            .flat_map(|m| m.parts)
+            .filter_map(|part| match part {
+                MessagePart::StepMeta { cost_usd, .. } => Some(cost_usd),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(saved.len(), 1);
+        assert_cost(saved[0], expected);
+    }
+}
+
+#[tokio::test]
+async fn charge_before_failed_stream_is_recorded_even_without_text_or_token_counts() {
+    let mut h = harness(Options::new(vec![Script::Items(vec![
+        Ok(StreamChunk::ProviderCharge { usd: 0.0125 }),
+        Err(ProviderError::Stream {
+            message: "interrupted".into(),
+        }),
+    ])]));
+    assert!(h.run("interrupted").await.is_err());
+    let saved = h.messages();
+    let last = saved.last().unwrap();
+    assert_eq!(last.role, Role::Assistant);
+    assert!(matches!(
+        last.parts.as_slice(),
+        [MessagePart::StepMeta {
+            input_tokens: 0,
+            output_tokens: 0,
+            cost_usd: 0.0125,
+            ..
+        }]
+    ));
+    assert!(step_finished(h.events()).is_empty());
 }
 
 #[tokio::test]

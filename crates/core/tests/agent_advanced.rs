@@ -1208,6 +1208,7 @@ fn harness(options: Options) -> Harness {
 fn event_tag(event: &AgentEvent) -> &'static str {
     match event {
         AgentEvent::SessionCreated { .. } => "session_created",
+        AgentEvent::SessionHandoff { .. } => "session_handoff",
         AgentEvent::SessionUpdated { .. } => "session_updated",
         AgentEvent::TextDelta { .. } => "text_delta",
         AgentEvent::ReasoningDelta { .. } => "reasoning_delta",

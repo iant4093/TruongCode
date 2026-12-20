@@ -8,6 +8,7 @@
 
 use crate::replay_key;
 
+mod charge;
 mod content;
 mod deepseek;
 mod google;
@@ -17,6 +18,8 @@ mod responses_patch;
 mod responses_request;
 mod responses_stream;
 mod routes;
+#[cfg(test)]
+mod termination;
 mod usage;
 use responses_stream::replay::Scope;
 
@@ -468,8 +471,7 @@ impl OpenAiCompatProvider {
             .bytes_stream()
             .map(|item| item.map(|chunk| chunk.to_vec()));
         let mut state = ResponseState::new(Box::pin(body), self.config.api_key.clone());
-        state.usage = usage::Accumulator::for_route(self);
-        state.set_protocol(protocol);
+        state.configure(self, protocol);
         state.private_errors |= media != Media::None;
         Box::pin(futures::stream::unfold(state, |mut state| async move {
             let item = state.next_item().await?;
@@ -1240,6 +1242,9 @@ struct ResponseState {
     last_tool_index: Option<u64>,
     next_free_index: u64,
     usage: usage::Accumulator,
+    chat_billing: Option<charge::Source>,
+    direct_chat: Option<routes::ChatArguments>,
+    malformed_tool_delta: bool,
     finish_reason: Option<String>,
     conflicting_finish: bool,
     late_content: bool,
@@ -1273,6 +1278,9 @@ impl ResponseState {
             last_tool_index: None,
             next_free_index: 0,
             usage: usage::Accumulator::default(),
+            chat_billing: None,
+            direct_chat: None,
+            malformed_tool_delta: false,
             finish_reason: None,
             conflicting_finish: false,
             late_content: false,
@@ -1282,6 +1290,18 @@ impl ResponseState {
             terminal: false,
             done_emitted: false,
             api_key,
+        }
+    }
+
+    fn configure(&mut self, client: &OpenAiCompatProvider, protocol: Protocol) {
+        self.set_protocol(protocol);
+        self.usage = usage::Accumulator::for_route(client);
+        let source = charge::Source::for_route(&client.provider_id, &client.config.base_url);
+        if let Some(decoder) = &mut self.responses {
+            decoder.billing_source = source;
+        } else {
+            self.chat_billing = source;
+            self.direct_chat = routes::direct_chat(&client.provider_id, &client.config.base_url);
         }
     }
 
@@ -1448,6 +1468,18 @@ impl ResponseState {
         Ok(())
     }
 
+    fn observe_chat_usage(&mut self, value: &Value) {
+        self.usage.observe(value);
+        // These are cumulative request totals. Publish each snapshot as it
+        // arrives so cancellation before the terminal event retains the bill.
+        if let Some(chunk) = self
+            .chat_billing
+            .and_then(|source| source.reported(&value["usage"]))
+        {
+            self.queue.push_back(Ok(chunk));
+        }
+    }
+
     fn handle_event(&mut self, event_name: &str, payload: &str) {
         let trimmed = payload.trim();
         if event_name == "error" {
@@ -1456,8 +1488,13 @@ impl ResponseState {
                     self.queue
                         .extend(decoder.error_usage(&value).into_iter().map(Ok));
                 } else {
-                    self.usage.observe(&value);
+                    self.observe_chat_usage(&value);
+                    self.private_errors |=
+                        self.chat_billing.is_some() && value.get("usage").is_some();
                 }
+            } else if self.chat_billing.is_some() {
+                // Malformed billing envelopes can still contain private details.
+                self.private_errors = true;
             }
         }
         if self.private_errors && event_name == "error" {
@@ -1545,9 +1582,10 @@ impl ResponseState {
             // Unknown non-object chunk shapes are ignored for forward compatibility.
             return;
         };
-        self.usage.observe(value);
+        self.observe_chat_usage(value);
         if let Some(error) = object.get("error").filter(|error| !error.is_null()) {
-            if self.private_errors {
+            if self.private_errors || (self.chat_billing.is_some() && object.contains_key("usage"))
+            {
                 self.fail_stream("Chat provider returned an error event".into());
                 return;
             }
@@ -1558,6 +1596,11 @@ impl ResponseState {
                 &self.api_key,
             );
             self.fail_stream(message);
+            return;
+        }
+        if self.malformed_tool_delta {
+            // Keep draining usage and charge snapshots without accepting
+            // further tool arguments, visible content or private replay.
             return;
         }
         if let Some(ChatCapture::OpenRouter(capture)) = &mut self.capture {
@@ -1573,6 +1616,17 @@ impl ResponseState {
         // Account for trailing usage even after a failure, but do not add
         // content or accept a new tool after a terminal marker.
         if let Some(delta) = choice.get("delta").and_then(Value::as_object) {
+            if self
+                .direct_chat
+                .zip(delta.get("tool_calls"))
+                .is_some_and(|(format, calls)| malformed_tool_batch(calls, format))
+            {
+                self.malformed_tool_delta = true;
+                self.private_errors = true;
+                self.capture = None;
+                self.google = None;
+                return;
+            }
             if let Some(reason) = self.finish_reason.as_deref() {
                 self.late_content |=
                     matches!(crate::interruption(reason), Ok(None)) && content::has_payload(delta);
@@ -1763,9 +1817,15 @@ impl ResponseState {
             .and_then(|function| function.get("name"))
             .and_then(Value::as_str)
             .filter(|name| !name.is_empty());
-        let arguments = function
-            .and_then(|function| function.get("arguments"))
-            .and_then(Value::as_str);
+        let raw = function.and_then(|function| function.get("arguments"));
+        // Mistral may send the whole input as an object instead of JSON
+        // fragments. Never silently execute such a call with empty input.
+        let object = raw
+            .filter(|value| {
+                value.is_object() && self.direct_chat == Some(routes::ChatArguments::StringOrObject)
+            })
+            .map(Value::to_string);
+        let arguments = raw.and_then(Value::as_str).or(object.as_deref());
         if explicit_index.is_none() && id.is_none() && name.is_none() && arguments.is_none() {
             // Unknown tool-call shape: ignore it (forward compatibility).
             return;
@@ -1887,6 +1947,10 @@ impl ResponseState {
             self.fail_stream("Responses stream ended without a terminal response".into());
             return;
         }
+        if self.malformed_tool_delta {
+            self.fail_stream("Chat provider sent a malformed tool call delta.".into());
+            return;
+        }
         if self.conflicting_finish {
             self.fail_stream("Provider stream reported conflicting finish reasons.".into());
             return;
@@ -1895,8 +1959,17 @@ impl ResponseState {
             self.fail_stream("Chat provider sent content after the finish reason.".into());
             return;
         }
-        if self.native_chat == Some(PrivateHistory::Mistral) && self.finish_reason.is_none() {
-            self.fail_stream("Mistral Chat stream ended without a finish reason.".into());
+        // [DONE] closes the SSE connection. It cannot confirm a pending
+        // tool call or authorize replay of an unfinished assistant turn.
+        if (self.direct_chat.is_some() || self.native_chat == Some(PrivateHistory::Mistral))
+            && self.finish_reason.is_none()
+        {
+            let reason = if self.native_chat == Some(PrivateHistory::Mistral) {
+                "Mistral Chat stream ended without a finish reason."
+            } else {
+                "Chat stream ended without a finish reason."
+            };
+            self.fail_stream(reason.into());
             return;
         }
         match crate::interruption(self.finish_reason.as_deref().unwrap_or("stop")) {
@@ -1961,7 +2034,7 @@ impl ResponseState {
         if self.terminal {
             return;
         }
-        if self.responses.is_some() || self.finish_reason.is_some() {
+        if self.responses.is_some() || self.finish_reason.is_some() || self.malformed_tool_delta {
             self.finalize_completion();
         } else {
             let message = redact_secret(
@@ -2000,6 +2073,41 @@ impl PendingToolCall {
     fn has_payload(&self) -> bool {
         self.id.is_some() || self.name.is_some() || !self.pending_args.is_empty()
     }
+}
+
+/// Missing or null fields are normal for incremental Chat frames. A field
+/// of the wrong type must never silently turn into an omitted argument,
+/// name or id and authorize a preceding fragment as a complete operation.
+fn malformed_tool_batch(calls: &Value, format: routes::ChatArguments) -> bool {
+    let invalid_identity = |value: &Value| match value {
+        Value::Null => false,
+        // Some providers repeat empty strings on continuation deltas.
+        Value::String(text) => !text.is_empty() && text.trim().is_empty(),
+        _ => true,
+    };
+    let Some(calls) = calls.as_array() else {
+        return !calls.is_null();
+    };
+    calls.iter().any(|call| {
+        if !call.is_object()
+            || call
+                .get("index")
+                .is_some_and(|i| !i.is_null() && !i.is_u64())
+            || call.get("id").is_some_and(invalid_identity)
+        {
+            return true;
+        }
+        let Some(function) = call.get("function").filter(|v| !v.is_null()) else {
+            return false;
+        };
+        !function.is_object()
+            || function.get("name").is_some_and(invalid_identity)
+            || function.get("arguments").is_some_and(|v| match v {
+                Value::String(_) | Value::Null => false,
+                Value::Object(_) => format != routes::ChatArguments::StringOrObject,
+                _ => true,
+            })
+    })
 }
 
 /// Merge a streamed identity fragment with what was already observed.

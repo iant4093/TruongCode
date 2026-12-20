@@ -39,6 +39,7 @@ use opencode_core::snapshot::SnapshotRecord;
 use rusqlite::params;
 use uuid::Uuid;
 
+use crate::fork_origin::{self, ForkBoundary};
 use crate::repository::{
     ensure_session_exists, insert_message_row, load_messages_on, load_snapshots_oldest_first_on,
     select_session, SessionRecord, SqliteRepository, StorageError,
@@ -84,7 +85,7 @@ pub struct ForkReview {
     revision: blake3::Hash,
 }
 
-enum ForkBoundary<'a> {
+enum ForkRequest<'a> {
     Through(Option<Uuid>),
     Reviewed {
         review: &'a ForkReview,
@@ -243,14 +244,14 @@ impl SqliteRepository {
             connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let source = select_session(&transaction, session_id)?
             .ok_or(StorageError::SessionNotFound(session_id))?;
-        let target = crate::repository::NewSession::new(source.workspace_path, source.model_id)
+        let target = crate::repository::NewSession::new(&source.workspace_path, &source.model_id)
             .with_title(title)
             .with_mode(source.mode);
         let (fork, _) = Self::copy_history(
             &transaction,
-            session_id,
+            &source,
             target,
-            ForkBoundary::Through(Some(message_id)),
+            ForkRequest::Through(Some(message_id)),
         )?;
         transaction.commit()?;
         Ok(fork)
@@ -275,7 +276,7 @@ impl SqliteRepository {
             target,
             expected_agent,
             agent,
-            ForkBoundary::Through(None),
+            ForkRequest::Through(None),
         )
         .map(|(fork, _)| fork)
     }
@@ -314,7 +315,7 @@ impl SqliteRepository {
             target,
             expected_agent,
             agent,
-            ForkBoundary::Through(message_id.into()),
+            ForkRequest::Through(message_id.into()),
         )
         .map(|(fork, _)| fork)
     }
@@ -367,7 +368,7 @@ impl SqliteRepository {
             target,
             agent,
             agent,
-            ForkBoundary::Reviewed { review, before },
+            ForkRequest::Reviewed { review, before },
         )
     }
 
@@ -377,7 +378,7 @@ impl SqliteRepository {
         target: crate::repository::NewSession,
         expected_agent: Option<&str>,
         agent: Option<&str>,
-        boundary: ForkBoundary<'_>,
+        boundary: ForkRequest<'_>,
     ) -> Result<(ForkedSession, Vec<Message>), HistoryError> {
         let mut connection = self.lock()?;
         let transaction =
@@ -392,7 +393,7 @@ impl SqliteRepository {
         {
             return Err(HistoryError::StaleFork);
         }
-        let (fork, messages) = Self::copy_history(&transaction, source.id, target, boundary)?;
+        let (fork, messages) = Self::copy_history(&transaction, &source, target, boundary)?;
         if let Some(agent) = agent {
             transaction.execute(
                 "INSERT INTO session_agents (session_id, agent_id, updated_at) VALUES (?1, ?2, ?3)",
@@ -405,12 +406,13 @@ impl SqliteRepository {
 
     fn copy_history(
         transaction: &rusqlite::Transaction<'_>,
-        session_id: Uuid,
+        source: &SessionRecord,
         target: crate::repository::NewSession,
-        boundary: ForkBoundary<'_>,
+        boundary: ForkRequest<'_>,
     ) -> Result<(ForkedSession, Vec<Message>), HistoryError> {
-        let mut copied = match boundary {
-            ForkBoundary::Through(through) => {
+        let session_id = source.id;
+        let (mut copied, before) = match boundary {
+            ForkRequest::Through(through) => {
                 let mut messages = load_messages_on(transaction, session_id)?;
                 if let Some(message_id) = through {
                     let turn = locate_turn(&messages, message_id).ok_or(
@@ -421,9 +423,9 @@ impl SqliteRepository {
                     )?;
                     messages.truncate(turn.end + 1);
                 }
-                messages
+                (messages, None)
             }
-            ForkBoundary::Reviewed { review, before } => {
+            ForkRequest::Reviewed { review, before } => {
                 let (revision, mut messages) = review_messages(transaction, session_id)?;
                 if revision != review.revision {
                     return Err(HistoryError::StaleFork);
@@ -435,7 +437,7 @@ impl SqliteRepository {
                         .ok_or(HistoryError::StaleFork)?;
                     messages.truncate(start);
                 }
-                messages
+                (messages, before)
             }
         };
         let now = now_millis();
@@ -465,6 +467,18 @@ impl SqliteRepository {
             ],
         )?;
 
+        if source.parent_id.is_none() {
+            // Capture the exact source boundary before remapping IDs. A turn
+            // fork can include replies and tool results after the chosen row.
+            let selection = match (before, copied.last()) {
+                (Some(message_id), _) => ForkBoundary::Before { message_id },
+                (None, Some(last)) => ForkBoundary::Through {
+                    message_id: last.id,
+                },
+                (None, None) => ForkBoundary::Empty,
+            };
+            fork_origin::record(transaction, fork.id, session_id, selection, copied.len())?;
+        }
         let id_map: HashMap<Uuid, Uuid> = copied
             .iter()
             .map(|message| (message.id, Uuid::new_v4()))
@@ -500,6 +514,9 @@ impl SqliteRepository {
             message_ids.push(new_id);
         }
         if !copied.is_empty() {
+            // Worker-to-chat copies have no public origin but their historical
+            // steps must not register as new activity either.
+            fork_origin::mark_copies(transaction, fork.id, message_ids.len())?;
             crate::working_directory::copy_directories(transaction, session_id, fork.id, &id_map)?;
         }
         Ok((

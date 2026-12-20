@@ -279,6 +279,16 @@ describe('auto-approval decision matrix (mode × action)', () => {
     }
   });
 
+  it('keeps chat handoffs out of every bulk approval without changing ordinary delegation', () => {
+    for (const target of ['session://create', 'session://prompt/id', 'session://interrupt/id']) {
+      for (const mode of ['ask', 'acceptEdits', 'acceptAll'] as const) {
+        expect(permissionAutoApproved(mode, { action: 'subagent', target })).toBe(false);
+        expect(permissionAutoApproved(mode, { action: 'subagent', target: target.replaceAll('/', '\\') })).toBe(false);
+      }
+    }
+    expect(permissionAutoApproved('acceptAll', { action: 'subagent', target: 'general' })).toBe(true);
+  });
+
   it('keeps tool summaries out of direct, inherited and legacy Accept all', () => {
     const target = 'history://calls/22222222-2222-4222-8222-222222222222';
     for (const mode of [
