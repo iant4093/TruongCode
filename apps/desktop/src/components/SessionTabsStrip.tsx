@@ -28,6 +28,7 @@ import {
   X,
 } from 'lucide-react';
 import { MAX_OPEN_TABS } from '../lib/tabs';
+import { GroupSelected, sectionTabs, type TabSectionControls } from './TabSections';
 import { useSessionTabPreview, type SessionPreviewTab } from './SessionTabPreview';
 import {
   shortcutTitle,
@@ -43,6 +44,7 @@ export function SessionTabsStrip({
   hints,
   ariaShortcuts,
   tabs,
+  tabSections,
   canReopen,
   disabled,
   onNewTab,
@@ -59,6 +61,7 @@ export function SessionTabsStrip({
   hints?: ShortcutHints;
   ariaShortcuts?: ShortcutAria;
   tabs: readonly SessionPreviewTab[];
+  tabSections?: TabSectionControls;
   canReopen: boolean;
   disabled: boolean;
   onNewTab: () => void;
@@ -139,13 +142,15 @@ export function SessionTabsStrip({
         aria-label="Open tabs"
         ref={scrollRef}
       >
-        {tabs.map((tab) => (
+        {sectionTabs(tabs, tabSections, (tab, pick) => (
           <div
             key={tab.id}
             role="tab"
             aria-selected={tab.active}
             tabIndex={tab.active ? 0 : -1}
             {...preview.tabProps(tab)}
+            {...pick.attributes}
+            aria-description={[tab.workspacePath, pick.attributes['aria-description']].filter(Boolean).join(' · ') || undefined}
             data-tab-id={tab.id}
             data-session-id={tab.sessionId}
             data-busy={tab.busy ? 'true' : undefined}
@@ -155,7 +160,7 @@ export function SessionTabsStrip({
             className={`session-tab${tab.active ? ' is-active' : ''}${tab.busy ? ' is-busy' : ''}${
               tab.unread ? ' is-unread' : ''
             }${tab.pinned ? ' is-pinned' : ''}`}
-            onClick={() => onSelectTab(tab.id)}
+            onClick={(event) => { if (!pick.handle(event)) onSelectTab(tab.id); }}
             onAuxClick={(event) => {
               if (event.button === 1) {
                 event.preventDefault();
@@ -171,7 +176,7 @@ export function SessionTabsStrip({
               });
             }}
             onKeyDown={(event) => {
-              if (event.target !== event.currentTarget) return;
+              if (event.target !== event.currentTarget || pick.handle(event)) return;
               if (event.key === 'Enter' || event.key === ' ') {
                 event.preventDefault();
                 onSelectTab(tab.id);
@@ -207,6 +212,7 @@ export function SessionTabsStrip({
             {tab.pinned && (
               <Pin size={10} className="session-tab-pin" aria-hidden="true" />
             )}
+            {pick.mark}
             <span className="session-tab-title">{tab.title}</span>
             <button
               type="button"
@@ -224,6 +230,7 @@ export function SessionTabsStrip({
           </div>
         ))}
       </div>
+      <GroupSelected controls={tabSections} surface="tabs" />
       <button
         type="button"
         className="session-tabs-add"

@@ -12,6 +12,7 @@ export type SessionActionId =
   | 'fork'
   | 'move'
   | 'pin'
+  | 'section'
   | 'archive'
   | 'unread'
   | 'mute'
@@ -47,6 +48,7 @@ export interface SessionMenuSection {
 }
 
 export interface SessionMenuOptions {
+  sectionLabel?: string;
   /** True when the row is currently pinned (toggles the Pin label). */
   pinned: boolean;
   /** True when the row is currently archived (toggles the Archive label). */
@@ -170,6 +172,10 @@ export function sessionMenuSections(options: SessionMenuOptions): SessionMenuSec
   const organize: SessionActionItem[] = options.isChild
     ? []
     : [
+        ...(options.sectionLabel && !options.pinned ? [{
+          id: 'section' as const, label: options.sectionLabel,
+          description: 'Organize related chats in this workspace',
+        }] : []),
         {
           id: 'unread',
           label: options.unread ? 'Mark as read' : 'Mark as unread',

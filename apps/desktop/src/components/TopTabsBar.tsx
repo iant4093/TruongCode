@@ -30,6 +30,7 @@ import {
 } from '../lib/view';
 import { BRAND_NAME, brandHomeLabel } from '../lib/brand';
 import { MAX_OPEN_TABS } from '../lib/tabs';
+import { GroupSelected, sectionTabs, type TabSectionControls } from './TabSections';
 import { useSessionTabPreview, type SessionPreviewTab } from './SessionTabPreview';
 import type { ContextMenuPoint } from '../lib/contextMenu';
 import { pointFromElement } from '../lib/fieldEdit';
@@ -38,6 +39,7 @@ export function TopTabsBar({
   hints,
   ariaShortcuts,
   tabs,
+  tabSections,
   view,
   nativeTitlebar,
   canReopen,
@@ -61,6 +63,7 @@ export function TopTabsBar({
   /** T50: effective `aria-keyshortcuts` per editable action (unbound omitted). */
   ariaShortcuts?: ShortcutAria;
   tabs: readonly SessionPreviewTab[];
+  tabSections?: TabSectionControls;
   view: AppView;
   nativeTitlebar: boolean;
   canReopen: boolean;
@@ -157,13 +160,15 @@ export function TopTabsBar({
 
         <div className="top-tabs-strip-wrap">
           <div className="top-tabs-scroll" role="tablist" aria-label="Open tabs">
-            {tabs.map((tab) => (
+            {sectionTabs(tabs, tabSections, (tab, pick) => (
               <div
                 key={tab.id}
                 role="tab"
                 aria-selected={tab.active}
                 tabIndex={tab.active ? 0 : -1}
                 {...preview.tabProps(tab)}
+                {...pick.attributes}
+                aria-description={[tab.workspacePath, pick.attributes['aria-description']].filter(Boolean).join(' · ') || undefined}
                 data-tab-id={tab.id}
                 data-session-id={tab.sessionId}
                 data-busy={tab.busy ? 'true' : undefined}
@@ -173,7 +178,7 @@ export function TopTabsBar({
                 className={`top-tab${tab.active ? ' is-active' : ''}${tab.busy ? ' is-busy' : ''}${
                   tab.unread ? ' is-unread' : ''
                 }${tab.pinned ? ' is-pinned' : ''}`}
-                onClick={() => onSelectTab(tab.id)}
+                onClick={(event) => { if (!pick.handle(event)) onSelectTab(tab.id); }}
                 onAuxClick={(event) => {
                   if (event.button === 1) {
                     event.preventDefault();
@@ -189,7 +194,7 @@ export function TopTabsBar({
                   });
                 }}
                 onKeyDown={(event) => {
-                  if (event.target !== event.currentTarget) return;
+                  if (event.target !== event.currentTarget || pick.handle(event)) return;
                   if (event.key === 'Enter' || event.key === ' ') {
                     event.preventDefault();
                     onSelectTab(tab.id);
@@ -220,6 +225,7 @@ export function TopTabsBar({
                   />
                 )}
                 {tab.pinned && <Pin size={10} className="top-tab-pin" aria-hidden="true" />}
+                {pick.mark}
                 <span className="top-tab-title">{tab.title}</span>
                 <button
                   type="button"
@@ -237,6 +243,7 @@ export function TopTabsBar({
               </div>
             ))}
           </div>
+          <GroupSelected controls={tabSections} surface="tabs" />
           <button
             type="button"
             className="top-tabs-add"

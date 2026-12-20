@@ -57,6 +57,7 @@ import {
 } from 'lucide-react';
 import type { HomeOverview, ProjectDto, SessionDto } from '../contract';
 import { BRAND_NAME, brandHomeLabel } from '../lib/brand';
+import { GroupSelected, sectionRecent, type SectionRowProps, type TabSectionControls } from './TabSections';
 import { closedSearchTrigger, type ShowClosedSearch } from '../lib/closedTabs';
 import { layoutSessions, sessionTitle } from '../lib/sessions';
 import {
@@ -140,6 +141,7 @@ const isMacPlatform = typeof navigator !== 'undefined' && /Mac/i.test(navigator.
 const DEFAULT_HINTS = shortcutHints(isMacPlatform);
 
 function SidebarImpl({
+  tabSections,
   hints = DEFAULT_HINTS,
   ariaShortcuts,
   view,
@@ -192,6 +194,7 @@ function SidebarImpl({
 }: {
   /** Effective shortcut hints (follows user rebinds); defaults when omitted. */
   hints?: ShortcutHints;
+  tabSections?: TabSectionControls;
   /** T50: effective `aria-keyshortcuts` per editable action (unbound omitted). */
   ariaShortcuts?: ShortcutAria;
   view: AppView;
@@ -648,7 +651,13 @@ function SidebarImpl({
   );
   const stoppingIdSet = new Set(stoppingSessionIds);
 
-  function renderRow(row: SidebarSessionRow) {
+  function recentRows(entries: readonly SidebarSessionRow[]) {
+    return sectionRecent(entries, tabSections,
+      (row) => row.session.id === activeSessionId || runningIdSet.has(row.session.id),
+      (row) => unreadIds.includes(row.session.id) && !mutedIds.includes(row.session.id), renderRow);
+  }
+
+  function renderRow(row: SidebarSessionRow, pick: SectionRowProps) {
     const active = view === 'workbench' && row.session.id === activeSessionId;
     const loading = row.session.id === pendingSessionId;
     const title = sessionTitle(row.session);
@@ -697,8 +706,10 @@ function SidebarImpl({
             loading ? 'Opening…' : `${sessionMeta(row.session)}${projectSuffix}`
           }`}
           disabled={!ready || pending || locked}
-          onClick={() => onSelectSession(row.session.id)}
+          {...pick.attributes}
+          onClick={(event) => { if (!pick.handle(event)) onSelectSession(row.session.id); }}
           onKeyDown={(event) => {
+            if (pick.handle(event)) return;
             if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
               event.preventDefault();
               event.stopPropagation();
@@ -741,6 +752,7 @@ function SidebarImpl({
               aria-hidden="true"
             />
           )}
+          {pick.mark}
           <span className="session-row-title">{title}</span>
           {pinned && (
             <span className="session-row-pin" aria-hidden="true" title="Pinned">
@@ -986,6 +998,7 @@ function SidebarImpl({
           aria-busy={isAllScope && overviewLoading && overview !== null ? 'true' : undefined}
         >
           {renderNewThreadDraftRow()}
+          <GroupSelected controls={tabSections} surface="recent" />
           {isAllScope ? (
             <>
               {model.groups.length === 0 ? (
@@ -1071,7 +1084,7 @@ function SidebarImpl({
                             {group.rows.length === 0 ? (
                               <p className="sidebar-empty sidebar-group-empty">No sessions yet.</p>
                             ) : (
-                              group.rows.map((row) => renderRow(row))
+                              recentRows(group.rows)
                             )}
                           </div>
                         )}
@@ -1116,7 +1129,7 @@ function SidebarImpl({
                   : 'Reading sessions…'}
             </p>
           ) : (
-            rows.map((row) => renderRow(row))
+            recentRows(rows)
           )}
         </div>
         )}

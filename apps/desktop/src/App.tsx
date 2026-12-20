@@ -22,6 +22,8 @@ import {
   FileDiff,
   Folder,
   FolderOpen,
+  FolderPlus,
+  Pencil,
   FolderTree,
   Globe2,
   Info,
@@ -241,6 +243,7 @@ import {
   showContextMenu,
   toContextSections,
   type ContextMenuIcon,
+  type ContextMenuItem,
 } from './components/ContextMenu';
 import { useSettingsWindow, type SettingsWindowTab } from './lib/settingsWindow';
 import { useTypeToCompose } from './lib/typeToCompose';
@@ -294,6 +297,13 @@ import { RewindConfirmModal } from './components/RewindConfirmModal';
 import { ReviewPanel, SettingsView, SetupView, TerminalPanel } from './components/DeferredPanels';
 import { SearchView } from './components/SearchView';
 import { SessionTabsStrip } from './components/SessionTabsStrip';
+import { TabSectionDialog, type TabSectionTarget } from './components/TabSectionDialog';
+import type { TabSectionControls } from './components/TabSections';
+import {
+  TAB_SECTIONS_KEY, editTabSections, loadTabSections, orderedSectionTabs, saveTabSections,
+  sectionFor, sectionOwners, selectForSection, ungroupSessions,
+  type SectionEdit, type SectionSurface, type TabSection, type TabSelection,
+} from './lib/tabSections';
 import { indexSessionTabs, type SessionPreviewTab } from './components/SessionTabPreview';
 import { SESSION_MENU_ID, SessionMenu } from './components/SessionMenu';
 import type { SettingHit } from './lib/settingsSearch';
@@ -988,6 +998,7 @@ interface AppState {
     point?: ContextMenuPoint;
     session?: SessionDto;
     workspacePath?: string;
+    sectionWorkspace?: string;
   } | null;
   /** Target of the destructive delete confirmation (T6.2). */
   deleteTarget: { id: string; title: string } | null;
@@ -1025,6 +1036,9 @@ interface AppState {
   showJump: boolean;
   /** T22 closed-tab stack (in-memory; newest last) for ⇧⌘T reopen. */
   closedTabs: OpenTab[];
+  tabSections: TabSection[];
+  tabSelection: TabSelection | null;
+  tabSectionDialog: TabSectionTarget | null;
   navigation: NavigationHistory;
   navigating: boolean;
   mcpPickerOpen: boolean;
@@ -1215,8 +1229,27 @@ function initialNarrow(): boolean {
     : false;
 }
 
+function sectionOwnersFor(s: AppState) {
+  return sectionOwners(s.board.workspacePath, s.board.sessions, s.board.activeSession, s.overview?.sessions ?? [],
+    [...s.sessionUi.pinned, ...(s.pendingDelete?.hiddenIds ?? [])]);
+}
+
+function sectionActionBlocked(state: AppState) {
+  const s = state.tabSectionDialog ? { ...state, tabSectionDialog: null } : state;
+  return displayTransitionLocked(s) || s.worktreeBusy !== null || s.permissionPending ||
+    s.secretEditor || s.questions.pending.length || s.secretRequests.pending.length ||
+    s.fileViewerOpen || s.quickOpenOpen || s.paletteOpen || s.usageSession || s.modelPickerOpen ||
+    s.findOpen || s.mcpPickerOpen || s.artifactLibrary || s.messageNavSession || s.diagnostics ||
+    s.renameOpen || s.deleteTarget || s.rewindTarget || s.moveTarget || s.fast?.status === 'confirming';
+}
+
+function currentSectionSelection(s: AppState, target: Pick<TabSelection, 'workspace' | 'ids'>) {
+  const owners = sectionOwnersFor(s);
+  return target.ids.length > 0 && target.ids.every((id) => owners.get(id)?.workspace === target.workspace);
+}
+
 function displayTransitionLocked(cur: AppState, restoring = false): boolean {
-  return cur.phase !== 'ready' || cur.setupReconfigure || !!cur.workspaceAccessDialog ||
+  return cur.phase !== 'ready' || cur.setupReconfigure || !!cur.workspaceAccessDialog || !!cur.tabSectionDialog ||
     (cur.navigating && !restoring) ||
     cur.pendingSessionId !== null || cur.resyncing || cur.workspaceBusy || cur.enablingEditing ||
     cur.importing || cur.deleting || cur.moving || cur.workspaceOpen ||
@@ -1505,6 +1538,9 @@ function initialAppState(): AppState {
     followLatest: true,
     showJump: false,
     closedTabs: [],
+    tabSections: loadTabSections(),
+    tabSelection: null,
+    tabSectionDialog: null,
     navigation: initialNavigation,
     navigating: false,
     mcpPickerOpen: false,
@@ -1749,6 +1785,19 @@ export function App() {
     if (next.workspaceAccess && (next.workspaceAccess.workspace !== next.board.workspacePath ||
         next.phase !== 'ready' || next.setupReconfigure)) {
       next = { ...next, workspaceAccess: null };
+    }
+    if (next.tabSelection || next.tabSectionDialog) {
+      const dialog = next.tabSectionDialog;
+      const selection = next.tabSelection;
+      if (changedOwner || prior.view !== next.view || prior.sessionScopeMode !== next.sessionScopeMode ||
+          prior.preferences.interfaceLayout !== next.preferences.interfaceLayout || sectionActionBlocked(next) ||
+          (dialog && (dialog.sections !== next.tabSections ||
+            (!dialog.rename && !currentSectionSelection(next, dialog)))) ||
+          (selection && (!currentSectionSelection(next, selection) ||
+            (selection.surface === 'tabs' && selection.ids.some((id) =>
+              !next.preferences.openTabs.some((tab) => tab.sessionId === id)))))) {
+        next = { ...next, tabSelection: null, tabSectionDialog: null };
+      }
     }
     if (next.workspaceAccessDialog && !ownsWorkspaceAccess(next, next.workspaceAccessDialog)) {
       next = { ...next, workspaceAccessDialog: null };
@@ -3527,6 +3576,9 @@ export function App() {
   function updatePreferences(patch: Partial<UiPreferences>, requireSave = false): boolean {
     const prev = ref.current.preferences;
     const next: UiPreferences = { ...prev, ...patch };
+    if (patch.openTabs && ref.current.tabSections.length) {
+      next.openTabs = orderedSectionTabs(patch.openTabs, ref.current.tabSections, sectionOwnersFor(ref.current));
+    }
     if (!savePreferences(next) && requireSave) return false;
     if (prev.rememberChatPanels && !next.rememberChatPanels) writeChatDocks([]);
     const enablingDesktopNotification =
@@ -6899,11 +6951,24 @@ export function App() {
       return;
     }
     hideContextMenu();
+    const sectionWorkspace = sectionOwnersFor(cur).get(sessionId)?.workspace;
+    const selection = cur.tabSelection;
+    if (selection?.surface === 'recent' && selection.workspace === sectionWorkspace &&
+        selection.ids.length > 1 && selection.ids.includes(sessionId) && anchor.closest('.session-row-wrap')) {
+      const label = selection.ids.length + ' selected chats';
+      showContextMenu({
+        ...(point ?? pointFromElement(anchor)), anchor, label, header: { title: label },
+        menuId: 'recent-selection-menu', width: 232, estimatedHeight: 115,
+        sections: [{ id: 'selection', items: selectedChatActions(selection, anchor) }],
+      });
+      return;
+    }
     update((s) => ({
       ...s,
       sessionMenu: {
         sessionId,
         anchor,
+        sectionWorkspace,
         ...(point ? { point } : {}),
         ...(override?.session ? { session: override.session } : {}),
         ...(override?.workspacePath ? { workspacePath: override.workspacePath } : {}),
@@ -6964,6 +7029,12 @@ export function App() {
         // `openMoveDialog` re-checks and shows the hint as a fallback.
         openMoveDialog(sessionId, sessionTitle(session));
         return;
+      case 'section': {
+        if (menu.sectionWorkspace) {
+          organizeTabs({ workspace: menu.sectionWorkspace, ids: [sessionId] }, menu.anchor);
+        }
+        return;
+      }
       case 'pin':
         handleTogglePinned(sessionId);
         return;
@@ -7136,6 +7207,10 @@ export function App() {
       lastSessionKeyRef.current = null;
       void refreshProjects(true);
       void refreshHomeOverview(true);
+      const source = sectionOwnersFor(cur).get(target.sessionId)?.workspace;
+      if (source && source !== targetPath) {
+        storeSections(ungroupSessions(ref.current.tabSections, source, [target.sessionId]));
+      }
       pushToast('success', moveSuccessToast(target.title, targetPath));
     } catch (reason) {
       update((s) => ({ ...s, moving: false, moveError: describeError(reason) }));
@@ -7152,6 +7227,8 @@ export function App() {
     const cur = ref.current;
     const nowPinned = !isSessionPinned(cur.sessionUi, sessionId);
     commitSessionUi(togglePinned(cur.sessionUi, sessionId));
+    const owner = sectionOwnersFor(cur).get(sessionId);
+    if (nowPinned && owner) storeSections(ungroupSessions(cur.tabSections, owner.workspace, [sessionId]));
     pushToast('success', nowPinned ? 'Session pinned.' : 'Session unpinned.');
   }
 
@@ -7758,6 +7835,7 @@ export function App() {
         }));
       }
       // T20/T31 overlay cleanup happens only now that the delete committed.
+      storeSections(ungroupSessions(ref.current.tabSections, snapshot.workspace_path, removed));
       const uiBefore = ref.current.sessionUi;
       const uiNext = forgetSessions(uiBefore, removed);
       if (uiNext !== uiBefore) commitSessionUi(uiNext);
@@ -8563,6 +8641,236 @@ export function App() {
 
   // --- T22 tabs & interface layout -----------------------------------------
 
+  function clearTabSelection() {
+    update((s) => s.tabSelection ? { ...s, tabSelection: null } : s);
+  }
+
+  function storeSections(next: TabSection[]): boolean {
+    const cur = ref.current;
+    if (next === cur.tabSections) return false;
+    const saved = saveTabSections(cur.tabSections, next);
+    if (saved === 'full') {
+      pushToast('warning', 'Could not save tab sections. Your previous sections are unchanged.');
+      return false;
+    }
+    const sections = saved === 'ok' ? next : loadTabSections();
+    update((s) => ({ ...s, tabSections: sections, tabSelection: null, tabSectionDialog: null }));
+    if (saved === 'stale') pushToast('info', 'Sections changed in another window. Try again.');
+    return saved === 'ok';
+  }
+
+  function changeSection(section: TabSection, edit: SectionEdit) {
+    const cur = ref.current;
+    if (cur.tabSectionDialog || sectionActionBlocked(cur) || !cur.tabSections.includes(section)) return;
+    const next = editTabSections(cur.tabSections, edit);
+    if (!storeSections(next) || edit.kind !== 'remove') return;
+    const toast = pushToast('info', 'Section removed. Chats kept.', {
+      action: { label: 'Undo', onClick: () => {
+        dismissToast(toast);
+        const now = ref.current;
+        if (now.tabSections !== next || now.tabSectionDialog || sectionActionBlocked(now) ||
+            now.board.workspacePath !== cur.board.workspacePath) {
+          pushToast('info', 'The workspace or sections changed. Undo is unavailable.');
+          return;
+        }
+        storeSections(cur.tabSections);
+      } },
+    });
+  }
+
+  // An action on highlighted chats addresses the selection. Never mix it
+  // with the single session menu's destructive commands.
+  function selectedChatActions(selection: TabSelection, anchor: HTMLElement): ContextMenuItem[] {
+    const current = () => ref.current.tabSelection === selection && anchor.isConnected;
+    const items: ContextMenuItem[] = [{
+      id: 'organize', label: 'Organize ' + selection.ids.length + ' chats…', icon: FolderPlus,
+      onSelect: () => { if (current()) organizeTabs(selection, anchor); },
+    }];
+    if (selection.surface === 'tabs') {
+      items.push({ id: 'close-selected', label: 'Close selected tabs', icon: X,
+        onSelect: () => { if (current()) void closeSelectedTabs(selection); } });
+    }
+    items.push({ id: 'clear-selection', label: 'Clear selection',
+      onSelect: () => { if (current()) clearTabSelection(); } });
+    return items;
+  }
+
+  function organizeLabel(s: AppState, workspace: string) {
+    return s.tabSections.some((section) => section.workspace === workspace)
+      ? 'Organize in section…' : 'New section…';
+  }
+
+  function organizeTabs(target: Pick<TabSelection, 'workspace' | 'ids'>, anchor: HTMLElement) {
+    const s = ref.current;
+    if (sectionActionBlocked(s) || s.tabSectionDialog || !currentSectionSelection(s, target)) return;
+    const owners = sectionOwnersFor(s);
+    const tabs = s.preferences.openTabs;
+    const first = tabs.findIndex((tab) => target.ids.includes(tab.sessionId));
+    let before: string | undefined;
+    if (first !== -1) {
+      for (const tab of tabs.slice(first)) {
+        const row = owners.get(tab.sessionId);
+        if (!row || row.workspace !== target.workspace) continue;
+        const section = sectionFor(s.tabSections, row);
+        if (section && !section.members.some((id) => target.ids.includes(id))) {
+          before = section.id;
+          break;
+        }
+      }
+    }
+    const dialog = { ...target, before, sections: s.tabSections, anchor };
+    update((previous) => ({ ...previous, tabSelection: null, tabSectionDialog: dialog }));
+  }
+
+  function finishTabSectionDialog(dialog: TabSectionTarget | null, edit?: SectionEdit) {
+    const cur = ref.current;
+    if (!dialog || cur.tabSectionDialog !== dialog) return;
+    update((s) => ({ ...s, tabSectionDialog: null }));
+    if (edit && !sectionActionBlocked(cur) && cur.tabSections === dialog.sections &&
+        (dialog.rename ? dialog.sections.includes(dialog.rename) : currentSectionSelection(cur, dialog))) {
+      storeSections(editTabSections(dialog.sections, edit));
+    }
+    requestAnimationFrame(() => {
+      const s = ref.current;
+      if (s.composerOwner !== cur.composerOwner || s.tabSectionDialog || sectionActionBlocked(s) ||
+          document.activeElement !== document.body) return;
+      if (dialog.anchor.isConnected) dialog.anchor.focus({ preventScroll: true });
+      else composerFallback()?.focus({ preventScroll: true });
+    });
+  }
+
+  function showTabSectionMenu(section: TabSection, surface: SectionSurface, anchor: HTMLElement, at: ContextMenuPoint) {
+    const cur = ref.current;
+    if (!cur.tabSections.includes(section) || sectionActionBlocked(cur) || cur.tabSectionDialog) return;
+    const folded = surface === 'tabs' ? section.folded : section.recentFolded;
+    const local = cur.tabSections.filter((s) => s.workspace === section.workspace);
+    const index = local.indexOf(section);
+    const id = section.id;
+    const rename = () => {
+      const s = ref.current;
+      if (s.composerOwner !== cur.composerOwner || s.tabSections !== cur.tabSections ||
+          s.tabSectionDialog || sectionActionBlocked(s)) return;
+      const target = { rename: section, workspace: section.workspace, ids: [], anchor, sections: s.tabSections };
+      update((prev) => ({ ...prev, tabSelection: null, tabSectionDialog: target }));
+    };
+    showContextMenu({
+      ...at, anchor, label: 'Section actions for ' + section.name, header: { title: section.name },
+      menuId: 'tab-section-menu', width: 232, estimatedHeight: 250,
+      sections: [
+        { id: 'section', items: [
+          { id: 'rename', label: 'Rename section…', icon: Pencil, onSelect: rename },
+          { id: 'toggle', label: folded ? 'Expand section' : 'Collapse section', restoreFocusOnSelect: true,
+            onSelect: () => changeSection(section, { kind: 'fold', section: id, surface }) },
+        ] },
+        { id: 'order', items: [
+          { id: 'earlier', label: 'Move section earlier', icon: ArrowLeft, enabled: index > 0,
+            onSelect: () => changeSection(section, { kind: 'move', section: id, delta: -1 }) },
+          { id: 'later', label: 'Move section later', icon: ArrowRight, enabled: index < local.length - 1,
+            onSelect: () => changeSection(section, { kind: 'move', section: id, delta: 1 }) },
+        ] },
+        { id: 'remove', items: [
+          { id: 'remove', label: 'Remove section', description: 'Keep all chats and tabs',
+            onSelect: () => changeSection(section, { kind: 'remove', section: id }) },
+        ] },
+      ],
+    });
+  }
+
+  function visibleSessionTabs(s: AppState) {
+    const { openTabs, activeTabId } = s.preferences;
+    if (!s.tabSections.length || s.preferences.interfaceLayout === 'inbox') return openTabs;
+    const owners = sectionOwnersFor(s);
+    const running = runningSessionIdsForTabs(s.board);
+    return orderedSectionTabs(openTabs, s.tabSections, owners).filter((tab) => {
+      const target = owners.get(tab.sessionId);
+      return !target || !sectionFor(s.tabSections, target)?.folded || tab.id === activeTabId ||
+        running.has(tab.sessionId);
+    });
+  }
+
+  async function closeSelectedTabs(selection: TabSelection) {
+    const cur = ref.current;
+    if (cur.tabSelection !== selection || !currentSectionSelection(cur, selection) ||
+        sectionActionBlocked(cur) || cur.tabSectionDialog) return;
+    const { openTabs, activeTabId } = cur.preferences;
+    const closing = openTabs.filter((tab) => selection.ids.includes(tab.sessionId));
+    if (!closing.length) return;
+    const ids = new Set(closing.map((tab) => tab.id));
+    const active = closing.find((tab) => tab.id === activeTabId);
+    if (active) {
+      const blocked = sessionCloseBlocked(cur);
+      if (blocked) {
+        pushToast('info', blocked);
+        return;
+      }
+    }
+    clearTabSelection();
+    if (closing.length === openTabs.length) {
+      closeAllTabsAction();
+      return;
+    }
+    if (active) {
+      const position = openTabs.indexOf(active);
+      const next = [...openTabs.slice(position + 1), ...openTabs.slice(0, position).reverse()]
+        .find((tab) => !ids.has(tab.id));
+      if (!next) return;
+      await activateTabRecord(next.id);
+      const after = ref.current;
+      if (after.board.activeSessionId !== next.sessionId || after.preferences.activeTabId !== next.id ||
+          !closing.every((old) => after.preferences.openTabs.some((tab) =>
+            tab.id === old.id && tab.sessionId === old.sessionId))) return;
+    }
+    // The navigation succeeded. Reuse the original records and leave every
+    // live turn and draft alone. Reopen restores the active tab first.
+    updatePreferences({ openTabs: ref.current.preferences.openTabs.filter((tab) => !ids.has(tab.id)) });
+    rememberClosed(active ? [...closing.filter((tab) => tab !== active), active] : closing);
+  }
+
+  function sectionMenuItems(cur: AppState, tab: OpenTab, anchor: HTMLElement): ContextMenuItem[] {
+    const sessionId = tab.sessionId;
+    const owner = sectionOwnersFor(cur).get(sessionId);
+    if (!owner || sectionActionBlocked(cur) || cur.tabSectionDialog) return [];
+    const target = { workspace: owner.workspace, ids: [sessionId] };
+    const selection = cur.tabSelection;
+    if (selection?.surface === 'tabs' && selection.workspace === owner.workspace &&
+        selection.ids.length > 1 && selection.ids.includes(sessionId)) {
+      return selectedChatActions(selection, anchor);
+    }
+    const current = () => {
+      const s = ref.current;
+      return !sectionActionBlocked(s) && !s.tabSectionDialog && s.composerOwner === cur.composerOwner &&
+        s.tabSections === cur.tabSections && s.tabSelection === selection &&
+        s.preferences.openTabs.some((item) => item.id === tab.id && item.sessionId === sessionId);
+    };
+    const items: ContextMenuItem[] = [{
+      id: 'organize', label: organizeLabel(cur, target.workspace), icon: FolderPlus,
+      description: (IS_MAC_PLATFORM ? '⌘' : 'Ctrl') + '-click or Shift-click to select chats',
+      onSelect: () => { if (current()) organizeTabs(target, anchor); },
+    }];
+    const section = sectionFor(cur.tabSections, owner);
+    if (section) {
+      const index = section.members.indexOf(sessionId);
+      if (section.members.length > 1) {
+        for (const delta of [-1, 1] as const) {
+          items.push({
+            id: delta < 0 ? 'earlier' : 'later', label: delta < 0 ? 'Move earlier in section' : 'Move later in section',
+            icon: delta < 0 ? ArrowLeft : ArrowRight, enabled: !!section.members[index + delta],
+            onSelect: () => {
+              if (current()) changeSection(section, { kind: 'move', section: section.id, member: sessionId, delta });
+            },
+          });
+        }
+      }
+      items.push({
+        id: 'ungroup', label: 'Remove from section',
+        onSelect: () => {
+          if (current()) changeSection(section, { kind: 'ungroup', workspace: target.workspace, ids: [sessionId] });
+        },
+      });
+    }
+    return items;
+  }
+
   /**
    * T73: protection context for every auto-managed tab operation — pinned
    * sessions and every running session (single T56/T64 id and/or the T70
@@ -9085,6 +9393,12 @@ export function App() {
         },
       },
     });
+    const organization = sectionMenuItems(cur, tab, anchor);
+    if (organization.length) {
+      const multi = cur.tabSelection?.surface === 'tabs' && cur.tabSelection.ids.length > 1 &&
+        cur.tabSelection.ids.includes(tab.sessionId);
+      sections.splice(multi ? 0 : 1, multi ? sections.length : 0, { id: 'organize', items: organization });
+    }
     hideContextMenu();
     showContextMenu({
       x: at.x,
@@ -9092,8 +9406,8 @@ export function App() {
       label: `Tab actions for ${title}`,
       menuId: 'tab-context-menu',
       testId: 'context-menu-tab',
-      width: 232,
-      estimatedHeight: 382,
+      width: 248,
+      estimatedHeight: 382 + organization.length * 34,
       anchor,
       fallbackFocus: composerFallback(),
       header: { title, meta: 'Tab' },
@@ -9231,13 +9545,13 @@ export function App() {
   }
 
   function selectTabByIndex(index: number) {
-    const tab = tabAt(ref.current.preferences.openTabs, index);
+    const tab = tabAt(visibleSessionTabs(ref.current), index);
     if (tab) void activateTabRecord(tab.id);
   }
 
   function cycleOpenTabs(delta: 1 | -1) {
     const cur = ref.current;
-    const next = cycleTab(cur.preferences.openTabs, cur.preferences.activeTabId, delta);
+    const next = cycleTab(visibleSessionTabs(cur), cur.preferences.activeTabId, delta);
     if (next !== null) void activateTabRecord(next);
   }
 
@@ -11707,7 +12021,7 @@ export function App() {
       panelClosedAt.current = null;
     }
 
-    if (cur.workspaceAccessDialog || cur.usageSession || cur.diagnostics || cur.artifactLibrary ||
+    if (cur.tabSectionDialog || cur.workspaceAccessDialog || cur.usageSession || cur.diagnostics || cur.artifactLibrary ||
         cur.fast?.status === 'confirming') {
       if (mod && !['a', 'c'].includes(key)) event.preventDefault();
       return;
@@ -11979,6 +12293,9 @@ export function App() {
     // the find bar is open, handled above).
     if (matchesFixedStopTurn(event, IS_MAC_PLATFORM)) {
       if (
+        // A context menu dismisses in capture. The original key target
+        // still identifies the menu even after it has been unmounted.
+        (event.target instanceof Element && event.target.closest('[role="menu"], [aria-modal="true"]')) ||
         currentPermission(cur.board.permissions) !== null ||
         cur.workspaceOpen ||
         cur.modelPickerOpen ||
@@ -13166,6 +13483,54 @@ export function App() {
     () => indexSessionTabs(board.workspacePath, board.sessions, state.overview?.sessions),
     [board.workspacePath, board.sessions, state.overview?.sessions],
   );
+  const tabOwners = useMemo(() => sectionOwnersFor(state), [
+    board.workspacePath, board.sessions, board.activeSession, state.overview?.sessions, state.sessionUi.pinned,
+    state.pendingDelete,
+  ]);
+  const sectionsBlocked = !!sectionActionBlocked(state) || !!state.tabSectionDialog;
+  // Physical Ctrl+G remains Stop during a turn. Cmd+G is distinct on macOS.
+  const groupKey = (IS_MAC_PLATFORM || !board.busy) && !state.findOpen;
+  const tabSectionControls = useMemo<TabSectionControls>(() => ({
+    sections: state.tabSections,
+    selection: state.tabSelection,
+    owners: tabOwners,
+    isMac: IS_MAC_PLATFORM,
+    blocked: sectionsBlocked,
+    groupKey,
+    select: (target, surface, order, range) => {
+      const cur = ref.current;
+      if (cur.tabSectionDialog || sectionActionBlocked(cur) ||
+          sectionOwnersFor(cur).get(target.sessionId)?.workspace !== target.workspace) return;
+      const next = selectForSection(cur.tabSelection, target, surface, order, cur.board.activeSessionId, range);
+      update((s) => ({ ...s, tabSelection: next }));
+    },
+    clear: clearTabSelection,
+    organize: (selection, anchor) => {
+      if (selection === ref.current.tabSelection) organizeTabs(selection, anchor);
+    },
+    toggle: (section, surface) => changeSection(section, { kind: 'fold', section: section.id, surface }),
+    menu: showTabSectionMenu,
+  }), [state.tabSections, state.tabSelection, tabOwners, sectionsBlocked, groupKey, update]);
+
+  // Keep close-neighbor and reopen order consistent with the visible strip,
+  // including when a restored tab's owner arrives in a later overview.
+  useEffect(() => {
+    const cur = ref.current;
+    if (cur.phase !== 'ready' || cur.tabSections !== state.tabSections || !cur.tabSections.length) return;
+    const tabs = cur.preferences.openTabs;
+    const ordered = orderedSectionTabs(tabs, cur.tabSections, tabOwners);
+    if (ordered !== tabs) updatePreferences({ openTabs: ordered });
+  }, [tabOwners, state.tabSections, state.phase, state.preferences.openTabs]);
+  useEffect(() => {
+    const listen = (e: StorageEvent) => {
+      if (e.key !== TAB_SECTIONS_KEY && e.key !== null) return;
+      const sections = loadTabSections();
+      update((s) => ({ ...s, tabSections: sections, tabSelection: null, tabSectionDialog: null }));
+    };
+    window.addEventListener('storage', listen);
+    return () => window.removeEventListener('storage', listen);
+  }, [update]);
+
   const tabViews: SessionPreviewTab[] = state.preferences.openTabs.map((tab) => {
     const active = tab.id === state.preferences.activeTabId;
     const muted = state.sessionUi.muted.includes(tab.sessionId);
@@ -13213,6 +13578,7 @@ export function App() {
     if (!state.diagnostics) diagnosticsFocus.current = null;
   }, [state.diagnostics]);
   const modalOpen =
+    state.tabSectionDialog !== null ||
     state.workspaceAccessDialog !== null ||
     state.secretEditor !== null ||
     state.fast?.status === 'confirming' ||
@@ -13435,7 +13801,7 @@ export function App() {
     hasProject: !!board.workspacePath,
     hasActiveTab: !!state.preferences.activeTabId,
     closeSessionBlocked: state.view === 'workbench' ? sessionCloseBlocked(state) : 'Return to the chat first',
-    hasOtherTabs: state.preferences.openTabs.length > 1,
+    hasOtherTabs: visibleSessionTabs(state).length > 1,
     canReopenTab: !!state.closedTabs.length,
     closedSearchShortcut: IS_MAC_PLATFORM ? undefined : 'Ctrl+H',
     canToggleSidebar: state.preferences.interfaceLayout === 'side',
@@ -14777,6 +15143,7 @@ export function App() {
       <div className="content-viewport workbench-viewport">
         {sideTabStripVisible && (
           <SessionTabsStrip
+            tabSections={tabSectionControls}
             onSearchClosedTabs={showClosedSearch}
             hints={shortcuts}
             ariaShortcuts={shortcutAriaMap}
@@ -14784,7 +15151,10 @@ export function App() {
             canReopen={state.closedTabs.length > 0}
             disabled={updateBusy || state.setupReconfigure}
             onNewTab={() => void handleNewSession()}
-            onSelectTab={(tabId) => void activateTabRecord(tabId)}
+            onSelectTab={(tabId) => {
+              clearTabSelection();
+              void activateTabRecord(tabId);
+            }}
             onCloseTab={(tabId) => void closeTabById(tabId)}
             onDuplicateTab={duplicateActiveTab}
             onReopenTab={() => void reopenClosedTab()}
@@ -15097,6 +15467,7 @@ export function App() {
         )}
         {topLayoutActive && (
           <TopTabsBar
+            tabSections={tabSectionControls}
             onSearchClosedTabs={showClosedSearch}
             hints={shortcuts}
             ariaShortcuts={shortcutAriaMap}
@@ -15109,7 +15480,10 @@ export function App() {
             onSearch={() => handleOpenSearch('')}
             onSettings={handleOpenSettings}
             onNewTab={() => void handleNewSession()}
-            onSelectTab={(tabId) => void activateTabRecord(tabId)}
+            onSelectTab={(tabId) => {
+              clearTabSelection();
+              void activateTabRecord(tabId);
+            }}
             onCloseTab={(tabId) => void closeTabById(tabId)}
             onDuplicateTab={duplicateActiveTab}
             onReopenTab={() => void reopenClosedTab()}
@@ -15121,6 +15495,7 @@ export function App() {
         )}
         {showSidebar && (
           <Sidebar
+            tabSections={tabSectionControls}
             onSearchClosedTabs={showClosedSearch}
             hints={shortcuts}
             ariaShortcuts={shortcutAriaMap}
@@ -15402,6 +15777,9 @@ export function App() {
           anchor={state.sessionMenu.anchor}
           point={state.sessionMenu.point}
           session={sessionMenuSession}
+          sectionLabel={state.sessionMenu.sectionWorkspace && !sectionsBlocked &&
+            tabOwners.get(sessionMenuSession.id)?.workspace === state.sessionMenu.sectionWorkspace
+            ? organizeLabel(state, state.sessionMenu.sectionWorkspace) : undefined}
           isActive={board.activeSessionId === sessionMenuSession.id}
           pinned={isSessionPinned(state.sessionUi, sessionMenuSession.id)}
           archived={isSessionArchived(state.sessionUi, sessionMenuSession.id)}
@@ -15494,6 +15872,13 @@ export function App() {
           onToggle={handleSetMcpServerEnabled}
           onDismiss={() => closeMcpPicker()}
           onManage={() => closeMcpPicker(true)}
+        />
+      )}
+      {state.tabSectionDialog && (
+        <TabSectionDialog
+          target={state.tabSectionDialog}
+          onCancel={() => finishTabSectionDialog(state.tabSectionDialog)}
+          onApply={(edit) => finishTabSectionDialog(state.tabSectionDialog, edit)}
         />
       )}
       {state.workspaceAccessDialog && (

@@ -23,6 +23,7 @@ import {
   FileUp,
   Folder,
   FolderInput,
+  FolderPlus,
   GitFork,
   Hash,
   Mail,
@@ -55,6 +56,7 @@ const ACTION_ICONS: Record<SessionActionId, typeof Pencil> = {
   fork: GitFork,
   move: FolderInput,
   pin: Pin,
+  section: FolderPlus,
   archive: Archive,
   unread: Mail,
   mute: BellOff,
@@ -87,6 +89,7 @@ function actionIcon(id: SessionActionId, state: ToggleStates) {
 }
 
 export function SessionMenu({
+  sectionLabel,
   anchor,
   point,
   session,
@@ -108,6 +111,7 @@ export function SessionMenu({
    *  of anchoring to the ⋯ button (same items and handlers as the ⋯ menu). */
   point?: ContextMenuPoint;
   session: SessionDto;
+  sectionLabel?: string;
   isActive: boolean;
   /** True when the session is currently pinned (label flips to Unpin from top). */
   pinned: boolean;
@@ -137,6 +141,7 @@ export function SessionMenu({
   const [position, setPosition] = useState<CSSProperties>({});
   const title = sessionTitle(session);
   const sections = sessionMenuSections({
+    sectionLabel,
     pinned,
     archived,
     unread,
