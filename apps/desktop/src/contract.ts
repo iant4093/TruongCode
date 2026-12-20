@@ -2724,8 +2724,11 @@ export function loadForkRelative(sessionId: string, fromSessionId: string, works
 export function setModel(
   modelId: string,
   preset?: { session_id: string | null; workspace: string; provider: string; effort: ReasoningVariantId },
+  target?: EffortTarget,
 ): Promise<WorkspaceSnapshot> {
-  return invoke<WorkspaceSnapshot>('set_model', preset ? { modelId, preset } : { modelId });
+  return invoke<WorkspaceSnapshot>('set_model', {
+    modelId, ...(preset ? { preset } : {}), ...(target ? { target } : {}),
+  });
 }
 
 /**
@@ -2736,8 +2739,8 @@ export function setModel(
  * in the backend and survives reload/restart; the returned snapshot reports
  * the effective model (`model_id`) for a custom agent's `model` override.
  */
-export function setAgent(agentId: string): Promise<WorkspaceSnapshot> {
-  return invoke<WorkspaceSnapshot>('set_agent', { agentId });
+export function setAgent(agentId: string, target?: EffortTarget): Promise<WorkspaceSnapshot> {
+  return invoke<WorkspaceSnapshot>('set_agent', target ? { agentId, target } : { agentId });
 }
 
 /** The displayed chat or a pending new thread, with any primary agent's model override. */

@@ -1265,7 +1265,7 @@
     var model = currentModel();
     var modelText = snap ? (model && model.id ? modelLabelFromId(model.id, model.provider) : 'Model') : 'Model';
     if (modelChipLabel.textContent !== modelText) modelChipLabel.textContent = modelText;
-    modelChip.disabled = !snap || state.actionInFlight !== null;
+    modelChip.disabled = !pickerTarget(snap) || state.actionInFlight !== null;
     modelChip.setAttribute('aria-label', 'Choose model' + (snap && model && model.id ? ': ' + modelText : ''));
     modelChip.title = snap && model && model.id ? 'Model: ' + modelText : 'Choose model';
 
@@ -1278,7 +1278,7 @@
       variantChip.setAttribute('aria-label', 'Reasoning effort: ' + effortText);
       variantChip.title = 'Reasoning effort: ' + effortText;
     }
-    variantChip.disabled = !snap || state.actionInFlight !== null;
+    variantChip.disabled = !pickerTarget(snap) || state.actionInFlight !== null;
 
     var mode = snap ? str(snap.mode, 'build') : '';
     modeExplore.hidden = mode !== 'explore';
@@ -2596,7 +2596,7 @@
         }
         row.appendChild(icon('check', 'model-check'));
         row.addEventListener('click', function () {
-          void chooseModel(id);
+          if (row.isConnected) void chooseModel(id);
         });
         wrap.appendChild(row);
       });
@@ -2614,7 +2614,7 @@
   }
 
   function openModelSheet() {
-    if (state.actionInFlight || !snapshot()) return;
+    if (state.actionInFlight || !pickerTarget(snapshot())) return;
     state.modelReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : modelChip;
     state.modelQuery = '';
     modelSearch.value = '';
@@ -2725,7 +2725,7 @@
       }
       row.appendChild(icon('check', 'variant-check'));
       row.addEventListener('click', function () {
-        void chooseVariant(option.id);
+        if (row.isConnected) void chooseVariant(option.id);
       });
       frag.appendChild(row);
     });
@@ -2735,7 +2735,7 @@
 
   function openVariantSheet() {
     var snap = snapshot();
-    if (state.actionInFlight || !snap) return;
+    if (state.actionInFlight || !pickerTarget(snap)) return;
     if (!(snap.reasoningVariants && snap.reasoningVariants.length > 1)) return;
     state.variantReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : variantChip;
     state.variantListSig = null;
@@ -3151,10 +3151,48 @@
     if (res.ok) announce('Mode set to ' + modeLabel(mode) + '.');
   }
 
+  // A poll can replace the desktop chat while a sheet is open or a
+  // request is pending. Never send a selection to the replacement chat.
+  function pickerTarget(snap) {
+    if (!snap || snap.busy || !snap.workspacePath || !snap.modelId ||
+        (snap.session && (snap.session.parentId || !snap.session.id))) return null;
+    return {
+      workspace: snap.workspacePath,
+      session_id: snap.session ? String(snap.session.id) : null,
+      agent: str(snap.agent, 'build'),
+      model: snap.modelId,
+    };
+  }
+
+  function pickerOwner(snap) {
+    return JSON.stringify([pickerTarget(snap), snap && snap.reasoningEffort, snap && snap.mode]);
+  }
+
+  async function applyPickerChoice(kind, snap, body) {
+    var owner = pickerOwner(snap);
+    body.target = pickerTarget(snap);
+    if (!body.target) return { skipped: true };
+    var applied = false;
+    var res = await performAction(kind, '/api/model', body, {
+      silent: true,
+      onState: function (data) {
+        var next = pickerTarget(buildState(data).snapshot);
+        if (owner !== pickerOwner(snapshot()) || !next ||
+            next.workspace !== body.target.workspace || next.session_id !== body.target.session_id ||
+            next.agent !== (kind === 'variant' ? body.target.agent : 'build') ||
+            next.model !== body.modelId) return;
+        applied = true;
+        applyState(data);
+      },
+    });
+    if (res.ok ? !applied : owner !== pickerOwner(snapshot())) return { skipped: true };
+    return res;
+  }
+
   async function chooseModel(modelId) {
     var snap = snapshot();
     if (!snap || state.actionInFlight || modelOverlay.hidden) return;
-    if (modelId === snap.modelId) {
+    if (modelId === snap.modelId && str(snap.agent, 'build') === 'build') {
       closeModelSheet(true);
       return;
     }
@@ -3168,9 +3206,10 @@
     clearModelError();
     state.modelPendingId = modelId;
     state.modelListSig = null;
-    var res = await performAction('model', '/api/model', { modelId: modelId }, { silent: true });
+    var res = await applyPickerChoice('model', snap, { modelId: modelId });
     state.modelPendingId = null;
     state.modelListSig = null;
+    if (res.skipped) return;
     if (res.ok) {
       closeModelSheet(true);
       announce('Model set to ' + modelLabelFromId(modelId) + '.');
@@ -3202,9 +3241,10 @@
     state.variantPendingId = String(effortId);
     state.variantListSig = null;
     var body = { modelId: snap.modelId, reasoningEffort: String(effortId).toLowerCase() === 'default' ? null : effortId };
-    var res = await performAction('variant', '/api/model', body, { silent: true });
+    var res = await applyPickerChoice('variant', snap, body);
     state.variantPendingId = null;
     state.variantListSig = null;
+    if (res.skipped) return;
     if (res.ok) {
       closeVariantSheet(true);
       announce('Reasoning effort set to ' + effortLabel(effortId) + '.');
@@ -3429,6 +3469,10 @@
     state.data = buildState(raw);
     state.epoch += 1;
     var snap = state.data.snapshot;
+    if (prevSnap && pickerOwner(prevSnap) !== pickerOwner(snap)) {
+      closeModelSheet(false);
+      closeVariantSheet(false);
+    }
     var nextSessionId = snap.session && snap.session.id != null ? String(snap.session.id) : null;
     var oldKey = state.draftKey;
     var newKey = nextSessionId || '__new__';

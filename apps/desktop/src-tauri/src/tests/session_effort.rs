@@ -132,6 +132,20 @@ async fn changing_effort_never_cancels_an_active_turn_or_overwrites_a_moved_chat
     else {
         panic!("Missing approval")
     };
+    let live = app.bootstrap().await.unwrap();
+    let model_error = app
+        .set_model_for(CHEAP_MODEL, None, Some(picker_target(&live)))
+        .await
+        .unwrap_err();
+    assert!(
+        model_error.contains("Finish the running turn"),
+        "{model_error}"
+    );
+    assert!(app
+        .set_agent_for("build", Some(picker_target(&live)))
+        .await
+        .is_err());
+    assert!(app.bootstrap().await.unwrap().busy);
     let error = app.set_reasoning_effort(Some("high")).await.unwrap_err();
     assert!(error.contains("Finish the running turn"), "{error}");
     assert!(app.bootstrap().await.unwrap().busy);
@@ -213,6 +227,138 @@ async fn draft_picker_cannot_follow_a_tab_change_and_does_not_stop_a_background_
         .is_err());
     let next = app.new_session().await.unwrap();
     assert_eq!(next.reasoning_effort, Some(ReasoningEffort::Max));
+    app.shutdown().await;
+    provider.shutdown().await;
+}
+
+fn picker_target(snapshot: &crate::dto::WorkspaceSnapshot) -> crate::app::EffortTarget {
+    crate::app::EffortTarget {
+        session_id: snapshot.session.as_ref().map(|s| s.id),
+        workspace: snapshot.workspace_path.clone(),
+        agent: snapshot.agent.clone(),
+        model: snapshot.model_id.clone(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delayed_model_and_agent_picks_cannot_follow_another_tab_or_replace_a_new_primary() {
+    let provider = MockProvider::start(vec![]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    enable_reasoning_catalog(&fixture, &provider.base_url);
+    write_custom_agent(&fixture,"critic",&format!("---\ndescription: Review drafts\nmode: primary\nmodel: {CHEAP_MODEL}\n---\nCheck the details.\n"));
+    let (app, _) = start_runtime(&fixture).await;
+    let draft = app.begin_new_thread().await.unwrap();
+    app.new_session().await.unwrap();
+    app.set_reasoning_effort(Some("high")).await.unwrap();
+    let first = app.bootstrap().await.unwrap();
+    let target = picker_target(&first);
+    let current = app.new_session().await.unwrap().session.id;
+    let file = std::fs::read(&fixture.paths.global_config).unwrap();
+    let original = app.bootstrap().await.unwrap();
+    for stale in [picker_target(&draft), target] {
+        assert!(app
+            .set_agent_for("critic", Some(stale.clone()))
+            .await
+            .is_err());
+        assert!(app
+            .set_model_for(CHEAP_MODEL, None, Some(stale.clone()))
+            .await
+            .is_err());
+        assert!(app
+            .set_model_for(TEST_MODEL, None, Some(stale))
+            .await
+            .is_err());
+    }
+    let old = picker_target(&original);
+    let custom = app
+        .set_agent_for("critic", Some(old.clone()))
+        .await
+        .unwrap();
+    assert_eq!(custom.agent, "critic");
+    assert_eq!(custom.model_id, CHEAP_MODEL);
+    assert!(app
+        .set_model_for(CHEAP_MODEL, None, Some(old.clone()))
+        .await
+        .is_err());
+    assert!(app.set_agent_for("build", Some(old)).await.is_err());
+    assert_eq!(std::fs::read(&fixture.paths.global_config).unwrap(), file);
+    let switched = app
+        .set_model_for(CHEAP_MODEL, None, Some(picker_target(&custom)))
+        .await
+        .unwrap();
+    assert_eq!(switched.session.unwrap().id, current);
+    assert_eq!(switched.agent, "build");
+    assert_eq!(switched.base_model_id, CHEAP_MODEL);
+    assert_eq!(switched.model_id, CHEAP_MODEL);
+    let db = SqliteRepository::open(import_file_path(&fixture)).unwrap();
+    assert_eq!(db.get_session_agent(current).unwrap(), None);
+    let previous = db.get_session(first.session.unwrap().id).unwrap().unwrap();
+    assert_eq!(
+        db.session_effort(&previous, "build", TEST_MODEL).unwrap(),
+        Some(Some(ReasoningEffort::High))
+    );
+    assert!(provider.requests().is_empty());
+    app.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paired_effort_keeps_the_custom_agent_and_combined_picks_are_all_or_nothing() {
+    use crate::remote::{RemoteBackend, RemoteModelChoice};
+    let provider = MockProvider::start(vec![]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    enable_reasoning_catalog(&fixture, &provider.base_url);
+    write_custom_agent(&fixture,"critic",&format!("---\ndescription: Review drafts\nmode: primary\nmodel: {CHEAP_MODEL}\n---\nCheck the details.\n"));
+    let (app, _) = start_runtime(&fixture).await;
+    let id = app.new_session().await.unwrap().session.id;
+    let view = app.set_agent("critic").await.unwrap();
+    let target = picker_target(&view);
+    app.apply_model_choice(
+        target.clone(),
+        RemoteModelChoice::Effort(Some("low".into())),
+    )
+    .await
+    .unwrap();
+    let saved = app.bootstrap().await.unwrap();
+    assert_eq!(saved.agent, "critic");
+    assert_eq!(saved.model_id, CHEAP_MODEL);
+    assert_eq!(saved.base_model_id, TEST_MODEL);
+    assert_eq!(saved.reasoning_effort, Some(ReasoningEffort::Low));
+    let make = |effort: &str| RemoteModelChoice::Model {
+        id: TEST_MODEL.into(),
+        preset: Some(crate::app::ModelPresetInput {
+            workspace: target.workspace.clone(),
+            session_id: Some(id),
+            effort: effort.into(),
+            provider: "anthropic".into(),
+        }),
+    };
+    let old = std::fs::read(&fixture.paths.global_config).unwrap();
+    assert!(app
+        .apply_model_choice(target.clone(), make("minimal"))
+        .await
+        .is_err());
+    assert_eq!(std::fs::read(&fixture.paths.global_config).unwrap(), old);
+    let unchanged = app.bootstrap().await.unwrap();
+    assert_eq!(unchanged.agent, "critic");
+    assert_eq!(unchanged.model_id, CHEAP_MODEL);
+    assert_eq!(unchanged.reasoning_effort, Some(ReasoningEffort::Low));
+    app.apply_model_choice(target.clone(), make("high"))
+        .await
+        .unwrap();
+    let switched = app.bootstrap().await.unwrap();
+    assert_eq!(switched.agent, "build");
+    assert_eq!(switched.model_id, TEST_MODEL);
+    assert_eq!(switched.reasoning_effort, Some(ReasoningEffort::High));
+    assert!(app
+        .apply_model_choice(target, RemoteModelChoice::Effort(None))
+        .await
+        .is_err());
+    assert_eq!(
+        app.bootstrap().await.unwrap().reasoning_effort,
+        Some(ReasoningEffort::High)
+    );
+    assert!(provider.requests().is_empty());
     app.shutdown().await;
     provider.shutdown().await;
 }

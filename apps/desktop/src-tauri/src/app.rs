@@ -147,7 +147,7 @@ use crate::workspace_watch::{
 };
 use crate::worktrees::{WorktreeCreateResult, WorktreeList, WorktreeSettings};
 
-/// The chat or unsent draft that owned the effort picker at click time.
+/// The chat or unsent draft that owned the model, agent or effort picker.
 /// The effective model includes any primary agent override.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -169,6 +169,14 @@ impl EffortTarget {
             agent: state.agent.clone(),
             model,
         }
+    }
+
+    fn check(&self, state: &Inner, runtime: &Runtime) -> Result<(), String> {
+        let model = runtime.effective_model_for_agent(&state.agent);
+        if Self::current(state, runtime, model.id) != *self {
+            return Err("The chat changed. Choose the model or agent again.".to_owned());
+        }
+        Ok(())
     }
 
     fn ensure_idle(&self, state: &Inner) -> Result<(), String> {
@@ -6371,6 +6379,14 @@ impl AppRuntime {
     ///   override is unavailable already fell back to Automatic at runtime
     ///   build (with a warning in `warnings`), so switching never blocks.
     pub async fn set_agent(&self, agent_id: &str) -> Result<WorkspaceSnapshot, String> {
+        self.set_agent_for(agent_id, None).await
+    }
+
+    pub(crate) async fn set_agent_for(
+        &self,
+        agent_id: &str,
+        target: Option<EffortTarget>,
+    ) -> Result<WorkspaceSnapshot, String> {
         let agent_id = agent_id.trim();
         if agent_id.is_empty() {
             return Err("agent id cannot be empty".to_owned());
@@ -6386,13 +6402,19 @@ impl AppRuntime {
                 );
             }
             require_primary(state.session.as_ref())?;
-            if state.busy {
+            if state.busy && (target.is_none() || state.session.is_some()) {
                 return Err(AGENT_BUSY_ERROR.to_owned());
             }
             let runtime = match &state.runtime {
                 Some(runtime) => Arc::clone(runtime),
                 None => return Err(state.unavailable_error()),
             };
+            if let Some(expected) = &target {
+                expected.check(&state, &runtime)?;
+                expected
+                    .ensure_idle(&state)
+                    .map_err(|_| AGENT_BUSY_ERROR.to_owned())?;
+            }
             // Validate before writing anything.
             if agent_id != DEFAULT_AGENT_ID && runtime.custom_primary_agent(agent_id).is_none() {
                 if runtime
@@ -6444,7 +6466,7 @@ impl AppRuntime {
             // and runner untouched.
             runtime
                 .repository
-                .set_session_agent(session.id, stored)
+                .select_session_agent(&session, &state.agent, stored)
                 .map_err(|error| format!("failed to save the session agent: {error}"))?;
             let runner = build_runner(&runtime, &session, agent_id, state.mode);
             state.runner = Some(Arc::new(runner));
@@ -6470,6 +6492,18 @@ impl AppRuntime {
         model_id: &str,
         preset: Option<ModelPresetInput>,
     ) -> Result<WorkspaceSnapshot, String> {
+        self.set_model_for(model_id, preset, None).await
+    }
+
+    /// Targeted selections never cancel a running turn or move to another
+    /// primary. Validate both before a same-model return and after reserving
+    /// the transition, before updating a preference on disk.
+    pub(crate) async fn set_model_for(
+        &self,
+        model_id: &str,
+        preset: Option<ModelPresetInput>,
+        target: Option<EffortTarget>,
+    ) -> Result<WorkspaceSnapshot, String> {
         let model_id = model_id.trim();
         if model_id.is_empty() {
             return Err("model id cannot be empty".to_owned());
@@ -6477,6 +6511,19 @@ impl AppRuntime {
         {
             let state = self.inner.lock().await;
             require_primary(state.session.as_ref())?;
+            if let Some(expected) = &target {
+                if state.retired || state.transitioning || state.display_switching {
+                    return Err("The active chat changed. Choose the model again.".to_owned());
+                }
+                let runtime = state
+                    .runtime
+                    .as_ref()
+                    .ok_or_else(|| state.unavailable_error())?;
+                expected.check(&state, runtime)?;
+                expected
+                    .ensure_idle(&state)
+                    .map_err(|_| "Finish the running turn before switching models.".to_owned())?;
+            }
             if let Some(runtime) = &state.runtime {
                 // T65: picking the model that is already shown is a no-op only
                 // for Build; with a custom agent active a model pick resets to
@@ -6490,12 +6537,13 @@ impl AppRuntime {
                 }
             }
         }
-        if preset.is_some() {
-            self.begin_scoped_idle_transition(
-                &[],
-                "Finish the running turn before applying a model preset.",
-            )
-            .await?;
+        if preset.is_some() || target.is_some() {
+            let busy = if preset.is_some() {
+                "Finish the running turn before applying a model preset."
+            } else {
+                "Finish the running turn before switching models."
+            };
+            self.begin_scoped_idle_transition(&[], busy).await?;
         } else {
             self.begin_transition().await?;
         }
@@ -6505,6 +6553,11 @@ impl AppRuntime {
             let mode = {
                 let state = self.inner.lock().await;
                 require_primary(state.session.as_ref())?;
+                if let Some(expected) = &target {
+                    expected.check(&state, &runtime)?;
+                    expected.ensure_idle(&state)
+                        .map_err(|_| "Finish the running turn before switching models.".to_owned())?;
+                }
                 if let Some(message) = runtime.loaded.catalog.model(model_id).and_then(ModelSpec::retirement_notice) {
                     return Err(message);
                 }
@@ -6556,8 +6609,9 @@ impl AppRuntime {
             // Reset the custom agent and old reasoning choices in the same
             // transaction as the model switch. No partial pick on failure.
             let updated_session = if let Some(session) = &active_session {
-                match new_runtime.repository.select_session_model(
+                match new_runtime.repository.select_session_model_for(
                     session, model_id, new_runtime.reasoning_effort,
+                    target.as_ref().map(|owner| owner.agent.as_str()),
                 ) {
                     Ok(updated) => Some(updated),
                     Err(error) => {

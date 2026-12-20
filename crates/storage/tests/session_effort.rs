@@ -384,3 +384,50 @@ fn read_only_legacy_database_never_infers_choices_from_an_imported_transcript() 
     let error = writer.session_effort(&row, "build", "base").unwrap_err();
     assert!(!error.to_string().contains("unknown-raw-value"));
 }
+
+#[test]
+fn an_old_picker_cannot_change_an_agent_or_model_after_a_move_or_another_choice() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("choices.db");
+    let db = SqliteRepository::open(&path).unwrap();
+    let elsewhere = SqliteRepository::open(&path).unwrap();
+    let first = chat(&db);
+    db.set_session_effort(&first, "build", "base", Some(Effort::High))
+        .unwrap();
+    elsewhere
+        .select_session_agent(&first, "build", Some("review"))
+        .unwrap();
+    assert!(db
+        .select_session_agent(&first, "build", Some("critic"))
+        .is_err());
+    assert!(db
+        .select_session_model_for(&first, "next", None, Some("build"))
+        .is_err());
+    assert_eq!(db.get_session(first.id).unwrap().as_ref(), Some(&first));
+    assert_eq!(
+        db.get_session_agent(first.id).unwrap().as_deref(),
+        Some("review")
+    );
+    db.select_session_agent(&first, "review", None).unwrap();
+    assert_eq!(build(&elsewhere, &first), Some(Some(Effort::High)));
+    elsewhere
+        .move_session_to_workspace(first.id, "/elsewhere")
+        .unwrap();
+    assert!(db
+        .select_session_agent(&first, "build", Some("review"))
+        .is_err());
+    assert!(db
+        .select_session_model_for(&first, "next", None, Some("build"))
+        .is_err());
+    assert_eq!(elsewhere.get_session_agent(first.id).unwrap(), None);
+    let second = chat(&db);
+    let writer = Connection::open(&path).unwrap();
+    writer.execute_batch("CREATE TRIGGER ignore_pick BEFORE INSERT ON session_agents BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+    assert!(db
+        .select_session_agent(&second, "build", Some("critic"))
+        .is_err());
+    assert!(db
+        .select_session_agent(&second, "build", Some("build"))
+        .is_err());
+    assert_eq!(elsewhere.get_session_agent(second.id).unwrap(), None);
+}

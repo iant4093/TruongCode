@@ -1470,6 +1470,7 @@ describe('Numbered model presets', () => {
       modelId: 'other', preset: {
         provider: 'anthropic', effort: 'high', session_id: owner.id, workspace: '/work/demo',
       },
+      target: { session_id: owner.id, workspace: '/work/demo', agent: 'build', model: 'test' },
     }]]);
     expect(bridge.invoke.mock.calls.some(([cmd]) => cmd === 'set_reasoning_effort')).toBe(false);
     expectNoSubmissions();

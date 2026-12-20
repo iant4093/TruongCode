@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { setReasoningEffort, type AgentEvent, type WorkspaceSnapshot } from '../contract';
 import { draftStorageKey, saveDrafts } from '../lib/drafts';
+import { loadNewThreadDraftMeta, saveNewThreadDraftMeta } from '../lib/newThreadDraft';
 import {
   applyEffortSelection, effortDisabledReason, effortOwner, ownsEffortSelection,
 } from '../lib/effortSelection';
@@ -14,6 +15,7 @@ import { CHILD_SESSION_ID, model, session, SESSION_ID, SESSION_ID_2, snapshot, u
 const bridge = vi.hoisted(() => ({
   invoke: vi.fn(),
   select: vi.fn(),
+  change: vi.fn(),
   event: null as null | ((event: { payload: AgentEvent }) => void),
 }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: bridge.invoke }));
@@ -37,6 +39,7 @@ const custom = snapshot({
   session: owner, sessions: [owner, other, worker],
 });
 const target = { session_id: SESSION_ID, workspace: 'C:/Workspace/demo', agent: 'coach', model: 'override' };
+const build = { ...custom, agent: 'build', model_id: owner.model_id };
 const active = stateFromSnapshot(custom);
 const selection = { ...effortOwner(active), effort: 'low' as const };
 const reply: WorkspaceSnapshot = { ...custom, reasoning_effort: 'low' };
@@ -103,11 +106,17 @@ describe('desktop reasoning controls', () => {
     localStorage.clear();
     bridge.event = null;
     bridge.select.mockReset();
+    bridge.change.mockReset();
     bridge.invoke.mockReset().mockImplementation(async (command: string, args) => {
       switch (command) {
         case 'bootstrap': return displayed;
         case 'set_reasoning_effort': return bridge.select(args);
         case 'cancel_turn': return true;
+        case 'set_agent':
+        case 'set_model': return bridge.change(command, args);
+        case 'begin_new_thread':
+          displayed = { ...build, session: null };
+          return displayed;
         case 'load_session':
           displayed = { ...custom, session: args.sessionId === owner.id ? owner : other };
           return displayed;
@@ -239,5 +248,139 @@ describe('desktop reasoning controls', () => {
     await act(async () => second({ ...reply, reasoning_effort: 'high' }));
     expect(picker().textContent).toBe('High');
     expect(container.querySelector<HTMLTextAreaElement>('.composer-dock textarea')?.value).toBe('Keep this draft');
+  });
+
+  const agent = () => container.querySelector<HTMLButtonElement>('.composer-agent-trigger')!;
+  const modelButton = () => container.querySelector<HTMLButtonElement>('.composer-model-trigger')!;
+  const draft = () => container.querySelector<HTMLTextAreaElement>('.composer-input')!.value;
+  const click = async (selector: string) =>
+    act(async () => container.querySelector<HTMLButtonElement>(selector)!.click());
+  async function shortcut(key: string, code: string) {
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key, code, ctrlKey: true, bubbles: true, cancelable: true }));
+    });
+  }
+  async function chooseModel(id: string) {
+    await click('.composer-model-trigger');
+    await click('[data-model-id="' + id + '"]');
+  }
+
+  it('keeps the custom agent for effort and resets it on a deliberate same-model pick', async () => {
+    saveDrafts({ [draftStorageKey(owner.id)]: 'Current draft' });
+    await mount();
+    bridge.select.mockResolvedValue(reply);
+    await pick('Low');
+    expect(agent().dataset.agent).toBe('coach');
+    expect(bridge.change).not.toHaveBeenCalled();
+    bridge.change.mockResolvedValue({
+      ...custom, agent: 'build', base_model_id: 'override', session: { ...owner, model_id: 'override' },
+    });
+    await chooseModel('override');
+    expect(bridge.change.mock.calls).toEqual([['set_model', { modelId: 'override', target }]]);
+    expect(agent().dataset.agent).toBe('build');
+    expect(draft()).toBe('Current draft');
+  });
+
+  it('binds the custom agent picker and keyboard cycle to the latest effective model', async () => {
+    await mount();
+    bridge.change.mockResolvedValueOnce(build).mockResolvedValueOnce(custom);
+    await click('.composer-agent-trigger');
+    await click('[data-agent-option="build"]');
+    expect(agent().dataset.agent).toBe('build');
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', {
+        key: '.', code: 'Period', repeat: true, ctrlKey: true, bubbles: true, cancelable: true,
+      }));
+    });
+    expect(bridge.change).toHaveBeenCalledTimes(1);
+    await shortcut('.', 'Period');
+    expect(agent().dataset.agent).toBe('coach');
+    expect(bridge.change.mock.calls).toEqual([
+      ['set_agent', { agentId: 'build', target }],
+      ['set_agent', { agentId: 'coach', target: { ...target, agent: 'build', model: owner.model_id } }],
+    ]);
+  });
+
+  it.each([owner.id, worker.id])('never changes a model or agent during a turn in %s', async (id) => {
+    await mount({ busy: id === owner.id, running_session_id: id, running_session_ids: [id] });
+    expect(agent().disabled).toBe(true);
+    expect(modelButton().disabled).toBe(true);
+    await shortcut('.', 'Period');
+    await shortcut("'", 'Quote');
+    expect(container.querySelector('.model-picker-action')).toBeNull();
+    expect(bridge.change).not.toHaveBeenCalled();
+    expect(bridge.invoke.mock.calls.some(([name]) => name === 'cancel_turn')).toBe(false);
+  });
+
+  it.each(['model', 'agent'])('drops a superseded %s reply after switching away and back', async (kind) => {
+    saveDrafts({ [draftStorageKey(owner.id)]: 'Preserved draft' });
+    await mount();
+    let finish!: (value: WorkspaceSnapshot) => void;
+    let latest!: (value: WorkspaceSnapshot) => void;
+    bridge.change.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }))
+      .mockImplementationOnce(() => new Promise((resolve) => { latest = resolve; }));
+    if (kind === 'agent') await shortcut('.', 'Period');
+    else await chooseModel(owner.model_id);
+    expect(bridge.change).toHaveBeenCalledTimes(1);
+    await open(other.id);
+    await open(owner.id);
+    await shortcut('.', 'Period');
+    expect(bridge.change).toHaveBeenCalledTimes(2);
+    await act(async () => finish(build));
+    expect(agent().dataset.agent).toBe('coach');
+    expect(agent().disabled).toBe(true);
+    expect(draft()).toBe('Preserved draft');
+    await act(async () => latest(build));
+    expect(agent().dataset.agent).toBe('build');
+    expect(agent().disabled).toBe(false);
+  });
+
+  it('persists the draft base separately from a custom model and restores steps against their own target', async () => {
+    saveDrafts({ new: 'New draft' });
+    const meta = { modelId: 'override', baselineModelId: owner.model_id, agent: 'coach', accessMode: 'ask' as const };
+    saveNewThreadDraftMeta(meta);
+    await mount();
+    const first = { ...custom, session: null, agent: 'build', base_model_id: 'override' };
+    bridge.change.mockResolvedValueOnce(first).mockResolvedValueOnce({ ...first, agent: 'coach' });
+    await shortcut('t', 'KeyT');
+    const initial = { ...target, session_id: null, agent: 'build', model: owner.model_id };
+    expect(bridge.change.mock.calls).toEqual([
+      ['set_model', { modelId: 'override', target: initial }],
+      ['set_agent', { agentId: 'coach', target: { ...initial, model: 'override' } }],
+    ]);
+    expect(draft()).toBe('New draft');
+    expect(loadNewThreadDraftMeta()).toEqual(meta);
+  });
+
+  it('does not write a custom model as the global default when the draft base is unchanged', async () => {
+    saveDrafts({ new: 'Another draft' });
+    const meta = { modelId: owner.model_id, baselineModelId: owner.model_id, agent: 'coach', accessMode: 'ask' as const };
+    saveNewThreadDraftMeta(meta);
+    await mount();
+    bridge.change.mockResolvedValue({ ...custom, session: null });
+    await shortcut('t', 'KeyT');
+    expect(bridge.change.mock.calls).toEqual([
+      ['set_agent', { agentId: 'coach', target: { ...target, session_id: null, agent: 'build', model: owner.model_id } }],
+    ]);
+    expect(agent().dataset.agent).toBe('coach');
+    expect(loadNewThreadDraftMeta()).toEqual(meta);
+    expect(draft()).toBe('Another draft');
+  });
+
+  it('stops a delayed draft restore before applying the next agent to a saved chat', async () => {
+    saveDrafts({ new: 'Draft text', [draftStorageKey(other.id)]: 'Other chat text' });
+    const meta = { modelId: 'override', baselineModelId: owner.model_id, agent: 'coach', accessMode: 'ask' as const };
+    saveNewThreadDraftMeta(meta);
+    await mount();
+    let finish!: (value: WorkspaceSnapshot) => void;
+    bridge.change.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    await shortcut('t', 'KeyT');
+    expect(bridge.change).toHaveBeenCalledTimes(1);
+    expect(loadNewThreadDraftMeta()).toEqual(meta);
+    await open(other.id);
+    await act(async () => finish({ ...custom, session: null, agent: 'build', base_model_id: 'override' }));
+    expect(bridge.change).toHaveBeenCalledTimes(1);
+    expect(draft()).toBe('Other chat text');
+    expect(loadNewThreadDraftMeta()).toEqual(meta);
   });
 });

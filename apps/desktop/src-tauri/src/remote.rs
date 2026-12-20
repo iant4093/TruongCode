@@ -47,7 +47,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{watch, Mutex};
 use uuid::Uuid;
 
-use crate::app::AppRuntime;
+use crate::app::{AppRuntime, EffortTarget, ModelPresetInput};
 
 pub const DEFAULT_PORT: u16 = 38421;
 pub const COOKIE_NAME: &str = "truongcode_remote";
@@ -64,6 +64,16 @@ const LAN_CHECK_TIMEOUT: Duration = Duration::from_millis(1200);
 // ---------------------------------------------------------------------------
 
 type BoxFut<'a, T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'a>>;
+
+/// A single reviewed operation on the paired desktop. An effort change on
+/// a custom primary must not implicitly switch that chat back to Build.
+pub enum RemoteModelChoice {
+    Effort(Option<String>),
+    Model {
+        id: String,
+        preset: Option<ModelPresetInput>,
+    },
+}
 
 /// Minimal async surface the HTTP handlers need. Production is [`AppRuntime`];
 /// tests inject an in-memory mock so no provider/config/key is required.
@@ -82,8 +92,11 @@ pub trait RemoteBackend: Send + Sync {
     fn new_session<'a>(&'a self) -> BoxFut<'a, ()>;
     fn rename_session<'a>(&'a self, title: String) -> BoxFut<'a, ()>;
     fn open_workspace<'a>(&'a self, path: String) -> BoxFut<'a, ()>;
-    fn set_model<'a>(&'a self, model_id: String) -> BoxFut<'a, ()>;
-    fn set_reasoning_effort<'a>(&'a self, effort: Option<String>) -> BoxFut<'a, ()>;
+    fn apply_model_choice<'a>(
+        &'a self,
+        target: EffortTarget,
+        choice: RemoteModelChoice,
+    ) -> BoxFut<'a, ()>;
     fn switch_mode<'a>(&'a self, mode: AgentMode) -> BoxFut<'a, ()>;
 }
 
@@ -145,14 +158,22 @@ impl RemoteBackend for AppRuntime {
     fn open_workspace<'a>(&'a self, path: String) -> BoxFut<'a, ()> {
         Box::pin(async move { AppRuntime::open_workspace(self, &path).await.map(|_| ()) })
     }
-    fn set_model<'a>(&'a self, model_id: String) -> BoxFut<'a, ()> {
-        Box::pin(async move { AppRuntime::set_model(self, &model_id).await.map(|_| ()) })
-    }
-    fn set_reasoning_effort<'a>(&'a self, effort: Option<String>) -> BoxFut<'a, ()> {
+    fn apply_model_choice<'a>(
+        &'a self,
+        target: EffortTarget,
+        choice: RemoteModelChoice,
+    ) -> BoxFut<'a, ()> {
         Box::pin(async move {
-            AppRuntime::set_reasoning_effort(self, effort.as_deref())
-                .await
-                .map(|_| ())
+            match choice {
+                RemoteModelChoice::Effort(effort) => {
+                    self.set_reasoning_effort_for(effort.as_deref(), Some(target))
+                        .await?;
+                }
+                RemoteModelChoice::Model { id, preset } => {
+                    self.set_model_for(&id, preset, Some(target)).await?;
+                }
+            }
+            Ok(())
         })
     }
     fn switch_mode<'a>(&'a self, mode: AgentMode) -> BoxFut<'a, ()> {
@@ -409,6 +430,8 @@ impl ApiError {
     fn from_backend(message: String) -> Self {
         let lowered = message.to_lowercase();
         let status = if lowered.contains("already running")
+            || lowered.contains("finish the running turn")
+            || lowered.contains("chat changed")
             || lowered.contains("being updated")
             || lowered.contains("busy")
             || lowered.contains("in progress")
@@ -909,6 +932,7 @@ where
 
 #[derive(Deserialize)]
 struct ModelBody {
+    target: Option<EffortTarget>,
     #[serde(rename = "modelId", alias = "model_id")]
     model_id: String,
     #[serde(
@@ -918,6 +942,46 @@ struct ModelBody {
         deserialize_with = "deserialize_effort"
     )]
     reasoning_effort: Option<Value>,
+}
+
+// Older paired pages omit the target. Capture it once on receipt and
+// pass it through to the host so even those requests cannot cross a switch.
+fn model_owner(snapshot: &Value) -> Result<EffortTarget, ApiError> {
+    let stale = || {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "The active chat changed. Reopen the picker.",
+        )
+    };
+    let session_id = match snapshot.get("session") {
+        None | Some(Value::Null) => None,
+        Some(session) => {
+            if !session["parent_id"].is_null() {
+                return Err(stale());
+            }
+            Some(
+                session["id"]
+                    .as_str()
+                    .and_then(|v| Uuid::parse_str(v).ok())
+                    .ok_or_else(stale)?,
+            )
+        }
+    };
+    if snapshot["busy"].as_bool() != Some(false) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "Finish the running turn first.",
+        ));
+    }
+    Ok(EffortTarget {
+        session_id,
+        workspace: snapshot["workspace_path"]
+            .as_str()
+            .ok_or_else(stale)?
+            .to_owned(),
+        agent: snapshot["agent"].as_str().unwrap_or("build").to_owned(),
+        model: snapshot["model_id"].as_str().ok_or_else(stale)?.to_owned(),
+    })
 }
 
 async fn post_model(
@@ -937,46 +1001,71 @@ async fn post_model(
         .snapshot()
         .await
         .map_err(ApiError::from_backend)?;
-    let known = snapshot
-        .get("models")
-        .and_then(Value::as_array)
-        .map(|models| {
-            models
-                .iter()
-                .any(|model| model.get("id").and_then(Value::as_str) == Some(model_id.as_str()))
-        })
-        .unwrap_or(false);
-    if !known {
-        return Err(ApiError::bad(format!(
-            "Unknown model `{model_id}`. Choose a model from the catalog."
-        )));
+    let owner = model_owner(&snapshot)?;
+    if body.target.as_ref().is_some_and(|target| *target != owner) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "The active chat changed. Reopen the picker.",
+        ));
     }
-    // Validate the effort before mutating anything.
-    let effort: Option<Option<String>> = match &body.reasoning_effort {
-        None => None,
-        Some(Value::Null) => Some(None),
-        Some(Value::String(value)) if value == "default" => Some(None),
-        Some(Value::String(value))
-            if matches!(value.as_str(), "low" | "medium" | "high" | "xhigh" | "max") =>
-        {
-            Some(Some(value.clone()))
-        }
-        Some(_) => {
-            return Err(ApiError::bad(
-                "reasoningEffort must be null, \"default\", low, medium, high, xhigh or max.",
+    let model = snapshot["models"]
+        .as_array()
+        .and_then(|rows| {
+            rows.iter()
+                .find(|row| row["id"].as_str() == Some(&model_id))
+        })
+        .ok_or_else(|| {
+            ApiError::bad(format!(
+                "Unknown model {}. Choose a model from the catalog.",
+                model_id
             ))
+        })?;
+    let effort =
+        match &body.reasoning_effort {
+            None => None,
+            Some(Value::Null) => Some("default"),
+            Some(Value::String(id))
+                if id == "default"
+                    || opencode_core::ReasoningEffort::parse(id)
+                        .is_some_and(|choice| choice.as_str() == id) =>
+            {
+                Some(id.as_str())
+            }
+            Some(_) => return Err(ApiError::bad(
+                "reasoningEffort must be null, default, minimal, low, medium, high, xhigh or max.",
+            )),
+        };
+    if let (Some(id), Some(variants)) = (effort, model["reasoning_variants"].as_array()) {
+        if id != "default" && !variants.iter().any(|row| row["id"].as_str() == Some(id)) {
+            return Err(ApiError::bad(
+                "That reasoning effort is unavailable for this model.",
+            ));
+        }
+    }
+    let choice = match effort {
+        Some(id) if owner.model == model_id => {
+            RemoteModelChoice::Effort((id != "default").then(|| id.to_owned()))
+        }
+        picked => {
+            let provider = model["provider"]
+                .as_str()
+                .ok_or_else(|| ApiError::bad("The selected model has no provider."))?;
+            let preset = picked.map(|id| ModelPresetInput {
+                workspace: owner.workspace.clone(),
+                session_id: owner.session_id,
+                provider: provider.to_owned(),
+                effort: id.to_owned(),
+            });
+            RemoteModelChoice::Model {
+                id: model_id,
+                preset,
+            }
         }
     };
     ctx.backend
-        .set_model(model_id.clone())
+        .apply_model_choice(owner, choice)
         .await
         .map_err(ApiError::from_backend)?;
-    if let Some(effort) = effort {
-        ctx.backend
-            .set_reasoning_effort(effort)
-            .await
-            .map_err(ApiError::from_backend)?;
-    }
     ctx.state_response().await
 }
 

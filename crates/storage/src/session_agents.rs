@@ -87,6 +87,16 @@ pub(crate) fn set_agent(
     if !exists {
         return Err(StorageError::SessionNotFound(session_id));
     }
+    let stored = set_on(&transaction, session_id, agent_id)?;
+    transaction.commit()?;
+    Ok(stored)
+}
+
+pub(crate) fn set_on(
+    transaction: &rusqlite::Transaction<'_>,
+    session_id: Uuid,
+    agent_id: Option<&str>,
+) -> Result<Option<String>, StorageError> {
     let stored = match agent_id {
         Some(agent_id) => {
             transaction.execute(
@@ -110,6 +120,13 @@ pub(crate) fn set_agent(
             None
         }
     };
-    transaction.commit()?;
+    // A trigger may ignore a statement while returning success. Never
+    // tell the host that it can change runners unless the choice is visible.
+    if get_agent(transaction, session_id)? != stored {
+        return Err(StorageError::InvalidData {
+            column: "session_agents.agent_id",
+            value: "could not save the selected primary".into(),
+        });
+    }
     Ok(stored)
 }

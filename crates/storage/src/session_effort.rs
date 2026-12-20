@@ -68,20 +68,24 @@ fn primary(
     }))
 }
 
+fn selected_agent(db: &Connection, id: Uuid, expected: &str) -> Result<bool, StorageError> {
+    Ok(valid_id(expected)
+        && crate::session_agents::get_agent(db, id)?
+            .as_deref()
+            .unwrap_or("build")
+            == expected)
+}
+
 fn current(
     db: &Connection,
     session: &SessionRecord,
     agent: &str,
     effective_model: &str,
 ) -> Result<bool, StorageError> {
-    Ok(valid_id(agent)
-        && valid_id(effective_model)
+    Ok(valid_id(effective_model)
         && (agent != "build" || effective_model == session.model_id)
         && primary(db, session)?.is_some()
-        && crate::session_agents::get_agent(db, session.id)?
-            .as_deref()
-            .unwrap_or("build")
-            == agent)
+        && selected_agent(db, session.id, agent)?)
 }
 
 fn store(
@@ -177,6 +181,30 @@ impl SqliteRepository {
         Ok(())
     }
 
+    /// Switch the displayed primary only if the chat still belongs to
+    /// the workspace, model and primary seen when opening the picker.
+    pub fn select_session_agent(
+        &self,
+        session: &SessionRecord,
+        expected_agent: &str,
+        next_agent: Option<&str>,
+    ) -> Result<(), StorageError> {
+        if next_agent.is_some_and(|value| !valid_id(value) || value == "build") {
+            return Err(StorageError::InvalidData {
+                column: "session_agents.agent_id",
+                value: "invalid primary selection".into(),
+            });
+        }
+        let mut db = self.lock()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if primary(&tx, session)?.is_none() || !selected_agent(&tx, session.id, expected_agent)? {
+            return Err(StorageError::SessionNotFound(session.id));
+        }
+        crate::session_agents::set_on(&tx, session.id, next_agent)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Select a chat model and return to the Build primary in one commit.
     /// The chat's read-only mode, if any, is preserved. Choosing a preset
     /// on the current model also clears previous primary-agent choices.
@@ -185,6 +213,18 @@ impl SqliteRepository {
         session: &SessionRecord,
         model_id: &str,
         effort: Option<ReasoningEffort>,
+    ) -> Result<SessionRecord, StorageError> {
+        self.select_session_model_for(session, model_id, effort, None)
+    }
+
+    /// Also check the original primary for a picker or remote request.
+    /// Callers that are not tied to a displayed agent can omit this check.
+    pub fn select_session_model_for(
+        &self,
+        session: &SessionRecord,
+        model_id: &str,
+        effort: Option<ReasoningEffort>,
+        expected_agent: Option<&str>,
     ) -> Result<SessionRecord, StorageError> {
         if !valid_id(model_id) {
             return Err(StorageError::InvalidData {
@@ -195,6 +235,11 @@ impl SqliteRepository {
         let mut db = self.lock()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut live = primary(&tx, session)?.ok_or(StorageError::SessionNotFound(session.id))?;
+        if let Some(agent) = expected_agent {
+            if !selected_agent(&tx, session.id, agent)? {
+                return Err(StorageError::SessionNotFound(session.id));
+            }
+        }
         live.model_id = model_id.to_owned();
         live.updated_at = now_millis().max(live.updated_at.saturating_add(1));
         Self::write_session_fields(&tx, &live)?;

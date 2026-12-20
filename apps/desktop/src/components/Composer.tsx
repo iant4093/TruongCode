@@ -202,6 +202,8 @@ function ComposerImpl({
   agent = 'build',
   onAgent = () => {},
   agentPending = false,
+  selectionBlocked,
+  selectionRevision,
   modePending = false,
   onEnableEditing,
   enableEditingDisabled = false,
@@ -359,7 +361,9 @@ function ComposerImpl({
    * T65: select the current chat's agent. App performs the backend selection
    * (idle-only) and shows the busy/Explore toast when refused.
    */
-  onAgent?: (agentId: string) => void;
+  onAgent?: (agentId: string) => boolean | void;
+  selectionBlocked?: string;
+  selectionRevision?: number;
   /** T65: true while `set_agent` is in flight (disables the picker). */
   agentPending?: boolean;
   /** True while enabling edits in this Plan session. */
@@ -533,6 +537,7 @@ function ComposerImpl({
     return () => document.removeEventListener('pointerdown', dismiss, true);
   }, [agentOpen]);
   const agentPickerDisabled =
+    !!selectionBlocked ||
     locked ||
     busy ||
     cancelling ||
@@ -545,6 +550,7 @@ function ComposerImpl({
   useEffect(() => {
     if (agentPickerDisabled) setAgentOpen(false);
   }, [agentPickerDisabled]);
+  useEffect(() => setAgentOpen(false), [selectionRevision]);
   const agentOptions = useMemo(
     () => [
       {
@@ -578,7 +584,7 @@ function ComposerImpl({
                 ? 'Switching mode…'
                 : undefined;
   const agentTitle =
-    agentDisabledTitle ??
+    agentDisabledTitle ?? selectionBlocked ??
     `${agentLabel} agent${cycleAgentHint ? ` · Switch agent (${cycleAgentHint})` : ' · Switch agent'}`;
 
   // Opening the App-owned model picker (mod+k / mod+' / `/model` / palette /
@@ -838,12 +844,12 @@ function ComposerImpl({
     // T65: an Agents row selects the chat's primary agent — it never inserts a
     // prompt token. Remove the typed `@query` so no stray text stays in the draft.
     if (item.kind === 'agent') {
+      if (agentPickerDisabled || onAgent(item.agent.name) === false) return;
       const removed = removeMention(value, trigger);
       pendingCaret.current = removed.caret;
       setDismissed(true);
       setCaret(removed.caret);
       if (removed.value !== value) onChange(removed.value);
-      onAgent(item.agent.name);
       queueMicrotask(() => {
         const textarea = textareaRef.current;
         if (!editablePrompt(textarea)) return;
@@ -1873,7 +1879,8 @@ function ComposerImpl({
             </div>
             {!media.command && visibleModels.length > 1 && (
               <button type="button" className="button button-quiet"
-                disabled={busy || locked || modelBusy || modelPickerOpen} onClick={onOpenModelPicker}>
+                disabled={!!selectionBlocked || busy || cancelling || locked || modelBusy || modelPickerOpen}
+                onClick={onOpenModelPicker}>
                 Change model
               </button>
             )}
@@ -2046,7 +2053,7 @@ function ComposerImpl({
               aria-keyshortcuts={ariaShortcuts?.pickModel}
               title={modelId || 'No model selected'}
               data-testid="composer-model-button"
-              disabled={modelBusy || locked || visibleModels.length === 0}
+              disabled={!!selectionBlocked || busy || cancelling || modelBusy || locked || visibleModels.length === 0}
               onClick={onOpenModelPicker}
             >
               <span className="composer-model-label">{modelDisplayLabel(models, modelId)}</span>

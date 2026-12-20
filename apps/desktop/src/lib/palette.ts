@@ -163,6 +163,8 @@ export interface PaletteCommandInput {
   /** True when the active model exposes more than Default (mod+shift+d has a target). */
   canCycleVariant: boolean;
   variantBlocked?: string;
+  agentBlocked?: string;
+  modelBlocked?: string;
 }
 
 /**
@@ -433,6 +435,8 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
       description: 'Switch model',
       keywords: ['model', 'llm', 'provider', 'switch'],
       shortcut: hints.modelPicker,
+      disabled: !!input.modelBlocked,
+      disabledReason: input.modelBlocked,
     },
     {
       id: 'cycle-variant',
@@ -524,7 +528,7 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
   ];
   const locked = input.settingsLocked ? 'Another action is in progress' : undefined;
   const primaryOnly = noSession ?? (input.worker ? 'Open a primary chat' : undefined);
-  const agentBlocked = locked ?? busyReason ?? (input.canCycleAgent ? undefined : 'No other primary agent');
+  const agentBlocked = input.agentBlocked ?? locked ?? busyReason ?? (input.canCycleAgent ? undefined : 'No other primary agent');
   const tabBlocked = locked ?? (input.hasOtherTabs ? undefined : 'No other tab');
   const add = (
     id: PaletteCommandId, label: string, description: string, keywords: string[],

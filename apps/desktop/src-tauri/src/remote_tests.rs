@@ -289,19 +289,28 @@ impl RemoteBackend for MockBackend {
             Ok(())
         })
     }
-    fn set_model<'a>(&'a self, model_id: String) -> BoxFut<'a, ()> {
+    fn apply_model_choice<'a>(
+        &'a self,
+        target: EffortTarget,
+        choice: RemoteModelChoice,
+    ) -> BoxFut<'a, ()> {
         Box::pin(async move {
-            self.record("set_model", json!(model_id));
-            self.state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .snapshot["model_id"] = json!(model_id);
-            Ok(())
-        })
-    }
-    fn set_reasoning_effort<'a>(&'a self, effort: Option<String>) -> BoxFut<'a, ()> {
-        Box::pin(async move {
-            self.record("set_reasoning_effort", json!(effort));
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(model_owner(&state.snapshot).ok(), Some(target));
+            let effort = match choice {
+                RemoteModelChoice::Model { id, preset } => {
+                    state.calls.push(("set_model".into(), json!(id)));
+                    state.snapshot["model_id"] = json!(id);
+                    preset.map(|input| (input.effort != "default").then_some(input.effort))
+                }
+                RemoteModelChoice::Effort(value) => Some(value),
+            };
+            if let Some(value) = effort {
+                state
+                    .calls
+                    .push(("set_reasoning_effort".into(), json!(value)));
+                state.snapshot["reasoning_effort"] = json!(value);
+            }
             Ok(())
         })
     }
@@ -2077,4 +2086,72 @@ async fn non_loopback_listener_answers_health_and_self_check_over_detected_lan_i
         .expect("LAN login");
     assert_eq!(login.status(), reqwest::StatusCode::OK);
     control.stop().await;
+}
+
+#[tokio::test]
+async fn model_endpoint_pins_the_displayed_primary_and_accepts_only_offered_effort() {
+    let app = test_app();
+    let (token, _) = login(&app).await;
+    let id = Uuid::new_v4();
+    let target = json!({"workspace":"/work/current","session_id":id,"agent":"critic","model":"m1"});
+    {
+        let mut state = app.backend.state.lock().unwrap();
+        state.snapshot["session"] = json!({"id":id,"parent_id":null});
+        state.snapshot["agent"] = json!("critic");
+        state.snapshot["models"][0]["reasoning_variants"] =
+            json!([{"id":"default"},{"id":"minimal"}]);
+        state.snapshot["models"][1]["reasoning_variants"] = json!([{"id":"default"}]);
+    }
+    for (key, value) in [
+        ("session_id", Value::Null),
+        ("session_id", json!(Uuid::new_v4())),
+        ("model", json!("m2")),
+        ("workspace", json!("/other")),
+        ("agent", json!("build")),
+    ] {
+        let mut stale = target.clone();
+        stale[key] = value;
+        let (status, _) = post(
+            &app.router,
+            "/api/model",
+            &token,
+            json!({"modelId":"m2","target":stale}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+    for model in ["m1", "m2"] {
+        let (status, _) = post(
+            &app.router,
+            "/api/model",
+            &token,
+            json!({"modelId":model,"reasoningEffort":"max","target":target}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    assert!(app.backend.calls().is_empty());
+    let (status, response) = post(
+        &app.router,
+        "/api/model",
+        &token,
+        json!({"modelId":"m1","reasoningEffort":"minimal","target":target}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["snapshot"]["agent"], "critic");
+    assert_eq!(
+        app.backend.calls(),
+        vec![("set_reasoning_effort".to_owned(), json!("minimal"))]
+    );
+    app.backend.state.lock().unwrap().snapshot["busy"] = json!(true);
+    let (status, _) = post(
+        &app.router,
+        "/api/model",
+        &token,
+        json!({"modelId":"m2","target":target}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(app.backend.call_names(), vec!["set_reasoning_effort"]);
 }

@@ -208,6 +208,15 @@ import {
   ownsEffortSelection,
   type EffortSelection,
 } from './lib/effortSelection';
+import {
+  applySelection,
+  baseModel,
+  ownsSelection,
+  sameSelectionOwner,
+  selectionDisabledReason,
+  type ModelSelection,
+  type SelectionRequest,
+} from './lib/modelSelection';
 import { fastTarget, sameFastTarget, type FastChoice } from './lib/fast';
 import { BrowserPanel } from './components/BrowserPanel';
 import { CommandPalette } from './components/CommandPalette';
@@ -911,11 +920,12 @@ interface AppState {
   update: UpdateState;
   appVersion: string | null;
   pendingSessionId: string | null;
-  switchingModel: boolean;
+  /** One in-flight model or primary agent choice, including draft restoration. */
+  selection: ModelSelection | null;
+  /** Invalidate rendered callbacks even on a switch away and back to the same chat. */
+  selectionRevision: number;
   /** The object identity distinguishes consecutive requests for the same chat. */
   switchingEffort: EffortSelection | null;
-  /** T65: true while `set_agent` is switching the active chat's primary agent. */
-  switchingAgent: boolean;
   /** Session row action menu (Rename / Fork / Delete) + its anchor (T6.2).
    *  T27: `point` places the same menu at a right-click pointer; `session` /
    *  `workspacePath` carry a Home/Search row's cross-workspace identity. */
@@ -1151,31 +1161,34 @@ function initialNarrow(): boolean {
     : false;
 }
 
-function sessionTransitionLocked(cur: AppState): boolean {
-  return cur.phase !== 'ready' || cur.setupReconfigure || cur.navigating ||
-    cur.pendingSessionId !== null || cur.resyncing || cur.workspaceBusy ||
-    cur.switchingModel || cur.switchingAgent || cur.enablingEditing ||
+function displayTransitionLocked(cur: AppState, restoring = false): boolean {
+  return cur.phase !== 'ready' || cur.setupReconfigure || (cur.navigating && !restoring) ||
+    cur.pendingSessionId !== null || cur.resyncing || cur.workspaceBusy || cur.enablingEditing ||
     cur.importing || cur.deleting || cur.moving || cur.workspaceOpen ||
     currentPermission(cur.board.permissions) !== null || isUpdateInFlight(cur.update.phase);
 }
 
-function effortTransition(cur: AppState): boolean {
-  return sessionTransitionLocked(cur) || cur.view !== 'workbench' || cur.shellMode ||
+function selectionTransition(cur: AppState, restoring = false): boolean {
+  return displayTransitionLocked(cur, restoring) || cur.view !== 'workbench' || cur.shellMode ||
     cur.sendingTurnId !== null || cur.compacting || cur.rewinding || cur.undoing || cur.redoing ||
     cur.worktreeBusy !== null || cur.forkingMessageId !== null ||
     (cur.board.activeSessionId !== null && !!cur.pendingDelete?.hiddenIds.includes(cur.board.activeSessionId));
 }
 
-function effortBlocked(cur: AppState): string | undefined {
+function pickerBlocked(cur: AppState): string | undefined {
   if (cur.switchingEffort) return 'Applying reasoning effort';
-  if (cur.switchingModel || cur.switchingAgent || cur.pendingSessionId || cur.workspaceBusy ||
+  if (cur.selection || cur.pendingSessionId || cur.workspaceBusy ||
       cur.navigating) return 'Wait for the switch to finish';
   if (cur.view !== 'workbench' || cur.shellMode) return 'Open a primary chat';
   if (cur.sendingTurnId) return 'Finish the running turn first';
-  if (effortTransition(cur) || cur.modelPickerOpen || cur.questions.pending.length ||
+  if (selectionTransition(cur) || cur.questions.pending.length ||
       cur.secretRequests.pending.length || cur.deleteTarget || cur.rewindTarget || cur.moveTarget ||
       cur.renameOpen) return 'Another action is in progress';
-  return effortDisabledReason(cur.board);
+  return selectionDisabledReason(cur.board);
+}
+
+function effortBlocked(cur: AppState): string | undefined {
+  return cur.modelPickerOpen ? 'Choose a model first' : pickerBlocked(cur) ?? effortDisabledReason(cur.board);
 }
 
 function diagnosticsBlocked(s: AppState): string | undefined {
@@ -1198,7 +1211,7 @@ function artifactsBlocked(s: AppState): string | undefined {
   }
   if (s.phase !== 'ready' || s.setupReconfigure || s.workspaceBusy || s.workspaceOpen ||
       s.pendingSessionId || s.navigating || s.deleting || s.moving || s.importing || s.artifactsPending ||
-      s.switchingAgent || s.switchingModel || s.switchingEffort || s.enablingEditing ||
+      s.selection || s.switchingEffort || s.enablingEditing ||
       s.findOpen || s.quickOpenOpen || s.fileViewerOpen || s.mcpPickerOpen || s.modelPickerOpen ||
       s.messageNavSession || s.renameOpen || s.rewindTarget || s.deleteTarget || s.moveTarget ||
       s.secretRequests.pending.length || s.questions.pending.length || currentPermission(s.board.permissions) ||
@@ -1217,7 +1230,7 @@ function fastUnavailable(s: AppState): string | undefined {
   }
   if (s.phase !== 'ready' || s.setupReconfigure || s.pendingSessionId || s.navigating ||
       s.workspaceOpen || s.workspaceBusy || s.importing || s.deleting || s.moving ||
-      s.switchingModel || s.switchingAgent || s.switchingEffort || s.enablingEditing ||
+      s.selection || s.switchingEffort || s.enablingEditing ||
       s.secretRequests.pending.length || s.questions.pending.length || currentPermission(s.board.permissions) ||
       s.deleteTarget || s.rewindTarget || s.moveTarget ||
       (s.board.activeSessionId && s.pendingDelete?.hiddenIds.includes(s.board.activeSessionId)) ||
@@ -1368,9 +1381,9 @@ function initialAppState(): AppState {
     update: initialUpdateState(),
     appVersion: null,
     pendingSessionId: null,
-    switchingModel: false,
+    selection: null,
+    selectionRevision: 0,
     switchingEffort: null,
-    switchingAgent: false,
     sessionMenu: null,
     deleteTarget: null,
     deleting: false,
@@ -1455,9 +1468,25 @@ export function App() {
     }
     // Revoke a pending selection at the first transition. Returning to the
     // same tab before the old reply arrives must not restore its authority.
-    if (next.switchingEffort && (effortTransition(next) ||
+    const prior = ref.current;
+    const selectionOwnerChanged = !sameSelectionOwner(prior.board, next.board);
+    if (next.switchingEffort && (selectionTransition(next) || next.selection ||
         !ownsEffortSelection(next.board, next.switchingEffort))) {
       next = { ...next, switchingEffort: null };
+    }
+    if (next.selection && (selectionOwnerChanged || selectionTransition(next, next.selection.restoring) ||
+        !ownsSelection(next.board, next.selection))) {
+      next = { ...next, selection: null };
+    }
+    if (next.modelPickerOpen && (selectionOwnerChanged || pickerBlocked(next))) {
+      next = { ...next, modelPickerOpen: false };
+    }
+    if (selectionOwnerChanged || prior.selection !== next.selection || prior.switchingEffort !== next.switchingEffort ||
+        prior.view !== next.view || prior.pendingSessionId !== next.pendingSessionId ||
+        prior.board.busy !== next.board.busy || prior.board.cancelling !== next.board.cancelling ||
+        selectionTransition(prior) !== selectionTransition(next) ||
+        (next.modelPickerOpen && !prior.modelPickerOpen)) {
+      next = { ...next, selectionRevision: prior.selectionRevision + 1 };
     }
     // Never claim /fast or /speed using a different project's command list.
     if (next.composerMenu && next.board.workspacePath !== ref.current.board.workspacePath) {
@@ -5498,7 +5527,7 @@ export function App() {
         phase: 'ready',
         // T71: bootstrap with no active session is already an ephemeral
         // new-thread draft; pin its model baseline and fetch legacy empties.
-        newThreadBaselineModelId: snapshot.session === null ? snapshot.model_id : null,
+        newThreadBaselineModelId: snapshot.session === null ? snapshot.base_model_id ?? snapshot.model_id : null,
         emptySessionIds: [],
         focusSignal: s.focusSignal + 1,
       }));
@@ -5547,7 +5576,7 @@ export function App() {
       setupReconfigure: false,
       view: 'workbench',
       workspaceDock: closeWorkspaceDockTab(s.workspaceDock, 'inspector'),
-      newThreadBaselineModelId: snapshot.session === null ? snapshot.model_id : null,
+      newThreadBaselineModelId: snapshot.session === null ? snapshot.base_model_id ?? snapshot.model_id : null,
       emptySessionIds: [],
       followLatest: true,
       showJump: false,
@@ -5653,7 +5682,7 @@ export function App() {
   async function handleSend(source?: DirectSubmit) {
     flushPendingDeltas();
     const cur = ref.current;
-    if (cur.attachmentRead || cur.switchingModel || cur.switchingAgent) return;
+    if (cur.attachmentRead || cur.selection || cur.switchingEffort) return;
     if (workerParentId(cur.board) !== null || cur.fast?.status === 'confirming' || consumeSpeedCommand(cur)) return;
     const speed = source !== 'queue-fallback' && !cur.draft.trimStart().startsWith('/') ? cur.fast : null;
     if (!speed) clearFast();
@@ -5968,9 +5997,7 @@ export function App() {
     const stale = incompatiblePreset(preset, cur.board.models, cur.preferences.hiddenModels);
     if (stale) return stale;
     if (workerParentId(cur.board) !== null) return 'Worker transcripts are view-only';
-    if (cur.board.busy || cur.board.cancelling) return 'Finish the running turn first';
-    if (navigationLocked(cur)) return 'The workspace is busy';
-    return undefined;
+    return pickerBlocked(cur);
   }
 
   function currentPreset(cur: AppState) {
@@ -5999,6 +6026,7 @@ export function App() {
 
   function applyModelPreset(slot: ModelSlot) {
     const cur = ref.current;
+    if (state.selectionRevision !== cur.selectionRevision) return;
     const preset = cur.preferences.modelPresets.find((row) => row.slot === slot);
     if (!preset) return;
     const blocked = presetDisabledReason(cur, preset);
@@ -6007,51 +6035,66 @@ export function App() {
       return;
     }
     if (cur.modelPickerOpen) closeModelPicker(true);
-    void handleSelectModel(preset.modelId, preset);
+    void changeSelection({ kind: 'model', model: preset.modelId, preset }, cur.selectionRevision);
   }
 
-  async function handleSelectModel(modelId: string, preset?: ModelPreset) {
+  /** A synchronous refusal lets the composer keep an unaccepted @mention.
+   * A successful step returns the revision for the next draft-restore step. */
+  function changeSelection(
+    request: SelectionRequest,
+    revision: number,
+    restoring = false,
+  ): Promise<number | null> | null {
     flushPendingDeltas();
     const cur = ref.current;
-    if (
-      cur.phase !== 'ready' ||
-      cur.switchingModel ||
-      cur.switchingEffort ||
-      cur.resyncing ||
-      (modelId === cur.board.modelId && (!preset ||
-        (cur.board.agent === 'build' && cur.board.reasoningEffort === preset.effort)))
-    ) {
-      return;
-    }
-    update((s) => ({ ...s, switchingModel: true }));
+    if (cur.selectionRevision !== revision || cur.selection || cur.switchingEffort ||
+        selectionTransition(cur, restoring) || cur.modelPickerOpen ||
+        (restoring ? cur.board.activeSessionId !== null : pickerBlocked(cur)) ||
+        sendInFlightRef.current || mcpPromptBusyRef.current ||
+        drainingRef.current === queueStorageKey(cur.board.activeSessionId)) return null;
+    const { target, mode } = effortOwner(cur.board);
+    const selection = { request, target, mode, restoring, baseModel: baseModel(cur.board) };
+    if (!ownsSelection(cur.board, selection)) return null;
+    update((s) => ({ ...s, selection }));
+    return ref.current.selection === selection ? finishSelection(selection) : null;
+  }
+
+  async function finishSelection(selection: ModelSelection): Promise<number | null> {
+    const { request, target, restoring } = selection;
     try {
-      const snapshot = await setModel(modelId, preset && {
-        workspace: cur.board.workspacePath,
-        session_id: cur.board.activeSessionId,
-        provider: preset.provider,
-        effort: preset.effort ?? 'default',
-      });
-      if (!sameComposerOrigin(cur.board, ref.current.board)) {
-        update((s) => ({ ...s, switchingModel: false }));
-        return;
+      const snapshot = request.kind === 'agent'
+        ? await setAgent(request.agent, target)
+        : await setModel(request.model, request.preset && {
+          workspace: target.workspace,
+          session_id: target.session_id,
+          provider: request.preset.provider,
+          effort: request.preset.effort ?? 'default',
+        }, target);
+      const current = ref.current;
+      if (current.selection !== selection) return null;
+      const board = applySelection(current.board, selection, snapshot);
+      update((s) => ({ ...s, board, selection: null }));
+      if (board === current.board) return null;
+      if (!restoring) {
+        if (request.kind === 'agent') {
+          pushToast('success', `Agent: ${agentDisplayName(board.agent)}.`);
+        } else {
+          const preset = request.preset;
+          pushToast('success', preset ? `Preset ${preset.slot} · ${presetLabel(preset)}`
+            : `Model switched to ${modelDisplayName(board.modelId)}.`);
+        }
       }
-      update((s) => ({
-        ...s,
-        board: stateFromSnapshot(snapshot, s.board),
-        switchingModel: false,
-        switchingEffort: null,
-      }));
-      lastResyncAtRef.current = Date.now();
-      void refreshProjects(true);
-      void refreshHomeOverview(true);
-      pushToast('success', preset ? `Preset ${preset.slot} · ${presetLabel(preset)}`
-        : `Model switched to ${modelDisplayName(snapshot.model_id)}.`);
+      return ref.current.selectionRevision;
     } catch (reason) {
-      update((s) => ({
-        ...s,
-        board: commandFailed(s.board, `Could not switch model: ${describeError(reason)}`),
-        switchingModel: false,
-      }));
+      if (ref.current.selection !== selection) return null;
+      update((s) => ({ ...s, selection: null }));
+      if (!restoring) {
+        const item = request.kind === 'agent' ? 'agent' : 'model';
+        pushToast('error', `Could not switch ${item}: ${describeError(reason)}`);
+      }
+      // Missing saved models keep the current base. A still-valid agent can
+      // be restored against it under a new, separately bound request.
+      return restoring ? ref.current.selectionRevision : null;
     }
   }
 
@@ -6071,8 +6114,7 @@ export function App() {
       !cur.enablingEditing &&
       !cur.resyncing &&
       !cur.workspaceBusy &&
-      !cur.switchingModel &&
-      !cur.switchingAgent &&
+      !cur.selection &&
       !cur.switchingEffort &&
       !cur.importing &&
       !cur.deleting &&
@@ -6104,47 +6146,12 @@ export function App() {
     }
   }
 
-  // T65: select the primary agent for the active chat (`'build'` or a loaded
-  // custom primary). Idle-only: while a turn runs the host refuses with
-  // `Finish the running turn before switching agents.` and nothing changes.
-  // The returned snapshot reports the effective model (`model_id`) — a custom
-  // agent's `model` override — and the per-chat agent persisted backend-side.
-  async function handleSetAgent(agentId: string) {
-    flushPendingDeltas();
+  function handleSetAgent(agent: string): boolean {
     const cur = ref.current;
-    if (
-      cur.phase !== 'ready' ||
-      cur.switchingAgent ||
-      cur.switchingEffort ||
-      cur.resyncing ||
-      cur.pendingSessionId !== null ||
-      isUpdateInFlight(cur.update.phase)
-    ) {
-      return;
-    }
-    if (cur.board.agent === agentId) return;
-    if (cur.board.busy || cur.board.cancelling) {
-      pushToast('error', 'Finish the running turn before switching agents.');
-      return;
-    }
-    if (cur.board.mode === 'explore') {
-      pushToast('info', 'Explore sessions run read-only; custom agents are unavailable.');
-      return;
-    }
-    update((s) => ({ ...s, switchingAgent: true }));
-    try {
-      const snapshot = await setAgent(agentId);
-      update((s) => ({
-        ...s,
-        board: stateFromSnapshot(snapshot, s.board),
-        switchingAgent: false,
-      }));
-      lastResyncAtRef.current = Date.now();
-      pushToast('success', `Agent: ${agentDisplayName(snapshot.agent ?? 'build')}.`);
-    } catch (reason) {
-      update((s) => ({ ...s, switchingAgent: false }));
-      pushToast('error', describeError(reason));
-    }
+    if (state.selectionRevision !== cur.selectionRevision || pickerBlocked(cur) ||
+        cur.board.mode === 'explore' || cur.modelPickerOpen) return false;
+    return agent === cur.board.agent ||
+      changeSelection({ kind: 'agent', agent }, cur.selectionRevision) !== null;
   }
 
   /**
@@ -6164,10 +6171,10 @@ export function App() {
       pushToast('info', 'Explore sessions run read-only; custom agents are unavailable.');
       return;
     }
-    if (cur.switchingAgent || cur.resyncing) return;
+    if (pickerBlocked(cur)) return;
     const next = nextAgentId(cur.board.agent, cur.board.agents, reverse);
     if (next === null || next === cur.board.agent) return;
-    void handleSetAgent(next);
+    handleSetAgent(next);
   }
 
   const displayedEffort = useMemo(() => effortOwner(state.board), [
@@ -6178,7 +6185,8 @@ export function App() {
   async function handleSelectReasoningEffort(effort: ReasoningEffort | null) {
     const cur = ref.current;
     const selection = { ...displayedEffort, effort };
-    if (effortBlocked(cur) || !ownsEffortSelection(cur.board, selection) ||
+    if (state.selectionRevision !== cur.selectionRevision || effortBlocked(cur) ||
+        !ownsEffortSelection(cur.board, selection) ||
         sendInFlightRef.current || mcpPromptBusyRef.current ||
         drainingRef.current === queueStorageKey(cur.board.activeSessionId)) return;
 
@@ -6225,6 +6233,8 @@ export function App() {
    */
   async function restoreNewThreadSelection(meta: NewThreadDraftMeta): Promise<void> {
     const cur = ref.current;
+    if (cur.board.activeSessionId !== null || cur.board.activeSession || selectionTransition(cur, true) ||
+        selectionDisabledReason(cur.board)) return;
     // Only re-apply a non-default access choice explicitly; the default is
     // implicit (no `new` bucket entry), so restoring an `ask` draft must not
     // leave a stray explicit `new: ask` entry behind.
@@ -6239,35 +6249,19 @@ export function App() {
         update((s) => ({ ...s, accessModes: next }));
       }
     }
-    if (
-      meta.modelId.length > 0 &&
-      meta.modelId !== ref.current.board.modelId &&
-      ref.current.board.models.some((model) => model.id === meta.modelId)
-    ) {
-      try {
-        const snapshot = await setModel(meta.modelId);
-        update((s) => ({
-          ...s,
-          board: stateFromSnapshot(snapshot, s.board, { fresh: true }),
-        }));
-      } catch {
-        // Saved model unavailable in this workspace/catalog: keep the current one.
-      }
+    let revision = cur.selectionRevision;
+    if (meta.modelId && meta.modelId !== baseModel(cur.board) &&
+        cur.board.models.some((model) => model.id === meta.modelId)) {
+      const applied = await changeSelection({ kind: 'model', model: meta.modelId }, revision, true);
+      if (applied === null) return;
+      revision = applied;
     }
-    if (
-      meta.agent !== 'build' &&
-      ref.current.board.agent !== meta.agent &&
-      ref.current.board.agents.some((agent) => agent.name === meta.agent)
-    ) {
-      try {
-        const snapshot = await setAgent(meta.agent);
-        update((s) => ({
-          ...s,
-          board: stateFromSnapshot(snapshot, s.board, { fresh: true }),
-        }));
-      } catch {
-        // Removed agent definition: fall back to Build.
-      }
+    const live = ref.current;
+    if (live.selectionRevision !== revision || live.board.activeSessionId !== null ||
+        firstSendRef.current?.replaced) return;
+    if (meta.agent !== 'build' && live.board.agent !== meta.agent &&
+        live.board.agents.some((agent) => agent.name === meta.agent)) {
+      await changeSelection({ kind: 'agent', agent: meta.agent }, revision, true);
     }
   }
 
@@ -6311,13 +6305,20 @@ export function App() {
     update((s) => ({ ...s, pendingSessionId: '__new__' }));
     try {
       const snapshot = await beginNewThread();
+      const current = ref.current;
+      if (current.pendingSessionId !== '__new__') return;
+      if (snapshot.session !== null || snapshot.workspace_path !== cur.board.workspacePath ||
+          !sameComposerOrigin(current.board, cur.board)) {
+        update((s) => ({ ...s, pendingSessionId: null }));
+        return;
+      }
       update((s) => ({
         ...s,
         board: stateFromSnapshot(snapshot, s.board, { fresh: true }),
         draft: draftForSession(null),
         historyCursor: null,
         historyDraft: '',
-        newThreadBaselineModelId: snapshot.model_id,
+        newThreadBaselineModelId: snapshot.base_model_id ?? snapshot.model_id,
         pendingSessionId: null,
         view: 'workbench',
         inspectorOpen: false,
@@ -8308,7 +8309,7 @@ export function App() {
   }
 
   function navigationLocked(cur: AppState): boolean {
-    return cur.switchingEffort !== null || sessionTransitionLocked(cur);
+    return cur.switchingEffort !== null || cur.selection !== null || displayTransitionLocked(cur);
   }
 
   function terminalLeaderAvailable(s: AppState): boolean {
@@ -9276,8 +9277,9 @@ export function App() {
   function openModelPicker() {
     const cur = ref.current;
     if (cur.modelPickerOpen) return;
-    if (cur.switchingModel || cur.switchingEffort || cur.resyncing) {
-      pushToast('info', 'The model is busy switching; try again in a moment.');
+    const blocked = pickerBlocked(cur.view === 'workbench' ? cur : { ...cur, view: 'workbench' });
+    if (blocked) {
+      pushToast('info', blocked);
       return;
     }
     if (cur.board.models.length === 0) {
@@ -9321,11 +9323,10 @@ export function App() {
 
   /** Picking a model closes the dialog and runs the existing `set_model` flow. */
   function handleModelPickerSelect(modelId: string) {
-    if (!ref.current.modelPickerOpen) return;
+    const cur = ref.current;
+    if (!cur.modelPickerOpen || state.selectionRevision !== cur.selectionRevision || pickerBlocked(cur)) return;
     closeModelPicker(true);
-    if (modelId !== ref.current.board.modelId) {
-      void handleSelectModel(modelId);
-    }
+    void changeSelection({ kind: 'model', model: modelId }, cur.selectionRevision);
   }
 
   /** Footer: Manage models → Settings → Models. */
@@ -10760,7 +10761,7 @@ export function App() {
         void handleReloadWorkspace();
         return;
       case 'model':
-        if (cur.switchingModel || cur.resyncing) {
+        if (cur.selection || cur.switchingEffort || cur.resyncing) {
           pushToast('info', 'The model is busy switching; try again in a moment.');
           return;
         }
@@ -11039,7 +11040,7 @@ export function App() {
       cur.resyncing ||
       cur.workspaceBusy ||
       cur.pendingSessionId !== null ||
-      cur.switchingModel ||
+      cur.selection || cur.switchingEffort ||
       isUpdateInFlight(cur.update.phase)
     ) {
       pushToast('info', 'Another workspace update is in progress; try again in a moment.');
@@ -11769,7 +11770,7 @@ export function App() {
           return;
         }
         event.preventDefault();
-        cycleAgent(action === 'reverseCycleAgent');
+        if (!event.repeat) cycleAgent(action === 'reverseCycleAgent');
         return;
       }
       default:
@@ -11841,12 +11842,10 @@ export function App() {
   const onAccessModeStable = useCallback((next: AccessMode) => {
     handleAccessModeChange(next);
   }, []);
-  const onAgentStable = useCallback((agentId: string) => {
-    void handleSetAgent(agentId);
-  }, []);
+  const onAgentStable = useCallback((agentId: string) => handleSetAgent(agentId), [state.selectionRevision]);
   const onOpenModelPickerStable = useCallback(() => {
-    openModelPicker();
-  }, []);
+    if (ref.current.selectionRevision === state.selectionRevision) openModelPicker();
+  }, [state.selectionRevision]);
   const onCloseTerminalPanelStable = useCallback(() => {
     update((s) => (s.terminalOpen ? { ...s, terminalOpen: false } : s));
   }, [update]);
@@ -11864,7 +11863,7 @@ export function App() {
   }, [update]);
   const onReasoningEffortStable = useCallback((effort: ReasoningEffort | null) => {
     void handleSelectReasoningEffort(effort);
-  }, [displayedEffort]);
+  }, [displayedEffort, state.selectionRevision]);
   const onSendStable = useCallback((source?: DirectSubmit) => {
     void handleSend(source);
   }, []);
@@ -11972,7 +11971,7 @@ export function App() {
     ) {
       update((s) =>
         s.newThreadBaselineModelId === null
-          ? { ...s, newThreadBaselineModelId: s.board.modelId }
+          ? { ...s, newThreadBaselineModelId: baseModel(s.board) }
           : s,
       );
     }
@@ -11980,6 +11979,7 @@ export function App() {
     state.phase,
     state.board.activeSessionId,
     state.board.modelId,
+    state.board.draftModelId,
     state.newThreadBaselineModelId,
     newThreadMeta,
     state.pendingSessionId,
@@ -11994,7 +11994,7 @@ export function App() {
   useEffect(() => {
     if (state.phase !== 'ready') return;
     if (state.board.activeSessionId !== null) return;
-    if (state.pendingSessionId !== null || state.resyncing) return;
+    if (state.pendingSessionId !== null || state.resyncing || state.selection?.restoring) return;
     const defaultAccess = defaultAccessMode(state.preferences.autoAcceptPermissions);
     const accessMode = effectiveAccessMode(
       state.accessModes,
@@ -12004,14 +12004,14 @@ export function App() {
     const baseline = newThreadBaselineModel(
       newThreadMetaRef.current,
       state.newThreadBaselineModelId,
-      state.board.modelId,
+      baseModel(state.board),
     );
     const input: NewThreadDraftInput = {
       text: state.draft,
       imageCount: state.pendingAttachments.length,
       quoteCount: state.quotes.length,
       agent: state.board.agent,
-      modelId: state.board.modelId,
+      modelId: baseModel(state.board),
       accessMode,
       baselineModelId: baseline,
       defaultAccessMode: defaultAccess,
@@ -12020,7 +12020,7 @@ export function App() {
     if (isNewThreadStarted(input)) {
       const next: NewThreadDraftMeta = {
         agent: state.board.agent,
-        modelId: state.board.modelId,
+        modelId: baseModel(state.board),
         baselineModelId: baseline,
         accessMode,
       };
@@ -12039,11 +12039,13 @@ export function App() {
     state.board.activeSessionId,
     state.pendingSessionId,
     state.resyncing,
+    state.selection?.restoring,
     state.draft,
     state.pendingAttachments.length,
     state.quotes.length,
     state.board.agent,
     state.board.modelId,
+    state.board.draftModelId,
     state.newThreadBaselineModelId,
     state.accessModes,
     state.preferences.autoAcceptPermissions,
@@ -12349,14 +12351,14 @@ export function App() {
     const baseline = newThreadBaselineModel(
       newThreadMeta,
       state.newThreadBaselineModelId,
-      board.modelId,
+      baseModel(board),
     );
     const input: NewThreadDraftInput = {
       text: state.draft,
       imageCount: state.pendingAttachments.length,
       quoteCount: state.quotes.length,
       agent: board.agent,
-      modelId: board.modelId,
+      modelId: baseModel(board),
       accessMode: access,
       baselineModelId: baseline,
       defaultAccessMode: defaultAccess,
@@ -12373,7 +12375,7 @@ export function App() {
       flags.push(
         ...newThreadChoiceFlags(input, {
           agent: `Agent: ${agentDisplayName(board.agent)}`,
-          model: `Model: ${modelDisplayName(board.modelId)}`,
+          model: `Model: ${modelDisplayName(baseModel(board))}`,
           access: accessModeLabel(access),
         }),
       );
@@ -12405,6 +12407,7 @@ export function App() {
     board.activeSessionId,
     board.agent,
     board.modelId,
+    board.draftModelId,
     board.workspacePath,
     state.draft,
     state.pendingAttachments.length,
@@ -12825,6 +12828,7 @@ export function App() {
   const currentProfile = state.modelPickerOpen ? currentPreset(state) : null;
   const visibleShells = shellTarget(state);
   const offersFast = fastTarget(board) !== null;
+  const selectionBlocked = pickerBlocked(state);
   const reasoningBlocked = effortBlocked(state);
   const speedBlocked = offersFast ? fastBlocked(state) : undefined;
   const paletteCommandList = state.paletteOpen ? paletteCommands({
@@ -12856,6 +12860,8 @@ export function App() {
     canUnseen: unseenIds.length > 0,
     canCycleVariant: board.reasoningVariants.length > 1,
     variantBlocked: reasoningBlocked,
+    agentBlocked: selectionBlocked,
+    modelBlocked: state.view === 'workbench' ? selectionBlocked : undefined,
     archived: !!board.activeSessionId && isSessionArchived(state.sessionUi, board.activeSessionId),
     worker: workerParent !== null,
     autoAccept: state.preferences.autoAcceptPermissions,
@@ -12894,7 +12900,7 @@ export function App() {
   const media = useMemo(() => checked, [checked.input, checked.blocked, checked.warning, checked.command]);
   const canSend =
     workerParent === null &&
-    !media.blocked && !state.switchingModel && !state.switchingAgent &&
+    !media.blocked && !state.selection && !state.switchingEffort &&
     !state.attachmentRead &&
     state.phase === 'ready' &&
     !board.busy &&
@@ -14066,7 +14072,9 @@ export function App() {
               agents={board.agents}
               agent={board.agent}
               onAgent={onAgentStable}
-              agentPending={state.switchingAgent}
+              agentPending={state.selection?.request.kind === 'agent'}
+              selectionBlocked={selectionBlocked}
+              selectionRevision={state.selectionRevision}
               modePending={state.enablingEditing}
               onEnableEditing={showEnableEditing(board) ? onEnableEditing : undefined}
               enableEditingDisabled={!canEnableEditing(state)}
@@ -14075,7 +14083,7 @@ export function App() {
               onAccessMode={onAccessModeStable}
               modelId={board.modelId}
               models={board.models}
-              modelBusy={state.switchingModel}
+              modelBusy={state.selection?.request.kind === 'model'}
               modelPickerOpen={state.modelPickerOpen}
               onOpenModelPicker={onOpenModelPickerStable}
               fastArmed={state.fast?.status === 'armed'}

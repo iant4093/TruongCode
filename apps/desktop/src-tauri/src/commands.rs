@@ -726,8 +726,9 @@ pub async fn workspace_relative_path(
 pub async fn set_agent(
     state: State<'_, Arc<AppRuntime>>,
     agent_id: String,
+    target: Option<crate::app::EffortTarget>,
 ) -> Result<WorkspaceSnapshot, String> {
-    state.inner().set_agent(&agent_id).await
+    state.inner().set_agent_for(&agent_id, target).await
 }
 
 /// Set the current chat's reasoning effort and the preference for new chats.
@@ -1159,8 +1160,9 @@ pub async fn set_model(
     state: State<'_, Arc<AppRuntime>>,
     model_id: String,
     preset: Option<crate::app::ModelPresetInput>,
+    target: Option<crate::app::EffortTarget>,
 ) -> Result<WorkspaceSnapshot, String> {
-    state.inner().set_model_with_preset(&model_id, preset).await
+    state.inner().set_model_for(&model_id, preset, target).await
 }
 
 /// Rebuild the runtime for another project directory.
