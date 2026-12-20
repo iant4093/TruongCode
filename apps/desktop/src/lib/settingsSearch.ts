@@ -15,7 +15,7 @@ const sections: Record<SettingsTabId, readonly Section[]> = {
     ['Spellcheck', 'spelling editor'],
     ['Format on edit', 'formatter auto format after changes rustfmt prettier gofmt ruff'],
     ['OpenAI classifications', 'decisions gpt-6 luna classify tool billed permission'],
-    ['Chat handoffs', 'session control desktop agent chats workspace prompt steer interrupt rename title changes confirmation managed worktrees list create creation checkout branch Git'],
+    ['Chat handoffs', 'session control desktop agent chats workspace prompt steer interrupt rename title changes confirmation managed worktrees list create creation remove removal checkout branch Git'],
     ['Local artifacts', 'agent versioned files saved outputs library creation storage'],
     ['Auto-accept permissions by default', 'approval access allow edits'],
     ['Background shells', 'auto resume when command finishes bash'],

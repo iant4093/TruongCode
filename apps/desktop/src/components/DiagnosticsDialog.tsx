@@ -4,7 +4,7 @@ import { openDiagnosticsCapture, saveDiagnosticsCapture } from '../contract';
 import { copyToClipboard } from '../lib/clipboard';
 import { captureJson, type DiagnosticAction, type DiagnosticCapture } from '../lib/diagnostics';
 import { getContextMenuRequest } from './ContextMenu';
-import { useDialogKeyboard } from './McpServerModal';
+import { useDialogKeyboard } from '../lib/dialogKeyboard';
 import { Badge } from './ui';
 
 interface Props {

@@ -15198,6 +15198,33 @@ html[data-resolved-scheme='light'] .mcp-import-check {
   animation: terminal-panel-in 140ms ease-out;
 }
 
+.terminal-panel.terminal-placeholder {
+  animation: none;
+  outline: none;
+}
+
+.deferred-panel-status {
+  display: flex;
+  min-height: 100%;
+  width: 100%;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 12px;
+  flex-wrap: wrap;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.deferred-panel-status:has([role='status']) {
+  animation: pending-panel 0s 140ms backwards;
+}
+
+@keyframes pending-panel {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
 .terminal-panel.is-hidden {
   display: none;
 }

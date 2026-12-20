@@ -105,6 +105,7 @@ it('opens Timeline from the switcher and saves its controls without touching the
   await key('o', { code: 'KeyO', ctrlKey: true });
   await type('.palette-search-input', 'wrap code');
   await click('.palette-setting-row[aria-label="Wrap code blocks"]');
+  await act(async () => { await vi.dynamicImportSettled(); });
   expect(get('#settings-tab-timeline').getAttribute('aria-selected')).toBe('true');
   await click('[aria-label="Timeline width"] button:last-child');
   for (const label of ['Wrap code blocks', 'Collapse long messages', 'Scroll to bottom on send', 'Find previews']) {

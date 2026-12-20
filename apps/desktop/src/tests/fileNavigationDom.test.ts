@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, createElement } from 'react';
+import { act, createElement, useLayoutEffect } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
@@ -20,7 +20,8 @@ const bridge = vi.hoisted(() => ({
 vi.mock('@tauri-apps/api/core', () => ({ invoke: bridge.invoke }));
 vi.mock('@tauri-apps/api/app', () => ({ getVersion: async () => '1.0.0' }));
 vi.mock('../components/TerminalPanel', () => ({
-  TerminalPanel: ({ leader }: { leader?: TerminalLeaderConfig }) => {
+  TerminalPanel: ({ leader, onConnected }: { leader?: TerminalLeaderConfig; onConnected?: () => void }) => {
+    useLayoutEffect(() => { onConnected?.(); }, [onConnected]);
     bridge.leader = leader;
     return null;
   },
@@ -123,6 +124,7 @@ async function openReview() {
       key: 'R', code: 'KeyR', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true,
     }));
   });
+  await act(async () => { await vi.dynamicImportSettled(); });
   expect(container.querySelector('.review-diff-pane')).toBeTruthy();
 }
 
@@ -210,6 +212,16 @@ it('offers no browser action for an unsupported protocol', async () => {
   expect(bridge.invoke.mock.calls.filter(([cmd]) => cmd === 'browser_tabs_open')).toHaveLength(0);
 });
 
+it('requests the initial overview and legacy empty-session list once without opening optional panels', async () => {
+  await mount('Answer');
+  const calls = bridge.invoke.mock.calls.map(([name]) => name);
+  expect(calls.filter((name) => name === 'get_home_overview')).toHaveLength(1);
+  expect(calls.filter((name) => name === 'list_empty_sessions')).toHaveLength(1);
+  for (const name of ['terminal_open', 'list_terminal_shells', 'review_changes']) {
+    expect(calls).not.toContain(name);
+  }
+});
+
 async function mountLeader() {
   localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ keymapOverrides: { terminalLeader: ['F2'] } }));
   await mount('Answer');
@@ -223,6 +235,7 @@ async function mountLeader() {
       key: 'j', code: 'KeyJ', ctrlKey: true, bubbles: true, cancelable: true,
     }));
   });
+  await act(async () => { await vi.dynamicImportSettled(); });
   const leader = bridge.leader;
   if (!leader) throw new Error('Missing terminal leader');
   expect(leader.available()).toBe(true);

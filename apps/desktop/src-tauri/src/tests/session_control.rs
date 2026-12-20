@@ -297,6 +297,10 @@ async fn invalid_worker_foreign_archived_self_credentials_and_unsafe_text_never_
         json!({"action":"worktree_create","name":"danger","directory":"/tmp"}),
         json!({"action":"worktree_list","name":"unknown"}),
         json!({"action":"worktree_remove","name":"project"}),
+        json!({"action":"worktree_remove","name":"project","force":true}),
+        json!({"action":"worktree_remove","name":"project","directory":"../outside"}),
+        json!({"action":"worktree_remove","name":"../outside"}),
+        json!({"action":"worktree_remove","name":"desktop-test-key"}),
         json!({"action":"create","directory":"../other"}),
         json!({"action":"create","model":"not-a-model"}),
         json!({"action":"interrupt","session_id":target,"text":"ignored?"}),
@@ -803,3 +807,5 @@ async fn declined_or_invalidated_worktree_approval_never_creates_a_checkout_or_b
         provider.shutdown().await;
     }
 }
+
+mod worktree_remove;

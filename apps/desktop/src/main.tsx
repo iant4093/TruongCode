@@ -5,6 +5,9 @@ import { isTauri } from './lib/tauri';
 import { loadSidebarWidth } from './lib/sidebarLayout';
 import './styles/theme.css';
 import './styles/workbench.css';
+// Keep terminal styles bundled with the shell so a retried local import
+// cannot open an unstyled terminal after an interrupted stylesheet load.
+import '@xterm/xterm/css/xterm.css';
 
 const root = ReactDOM.createRoot(document.getElementById('root')!);
 

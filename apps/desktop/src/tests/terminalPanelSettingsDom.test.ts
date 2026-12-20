@@ -208,6 +208,54 @@ function tabButtons(): HTMLButtonElement[] {
   );
 }
 
+describe('TerminalPanel first connection', () => {
+  it('waits for both terminal event subscriptions before opening a shell', async () => {
+    const onConnected = vi.fn();
+    let ready!: (stop: () => void) => void;
+    contractMock.listenTerminalExit.mockImplementationOnce(() => new Promise((resolve) => { ready = resolve; }));
+    render({ onConnected });
+    await flush();
+    expect(document.activeElement).toBe(container.querySelector('.terminal-placeholder'));
+    expect(contractMock.openTerminal).not.toHaveBeenCalled();
+    expect(onConnected).not.toHaveBeenCalled();
+    await act(async () => ready(vi.fn()));
+    expect(onConnected).toHaveBeenCalledOnce();
+    expect(contractMock.openTerminal).toHaveBeenCalledOnce();
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+  });
+
+  it('releases partial subscriptions and retries only on request after a bridge failure', async () => {
+    const stop = vi.fn();
+    contractMock.listenTerminalOutput.mockResolvedValueOnce(stop);
+    contractMock.listenTerminalExit.mockRejectedValueOnce(new Error('event bridge unavailable'));
+    render();
+    await flush();
+    expect(stop).toHaveBeenCalledOnce();
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('Could not load the terminal');
+    expect(contractMock.openTerminal).not.toHaveBeenCalled();
+    const retry = container.querySelector<HTMLButtonElement>('.terminal-placeholder button')!;
+    expect(retry.textContent).toBe('Retry');
+    await act(async () => retry.click());
+    expect(contractMock.listenTerminalOutput).toHaveBeenCalledTimes(2);
+    expect(contractMock.listenTerminalExit).toHaveBeenCalledTimes(2);
+    expect(contractMock.openTerminal).toHaveBeenCalledOnce();
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+    expect(stop).toHaveBeenCalledOnce();
+  });
+
+  it('disposes a late listener after unmount without creating a terminal', async () => {
+    const stop = vi.fn();
+    let ready!: (stop: () => void) => void;
+    contractMock.listenTerminalOutput.mockImplementationOnce(() => new Promise((resolve) => { ready = resolve; }));
+    render();
+    await flush();
+    await act(async () => root.render(null));
+    await act(async () => ready(stop));
+    expect(stop).toHaveBeenCalledOnce();
+    expect(contractMock.openTerminal).not.toHaveBeenCalled();
+  });
+});
+
 describe('TerminalPanel — T96 shell + font-size settings', () => {
   it('applies font-size changes live to mounted xterm, refits, preserves scroll and resizes the PTY', async () => {
     render();

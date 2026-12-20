@@ -208,6 +208,7 @@ it('allows explicit chat edit grants but keeps the workspace Ask above the globa
 
 it.each([
   ['subagent', 'session://worktree_list'],
+  ['subagent', 'session://worktree_remove/review'],
   ['subagent', 'session://rename/' + secondary.id],
   ['read', 'history://calls/previous'],
 ] as const)('requires individual approval for %s %s even with a workspace grant', async (action, target) => {

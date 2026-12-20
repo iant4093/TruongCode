@@ -1,5 +1,7 @@
 use super::*;
 
+mod remove;
+
 fn review(repo: &Repo, name: &str) -> ReviewedWorktreeCreate {
     review_worktree_create(&repo.active, &repo.data, name).unwrap()
 }

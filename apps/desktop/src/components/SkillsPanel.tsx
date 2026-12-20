@@ -48,7 +48,7 @@ import {
 } from '../lib/skills';
 import { describeError } from '../lib/format';
 import type { ShellPhase } from './Sidebar';
-import { useDialogKeyboard } from './McpServerModal';
+import { useDialogKeyboard } from '../lib/dialogKeyboard';
 import { Badge, SectionTitle, Spinner } from './ui';
 
 function FieldError({ id, message }: { id: string; message: string | null | undefined }) {

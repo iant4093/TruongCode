@@ -67,6 +67,7 @@ async function mount(overrides: Partial<WorkspaceSnapshot> = {}) {
   });
   await act(async () => root.render(createElement(App)));
   await open();
+  await act(async () => { await vi.dynamicImportSettled(); });
 }
 
 afterEach(() => {
@@ -90,13 +91,14 @@ it('makes the global opt-in and per-action consequences discoverable before savi
     'Chat renames also require your approval', 'review both titles', 'model charges', 'stop running jobs',
     'review each managed worktree list before sharing it with the agent', 'each worktree before creation',
     'keeps your chat open', 'skips hooks and startup scripts', 'Removal stays manual',
+    'confirm each removal of a clean, unused checkout', 'branch and commits stay',
   ]) expect(description).toContain(phrase);
   expect(description).not.toContain('This project has disabled');
   expect(paletteSettings('settings session_control')[0]).toMatchObject({ tab: 'preferences', label: 'Chat handoffs' });
   expect(searchSettings('steer interrupt').flat()[0]?.label).toBe('Chat handoffs');
   expect(paletteSettings('settings rename chat')[0]).toMatchObject({ tab: 'preferences', label: 'Chat handoffs' });
   expect(searchSettings('title changes').flat()[0]?.label).toBe('Chat handoffs');
-  for (const term of ['worktree_list', 'worktree_create', 'managed checkout', 'git branch confirmation']) {
+  for (const term of ['worktree_list', 'worktree_create', 'worktree_remove', 'managed checkout', 'git branch confirmation']) {
     expect(searchSettings(term).flat()).toContainEqual(expect.objectContaining({ tab: 'preferences', label: 'Chat handoffs' }));
   }
   expect(paletteSettings('settings managed worktrees')[0]).toMatchObject({ tab: 'preferences', label: 'Chat handoffs' });

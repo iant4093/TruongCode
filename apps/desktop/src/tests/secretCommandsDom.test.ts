@@ -222,6 +222,7 @@ describe('composer credential actions', () => {
     await type('/connect inline-private');
     expect(field().value).not.toContain('inline-private');
     await key('Enter', { altKey: true });
+    await act(async () => { await vi.dynamicImportSettled(); });
     expect(container.querySelector('.onboarding-subtitle')?.textContent).toContain(project);
     await click('[data-provider="openai"]');
     expect(field('#onboarding-api-key').type).toBe('password');
@@ -254,6 +255,7 @@ describe('composer credential actions', () => {
     await type('keep this prompt');
     await type('/connect');
     await key('Enter');
+    await act(async () => { await vi.dynamicImportSettled(); });
     expect(container.querySelector('.onboarding-fallback-view')).not.toBeNull();
     await click('.onboarding-settings-link');
     expect(field().value).toBe('keep this prompt');

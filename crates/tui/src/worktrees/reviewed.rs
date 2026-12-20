@@ -15,6 +15,9 @@ use std::{
     process::Command,
 };
 
+mod remove;
+pub use remove::{review_worktree_remove, ReviewedWorktreeRemove};
+
 const MAX_ROWS: usize = 32;
 const MAX_GIT_BYTES: u64 = 256 * 1024;
 
@@ -81,20 +84,18 @@ fn commit(root: &Path) -> Result<String, WorktreeError> {
     Ok(id)
 }
 
+// Conditional includes and worktree-specific config can introduce new
+// filters only once the destination branch or gitdir exists.
+const UNSAFE_CONFIG: &[&str] = &[
+    "config",
+    "--no-includes",
+    "--name-only",
+    "--get-regexp",
+    r"^(filter\..*\.(process|clean|smudge)|include(if\..*)?\.path|core\.(worktree|alternaterefscommand)|extensions\.worktreeconfig)$",
+];
+
 fn check_config(root: &Path) -> Result<(), WorktreeError> {
-    // Conditional includes and worktree-specific config can introduce new
-    // filters only once the destination branch or gitdir exists.
-    run(
-        root,
-        &[
-            "config",
-            "--no-includes",
-            "--name-only",
-            "--get-regexp",
-            r"^(filter\..*\.(process|clean|smudge)|include(if\..*)?\.path|core\.(worktree|alternaterefscommand)|extensions\.worktreeconfig)$",
-        ],
-        1,
-    )?;
+    run(root, UNSAFE_CONFIG, 1)?;
     Ok(())
 }
 

@@ -23,7 +23,7 @@ import {
   mcpImportReplacementCount,
   mcpImportToggleSelection,
 } from '../lib/settings';
-import { useDialogKeyboard } from './McpServerModal';
+import { useDialogKeyboard } from '../lib/dialogKeyboard';
 import { Badge, Spinner } from './ui';
 
 function RowNotices({ server }: { server: McpImportServerPreview }) {

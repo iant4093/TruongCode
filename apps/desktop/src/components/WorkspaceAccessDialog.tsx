@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef, useState } from 'react';
 import { Check, ShieldAlert } from 'lucide-react';
 import { workspaceAccessLabel, type WorkspaceAccessTarget } from '../lib/workspaceAccess';
 import { getContextMenuRequest } from './ContextMenu';
-import { useDialogKeyboard } from './McpServerModal';
+import { useDialogKeyboard } from '../lib/dialogKeyboard';
 
 export function WorkspaceAccessDialog({ target, onCancel, onApply }: {
   target: WorkspaceAccessTarget;

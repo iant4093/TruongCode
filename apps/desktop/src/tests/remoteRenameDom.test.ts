@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { incompleteRemovals, removals } from './worktreeRemovalFixtures';
 import { afterEach, expect, it, vi } from 'vitest';
 import markup from '../../remote-web/index.html?raw';
 import app from '../../remote-web/app.js?raw';
@@ -119,7 +120,17 @@ const worktrees = [
       '\nBranch tc/review\nDestination C:\\managed\\review\nCommit ' + 'a'.repeat(40),
     title: 'Review worktree creation', label: 'Create worktree', help: 'No hooks or startup scripts run',
   },
+  ...removals,
 ];
+
+it.each(incompleteRemovals)('blocks a mismatched removal preview on paired clients (%s)', async (_, description) => {
+  const { allow, deny, replies, byId } = await mount([{ ...removals[0], description }]);
+  expect(allow.disabled).toBe(true);
+  allow.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  deny.click();
+  await vi.waitFor(() => expect(byId('permissionOverlay').hidden).toBe(true));
+  expect(replies).toEqual([{ requestId: 'remove', decision: 'deny' }]);
+});
 
 it.each(worktrees)('keeps the full $target preview and decision on the remote page', async (review) => {
   const { doc, byId, dialog, allow, always, replies } = await mount([review]);
@@ -148,8 +159,7 @@ it.each(worktrees)('disables remote $target approval without details', async (re
   expect(replies).toEqual([{ requestId: review.id, decision: 'deny' }]);
 });
 
-it('requires a new tap after a desktop selection change even with the same pending request', async () => {
-  const review = worktrees[1];
+it.each(worktrees)('requires a new tap for $target after a desktop selection change even with the same pending request', async (review) => {
   const { doc, dialog, allow, deny, byId, replies, replace } = await mount([review]);
   allow.focus();
   allow.dispatchEvent(new Event('pointerdown', { bubbles: true }));

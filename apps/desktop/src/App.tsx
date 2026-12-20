@@ -291,16 +291,13 @@ import { QueuedFollowUps } from './components/QueuedFollowUps';
 import { QuoteSelectionPopover } from './components/QuoteSelectionPopover';
 import { RenameSessionModal } from './components/RenameSessionModal';
 import { RewindConfirmModal } from './components/RewindConfirmModal';
-import { ReviewPanel } from './components/ReviewPanel';
+import { ReviewPanel, SettingsView, SetupView, TerminalPanel } from './components/DeferredPanels';
 import { SearchView } from './components/SearchView';
 import { SessionTabsStrip } from './components/SessionTabsStrip';
 import { indexSessionTabs, type SessionPreviewTab } from './components/SessionTabPreview';
 import { SESSION_MENU_ID, SessionMenu } from './components/SessionMenu';
-import { SettingsView } from './components/SettingsView';
 import type { SettingHit } from './lib/settingsSearch';
 import { resolveTextRendering } from './lib/textRendering';
-import { SetupView } from './components/SetupView';
-import { TerminalPanel } from './components/TerminalPanel';
 import { TerminalToggleButton } from './components/TerminalToggleButton';
 import { Sidebar } from './components/Sidebar';
 import { SidebarRail } from './components/SidebarRail';
@@ -3427,16 +3424,17 @@ export function App() {
     });
     update((s) => (s.phase === 'ready' ? { ...s, overviewLoading: true } : s));
     try {
-      const overview = await getHomeOverview();
+      // The legacy empty-session list is independent of the overview. Start
+      // both once, in parallel, even if the overview fails or stalls.
+      const request = getHomeOverview();
+      void refreshEmptySessions();
+      const overview = await request;
       if (seq !== overviewSeqRef.current) return;
       update((s) =>
         s.phase === 'ready'
           ? { ...s, overview, overviewLoading: false, overviewError: null }
           : s,
       );
-      // T71: keep the abandoned-empty-session candidate set in step with the
-      // overview/project refreshes (best-effort; a failure only loses hiding).
-      void refreshEmptySessions();
     } catch (reason) {
       if (seq !== overviewSeqRef.current) return;
       update((s) =>
@@ -5904,7 +5902,6 @@ export function App() {
       }));
       void refreshProjects(true);
       void refreshHomeOverview(true);
-      void refreshEmptySessions();
       // T43: a question may have been asked while the webview was reloading;
       // the turn is still blocked in Rust, so recover it from the host.
       void refreshPendingQuestions();
@@ -5956,7 +5953,6 @@ export function App() {
     }));
     void refreshProjects(true);
     void refreshHomeOverview(true);
-    void refreshEmptySessions();
     void refreshPendingQuestions();
     pushToast(
       'success',
@@ -12607,7 +12603,6 @@ export function App() {
         }));
         void refreshProjects(true);
         void refreshHomeOverview(true);
-        void refreshEmptySessions();
       } catch {
         // Best effort: hiding already keeps legacy empty rows out of the lists.
       }
@@ -15194,6 +15189,8 @@ export function App() {
           {body}
           {state.phase === 'ready' && !state.setupReconfigure && (
             <TerminalPanel
+              blocked={modalOpen || !!activeQuestion || !!activeSecretRequest || state.workspaceBusy ||
+                state.pendingSessionId !== null || updateBusy}
               open={state.terminalOpen}
               visible={state.view === 'workbench'}
               workspacePath={board.workspacePath}

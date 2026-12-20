@@ -44,7 +44,7 @@ import {
 } from '../lib/secrets';
 import type { SecretFormErrors } from '../lib/secrets';
 import type { ShellPhase } from './Sidebar';
-import { useDialogKeyboard } from './McpServerModal';
+import { useDialogKeyboard } from '../lib/dialogKeyboard';
 import { Badge, SectionTitle, Spinner } from './ui';
 
 function FieldError({ id, message }: { id: string; message: string | null | undefined }) {

@@ -1,7 +1,11 @@
 //! Reviewed management of named checkouts. Paths and Git diagnostics stay
 //! in the host. The provider only sees individually approved metadata.
-use super::{clean, refused, AppRuntime, Origin, ToolContext, ToolError, ToolOutput};
-use crate::worktrees::{review_managed_worktrees, review_worktree_create, ManagedWorktree};
+use super::{
+    clean, refused, AppRuntime, BackgroundShells, Origin, ToolContext, ToolError, ToolOutput,
+};
+use crate::worktrees::{
+    review_managed_worktrees, review_worktree_create, review_worktree_remove, ManagedWorktree,
+};
 use opencode_core::{PermissionAction, PermissionEffect};
 use std::sync::Arc;
 
@@ -182,4 +186,141 @@ pub(super) async fn create(
         ));
     }
     Ok(ToolOutput::text(result))
+}
+
+fn can_remove(origin: &Origin, name: &str, dest: &str) -> bool {
+    can_inspect(origin)
+        && allowed(origin, PermissionAction::Read, dest)
+        && allowed(origin, PermissionAction::Edit, dest)
+        && allowed(
+            origin,
+            PermissionAction::Edit,
+            &format!(".git/worktrees/{name}"),
+        )
+        && allowed(origin, PermissionAction::Shell, "git worktree remove")
+        && allowed(
+            origin,
+            PermissionAction::Shell,
+            &format!("git worktree remove {name}"),
+        )
+        && allowed(
+            origin,
+            PermissionAction::Shell,
+            &format!("git worktree remove -- {dest}"),
+        )
+}
+
+pub(super) async fn remove(
+    app: &AppRuntime,
+    origin: Origin,
+    ctx: &ToolContext,
+    name: String,
+) -> Result<ToolOutput, ToolError> {
+    if !can_inspect(&origin) || ctx.cancel.is_cancelled() {
+        return Err(unavailable());
+    }
+    let runtime = origin.runtime.clone();
+    let review = tokio::task::spawn_blocking(move || {
+        let review = review_worktree_remove(
+            &runtime.workspace_root,
+            &runtime.loaded.paths.data_dir,
+            &name,
+        )
+        .map_err(|_| unavailable())?;
+        let path = std::path::Path::new(review.destination());
+        if runtime
+            .repository
+            .worktree_has_sessions(path)
+            .map_err(|_| unavailable())?
+            || BackgroundShells::global()
+                .reserve_worktree_removal(path)
+                .is_none()
+        {
+            return Err(unavailable());
+        }
+        Ok(review)
+    })
+    .await
+    .map_err(|_| unavailable())??;
+    let item = review.entry();
+    let name = item.name.clone();
+    let dest = review.destination().to_owned();
+    if ![review.repo_root(), &name, &dest, &item.branch, &item.head]
+        .into_iter()
+        .all(|value| safe(&origin, value))
+        || !can_remove(&origin, &name, &dest)
+    {
+        return Err(unavailable());
+    }
+    let details=format!(
+        "Remove managed worktree {name}\nRepository {}\nBranch {}\nDestination {dest}\nCommit {}\nOnly this clean checkout will be removed. The branch and commits will be kept. This cannot be undone.",
+        review.repo_root(), item.branch, item.head
+    );
+    // Each turn owns an independent runtime. Reserve the exact display
+    // instance reviewed by the user and separately bind the source runner.
+    let display = {
+        let state = app.inner.lock().await;
+        if !origin.current(&state)
+            || state.user_shell.is_some()
+            || state.check_worktree_removal().is_err()
+            || ctx.cancel.is_cancelled()
+        {
+            return Err(unavailable());
+        }
+        state
+            .runtime
+            .as_ref()
+            .filter(|runtime| runtime.loaded.paths.data_dir == origin.runtime.loaded.paths.data_dir)
+            .cloned()
+            .ok_or_else(unavailable)?
+    };
+    origin
+        .approve(ctx, &format!("worktree_remove/{name}"), details.clone())
+        .await?;
+    let inner = app.inner.clone();
+    let cancel = ctx.cancel.clone();
+    tokio::task::spawn_blocking(move || {
+        // Own the same lifecycle guard as an explicit desktop removal. A
+        // cancelled awaiting task cannot drop it before Git has exited.
+        let _host = {
+            let mut state = inner.blocking_lock();
+            if !origin.current(&state) || cancel.is_cancelled() {
+                return Err(unavailable());
+            }
+            state
+                .reserve_worktree_removal(&display)
+                .map_err(|_| unavailable())?
+        };
+        review
+            .remove(
+                &origin.runtime.repository,
+                || {
+                    !cancel.is_cancelled()
+                        && origin.current(&inner.blocking_lock())
+                        && can_remove(&origin, &name, &dest)
+                        && origin.runtime.can_forward_verbatim(&details)
+                },
+                || {
+                    // The database writer is reserved. No waiting on a host lock,
+                    // reading configuration or re-entering the repository here.
+                    !cancel.is_cancelled()
+                        && inner.try_lock().is_ok_and(|state| {
+                            origin.live(&state)
+                                && state.user_shell.is_none()
+                                && state
+                                    .runtime
+                                    .as_ref()
+                                    .is_some_and(|active| Arc::ptr_eq(active, &display))
+                        })
+                },
+            )
+            .map_err(|_| unavailable())?;
+        inner.blocking_lock().displayed_worktrees.remove(&dest);
+        Ok::<_, ToolError>(())
+    })
+    .await
+    .map_err(|_| unavailable())??;
+    Ok(ToolOutput::text(
+        "Removed the reviewed managed checkout. Its branch and commits were kept.",
+    ))
 }

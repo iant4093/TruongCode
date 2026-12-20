@@ -2988,14 +2988,39 @@
         'Your chat stays here. No hooks or startup scripts run.',
       missing: 'Worktree details are missing.',
     },
+    worktree_remove: {
+      title: 'Review worktree removal',
+      label: 'Remove worktree',
+      description: 'Allow once removes this clean checkout. The branch and commits stay. This cannot be undone.',
+      missing: 'Worktree details are missing or do not match the removal request.',
+    },
   };
+
+  // Destructive approvals need the host's entire review, including the exact
+  // branch, checkout and revision. Recheck on both display and submission.
+  function completeRemoval(target, description) {
+    var name = str(target).replace(/\\/g, '/').slice('session://worktree_remove/'.length);
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(name) ||
+        name.includes('..') || /(?:\.|\.lock)$/i.test(name)) return false;
+    if (/[\x00-\x09\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/.test(description)) return false;
+    var lines = description.split('\n');
+    return lines.length === 7 &&
+      /^Workspace (?:[A-Za-z]:)?\//.test(lines[0]) &&
+      lines[1] === 'Remove managed worktree ' + name &&
+      /^Repository (?:[A-Za-z]:)?\//.test(lines[2]) &&
+      lines[3] === 'Branch truongcode/' + name &&
+      /^Destination (?:[A-Za-z]:)?\//.test(lines[4]) && lines[4].endsWith('/' + name) &&
+      /^Commit [0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(lines[5]) &&
+      lines[6] === 'Only this clean checkout will be removed. The branch and commits will be kept. This cannot be undone.';
+  }
 
   function sessionReview(req) {
     if (!chatHandoff(req)) return null;
     var operation = str(req.target).replace(/\\/g, '/').split('/', 3)[2];
     if (!Object.prototype.hasOwnProperty.call(SESSION_REVIEWS, operation)) return null;
     var copy = SESSION_REVIEWS[operation];
-    var missingPreview = typeof req.description !== 'string' || !req.description.trim();
+    var missingPreview = typeof req.description !== 'string' || !req.description.trim() ||
+      (operation === 'worktree_remove' && !completeRemoval(req.target, req.description));
     return {
       title: copy.title,
       label: copy.label,

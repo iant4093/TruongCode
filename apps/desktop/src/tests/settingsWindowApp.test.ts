@@ -28,7 +28,10 @@ const action = (payload: unknown, index = -1) => act(async () =>
 const key = (key: string, code: string) => act(async () => {
   window.dispatchEvent(new KeyboardEvent('keydown', { key, code, bubbles: true, cancelable: true, ctrlKey: true }));
 });
-const settings = () => key(',', 'Comma');
+const settings = async () => {
+  await key(',', 'Comma');
+  await act(async () => { await vi.dynamicImportSettled(); });
+};
 const wrap = '[aria-label="Wrap code blocks"]';
 
 beforeEach(async () => {
@@ -111,6 +114,7 @@ it('routes only display changes and host navigation, ignoring stale callbacks an
   expect(loadPreferences()).toEqual({ ...previous, wrapCodeBlocks: true, timelineWidth: 'wide' });
   expect(host.sync).toHaveBeenLastCalledWith({ preferences: displayPrefs(loadPreferences()) });
   await action({ type: 'open', tab: 'timeline' });
+  await act(async () => { await vi.dynamicImportSettled(); });
   expect(one('#settings-tab-timeline').getAttribute('aria-selected')).toBe('true');
   await click(wrap);
   expect(host.sync).toHaveBeenLastCalledWith({ preferences: {

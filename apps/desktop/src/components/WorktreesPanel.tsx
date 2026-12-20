@@ -46,7 +46,7 @@ import {
   worktreeStartupSummary,
   type WorktreeStartupReport,
 } from '../lib/worktrees';
-import { useDialogKeyboard } from './McpServerModal';
+import { useDialogKeyboard } from '../lib/dialogKeyboard';
 import { Badge, type BadgeTone } from './ui';
 import { Spinner } from './ui';
 

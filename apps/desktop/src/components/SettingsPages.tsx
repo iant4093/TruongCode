@@ -867,7 +867,8 @@ export function PreferencesPanel({
             'Chat renames also require your approval after you review both titles. ' +
             'Prompts may incur model charges. Interruptions can stop running jobs. ' +
             'You review each managed worktree list before sharing it with the agent and each worktree before creation. ' +
-            'Creation keeps your chat open and skips hooks and startup scripts. Removal stays manual.' +
+            'Creation keeps your chat open and skips hooks and startup scripts. Removal stays manual. ' +
+            'You confirm each removal of a clean, unused checkout. Your branch and commits stay.' +
             (sessionControl && sessionControlBlocked ? ' This project has disabled chat handoffs.' : '')
           }
         >

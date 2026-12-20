@@ -53,6 +53,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type CSSProperties,
@@ -61,6 +62,7 @@ import {
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
+import { TerminalStatus } from './PanelStatus';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { SearchAddon } from '@xterm/addon-search';
@@ -82,7 +84,6 @@ import {
   WholeWord,
   X,
 } from 'lucide-react';
-import '@xterm/xterm/css/xterm.css';
 
 import {
   closeAllTerminals,
@@ -189,6 +190,8 @@ export interface TerminalPanelProps {
   leader?: TerminalLeaderConfig;
   /** Hide the panel without closing its shells (X / Hide button). */
   onClosePanel: () => void;
+  /** Keep a cold opening cancellable until its terminal events are attached. */
+  onConnected?: () => void;
   /** T96: curated shell for new tabs (`default` = `$SHELL`). */
   terminalShell?: TerminalShellId;
   /** T96: xterm font size in px (11–20, default 13). */
@@ -328,6 +331,7 @@ function TerminalPanelImpl({
   toggleChords = DEFAULT_TOGGLE_CHORDS,
   leader,
   onClosePanel,
+  onConnected,
   onQuote,
   terminalShell = 'default',
   terminalFontSize = TERMINAL_FONT_SIZE_DEFAULT,
@@ -337,6 +341,8 @@ function TerminalPanelImpl({
   terminalCursorBlink = DEFAULT_TERMINAL_CURSOR_BLINK,
   terminalPalette = DEFAULT_TERMINAL_PALETTE,
 }: TerminalPanelProps) {
+  const [listeners, setListeners] = useState<'pending' | 'failed' | 'ready'>('pending');
+  const [listenerAttempt, setListenerAttempt] = useState(0);
   const [tabs, setTabs] = useState<TerminalTab[]>([]);
   const [activeKey, setActiveKeyState] = useState<number | null>(null);
   const [height, setHeight] = useState<number>(() => loadTerminalHeight());
@@ -1086,8 +1092,20 @@ function TerminalPanelImpl({
   // through refs, so the listeners never need to be re-subscribed.
   useEffect(() => {
     let disposed = false;
-    let stopOutput: (() => void) | null = null;
-    let stopExit: (() => void) | null = null;
+    const stops: Array<() => void> = [];
+    const dispose = () => {
+      disposed = true;
+      for (const stop of stops.splice(0)) stop();
+    };
+    const attached = (stop: () => void) => {
+      if (disposed) return stop();
+      if (stops.push(stop) === 2) setListeners('ready');
+    };
+    const failed = () => {
+      if (disposed) return;
+      dispose();
+      setListeners('failed');
+    };
     const onOutput = (event: TerminalOutputEvent) => {
       const tab = tabsRef.current.find((candidate) => candidate.id === event.id);
       if (tab === undefined) return;
@@ -1101,24 +1119,18 @@ function TerminalPanelImpl({
       updateTabs((current) => applyTerminalExit(current, event));
       if (exitedKey !== undefined && menuValueRef.current?.key === exitedKey) setMenu(null);
     };
-    void listenTerminalOutput(onOutput)
-      .then((stop) => {
-        if (disposed) stop();
-        else stopOutput = stop;
-      })
-      .catch(() => undefined);
-    void listenTerminalExit(onExit)
-      .then((stop) => {
-        if (disposed) stop();
-        else stopExit = stop;
-      })
-      .catch(() => undefined);
-    return () => {
-      disposed = true;
-      stopOutput?.();
-      stopExit?.();
-    };
-  }, [setMenu, updateTabs]);
+    // A cold panel can mount with open=true. Wait for both subscriptions
+    // before creating a PTY so a slow event bridge cannot miss its output.
+    void listenTerminalOutput(onOutput).then(attached, failed);
+    void listenTerminalExit(onExit).then(attached, failed);
+    return dispose;
+  }, [setMenu, updateTabs, listenerAttempt]);
+
+  const connecting = listeners !== 'ready' ||
+    (preferredShell !== 'default' && shellListLoading && tabs.length === 0);
+  useLayoutEffect(() => {
+    if (!connecting && open && visible) onConnected?.();
+  }, [connecting, open, visible, onConnected]);
 
   // Mount xterm.js instances for new tabs and start their PTYs.
   useEffect(() => {
@@ -1144,9 +1156,9 @@ function TerminalPanelImpl({
     // T96: a non-default shell waits for the availability list so a stale or
     // unavailable preference falls back to Default before spawning. The
     // default shell (`$SHELL`) never waits — existing T28 behaviour is intact.
-    if (preferredShell !== 'default' && shellListLoading) return;
+    if (connecting) return;
     createTab();
-  }, [open, visible, workspacePath, tabs.length, createTab, preferredShell, shellListLoading]);
+  }, [open, visible, workspacePath, tabs.length, createTab, connecting]);
 
   // T96: refresh shell availability whenever the panel becomes visible again.
   // Settings → Terminal has its own shell-list load; a Retry there (or a
@@ -1659,6 +1671,15 @@ function TerminalPanelImpl({
       leader?.run(action);
     }
   }, () => setNotice('No navigation shortcut matched. Terminal leader cancelled.'));
+
+  if (connecting) return shown ? <TerminalStatus
+    failed={listeners === 'failed'}
+    retry={() => {
+      setListeners('pending');
+      setListenerAttempt((value) => value + 1);
+    }}
+    onClose={onClosePanel}
+  /> : null;
 
   return (
     <section

@@ -1,7 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { X } from 'lucide-react';
 import { getContextMenuRequest } from './ContextMenu';
-import { useDialogKeyboard } from './McpServerModal';
+import { useDialogKeyboard } from '../lib/dialogKeyboard';
 import { formatCost, formatTokens } from '../lib/format';
 import type { UsageDetails } from '../lib/contextUsage';
 

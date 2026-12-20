@@ -2110,6 +2110,7 @@ describe('Desktop back and forward navigation', () => {
   it('opens the provider page and returns to the same chat through Settings history', async () => {
     await mount(false, false, 'build');
     await shortcut(';', true);
+    await act(async () => { await vi.dynamicImportSettled(); });
     expect(container.querySelector('#settings-panel-providers')).not.toBeNull();
     await shortcut('[');
     expect(container.querySelector('.composer-input')).not.toBeNull();
@@ -2480,6 +2481,7 @@ describe('Quick switcher and scoped actions', () => {
     await act(async () => {
       search.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
     });
+    await act(async () => { await vi.dynamicImportSettled(); });
     await act(async () => {
       for (const [id, frame] of [...frames]) if (frames.delete(id)) frame(0);
     });
@@ -2521,6 +2523,7 @@ describe('Quick switcher and scoped actions', () => {
     await act(async () => row('Cycle text rendering')!.click());
     expect(input()).not.toBeNull();
     await act(async () => row('Settings')!.click());
+    await act(async () => { await vi.dynamicImportSettled(); });
     await act(async () => container.querySelector<HTMLButtonElement>('#settings-tab-appearance')!.click());
     const select = container.querySelector<HTMLSelectElement>('[aria-label="Text rendering"]')!;
     expect(select.disabled).toBe(true);

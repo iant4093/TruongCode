@@ -377,6 +377,7 @@ describe('App remembers safe panels only with explicit per-chat recall', () => {
       }
     });
     await act(async () => root.render(createElement(App)));
+    await act(async () => { await vi.dynamicImportSettled(); });
   }
 
   const activeChat = () => element('[role="tab"][aria-selected="true"][data-tab-id]')?.dataset.sessionId;
@@ -458,6 +459,7 @@ describe('App remembers safe panels only with explicit per-chat recall', () => {
     await mount(false);
     await choose(SESSION_ID_2);
     await activate('.dock-trigger[aria-label="Open Review tab"]');
+    await act(async () => { await vi.dynamicImportSettled(); });
     await activate('[data-review-comment-button]');
     const field = element('[data-review-comment-input]') as HTMLTextAreaElement;
     await act(async () => {
@@ -503,6 +505,7 @@ describe('App remembers safe panels only with explicit per-chat recall', () => {
     await choose(SESSION_ID_2);
     expect(state()).toEqual(['closed', '', 'false']);
     await activate('.dock-trigger[aria-label="Open Review tab"]');
+    await act(async () => { await vi.dynamicImportSettled(); });
     await activate('[data-testid="review-expand-action"]');
     expect(state()).toEqual(['open', 'review', 'true']);
     await shortcut('[', 'BracketLeft');
@@ -590,6 +593,7 @@ describe('App remembers safe panels only with explicit per-chat recall', () => {
       input.dispatchEvent(new Event('input', { bubbles: true }));
     });
     await activate('.palette-setting-row[aria-label="Remember panels per chat"]');
+    await act(async () => { await vi.dynamicImportSettled(); });
     const setting = '[role="switch"][aria-label="Remember panels per chat"]';
     expect(element(setting).getAttribute('aria-checked')).toBe('true');
     await activate(setting);

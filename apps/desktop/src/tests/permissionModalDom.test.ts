@@ -3,6 +3,7 @@
 // their order/shortcuts, "Accept all in this chat" is an extra secondary action
 // (allow-once + switch the root chat to acceptAll), keyboard `c` triggers it,
 // the current chat access mode is labelled, and failures keep the dialog open.
+import { incompleteRemovals, removals } from './worktreeRemovalFixtures';
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -298,7 +299,19 @@ describe('PermissionModal — T60 accept all in this chat', () => {
     expect(onDecide).toHaveBeenCalledExactlyOnceWith('deny');
   });
 
+  it.each(incompleteRemovals)('blocks approval of a mismatched removal preview (%s)', async (_, description) => {
+    const { onDecide } = render({ request: { ...REQUEST, ...removals[0], description } });
+    const [allow, deny] = decisionButtons();
+    expect(allow.disabled).toBe(true);
+    await act(async () => {
+      allow.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      deny.click();
+    });
+    expect(onDecide).toHaveBeenCalledExactlyOnceWith('deny');
+  });
+
   const worktrees = [
+    ...removals,
     {
       target: 'session://worktree_list',
       title: 'Review worktree list',

@@ -55,6 +55,7 @@ async function withShortcuts(check: (controls: {
     await key(window, 'o', true);
     await type('.palette-search-input', 'terminal leader');
     await act(async () => get('.palette-setting-row[aria-label="Terminal leader"]').click());
+    await act(async () => { await vi.dynamicImportSettled(); });
   };
   try {
     await act(async () => root.render(createElement(App)));

@@ -2,7 +2,7 @@ import { useEffect, useRef } from 'react';
 import { Zap } from 'lucide-react';
 import type { FastTarget } from '../contract';
 import { getContextMenuRequest } from './ContextMenu';
-import { useDialogKeyboard } from './McpServerModal';
+import { useDialogKeyboard } from '../lib/dialogKeyboard';
 
 export function FastModeDialog({ target, onCancel, onConfirm }: {
   target: FastTarget;

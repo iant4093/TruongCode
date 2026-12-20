@@ -183,6 +183,7 @@ it('opens from Settings and the palette, restores focus and yields to a permissi
   )!;
   await palette();
   await act(async () => command('Settings').click());
+  await act(async () => { await vi.dynamicImportSettled(); });
   await act(async () => container.querySelector<HTMLButtonElement>('#settings-tab-about')!.click());
   const trigger = button('Inspect diagnostics');
   trigger.focus();

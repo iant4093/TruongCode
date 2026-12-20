@@ -74,6 +74,7 @@ pub(super) fn harden(mut cmd: Command) -> Command {
 // an untouched CRLF file look modified when Git re-reads it. Read only these
 // two data values with Git's normal precedence. Hooks, filters and executable
 // paths stay isolated for both the status check and the actual removal.
+#[derive(PartialEq, Eq)]
 pub(super) struct TextSettings {
     autocrlf: &'static str,
     eol: &'static str,
@@ -126,7 +127,10 @@ impl TextSettings {
     }
 
     fn command(&self, root: &Path) -> Command {
-        let mut cmd = command(root);
+        self.apply(command(root))
+    }
+
+    pub(super) fn apply(&self, mut cmd: Command) -> Command {
         cmd.arg("-c")
             .arg(format!("core.autocrlf={}", self.autocrlf))
             .arg("-c")
@@ -351,6 +355,10 @@ pub(super) fn check(
     if link(&request) {
         return Err(unverified());
     }
+    verified_clean(main, root).map(Some)
+}
+
+pub(super) fn verified_clean(main: &Path, root: &Path) -> Result<TextSettings, WorktreeError> {
     let admin = linked_admin(&admin_dir(main)?, root)?;
     // Status itself can execute repository-defined conversion programs.
     // An absent key yields status 1. Treat lookup errors as unsafe too.
@@ -381,7 +389,7 @@ pub(super) fn check(
         return Err(unverified());
     }
     verify_links(root, &admin)?;
-    Ok(Some(settings))
+    Ok(settings)
 }
 
 fn clean_status(root: &Path, settings: &TextSettings) -> Result<(), WorktreeError> {

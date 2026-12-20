@@ -1,6 +1,8 @@
 //! Session-local navigation. Each change belongs to the assistant that made
 //! it, so deleting a turn reveals the previous surviving directory.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::time::{Duration, Instant};
 
 use crate::repository::{SqliteRepository, StorageError};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -230,6 +232,98 @@ impl SqliteRepository {
     ) -> Result<bool, StorageError> {
         let db = self.lock()?;
         record_directory(&db, session, caller, workspace, directory, false)
+    }
+}
+
+// Include archived and child chats, manual choices and earlier cd targets
+// that become current after undo. Do not inspect transcripts or titles.
+fn saved_locations(db: &Connection) -> Result<HashSet<(String, String)>, StorageError> {
+    let started = Instant::now();
+    let mut statement = db.prepare(
+        "SELECT workspace_path, '' FROM sessions
+         UNION ALL SELECT workspace, directory FROM session_cwd
+         UNION ALL SELECT workspace, directory FROM session_manual_cwd",
+    )?;
+    let mut rows = statement.query([])?;
+    let mut locations = HashSet::new();
+    while let Some(row) = rows.next()? {
+        if started.elapsed() > Duration::from_millis(500) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "checking saved session locations",
+            )
+            .into());
+        }
+        locations.insert((row.get(0)?, row.get(1)?));
+    }
+    Ok(locations)
+}
+
+fn references_checkout(
+    locations: &HashSet<(String, String)>,
+    checkout: &Path,
+) -> Result<bool, StorageError> {
+    let target = checkout.canonicalize()?;
+    for (workspace, directory) in locations {
+        let path = Path::new(workspace).join(directory);
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+        {
+            return Err(StorageError::InvalidWorkspacePath);
+        }
+        if path.starts_with(checkout) || path.starts_with(&target) {
+            return Ok(true);
+        }
+        // A saved subdirectory may no longer exist. Resolve the nearest
+        // existing ancestor too, including aliases of the checkout.
+        for prefix in path.ancestors() {
+            match prefix.canonicalize() {
+                Ok(actual) if actual.starts_with(&target) => return Ok(true),
+                Ok(_) => break,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    Ok(false)
+}
+
+impl SqliteRepository {
+    /// Does a saved workspace or working directory depend on this checkout?
+    pub fn worktree_has_sessions(&self, checkout: &Path) -> Result<bool, StorageError> {
+        let locations = saved_locations(&*self.lock()?)?;
+        references_checkout(&locations, checkout)
+    }
+
+    /// Serialize a short, bounded final removal with session creation and
+    /// moves across repository connections. Never call repository methods
+    /// from the callback. All path resolution runs before taking a write
+    /// reservation. A changed set of locations requires a fresh check.
+    pub fn with_unused_worktree<T>(
+        &self,
+        checkout: &Path,
+        remove: impl FnOnce() -> T,
+    ) -> Result<Option<T>, StorageError> {
+        let before = saved_locations(&*self.lock()?)?;
+        if references_checkout(&before, checkout)? {
+            return Ok(None);
+        }
+        let started = Instant::now();
+        let mut db = self.lock()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if saved_locations(&tx)? != before || started.elapsed() > Duration::from_millis(750) {
+            return Ok(None);
+        }
+        let result = remove();
+        // No database mutations. Drop the reservation even on a Git error.
+        drop(tx);
+        Ok(Some(result))
     }
 }
 

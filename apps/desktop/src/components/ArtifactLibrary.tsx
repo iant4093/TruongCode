@@ -7,7 +7,7 @@ import { copyToClipboard } from '../lib/clipboard';
 import { formatRelativeTime } from '../lib/format';
 import { formatFileSize } from '../lib/files';
 import { getContextMenuRequest } from './ContextMenu';
-import { useDialogKeyboard } from './McpServerModal';
+import { useDialogKeyboard } from '../lib/dialogKeyboard';
 import { Spinner } from './ui';
 
 export interface ArtifactOwner {

@@ -50,6 +50,9 @@ enum Action {
     WorktreeCreate {
         name: String,
     },
+    WorktreeRemove {
+        name: String,
+    },
     Rename {
         session_id: Option<Uuid>,
         title: String,
@@ -97,7 +100,7 @@ impl Action {
                 }
             }
             Self::WorktreeList {} => {}
-            Self::WorktreeCreate { name } => {
+            Self::WorktreeCreate { name } | Self::WorktreeRemove { name } => {
                 if name.trim() != name || crate::worktrees::validate_worktree_name(name).is_err() {
                     return Err(refused(
                         "Use a short, portable worktree name without path separators.",
@@ -147,7 +150,7 @@ impl Origin {
         Ok(origin)
     }
 
-    fn current(&self, state: &Inner) -> bool {
+    fn live(&self, state: &Inner) -> bool {
         self.call.strong_count() != 0
             && !state.retired
             && !state.transitioning
@@ -162,6 +165,10 @@ impl Origin {
                     && !turn.runner.is_cancelled()
                     && turn.runner.mode() == AgentMode::Build
             })
+    }
+
+    fn current(&self, state: &Inner) -> bool {
+        self.live(state)
             && self.runtime.loaded.config.session_control
             && load_config(&self.runtime.loaded.paths).is_ok_and(|cfg| {
                 cfg.session_control && cfg.permissions == self.runtime.loaded.config.permissions
@@ -387,9 +394,9 @@ impl Tool for SessionTool {
     }
     fn definition(&self) -> ToolDefinition {
         ToolDefinition::new(self.name(),
-            "Only at the user's explicit request, manage primary chats and managed Git worktrees here. worktree_list takes no parameters and returns approved names, branch, commit and status. worktree_create takes a short name and creates a checkout from the committed HEAD, without switching chats or running startup scripts. No worktree deletion. Each action needs individual approval. Rename requires a short title and an optional session_id (omit for the current chat). Only create, prompt or interrupt other independent chats. Use subagent for ordinary delegation. Create accepts optional title, existing directory, agent, catalog model and prompt. Prompt requires session_id and text, steers a running turn unless queue is true (wait up to 90 seconds). Interrupt stops the reviewed turn and its running jobs. Never forward credentials. No response is sent back automatically.",
+            "Only at the user's explicit request, manage primary chats and managed Git worktrees here. worktree_list takes no parameters and returns approved names, branch, commit and status. worktree_create takes a short name and creates a checkout from the committed HEAD, without switching chats or running startup scripts. worktree_remove takes only a managed name. It removes a clean unused checkout and keeps its branch and commits. Each action needs individual approval. Rename requires a short title and an optional session_id (omit for the current chat). Only create, prompt or interrupt other independent chats. Use subagent for ordinary delegation. Create accepts optional title, existing directory, agent, catalog model and prompt. Prompt requires session_id and text, steers a running turn unless queue is true (wait up to 90 seconds). Interrupt stops the reviewed turn and its running jobs. Never forward credentials. No response is sent back automatically.",
             json!({"type":"object","additionalProperties":false,"required":["action"],"properties":{
-                "action":{"type":"string","enum":["create","rename","prompt","interrupt","worktree_list","worktree_create"]},
+                "action":{"type":"string","enum":["create","rename","prompt","interrupt","worktree_list","worktree_create","worktree_remove"]},
                 "session_id":{"type":"string","format":"uuid"},
                 "title":{"type":"string","maxLength":super::SESSION_TITLE_MAX_CHARS},
                 "name":{"type":"string","maxLength":crate::worktrees::WORKTREE_NAME_MAX_CHARS},
@@ -458,6 +465,7 @@ impl Tool for SessionTool {
             }
             Action::WorktreeList {} => worktrees::list(&app, &origin, ctx).await,
             Action::WorktreeCreate { name } => worktrees::create(&app, origin, ctx, name).await,
+            Action::WorktreeRemove { name } => worktrees::remove(&app, origin, ctx, name).await,
             Action::Rename { session_id, title } => {
                 rename(&app, &origin, ctx, session_id.unwrap_or(origin.id), title).await
             }

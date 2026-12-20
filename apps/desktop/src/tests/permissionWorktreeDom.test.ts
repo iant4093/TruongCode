@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { removals } from './worktreeRemovalFixtures';
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -89,29 +90,31 @@ afterEach(() => {
     'send_prompt', 'cancel_turn', 'new_session']) expect(calls(name)).toHaveLength(0);
 });
 
-it('blocks stale worktree approval during a chat switch and requires a fresh click in the new view', async () => {
-  await switchChat();
-  expect(calls('load_session')).toHaveLength(1);
-  await emit(review);
-  const previous = get('[data-decision="allow"]');
-  await act(async () => previous.click());
-  expect(calls('reply_permission')).toHaveLength(0);
-  expect(container.textContent).toContain('after the chat finishes loading');
-  await act(async () => finishSwitch(switched));
-  expect(get('.turn-bubble-text').textContent).toBe('Different conversation');
-  expect(get('#permission-preview').textContent).toBe(request.description);
-  expect(document.activeElement).toBe(get('[role=alertdialog]'));
-  expect(previous.isConnected).toBe(false);
-  await act(async () => previous.click());
-  expect(calls('reply_permission')).toHaveLength(0);
-  await act(async () => get('[data-decision="allow"]').click());
-  expect(calls('reply_permission')).toEqual([['reply_permission', { requestId: request.id, decision: 'allow' }]]);
-  await act(async () => finishReply(true));
-  await emit({ type: 'permission_resolved', request_id: request.id, decision: 'allow' });
-  expect(get('[role=alertdialog]')).toBeNull();
-  expect(get('.turn-bubble-text').textContent).toBe('Different conversation');
-  expect(calls('load_session')).toHaveLength(1);
-});
+it.each([request, { ...removals[0], session_id: owner.id }])(
+  'blocks stale $target approval during a chat switch and requires a fresh click in the new view', async (pending) => {
+    await switchChat();
+    expect(calls('load_session')).toHaveLength(1);
+    await emit({ type: 'permission_requested', request: pending });
+    const previous = get('[data-decision="allow"]');
+    await act(async () => previous.click());
+    expect(calls('reply_permission')).toHaveLength(0);
+    expect(container.textContent).toContain('after the chat finishes loading');
+    await act(async () => finishSwitch(switched));
+    expect(get('.turn-bubble-text').textContent).toBe('Different conversation');
+    expect(get('#permission-preview').textContent).toBe(pending.description);
+    expect(document.activeElement).toBe(get('[role=alertdialog]'));
+    expect(previous.isConnected).toBe(false);
+    await act(async () => previous.click());
+    expect(calls('reply_permission')).toHaveLength(0);
+    await act(async () => get('[data-decision="allow"]').click());
+    expect(calls('reply_permission')).toEqual([['reply_permission', { requestId: pending.id, decision: 'allow' }]]);
+    await act(async () => finishReply(true));
+    await emit({ type: 'permission_resolved', request_id: pending.id, decision: 'allow' });
+    expect(get('[role=alertdialog]')).toBeNull();
+    expect(get('.turn-bubble-text').textContent).toBe('Different conversation');
+    expect(calls('load_session')).toHaveLength(1);
+  },
+);
 
 it('keeps late worktree replies out of another chat and its next prompt', async () => {
   await emit(review);

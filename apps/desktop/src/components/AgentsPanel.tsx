@@ -63,7 +63,7 @@ import { describeError } from '../lib/format';
 import { permissionActionLabel } from '../lib/permission';
 import { modelDisplayLabel } from '../lib/view';
 import type { ShellPhase } from './Sidebar';
-import { useDialogKeyboard } from './McpServerModal';
+import { useDialogKeyboard } from '../lib/dialogKeyboard';
 import { Badge, SectionTitle, Spinner } from './ui';
 
 function FieldError({ id, message }: { id: string; message: string | null | undefined }) {

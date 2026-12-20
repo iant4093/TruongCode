@@ -288,15 +288,41 @@ const SESSION_REVIEWS = {
       'Your chat stays here. No hooks or startup scripts run.',
     missing: 'Worktree details are missing.',
   },
+  worktree_remove: {
+    title: 'Review worktree removal',
+    label: 'Remove worktree',
+    description: 'Allow once removes this clean checkout. The branch and commits stay. This cannot be undone.',
+    missing: 'Worktree details are missing or do not match the removal request.',
+  },
 } as const;
+
+// Destructive approvals need the host's entire review, including the exact
+// branch, checkout and revision. Recheck on both display and submission.
+function completeRemoval(target: string, description: string): boolean {
+  const name = target.replaceAll('\\', '/').slice('session://worktree_remove/'.length);
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(name) ||
+      name.includes('..') || /(?:\.|\.lock)$/i.test(name)) return false;
+  if (/[\x00-\x09\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/.test(description)) return false;
+  const lines = description.split('\n');
+  return lines.length === 7 &&
+    /^Workspace (?:[A-Za-z]:)?\//.test(lines[0]) &&
+    lines[1] === 'Remove managed worktree ' + name &&
+    /^Repository (?:[A-Za-z]:)?\//.test(lines[2]) &&
+    lines[3] === 'Branch truongcode/' + name &&
+    /^Destination (?:[A-Za-z]:)?\//.test(lines[4]) && lines[4].endsWith('/' + name) &&
+    /^Commit [0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(lines[5]) &&
+    lines[6] === 'Only this clean checkout will be removed. The branch and commits will be kept. This cannot be undone.';
+}
 
 /** The host provides the exact preview. Never infer a preview from the target. */
 export function sessionReview(request: PermissionRequest) {
   if (!isChatHandoff(request)) return null;
   const operation = request.target.replaceAll('\\', '/').split('/', 3)[2];
-  if (operation !== 'rename' && operation !== 'worktree_list' && operation !== 'worktree_create') return null;
+  if (operation !== 'rename' && operation !== 'worktree_list' && operation !== 'worktree_create' &&
+      operation !== 'worktree_remove') return null;
   const copy = SESSION_REVIEWS[operation];
-  const missingPreview = typeof request.description !== 'string' || !request.description.trim();
+  const missingPreview = typeof request.description !== 'string' || !request.description.trim() ||
+    (operation === 'worktree_remove' && !completeRemoval(request.target, request.description));
   return {
     title: copy.title,
     label: copy.label,
