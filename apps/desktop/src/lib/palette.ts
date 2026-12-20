@@ -162,6 +162,7 @@ export interface PaletteCommandInput {
   canUnseen: boolean;
   /** True when the active model exposes more than Default (mod+shift+d has a target). */
   canCycleVariant: boolean;
+  variantBlocked?: string;
 }
 
 /**
@@ -439,8 +440,8 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
       description: 'Next reasoning effort',
       keywords: ['model', 'reasoning', 'effort', 'thinking', 'variant', 'cycle', 'next'],
       shortcut: hints.cycleVariant,
-      disabled: !canCycleVariant,
-      disabledReason: canCycleVariant ? undefined : 'This model has no reasoning variants',
+      disabled: !canCycleVariant || !!input.variantBlocked,
+      disabledReason: canCycleVariant ? input.variantBlocked : 'This model has no reasoning variants',
     },
     {
       id: 'fast-mode',

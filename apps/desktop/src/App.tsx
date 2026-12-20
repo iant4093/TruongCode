@@ -201,6 +201,13 @@ import { ContextMeter, UsageDialog } from './components/ContextMeter';
 import { contextDetails } from './lib/contextUsage';
 import { createDiagnosticCapture, type DiagnosticAction, type DiagnosticCapture } from './lib/diagnostics';
 import { FastModeDialog } from './components/FastModeDialog';
+import {
+  applyEffortSelection,
+  effortDisabledReason,
+  effortOwner,
+  ownsEffortSelection,
+  type EffortSelection,
+} from './lib/effortSelection';
 import { fastTarget, sameFastTarget, type FastChoice } from './lib/fast';
 import { BrowserPanel } from './components/BrowserPanel';
 import { CommandPalette } from './components/CommandPalette';
@@ -904,8 +911,8 @@ interface AppState {
   appVersion: string | null;
   pendingSessionId: string | null;
   switchingModel: boolean;
-  /** True while `set_reasoning_effort` is rebuilding the runtime (T6.1). */
-  switchingEffort: boolean;
+  /** The object identity distinguishes consecutive requests for the same chat. */
+  switchingEffort: EffortSelection | null;
   /** T65: true while `set_agent` is switching the active chat's primary agent. */
   switchingAgent: boolean;
   /** Session row action menu (Rename / Fork / Delete) + its anchor (T6.2).
@@ -1143,6 +1150,33 @@ function initialNarrow(): boolean {
     : false;
 }
 
+function sessionTransitionLocked(cur: AppState): boolean {
+  return cur.phase !== 'ready' || cur.setupReconfigure || cur.navigating ||
+    cur.pendingSessionId !== null || cur.resyncing || cur.workspaceBusy ||
+    cur.switchingModel || cur.switchingAgent || cur.enablingEditing ||
+    cur.importing || cur.deleting || cur.moving || cur.workspaceOpen ||
+    currentPermission(cur.board.permissions) !== null || isUpdateInFlight(cur.update.phase);
+}
+
+function effortTransition(cur: AppState): boolean {
+  return sessionTransitionLocked(cur) || cur.view !== 'workbench' || cur.shellMode ||
+    cur.sendingTurnId !== null || cur.compacting || cur.rewinding || cur.undoing || cur.redoing ||
+    cur.worktreeBusy !== null || cur.forkingMessageId !== null ||
+    (cur.board.activeSessionId !== null && !!cur.pendingDelete?.hiddenIds.includes(cur.board.activeSessionId));
+}
+
+function effortBlocked(cur: AppState): string | undefined {
+  if (cur.switchingEffort) return 'Applying reasoning effort';
+  if (cur.switchingModel || cur.switchingAgent || cur.pendingSessionId || cur.workspaceBusy ||
+      cur.navigating) return 'Wait for the switch to finish';
+  if (cur.view !== 'workbench' || cur.shellMode) return 'Open a primary chat';
+  if (cur.sendingTurnId) return 'Finish the running turn first';
+  if (effortTransition(cur) || cur.modelPickerOpen || cur.questions.pending.length ||
+      cur.secretRequests.pending.length || cur.deleteTarget || cur.rewindTarget || cur.moveTarget ||
+      cur.renameOpen) return 'Another action is in progress';
+  return effortDisabledReason(cur.board);
+}
+
 function diagnosticsBlocked(s: AppState): string | undefined {
   if (s.phase !== 'ready' || s.setupReconfigure || s.workspaceOpen || s.workspaceBusy ||
       s.pendingSessionId || s.navigating || s.importing || s.deleting || s.moving || s.resyncing ||
@@ -1334,7 +1368,7 @@ function initialAppState(): AppState {
     appVersion: null,
     pendingSessionId: null,
     switchingModel: false,
-    switchingEffort: false,
+    switchingEffort: null,
     switchingAgent: false,
     sessionMenu: null,
     deleteTarget: null,
@@ -1417,6 +1451,12 @@ export function App() {
         saveAccessModes(accessModes);
         next = { ...next, accessModes };
       }
+    }
+    // Revoke a pending selection at the first transition. Returning to the
+    // same tab before the old reply arrives must not restore its authority.
+    if (next.switchingEffort && (effortTransition(next) ||
+        !ownsEffortSelection(next.board, next.switchingEffort))) {
+      next = { ...next, switchingEffort: null };
     }
     // Never claim /fast or /speed using a different project's command list.
     if (next.composerMenu && next.board.workspacePath !== ref.current.board.workspacePath) {
@@ -5993,7 +6033,7 @@ export function App() {
         ...s,
         board: stateFromSnapshot(snapshot, s.board),
         switchingModel: false,
-        switchingEffort: false,
+        switchingEffort: null,
       }));
       lastResyncAtRef.current = Date.now();
       void refreshProjects(true);
@@ -6069,6 +6109,7 @@ export function App() {
     if (
       cur.phase !== 'ready' ||
       cur.switchingAgent ||
+      cur.switchingEffort ||
       cur.resyncing ||
       cur.pendingSessionId !== null ||
       isUpdateInFlight(cur.update.phase)
@@ -6123,46 +6164,33 @@ export function App() {
     void handleSetAgent(next);
   }
 
-  // T6.1: select a reasoning variant for the active model. The host validates
-  // the variant, persists it globally and rebuilds the runtime (same
-  // workspace/model/session, new effort); the returned snapshot carries the
-  // new effort + variants, so every model-scoped control updates from it.
-  // Model switches reset to Default (the snapshot handles that too).
+  const displayedEffort = useMemo(() => effortOwner(state.board), [
+    state.board.activeSessionId, state.board.workspacePath, state.board.agent, state.board.modelId,
+    state.board.mode, state.board.reasoningEffort,
+  ]);
+
   async function handleSelectReasoningEffort(effort: ReasoningEffort | null) {
     const cur = ref.current;
-    if (
-      cur.phase !== 'ready' ||
-      cur.switchingEffort ||
-      cur.switchingModel ||
-      cur.resyncing ||
-      isUpdateInFlight(cur.update.phase) ||
-      (cur.board.reasoningEffort ?? null) === effort
-    ) {
-      return;
-    }
-    if (effort !== null && !cur.board.reasoningVariants.some((variant) => variant.id === effort)) {
-      return;
-    }
-    update((s) => ({ ...s, switchingEffort: true }));
+    const selection = { ...displayedEffort, effort };
+    if (effortBlocked(cur) || !ownsEffortSelection(cur.board, selection) ||
+        sendInFlightRef.current || mcpPromptBusyRef.current ||
+        drainingRef.current === queueStorageKey(cur.board.activeSessionId)) return;
+
+    update((s) => ({ ...s, switchingEffort: selection }));
     try {
-      const snapshot = await setReasoningEffort(effort);
-      update((s) => ({
-        ...s,
-        board: stateFromSnapshot(snapshot, s.board),
-        switchingEffort: false,
-      }));
-      lastResyncAtRef.current = Date.now();
-      void refreshProjects(true);
-      void refreshHomeOverview(true);
-      const label =
-        snapshot.reasoning_effort === null
-          ? 'Default'
-          : (snapshot.reasoning_variants.find(
-              (variant) => variant.id === snapshot.reasoning_effort,
-            )?.label ?? snapshot.reasoning_effort);
+      const snapshot = await setReasoningEffort(effort, selection.target);
+      const current = ref.current;
+      if (current.switchingEffort !== selection) return;
+      const board = applyEffortSelection(current.board, selection, snapshot);
+      update((s) => ({ ...s, board, switchingEffort: null }));
+      if (board === current.board) return;
+      const label = snapshot.reasoning_variants.find(
+        (variant) => variant.id === (effort ?? 'default'),
+      )?.label ?? effort ?? 'Default';
       pushToast('success', `Reasoning variant: ${label}.`);
     } catch (reason) {
-      update((s) => ({ ...s, switchingEffort: false }));
+      if (ref.current.switchingEffort !== selection) return;
+      update((s) => ({ ...s, switchingEffort: null }));
       pushToast('error', `Could not change the reasoning variant: ${describeError(reason)}`);
     }
   }
@@ -6174,7 +6202,8 @@ export function App() {
    */
   function cycleReasoningVariant() {
     const cur = ref.current;
-    const next = nextReasoningVariant(cur.board.reasoningVariants, cur.board.reasoningEffort);
+    if (effortBlocked(cur)) return;
+    const next = nextReasoningVariant(cur.board.reasoningVariants, displayedEffort.previous);
     if (next === null) return;
     void handleSelectReasoningEffort(next.id === 'default' ? null : next.id);
   }
@@ -8273,11 +8302,7 @@ export function App() {
   }
 
   function navigationLocked(cur: AppState): boolean {
-    return cur.phase !== 'ready' || cur.setupReconfigure || cur.navigating ||
-      cur.pendingSessionId !== null || cur.resyncing || cur.workspaceBusy ||
-      cur.switchingModel || cur.switchingAgent || cur.switchingEffort || cur.enablingEditing ||
-      cur.importing || cur.deleting || cur.moving || cur.workspaceOpen ||
-      currentPermission(cur.board.permissions) !== null || isUpdateInFlight(cur.update.phase);
+    return cur.switchingEffort !== null || sessionTransitionLocked(cur);
   }
 
   function terminalLeaderAvailable(s: AppState): boolean {
@@ -9245,7 +9270,7 @@ export function App() {
   function openModelPicker() {
     const cur = ref.current;
     if (cur.modelPickerOpen) return;
-    if (cur.switchingModel || cur.resyncing) {
+    if (cur.switchingModel || cur.switchingEffort || cur.resyncing) {
       pushToast('info', 'The model is busy switching; try again in a moment.');
       return;
     }
@@ -11612,10 +11637,9 @@ export function App() {
         return;
       }
       case 'cycleVariant': {
-        if (busyGuard || cur.workspaceBusy) return;
-        if (cur.board.reasoningVariants.length <= 1) return;
+        if (busyGuard || effortBlocked(cur)) return;
         event.preventDefault();
-        cycleReasoningVariant();
+        if (!event.repeat) cycleReasoningVariant();
         return;
       }
       case 'jumpMessage':
@@ -11823,7 +11847,7 @@ export function App() {
   }, [update]);
   const onReasoningEffortStable = useCallback((effort: ReasoningEffort | null) => {
     void handleSelectReasoningEffort(effort);
-  }, []);
+  }, [displayedEffort]);
   const onSendStable = useCallback((source?: DirectSubmit) => {
     void handleSend(source);
   }, []);
@@ -12784,6 +12808,7 @@ export function App() {
   const currentProfile = state.modelPickerOpen ? currentPreset(state) : null;
   const visibleShells = shellTarget(state);
   const offersFast = fastTarget(board) !== null;
+  const reasoningBlocked = effortBlocked(state);
   const speedBlocked = offersFast ? fastBlocked(state) : undefined;
   const paletteCommandList = state.paletteOpen ? paletteCommands({
     fast: offersFast ? { armed: state.fast?.status === 'armed', blocked: speedBlocked } : undefined,
@@ -12813,6 +12838,7 @@ export function App() {
       null,
     canUnseen: unseenIds.length > 0,
     canCycleVariant: board.reasoningVariants.length > 1,
+    variantBlocked: reasoningBlocked,
     archived: !!board.activeSessionId && isSessionArchived(state.sessionUi, board.activeSessionId),
     worker: workerParent !== null,
     autoAccept: state.preferences.autoAcceptPermissions,
@@ -14044,7 +14070,9 @@ export function App() {
               onHistoryNavigate={onHistoryNavigateStable}
               reasoningEffort={board.reasoningEffort}
               reasoningVariants={board.reasoningVariants}
-              reasoningPending={state.switchingEffort}
+              reasoningPending={state.switchingEffort !== null}
+              reasoningDisabled={!!reasoningBlocked}
+              reasoningOwner={JSON.stringify(displayedEffort.target)}
               onReasoningEffort={onReasoningEffortStable}
               onAttachError={onAttachErrorStable}
               attachments={state.pendingAttachments}

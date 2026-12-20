@@ -158,3 +158,61 @@ async fn changing_effort_never_cancels_an_active_turn_or_overwrites_a_moved_chat
     app.shutdown().await;
     provider.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn draft_picker_cannot_follow_a_tab_change_and_does_not_stop_a_background_turn() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(write_tool_turn("hidden-turn.txt", "approved")),
+        ScriptedTurn::new(text_turn("Completed.")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    enable_reasoning_catalog(&fixture, &provider.base_url);
+    let (app, sink) = start_runtime(&fixture).await;
+    let draft = app.begin_new_thread().await.unwrap();
+    assert!(draft.session.is_none());
+    let target = crate::app::EffortTarget {
+        session_id: None,
+        workspace: draft.workspace_path,
+        model: draft.model_id,
+        agent: draft.agent,
+    };
+    let running = app.new_session().await.unwrap().session.id;
+    app.set_reasoning_effort(Some("low")).await.unwrap();
+    assert!(app
+        .set_reasoning_effort_for(Some("max"), Some(target.clone()))
+        .await
+        .is_err());
+    app.send_prompt("Write the test file").await.unwrap();
+    let Some(AgentEvent::PermissionRequested {request}) = wait_for_event(
+        &sink, |event|matches!(event,AgentEvent::PermissionRequested{request} if request.session_id==running),
+        EVENT_TIMEOUT
+    ).await else {panic!("missing prompt")};
+    let before = app.begin_new_thread().await.unwrap();
+    assert!(before.session.is_none());
+    let after = app
+        .set_reasoning_effort_for(Some("max"), Some(target.clone()))
+        .await
+        .unwrap();
+    assert_eq!(after.reasoning_effort, Some(ReasoningEffort::Max));
+    assert!(after.session.is_none());
+    assert!(app
+        .reply_permission(&request.id.to_string(), PermissionDecision::Allow)
+        .await
+        .unwrap());
+    wait_for_turn_finished(&sink, running, EVENT_TIMEOUT).await;
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace.join("hidden-turn.txt")).unwrap(),
+        "approved"
+    );
+    let previous = app.load_session(&running.to_string()).await.unwrap();
+    assert_eq!(previous.reasoning_effort, Some(ReasoningEffort::Low));
+    assert!(app
+        .set_reasoning_effort_for(None, Some(target))
+        .await
+        .is_err());
+    let next = app.new_session().await.unwrap();
+    assert_eq!(next.reasoning_effort, Some(ReasoningEffort::Max));
+    app.shutdown().await;
+    provider.shutdown().await;
+}

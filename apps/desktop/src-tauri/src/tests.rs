@@ -11982,6 +11982,44 @@ async fn set_reasoning_effort_ipc_command_is_registered_with_the_documented_wire
     ] {
         assert!(selected.get(key).is_some(), "snapshot missing `{key}`");
     }
+    let target = json!({
+        "session_id": selected["session"]["id"], "workspace": selected["workspace_path"],
+        "agent": selected["agent"], "model": selected["model_id"],
+    });
+    let saved = std::fs::read(&fixture.paths.global_config).unwrap();
+    for (key, stale) in [
+        ("session_id", json!(Uuid::new_v4())),
+        ("session_id", Value::Null),
+        ("workspace", json!("/another")),
+        ("model", json!(CHEAP_MODEL)),
+        ("agent", json!("different")),
+    ] {
+        let mut old = target.clone();
+        old[key] = stale;
+        for choice in ["max", "low"] {
+            let rejected = invoke_ipc(
+                &webview,
+                "set_reasoning_effort",
+                json!({"effort":choice, "target":old}),
+            )
+            .unwrap_err();
+            assert!(
+                rejected
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("The chat changed"),
+                "{rejected}"
+            );
+            assert_eq!(std::fs::read(&fixture.paths.global_config).unwrap(), saved);
+        }
+    }
+    let exact = invoke_ipc(
+        &webview,
+        "set_reasoning_effort",
+        json!({"effort":"low", "target":target}),
+    )
+    .unwrap();
+    assert_eq!(exact["reasoning_effort"], "low");
     let xhigh = invoke_ipc(&webview, "set_reasoning_effort", json!({"effort": "xhigh"}))
         .expect("set xhigh over IPC");
     assert_eq!(xhigh["reasoning_effort"], "xhigh");

@@ -147,6 +147,46 @@ use crate::workspace_watch::{
 };
 use crate::worktrees::{WorktreeCreateResult, WorktreeList, WorktreeSettings};
 
+/// The chat or unsent draft that owned the effort picker at click time.
+/// The effective model includes any primary agent override.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EffortTarget {
+    pub session_id: Option<Uuid>,
+    pub workspace: String,
+    pub agent: String,
+    pub model: String,
+}
+
+const EFFORT_CHANGED: &str = "The chat changed. Choose the reasoning effort again.";
+const EFFORT_BUSY: &str = "Finish the running turn before changing reasoning effort.";
+
+impl EffortTarget {
+    fn current(state: &Inner, runtime: &Runtime, model: String) -> Self {
+        Self {
+            session_id: state.session.as_ref().map(|row| row.id),
+            workspace: runtime.workspace_key.clone(),
+            agent: state.agent.clone(),
+            model,
+        }
+    }
+
+    fn ensure_idle(&self, state: &Inner) -> Result<(), String> {
+        if state.pending_new_session
+            || self.session_id.is_some_and(|id| {
+                state.session_turn_busy(id)
+                    || state
+                        .running
+                        .values()
+                        .any(|turn| turn.command_parent == Some(id))
+            })
+        {
+            return Err(EFFORT_BUSY.to_owned());
+        }
+        Ok(())
+    }
+}
+
 /// A saved picker slot. Bind to the chat or draft that issued the request so
 /// a late shortcut cannot update a different workspace, model or provider.
 #[derive(Debug, serde::Deserialize)]
@@ -6167,6 +6207,14 @@ impl AppRuntime {
         &self,
         effort: Option<&str>,
     ) -> Result<WorkspaceSnapshot, String> {
+        self.set_reasoning_effort_for(effort, None).await
+    }
+
+    pub(crate) async fn set_reasoning_effort_for(
+        &self,
+        effort: Option<&str>,
+        target: Option<EffortTarget>,
+    ) -> Result<WorkspaceSnapshot, String> {
         let requested = parse_reasoning_effort_arg(effort)?;
         let expected = {
             let state = self.inner.lock().await;
@@ -6179,6 +6227,15 @@ impl AppRuntime {
             // (a custom primary's model override, else the chat model).
             let (effective_model, active_effort, _) =
                 effective_model_view(&runtime, &state.agent, state.session.as_ref());
+            let current = EffortTarget::current(&state, &runtime, effective_model.id.clone());
+            if state.retired
+                || state.transitioning
+                || state.display_switching
+                || target.as_ref().is_some_and(|expected| *expected != current)
+            {
+                return Err(EFFORT_CHANGED.to_owned());
+            }
+            current.ensure_idle(&state)?;
             if let Some(value) = requested {
                 if !effective_model.reasoning_efforts().contains(&value) {
                     return Err(format!(
@@ -6206,30 +6263,20 @@ impl AppRuntime {
                 drop(state);
                 return self.snapshot().await;
             }
-            (
-                state.session.as_ref().map(|row| row.id),
-                state.agent.clone(),
-                runtime.workspace_key.clone(),
-                effective_model.id,
-            )
+            current
         };
-        self.begin_scoped_idle_transition(
-            &[],
-            "Finish the running turn before changing reasoning effort.",
-        )
-        .await?;
+        self.begin_scoped_idle_transition(&[], EFFORT_BUSY).await?;
         let mut rollback = None;
         let result: Result<(), String> = async {
             let runtime = self.require_runtime().await?;
 
             let (mode, agent) = {
                 let state = self.inner.lock().await;
-                if state.session.as_ref().map(|row| row.id) != expected.0
-                    || state.agent != expected.1
-                    || runtime.workspace_key != expected.2
-                {
-                    return Err("The chat changed. Choose the reasoning effort again.".to_owned());
+                let model = runtime.effective_model_for_agent(&state.agent);
+                if EffortTarget::current(&state, &runtime, model.id) != expected {
+                    return Err(EFFORT_CHANGED.to_owned());
                 }
+                expected.ensure_idle(&state)?;
                 (state.mode, state.agent.clone())
             };
             let model_id = runtime.model.id.clone();
@@ -6248,7 +6295,7 @@ impl AppRuntime {
             .await
             .map_err(|error| format!("failed to apply the reasoning variant: {error}"))?;
             let (model, applied, _) = effective_model_view(&new_runtime, &agent, None);
-            if model.id != expected.3
+            if model.id != expected.model
                 || applied != requested
                 || new_runtime.loaded.config.reasoning_effort != requested
             {

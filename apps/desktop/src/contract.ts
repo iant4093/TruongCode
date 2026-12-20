@@ -2740,17 +2740,22 @@ export function setAgent(agentId: string): Promise<WorkspaceSnapshot> {
   return invoke<WorkspaceSnapshot>('set_agent', { agentId });
 }
 
-/**
- * Select a reasoning variant for the active model (T6.1). `null` / `'default'`
- * selects the Default variant (no explicit effort). The host validates the
- * variant against the active model, persists the choice globally and returns
- * the refreshed workspace snapshot.
- */
+/** The displayed chat or a pending new thread, with any primary agent's model override. */
+export interface EffortTarget {
+  session_id: string | null;
+  workspace: string;
+  agent: string;
+  model: string;
+}
+
+/** Default is sent as null. Older callers can omit the target entirely. */
 export function setReasoningEffort(
   effort: ReasoningEffort | 'default' | null,
+  target?: EffortTarget,
 ): Promise<WorkspaceSnapshot> {
   return invoke<WorkspaceSnapshot>('set_reasoning_effort', {
     effort: effort === 'default' ? null : effort,
+    ...(target ? { target } : {}),
   });
 }
 

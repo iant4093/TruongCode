@@ -730,14 +730,18 @@ pub async fn set_agent(
     state.inner().set_agent(&agent_id).await
 }
 
-/// Change the reasoning-effort variant for the active model; persists globally
-/// and resolves with the refreshed workspace snapshot.
+/// Set the current chat's reasoning effort and the preference for new chats.
+/// A picker opened on a different chat must never update this selection.
 #[tauri::command]
 pub async fn set_reasoning_effort(
     state: State<'_, Arc<AppRuntime>>,
     effort: Option<String>,
+    target: Option<crate::app::EffortTarget>,
 ) -> Result<WorkspaceSnapshot, String> {
-    state.inner().set_reasoning_effort(effort.as_deref()).await
+    state
+        .inner()
+        .set_reasoning_effort_for(effort.as_deref(), target)
+        .await
 }
 
 /// Run a one-shot local command without sending it to a model.

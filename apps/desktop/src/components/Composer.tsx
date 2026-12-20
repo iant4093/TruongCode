@@ -223,6 +223,8 @@ function ComposerImpl({
   reasoningEffort,
   reasoningVariants,
   reasoningPending,
+  reasoningDisabled,
+  reasoningOwner,
   onReasoningEffort,
   workspacePath,
   projectMenuOpen,
@@ -312,6 +314,9 @@ function ComposerImpl({
   reasoningVariants: readonly ReasoningVariant[];
   /** True while `set_reasoning_effort` is rebuilding the runtime. */
   reasoningPending: boolean;
+  reasoningDisabled?: boolean;
+  /** Close any old dropdown when a new chat owns the same model. */
+  reasoningOwner?: string;
   onReasoningEffort: (effort: ReasoningEffort | null) => void;
   workspacePath: string;
   /** True while the shared recent-project menu is open. */
@@ -2065,6 +2070,7 @@ function ComposerImpl({
             )}
             {reasoningVariants.length > 1 && (
               <Dropdown
+                key={reasoningOwner}
                 label="Reasoning variant"
                 className="composer-variant-dropdown"
                 value={reasoningEffort ?? 'default'}
@@ -2075,7 +2081,7 @@ function ComposerImpl({
                 onChange={(next) =>
                   onReasoningEffort(next === 'default' ? null : (next as ReasoningEffort))
                 }
-                disabled={reasoningPending || modelBusy || locked || modelPickerOpen}
+                disabled={reasoningDisabled || reasoningPending || busy || cancelling || modelBusy || locked || modelPickerOpen}
                 title={
                   reasoningPending
                     ? 'Applying reasoning variant…'
