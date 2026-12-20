@@ -3,9 +3,17 @@ use super::{Background, Host, NoticeKind, Overlay, UserShell, Uuid};
 use crate::tui::state::RelativeSession;
 use opencode_core::{provider::ReasoningEffort, tool::ToolError};
 
-pub(super) struct VariantDefaults {
-    runtime: Option<ReasoningEffort>,
-    config: Option<ReasoningEffort>,
+pub(super) enum VariantDefaults {
+    // The runner reads this preference from the session repository.
+    Saved {
+        explicit: bool,
+    },
+    // An explicit launch flag or a manual override of a project setting.
+    Temporary {
+        runtime: Option<ReasoningEffort>,
+        config: Option<ReasoningEffort>,
+        explicit: bool,
+    },
 }
 
 impl Host {
@@ -187,33 +195,109 @@ impl Host {
         };
     }
 
-    // The CLI has already applied the explicit #effort, including #default.
-    // Keep it through a reload with the same scope as a manual /variants.
+    // A launch suffix is scoped to this chat, including explicit #default.
     pub(crate) fn remember_launch_variant(
         &mut self,
         runtime: Option<ReasoningEffort>,
         config: Option<ReasoningEffort>,
     ) {
-        self.variant_base = Some(VariantDefaults { runtime, config });
+        self.runtime.explicit_variant = true;
+        self.variant_base = Some(VariantDefaults::Temporary {
+            runtime,
+            config,
+            explicit: false,
+        });
     }
 
     pub(super) fn restore_variant(&mut self) {
-        if let Some(base) = self.variant_base.take() {
-            self.runtime.reasoning_effort = base.runtime;
-            self.runtime.loaded.config.reasoning_effort = base.config;
+        match self.variant_base.take() {
+            Some(VariantDefaults::Temporary {
+                runtime,
+                config,
+                explicit,
+            }) => {
+                self.runtime.reasoning_effort = runtime;
+                self.runtime.loaded.config.reasoning_effort = config;
+                self.runtime.explicit_variant = explicit;
+            }
+            Some(VariantDefaults::Saved { explicit }) => self.runtime.explicit_variant = explicit,
+            None => {}
         }
     }
 
+    // An explicit in-program runtime preference resumes when we leave this
+    // chat. Until then the repository owns the current selection.
+    fn use_saved_variant(&mut self) {
+        self.variant_base = Some(VariantDefaults::Saved {
+            explicit: self.runtime.explicit_variant,
+        });
+        self.runtime.explicit_variant = false;
+    }
+
+    fn temporary_variant(&mut self, effort: Option<ReasoningEffort>) {
+        if !matches!(self.variant_base, Some(VariantDefaults::Temporary { .. })) {
+            self.variant_base = Some(VariantDefaults::Temporary {
+                runtime: self.runtime.reasoning_effort,
+                config: self.runtime.loaded.config.reasoning_effort,
+                explicit: self.runtime.explicit_variant,
+            });
+        }
+        self.runtime.explicit_variant = true;
+        self.runtime.reasoning_effort = effort;
+        self.runtime.loaded.config.reasoning_effort = None;
+    }
+
+    // Rebuilding a workspace can read selections. It must never save a
+    // temporary override or turn a project default into a chat preference.
+    pub(super) fn reload_variant(&mut self, previous: &Host) -> bool {
+        match previous.variant_base {
+            Some(VariantDefaults::Temporary { .. }) => {
+                let effort = previous.runtime.reasoning_effort;
+                let model = &self.runner.config().model;
+                if self.session_id != previous.session_id
+                    || self.active_agent != previous.active_agent
+                    || model.id != previous.runner.config().model.id
+                    || effort.is_some_and(|choice| !model.reasoning_efforts().contains(&choice))
+                {
+                    return false;
+                }
+                let Some(session) = self.prompt_owner(self.session_id) else {
+                    return false;
+                };
+                self.temporary_variant(effort);
+                self.runner = self
+                    .runtime
+                    .runner_for_agent(&session, self.active_agent.as_deref());
+            }
+            Some(VariantDefaults::Saved { .. }) => self.use_saved_variant(),
+            None => {}
+        }
+        true
+    }
+
     pub(super) fn set_variant(&mut self, effort: Option<ReasoningEffort>, clear_draft: bool) {
-        let config = self.runner.config();
-        if self.state.busy
-            || self.active_job.is_some()
-            || config.session_id != self.session_id
-            || self.state.worker_parent.is_some()
-        {
+        if self.state.overlay.is_modal() || !self.model_owner(self.session_id) {
             self.state.push_notice(
                 NoticeKind::Warning,
                 "Change reasoning effort in an idle primary chat.",
+            );
+            return;
+        }
+        let Some(session) = self.prompt_owner(self.session_id) else {
+            return;
+        };
+        let config = self.runner.config();
+        let effective = match self.active_agent.as_deref() {
+            Some(name) => self
+                .runtime
+                .custom_primary_agent(name)
+                .map(|entry| &entry.model),
+            None => Some(&self.runtime.model),
+        };
+        if session.model_id != self.runtime.model.id || effective != Some(&config.model) {
+            self.state.push_notice(
+                NoticeKind::Warning,
+                "The active model changed. Reopen this chat.",
             );
             return;
         }
@@ -224,33 +308,39 @@ impl Host {
             );
             return;
         }
-        let Some(session) = self.current_session_record() else {
-            return;
+        let scope = if self.runtime.loaded.config.project_effort {
+            self.temporary_variant(effort);
+            "temporary project override"
+        } else {
+            let agent = self.active_agent.as_deref().unwrap_or("build");
+            if self
+                .runtime
+                .repository
+                .set_session_effort(&session, agent, &config.model.id, effort)
+                .is_err()
+            {
+                self.state.push_notice(
+                    NoticeKind::Warning,
+                    "Could not save reasoning effort. Reopen this chat and try again.",
+                );
+                return;
+            }
+            // Restore the runtime's real defaults before resolving the saved
+            // choice so command workers and model overrides cannot inherit it.
+            self.restore_variant();
+            self.use_saved_variant();
+            "saved for this chat and agent"
         };
-        if session.workspace_path != self.runtime.workspace_key || session.parent_id.is_some() {
-            return;
-        }
-        self.variant_base.get_or_insert(VariantDefaults {
-            runtime: self.runtime.reasoning_effort,
-            config: self.runtime.loaded.config.reasoning_effort,
-        });
-        // None means the provider default, even if the config specified an
-        // effort. Never write this transient selection back to the file.
-        self.runtime.reasoning_effort = effort;
-        self.runtime.loaded.config.reasoning_effort = None;
         self.runner = self
             .runtime
             .runner_for_agent(&session, self.active_agent.as_deref());
-        if self.runner.mode() != self.state.mode {
-            self.runner.set_mode(self.state.mode);
-        }
         if clear_draft {
             self.state.composer.clear();
         }
         let label = effort.map_or("Default", ReasoningEffort::label);
         self.state.push_notice(
             NoticeKind::Success,
-            format!("Reasoning effort · {label} (until you switch chat, agent or model)"),
+            format!("Reasoning effort · {label} ({scope})"),
         );
     }
 

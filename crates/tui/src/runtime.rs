@@ -511,6 +511,9 @@ pub struct Runtime {
     /// Effective reasoning effort for main and subagent runners. `None` is the
     /// default variant (no explicit effort sent to the provider).
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// A launch or current interactive choice overrides even an explicit
+    /// per-chat provider default for this invocation.
+    pub(crate) explicit_variant: bool,
     /// Provider for the cheap explore/subagent/compaction/titling model.
     ///
     /// Comes from the merged `[agents.explore] model` (global setting
@@ -1008,6 +1011,7 @@ impl Runtime {
             model,
             mode: options.mode,
             reasoning_effort,
+            explicit_variant: options.reasoning_effort.is_some(),
             explore_provider,
             explore_model,
             general_provider,
@@ -1217,6 +1221,40 @@ impl Runtime {
     /// [`AgentRunner::cancel`] or [`spawn_ctrl_c_canceller`]).
     pub fn runner_for(&self, session: &SessionRecord) -> AgentRunner {
         self.runner_for_agent(session, None)
+    }
+
+    /// Use one resolution path for the chat header, approval preview and
+    /// actual request. An explicit default on a chat omits effort even when
+    /// another chat has since changed the global preference.
+    pub fn chat_effort(
+        &self,
+        session: Option<&SessionRecord>,
+        agent: &str,
+        model: &ModelSpec,
+    ) -> Option<ReasoningEffort> {
+        let fallback = self
+            .reasoning_effort
+            .or(self.loaded.config.reasoning_effort);
+        let selected = if self.explicit_variant || self.loaded.config.project_effort {
+            fallback
+        } else {
+            session
+                .filter(|session| {
+                    session.parent_id.is_none() && session.workspace_path == self.workspace_key
+                })
+                .and_then(|session| {
+                    self.repository
+                        .session_effort(session, agent, &model.id)
+                        .unwrap_or_else(|_| {
+                            // A damaged choice must not silently pick up a
+                            // potentially costlier preference from another chat.
+                            tracing::warn!("Could not read this chat's reasoning effort. Using the provider default.");
+                            Some(None)
+                        })
+                })
+                .unwrap_or(fallback)
+        };
+        selected.filter(|effort| model.reasoning_efforts().contains(effort))
     }
 
     /// T65: custom primary agents selectable as the main chat agent, in
@@ -1466,6 +1504,7 @@ impl Runtime {
         }
         // T87: the next turn reads the manager's live MCP tools/caches; the
         // current runner keeps the tool list it was built with.
+        let primary_chat = runtime_override.is_none().then_some(session);
         let active = runtime_override
             .as_ref()
             .map(|(_, model)| model)
@@ -1564,16 +1603,14 @@ impl Runtime {
         };
         // A reasoning variant selected for the chat model must not leak to a
         // custom primary whose model override does not support it.
-        let reasoning_effort = self
-            .reasoning_effort
-            .or(self.loaded.config.reasoning_effort)
-            .filter(|effort| model.reasoning_efforts().contains(effort));
+        let reasoning_effort = self.chat_effort(primary_chat, agent.unwrap_or("build"), &model);
+        let child_effort = self.chat_effort(None, "build", &model);
         let mut config = AgentRunnerConfig::new(session.id, provider, model, system_prompt, store)
             .with_tools(tools)
             .with_workspace(self.workspace_root.clone(), self.workspace_root.clone())
             .with_mode(session.mode)
             .with_temperature(temperature)
-            .with_reasoning_effort(reasoning_effort)
+            .with_reasoning_effort(child_effort)
             .with_max_steps_per_turn(max_steps_per_turn)
             .with_events(self.events.clone())
             .with_file_tracker(file_tracker)
@@ -1642,6 +1679,7 @@ impl Runtime {
             Arc::new(models),
             || Arc::new(InMemoryFileTracker::new()),
         )
+        .with_primary_effort(reasoning_effort)
         .with_subagent_depth(depth)
         .with_working_directory(Arc::new(move |id, root, launch| {
             cd::current(&cwd_repository, id, root, launch)

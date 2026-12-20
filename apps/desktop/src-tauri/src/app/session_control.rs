@@ -3,7 +3,7 @@
 //! tool never owns the host, a detached scheduler or a destination transcript.
 use super::{
     subtree_session_ids, AgentMode, AgentRunner, AppRuntime, BackgroundShells, Inner, NewSession,
-    Runtime, SessionRecord, DEFAULT_AGENT_ID,
+    ReasoningEffort, Runtime, SessionRecord, DEFAULT_AGENT_ID,
 };
 use opencode_core::{
     background_shells::{KillReason, ShellEntry},
@@ -189,6 +189,7 @@ struct Route {
     definition: Option<CustomAgentDefinition>,
     model: ModelSpec,
     provider: ProviderSpec,
+    effort: Option<ReasoningEffort>,
 }
 
 impl Route {
@@ -225,6 +226,7 @@ impl Route {
             definition,
             model: selected.model.clone(),
             provider: selected.provider.clone(),
+            effort: runtime.chat_effort(None, agent, selected.model),
         })
     }
 
@@ -233,17 +235,22 @@ impl Route {
             .repository
             .get_session_agent(row.id)
             .map_err(|_| changed())?;
-        Self::resolve(
+        let mut route = Self::resolve(
             runtime,
             agent.as_deref().unwrap_or(DEFAULT_AGENT_ID),
             &row.model_id,
-        )
+        )?;
+        route.effort = runtime.chat_effort(Some(row), &route.agent, &route.model);
+        Ok(route)
     }
 
     fn preview(&self, mode: AgentMode) -> String {
         format!(
-            "Agent {} · {mode:?} · {}/{}",
-            self.agent, self.provider.id, self.model.id
+            "Agent {} · {mode:?} · {}/{} · effort {}",
+            self.agent,
+            self.provider.id,
+            self.model.id,
+            self.effort.map_or("default", ReasoningEffort::as_str)
         )
     }
 }
@@ -294,6 +301,7 @@ impl Permit {
             && mode == self.destination.mode
             && runner.mode() == mode
             && runner.config().model == self.route.model
+            && runner.config().reasoning_effort == self.route.effort
             && runner.config().session_id == self.destination.id
     }
     async fn deliver(self, app: Arc<AppRuntime>) -> Result<ToolOutput, ToolError> {
@@ -493,9 +501,18 @@ async fn create(
         }
         let repo = &origin.runtime.repository;
         let agent = (route.agent != DEFAULT_AGENT_ID).then_some(route.agent.as_str());
-        let row = repo
-            .create_session_with_settings(&new, agent, relative.as_deref())
-            .map_err(|_| refused("Could not create the new chat."))?;
+        let row = if origin.runtime.loaded.config.project_effort {
+            repo.create_session_with_settings(&new, agent, relative.as_deref())
+        } else {
+            repo.create_session_with_effort(
+                &new,
+                agent,
+                relative.as_deref(),
+                &route.model.id,
+                route.effort,
+            )
+        }
+        .map_err(|_| refused("Could not create the new chat."))?;
         announce(&origin.runtime, &row, origin.id, None);
         row
     };

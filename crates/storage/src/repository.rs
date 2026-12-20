@@ -31,7 +31,7 @@ use std::time::Duration;
 use opencode_core::agent::{AgentError, MessageStore};
 use opencode_core::{
     now_millis, AgentMode, Message, MessagePart, PermissionAction, PermissionEffect,
-    PermissionRule, PermissionScope, Role, SnapshotRecord,
+    PermissionRule, PermissionScope, ReasoningEffort, Role, SnapshotRecord,
 };
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use serde::{Deserialize, Serialize};
@@ -175,6 +175,7 @@ impl SqliteRepository {
         // frozen migration files stay untouched; `from_connection` runs on
         // every open (including in-memory test databases).
         crate::session_agents::ensure_table(&connection)?;
+        crate::session_effort::ensure_table(&connection)?;
         crate::archive::ensure_table(&connection)?;
         crate::fork_origin::ensure_table(&connection)?;
         crate::output_cache::ensure_table(&connection)?;
@@ -315,7 +316,34 @@ impl SqliteRepository {
         agent: Option<&str>,
         directory: Option<&str>,
     ) -> Result<SessionRecord, StorageError> {
-        if new.parent_id.is_some() && (agent.is_some() || directory.is_some()) {
+        self.create_configured_session(new, agent, directory, None)
+    }
+
+    /// Commit a reviewed primary chat, directory and explicit effort together.
+    /// A missing effort here means provider default. Use
+    /// [`Self::create_session_with_settings`] to leave the choice unset
+    /// and inherit project or runtime preferences.
+    pub fn create_session_with_effort(
+        &self,
+        new: &NewSession,
+        agent: Option<&str>,
+        directory: Option<&str>,
+        effective_model: &str,
+        effort: Option<ReasoningEffort>,
+    ) -> Result<SessionRecord, StorageError> {
+        self.create_configured_session(new, agent, directory, Some((effective_model, effort)))
+    }
+
+    fn create_configured_session(
+        &self,
+        new: &NewSession,
+        agent: Option<&str>,
+        directory: Option<&str>,
+        selection: Option<(&str, Option<ReasoningEffort>)>,
+    ) -> Result<SessionRecord, StorageError> {
+        if new.parent_id.is_some()
+            && (agent.is_some() || directory.is_some() || selection.is_some())
+        {
             return Err(StorageError::InvalidData {
                 column: "parent_id",
                 value: "primary chat required".into(),
@@ -338,11 +366,13 @@ impl SqliteRepository {
         if let Some(parent_id) = record.parent_id {
             ensure_session_exists(&transaction, parent_id)?;
         }
-        transaction.execute(
-            "INSERT INTO sessions \
-                 (id, parent_id, title, workspace_path, mode, model_id, created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
+        transaction
+            .prepare(
+                "INSERT INTO sessions
+                    (id, parent_id, title, workspace_path, mode, model_id, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?
+            .insert(params![
                 record.id.to_string(),
                 record.parent_id.map(|parent_id| parent_id.to_string()),
                 record.title,
@@ -351,18 +381,33 @@ impl SqliteRepository {
                 record.model_id,
                 record.created_at,
                 record.updated_at,
-            ],
-        )?;
+            ])?;
         if let Some(agent) = agent {
-            transaction.execute(
-                "INSERT INTO session_agents (session_id,agent_id,updated_at) VALUES (?1,?2,?3)",
-                params![record.id.to_string(), agent, now],
-            )?;
+            transaction
+                .prepare(
+                    "INSERT INTO session_agents (session_id,agent_id,updated_at) VALUES (?1,?2,?3)",
+                )?
+                .insert(params![record.id.to_string(), agent, now])?;
         }
         if let Some(directory) = directory {
-            transaction.execute(
-                "INSERT INTO session_manual_cwd (session_id,workspace,directory) VALUES (?1,?2,?3)",
-                params![record.id.to_string(), record.workspace_path, directory],
+            transaction
+                .prepare(
+                    "INSERT INTO session_manual_cwd (session_id,workspace,directory)
+                     VALUES (?1,?2,?3)",
+                )?
+                .insert(params![
+                    record.id.to_string(),
+                    record.workspace_path,
+                    directory
+                ])?;
+        }
+        if let Some((model, effort)) = selection {
+            crate::session_effort::set_on(
+                &transaction,
+                &record,
+                agent.unwrap_or("build"),
+                model,
+                effort,
             )?;
         }
         transaction.commit()?;
@@ -719,7 +764,16 @@ impl SqliteRepository {
             created_at,
             updated_at: now_millis().max(existing_updated_at.saturating_add(1)),
         };
-        transaction.execute(
+        Self::write_session_fields(&transaction, &updated)?;
+        transaction.commit()?;
+        Ok(updated)
+    }
+
+    pub(crate) fn write_session_fields(
+        transaction: &Transaction<'_>,
+        updated: &SessionRecord,
+    ) -> Result<(), StorageError> {
+        let changed = transaction.execute(
             "UPDATE sessions SET title = ?1, mode = ?2, model_id = ?3, updated_at = ?4 \
              WHERE id = ?5",
             params![
@@ -727,11 +781,13 @@ impl SqliteRepository {
                 updated.mode.as_str(),
                 updated.model_id,
                 updated.updated_at,
-                id.to_string(),
+                updated.id.to_string(),
             ],
         )?;
-        transaction.commit()?;
-        Ok(updated)
+        if changed != 1 {
+            return Err(rusqlite::Error::StatementChangedRows(changed).into());
+        }
+        Ok(())
     }
 }
 

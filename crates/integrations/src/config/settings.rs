@@ -163,6 +163,9 @@ pub struct Config {
     /// only applies it when the selected model supports that variant, otherwise
     /// it falls back to Default safely.
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// True for any explicit project setting, including provider default.
+    /// A local chat preference cannot silently replace the project selection.
+    pub project_effort: bool,
     /// Optional dedicated model id for detached session title generation
     /// (T19). Top-level `title_model = "<catalog model id>"`; missing/blank
     /// means **Automatic** (the explore/subagent model, else the chat model).
@@ -213,6 +216,7 @@ impl Default for Config {
             auto_compaction: AutoCompaction::default(),
             max_steps_per_turn: DEFAULT_MAX_STEPS_PER_TURN,
             reasoning_effort: None,
+            project_effort: false,
             title_model: None,
             agents: AgentModels::default(),
             permissions: Vec::new(),
@@ -806,6 +810,7 @@ fn merge_layers(
         auto_compaction,
         max_steps_per_turn,
         reasoning_effort,
+        project_effort: project.reasoning_effort.is_some(),
         title_model,
         agents,
         permissions,

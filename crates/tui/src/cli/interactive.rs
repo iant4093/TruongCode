@@ -122,25 +122,17 @@ async fn launch_with_layout(
     options.auto_approve = auto;
     let runtime_options = options.runtime_options().with_repository(repository);
     tui::terminal::install_panic_hook();
-    let mut variant_defaults = None;
-    let runtime = if let Some(model) = &args.model {
+    let (mut runtime, variant) = if let Some(model) = &args.model {
         let loaded = ConfigLoader::new(paths).load()?;
         let (id, variant) = model::resolve(&loaded.catalog, model)?;
-        let mut runtime = Runtime::build_loaded(runtime_options.with_model(id), loaded).await?;
-        if let Some(variant) = variant {
-            variant_defaults = Some((
-                runtime.reasoning_effort,
-                runtime.loaded.config.reasoning_effort,
-            ));
-            variant.apply(&mut runtime);
-        }
-        runtime
+        let runtime = Runtime::build_loaded(runtime_options.with_model(id), loaded).await?;
+        (runtime, variant)
     } else {
         let (runtime, warning) = build_run_runtime(runtime_options, existing.as_ref()).await?;
         if let Some(note) = warning {
             eprintln!("warning: {}", display::prose(&note));
         }
-        runtime
+        (runtime, None)
     };
     tui::app::report_mcp_outcomes(&runtime);
     let selected = select_session(
@@ -158,6 +150,12 @@ async fn launch_with_layout(
             return Err(error);
         }
     };
+    let variant_defaults = model::apply_launch_variant(
+        &mut runtime,
+        agent.as_deref(),
+        args.model.as_deref(),
+        variant,
+    );
     let (guard, terminal) = match tui::terminal::enter_terminal() {
         Ok(pair) => pair,
         Err(error) => {

@@ -20,7 +20,7 @@ import type {
   TodoItem,
   TurnStopReason,
 } from '../contract';
-import type { LedgerBlock, NoticeKind, NoticeView, ToolStepView, TurnView } from './ledger';
+import { toolKey, type NoticeKind, type NoticeView, type ToolStepView, type TurnView } from './ledger';
 import type { WorkbenchState } from './workbench';
 import { sameProjectPath } from './projects';
 
@@ -220,40 +220,88 @@ export interface MergedLiveTranscript {
   streamingTurnId: string | null;
 }
 
-/** Find the live turn that corresponds to one persisted turn. */
-function matchLiveTurn(
-  persisted: TurnView,
-  liveTurns: readonly TurnView[],
-  used: ReadonlySet<number>,
-): number {
-  for (let index = 0; index < liveTurns.length; index += 1) {
-    if (!used.has(index) && liveTurns[index].id === persisted.id) return index;
+type Queues<Key = string> = Map<Key, number[]>;
+
+function enqueue<Key>(queues: Queues<Key>, key: Key, index: number) {
+  const queue = queues.get(key);
+  if (queue) queue.push(index);
+  else queues.set(key, [index]);
+}
+
+/**
+ * Index in reverse so popping the tail always selects the earliest unused
+ * turn. All keys share the used bitmap. Each queue entry is skipped at most
+ * once, including repeated prompts and mixed optimistic/injected steers.
+ */
+function indexLiveTurns(live: readonly TurnView[], used: Uint8Array) {
+  const turnIds: Queues = new Map();
+  const requestIds: Queues = new Map();
+  const prompts: Queues = new Map();
+  const steers: Queues = new Map();
+  const collisions = new Map<string, Queues<string | null>>();
+  for (let i = live.length - 1; i >= 0; i--) {
+    const turn = live[i];
+    enqueue(turnIds, turn.id, i);
+    const request = turn.request;
+    if (!request) continue;
+    if (request.id !== null) enqueue(requestIds, request.id, i);
+    else enqueue(request.steered ? steers : prompts, request.text, i);
   }
-  const requestId = persisted.request?.id ?? null;
-  if (requestId !== null) {
-    for (let index = 0; index < liveTurns.length; index += 1) {
-      if (!used.has(index) && liveTurns[index].request?.id === requestId) return index;
+
+  function first(queue?: number[]): number {
+    if (!queue) return -1;
+    while (queue.length && used[queue[queue.length - 1]]) queue.pop();
+    return queue.length ? queue[queue.length - 1] : -1;
+  }
+
+  return (turn: TurnView): number => {
+    const id = turn.request?.id ?? null;
+    const candidates = turnIds.get(turn.id);
+    const direct = first(candidates);
+    if (direct !== -1 && candidates) {
+      const owner = live[direct].request?.id ?? null;
+      if (id === null || owner === null || owner === id) return direct;
+      // A reused turn id cannot override a known message id. Partition this
+      // bucket only on conflict so duplicate ids cannot cause repeated scans.
+      let byOwner = collisions.get(turn.id);
+      if (!byOwner) {
+        byOwner = new Map();
+        for (const i of candidates) enqueue(byOwner, live[i].request?.id ?? null, i);
+        collisions.set(turn.id, byOwner);
+      }
+      const exact = first(byOwner.get(id));
+      const pending = first(byOwner.get(null));
+      if (exact !== -1 && (pending === -1 || exact < pending)) return exact;
+      if (pending !== -1) return pending;
     }
-  }
-  // An optimistic send's request has no persisted id yet; match it by text and
-  // steered flag against the earliest unused live turn (the persisted transcript
-  // is authoritative for the real message id).
-  if (persisted.request !== null) {
-    const steered = persisted.request.steered === true;
-    for (let index = 0; index < liveTurns.length; index += 1) {
-      if (used.has(index)) continue;
-      const liveRequest = liveTurns[index].request;
-      if (
-        liveRequest !== null &&
-        liveRequest.id === null &&
-        liveRequest.text === persisted.request.text &&
-        (liveRequest.steered === true) === steered
-      ) {
-        return index;
+    if (id !== null) {
+      const match = first(requestIds.get(id));
+      if (match !== -1) return match;
+    }
+    const request = turn.request;
+    return request ? first((request.steered ? steers : prompts).get(request.text)) : -1;
+  };
+}
+
+/** A single call can be rekeyed on persistence. Once a call id is reused,
+ * its assistant message is required to distinguish outputs and live extras. */
+function indexToolCalls(persisted: readonly TurnView[], live: readonly TurnView[]) {
+  const repeated = new Set<string>();
+  const seen = new Set<string>();
+  for (const turns of [persisted, live]) {
+    seen.clear();
+    for (const turn of turns) {
+      for (const tool of turn.tools) {
+        if (seen.has(tool.callId)) repeated.add(tool.callId);
+        seen.add(tool.callId);
       }
     }
   }
-  return -1;
+  const key = (tool: ToolStepView) =>
+    toolKey(repeated.has(tool.callId) ? tool.messageId : null, tool.callId);
+  const saved = new Set<string>();
+  for (const turn of persisted) for (const tool of turn.tools) saved.add(key(tool));
+  return { key, saved };
 }
 
 /**
@@ -272,56 +320,69 @@ function mergeTurn(
   live: TurnView,
   persistedMessageIds: ReadonlySet<string>,
   persistedCompactions: ReadonlySet<string>,
-  persistedToolCalls: ReadonlySet<string>,
+  calls: ReturnType<typeof indexToolCalls>,
 ): TurnView {
+  if (persisted === live) return persisted;
   let sequence = persisted.sequence;
-  const blocks: LedgerBlock[] = [...persisted.blocks];
+  let blocks = persisted.blocks;
   for (const block of live.blocks) {
     if (block.kind === 'compaction') {
       if (persistedCompactions.has(block.summary)) continue;
       const seq = sequence;
       sequence += 1;
+      if (blocks === persisted.blocks) blocks = blocks.slice();
       blocks.push({ ...block, id: `compaction-extra-${seq}`, seq });
       continue;
     }
     if (persistedMessageIds.has(block.messageId)) continue;
+    if (blocks === persisted.blocks) blocks = blocks.slice();
     blocks.push({ ...block, seq: sequence });
     sequence += 1;
   }
 
-  const liveTools = new Map(live.tools.map((tool) => [tool.callId, tool]));
-  const tools: ToolStepView[] = persisted.tools.map((tool) => {
-    const liveTool = liveTools.get(tool.callId);
-    if (liveTool === undefined) return tool;
-    return {
-      ...tool,
-      diff: liveTool.diff ?? tool.diff,
-      durationMs: liveTool.durationMs ?? tool.durationMs,
-      startedAt: liveTool.startedAt ?? tool.startedAt,
-      finishedAt: liveTool.finishedAt ?? tool.finishedAt,
-    };
-  });
-  for (const liveTool of live.tools) {
-    if (persistedToolCalls.has(liveTool.callId)) continue;
-    tools.push({ ...liveTool, seq: sequence });
-    sequence += 1;
+  let tools = persisted.tools;
+  if (live.tools.length) {
+    const liveTools = new Map(live.tools.map((tool) => [calls.key(tool), tool]));
+    for (let i = 0; i < persisted.tools.length; i++) {
+      const tool = persisted.tools[i];
+      const current = liveTools.get(calls.key(tool));
+      if (!current) continue;
+      const diff = current.diff ?? tool.diff;
+      const durationMs = current.durationMs ?? tool.durationMs;
+      const startedAt = current.startedAt ?? tool.startedAt;
+      const finishedAt = current.finishedAt ?? tool.finishedAt;
+      if (diff === tool.diff && durationMs === tool.durationMs &&
+          startedAt === tool.startedAt && finishedAt === tool.finishedAt) continue;
+      if (tools === persisted.tools) tools = tools.slice();
+      tools[i] = { ...tool, diff, durationMs, startedAt, finishedAt };
+    }
+    for (const tool of live.tools) {
+      if (calls.saved.has(calls.key(tool))) continue;
+      if (tools === persisted.tools) tools = tools.slice();
+      tools.push({ ...tool, seq: sequence++ });
+    }
   }
 
-  const merged: TurnView = {
-    ...persisted,
-    request: persisted.request ?? live.request,
-    blocks,
-    tools,
-    notices: live.notices.length > 0 ? [...live.notices] : [...persisted.notices],
-    usage: live.usage,
-    steps: Math.max(persisted.steps, live.steps),
-    status: live.status,
-    startedAt: persisted.startedAt ?? live.startedAt,
-    finishedAt: live.finishedAt ?? persisted.finishedAt,
-    sequence,
+  const request = persisted.request ?? live.request;
+  const notices = live.notices.length ? live.notices : persisted.notices;
+  const steps = Math.max(persisted.steps, live.steps);
+  const startedAt = persisted.startedAt ?? live.startedAt;
+  const finishedAt = live.finishedAt ?? persisted.finishedAt;
+  const before = persisted.usage;
+  const usage = live.usage;
+  // Completed history normally has no new data. Preserve its object identities
+  // for memoized turn cards, including when both loads rebuilt equal totals.
+  if (request === persisted.request && blocks === persisted.blocks && tools === persisted.tools &&
+      notices === persisted.notices && steps === persisted.steps && startedAt === persisted.startedAt &&
+      finishedAt === persisted.finishedAt && live.status === persisted.status && !live.steerPending &&
+      before.inputTokens === usage.inputTokens && before.outputTokens === usage.outputTokens &&
+      before.cacheReadTokens === usage.cacheReadTokens && before.cacheWriteTokens === usage.cacheWriteTokens &&
+      before.costUsd === usage.costUsd) return persisted;
+
+  return {
+    ...persisted, request, blocks, tools, notices, usage, steps, status: live.status,
+    startedAt, finishedAt, sequence, ...(live.steerPending && { steerPending: true }),
   };
-  if (live.steerPending === true) merged.steerPending = true;
-  return merged;
 }
 
 /**
@@ -347,31 +408,28 @@ export function mergeLiveTurns(
   }
   const persistedMessageIds = messageIdsOf(persistedMessages);
   const persistedCompactions = compactionSummariesOf(persistedMessages);
-  const persistedToolCalls = new Set<string>();
-  for (const turn of persistedTurns) {
-    for (const tool of turn.tools) persistedToolCalls.add(tool.callId);
-  }
-
-  const usedLive = new Set<number>();
-  const idMap = new Map<string, string>();
+  const calls = indexToolCalls(persistedTurns, live.turns);
+  const usedLive = new Uint8Array(live.turns.length);
+  const matchLiveTurn = indexLiveTurns(live.turns, usedLive);
+  let streamingTurnId: string | null = null;
   const turns: TurnView[] = [];
 
   for (const persisted of persistedTurns) {
-    const liveIndex = matchLiveTurn(persisted, live.turns, usedLive);
+    const liveIndex = matchLiveTurn(persisted);
     if (liveIndex < 0) {
       turns.push(persisted);
       continue;
     }
-    usedLive.add(liveIndex);
+    usedLive[liveIndex] = 1;
     const liveTurn = live.turns[liveIndex];
-    idMap.set(liveTurn.id, persisted.id);
+    if (liveTurn.id === live.streamingTurnId) streamingTurnId = persisted.id;
     turns.push(
       mergeTurn(
         persisted,
         liveTurn,
         persistedMessageIds,
         persistedCompactions,
-        persistedToolCalls,
+        calls,
       ),
     );
   }
@@ -379,22 +437,17 @@ export function mergeLiveTurns(
   // Live-only turns: optimistic steers that were not injected/persisted yet
   // (or an optimistic request the persisted transcript does not contain).
   for (let index = 0; index < live.turns.length; index += 1) {
-    if (usedLive.has(index)) continue;
+    if (usedLive[index]) continue;
     const liveTurn = live.turns[index];
-    idMap.set(liveTurn.id, liveTurn.id);
+    if (liveTurn.id === live.streamingTurnId) streamingTurnId = liveTurn.id;
     turns.push(liveTurn);
   }
 
-  let streamingTurnId: string | null = null;
-  if (live.streamingTurnId !== null) {
-    streamingTurnId =
-      idMap.get(live.streamingTurnId) ??
-      (turns.length > 0 ? turns[turns.length - 1].id : null);
+  if (live.streamingTurnId !== null && streamingTurnId === null) {
+    streamingTurnId = turns.at(-1)?.id ?? null;
   }
-  if (streamingTurnId === null) {
-    const streaming = turns.filter((turn) => turn.status === 'streaming');
-    const last = streaming[streaming.length - 1];
-    if (last !== undefined) streamingTurnId = last.id;
+  for (let i = turns.length - 1; streamingTurnId === null && i >= 0; i--) {
+    if (turns[i].status === 'streaming') streamingTurnId = turns[i].id;
   }
 
   return { turns, streamingTurnId };

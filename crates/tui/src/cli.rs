@@ -1253,18 +1253,7 @@ async fn run_with_runtime(
         args.fork,
         args.title.as_deref(),
     )?;
-    let agent_override = agent
-        .as_deref()
-        .and_then(|name| runtime.custom_primary_agent(name))
-        .filter(|custom| custom.model.id != runtime.model.id);
-    if let (Some(explicit_model), Some(custom)) = (args.model.as_deref(), agent_override) {
-        eprintln!(
-            "warning: agent `{}` defines model `{}`; it takes precedence over --model `{explicit_model}` for this turn",
-            custom.definition.name, custom.model.id
-        );
-    } else if let Some(variant) = variant {
-        variant.apply(runtime);
-    }
+    model::apply_launch_variant(runtime, agent.as_deref(), args.model.as_deref(), variant);
     Box::pin(execute_run(runtime, existing, agent, args, attachments)).await
 }
 

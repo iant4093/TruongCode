@@ -17,8 +17,12 @@ export function mergeHandoffTurns(
       break;
     }
   }
-  const previous = history.slice(0, start).map((turn): TurnView =>
-    turn.status === 'streaming' ? { ...turn, status: 'completed' } : turn);
   const incoming = mergeLiveTurns(messages, history.slice(start), live);
-  return { ...incoming, turns: [...previous, ...incoming.turns] };
+  if (!start) return incoming;
+  const turns = history.slice(0, start);
+  for (let i = 0; i < turns.length; i++) {
+    if (turns[i].status === 'streaming') turns[i] = { ...turns[i], status: 'completed' };
+  }
+  for (const turn of incoming.turns) turns.push(turn);
+  return { ...incoming, turns };
 }

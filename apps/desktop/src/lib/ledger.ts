@@ -342,13 +342,37 @@ export function totalSteps(turns: readonly TurnView[]): number {
 }
 
 /** Flat map of live tool data (`diff`, timing, output) for resync merging. */
-export function collectToolExtras(turns: readonly TurnView[]): Map<string, ToolStepView> {
+export function collectToolExtras(
+  turns: readonly TurnView[],
+  current?: readonly MessageDto[],
+): Map<string, ToolStepView> {
   const map = new Map<string, ToolStepView>();
+  const ambiguous = new Set<string>();
+  let retained: Set<string> | undefined;
   for (const turn of turns) {
+    if (current && turn.tools.length && turn.request?.id != null) {
+      // A rewind can remove the owner while a later request reuses its call
+      // id. Do not treat that removed request's diff as a rekeyed live call.
+      if (!retained) {
+        retained = new Set();
+        for (const message of current) if (message.role === 'user') retained.add(message.id);
+      }
+      if (!retained.has(turn.request.id)) continue;
+    }
     for (const tool of turn.tools) {
-      map.set(toolKey(tool.messageId, tool.callId), tool);
-      map.set(toolKey(null, tool.callId), tool);
-      map.set(tool.callId, tool);
+      const alias = toolKey(null, tool.callId);
+      const previous = map.get(alias);
+      if (previous && previous.messageId !== tool.messageId) {
+        // No unique owner remains for an orphaned result or a rekeyed call.
+        ambiguous.add(tool.callId);
+        map.delete(alias);
+        map.delete(tool.callId);
+      }
+      if (!ambiguous.has(tool.callId)) {
+        map.set(alias, tool);
+        map.set(tool.callId, tool);
+      }
+      if (tool.messageId !== null) map.set(toolKey(tool.messageId, tool.callId), tool);
     }
   }
   return map;
@@ -432,27 +456,40 @@ function addStepMetaDraft(
   turn.steps += 1;
 }
 
+/** Local to the turn being hydrated. Calls update by owner, results without
+ * an owner update the latest appended row with that call id. */
+interface DraftTools {
+  byOwner: Map<string, ToolStepView>;
+  latest: Map<string, ToolStepView>;
+}
+
+function appendToolDraft(turn: TurnView, index: DraftTools, tool: ToolStepView): ToolStepView {
+  turn.tools.push(tool);
+  index.byOwner.set(toolKey(tool.messageId, tool.callId), tool);
+  index.latest.set(tool.callId, tool);
+  return tool;
+}
+
 function upsertToolCallDraft(
   turn: TurnView,
+  index: DraftTools,
   messageId: string,
   part: Extract<MessageDto['parts'][number], { type: 'tool_call' }>,
   results: ReadonlyMap<string, ToolResultInfo>,
   lookupPrevious: (messageId: string | null, callId: string) => ToolStepView | undefined,
-): void {
-  const existing = turn.tools.find(
-    (tool) => tool.callId === part.call_id && tool.messageId === messageId,
-  );
+): ToolStepView {
+  const existing = index.byOwner.get(toolKey(messageId, part.call_id));
   if (existing) {
     existing.name = part.name;
     existing.arguments = part.arguments ?? null;
     existing.argumentsText = prettyJson(part.arguments ?? null);
-    return;
+    return existing;
   }
   const result = results.get(toolKey(messageId, part.call_id));
   const previous = lookupPrevious(messageId, part.call_id);
   const seq = turn.sequence;
   turn.sequence += 1;
-  turn.tools.push({
+  return appendToolDraft(turn, index, {
     callId: part.call_id,
     messageId,
     name: part.name,
@@ -474,12 +511,11 @@ function upsertToolCallDraft(
 
 function upsertToolResultDraft(
   turn: TurnView,
+  index: DraftTools,
   part: Extract<MessageDto['parts'][number], { type: 'tool_result' }>,
   lookupPrevious: (messageId: string | null, callId: string) => ToolStepView | undefined,
 ): void {
-  let index = turn.tools.length - 1;
-  while (index >= 0 && turn.tools[index].callId !== part.call_id) index--;
-  const existing = turn.tools[index];
+  const existing = index.latest.get(part.call_id);
   if (existing) {
     existing.name = part.name || existing.name;
     existing.status = part.is_error ? 'error' : 'completed';
@@ -493,7 +529,7 @@ function upsertToolResultDraft(
   const previous = lookupPrevious(null, part.call_id);
   const seq = turn.sequence;
   turn.sequence += 1;
-  turn.tools.push({
+  appendToolDraft(turn, index, {
     callId: part.call_id,
     messageId: previous?.messageId ?? null,
     name: part.name,
@@ -533,7 +569,8 @@ export function buildTurnsFromMessages(
   for (const message of messages) {
     for (const part of message.parts) {
       if (part.type === 'tool_call') {
-        if (owners.has(part.call_id)) reused.add(part.call_id);
+        const owner = owners.get(part.call_id);
+        if (owner !== undefined && owner !== message.id) reused.add(part.call_id);
         owners.set(part.call_id, message.id);
       }
       if (part.type === 'tool_result') {
@@ -552,14 +589,18 @@ export function buildTurnsFromMessages(
     if (!previousTools) {
       return undefined;
     }
-    const exact = previousTools.get(toolKey(messageId, callId));
-    if (exact) return exact;
+    const exact = messageId === null ? undefined : previousTools.get(toolKey(messageId, callId));
+    if (exact && exact.callId === callId && exact.messageId === messageId) return exact;
     // Retain live-only details when a single call was rekeyed on persistence.
     // A bare ID is ambiguous as soon as another step has used it.
     if (reused.has(callId)) return undefined;
-    return previousTools.get(toolKey(null, callId)) ?? previousTools.get(callId);
+    const fallback = previousTools.get(toolKey(null, callId)) ?? previousTools.get(callId);
+    return fallback?.callId === callId ? fallback : undefined;
   };
 
+  const foreground = foregroundShells?.length
+    ? new Set(foregroundShells.map(([owner, call]) => toolKey(owner, call))) : null;
+  const tools: DraftTools = { byOwner: new Map(), latest: new Map() };
   const turns: TurnView[] = [];
   let current: TurnView | null = null;
   // T55: the last message that can precede a mid-turn steer. A steered user
@@ -572,6 +613,10 @@ export function buildTurnsFromMessages(
     request: TurnRequest | null,
     startedAt: number | null,
   ): TurnView => {
+    if (tools.byOwner.size) {
+      tools.byOwner.clear();
+      tools.latest.clear();
+    }
     const turn = createTurn(id, request, startedAt);
     turn.status = 'completed';
     turns.push(turn);
@@ -625,6 +670,7 @@ export function buildTurnsFromMessages(
     }
     if (message.role === 'assistant') {
       const turn = current ?? startTurn(`turn-${message.id}`, null, message.created_at);
+      let compacted: boolean | undefined;
       for (const part of message.parts) {
         switch (part.type) {
           case 'text':
@@ -641,22 +687,23 @@ export function buildTurnsFromMessages(
               });
             }
             break;
-          case 'tool_call':
-            upsertToolCallDraft(turn, message.id, part, results, lookupPrevious);
-            if (part.name === 'bash' && foregroundShells?.some(([owner, call]) =>
-              owner === message.id && call === part.call_id)) {
-              const tool = turn.tools.find((row) => row.messageId === message.id && row.callId === part.call_id);
-              if (tool?.status === 'running') tool.progress = 'Running in foreground';
+          case 'tool_call': {
+            const tool = upsertToolCallDraft(turn, tools, message.id, part, results, lookupPrevious);
+            if (part.name === 'bash' && tool.status === 'running' && foreground?.has(toolKey(message.id, part.call_id))) {
+              tool.progress = 'Running in foreground';
             }
             break;
+          }
           case 'tool_result':
-            upsertToolResultDraft(turn, part, lookupPrevious);
+            upsertToolResultDraft(turn, tools, part, lookupPrevious);
             break;
           case 'compaction':
             appendBlockDraft(turn, { kind: 'compaction', summary: part.summary });
             break;
           case 'step_meta':
-            if (measured.has(message.id) || message.parts.some((item) => item.type === 'compaction')) break;
+            if (measured.has(message.id)) break;
+            compacted ??= message.parts.some((item) => item.type === 'compaction');
+            if (compacted) break;
             measured.add(message.id);
             addStepMetaDraft(turn, part);
             break;
@@ -676,7 +723,7 @@ export function buildTurnsFromMessages(
       for (const part of message.parts) {
         switch (part.type) {
           case 'tool_result':
-            upsertToolResultDraft(turn, part, lookupPrevious);
+            upsertToolResultDraft(turn, tools, part, lookupPrevious);
             break;
           case 'compaction':
             appendBlockDraft(turn, { kind: 'compaction', summary: part.summary });

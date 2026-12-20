@@ -3057,6 +3057,128 @@ async fn run_model_routes_preserve_literal_slash_ids_and_apply_variants_for_one_
 }
 
 #[tokio::test]
+async fn saved_variant_is_reused_but_cli_suffixes_and_project_defaults_never_replace_it() {
+    use opencode_core::ReasoningEffort::High;
+    let env = TestEnv::new();
+    let responses = vec![text_turn("ok"); 7];
+    let server = MockCassetteServer::start(write_cassette(&env, "variants", &responses)).await;
+    run_model_routes(&env, server.base_url(), server.base_url());
+    env.write_project_config("ask");
+    std::fs::write(
+        env.config_home.join("opencode-rs/config.toml"),
+        "reasoning_effort = 'low'\n",
+    )
+    .unwrap();
+    let db = env.repository();
+    let row = db
+        .create_session(
+            &NewSession::new(normalize_path(&env.workspace), "reasoner").with_title("Existing"),
+        )
+        .unwrap();
+    db.set_session_effort(&row, "build", "reasoner", Some(High))
+        .unwrap();
+    let session = row.id.to_string();
+    for (i, (model, budget)) in [
+        (None, Some(8192)),
+        (Some("reasoner#default"), None),
+        (Some("reasoner#medium"), Some(4096)),
+        (None, Some(8192)),
+        (None, None),
+        (Some("reasoner#low"), Some(2048)),
+        (None, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if i == 4 {
+            env.write_workspace_file("opencode.toml", "reasoning_effort = 'default'\n");
+        } else if i == 6 {
+            env.write_workspace_file("opencode.toml", "");
+            db.set_session_effort(&row, "build", "reasoner", None)
+                .unwrap();
+        }
+        let mut args = vec!["run", "hello", "--session", &session, "--json"];
+        if let Some(model) = model {
+            args.extend(["--model", model]);
+        }
+        let output = env.run_cli(&args, Some(TEST_API_KEY), None).await;
+        assert_exit(&output, 0, "saved variant");
+        assert_eq!(server.request_count(), i + 1);
+        let wire = server.recorded_requests()[i].json();
+        assert_eq!(
+            wire["thinking"]["budget_tokens"].as_u64(),
+            budget,
+            "turn {i}"
+        );
+        if budget.is_none() {
+            assert!(wire.get("thinking").is_none());
+        }
+        let saved = db.session_effort(&row, "build", "reasoner").unwrap();
+        assert_eq!(saved, Some((i < 6).then_some(High)));
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn launch_default_for_a_different_model_cannot_override_a_custom_primary_variant() {
+    use opencode_core::ReasoningEffort::Medium;
+    let env = TestEnv::new();
+    let direct = MockCassetteServer::start(one_text_cassette(&env, "direct", "ok")).await;
+    let bridge = MockCassetteServer::start(one_text_cassette(&env, "bridge", "unused")).await;
+    run_model_routes(&env, direct.base_url(), bridge.base_url());
+    env.write_project_config("ask");
+    env.write_project_agent(
+        "coach",
+        "---\ndescription: Coach\nmode: primary\nmodel: reasoner\ntools: read\n---\nCOACH MODEL BODY\n",
+    );
+    let db = env.repository();
+    let row = db
+        .create_session(
+            &NewSession::new(normalize_path(&env.workspace), "family/submodel")
+                .with_title("Existing"),
+        )
+        .unwrap();
+    db.set_session_agent(row.id, Some("coach")).unwrap();
+    db.set_session_effort(&row, "coach", "reasoner", Some(Medium))
+        .unwrap();
+    for (requested, code) in [
+        ("bridge/family/submodel#unsupported", 1),
+        ("bridge/family/submodel#default", 0),
+    ] {
+        let out = env
+            .run_cli(
+                &[
+                    "run",
+                    "hello",
+                    "--session",
+                    &row.id.to_string(),
+                    "--model",
+                    requested,
+                    "--json",
+                ],
+                Some(TEST_API_KEY),
+                None,
+            )
+            .await;
+        assert_exit(&out, code, "alternate model suffix");
+        assert_eq!(bridge.request_count(), 0);
+        assert_eq!(direct.request_count(), usize::from(code == 0));
+        if code == 0 {
+            assert!(stderr_of(&out).contains("takes precedence over --model"));
+        }
+        assert_eq!(
+            db.session_effort(&row, "coach", "reasoner").unwrap(),
+            Some(Some(Medium))
+        );
+    }
+    let wire = direct.recorded_requests()[0].json();
+    assert_eq!(wire["model"], "reasoner");
+    assert_eq!(wire["thinking"]["budget_tokens"], 4096);
+    bridge.shutdown().await;
+    direct.shutdown().await;
+}
+
+#[tokio::test]
 async fn run_model_route_honors_agent_model_and_its_own_effort_setting() {
     let env = TestEnv::new();
     let direct = MockCassetteServer::start(one_text_cassette(&env, "direct", "ok")).await;

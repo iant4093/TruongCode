@@ -937,8 +937,16 @@ impl Host {
             Effect::ChangeDirectory { session, path } => self.start_directory_change(session, path),
             Effect::OpenSkills(query) => self.open_skills(&query).await,
             Effect::OpenVariants => self.open_variants(),
-            Effect::SetVariant(effort) => self.set_variant(effort, true),
-            Effect::CycleVariant => self.cycle_variant(),
+            Effect::SetVariant(effort) => {
+                if let Some(clear_draft) = self.state.take_variant(&effect) {
+                    self.set_variant(effort, clear_draft);
+                }
+            }
+            Effect::CycleVariant => {
+                if self.state.take_variant(&effect).is_some() {
+                    self.cycle_variant();
+                }
+            }
             Effect::ShowStatus => self.show_status(),
             Effect::OpenDocs(session) => {
                 if self.session_id == session
@@ -6860,6 +6868,267 @@ mod tests {
             assert!(host.state.has_files());
         }
         assert!(repo.load_messages(host.session_id).unwrap().is_empty());
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
+    fn variant_fixture(endpoint: &str) -> TuiFixture {
+        let fixture = TuiFixture::new(endpoint);
+        let catalog = fixture.paths.model_catalog.as_ref().unwrap();
+        let body = std::fs::read_to_string(catalog)
+            .unwrap()
+            .replace(
+                "max_output = 16384",
+                "max_output = 16384\nsupports_thinking = true",
+            )
+            .replace(
+                "max_output = 8192",
+                "max_output = 8192\nsupports_thinking = true",
+            );
+        std::fs::write(catalog, body).unwrap();
+        fixture.write_global_config("reasoning_effort = 'low'\n");
+        fixture.write_project_agent(
+            "coach",
+            "---\nmode: primary\nmodel: test-cheap\ntools: read\n---\nReview.",
+        );
+        fixture
+    }
+
+    #[tokio::test]
+    async fn saved_variants_survive_reopen_per_primary_chat_and_agent_without_leaking_to_commands()
+    {
+        use opencode_core::ReasoningEffort::{High, Low, Medium};
+        let provider = MockAnthropic::start().await;
+        let fixture = variant_fixture(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        let first = host.session_id;
+        submit_draft(&mut host, "/effort high").await;
+        assert_eq!(host.runner.config().reasoning_effort, Some(High));
+        let source = host.current_session_record().unwrap();
+        assert_eq!(
+            host.runtime
+                .repository
+                .session_effort(&source, "build", "test-model")
+                .unwrap(),
+            Some(Some(High))
+        );
+        let forced = host
+            .runtime
+            .runner_for_command(&source, None, Some("test-model"))
+            .unwrap();
+        let command = host
+            .runtime
+            .command_subtask_runner(&source, "build", false)
+            .unwrap();
+        assert_eq!(forced.config().reasoning_effort, Some(Low));
+        assert_eq!(command.config().reasoning_effort, Some(Low));
+        host.switch_agent(Some("coach".into()));
+        assert_eq!(host.runner.config().reasoning_effort, Some(Low));
+        assert_eq!(host.runner.config().model.id, "test-cheap");
+        host_key(&mut host, KeyCode::Char('t'), KeyModifiers::CONTROL).await;
+        assert_eq!(host.runner.config().reasoning_effort, Some(Medium));
+        assert_eq!(
+            host.runtime
+                .repository
+                .session_effort(&source, "coach", "test-cheap")
+                .unwrap(),
+            Some(Some(Medium))
+        );
+        host.switch_agent(None);
+        assert_eq!(host.runner.config().reasoning_effort, Some(High));
+        host.new_session();
+        let second = host.session_id;
+        assert_eq!(host.runner.config().reasoning_effort, Some(Low));
+        submit_draft(&mut host, "/variants default").await;
+        assert_eq!(host.runner.config().reasoning_effort, None);
+        drop(host);
+
+        fixture.write_global_config("reasoning_effort = 'medium'\n");
+        let mut host = test_host(&fixture).await;
+        host.load_session(second).await;
+        assert_eq!(host.runner.config().reasoning_effort, None);
+        host.load_session(first).await;
+        assert_eq!(host.runner.config().reasoning_effort, Some(High));
+        host.switch_agent(Some("coach".into()));
+        assert_eq!(host.runner.config().reasoning_effort, Some(Medium));
+        host.switch_agent(None);
+        host.switch_model("test-cheap".into(), true).await;
+        assert_eq!(host.runner.config().model.id, "test-cheap");
+        host.switch_model("test-model".into(), true).await;
+        assert_eq!(host.runner.config().reasoning_effort, Some(Medium));
+        assert_eq!(
+            host.runtime
+                .repository
+                .session_effort(&source, "build", "test-model")
+                .unwrap(),
+            None
+        );
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn variant_reload_keeps_project_and_launch_overrides_out_of_persistent_choices() {
+        use opencode_core::ReasoningEffort::{High, Low, Medium};
+        let provider = MockAnthropic::start().await;
+        let fixture = variant_fixture(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        submit_draft(&mut host, "/effort high").await;
+        let row = host.current_session_record().unwrap();
+        let db = host.runtime.repository.clone();
+        let stored = || db.session_effort(&row, "build", "test-model").unwrap();
+        let project = std::fs::read_to_string(&fixture.paths.project_config).unwrap();
+        fixture.write_workspace_file(
+            "opencode.toml",
+            &format!("reasoning_effort = 'default'\n{project}"),
+        );
+        submit_draft(&mut host, "/reload").await;
+        assert!(host.runtime.loaded.config.project_effort);
+        assert_eq!(host.runner.config().reasoning_effort, None);
+        submit_draft(&mut host, "/variants low").await;
+        assert_eq!(host.runner.config().reasoning_effort, Some(Low));
+        submit_draft(&mut host, "/reload").await;
+        assert_eq!(host.runner.config().reasoning_effort, Some(Low));
+        assert_eq!(stored(), Some(Some(High)));
+        host.new_session();
+        assert!(!host.runtime.explicit_variant);
+        assert_eq!(host.runner.config().reasoning_effort, None);
+        host.load_session(row.id).await;
+        assert_eq!(host.runner.config().reasoning_effort, None);
+        fixture.write_workspace_file("opencode.toml", &project);
+        submit_draft(&mut host, "/reload").await;
+        assert_eq!(host.runner.config().reasoning_effort, Some(High));
+        drop(host);
+
+        let mut runtime = Runtime::build(fixture.options().runtime_options())
+            .await
+            .unwrap();
+        let originals = (
+            runtime.reasoning_effort,
+            runtime.loaded.config.reasoning_effort,
+        );
+        runtime.explicit_variant = true;
+        runtime.reasoning_effort = None;
+        runtime.loaded.config.reasoning_effort = None;
+        let mut host = Host::open(runtime, fixture.options(), Some(row.clone()), None).unwrap();
+        host.remember_launch_variant(originals.0, originals.1);
+        submit_draft(&mut host, "/reload").await;
+        assert_eq!(host.runner.config().reasoning_effort, None);
+        assert_eq!(stored(), Some(Some(High)));
+        submit_draft(&mut host, "/effort medium").await;
+        assert!(!host.runtime.explicit_variant);
+        assert_eq!(host.runner.config().reasoning_effort, Some(Medium));
+        assert_eq!(stored(), Some(Some(Medium)));
+        host.new_session();
+        assert_eq!(host.runner.config().reasoning_effort, Some(Low));
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn variant_picker_preserves_the_palette_draft_and_in_program_defaults() {
+        use opencode_core::ReasoningEffort::{High, Medium};
+        let provider = MockAnthropic::start().await;
+        let fixture = variant_fixture(&provider.base_url);
+        let runtime = Runtime::build(
+            fixture
+                .options()
+                .runtime_options()
+                .with_reasoning_effort(Some(Medium)),
+        )
+        .await
+        .unwrap();
+        let mut host = Host::new(runtime, fixture.options()).unwrap();
+        host.state.composer.set_text("private Δ draft");
+        host.state.composer.move_left();
+        let cursor = host.state.composer.cursor();
+        assert!(host.runtime.explicit_variant);
+        host.execute_effect(Effect::OpenVariants).await;
+        host_key_plain(&mut host, KeyCode::Down).await;
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.state.composer.cursor(), cursor);
+        assert_eq!(host.state.composer.text(), "private Δ draft");
+        assert_eq!(host.runner.config().reasoning_effort, Some(High));
+        assert_eq!(host.runtime.reasoning_effort, Some(Medium));
+        host.new_session();
+        assert_eq!(host.runner.config().reasoning_effort, Some(Medium));
+        assert!(host.runtime.explicit_variant);
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn stale_or_replayed_variant_actions_cannot_overwrite_routes_or_drafts() {
+        use opencode_core::ReasoningEffort::{Low, Medium};
+        let provider = MockAnthropic::start().await;
+        let fixture = variant_fixture(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        let cycle = |host: &mut Host| {
+            host.state
+                .handle_key(
+                    KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
+                    Instant::now(),
+                )
+                .pop()
+                .unwrap()
+        };
+        let stale = cycle(&mut host);
+        host.new_session();
+        let row = host.current_session_record().unwrap();
+        let db = host.runtime.repository.clone();
+        let saved = || db.session_effort(&row, "build", "test-model").unwrap();
+        host.execute_effect(stale).await;
+        assert_eq!(saved(), None);
+        assert_eq!(host.runner.config().reasoning_effort, Some(Low));
+
+        let stale = cycle(&mut host);
+        host.switch_agent(Some("coach".into()));
+        host.execute_effect(stale).await;
+        assert_eq!(host.runner.config().reasoning_effort, Some(Low));
+        host.switch_agent(None);
+        let replay = cycle(&mut host);
+        host.execute_effect(replay.clone()).await;
+        host.execute_effect(replay).await;
+        assert_eq!(host.runner.config().reasoning_effort, Some(Medium));
+        assert_eq!(saved(), Some(Some(Medium)));
+
+        host.state.composer.set_text("/effort high");
+        let stale = press_key(&mut host.state, KeyCode::Enter).pop().unwrap();
+        host.state.composer.set_text("private edit");
+        host.execute_effect(stale).await;
+        assert_eq!(host.state.composer.text(), "private edit");
+        assert_eq!(saved(), Some(Some(Medium)));
+
+        host.execute_effect(Effect::OpenVariants).await;
+        host_key_plain(&mut host, KeyCode::Down).await;
+        let stale = press_key(&mut host.state, KeyCode::Enter).pop().unwrap();
+        db.set_session_agent(row.id, Some("coach")).unwrap();
+        host.execute_effect(stale).await;
+        db.set_session_agent(row.id, None).unwrap();
+        assert_eq!(saved(), Some(Some(Medium)));
+        assert_eq!(host.state.composer.text(), "private edit");
+
+        let stale = cycle(&mut host);
+        host.state.cancelling = true;
+        host.execute_effect(stale.clone()).await;
+        host.state.cancelling = false;
+        host.execute_effect(stale).await;
+        assert_eq!(saved(), Some(Some(Medium)));
+        host.execute_effect(Effect::OpenVariants).await;
+        host_key_plain(&mut host, KeyCode::Down).await;
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        assert_eq!(saved(), Some(Some(Medium)));
+        assert_eq!(host.state.composer.text(), "private edit");
+
+        let stale = cycle(&mut host);
+        workspace_shortcut(&mut host, 'r').await;
+        host.execute_effect(stale).await;
+        assert_eq!(saved(), Some(Some(Medium)));
+
+        let stale = cycle(&mut host);
+        host.state.workspace_root = fixture.workspace.join("different");
+        host.execute_effect(stale).await;
+        assert_eq!(saved(), Some(Some(Medium)));
         assert!(provider.turn_requests().is_empty());
         provider.shutdown();
     }

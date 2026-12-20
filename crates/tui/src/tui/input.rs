@@ -196,6 +196,7 @@ impl AppState {
         if key.kind == KeyEventKind::Release {
             return Vec::new();
         }
+        self.clear_variant_request();
         self.suppress_repeat &= key.kind == KeyEventKind::Repeat;
         if self.suppress_repeat {
             return Vec::new();
@@ -435,7 +436,7 @@ impl AppState {
                     "Wait for this turn to finish before changing the agent or reasoning effort.",
                 );
             } else if cycle_variant {
-                return vec![Effect::CycleVariant];
+                return self.stage_variant(Effect::CycleVariant, false);
             } else {
                 return self.cycle_agent(previous_agent);
             }

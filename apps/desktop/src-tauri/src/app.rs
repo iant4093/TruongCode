@@ -671,7 +671,7 @@ fn session_detail_for(
                 session.id
             )
         })?;
-    let (model, effort, variants) = effective_model_view(runtime, agent);
+    let (model, effort, variants) = effective_model_view(runtime, agent, Some(session));
     Ok(SessionDetail {
         context_policy: context_policy(state),
         session: local_session_row(runtime, session),
@@ -1367,14 +1367,35 @@ fn persist_subtask_result(repository: &SqliteRepository, record: SubtaskResultRe
 fn effective_model_view(
     runtime: &Runtime,
     agent: &str,
+    session: Option<&SessionRecord>,
 ) -> (ModelSpec, Option<ReasoningEffort>, Vec<ReasoningVariantDto>) {
     let model = runtime.effective_model_for_agent(agent);
-    let effort = runtime
-        .reasoning_effort
-        .or(runtime.loaded.config.reasoning_effort)
-        .filter(|effort| model.reasoning_efforts().contains(effort));
+    let effort = runtime.chat_effort(session, agent, &model);
     let variants = reasoning_variants(&model);
     (model, effort, variants)
+}
+
+/// Record the effective preference when a new chat takes ownership of a
+/// draft. Project settings stay with the project. Never pin a temporary
+/// command override or an unavailable fallback as the chat's own model.
+fn create_primary_chat(
+    runtime: &Runtime,
+    new: &NewSession,
+    agent: &str,
+    temporary_model: bool,
+) -> Result<SessionRecord, String> {
+    let saved_agent = (agent != DEFAULT_AGENT_ID).then_some(agent);
+    if temporary_model || runtime.loaded.config.project_effort || runtime.model.id != new.model_id {
+        runtime
+            .repository
+            .create_session_with_settings(new, saved_agent, None)
+    } else {
+        let (model, effort, _) = effective_model_view(runtime, agent, None);
+        runtime
+            .repository
+            .create_session_with_effort(new, saved_agent, None, &model.id, effort)
+    }
+    .map_err(|error| format!("Could not create a chat: {error}"))
 }
 
 /// T65: build an idle runner for `session` using the selected primary agent
@@ -2200,25 +2221,19 @@ impl AppRuntime {
                     plan.session_model_id.clone(),
                 )
                 .with_mode(plan.mode);
-                let session = match turn_runtime.repository.create_session(&new_session) {
+                let session = match create_primary_chat(
+                    &turn_runtime,
+                    &new_session,
+                    &session_agent,
+                    force_runtime_model,
+                ) {
                     Ok(session) => session,
                     Err(error) => {
                         release_reservation(&self.inner, reserved_id, pending_new).await;
                         retire_runtime(Some(turn_bridge), Some(turn_runtime)).await;
-                        return Err(format!("failed to create a session: {error}"));
+                        return Err(error);
                     }
                 };
-                if session_agent != DEFAULT_AGENT_ID {
-                    if let Err(error) = turn_runtime
-                        .repository
-                        .set_session_agent(session.id, Some(&session_agent))
-                    {
-                        let _ = turn_runtime.repository.delete_session(session.id);
-                        release_reservation(&self.inner, reserved_id, pending_new).await;
-                        retire_runtime(Some(turn_bridge), Some(turn_runtime)).await;
-                        return Err(format!("failed to save the session agent: {error}"));
-                    }
-                }
                 (session, session_agent, agent, true)
             }
         };
@@ -3129,11 +3144,8 @@ impl AppRuntime {
         let mode = state.mode;
         let new_session = NewSession::new(runtime.workspace_key.clone(), runtime.model.id.clone())
             .with_mode(mode);
-        let session = runtime
-            .repository
-            .create_session(&new_session)
-            .map_err(|error| format!("failed to create a new session: {error}"))?;
         let agent = DEFAULT_AGENT_ID.to_owned();
+        let session = create_primary_chat(&runtime, &new_session, &agent, false)?;
         let runner = build_runner(&runtime, &session, &agent, mode);
         state.session = Some(session.clone());
         state.runner = Some(Arc::new(runner));
@@ -6136,27 +6148,27 @@ impl AppRuntime {
     /// must be supported by the active model, otherwise a clean error is
     /// returned and nothing changes.
     ///
-    /// The choice is persisted to the global config (`reasoning_effort`) before
-    /// the runtime is rebuilt for the same workspace/model/mode, so the next
-    /// launch and new sessions use it. The active session, its messages and
-    /// mode are kept; its runner is recreated with the new effort. If the
-    /// rebuild fails the previous persisted value is restored and the old
-    /// runtime stays active. Selecting the already-active variant (including
-    /// Default on a Default runtime) is a no-op snapshot.
+    /// Remember this chat's choice for its current primary agent and model.
+    /// New chats use the last changed global preference. Explicit project
+    /// settings take precedence and are never copied into a chat. Re-selecting
+    /// an inherited variant pins it locally without rewriting global settings.
+    /// A failed rebuild restores the previous preference and active runtime.
     pub async fn set_reasoning_effort(
         &self,
         effort: Option<&str>,
     ) -> Result<WorkspaceSnapshot, String> {
         let requested = parse_reasoning_effort_arg(effort)?;
-        {
+        let expected = {
             let state = self.inner.lock().await;
+            require_primary(state.session.as_ref())?;
             let runtime = match &state.runtime {
                 Some(runtime) => Arc::clone(runtime),
                 None => return Err(state.unavailable_error()),
             };
             // T65: validate against the effective model of the selected agent
             // (a custom primary's model override, else the chat model).
-            let (effective_model, active_effort, _) = effective_model_view(&runtime, &state.agent);
+            let (effective_model, active_effort, _) =
+                effective_model_view(&runtime, &state.agent, state.session.as_ref());
             if let Some(value) = requested {
                 if !effective_model.reasoning_efforts().contains(&value) {
                     return Err(format!(
@@ -6167,19 +6179,54 @@ impl AppRuntime {
                 }
             }
             if active_effort == requested {
+                // Older chats may still inherit the global default. A
+                // deliberate selection pins it without rewriting the file.
+                if let Some(session) = state
+                    .session
+                    .as_ref()
+                    .filter(|_| !runtime.loaded.config.project_effort)
+                {
+                    runtime
+                        .repository
+                        .set_session_effort(session, &state.agent, &effective_model.id, requested)
+                        .map_err(|error| {
+                            format!("Could not save the chat's reasoning effort: {error}")
+                        })?;
+                }
                 drop(state);
                 return self.snapshot().await;
             }
-        }
-        self.begin_transition().await?;
+            (
+                state.session.as_ref().map(|row| row.id),
+                state.agent.clone(),
+                runtime.workspace_key.clone(),
+                effective_model.id,
+            )
+        };
+        self.begin_scoped_idle_transition(
+            &[],
+            "Finish the running turn before changing reasoning effort.",
+        )
+        .await?;
         let mut rollback = None;
         let result: Result<(), String> = async {
             let runtime = self.require_runtime().await?;
 
-            let mode = self.inner.lock().await.mode;
+            let (mode, agent) = {
+                let state = self.inner.lock().await;
+                if state.session.as_ref().map(|row| row.id) != expected.0
+                    || state.agent != expected.1
+                    || runtime.workspace_key != expected.2
+                {
+                    return Err("The chat changed. Choose the reasoning effort again.".to_owned());
+                }
+                (state.mode, state.agent.clone())
+            };
             let model_id = runtime.model.id.clone();
-            rollback = Some(ModelConfigEdit::save(&runtime.loaded.paths, None, requested)
-                .map_err(|error| format!("Could not save the reasoning variant: {error}"))?);
+            rollback = Some(
+                ModelConfigEdit::save(&runtime.loaded.paths, None, requested)
+                    .map_err(|error| format!("Could not save the reasoning variant: {error}"))?,
+            );
             let new_runtime = build_runtime(
                 &self.options,
                 &runtime.workspace_root,
@@ -6188,10 +6235,13 @@ impl AppRuntime {
                 self.shared_repository(),
                 self.shared_snapshot_for(&runtime.workspace_root),
             )
-            .await.map_err(|error| format!("failed to apply the reasoning variant: {error}"))?;
-            let agent = self.inner.lock().await.agent.clone();
-            let (model, applied, _) = effective_model_view(&new_runtime, &agent);
-            if applied != requested || new_runtime.loaded.config.reasoning_effort != requested {
+            .await
+            .map_err(|error| format!("failed to apply the reasoning variant: {error}"))?;
+            let (model, applied, _) = effective_model_view(&new_runtime, &agent, None);
+            if model.id != expected.3
+                || applied != requested
+                || new_runtime.loaded.config.reasoning_effort != requested
+            {
                 new_runtime.shutdown().await;
                 return Err(format!(
                     "Reasoning effort `{}` could not be applied to model `{}`. Check the project settings in opencode.toml.",
@@ -6205,6 +6255,17 @@ impl AppRuntime {
                     drop(state);
                     retire_runtime(Some(new_bridge), Some(new_runtime)).await;
                     return Err("the TruongCode runtime has been shut down".to_owned());
+                }
+                if let Some(session) = state.session.as_ref()
+                    .filter(|_| !new_runtime.loaded.config.project_effort)
+                {
+                    if let Err(error) = new_runtime.repository.set_session_effort(
+                        session, &agent, &model.id, requested,
+                    ) {
+                        drop(state);
+                        retire_runtime(Some(new_bridge), Some(new_runtime)).await;
+                        return Err(format!("Could not save the chat's reasoning effort: {error}"));
+                    }
                 }
                 let old_runtime = state.runtime.replace(Arc::clone(&new_runtime));
                 let old_bridge = state.bridge.replace(new_bridge);
@@ -6435,24 +6496,21 @@ impl AppRuntime {
                 }
             }
             let active_session = self.inner.lock().await.session.clone();
-            if let Some(session) = &active_session {
-                if let Err(error) = new_runtime
-                    .repository
-                    .update_session_model(session.id, model_id.to_owned())
-                {
-                    new_runtime.shutdown().await;
-                    return Err(format!("failed to update the session model: {error}"));
-                }
-                // T65: choosing a chat model returns the session to Build; the
-                // custom agent's override is never written to `sessions.model_id`.
-                if let Err(error) = new_runtime.repository.set_session_agent(session.id, None) {
-                    if preset.is_some() {
-                        let _ = new_runtime.repository.update_session_model(session.id, session.model_id.clone());
+            // Reset the custom agent and old reasoning choices in the same
+            // transaction as the model switch. No partial pick on failure.
+            let updated_session = if let Some(session) = &active_session {
+                match new_runtime.repository.select_session_model(
+                    session, model_id, new_runtime.reasoning_effort,
+                ) {
+                    Ok(updated) => Some(updated),
+                    Err(error) => {
+                        new_runtime.shutdown().await;
+                        return Err(format!("failed to update the session model: {error}"));
                     }
-                    new_runtime.shutdown().await;
-                    return Err(format!("failed to reset the session agent: {error}"));
                 }
-            }
+            } else {
+                None
+            };
             // Remember the pick as the global default so new sessions and the
             // next launch start on the same model (opencode's last-used-model
             // behavior). A config write problem must not undo an otherwise
@@ -6479,9 +6537,7 @@ impl AppRuntime {
                 }
                 let old_runtime = state.runtime.replace(Arc::clone(&new_runtime));
                 let old_bridge = state.bridge.replace(new_bridge);
-                if let Some(session) = state.session.as_mut() {
-                    session.model_id = model_id.to_owned();
-                }
+                state.session = updated_session;
                 // T65: a model pick always returns the chat to the default Build
                 // agent; a pending draft agent selection is cleared as well.
                 state.agent = DEFAULT_AGENT_ID.to_owned();
@@ -7882,7 +7938,8 @@ impl AppRuntime {
         // (custom primary override, else the chat model) plus the selectable
         // custom primary agents and the current agent id.
         let agent = normalize_agent(&runtime, &agent);
-        let (model, reasoning_effort, variants) = effective_model_view(&runtime, &agent);
+        let (model, reasoning_effort, variants) =
+            effective_model_view(&runtime, &agent, session.as_ref());
         let mut warnings = mcp_warnings(&runtime);
         warnings.extend(custom_agent_model_warnings(&runtime));
         if let Some(notice) = model.retirement_notice() {
@@ -7893,7 +7950,11 @@ impl AppRuntime {
             .reasoning_effort
             // A global preference is dormant on plain chat models. Warn
             // only when the model has controls but lacks this saved level.
-            .filter(|_| model.supports_reasoning_effort() && reasoning_effort.is_none())
+            .filter(|effort| {
+                model.supports_reasoning_effort()
+                    && !model.reasoning_efforts().contains(effort)
+                    && reasoning_effort.is_none()
+            })
         {
             warnings.push(format!(
                 "Model `{}` does not support the saved `{}` effort. Using the provider default.",
@@ -8704,7 +8765,7 @@ impl AppRuntime {
                 .flatten()
                 .map(|session| persisted_agent(&turn.runtime, &session))
                 .unwrap_or_else(|| DEFAULT_AGENT_ID.to_owned());
-            effective_model_view(&turn.runtime, &agent).0.id
+            turn.runtime.effective_model_for_agent(&agent).id
         });
         (
             state
@@ -8740,7 +8801,7 @@ impl AppRuntime {
                     .as_ref()
                     .map(|session| persisted_agent(&turn.runtime, session))
                     .unwrap_or_else(|| DEFAULT_AGENT_ID.to_owned());
-                let model = effective_model_view(&turn.runtime, &agent).0.id;
+                let model = turn.runtime.effective_model_for_agent(&agent).id;
                 (
                     turn.session_id,
                     turn.runtime.workspace_key.clone(),

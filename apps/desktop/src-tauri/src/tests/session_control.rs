@@ -175,9 +175,12 @@ async fn reviewed_prompt_starts_one_attributed_turn_and_never_changes_the_active
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pending_handoffs_respect_denial_opt_out_model_switch_and_source_cancellation() {
-    for case in ["deny", "veto", "stale", "cancel"] {
+    for case in ["deny", "veto", "stale", "effort", "cancel"] {
         let provider = MockProvider::start(vec![]).await;
         let fixture = enabled(&provider);
+        if case == "effort" {
+            enable_reasoning_catalog(&fixture, &provider.base_url);
+        }
         let (app, sink) = start_runtime(&fixture).await;
         let target = app.new_session().await.unwrap().session.id;
         let source = app.new_session().await.unwrap().session.id;
@@ -206,6 +209,17 @@ async fn pending_handoffs_respect_denial_opt_out_model_switch_and_source_cancell
                 let project = &fixture.paths.project_config;
                 let text = std::fs::read_to_string(project).unwrap();
                 std::fs::write(project, format!("session_control = false\n{text}")).unwrap();
+                allow(&app, &request).await;
+            }
+            "effort" => {
+                assert!(request
+                    .description
+                    .as_ref()
+                    .unwrap()
+                    .contains("effort default"));
+                let row = db.get_session(target).unwrap().unwrap();
+                db.set_session_effort(&row, "build", TEST_MODEL, Some(ReasoningEffort::Max))
+                    .unwrap();
                 allow(&app, &request).await;
             }
             "stale" => {

@@ -1724,6 +1724,7 @@ fn reasoning_effort_parses_default_known_variants_and_project_override() {
     fixture.write_global("reasoning_effort = \"  \"\n");
     assert_eq!(fixture.load().config.reasoning_effort, None);
 
+    assert!(!fixture.load().config.project_effort);
     // Project scalar overrides the global preference, like other scalars.
     fixture.write_global("reasoning_effort = \"low\"\n");
     fixture.write_project("reasoning_effort = \"max\"\n");
@@ -1737,8 +1738,10 @@ fn reasoning_effort_parses_default_known_variants_and_project_override() {
     for value in ["default", "Default", "  "] {
         fixture.write_project(&format!("reasoning_effort = {value:?}\n"));
         assert_eq!(fixture.load().config.reasoning_effort, None);
+        assert!(fixture.load().config.project_effort);
     }
     fixture.write_project("");
+    assert!(!fixture.load().config.project_effort);
     assert_eq!(
         fixture.load().config.reasoning_effort,
         Some(ReasoningEffort::Low)

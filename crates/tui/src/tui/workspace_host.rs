@@ -6,9 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use opencode_core::{
-    background_shells::BackgroundShells, normalize_path, provider::ReasoningEffort,
-};
+use opencode_core::{background_shells::BackgroundShells, normalize_path};
 use opencode_integrations::{config::ConfigPaths, mcp::McpServerOutcome};
 use opencode_storage::snapshot_history::SnapshotHistory;
 use uuid::Uuid;
@@ -47,7 +45,6 @@ struct Parked {
     directory: DirectoryId,
     session: Uuid,
     model: String,
-    effort: Option<Option<ReasoningEffort>>,
     input: WorkspaceInput,
     history: SnapshotHistory,
 }
@@ -412,21 +409,10 @@ impl Host {
         Ok(session)
     }
 
-    fn chosen_effort(&self) -> Option<Option<ReasoningEffort>> {
-        self.variant_base
-            .is_some()
-            .then_some(self.runtime.reasoning_effort)
-    }
-
     async fn replace_workspace(&mut self, target: WorkspaceTarget, reload: bool) -> Result<()> {
         let chat = self.validate_target(&target).await?;
         let directory = self.workspaces.current.ok_or(STALE)?;
         let saved = self.workspaces.parked.get(&target.path);
-        let effort = if reload {
-            self.chosen_effort()
-        } else {
-            saved.and_then(|s| s.effort)
-        };
         let agent = if reload {
             self.active_agent.clone()
         } else if let Some(id) = target.session {
@@ -470,11 +456,9 @@ impl Host {
             if runtime.workspace_root != target.path || self.validate_target(&target).await? != chat {
                 return Err(STALE);
             }
-            if !reload {
-                if let Some(id) = target.session {
-                    if self.runtime.repository.get_session_agent(id).map_err(|_| STORAGE)? != agent {
-                        return Err(STALE);
-                    }
+            if let Some(id) = target.session {
+                if self.runtime.repository.get_session_agent(id).map_err(|_| STORAGE)? != agent {
+                    return Err(STALE);
                 }
             }
             if agent.as_deref().is_some_and(|name| runtime.custom_primary_agent(name).is_none()) {
@@ -486,11 +470,8 @@ impl Host {
                 runtime.snapshot_history = saved.history.clone();
             }
             let mut next = Host::open(runtime, options, chat, agent).map_err(|_| STORAGE)?;
-            if let Some(effort) = effort {
-                next.set_variant(effort, false);
-                if next.variant_base.is_none() {
-                    return Err("The selected reasoning effort is unavailable. Check the model configuration first.");
-                }
+            if reload && !next.reload_variant(self) {
+                return Err("The selected reasoning effort is unavailable. Check the model configuration first.");
             }
             Ok(next)
         }.await;
@@ -509,6 +490,7 @@ impl Host {
             // totals and every unsent input. Only catalogs come from disk.
             std::mem::swap(&mut next.state, &mut self.state);
             next.state.reset_diagnostics();
+            next.state.clear_variant_request();
             next.state.commands = std::mem::take(&mut self.state.commands);
             next.state.agents = std::mem::take(&mut self.state.agents);
             next.state.catalog_models = std::mem::take(&mut self.state.catalog_models);
@@ -545,7 +527,6 @@ impl Host {
                     directory,
                     session: self.session_id,
                     model: self.runtime.model.id.clone(),
-                    effort: self.chosen_effort(),
                     input,
                     history: self.runtime.snapshot_history.clone(),
                 },

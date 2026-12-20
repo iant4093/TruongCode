@@ -1,4 +1,4 @@
-//! Model selection for explicit headless turns.
+//! Shared model and variant selection for interactive and headless launches.
 
 use opencode_core::provider::ReasoningEffort;
 
@@ -8,13 +8,38 @@ use super::{CliError, ConfigError, ModelCatalog, Runtime};
 /// suppresses it for the current invocation.
 pub(super) struct Variant(Option<ReasoningEffort>);
 
-impl Variant {
-    pub(super) fn apply(self, runtime: &mut Runtime) {
-        runtime.reasoning_effort = self.0;
-        // Agent runners fall back to loaded settings when the effort is None.
-        // Only the one-shot runtime's in-memory copy changes.
-        runtime.loaded.config.reasoning_effort = self.0;
+/// Apply a validated suffix only after resolving the primary agent. If
+/// that agent selected a different model, the requested model's suffix
+/// cannot configure it, even when both models support the same effort.
+pub(super) fn apply_launch_variant(
+    runtime: &mut Runtime,
+    agent: Option<&str>,
+    requested: Option<&str>,
+    variant: Option<Variant>,
+) -> Option<(Option<ReasoningEffort>, Option<ReasoningEffort>)> {
+    let custom = agent
+        .and_then(|name| runtime.custom_primary_agent(name))
+        .filter(|custom| custom.model.id != runtime.model.id);
+    if let (Some(requested), Some(custom)) = (requested, custom) {
+        eprintln!(
+            "warning: agent `{}` defines model `{}`, which takes precedence over --model `{}` for this turn",
+            super::display::label(&custom.definition.name),
+            super::display::label(&custom.model.id),
+            super::display::label(requested),
+        );
+        return None;
     }
+    let Variant(effort) = variant?;
+    let defaults = (
+        runtime.reasoning_effort,
+        runtime.loaded.config.reasoning_effort,
+    );
+    // Explicit #default bypasses the saved choice and config fallback.
+    // Only the in-memory launch runtime changes.
+    runtime.explicit_variant = true;
+    runtime.reasoning_effort = effort;
+    runtime.loaded.config.reasoning_effort = effort;
+    Some(defaults)
 }
 
 pub(super) fn resolve(

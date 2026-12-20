@@ -1100,6 +1100,14 @@ impl AgentRunner {
         }
     }
 
+    /// Override only this primary chat's effort. Child tools have already
+    /// captured the host's default and can resolve their own model variants.
+    /// Passing `None` explicitly restores the provider default for this chat.
+    pub fn with_primary_effort(mut self, effort: Option<ReasoningEffort>) -> Self {
+        self.config.reasoning_effort = effort;
+        self
+    }
+
     /// The configuration this runner was built with.
     ///
     /// Note that [`AgentRunnerConfig::mode`] is the initial mode; the live

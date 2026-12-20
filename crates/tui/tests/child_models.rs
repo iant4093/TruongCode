@@ -3,7 +3,7 @@ mod support;
 
 use opencode_core::agent::DEFAULT_EXPLORE_SYSTEM_PROMPT;
 use opencode_core::permission::engine::PermissionMode;
-use opencode_core::{MessagePart, SnapshotManager};
+use opencode_core::{MessagePart, ReasoningEffort, SnapshotManager};
 use opencode_integrations::config::ConfigPaths;
 use opencode_storage::repository::NewSession;
 use opencode_tui::model_prompt::optimize_system_prompt;
@@ -51,6 +51,10 @@ async fn server(root: &Path, name: &str, turns: &[String]) -> MockCassetteServer
 }
 
 async fn runtime(root: &Path, main: &str, other: &str) -> Runtime {
+    runtime_with_model(root, main, other, "base").await
+}
+
+async fn runtime_with_model(root: &Path, main: &str, other: &str, model: &str) -> Runtime {
     let workspace = root.join("project");
     std::fs::create_dir_all(&workspace).unwrap();
     let catalog = root.join("models.toml");
@@ -104,7 +108,7 @@ output_cost_per_mtok=5.5
             .with_paths(paths)
             .with_permission_mode(PermissionMode::AutoApprove)
             .with_state_root(root.join("state"))
-            .with_model("base"),
+            .with_model(model),
     )
     .await
     .unwrap()
@@ -847,4 +851,67 @@ async fn command_workers_and_reopened_children_cannot_become_new_delegation_root
     assert_eq!(runtime.repository.list_sessions().unwrap().len(), 2);
     runtime.shutdown().await;
     mock.shutdown().await;
+}
+
+#[tokio::test]
+async fn saved_variant_does_not_override_general_or_nested_explore_defaults() {
+    for saved in [Some(ReasoningEffort::High), None] {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let paths =
+            ConfigPaths::from_roots(root.join("cfg"), root.join("data"), root.join("project"));
+        std::fs::create_dir_all(paths.global_config.parent().unwrap()).unwrap();
+        std::fs::write(
+            &paths.global_config,
+            "reasoning_effort = 'low'\n[experimental]\nsubagent_depth = 2\n",
+        )
+        .unwrap();
+        let mock = server(
+            root,
+            "saved-variant",
+            &[
+                delegate("worker", json!({"agent":"general","prompt":"review"})),
+                delegate("research", json!({"agent":"explore","prompt":"inspect"})),
+                answer("research done"),
+                answer("worker done"),
+                answer("parent done"),
+            ],
+        )
+        .await;
+        // Both workers inherit the model, so their default effort must come
+        // from configuration even when the parent saved an explicit Default.
+        let model = "muse-ember-1.1";
+        let runtime = runtime_with_model(root, mock.base_url(), mock.base_url(), model).await;
+        let parent = runtime
+            .repository
+            .create_session(&NewSession::new(&runtime.workspace_key, model).with_title("Existing"))
+            .unwrap();
+        runtime
+            .repository
+            .set_session_effort(&parent, "build", model, saved)
+            .unwrap();
+        let runner = runtime.runner_for(&parent);
+        assert_eq!(runner.config().reasoning_effort, saved);
+        let outcome = runner.run_turn("investigate").await.unwrap();
+        assert_eq!(outcome.final_text.as_deref(), Some("parent done"));
+        let requests = mock.recorded_requests();
+        assert_eq!(requests.len(), 5);
+        for (index, request) in requests.iter().enumerate() {
+            let body = request.json();
+            assert_eq!(body["model"], model);
+            let expected = match index {
+                0 | 4 => saved.map(|_| json!("high")),
+                _ => Some(json!("low")),
+            };
+            assert_eq!(
+                body.get("reasoning_effort"),
+                expected.as_ref(),
+                "request {index}, saved {saved:?}"
+            );
+        }
+        let rows = runtime.repository.list_sessions().unwrap();
+        assert_eq!(rows.iter().filter(|row| row.parent_id.is_some()).count(), 2);
+        runtime.shutdown().await;
+        mock.shutdown().await;
+    }
 }

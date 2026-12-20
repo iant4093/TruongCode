@@ -211,7 +211,7 @@ impl AppState {
                     return Some(Vec::new());
                 };
                 self.overlay = Overlay::None;
-                return Some(vec![Effect::SetVariant(effort)]);
+                return Some(self.stage_variant(Effect::SetVariant(effort), true));
             }
             "rename" => {
                 if self.worker_parent.is_some() {

@@ -42,3 +42,95 @@ fn new_chat_settings_commit_together_and_reject_partial_or_worker_writes() {
         1
     );
 }
+
+#[test]
+fn new_chat_commits_effort_for_the_reviewed_primary_and_model_only() {
+    use opencode_core::ReasoningEffort;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("sessions.db");
+    let repo = SqliteRepository::open(&path).unwrap();
+    let other = SqliteRepository::open(&path).unwrap();
+    let new = NewSession::new("/local", "base");
+    let default = repo
+        .create_session_with_effort(&new, None, None, "base", None)
+        .unwrap();
+    assert_eq!(
+        other.session_effort(&default, "build", "base").unwrap(),
+        Some(None)
+    );
+    let inherited = repo.create_session_with_settings(&new, None, None).unwrap();
+    assert_eq!(
+        other.session_effort(&inherited, "build", "base").unwrap(),
+        None
+    );
+    let row = repo
+        .create_session_with_effort(
+            &new,
+            Some("review"),
+            Some("docs"),
+            "custom",
+            Some(ReasoningEffort::High),
+        )
+        .unwrap();
+    assert_eq!(
+        other.session_effort(&row, "review", "custom").unwrap(),
+        Some(Some(ReasoningEffort::High))
+    );
+    assert_eq!(
+        other.get_session_agent(row.id).unwrap().as_deref(),
+        Some("review")
+    );
+    assert_eq!(
+        other
+            .session_directory(row.id, "/local")
+            .unwrap()
+            .as_deref(),
+        Some("docs")
+    );
+    assert_eq!(row.model_id, "base");
+    assert_eq!(row.created_at, row.updated_at);
+    let before = other.list_sessions().unwrap();
+    assert!(repo
+        .create_session_with_effort(&new, None, None, "unrelated", None)
+        .is_err());
+    assert!(repo
+        .create_session_with_effort(&new.with_parent_id(row.id), None, None, "base", None)
+        .is_err());
+    assert_eq!(other.list_sessions().unwrap(), before);
+}
+
+#[test]
+fn failed_or_ignored_settings_writes_never_publish_a_partial_chat() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("sessions.db");
+    let repo = SqliteRepository::open(&path).unwrap();
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    let new = NewSession::new("/local", "base");
+    let tables = [
+        "sessions",
+        "session_agents",
+        "session_manual_cwd",
+        "session_efforts",
+    ];
+    for target in tables {
+        for failure in ["RAISE(IGNORE)", "RAISE(ABORT, 'failure')"] {
+            raw.execute_batch(&format!(
+                "CREATE TRIGGER reject_new BEFORE INSERT ON {target}
+                 BEGIN SELECT {failure}; END;"
+            ))
+            .unwrap();
+            let created =
+                repo.create_session_with_effort(&new, Some("review"), Some("docs"), "custom", None);
+            raw.execute_batch("DROP TRIGGER reject_new").unwrap();
+            assert!(created.is_err(), "{failure} on {target}");
+            for table in tables {
+                let count: i64 = raw
+                    .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                        row.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(count, 0, "unexpected row in {table}");
+            }
+        }
+    }
+}

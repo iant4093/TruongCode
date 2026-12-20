@@ -478,6 +478,9 @@ impl SqliteRepository {
                 (None, None) => ForkBoundary::Empty,
             };
             fork_origin::record(transaction, fork.id, session_id, selection, copied.len())?;
+            if source.model_id == fork.model_id && source.workspace_path == fork.workspace_path {
+                crate::session_effort::copy(transaction, session_id, fork.id)?;
+            }
         }
         let id_map: HashMap<Uuid, Uuid> = copied
             .iter()

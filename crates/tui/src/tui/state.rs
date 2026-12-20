@@ -1345,6 +1345,19 @@ impl UserShell {
     }
 }
 
+// Bind a reasoning-effort key to its displayed route until the host takes
+// it. Picker and cycle actions leave the composer entirely untouched.
+#[derive(Debug)]
+struct VariantRequest {
+    effect: Effect,
+    session: Option<Uuid>,
+    agent: Option<String>,
+    model: String,
+    mode: AgentMode,
+    workspace: PathBuf,
+    command: Option<String>,
+}
+
 /// Complete TUI state (transcript, composer, overlays, modal, status).
 #[derive(Debug)]
 pub struct AppState {
@@ -1372,6 +1385,7 @@ pub struct AppState {
     pub(super) recent_models: Vec<String>,
     pub(super) favorites: super::favorites::Favorites,
     pub(super) model_menu: super::models::ModelMenu,
+    variant_request: Option<Box<VariantRequest>>,
     /// Display controls only, independent from model effort and tool execution.
     pub(super) view: super::display::TranscriptDisplay,
     pub(super) wheel: super::display::Wheel,
@@ -1509,6 +1523,7 @@ impl AppState {
             .unwrap_or_else(|| workspace_root.display().to_string());
         Self {
             mini_replay: None,
+            variant_request: None,
             debug: Box::default(),
             workspace_root,
             workspace_name,
@@ -1630,6 +1645,7 @@ impl AppState {
     /// status rail and picker marker. The host owns persistence and runner
     /// construction.
     pub fn set_active_agent(&mut self, agent: Option<String>) {
+        self.variant_request = None;
         self.active_agent = agent;
     }
 
@@ -1725,6 +1741,7 @@ impl AppState {
     /// Used for startup, `/clear`, Ctrl+N and Ctrl+L session switches. The
     /// editor and its recall history are local to one workspace and chat.
     pub fn begin_session(&mut self, session: &SessionRecord, messages: &[Message]) {
+        self.variant_request = None;
         self.debug.reset_session();
         self.file_menu.reset();
         let local = session.workspace_path == opencode_core::normalize_path(&self.workspace_root);
@@ -3344,6 +3361,7 @@ impl AppState {
     }
 
     fn interrupt_review(&mut self) {
+        self.variant_request = None;
         self.interrupt_queue();
         self.model_menu.invalidate();
         if matches!(self.overlay, Overlay::Palette(_)) {
@@ -3763,15 +3781,20 @@ impl AppState {
                 Vec::new()
             }
             Overlay::Variants {
-                choices, selected, ..
+                model,
+                choices,
+                selected,
             } => {
                 self.overlay = Overlay::None;
+                if model != self.displayed_model() {
+                    return Vec::new();
+                }
                 choices
                     .get(selected)
                     .copied()
-                    .map(Effect::SetVariant)
-                    .into_iter()
-                    .collect()
+                    .map_or_else(Vec::new, |effort| {
+                        self.stage_variant(Effect::SetVariant(effort), false)
+                    })
             }
             Overlay::Transcript { selected } => {
                 if let Some(&setting) = super::display::Setting::ALL.get(selected) {
@@ -3781,6 +3804,54 @@ impl AppState {
             }
             Overlay::Help | Overlay::None | Overlay::ConfirmExit | Overlay::Fast(_) => Vec::new(),
         }
+    }
+
+    pub(super) fn clear_variant_request(&mut self) {
+        self.variant_request = None;
+    }
+
+    pub(super) fn stage_variant(&mut self, effect: Effect, typed: bool) -> Vec<Effect> {
+        if typed
+            && (self.composer.cursor() != self.composer.chars().len()
+                || self.composer.has_recall_draft()
+                || self.composer.chars().iter().any(|ch| ch.is_control()))
+        {
+            self.push_notice(
+                NoticeKind::Warning,
+                "Draft kept. Use Ctrl+P to choose reasoning effort.",
+            );
+            return Vec::new();
+        }
+        self.variant_request = Some(Box::new(VariantRequest {
+            effect: effect.clone(),
+            session: self.session_id,
+            agent: self.active_agent.clone(),
+            model: self.displayed_model().to_owned(),
+            mode: self.mode,
+            workspace: self.workspace_root.clone(),
+            command: typed.then(|| self.composer.text()),
+        }));
+        vec![effect]
+    }
+
+    // Return whether the host may consume an unchanged typed command.
+    pub(super) fn take_variant(&mut self, effect: &Effect) -> Option<bool> {
+        let request = self.variant_request.take()?;
+        if &request.effect != effect
+            || request.session != self.session_id
+            || request.agent != self.active_agent
+            || request.model != self.displayed_model()
+            || request.mode != self.mode
+            || request.workspace != self.workspace_root
+            || request.command.as_ref().is_some_and(|text| {
+                text != &self.composer.text()
+                    || self.composer.cursor() != self.composer.chars().len()
+                    || self.composer.has_recall_draft()
+            })
+        {
+            return None;
+        }
+        Some(request.command.is_some())
     }
 
     /// Execute (or load the template of) one slash command by palette index.

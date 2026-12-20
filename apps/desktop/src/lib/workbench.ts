@@ -745,6 +745,12 @@ export interface SnapshotOptions {
   fresh?: boolean;
 }
 
+function differentKnownRequests(a: TurnView, b: TurnView): boolean {
+  const previous = a.request?.id;
+  const next = b.request?.id;
+  return previous != null && next != null && previous !== next;
+}
+
 /**
  * Hydrate from `bootstrap` / `set_model` / `open_workspace`.
  *
@@ -760,7 +766,7 @@ export function stateFromSnapshot(
   options: SnapshotOptions = {},
 ): WorkbenchState {
   const fresh = options.fresh === true || previous === undefined;
-  const previousTools = previous && !fresh ? collectToolExtras(previous.turns) : undefined;
+  const previousTools = previous && !fresh ? collectToolExtras(previous.turns, snapshot.messages) : undefined;
   let turns = buildTurnsFromMessages(snapshot.messages, previousTools, snapshot.foreground_shells);
   // T70: `busy` is the displayed session's own busy state; `running_session_ids`
   // lists every running session. Only the displayed session's transcript
@@ -782,7 +788,8 @@ export function stateFromSnapshot(
   if (previous && !fresh) {
     turns = turns.map((turn, index) => {
       const old = previous.turns[index];
-      if (!old) return turn;
+      // A rewind or a concurrent edit can replace the prompt at this index.
+      if (!old || differentKnownRequests(old, turn)) return turn;
       // T70: a background resync can run while the DISPLAYED session's own
       // turn is still streaming (another session finished hidden). When the
       // persisted transcript only has the user message so far (no assistant
@@ -821,7 +828,8 @@ export function stateFromSnapshot(
   if (viewingRunning && turns.length > 0) {
     const lastIndex = turns.length - 1;
     const previousTurn = previous && !fresh ? previous.turns[lastIndex] : undefined;
-    const wasStreaming = !previous || fresh || previousTurn?.status === 'streaming';
+    const wasStreaming = !previousTurn || previousTurn.status === 'streaming' ||
+      differentKnownRequests(previousTurn, turns[lastIndex]);
     if (wasStreaming) {
       if (turns[lastIndex].status !== 'streaming') {
         turns = [
