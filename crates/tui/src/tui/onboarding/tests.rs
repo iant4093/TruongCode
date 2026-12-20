@@ -2,6 +2,7 @@ use super::*;
 use crossterm::event::KeyEvent;
 use opencode_integrations::config::ConfigLoader;
 use ratatui::{backend::TestBackend, Terminal};
+use std::path::Path;
 use tempfile::TempDir;
 
 const KEY: &str = "synthetic-setup-key.44898";

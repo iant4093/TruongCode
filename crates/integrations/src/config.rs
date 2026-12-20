@@ -209,7 +209,7 @@ pub use agents::{
 };
 pub use auth::{
     load_auth_file, provider_key_env_aliases, resolve_api_key, resolve_api_key_with_env,
-    save_api_key, AuthFile, AuthProvider, AuthStore, KEYCHAIN_SERVICE,
+    save_api_key, AuthFile, AuthProvider, AuthRevision, AuthStore, KEYCHAIN_SERVICE,
 };
 pub use commands::{
     delete_custom_command, expand_command_template, load_commands, load_custom_commands,

@@ -7,6 +7,7 @@ import { DELETE_UNDO_SECONDS } from './pendingDelete';
 
 export type SessionActionId =
   | 'open'
+  | 'chat-window'
   | 'stop'
   | 'rename'
   | 'fork'
@@ -49,6 +50,7 @@ export interface SessionMenuSection {
 
 export interface SessionMenuOptions {
   sectionLabel?: string;
+  chatWindow?: { blocked?: string };
   /** True when the row is currently pinned (toggles the Pin label). */
   pinned: boolean;
   /** True when the row is currently archived (toggles the Archive label). */
@@ -119,6 +121,15 @@ export function sessionMenuSections(options: SessionMenuOptions): SessionMenuSec
             description: 'Switch to this session’s project and open the thread',
           },
         ]
+      : []),
+    ...(options.chatWindow && !options.crossProject && !options.isChild && !options.archived && !options.hidden
+      ? [{
+          id: 'chat-window' as const,
+          label: 'Open chat in a new window',
+          description: 'Follow a read-only transcript',
+          disabled: !!options.chatWindow.blocked,
+          hint: options.chatWindow.blocked,
+        }]
       : []),
     {
       id: 'rename',

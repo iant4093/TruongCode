@@ -1,0 +1,301 @@
+//! A narrow, text-only view of recent chat activity. Never load media,
+//! reasoning, tools, system records or provider replay into a second window.
+
+use opencode_core::{MessagePart, Role};
+use serde::Serialize;
+use uuid::Uuid;
+
+use super::{
+    parse_role, parse_uuid, select_session, SessionRecord, SqliteRepository, StorageError,
+};
+
+const ROWS: usize = 160;
+const PER_MESSAGE: usize = 64 * 1024;
+const TOTAL: usize = 1024 * 1024;
+const MAX_PARTS: usize = 128;
+const MAX_SERIALIZED_PART: usize = 2 * 1024 * 1024;
+
+/// Renderable user or assistant text, with no nested message payload.
+#[derive(Clone, Serialize)]
+pub struct ChatWindowMessage {
+    /// Stored message ID or the currently streaming assistant ID.
+    pub id: Uuid,
+    /// Only user and assistant text is eligible.
+    pub role: Role,
+    /// Plain UTF-8. Can include code and user-entered content.
+    pub text: String,
+    /// Some of this message did not fit.
+    pub clipped: bool,
+}
+
+impl ChatWindowMessage {
+    /// Begin a bounded live assistant response.
+    pub fn streaming(id: Uuid) -> Self {
+        Self {
+            id,
+            role: Role::Assistant,
+            text: String::new(),
+            clipped: false,
+        }
+    }
+
+    /// Append a stream fragment without splitting a UTF-8 character.
+    pub fn append(&mut self, delta: &str) {
+        if self.clipped {
+            return;
+        }
+        let limit = PER_MESSAGE.saturating_sub(self.text.len()).min(delta.len());
+        self.text
+            .push_str(&delta[..delta.floor_char_boundary(limit)]);
+        self.clipped = limit < delta.len();
+    }
+}
+
+/// A verified primary session and its most recent visible messages.
+pub struct ChatWindowHistory {
+    /// Record checked in the same transaction as the text.
+    pub session: SessionRecord,
+    /// Oldest first. No attachment or tool payloads.
+    pub messages: Vec<ChatWindowMessage>,
+    /// Older messages have been omitted.
+    pub truncated: bool,
+}
+
+impl ChatWindowHistory {
+    /// Include an in-flight assistant response once. A completed database
+    /// message wins over late stream fragments for the same message ID.
+    pub fn include_stream(&mut self, row: ChatWindowMessage) {
+        if row.role != Role::Assistant
+            || row.text.is_empty()
+            || row.text.len() > PER_MESSAGE
+            || self.messages.iter().any(|m| m.id == row.id)
+        {
+            return;
+        }
+        let mut size = self.messages.iter().map(|m| m.text.len()).sum::<usize>() + row.text.len();
+        let mut remove = 0;
+        while self.messages.len() - remove >= ROWS || size > TOTAL {
+            size -= self.messages[remove].text.len();
+            remove += 1;
+        }
+        if remove > 0 {
+            self.messages.drain(..remove);
+            self.truncated = true;
+        }
+        self.messages.push(row);
+    }
+}
+
+impl SqliteRepository {
+    /// Look up a single unarchived primary chat only while its project and
+    /// creation timestamp still match. The query reads the newest rows first,
+    /// so even very long chats do not require a full history load.
+    pub fn chat_window_history(
+        &self,
+        id: Uuid,
+        workspace: &str,
+        created_at: i64,
+    ) -> Result<Option<ChatWindowHistory>, StorageError> {
+        let mut db = self.lock()?;
+        let tx = db.transaction()?;
+        let Some(session) = select_session(&tx, id)? else {
+            return Ok(None);
+        };
+        if session.parent_id.is_some() || session.workspace_path != workspace
+            || session.created_at != created_at
+            || (tx.table_exists(None, "session_archives")? && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM session_archives WHERE session_id=?1 AND archived=1)",
+                [id.to_string()], |row| row.get::<_,bool>(0)
+            )?) {
+            return Ok(None);
+        }
+        let mut messages = Vec::new();
+        let mut total = 0usize;
+        let mut truncated = false;
+        {
+            let mut newest = tx.prepare_cached(
+                "SELECT m.id, m.role FROM messages m WHERE m.session_id=?1
+                 AND m.role IN ('user','assistant')
+                 AND EXISTS(SELECT 1 FROM message_parts p WHERE p.message_id=m.id AND p.kind='text')
+                 ORDER BY m.seq DESC LIMIT ?2",
+            )?;
+            let mut text = tx.prepare_cached(
+                "SELECT payload_json FROM message_parts WHERE message_id=?1 AND kind='text'
+                 ORDER BY seq LIMIT ?2",
+            )?;
+            let mut rows = newest.query((id.to_string(), ROWS as i64 + 1))?;
+            while let Some(row) = rows.next()? {
+                if messages.len() == ROWS || total == TOTAL {
+                    truncated = true;
+                    break;
+                }
+                let key: String = row.get(0)?;
+                let mut message = ChatWindowMessage {
+                    id: parse_uuid("messages.id", &key)?,
+                    role: parse_role(&row.get::<_, String>(1)?)?,
+                    text: String::new(),
+                    clipped: false,
+                };
+                let mut parts = text.query((&key, MAX_PARTS as i64 + 1))?;
+                let mut count = 0;
+                while let Some(part) = parts.next()? {
+                    let rusqlite::types::ValueRef::Text(raw) = part.get_ref(0)? else {
+                        message.clipped = true;
+                        break;
+                    };
+                    if count == MAX_PARTS || raw.len() > MAX_SERIALIZED_PART {
+                        message.clipped = true;
+                        break;
+                    }
+                    count += 1;
+                    let MessagePart::Text { text } = serde_json::from_slice(raw)? else {
+                        return Err(StorageError::InvalidData {
+                            column: "message_parts.kind",
+                            value: "text".to_owned(),
+                        });
+                    };
+                    if !message.text.is_empty() && !text.is_empty() {
+                        message.append("\n");
+                    }
+                    message.append(&text);
+                    if message.clipped {
+                        break;
+                    }
+                }
+                if message.text.is_empty() && !message.clipped {
+                    continue;
+                }
+                if total + message.text.len() > TOTAL {
+                    truncated = true;
+                    break;
+                }
+                total += message.text.len();
+                messages.push(message);
+            }
+        }
+        tx.commit()?;
+        messages.reverse();
+        Ok(Some(ChatWindowHistory {
+            session,
+            messages,
+            truncated,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::repository::NewSession;
+    use opencode_core::Message;
+
+    #[test]
+    fn chat_window_filters_roles_private_parts_moved_workers_and_archives() {
+        let db = SqliteRepository::open_in_memory().unwrap();
+        let primary = db.create_session(&NewSession::new("/p", "model")).unwrap();
+        let worker = db
+            .create_session(&NewSession::new("/p", "model").with_parent_id(primary.id))
+            .unwrap();
+        let read = || {
+            db.chat_window_history(primary.id, "/p", primary.created_at)
+                .unwrap()
+        };
+        for role in [Role::System, Role::Tool] {
+            db.append_message(&Message::text(primary.id, role, "private", 1))
+                .unwrap();
+        }
+        db.append_message(&Message::text(worker.id, Role::Assistant, "other chat", 1))
+            .unwrap();
+        db.append_message(&Message::text(primary.id, Role::User, "question", 1))
+            .unwrap();
+        let reply = Message::new(
+            primary.id,
+            Role::Assistant,
+            vec![
+                MessagePart::text("a"),
+                MessagePart::reasoning("private", Some("signature".into())),
+                MessagePart::tool_call("abc", "read", serde_json::json!({"input":"private"})),
+                MessagePart::text("b"),
+            ],
+            2,
+        );
+        db.append_message(&reply).unwrap();
+        db.lock()
+            .unwrap()
+            .execute(
+                "UPDATE message_parts SET payload_json='malformed' WHERE kind!='text'",
+                [],
+            )
+            .unwrap();
+        let mut history = read().unwrap();
+        assert!(!history.truncated);
+        let mut stale = ChatWindowMessage::streaming(reply.id);
+        stale.append("late partial");
+        history.include_stream(stale);
+        assert_eq!(history.messages.len(), 2);
+        assert_eq!(history.messages[0].text, "question");
+        assert_eq!(history.messages[1].text, "a\nb");
+        assert!(!serde_json::to_string(&history.messages)
+            .unwrap()
+            .contains("private"));
+        assert!(db
+            .chat_window_history(primary.id, "/p", primary.created_at + 1)
+            .unwrap()
+            .is_none());
+        assert!(db
+            .chat_window_history(worker.id, "/p", worker.created_at)
+            .unwrap()
+            .is_none());
+        db.set_session_archived(primary.id, true).unwrap();
+        assert!(read().is_none());
+        db.set_session_archived(primary.id, false).unwrap();
+        assert!(read().is_some());
+        db.move_session_to_workspace(primary.id, "/other").unwrap();
+        assert!(read().is_none());
+    }
+
+    #[test]
+    fn chat_window_caps_total_rows_and_bytes_across_utf8_and_live_text() {
+        let db = SqliteRepository::open_in_memory().unwrap();
+        let s = db.create_session(&NewSession::new("/p", "m")).unwrap();
+        let read = || {
+            db.chat_window_history(s.id, "/p", s.created_at)
+                .unwrap()
+                .unwrap()
+        };
+        for i in 0..=ROWS {
+            db.append_message(&Message::text(s.id, Role::User, i.to_string(), 1))
+                .unwrap();
+        }
+        let mut history = read();
+        assert!(history.truncated);
+        assert_eq!(history.messages.len(), ROWS);
+        assert_eq!(history.messages[0].text, "1");
+        let mut last = ChatWindowMessage::streaming(Uuid::new_v4());
+        last.append(&"x".repeat(PER_MESSAGE - 1));
+        last.append("🙂");
+        last.append("y");
+        assert!(last.clipped);
+        assert_eq!(last.text.len(), PER_MESSAGE - 1);
+        history.include_stream(last);
+        assert_eq!(history.messages.len(), ROWS);
+        assert_eq!(history.messages[0].text, "2");
+        let long = "你".repeat(PER_MESSAGE / 3 + 2);
+        for _ in 0..=TOTAL / PER_MESSAGE {
+            db.append_message(&Message::text(s.id, Role::Assistant, &long, 1))
+                .unwrap();
+        }
+        let mut history = read();
+        assert!(history.truncated);
+        assert!(history
+            .messages
+            .iter()
+            .all(|m| m.clipped && m.text.len() == PER_MESSAGE - 1));
+        assert_eq!(history.messages.len(), TOTAL / PER_MESSAGE);
+        let mut live = ChatWindowMessage::streaming(Uuid::new_v4());
+        live.append(&long);
+        history.include_stream(live);
+        assert_eq!(history.messages.len(), TOTAL / PER_MESSAGE);
+        assert!(history.messages.iter().map(|m| m.text.len()).sum::<usize>() <= TOTAL);
+    }
+}

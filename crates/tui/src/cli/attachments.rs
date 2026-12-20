@@ -56,6 +56,33 @@ impl std::fmt::Debug for PendingFiles {
     }
 }
 
+/// A freshly encoded clipboard PNG. Keep both fields private so the
+/// accounting cannot diverge from the bytes staged on the worker.
+pub(crate) struct ClipboardImage {
+    file: UserAttachment,
+    size: usize,
+}
+
+impl ClipboardImage {
+    pub(crate) fn from_png(png: &[u8]) -> Result<Self, &'static str> {
+        if png.len() > MAX_MESSAGE_IMAGE_BYTES || image_mime_for_bytes(png) != Some("image/png") {
+            return Err("Clipboard image is invalid or too large.");
+        }
+        Ok(Self {
+            file: UserAttachment::Image(ImageAttachment {
+                media_type: "image/png".into(),
+                data: encode_base64(png),
+                name: Some("clipboard.png".into()),
+            }),
+            size: png.len(),
+        })
+    }
+
+    pub(crate) fn attachment(&self) -> &UserAttachment {
+        &self.file
+    }
+}
+
 impl PendingFiles {
     /// Restore stored bytes without resolving names or reopening any file.
     /// The import validator checks every signature, base64 payload, name,
@@ -139,10 +166,7 @@ impl PendingFiles {
         self.0.drain(..).map(|(file, _)| file).collect()
     }
 
-    pub(crate) fn append(&mut self, path: &Path) -> Result<(), CliError> {
-        if self.0.len() >= MAX_MESSAGE_ATTACHMENTS {
-            return Err(too_many());
-        }
+    fn remaining_budget(&self) -> (usize, usize, usize) {
         let mut remaining = MAX_MESSAGE_TOTAL_ATTACHMENT_BYTES;
         let mut image_remaining = MAX_MESSAGE_TOTAL_IMAGE_BYTES;
         let mut images = 0;
@@ -153,6 +177,34 @@ impl PendingFiles {
                 images += 1;
             }
         }
+        (remaining, image_remaining, images)
+    }
+
+    pub(crate) fn clipboard_image_limit(&self) -> Result<usize, &'static str> {
+        let (remaining, image_remaining, images) = self.remaining_budget();
+        let limit = remaining.min(image_remaining).min(MAX_MESSAGE_IMAGE_BYTES);
+        if self.0.len() >= MAX_MESSAGE_ATTACHMENTS || images >= MAX_MESSAGE_IMAGES || limit == 0 {
+            return Err("Attachment limit reached. Use /detach before pasting another image.");
+        }
+        Ok(limit)
+    }
+
+    pub(crate) fn append_clipboard_image(
+        &mut self,
+        image: ClipboardImage,
+    ) -> Result<(), &'static str> {
+        if image.size > self.clipboard_image_limit()? {
+            return Err("Clipboard image exceeds the remaining attachment budget.");
+        }
+        self.0.push((image.file, image.size));
+        Ok(())
+    }
+
+    pub(crate) fn append(&mut self, path: &Path) -> Result<(), CliError> {
+        if self.0.len() >= MAX_MESSAGE_ATTACHMENTS {
+            return Err(too_many());
+        }
+        let (remaining, image_remaining, images) = self.remaining_budget();
         let invalid =
             |message: &str| CliError::Message(format!("cannot attach {path:?}: {message}"));
         let mime = media_type(path)
@@ -160,8 +212,7 @@ impl PendingFiles {
         let limit = if mime == PDF_MEDIA_TYPE {
             MAX_DOCUMENT_BYTES
         } else {
-            images += 1;
-            if images > MAX_MESSAGE_IMAGES {
+            if images >= MAX_MESSAGE_IMAGES {
                 return Err(invalid(&format!(
                     "attach at most {MAX_MESSAGE_IMAGES} images per message"
                 )));
@@ -253,4 +304,47 @@ pub(crate) fn read_opened(file: &File, limit: usize) -> io::Result<Vec<u8>> {
         return Err(io::Error::other("file is empty"));
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_shares_image_and_document_byte_budgets_and_checks_again_on_append() {
+        // Represent prior large files by their accounted sizes. Never allocate
+        // full-sized images or PDFs just to exercise aggregate limits.
+        let png = || {
+            UserAttachment::Image(ImageAttachment {
+                media_type: "image/png".into(),
+                data: String::new(),
+                name: None,
+            })
+        };
+        let pdf = || {
+            UserAttachment::Document(DocumentAttachment {
+                media_type: PDF_MEDIA_TYPE.into(),
+                data: String::new(),
+                name: None,
+            })
+        };
+        let image_total = MAX_MESSAGE_TOTAL_IMAGE_BYTES - 512;
+        let mut staged = PendingFiles(vec![
+            (png(), MAX_MESSAGE_IMAGE_BYTES),
+            (png(), image_total - MAX_MESSAGE_IMAGE_BYTES),
+        ]);
+        assert_eq!(staged.clipboard_image_limit(), Ok(512));
+        staged.0.push((
+            pdf(),
+            MAX_MESSAGE_TOTAL_ATTACHMENT_BYTES - image_total - 256,
+        ));
+        assert_eq!(staged.clipboard_image_limit(), Ok(256));
+        let prepared = |size| ClipboardImage { file: png(), size };
+        assert!(staged.append_clipboard_image(prepared(257)).is_err());
+        assert_eq!(staged.iter().len(), 3);
+        staged.append_clipboard_image(prepared(256)).unwrap();
+        assert!(staged.clipboard_image_limit().is_err());
+        let filled = PendingFiles((0..MAX_MESSAGE_ATTACHMENTS).map(|_| (pdf(), 1)).collect());
+        assert!(filled.clipboard_image_limit().is_err());
+    }
 }

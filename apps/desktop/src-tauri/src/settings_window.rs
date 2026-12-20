@@ -180,7 +180,11 @@ fn permitted(view: &str, window: &str, command: &str) -> bool {
         command,
         "subscribe_settings_window" | "settings_window_action" | "settings_window_control"
     );
-    view == window && ((view == "main" && !child) || (view == LABEL && child))
+    let chat = crate::chat_window::child_command(command);
+    view == window
+        && ((view == "main" && !child && !chat)
+            || (view == LABEL && child)
+            || (crate::chat_window::is_label(view) && chat))
 }
 
 pub(crate) fn scoped<R: Runtime>(
@@ -209,7 +213,7 @@ pub(crate) fn scoped<R: Runtime>(
     }
 }
 
-fn local_document(url: &tauri::Url) -> bool {
+pub(crate) fn local_document(url: &tauri::Url) -> bool {
     let address = (url.scheme(), url.host_str(), url.port());
     let local = matches!(
         address,
@@ -223,7 +227,7 @@ fn local_document(url: &tauri::Url) -> bool {
         && url.fragment().is_none()
 }
 
-fn focus<R: Runtime>(window: &WebviewWindow<R>) -> Result<(), String> {
+pub(crate) fn focus<R: Runtime>(window: &WebviewWindow<R>) -> Result<(), String> {
     window.show().map_err(|_| FAILED)?;
     if window.is_minimized().unwrap_or(true) {
         window.unminimize().map_err(|_| FAILED)?;
@@ -411,6 +415,13 @@ pub(crate) async fn settings_window_control<R: Runtime>(
     if window.label() != LABEL {
         return Err(DENIED.into());
     }
+    control_window(window, control)
+}
+
+pub(crate) fn control_window<R: Runtime>(
+    window: WebviewWindow<R>,
+    control: Control,
+) -> Result<bool, String> {
     match control {
         Control::Drag => window.start_dragging(),
         Control::Minimize => window.minimize(),

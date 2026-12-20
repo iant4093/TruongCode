@@ -91,6 +91,7 @@ use opencode_tui::tui::completions::{collect_commands, list_workspace_files, MAX
 use opencode_tui::tui::{redo_last_snapshot, undo_last_snapshot, UndoError};
 use tokio::sync::Mutex;
 
+mod chat_window;
 mod draft_picks;
 mod reload;
 pub use draft_picks::DraftSelection;
@@ -2870,6 +2871,7 @@ impl AppRuntime {
             state.auto_resumed.insert(session.id);
         }
         state.sync_running_summary();
+        self.sink.refresh_session(session.id);
         let receipt = handoff.map(|permit| (permit.source_id, session.clone(), turn_runtime));
         let inner = Arc::clone(&self.inner);
         let turn_runner = Arc::clone(&runner);
@@ -3344,7 +3346,9 @@ impl AppRuntime {
             .await?
             .repository
             .set_session_archived(id, archived)
-            .map_err(|error| format!("failed to save session archive choice: {error}"))
+            .map_err(|error| format!("failed to save session archive choice: {error}"))?;
+        self.sink.refresh_session(id);
+        Ok(())
     }
 
     /// Recent projects for the project switcher.
@@ -3645,7 +3649,10 @@ impl AppRuntime {
                 continue;
             }
             match runtime.repository.prune_empty_session(id, &title) {
-                Ok(true) => removed.push(id.to_string()),
+                Ok(true) => {
+                    self.sink.refresh_session(id);
+                    removed.push(id.to_string());
+                }
                 Ok(false) => {}
                 Err(error) => {
                     return Err(format!("failed to prune an empty session: {error}"));
@@ -4063,6 +4070,7 @@ impl AppRuntime {
                     .update_session_title(session.id, title)
                     .map_err(|error| format!("failed to rename session {}: {error}", session.id))?
             };
+            self.sink.refresh_session(updated.id);
             state.session = Some(updated);
         }
         self.snapshot().await
@@ -4309,6 +4317,7 @@ impl AppRuntime {
                     return Err(result.err().unwrap_or_else(|| MOVE_SESSION_SAME_WORKSPACE_ERROR.to_owned()));
                 }
             };
+            self.sink.refresh_session(target_id);
             // T81: background shells of the moved subtree belong to the old
             // workspace; stop them so the new workspace starts clean. Other
             // sessions' shells are untouched.
@@ -4846,6 +4855,7 @@ impl AppRuntime {
             let outcome = runtime.repository.apply_rewind(&plan).map_err(|error| {
                 format!("the workspace was restored, but the transcript could not be rewound: {error}")
             })?;
+            self.sink.refresh_session(target_id);
             // T58: snapshot rows of the removed span are gone and the workspace
             // was restored outside the undo/redo flow — start a fresh branch.
             runtime
@@ -4998,6 +5008,7 @@ impl AppRuntime {
             if !deleted {
                 return Err(format!("session `{id}` was not found"));
             }
+            self.sink.refresh_session(id);
             // T58: drop any in-memory undo/redo branch for the deleted session
             // (a cascade may also remove child sessions; their entries rebuild
             // or clear lazily from the database on the next step).

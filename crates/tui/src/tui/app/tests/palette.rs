@@ -90,8 +90,22 @@ async fn palette_consequential_commands_need_an_explicit_separate_review() {
     let owner = host.session_id;
     let initial = host.state.mode;
     for name in [
-        "q", "undo", "redo", "compact", "build", "plan", "fork", "reload", "copy", "exit",
-        "editor", "cd", "rename", "attach", "detach",
+        "q",
+        "undo",
+        "redo",
+        "compact",
+        "build",
+        "plan",
+        "fork",
+        "reload",
+        "copy",
+        "exit",
+        "editor",
+        "cd",
+        "rename",
+        "attach",
+        "detach",
+        "paste-image",
     ] {
         search(&mut host, name).await;
         let row = &menu(&host).rows[0];

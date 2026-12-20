@@ -35,6 +35,7 @@ pub mod browser_har;
 pub mod browser_screenshot;
 pub mod browser_snapshot;
 pub mod browser_tools;
+mod chat_window;
 pub mod clipboard;
 pub mod commands;
 mod diagnostics_capture;
@@ -320,6 +321,7 @@ fn create_main_window<R: tauri::Runtime>(
     let window = builder
         .on_page_load(|window, load| {
             if matches!(load.event(), tauri::webview::PageLoadEvent::Started) {
+                chat_window::disconnect(window.app_handle());
                 settings_window::disconnect(window.app_handle());
             }
         })
@@ -329,6 +331,7 @@ fn create_main_window<R: tauri::Runtime>(
     window.on_window_event(move |event| {
         window_placement::on_event(&handle, event);
         if matches!(event, tauri::WindowEvent::Destroyed) {
+            chat_window::disconnect(&handle);
             settings_window::disconnect(&handle);
         }
     });
@@ -355,8 +358,13 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
         // a generic fs plugin) performs the actual file write.
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
+        .manage(chat_window::Bridge::default())
         .manage(settings_window::Bridge::default())
         .invoke_handler(settings_window::scoped(tauri::generate_handler![
+            chat_window::open_chat_window,
+            chat_window::subscribe_chat_window,
+            chat_window::read_chat_window,
+            chat_window::chat_window_control,
             settings_window::open_settings_window,
             settings_window::sync_settings_window,
             settings_window::subscribe_settings_window,

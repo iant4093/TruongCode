@@ -1,5 +1,5 @@
 use super::*;
-use crate::tui::credentials::{Command, Form};
+use crate::tui::credentials::{Command, Form, Page, Target};
 use crossterm::event::KeyEventKind;
 
 const VALUE: &str = "in-memory-only_95!∆";
@@ -330,6 +330,304 @@ async fn connect_rejects_project_catalog_and_symlinks_into_the_project() {
         submit_draft(&mut host, "/connect").await;
         assert!(host.state.overlay.is_none());
     }
+    assert_local(&host, &provider);
+    provider.shutdown();
+}
+
+async fn review_switch(host: &mut Host) {
+    assert!(draw(host).contains("P Profiles"));
+    host_key_plain(host, KeyCode::Char('p')).await;
+    let status = draw(host);
+    assert!(status.contains("Saved profiles") && status.contains("work · active"));
+    assert!(status.contains("default") && !status.contains(KEY));
+    // The current account cannot be switched to itself.
+    host_key_plain(host, KeyCode::Enter).await;
+    assert!(form(host).reviewed_profile().is_none());
+    host_key_plain(host, KeyCode::Down).await;
+    draw(host);
+    host_key_plain(host, KeyCode::Enter).await;
+    // A second Enter in the same input batch cannot confirm an unseen switch.
+    assert!(press_key(&mut host.state, KeyCode::Enter).is_empty());
+    let review = draw(host);
+    for text in [
+        "Switch saved profile?",
+        "Current · work",
+        "Switch to · default",
+        "all projects",
+        "/reload",
+    ] {
+        assert!(review.contains(text), "missing {text}");
+    }
+    assert!(!review.contains(KEY) && !review.contains("tui-test-key"));
+    assert_eq!(form(host).reviewed_profile(), Some("default"));
+}
+
+fn switch_ticket(host: &mut Host) -> Effect {
+    let effects = press_key(&mut host.state, KeyCode::Enter);
+    assert!(matches!(effects.as_slice(), [Effect::SaveCredentials(_)]));
+    effects.into_iter().next().unwrap()
+}
+
+#[tokio::test]
+async fn reviewed_profile_switch_discovers_models_without_changing_the_chat_or_draft() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let store = fixture.paths.auth_store();
+    store.save_profile("anthropic", "work", KEY).unwrap();
+    let mut host = test_host(&fixture).await;
+    let session = host.session_id;
+    let original = host
+        .runtime
+        .repository
+        .get_session(session)
+        .unwrap()
+        .unwrap();
+    host_type(&mut host, "preserve cursor and draft").await;
+    host_key_plain(&mut host, KeyCode::Left).await;
+    let draft = format!("{:?}", host.state.composer);
+    host_key(&mut host, KeyCode::Char('p'), KeyModifiers::CONTROL).await;
+    host.state.handle_paste("connect");
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    review_switch(&mut host).await;
+    let review = draw(&mut host);
+    assert!(review.contains(&provider.base_url));
+    fork_picker::draw(&mut host, 20, 7);
+    assert!(press_key(&mut host.state, KeyCode::Enter).is_empty());
+    draw(&mut host);
+    let mut repeated = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    repeated.kind = KeyEventKind::Repeat;
+    assert!(host.state.handle_key(repeated, Instant::now()).is_empty());
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert!(draw(&mut host).contains("Saved profiles"));
+    assert_eq!(
+        store.stored_api_key("anthropic").unwrap().as_deref(),
+        Some(KEY)
+    );
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    draw(&mut host);
+    let effect = switch_ticket(&mut host);
+    host.execute_effect(effect.clone()).await;
+    let found = draw(&mut host);
+    for text in [
+        "Available models",
+        "Saved profile switched",
+        "test-model",
+        "test-cheap",
+        "200000 context",
+        "16384 output",
+        "M Open in model picker",
+    ] {
+        assert!(found.contains(text), "missing {text}");
+    }
+    let saved = store.load().unwrap();
+    assert_eq!(
+        saved.providers["anthropic"].profile_names(),
+        ["default", "work"]
+    );
+    assert_eq!(saved.providers["anthropic"].api_key, "tui-test-key");
+    host.execute_effect(effect).await;
+    host_key_plain(&mut host, KeyCode::Down).await;
+    let selected = draw(&mut host);
+    assert!(selected.contains("100000 context") && selected.contains("8192 output"));
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    host.state.handle_paste(KEY);
+    assert!(form(&host).mask().is_empty());
+    assert!(draw(&mut host).contains("Available models"));
+    host_key_plain(&mut host, KeyCode::Char('m')).await;
+    let focused = host.state.selected_model().unwrap();
+    assert_eq!(focused.id, "test-cheap");
+    assert_eq!(focused.provider, "anthropic");
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert_eq!(host.state.model_id, "test-model");
+    assert_eq!(host.session_id, session);
+    assert_eq!(
+        host.runtime
+            .repository
+            .get_session(session)
+            .unwrap()
+            .unwrap()
+            .model_id,
+        original.model_id
+    );
+    assert_eq!(format!("{:?}", host.state.composer), draft);
+    assert_local(&host, &provider);
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn switch_rejects_changed_account_source_destination_or_pending_turn() {
+    use opencode_core::{PermissionAction, PermissionRequest};
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let store = fixture.paths.auth_store();
+    store.save_profile("anthropic", "work", KEY).unwrap();
+    let mut host = test_host(&fixture).await;
+    let paths = host.runtime.loaded.paths.clone();
+    for reason in [
+        "same-label",
+        "catalog",
+        "auth",
+        "session",
+        "permission",
+        "busy",
+        "pending",
+    ] {
+        submit_draft(&mut host, "/connect").await;
+        review_switch(&mut host).await;
+        let effect = switch_ticket(&mut host);
+        match reason {
+            "same-label" => {
+                store
+                    .save_profile("anthropic", "default", "rotated-inactive")
+                    .unwrap();
+                store.switch_profile("anthropic", "work").unwrap();
+            }
+            "catalog" => {
+                let file = fixture.state_root.join("models.toml");
+                std::fs::copy(paths.model_catalog.as_ref().unwrap(), &file).unwrap();
+                host.runtime.loaded.paths.model_catalog = Some(file);
+            }
+            "auth" => {
+                let file = fixture.state_root.join("auth.toml");
+                std::fs::copy(&paths.auth_file, &file).unwrap();
+                host.runtime.loaded.paths.auth_file = file;
+                host.runtime.loaded.paths.data_dir = fixture.state_root.clone();
+            }
+            "session" => host.state.session_id = Some(Uuid::new_v4()),
+            "permission" => host.state.present_permission(PermissionRequest {
+                id: Uuid::new_v4(),
+                session_id: host.session_id,
+                action: PermissionAction::Read,
+                target: "pending".into(),
+                description: None,
+            }),
+            "pending" => host.state.followups.begin(host.session_id, 9, false),
+            _ => host.state.busy = true,
+        }
+        host.execute_effect(effect).await;
+        assert_eq!(
+            store.load().unwrap().providers["anthropic"].active_profile(),
+            "work",
+            "{reason}"
+        );
+        if reason == "auth" {
+            assert_eq!(
+                host.runtime
+                    .loaded
+                    .paths
+                    .auth_store()
+                    .load()
+                    .unwrap()
+                    .providers["anthropic"]
+                    .active_profile(),
+                "work"
+            );
+        }
+        if reason == "permission" {
+            assert!(host.state.pending_permission.is_some());
+        }
+        host.state.pending_permission = None;
+        host.state.session_id = Some(host.session_id);
+        host.state.busy = false;
+        host.state.followups.pause();
+        host.runtime.loaded.paths = paths.clone();
+        assert!(host.state.overlay.is_none(), "{reason}");
+    }
+    assert_local(&host, &provider);
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn connect_key_discovery_keeps_only_usable_models_for_the_reviewed_provider() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let catalog = fixture.paths.model_catalog.as_ref().unwrap();
+    let mut content = std::fs::read_to_string(catalog).unwrap();
+    content.push_str("\n[[providers]]\nid='second'\nkind='openai_compat'\nbase_url='http://127.0.0.1:1/v1'\napi_key_env='TRUONGCODE_TUI_SECOND_KEY'\n");
+    for (id, p, retired) in [
+        ("other-model", "second", false),
+        ("old-model", "anthropic", true),
+        ("hidden-model-secret", "anthropic", false),
+    ] {
+        content.push_str(&format!("\n[[models]]\nid='{id}'\nprovider='{p}'\ncontext_window=1400\nmax_output=300\ninput_cost_per_mtok=1.0\noutput_cost_per_mtok=2.0\n"));
+        if retired {
+            content.push_str("retired_replacement='test-model'\n");
+        }
+    }
+    std::fs::write(catalog, content).unwrap();
+    fixture
+        .paths
+        .auth_store()
+        .save_api_key("second", "hidden-model-secret")
+        .unwrap();
+    let mut host = test_host(&fixture).await;
+    submit_draft(&mut host, "/connect").await;
+    draw(&mut host);
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    host.handle_terminal_event(Event::Paste(KEY.into())).await;
+    let effect = confirm(&mut host);
+    host.execute_effect(effect).await;
+    let view = draw(&mut host);
+    assert!(view.contains("Available models") && view.contains("Key saved locally"));
+    let Some(Page::Models(menu)) = &form(&host).page else {
+        panic!("post-connect list")
+    };
+    assert_eq!(
+        menu.models
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect::<Vec<_>>(),
+        ["test-model", "test-cheap"]
+    );
+    assert!(form(&host).mask().is_empty());
+    assert!(!view.contains(KEY));
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert!(host.state.overlay.is_none());
+    assert_eq!(host.state.model_id, "test-model");
+    assert_local(&host, &provider);
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn profile_list_hides_credential_labels_and_disables_environment_overrides() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let store = fixture.paths.auth_store();
+    store
+        .save_profile("anthropic", KEY, "mislabelled-profile")
+        .unwrap();
+    store.save_profile("anthropic", "work", KEY).unwrap();
+    let mut host = test_host(&fixture).await;
+    submit_draft(&mut host, "/connect").await;
+    let Overlay::Credentials(form) = &mut host.state.overlay else {
+        panic!("provider picker")
+    };
+    let Target::Providers { rows, selected } = &mut form.target else {
+        panic!("provider rows")
+    };
+    assert_eq!(rows[*selected].profiles, ["work", "default"]);
+    rows[*selected].environment = true;
+    draw(&mut host);
+    host_key_plain(&mut host, KeyCode::Char('p')).await;
+    let status = draw(&mut host);
+    assert!(status.contains("environment key takes precedence") && !status.contains(KEY));
+    host_key_plain(&mut host, KeyCode::Down).await;
+    draw(&mut host);
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    draw(&mut host);
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(draw(&mut host).contains("Saved profiles"));
+    assert_eq!(
+        store.load().unwrap().providers["anthropic"].active_profile(),
+        "work"
+    );
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    host.runtime.loaded.paths.data_dir = fixture.workspace.clone();
+    host.runtime.loaded.paths.auth_file = fixture.workspace.join("auth.toml");
+    submit_draft(&mut host, "/connect").await;
+    assert!(host.state.overlay.is_none());
+    assert!(!fixture.workspace.join("auth.toml").exists());
     assert_local(&host, &provider);
     provider.shutdown();
 }

@@ -66,6 +66,8 @@ import {
   getAppVersion,
   getComposerMenu,
   closedChatOwners,
+  openChatWindow,
+  type ChatWindowTarget,
   getHomeOverview,
   getSessionArchives,
   getSettingsOverview,
@@ -250,6 +252,7 @@ import {
   type ContextMenuItem,
 } from './components/ContextMenu';
 import { useSettingsWindow, type SettingsWindowTab } from './lib/settingsWindow';
+import { chatWindowTarget, sameChatWindowTarget } from './lib/chatWindow';
 import { useTypeToCompose } from './lib/typeToCompose';
 import { Composer } from './components/Composer';
 import { ShellComposer } from './components/ShellComposer';
@@ -933,6 +936,9 @@ interface AppState {
   remoteBusy: boolean;
   /** App-wide command palette (⌘K / ⇧⌘P; Ctrl+K / Ctrl+Shift+P elsewhere). */
   paletteOpen: boolean;
+  /** Captured when the menu opens. Never redirect an old action to another chat. */
+  chatWindowOrigin: ChatWindowTarget | null;
+  openingChatWindow: ChatWindowTarget | null;
   paletteMode: PaletteMode;
   /** Rename session dialog (Ctrl+R, palette, `/rename`). */
   renameOpen: boolean;
@@ -1492,6 +1498,8 @@ function initialAppState(): AppState {
     remoteError: null,
     remoteBusy: false,
     paletteOpen: false,
+    chatWindowOrigin: null,
+    openingChatWindow: null,
     paletteMode: 'all',
     renameOpen: false,
     renameTarget: null,
@@ -1770,6 +1778,10 @@ export function App() {
     const changedOwner = !sameComposerOrigin(previous.board, next.board) ||
       workerParentId(previous.board) !== workerParentId(next.board) ||
       next.phase !== previous.phase || next.setupReconfigure !== previous.setupReconfigure;
+    if (next.chatWindowOrigin && (changedOwner || next.view !== 'workbench' ||
+        (!next.paletteOpen && !next.sessionMenu))) {
+      next = { ...next, chatWindowOrigin: null };
+    }
     if (next.findOpen && (changedOwner || next.view !== 'workbench' || next.phase !== 'ready' ||
         next.setupReconfigure || next.questions.pending.length || next.secretRequests.pending.length ||
         currentPermission(next.board.permissions))) {
@@ -7048,6 +7060,8 @@ export function App() {
     }
     update((s) => ({
       ...s,
+      chatWindowOrigin: isTauri() && sessionId === cur.board.activeSessionId
+        ? chatWindowTarget(cur, override?.session, override?.workspacePath) : null,
       sessionMenu: {
         sessionId,
         anchor,
@@ -7082,6 +7096,10 @@ export function App() {
   function handleSessionAction(action: SessionActionId) {
     const menu = ref.current.sessionMenu;
     if (menu === null) return;
+    if (action === 'chat-window') {
+      void launchChatWindow('menu');
+      return;
+    }
     const sessionId = menu.sessionId;
     const board = ref.current.board;
     const session =
@@ -8700,6 +8718,7 @@ export function App() {
     update((s) => ({
       ...s,
       paletteOpen: true,
+      chatWindowOrigin: isTauri() ? chatWindowTarget(cur) : null,
       projectMenuAnchor: null,
       worktreeMenuAnchor: null,
       worktreeCreateError: null,
@@ -10359,6 +10378,7 @@ export function App() {
   function runPaletteCommand(id: PaletteCommandId) {
     const cur = ref.current;
     switch (id) {
+      case 'chat-window': return void launchChatWindow('palette');
       case 'open-project': return switchPalette('quick');
       case 'search-commands': return switchPalette('commands');
       case 'select-project': return switchPalette('projects');
@@ -11949,6 +11969,40 @@ export function App() {
   }
   function handleRemoteTailscaleDisable(): void {
     void runRemoteAction(() => disableRemoteTailscale());
+  }
+
+  function chatWindowBlocked(cur: AppState) {
+    if (cur.view !== 'workbench' || !cur.chatWindowOrigin ||
+        !sameChatWindowTarget(cur.chatWindowOrigin, chatWindowTarget(cur))) {
+      return 'Open a visible primary chat';
+    }
+    if (cur.openingChatWindow) return 'Opening chat window';
+    if (settingsActionLocked(cur) || cur.permissionPending || cur.worktreeBusy || cur.renameOpen ||
+        cur.moveTarget || cur.deleteTarget || cur.rewindTarget) return 'Another action is in progress';
+  }
+
+  async function launchChatWindow(source: 'palette' | 'menu') {
+    const cur = ref.current;
+    const target = cur.chatWindowOrigin;
+    if (!target || !isTauri() || target !== state.chatWindowOrigin || chatWindowBlocked(cur)) return;
+    if (source === 'menu') {
+      if (cur.sessionMenu !== state.sessionMenu || cur.sessionMenu?.sessionId !== target.sessionId) return;
+      closeSessionMenu(true);
+    } else {
+      if (!cur.paletteOpen) return;
+      closePalette(false);
+    }
+    update((s) => ({ ...s, openingChatWindow: target }));
+    try {
+      await openChatWindow(target);
+    } catch {
+      const now = ref.current;
+      if (now.composerOwner === cur.composerOwner && sameChatWindowTarget(target, chatWindowTarget(now))) {
+        pushToast('error', 'Could not open the chat window. Check that this chat is still available.');
+      }
+    } finally {
+      update((s) => s.openingChatWindow === target ? { ...s, openingChatWindow: null } : s);
+    }
   }
 
   function settingsWindowLocked(cur: AppState) {
@@ -14036,6 +14090,7 @@ export function App() {
     canGoForward,
     settingsLocked: navigationLocked(state),
     settingsWindow: isTauri() ? { blocked: settingsWindow.pending || settingsWindowLocked(state) } : undefined,
+    chatWindow: isTauri() ? { blocked: chatWindowBlocked(state) } : undefined,
     titleGenerationBlocked: titleGenerationBlocked(state),
     shellMode: state.shellMode,
     promptModeBlocked: state.shellMode ? undefined : shellModeBlocked(state),
@@ -16061,6 +16116,8 @@ export function App() {
           muted={isSessionMuted(state.sessionUi, sessionMenuSession.id)}
           hidden={isSessionHidden(state.sessionUi, sessionMenuSession.id)}
           crossProject={sessionMenuCrossProject}
+          chatWindow={state.chatWindowOrigin?.sessionId === sessionMenuSession.id
+            ? { blocked: chatWindowBlocked(state) } : undefined}
           running={sessionMenuRunning}
           stopping={sessionMenuStopping}
           onClose={(restoreFocus) => closeSessionMenu(restoreFocus)}

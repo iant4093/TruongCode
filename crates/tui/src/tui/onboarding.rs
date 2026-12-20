@@ -1,10 +1,7 @@
 //! Missing-key onboarding for interactive CLI launches. No runtime, agent,
 //! session or tool is active while the credential form owns the terminal.
-use std::{
-    collections::HashMap,
-    fs, io,
-    path::{Path, PathBuf},
-};
+use super::credentials::catalog::user_destination;
+use std::{collections::HashMap, fs, path::PathBuf};
 
 use crossterm::event::{Event, EventStream, KeyCode, KeyEventKind, KeyModifiers};
 use futures::StreamExt;
@@ -64,33 +61,6 @@ impl Destination {
             auth,
         })
     }
-}
-
-// An empty first-run data directory need not exist yet. Pin the resolved
-// parent path without creating anything, including on Escape.
-fn user_destination(path: &Path) -> Result<PathBuf, &'static str> {
-    if !path.is_absolute()
-        || path
-            .components()
-            .any(|part| part == std::path::Component::ParentDir)
-    {
-        return Err(AUTH);
-    }
-    match fs::symlink_metadata(path) {
-        Ok(info) if info.is_file() => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        _ => return Err(AUTH),
-    }
-    for parent in path.ancestors().skip(1) {
-        match fs::canonicalize(parent) {
-            Ok(dir) if dir.is_dir() => {
-                return Ok(dir.join(path.strip_prefix(parent).map_err(|_| AUTH)?));
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            _ => return Err(AUTH),
-        }
-    }
-    Err(AUTH)
 }
 
 struct Setup {
@@ -312,7 +282,7 @@ impl Setup {
             let value = self.form.validated_value()?;
             current
                 .auth_store()
-                .save_api_key(&provider.id, value)
+                .save_api_key_if_current(&provider.id, value, provider.revision.as_ref())
                 .map_err(|_| AUTH)?;
         }
         if let Some(pending) = pending {

@@ -87,6 +87,7 @@ impl Row {
             Queue => ("Review queued prompts", "Prompt", "Ctrl+X Q"),
             Skills => ("Insert a skill", "Prompt", "F5"),
             Attach => ("Attach an image or PDF", "Prompt", ""),
+            PasteImage => ("Paste image from clipboard", "Prompt", "Ctrl+X Y"),
             Detach => ("Remove an attachment", "Prompt", ""),
             Media => ("Browse images and PDFs", "Prompt", "Ctrl+X I"),
             Editor => ("Edit in external editor", "Prompt", "Ctrl+X E"),
@@ -117,6 +118,7 @@ impl Row {
                         | Plan
                         | Build
                         | Attach
+                        | PasteImage
                         | Detach
                         | Cd
                         | Reload
@@ -259,7 +261,8 @@ impl Row {
         if self.prepare()
             && (!state.composer.is_empty()
                 || state.composer.has_recall_draft()
-                || state.has_files() && !matches!(self.action, Action::Native(Attach | Detach)))
+                || state.has_files()
+                    && !matches!(self.action, Action::Native(Attach | PasteImage | Detach)))
         {
             return Some("Draft kept. Finish editing or use F9 to stash first.");
         }
@@ -273,6 +276,9 @@ impl Row {
             }
             Action::Setting(_) => "Open the setting without changing it.",
             Action::Locate(_) => "Find this exact session ID in the current workspace.",
+            Action::Native(Builtin::PasteImage) => {
+                "Press Enter again to read the local clipboard. Ctrl+X Y keeps your draft."
+            }
             Action::Native(Builtin::Fast) => {
                 "Review price and eligibility. A separate confirmation is required."
             }

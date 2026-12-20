@@ -2,6 +2,9 @@
 //! or an opaque, single-use ticket may cross the effect boundary.
 
 pub(super) mod catalog;
+mod profiles;
+
+pub(super) use profiles::{Discovery, Model, Page};
 
 use std::{fmt, path::PathBuf};
 
@@ -69,6 +72,9 @@ pub(super) struct Provider {
     pub id: String,
     pub origin: String,
     pub profile: String,
+    pub profiles: Vec<String>,
+    pub revision: Option<opencode_integrations::config::AuthRevision>,
+    pub location: std::sync::Arc<catalog::Location>,
     pub stored: bool,
     pub environment: bool,
 }
@@ -92,6 +98,7 @@ pub struct Form {
     pub(super) workspace: PathBuf,
     pub(super) target: Target,
     pub(super) entering_value: bool,
+    pub(super) page: Option<Page>,
     pub(super) visible: bool,
     pub(super) error: Option<&'static str>,
     pub(super) ticket: Option<Uuid>,
@@ -114,6 +121,7 @@ impl Form {
             workspace,
             target,
             entering_value,
+            page: None,
             visible: false,
             error: None,
             ticket: None,
@@ -155,6 +163,9 @@ impl Form {
         }
         self.error = None;
         self.visible = false;
+        if self.page.is_some() {
+            return;
+        }
         if self.entering_value {
             if text.len() > MAX_ENV_SECRET_VALUE_BYTES.saturating_sub(self.value.len())
                 || text.chars().any(char::is_control)
@@ -268,7 +279,7 @@ impl AppState {
         let Some(session) = self.session_id else {
             return vec![];
         };
-        if !self.workspace_idle(session) {
+        if !self.workspace_idle(session) || self.followups.running(session) {
             self.push_notice(
                 NoticeKind::Warning,
                 "Use credential setup from an idle primary chat.",
@@ -311,14 +322,13 @@ impl AppState {
 
     pub(super) fn credential_owner(&self) -> bool {
         matches!(&self.overlay, Overlay::Credentials(form)
-            if self.tab_idle() && self.worker_parent.is_none()
+            if self.tab_idle() && self.worker_parent.is_none() && !self.followups.running(form.session)
             && self.session_id == Some(form.session) && self.workspace_root == form.workspace)
     }
 
     pub(super) fn credential_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         self.reset_interrupt();
         if !self.credential_owner()
-            || key.code == KeyCode::Esc
             || key.modifiers == KeyModifiers::CONTROL
                 && matches!(key.code, KeyCode::Char('c' | 'C'))
         {
@@ -326,7 +336,13 @@ impl AppState {
             self.suppress_repeat = true;
             return vec![];
         }
-        if let Overlay::Credentials(form) = &mut self.overlay {
+        if let Some(action) = self.connection_key(key) {
+            return action;
+        }
+        if key.code == KeyCode::Esc {
+            self.close_overlay();
+            self.suppress_repeat = true;
+        } else if let Overlay::Credentials(form) = &mut self.overlay {
             return form.key(key);
         }
         vec![]

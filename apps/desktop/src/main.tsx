@@ -15,6 +15,11 @@ async function mount() {
   // The native label alone selects a surface. A URL or another local WebView
   // must never start a second workbench or load its saved drafts and settings.
   const label = isTauri() ? getCurrentWebview().label : 'main';
+  if (/^chat-[0-9a-f]{32}$/.test(label)) {
+    const { ChatWindow } = await import('./components/ChatWindow');
+    root.render(<React.StrictMode><ChatWindow /></React.StrictMode>);
+    return;
+  }
   if (label === 'settings') {
     const { SettingsWindow } = await import('./components/SettingsWindow');
     root.render(<React.StrictMode><SettingsWindow /></React.StrictMode>);

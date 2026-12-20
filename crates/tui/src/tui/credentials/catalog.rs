@@ -1,11 +1,98 @@
 //! Never collect a key for a catalog controlled by the open project.
-use std::{collections::HashMap, fs, io, net::IpAddr, path::PathBuf};
+use std::{
+    collections::HashMap,
+    fs, io,
+    net::IpAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use opencode_core::ModelCatalog;
 use opencode_integrations::config::{catalog_for, provider_key_env_aliases, ConfigPaths};
 use zeroize::Zeroizing;
 
 use super::Provider;
+
+#[derive(PartialEq, Eq)]
+pub(in crate::tui) struct Location {
+    source: Option<PathBuf>,
+    auth: PathBuf,
+}
+
+// An empty first-run data directory need not exist yet. Pin the resolved
+// parent path without creating anything, including on Escape.
+pub(in crate::tui) fn user_destination(path: &Path) -> Result<PathBuf, &'static str> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+    {
+        return Err(UNAVAILABLE);
+    }
+    match fs::symlink_metadata(path) {
+        Ok(info) if info.is_file() => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        _ => return Err(UNAVAILABLE),
+    }
+    for parent in path.ancestors().skip(1) {
+        match fs::canonicalize(parent) {
+            Ok(dir) if dir.is_dir() => {
+                return Ok(dir.join(path.strip_prefix(parent).map_err(|_| UNAVAILABLE)?));
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            _ => return Err(UNAVAILABLE),
+        }
+    }
+    Err(UNAVAILABLE)
+}
+
+fn location(paths: &ConfigPaths) -> Result<Location, &'static str> {
+    if paths.auth_file != paths.data_dir.join("auth.toml") {
+        return Err(UNAVAILABLE);
+    }
+    // Match the writer's direct-file policy before collecting any key or
+    // loading profile labels. A redirected per-user parent is not a store.
+    for path in [&paths.data_dir, &paths.auth_file] {
+        match fs::symlink_metadata(path) {
+            Ok(info) => {
+                if info.is_symlink() {
+                    return Err(UNAVAILABLE);
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+                    if info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                        return Err(UNAVAILABLE);
+                    }
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            _ => return Err(UNAVAILABLE),
+        }
+    }
+    let auth = user_destination(&paths.auth_file)?;
+    let root = paths
+        .workspace_root
+        .canonicalize()
+        .map_err(|_| UNAVAILABLE)?;
+    if auth.starts_with(&root) {
+        let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+            .and_then(|dir| PathBuf::from(dir).canonicalize().ok());
+        let data = if cfg!(windows) {
+            "AppData/Local/opencode-rs/auth.toml"
+        } else {
+            ".local/share/opencode-rs/auth.toml"
+        };
+        if home.as_ref() != Some(&root) || auth != root.join(data) {
+            return Err("Use the global credential store outside this project.");
+        }
+    }
+    Ok(Location {
+        auth,
+        source: source(paths)?,
+    })
+}
 
 const UNTRUSTED: &str = "Choose a provider catalog outside the project to connect.";
 const UNAVAILABLE: &str =
@@ -82,7 +169,7 @@ pub(in crate::tui) fn provider_rows(
     paths: &ConfigPaths,
     expected: &ModelCatalog,
 ) -> Result<Vec<Provider>, &'static str> {
-    source(paths)?;
+    let location = Arc::new(location(paths)?);
     let current = catalog_for(paths).map_err(|_| "Cannot read the provider catalog.")?;
     if &current != expected {
         return Err("The provider catalog changed. Reload before connecting.");
@@ -109,8 +196,28 @@ pub(in crate::tui) fn provider_rows(
             {
                 return None;
             }
+            let origin = origin(&spec.base_url)?;
+            if auth.contains_saved_key(profile)
+                || auth.contains_saved_key(&spec.id)
+                || auth.contains_saved_key(&origin)
+            {
+                return None;
+            }
+            let profiles = stored
+                .map(|entry| {
+                    entry
+                        .profile_names()
+                        .into_iter()
+                        .filter(|name| valid_id(name) && !auth.contains_saved_key(name))
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
             Some(Provider {
-                origin: origin(&spec.base_url)?,
+                profiles,
+                revision: stored.map(|entry| entry.revision()),
+                location: Arc::clone(&location),
+                origin,
                 id: spec.id.clone(),
                 stored: stored.is_some_and(|entry| !entry.api_key.trim().is_empty()),
                 profile: profile.to_owned(),

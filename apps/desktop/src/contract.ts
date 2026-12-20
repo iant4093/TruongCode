@@ -12,6 +12,51 @@ import type { ImageMime } from './lib/attachments';
 import { captureJson, checkedCapture, type DiagnosticCapture } from './lib/diagnostics';
 import { normalizeUpdateFeed, normalizeUpdateProgress } from './lib/update';
 
+export interface ChatWindowTarget {
+  sessionId: string;
+  workspacePath: string;
+  createdAt: number;
+}
+
+export interface ChatWindowMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  clipped: boolean;
+}
+
+export interface ChatWindowSnapshot {
+  session_id: string;
+  created_at: number;
+  title: string;
+  model_id: string;
+  mode: AgentMode;
+  busy: boolean;
+  truncated: boolean;
+  messages: ChatWindowMessage[];
+}
+
+/** Only the workbench can open a window, and only for its displayed primary. */
+export function openChatWindow({ sessionId, workspacePath, createdAt }: ChatWindowTarget): Promise<void> {
+  return invoke('open_chat_window', { sessionId, workspacePath, createdAt });
+}
+
+/** All child calls are scoped by the native caller label. Notifications carry
+ * no content, and a child can never choose or switch its session ID. */
+export function subscribeChatWindow(receive: (signal: unknown) => void): Promise<ChatWindowSnapshot> {
+  return invoke('subscribe_chat_window', { updates: new Channel(receive) });
+}
+
+export function readChatWindow(): Promise<ChatWindowSnapshot> {
+  return invoke('read_chat_window');
+}
+
+export function chatWindowControl(
+  control: 'drag' | 'minimize' | 'toggleMaximize' | 'isMaximized' | 'close' | 'workbench',
+): Promise<boolean> {
+  return invoke('chat_window_control', { control });
+}
+
 /** Main owns the preferences. The native singleton gets only the display subset. */
 export function openSettingsWindow(
   tab: SettingsWindowTab, preferences: DisplayPrefs, receive: (action: unknown) => void,

@@ -27,6 +27,9 @@ pub const AGENT_EVENT_NAME: &str = "agent-event";
 pub trait EventSink: Send + Sync {
     /// Forward one event (synchronous and non-blocking).
     fn emit(&self, event: &AgentEvent);
+
+    /// Invalidate a session-specific projection after a direct local write.
+    fn refresh_session(&self, _id: uuid::Uuid) {}
 }
 
 /// [`EventSink`] that emits each event as the `"agent-event"` Tauri event.
@@ -45,8 +48,12 @@ impl<R: tauri::Runtime> TauriEventSink<R> {
 }
 
 impl<R: tauri::Runtime> EventSink for TauriEventSink<R> {
+    fn refresh_session(&self, id: uuid::Uuid) {
+        crate::chat_window::refresh(&self.app, id);
+    }
     fn emit(&self, event: &AgentEvent) {
         use tauri::Emitter;
+        crate::chat_window::observe(&self.app, event);
         if let Err(error) = self.app.emit_filter(
             AGENT_EVENT_NAME,
             event,
@@ -85,6 +92,9 @@ impl PermissionCaptureSink {
 }
 
 impl EventSink for PermissionCaptureSink {
+    fn refresh_session(&self, id: uuid::Uuid) {
+        self.inner.refresh_session(id);
+    }
     fn emit(&self, event: &AgentEvent) {
         match event {
             AgentEvent::PermissionRequested { request } => {

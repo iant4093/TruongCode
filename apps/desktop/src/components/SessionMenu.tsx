@@ -12,6 +12,7 @@ import { Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  AppWindow,
   Archive,
   ArchiveRestore,
   ArrowUpRight,
@@ -51,6 +52,7 @@ export const SESSION_MENU_ID = 'session-actions-menu';
 
 const ACTION_ICONS: Record<SessionActionId, typeof Pencil> = {
   open: ArrowUpRight,
+  'chat-window': AppWindow,
   stop: Square,
   rename: Pencil,
   fork: GitFork,
@@ -99,6 +101,7 @@ export function SessionMenu({
   unread,
   muted,
   hidden,
+  chatWindow,
   crossProject = false,
   running = false,
   stopping = false,
@@ -112,6 +115,7 @@ export function SessionMenu({
   point?: ContextMenuPoint;
   session: SessionDto;
   sectionLabel?: string;
+  chatWindow?: { blocked?: string };
   isActive: boolean;
   /** True when the session is currently pinned (label flips to Unpin from top). */
   pinned: boolean;
@@ -142,6 +146,7 @@ export function SessionMenu({
   const title = sessionTitle(session);
   const sections = sessionMenuSections({
     sectionLabel,
+    chatWindow: isActive ? chatWindow : undefined,
     pinned,
     archived,
     unread,

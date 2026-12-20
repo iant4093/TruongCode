@@ -6,7 +6,7 @@ use ratatui::{
     widgets::{Clear, Paragraph},
 };
 
-use crate::tui::credentials::{Form, Target};
+use crate::tui::credentials::{Form, Page, Target};
 
 use super::{centered_rect, modal_block, render_text_block, truncate_display, Frame, Rect, Theme};
 
@@ -70,6 +70,105 @@ fn content(
                 Style::new().fg(theme.warning),
             );
         }
+    }
+    if let (Some(page), Target::Providers { rows, selected }) = (&form.page, &form.target) {
+        let Some(provider) = rows.get(*selected) else {
+            return vec![];
+        };
+        add(
+            &format!("Provider · {} · {}", provider.id, provider.origin),
+            accent,
+        );
+        let count = usize::from(area.height.saturating_sub(13)).clamp(1, 8);
+        match page {
+            Page::Profiles {
+                selected,
+                review: true,
+            } => {
+                let Some(name) = provider.profiles.get(*selected) else {
+                    return vec![];
+                };
+                add(&format!("Current · {}", provider.profile), normal);
+                add(&format!("Switch to · {name}"), accent);
+                add("Changes this provider’s saved account in global auth.toml for all projects. No key is replaced.", normal);
+                add(
+                    "The running provider keeps its current key until /reload.",
+                    quiet,
+                );
+                add("Enter Switch profile    Esc Back", accent);
+            }
+            Page::Profiles {
+                selected,
+                review: false,
+            } => {
+                if provider.environment {
+                    add(
+                        "An environment key takes precedence. Profile switching is unavailable.",
+                        Style::new().fg(theme.warning),
+                    );
+                }
+                if !provider.stored {
+                    add(
+                        "No key is stored. Press Esc to return and Enter to add a key.",
+                        quiet,
+                    );
+                } else {
+                    add(
+                        &format!("Active saved profile · {}", provider.profile),
+                        normal,
+                    );
+                    let start = selected
+                        .saturating_sub(count / 2)
+                        .min(provider.profiles.len().saturating_sub(count));
+                    for (index, name) in
+                        provider.profiles.iter().enumerate().skip(start).take(count)
+                    {
+                        let marker = if index == *selected { "›" } else { " " };
+                        let active = if name == &provider.profile {
+                            " · active"
+                        } else {
+                            ""
+                        };
+                        add(
+                            &truncate_display(&format!("{marker} {name}{active}"), width),
+                            if index == *selected { accent } else { normal },
+                        );
+                    }
+                }
+                if !provider.environment && provider.stored && provider.profiles.len() > 1 {
+                    add("↑ ↓ Choose    Enter Review switch    Esc Back", quiet);
+                } else {
+                    add("Esc Back", quiet);
+                }
+            }
+            Page::Models(menu) => {
+                add(menu.notice, normal);
+                add("Your chat and model are unchanged.", quiet);
+                let start = menu
+                    .selected
+                    .saturating_sub(count / 2)
+                    .min(menu.models.len().saturating_sub(count));
+                for (index, model) in menu.models.iter().enumerate().skip(start).take(count) {
+                    let current = index == menu.selected;
+                    let marker = if current { "›" } else { " " };
+                    add(
+                        &truncate_display(&format!("{marker} {}", model.id), width),
+                        if current { accent } else { normal },
+                    );
+                }
+                if let Some(model) = menu.models.get(menu.selected) {
+                    add(
+                        &format!(
+                            "{} · {} context · {} output",
+                            model.id, model.context, model.output
+                        ),
+                        quiet,
+                    );
+                }
+                add("↑ ↓ Browse    M Open in model picker    Esc Done", accent);
+            }
+        }
+        return lines;
     }
     match &form.target {
         Target::Providers { rows, selected } if !form.entering_value => {
@@ -142,7 +241,10 @@ fn content(
                     quiet,
                 );
             } else {
-                add("↑ ↓ Select    Enter Continue    Esc Cancel", quiet);
+                add(
+                    "↑ ↓ Select    Enter Add or replace key    P Profiles    Esc Cancel",
+                    quiet,
+                );
             }
             return lines;
         }
@@ -265,9 +367,12 @@ pub(in crate::tui) fn draw_startup(frame: &mut Frame, form: &mut Form, startup: 
 }
 
 pub(super) fn draw(frame: &mut Frame, area: Rect, form: &Form, theme: &Theme) {
-    let title = match &form.target {
-        Target::Providers { .. } => "Connect a provider",
-        Target::Secret { .. } => "Save a shell secret",
+    let title = match (&form.target, &form.page) {
+        (_, Some(Page::Profiles { review: true, .. })) => "Switch saved profile?",
+        (_, Some(Page::Profiles { .. })) => "Saved profiles",
+        (_, Some(Page::Models(_))) => "Available models",
+        (Target::Providers { .. }, _) => "Connect a provider",
+        (Target::Secret { .. }, _) => "Save a shell secret",
     };
     draw_dialog(frame, area, title, content(area, form, theme, None), theme);
 }

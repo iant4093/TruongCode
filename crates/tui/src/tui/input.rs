@@ -126,6 +126,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("F2 / Shift+F2", "Next / previous recent model"),
     ("Ctrl+X M or /model", "Find a model · Ctrl+F to favorite it"),
     ("Ctrl+X I or /media", "View attachments · ← / → to browse"),
+    ("Ctrl+X Y or /paste-image", "Stage one local clipboard image · /detach to remove"),
     ("Ctrl+X X or /export", "Save visible prompts and replies · Ctrl+Y confirms"),
     ("Ctrl+X B or /fork", "Branch before a prompt · /fork N copies through N"),
     ("/lineage", "Open a fork’s source or a direct copy"),
@@ -352,6 +353,7 @@ impl AppState {
                 match key.code {
                     KeyCode::Char('f' | 'F') => return self.review_fast(false),
                     KeyCode::Char('i' | 'I') => return self.request_media(false),
+                    KeyCode::Char('y' | 'Y') => return self.request_paste_image(false),
                     KeyCode::Char(ch @ ('a' | 'A' | 'n' | 'N' | 'h' | 'H'))
                         if key.kind == KeyEventKind::Press =>
                     {
@@ -670,6 +672,9 @@ impl AppState {
         }
 
         if key.code == KeyCode::Enter && !alt && !shift {
+            if let Some(effects) = self.typed_paste_image(key.kind == KeyEventKind::Press) {
+                return effects;
+            }
             if let Some(effects) = self.typed_credentials() {
                 return effects;
             }

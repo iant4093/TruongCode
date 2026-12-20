@@ -152,6 +152,7 @@ const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
   'open-project': FolderOpen,
   settings: SettingsIcon,
   'settings-window': AppWindow,
+  'chat-window': AppWindow,
   'rename-session': Pencil,
   'generate-title': Sparkles,
   'export-session': FileJson,

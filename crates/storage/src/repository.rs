@@ -39,8 +39,10 @@ use uuid::Uuid;
 
 use crate::migrations::{LATEST_SCHEMA_VERSION, MIGRATIONS};
 
+mod chat_window;
 mod move_session;
 mod worker_tree;
+pub use chat_window::{ChatWindowHistory, ChatWindowMessage};
 pub use move_session::SessionMoveReview;
 
 // Read-modify-write transactions reserve the writer slot before their

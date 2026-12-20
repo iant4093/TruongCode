@@ -65,6 +65,7 @@ use crate::tui::state::{
 use crate::tui::terminal::TuiTerminal;
 use crate::tui::{redo_last_snapshot, undo_last_snapshot, TuiError, TuiOptions, UndoError};
 
+mod clipboard;
 #[path = "credentials_host.rs"]
 mod credentials_host;
 #[path = "excerpt_host.rs"]
@@ -130,6 +131,10 @@ struct SubtaskOutcome {
 
 /// Results sent back from background turn / compaction tasks.
 enum Background {
+    Clipboard {
+        id: Uuid,
+        image: Result<crate::cli::attachments::ClipboardImage, &'static str>,
+    },
     Mcp {
         ticket: Uuid,
         outcome: Box<opencode_integrations::mcp::McpServerOutcome>,
@@ -187,6 +192,7 @@ pub(crate) struct Host {
     bg_tx: mpsc::UnboundedSender<Background>,
     bg_rx: mpsc::UnboundedReceiver<Background>,
     active_preview: Option<Uuid>,
+    active_clipboard: Option<clipboard::Active>,
     active_excerpt: Option<excerpt_host::Active>,
     file_index: search_host::Index,
     job_seq: u64,
@@ -503,6 +509,7 @@ impl Host {
             bg_tx,
             bg_rx,
             active_preview: None,
+            active_clipboard: None,
             active_excerpt: None,
             file_index,
             job_seq: 0,
@@ -531,6 +538,19 @@ impl Host {
             self.state.push_notice(
                 NoticeKind::Warning,
                 "Open /connect or /secret in the terminal. Startup arguments are not accepted.",
+            );
+            return;
+        }
+        if prompt
+            .split_whitespace()
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case("/paste-image"))
+        {
+            // The synthetic Enter below is not permission to read the
+            // clipboard. Require a fresh interactive composer action.
+            self.state.push_notice(
+                NoticeKind::Warning,
+                "Use /paste-image or Ctrl+X Y in the terminal to read the clipboard.",
             );
             return;
         }
@@ -755,6 +775,9 @@ impl Host {
     }
 
     async fn handle_terminal_event(&mut self, event: Event) {
+        if self.interrupt_clipboard(&event) {
+            return;
+        }
         match event {
             Event::Key(key) => {
                 let prior_view = self.state.view;
@@ -939,6 +962,7 @@ impl Host {
                     | Effect::ForkPicker { .. }
                     | Effect::SendCommand(_)
                     | Effect::AttachFile { .. }
+                    | Effect::PasteImage { .. }
                     | Effect::Queue(_)
                     | Effect::Steer { .. }
                     | Effect::BackgroundShells { .. }
@@ -1054,6 +1078,9 @@ impl Host {
                     };
                     self.state.push_notice(NoticeKind::Info, notice);
                 }
+            }
+            Effect::PasteImage { session, slash } => {
+                self.start_clipboard(session, slash, super::clipboard::image::read);
             }
             Effect::AttachFile { session, path } => {
                 if self.session_id != session || self.state.busy {
@@ -2761,6 +2788,7 @@ impl Host {
 
     async fn handle_background(&mut self, message: Background) {
         match message {
+            Background::Clipboard { id, image } => self.finish_clipboard(id, image),
             Background::Mcp { ticket, outcome } => self.finish_mcp(ticket, *outcome),
             Background::Files { id, result } => self.file_results(id, result),
             Background::Stats { id, report } => {
@@ -3044,6 +3072,7 @@ pub(crate) fn report_mcp_outcomes(runtime: &Runtime) {
 
 #[cfg(test)]
 mod tests {
+    mod clipboard_image;
     mod credentials;
     mod debug;
     mod diagnostics;
@@ -5327,6 +5356,9 @@ mod tests {
             Background::UserShell { .. } => panic!("expected a turn result, got a local command"),
             Background::Compact { .. } => panic!("expected a turn result, got compaction"),
             Background::ShellCompleted { .. } => panic!("expected a turn result, got shell wakeup"),
+            Background::Clipboard { .. } => {
+                panic!("expected a turn result, got a clipboard response")
+            }
             Background::Media { .. } => panic!("expected a turn result, got a preview"),
             Background::Excerpt { .. } => panic!("expected a turn result, got file lines"),
             Background::Mcp { .. } => panic!("expected a turn result, got MCP"),
@@ -5353,6 +5385,9 @@ mod tests {
                 panic!("expected a subtask result, got a local command")
             }
             Background::Compact { .. } => panic!("expected a subtask result, got compaction"),
+            Background::Clipboard { .. } => {
+                panic!("expected a turn result, got a clipboard response")
+            }
             Background::Media { .. } => panic!("expected a subtask result, got a preview"),
             Background::Excerpt { .. } => panic!("expected a subtask result, got file lines"),
             Background::Mcp { .. } => panic!("expected a subtask result, got MCP"),

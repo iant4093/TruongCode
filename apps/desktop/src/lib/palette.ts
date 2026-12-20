@@ -53,6 +53,7 @@ export type PaletteCommandId =
   | 'open-project'
   | 'settings'
   | 'settings-window'
+  | 'chat-window'
   | 'rename-session'
   | 'generate-title'
   | 'export-session'
@@ -141,6 +142,7 @@ export interface PaletteCommandInput {
   canGoForward?: boolean;
   settingsLocked?: boolean;
   settingsWindow?: { blocked: boolean };
+  chatWindow?: { blocked?: string };
   textRenderingBlocked?: string;
   artifactsBlocked?: string;
   diagnosticsBlocked?: string;
@@ -317,6 +319,14 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
       keywords: ['preferences', 'config', 'configuration'],
       shortcut: hints.settings,
     },
+    ...(input.chatWindow ? [{
+      id: 'chat-window' as const,
+      label: 'Open chat in a new window',
+      description: 'Follow a read-only transcript while you work',
+      keywords: ['window', 'session', 'pop out', 'detached', 'live', 'transcript'],
+      disabled: !!(primaryOnly ?? input.chatWindow.blocked),
+      disabledReason: primaryOnly ?? input.chatWindow.blocked,
+    }] : []),
     ...(input.settingsWindow ? [{
       id: 'settings-window' as const,
       label: 'Open display settings in a new window',

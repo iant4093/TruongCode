@@ -205,6 +205,8 @@ pub enum Effect {
     },
     /// Stage a local image or PDF without starting a turn.
     AttachFile { session: Uuid, path: PathBuf },
+    /// Read an image only after an explicit user action in this prompt.
+    PasteImage { session: Uuid, slash: bool },
     /// T98: run a typed custom command's expanded prompt with its
     /// per-invocation agent/model/plan/subtask overrides.
     SendCommand(CommandInvocation),
@@ -4026,6 +4028,13 @@ impl AppState {
                         } else {
                             self.overlay = Overlay::ConfirmExit;
                         }
+                        Vec::new()
+                    }
+                    BuiltinCommand::PasteImage => {
+                        // Completion (including Tab and fuzzy matches) only
+                        // prepares the command. It never reads the clipboard.
+                        self.composer.set_text("/paste-image");
+                        self.suppress_repeat = true;
                         Vec::new()
                     }
                     BuiltinCommand::Cd

@@ -174,6 +174,8 @@ pub enum BuiltinCommand {
     Agent,
     /// Stage an explicit local file for the next prompt.
     Attach,
+    /// Explicit request to stage a local clipboard image.
+    PasteImage,
     /// Remove a staged file by index or clear all staged files.
     Detach,
     /// Fork the entire chat or a selected turn prefix.
@@ -242,7 +244,7 @@ pub enum BuiltinCommand {
 
 impl BuiltinCommand {
     /// Every built-in command in palette order.
-    pub const ALL: [BuiltinCommand; 42] = [
+    pub const ALL: [BuiltinCommand; 43] = [
         BuiltinCommand::Plan,
         BuiltinCommand::Build,
         BuiltinCommand::Compact,
@@ -285,6 +287,7 @@ impl BuiltinCommand {
         BuiltinCommand::Mcps,
         BuiltinCommand::Connect,
         BuiltinCommand::Secret,
+        BuiltinCommand::PasteImage,
     ];
 
     pub(super) fn yields_to_custom(self) -> bool {
@@ -334,6 +337,7 @@ impl BuiltinCommand {
             BuiltinCommand::Sessions => "sessions",
             BuiltinCommand::Agent => "agent",
             BuiltinCommand::Attach => "attach",
+            BuiltinCommand::PasteImage => "paste-image",
             BuiltinCommand::Detach => "detach",
             BuiltinCommand::Fork => "fork",
             BuiltinCommand::Timeline => "timeline",
@@ -382,6 +386,7 @@ impl BuiltinCommand {
             BuiltinCommand::Sessions => "Filter, open, rename or delete workspace sessions",
             BuiltinCommand::Agent => "Switch the active primary agent (T98)",
             BuiltinCommand::Attach => "Stage an image or PDF by path",
+            BuiltinCommand::PasteImage => "Stage a local clipboard image without sending",
             BuiltinCommand::Detach => "Remove a staged file by number or all",
             BuiltinCommand::Timeline => "Jump to a prompt · Alt+↑/↓ previous or next prompt",
             BuiltinCommand::Find => "Find messages in this chat · Ctrl+F or /find text",
@@ -551,6 +556,7 @@ pub fn builtin_commands() -> Vec<SlashCommand> {
                     command,
                     BuiltinCommand::Agent
                         | BuiltinCommand::Attach
+                        | BuiltinCommand::PasteImage
                         | BuiltinCommand::Detach
                         | BuiltinCommand::Fork
                         | BuiltinCommand::Connect
@@ -1417,7 +1423,8 @@ mod tests {
                 "move",
                 "mcps",
                 "connect",
-                "secret"
+                "secret",
+                "paste-image"
             ]
         );
         assert!(palette.iter().all(SlashCommand::is_builtin));
@@ -1441,7 +1448,7 @@ mod tests {
         assert!(redo.contains(&4));
         let agent = filter_slash_commands(&palette, "agent");
         assert_eq!(agent, vec![8]);
-        assert_eq!(filter_slash_commands(&palette, "").len(), 42);
+        assert_eq!(filter_slash_commands(&palette, "").len(), 43);
         assert_eq!(filter_slash_commands(&palette, "mcps").first(), Some(&39));
         assert_eq!(filter_slash_commands(&palette, "debug").first(), Some(&37));
         assert_eq!(

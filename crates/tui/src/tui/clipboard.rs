@@ -1,5 +1,7 @@
 //! Explicit terminal copy commands. Only inspect the already displayed
 //! transcript, never reload history omitted by Mini or copy tool payloads.
+pub(super) mod image;
+
 use std::io::{self, Write};
 
 use super::state::{AppState, CopyTarget, NoticeKind, TranscriptEntry};

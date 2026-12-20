@@ -25,6 +25,9 @@
 //! [`AuthStore::remove_api_key`].
 
 mod backup;
+mod writer;
+
+use writer::Writer;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -34,6 +37,8 @@ use std::path::{Path, PathBuf};
 
 use opencode_core::{ModelCatalog, ProviderSpec};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use super::error::{ConfigError, MissingApiKey};
 use super::fs_util::read_optional_text;
@@ -67,7 +72,35 @@ pub struct AuthProvider {
     inactive_profiles: BTreeMap<String, String>,
 }
 
+/// Opaque, in-memory version of the active profile and its alternatives.
+/// It is never persisted, displayed or accepted as a credential.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AuthRevision([u8; 32]);
+
+impl fmt::Debug for AuthRevision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AuthRevision(<redacted>)")
+    }
+}
+
 impl AuthProvider {
+    /// Capture a review token without retaining a copy of any account key.
+    pub fn revision(&self) -> AuthRevision {
+        let mut digest = Sha256::new();
+        let active = (self.active_profile(), self.api_key.as_str());
+        for (name, key) in std::iter::once(active).chain(
+            self.inactive_profiles
+                .iter()
+                .map(|(name, key)| (name.as_str(), key.as_str())),
+        ) {
+            for value in [name, key] {
+                digest.update((value.len() as u64).to_le_bytes());
+                digest.update(value.as_bytes());
+            }
+        }
+        AuthRevision(digest.finalize().into())
+    }
+
     /// Construct a single-key entry compatible with existing auth files.
     pub fn new(api_key: impl Into<String>) -> Self {
         Self {
@@ -328,6 +361,17 @@ impl AuthStore {
         save_api_key(&self.path, provider_id, key)
     }
 
+    /// Save to the reviewed profile only. A missing revision requires that
+    /// no profile for this provider has appeared since review.
+    pub fn save_api_key_if_current(
+        &self,
+        provider: &str,
+        key: &str,
+        expected: Option<&AuthRevision>,
+    ) -> Result<(), ConfigError> {
+        save_key(&self.path, provider, key, Expected::Reviewed(expected))
+    }
+
     fn invalid(&self, message: &str) -> ConfigError {
         ConfigError::Invalid {
             path: self.path.clone(),
@@ -355,18 +399,39 @@ impl AuthStore {
         if key.trim().is_empty() {
             return Err(self.invalid("API key must not be empty."));
         }
-        let mut auth = self.load()?;
+        let (writer, mut auth) = Writer::open(&self.path)?;
         auth.providers
             .entry(provider.trim().to_owned())
             .or_default()
             .activate(name, key.trim());
-        write_auth_file(&self.path, &auth)
+        write_auth_file(&writer, &auth)
     }
 
     /// Select a stored profile. Environment overrides remain in effect.
     pub fn switch_profile(&self, provider: &str, name: &str) -> Result<(), ConfigError> {
+        self.switch(provider, name, Expected::Any)
+    }
+
+    /// Select a reviewed profile only while the account names, current
+    /// selection and all stored keys for that provider are unchanged.
+    pub fn switch_profile_if_current(
+        &self,
+        provider: &str,
+        name: &str,
+        expected: &AuthRevision,
+    ) -> Result<(), ConfigError> {
+        self.switch(provider, name, Expected::Reviewed(Some(expected)))
+    }
+
+    fn switch(
+        &self,
+        provider: &str,
+        name: &str,
+        expected: Expected<'_>,
+    ) -> Result<(), ConfigError> {
         self.validate_profile(provider, name)?;
-        let mut auth = self.load()?;
+        let (writer, mut auth) = Writer::open(&self.path)?;
+        expected.check(&self.path, auth.providers.get(provider.trim()))?;
         let missing = || self.invalid("No such saved profile. See auth list.");
         let entry = auth
             .providers
@@ -381,13 +446,13 @@ impl AuthStore {
             .filter(|key| !key.trim().is_empty())
             .ok_or_else(missing)?;
         entry.activate(name, &key);
-        write_auth_file(&self.path, &auth)
+        write_auth_file(&writer, &auth)
     }
 
     /// Never silently select a different account when signing out.
     pub fn remove_profile(&self, provider: &str, name: &str) -> Result<(), ConfigError> {
         self.validate_profile(provider, name)?;
-        let mut auth = self.load()?;
+        let (writer, mut auth) = Writer::open(&self.path)?;
         let missing = || self.invalid("No such saved profile. See auth list.");
         let entry = auth
             .providers
@@ -403,7 +468,7 @@ impl AuthStore {
         } else {
             entry.inactive_profiles.remove(name).ok_or_else(missing)?;
         }
-        write_auth_file(&self.path, &auth)
+        write_auth_file(&writer, &auth)
     }
 
     /// Remove a stored provider entry from `auth.toml`.
@@ -411,11 +476,18 @@ impl AuthStore {
     /// Returns `true` when an entry was removed and `false` when the file or
     /// provider was absent (in which case the file is not created/rewritten).
     pub fn remove_api_key(&self, provider_id: &str) -> Result<bool, ConfigError> {
-        let mut auth = self.load()?;
+        if self
+            .path
+            .symlink_metadata()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Ok(false);
+        }
+        let (writer, mut auth) = Writer::open(&self.path)?;
         if auth.providers.remove(provider_id).is_none() {
             return Ok(false);
         }
-        write_auth_file(&self.path, &auth)?;
+        write_auth_file(&writer, &auth)?;
         Ok(true)
     }
 }
@@ -425,8 +497,12 @@ pub fn load_auth_file(path: &Path) -> Result<AuthFile, ConfigError> {
     let Some(source) = read_optional_text(path)? else {
         return Ok(AuthFile::default());
     };
+    parse_auth_file(path, &source)
+}
+
+fn parse_auth_file(path: &Path, source: &str) -> Result<AuthFile, ConfigError> {
     // TOML diagnostics quote the offending line, which can contain a key.
-    toml::from_str(&source).map_err(|_| ConfigError::Parse {
+    toml::from_str(source).map_err(|_| ConfigError::Parse {
         path: path.to_path_buf(),
         message: "Invalid credential file. Check the TOML syntax and provider entries.".to_owned(),
     })
@@ -459,6 +535,34 @@ where
 /// entries are preserved; an invalid TOML auth file is reported as
 /// [`ConfigError::Parse`] rather than overwritten.
 pub fn save_api_key(auth_path: &Path, provider_id: &str, key: &str) -> Result<(), ConfigError> {
+    save_key(auth_path, provider_id, key, Expected::Any)
+}
+
+enum Expected<'a> {
+    Any,
+    Reviewed(Option<&'a AuthRevision>),
+}
+
+impl Expected<'_> {
+    fn check(self, path: &Path, entry: Option<&AuthProvider>) -> Result<(), ConfigError> {
+        if let Self::Reviewed(revision) = self {
+            if entry.map(AuthProvider::revision).as_ref() != revision {
+                return Err(ConfigError::Invalid {
+                    path: path.to_owned(),
+                    message: "The saved provider profile changed. Review it again.".into(),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+fn save_key(
+    auth_path: &Path,
+    provider_id: &str,
+    key: &str,
+    expected: Expected<'_>,
+) -> Result<(), ConfigError> {
     let provider_id = provider_id.trim();
     if provider_id.is_empty() {
         return Err(ConfigError::Invalid {
@@ -473,42 +577,26 @@ pub fn save_api_key(auth_path: &Path, provider_id: &str, key: &str) -> Result<()
             message: format!("API key for provider `{provider_id}` must not be empty"),
         });
     }
-    let mut auth = load_auth_file(auth_path)?;
+    let (writer, mut auth) = Writer::open(auth_path)?;
+    expected.check(auth_path, auth.providers.get(provider_id))?;
     // An ordinary save rotates the selected key without discarding other profiles.
     auth.providers
         .entry(provider_id.to_owned())
         .or_default()
         .api_key = key.to_owned();
-    write_auth_file(auth_path, &auth)
+    write_auth_file(&writer, &auth)
 }
 
-fn write_auth_file(path: &Path, auth: &AuthFile) -> Result<(), ConfigError> {
-    let serialized = toml::to_string_pretty(auth).map_err(|error| ConfigError::Serialize {
-        path: path.to_path_buf(),
-        message: error.to_string(),
-    })?;
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        fs::create_dir_all(parent).map_err(|source| ConfigError::Write {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    }
+fn write_auth_file(writer: &Writer<'_>, auth: &AuthFile) -> Result<(), ConfigError> {
+    let path = &writer.path;
+    let serialized =
+        Zeroizing::new(
+            toml::to_string_pretty(auth).map_err(|_| ConfigError::Serialize {
+                path: path.to_path_buf(),
+                message: "Cannot encode the local credential store.".to_owned(),
+            })?,
+        );
     let temporary_path = temporary_path_for(path);
-    let result = write_temporary_and_rename(&temporary_path, path, serialized.as_bytes());
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary_path);
-    }
-    result
-}
-
-fn write_temporary_and_rename(
-    temporary_path: &Path,
-    target_path: &Path,
-    bytes: &[u8],
-) -> Result<(), ConfigError> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -517,33 +605,41 @@ fn write_temporary_and_rename(
         options.mode(0o600);
     }
     let mut file = options
-        .open(temporary_path)
+        .open(&temporary_path)
         .map_err(|source| ConfigError::Write {
             path: temporary_path.to_path_buf(),
             source,
         })?;
-    file.write_all(bytes).map_err(|source| ConfigError::Write {
-        path: temporary_path.to_path_buf(),
-        source,
-    })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))
+    let result = (|| {
+        file.write_all(serialized.as_bytes())
             .map_err(|source| ConfigError::Write {
                 path: temporary_path.to_path_buf(),
                 source,
             })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|source| ConfigError::Write {
+                    path: temporary_path.to_path_buf(),
+                    source,
+                })?;
+        }
+        file.sync_all().map_err(|source| ConfigError::Write {
+            path: temporary_path.to_path_buf(),
+            source,
+        })?;
+        drop(file);
+        writer.verify()?;
+        fs::rename(&temporary_path, path).map_err(|source| ConfigError::Write {
+            path: path.to_path_buf(),
+            source,
+        })
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary_path);
     }
-    file.sync_all().map_err(|source| ConfigError::Write {
-        path: temporary_path.to_path_buf(),
-        source,
-    })?;
-    drop(file);
-    fs::rename(temporary_path, target_path).map_err(|source| ConfigError::Write {
-        path: target_path.to_path_buf(),
-        source,
-    })
+    result
 }
 
 fn temporary_path_for(path: &Path) -> PathBuf {

@@ -174,7 +174,7 @@ impl AuthStore {
             self.check_profiles(id, &accounts.profiles)?;
         }
 
-        let mut auth = self.load()?;
+        let (writer, mut auth) = super::Writer::open(&self.path)?;
         let mut added = 0;
         let mut skipped = 0;
         for (id, accounts) in backup {
@@ -200,7 +200,7 @@ impl AuthStore {
             }
         }
         if added != 0 {
-            write_auth_file(&self.path, &auth)?;
+            write_auth_file(&writer, &auth)?;
         }
         Ok((added, skipped))
     }
