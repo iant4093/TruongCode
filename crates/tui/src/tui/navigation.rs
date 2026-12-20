@@ -32,6 +32,7 @@ impl AppState {
             "agents" => "agent",
             "models" => "model",
             "projects" | "project" => "open",
+            "mcp" => "mcps",
             "worktree" => "worktrees",
             "tab" => "tabs",
             "queued-prompts" => "queue",
@@ -106,6 +107,7 @@ impl AppState {
             "fast" => return Some(self.review_fast(true)),
             "tabs" => return Some(self.tab_command(args)),
             "stats" => return Some(self.open_stats(args.trim(), true)),
+            "mcps" => return Some(self.request_mcp(args.trim(), true)),
             "debug" => return Some(self.open_debug(args.trim(), true)),
             "diagnostics" => {
                 self.open_diagnostics(args.trim(), true);

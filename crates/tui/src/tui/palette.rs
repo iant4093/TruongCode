@@ -68,6 +68,7 @@ impl Row {
             Fork => ("Fork conversation", "Session", "Ctrl+X B"),
             Open => ("Open a project", "Workspace", "Ctrl+X P"),
             Worktrees => ("Browse Git worktrees", "Workspace", "Ctrl+X W"),
+            Mcps => ("Manage MCP servers", "Assistant", ""),
             Move => ("Move current chat", "Workspace", ""),
             Cd => ("Change working directory", "Workspace", ""),
             Reload => ("Reload workspace", "Workspace", "Ctrl+X R"),
@@ -576,6 +577,7 @@ impl AppState {
                         false,
                     )
                 }
+                Mcps => return self.request_mcp("", false),
                 Move => {
                     return self.workspace_command(Some(WorkspaceList::Move), String::new(), false)
                 }

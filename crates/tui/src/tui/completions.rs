@@ -232,11 +232,13 @@ pub enum BuiltinCommand {
     Debug,
     /// Move the current chat to a known project or worktree.
     Move,
+    /// Browse live, globally configured MCP servers.
+    Mcps,
 }
 
 impl BuiltinCommand {
     /// Every built-in command in palette order.
-    pub const ALL: [BuiltinCommand; 39] = [
+    pub const ALL: [BuiltinCommand; 40] = [
         BuiltinCommand::Plan,
         BuiltinCommand::Build,
         BuiltinCommand::Compact,
@@ -276,6 +278,7 @@ impl BuiltinCommand {
         BuiltinCommand::Lineage,
         BuiltinCommand::Debug,
         BuiltinCommand::Move,
+        BuiltinCommand::Mcps,
     ];
 
     pub(super) fn yields_to_custom(self) -> bool {
@@ -297,6 +300,7 @@ impl BuiltinCommand {
                 | Self::View
                 | Self::Open
                 | Self::Worktrees
+                | Self::Mcps
                 | Self::Move
                 | Self::Reload
                 | Self::Fast
@@ -342,6 +346,7 @@ impl BuiltinCommand {
             BuiltinCommand::View => "view",
             BuiltinCommand::Open => "open",
             BuiltinCommand::Worktrees => "worktrees",
+            BuiltinCommand::Mcps => "mcps",
             BuiltinCommand::Move => "move",
             BuiltinCommand::Reload => "reload",
             BuiltinCommand::Fast => "fast",
@@ -384,6 +389,7 @@ impl BuiltinCommand {
             BuiltinCommand::View => "Display, scrolling and input · F3 or /settings",
             BuiltinCommand::Open => "Recent projects · /projects or /open <folder>",
             BuiltinCommand::Worktrees => "Browse Git worktrees · Ctrl+X W",
+            BuiltinCommand::Mcps => "View or toggle global MCP servers for this workspace",
             BuiltinCommand::Move => "Move chat to a project or Git worktree after review",
             BuiltinCommand::Reload => "Reload config, prompts, skills and tools · Ctrl+X R",
             BuiltinCommand::Fast => "Review one Fast turn · est. 2× token cost · Ctrl+X F",
@@ -1389,7 +1395,8 @@ mod tests {
                 "stats",
                 "lineage",
                 "debug",
-                "move"
+                "move",
+                "mcps"
             ]
         );
         assert!(palette.iter().all(SlashCommand::is_builtin));
@@ -1413,7 +1420,8 @@ mod tests {
         assert!(redo.contains(&4));
         let agent = filter_slash_commands(&palette, "agent");
         assert_eq!(agent, vec![8]);
-        assert_eq!(filter_slash_commands(&palette, "").len(), 39);
+        assert_eq!(filter_slash_commands(&palette, "").len(), 40);
+        assert_eq!(filter_slash_commands(&palette, "mcps").first(), Some(&39));
         assert_eq!(filter_slash_commands(&palette, "debug").first(), Some(&37));
         assert_eq!(
             filter_slash_commands(&palette, "lineage").first(),

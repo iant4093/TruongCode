@@ -217,6 +217,9 @@ struct ServerEntry {
 struct ManagerState {
     entries: Vec<ServerEntry>,
     reserved: BTreeSet<String>,
+    // Permissions target the exposed tool namespace. Keep disconnected
+    // servers' namespaces unavailable to peers for this manager's lifetime.
+    parked: BTreeMap<String, String>,
 }
 
 /// Shared manager state. The `Drop` here runs only when the last [`McpManager`] clone (and
@@ -438,7 +441,7 @@ impl McpManager {
         }
         // Reserve the namespace before the first await so concurrent connects started in config
         // order (as in `connect_all`) get deterministic namespaces.
-        let namespace = self.reserve_namespace(&sanitize_server_name(&name));
+        let namespace = self.reserve_namespace(&name);
         match self.connect_reserved(config, &name, &namespace).await {
             Ok(info) => {
                 self.record_connected_auth(config, &name);
@@ -1024,12 +1027,48 @@ impl McpManager {
         Ok((resources, templates))
     }
 
+    /// Disconnect one unambiguous configured server. Never tear down a peer
+    /// just because its tool namespace normalizes to the same string.
+    /// An idle host can reconnect later with the existing trusted config.
+    pub async fn disconnect(&self, name: &str) -> bool {
+        let entry = {
+            let mut state = self.lock_state();
+            let mut matches = state
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| entry.info.name == name);
+            let Some((index, _)) = matches.next() else {
+                return false;
+            };
+            if matches.next().is_some() {
+                return false;
+            }
+            let departing = state.entries.remove(index);
+            state
+                .parked
+                .insert(name.to_owned(), departing.info.namespace.clone());
+            departing
+        };
+        entry.worker.abort();
+        let _ = entry.worker.await;
+        entry.client.close().await;
+        self.publish_change(name, McpCatalogChangeKind::Tools, None, None);
+        self.publish_change(name, McpCatalogChangeKind::Prompts, None, None);
+        self.publish_change(name, McpCatalogChangeKind::Resources, None, None);
+        if !entry.subscriptions.is_empty() {
+            self.publish_change(name, McpCatalogChangeKind::Subscriptions, None, None);
+        }
+        true
+    }
+
     /// Close every connection and remove all registered tools. Idempotent; the manager may be
     /// used again afterwards (namespaces restart from the base names).
     pub async fn shutdown(&self) {
         let entries = {
             let mut state = self.lock_state();
             state.reserved.clear();
+            state.parked.clear();
             std::mem::take(&mut state.entries)
         };
         let closes = entries.iter().map(|entry| entry.client.close());
@@ -1145,6 +1184,13 @@ impl McpManager {
         };
         let mut state = self.lock_state();
         state.reserved.remove(namespace);
+        if state
+            .parked
+            .get(name)
+            .is_some_and(|saved| saved == namespace)
+        {
+            state.parked.remove(name);
+        }
         state.entries.push(ServerEntry {
             info: info.clone(),
             client,
@@ -1314,12 +1360,19 @@ impl McpManager {
         }
     }
 
-    fn reserve_namespace(&self, base: &str) -> String {
+    fn reserve_namespace(&self, name: &str) -> String {
         let mut state = self.lock_state();
-        let mut candidate = base.to_owned();
+        if let Some(saved) = state.parked.get(name).cloned() {
+            if state.reserved.insert(saved.clone()) {
+                return saved;
+            }
+        }
+        let base = sanitize_server_name(name);
+        let mut candidate = base.clone();
         let mut suffix = 2u64;
         loop {
             let taken = state.reserved.contains(&candidate)
+                || state.parked.values().any(|held| held == &candidate)
                 || state
                     .entries
                     .iter()

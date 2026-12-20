@@ -163,6 +163,10 @@ pub enum Effect {
     ReviewFast { session: Uuid, slash: bool },
     /// Authorize only the previously displayed review with this id.
     ConfirmFast(Uuid),
+    /// Inspect only the global server definitions already loaded by this runtime.
+    OpenMcp { session: Uuid, query: String },
+    /// Apply only the currently armed, displayed review.
+    ToggleMcp(Uuid),
     /// Confirm or perform a workspace operation scoped to the displayed root.
     Workspace {
         session: Uuid,
@@ -1164,6 +1168,8 @@ impl std::fmt::Debug for FastReview {
 pub enum Overlay {
     /// No popup.
     None,
+    /// Inspect and manage MCP connections for the loaded workspace.
+    Mcp(Box<super::mcp::Picker>),
     /// Filter recent projects or select an existing checkout.
     Workspaces(super::workspace::WorkspaceMenu),
     /// A live list of tab ids. Never copy parked drafts into this overlay.
@@ -1303,6 +1309,7 @@ impl Overlay {
         matches!(
             self,
             Overlay::Model { .. }
+                | Overlay::Mcp(_)
                 | Overlay::Workspaces(_)
                 | Overlay::Tabs { .. }
                 | Overlay::Queue(_)
@@ -3600,6 +3607,7 @@ impl AppState {
                 self.file_menu.navigate(len > 0);
             }
             Overlay::Model { .. } => {}
+            Overlay::Mcp(menu) => menu.select(wrap_index(menu.selected, menu.matches.len(), delta)),
             Overlay::Workspaces(menu) => {
                 menu.selected = wrap_index(menu.selected, menu.matches.len(), delta);
             }
@@ -3741,6 +3749,7 @@ impl AppState {
             }
             Overlay::Sessions { .. }
             | Overlay::Skills { .. }
+            | Overlay::Mcp(_)
             | Overlay::Workspaces(_)
             | Overlay::Queue(_)
             | Overlay::Media(_)
@@ -3887,6 +3896,7 @@ impl AppState {
                         | BuiltinCommand::View
                         | BuiltinCommand::Open
                         | BuiltinCommand::Worktrees
+                        | BuiltinCommand::Mcps
                         | BuiltinCommand::Move
                         | BuiltinCommand::Reload
                         | BuiltinCommand::Fast
@@ -3931,6 +3941,7 @@ impl AppState {
                         String::new(),
                         true,
                     ),
+                    BuiltinCommand::Mcps => self.request_mcp("", true),
                     BuiltinCommand::Move => self.workspace_command(
                         Some(super::workspace::WorkspaceList::Move),
                         String::new(),

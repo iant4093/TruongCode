@@ -142,6 +142,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("Ctrl+Home / End", "First message or follow latest"),
     ("?", "Open this help (empty composer)"),
     ("F1", "Open offline help · /help or /docs"),
+    ("/mcps", "Manage MCP servers for this workspace · also /mcp"),
     ("/debug", "Private overview · /debug panel or /debug console"),
     ("/", "Slash command palette at the start of the composer"),
     ("@", "Insert path · @file#2-8 previews lines · Ctrl+Y inserts"),
@@ -928,6 +929,7 @@ impl AppState {
                 | Overlay::Stats(_)
                 | Overlay::Debug(_)
                 | Overlay::Lineage(_)
+                | Overlay::Mcp(_)
                 | Overlay::Workspaces(_)
                 | Overlay::Tabs { .. }
                 | Overlay::Queue(_)
@@ -1235,6 +1237,9 @@ impl AppState {
         }
         if matches!(self.overlay, Overlay::Palette(_)) {
             return self.handle_palette_key(key);
+        }
+        if matches!(self.overlay, Overlay::Mcp(_)) {
+            return self.mcp_key(key);
         }
         if matches!(self.overlay, Overlay::Lineage(_)) {
             return self.lineage_key(key);

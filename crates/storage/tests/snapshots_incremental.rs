@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
-use opencode_core::snapshot::SnapshotManager;
+use opencode_core::snapshot::{SnapshotError, SnapshotManager};
 use opencode_storage::snapshots::GitSnapshotManager;
 use tempfile::TempDir;
 use uuid::Uuid;
@@ -98,6 +98,13 @@ impl Fixture {
     fn tree_names(&self, tree_oid: &str) -> Vec<String> {
         self.git(&["ls-tree", "-r", "--name-only", tree_oid])
             .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn raw_names(&self, tree_oid: &str) -> Vec<String> {
+        self.git(&["ls-tree", "-r", "-z", "--name-only", tree_oid])
+            .split_terminator('\0')
             .map(str::to_owned)
             .collect()
     }
@@ -373,4 +380,425 @@ async fn incremental_snapshot_avoids_rescanning_the_workspace() {
         "y\n"
     );
     let _ = seed;
+}
+
+#[tokio::test]
+async fn incremental_deletions_treat_every_git_pathspec_as_a_literal_file() {
+    let fixture = fixture().await;
+    let names = [
+        "src/[ab].txt",
+        "src/東京 🦀.txt",
+        "--all",
+        #[cfg(unix)]
+        ":!name",
+        #[cfg(unix)]
+        ":(invalid)name",
+        #[cfg(unix)]
+        "file\nwith\tspaces*?",
+    ];
+    let paths: Vec<_> = names
+        .iter()
+        .map(|name| fixture.write(name, "seed"))
+        .collect();
+    fixture.write("src/a.txt", "unrelated");
+    fixture.write("name", "keep");
+    let seed = fixture
+        .manager
+        .snapshot(fixture.session_id, Uuid::new_v4(), &paths)
+        .await
+        .unwrap();
+    for path in &paths {
+        std::fs::remove_file(path).unwrap();
+    }
+    fixture.write("src/a.txt", "newer");
+    let mut deleted = paths.clone();
+    deleted.push(PathBuf::from("name"));
+    let delta = fixture
+        .manager
+        .snapshot(fixture.session_id, Uuid::new_v4(), &deleted)
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture.raw_names(&delta.git_tree_oid),
+        ["name", "src/a.txt"]
+    );
+    assert_eq!(
+        fixture.tree_file(&delta.git_tree_oid, "src/a.txt"),
+        "unrelated"
+    );
+    fixture.manager.restore(seed.id).await.unwrap();
+    for name in names {
+        assert_eq!(fixture.read(name), "seed");
+    }
+    fixture.manager.restore(delta.id).await.unwrap();
+    assert!(paths.iter().all(|path| !path.exists()));
+    assert_eq!(fixture.read("src/a.txt"), "newer");
+    assert!(!fixture.workspace.join(".git").exists());
+}
+
+#[tokio::test]
+async fn large_incremental_path_lists_preserve_order_scope_and_the_seeded_index() {
+    let fixture = fixture().await;
+    let names: Vec<_> = (0..260)
+        .map(|n| format!("batch/{n:03} [abc] {}.txt", "x".repeat(126)))
+        .collect();
+    assert!(names.iter().map(String::len).sum::<usize>() > 32_767);
+    for name in &names {
+        fixture.write(name, "before");
+    }
+    fixture.write("keep.txt", "unchanged");
+    fixture.write(".gitignore", "ignored.tmp\n");
+    fixture.write("ignored.tmp", "secret");
+    fixture
+        .manager
+        .snapshot(fixture.session_id, Uuid::new_v4(), &[])
+        .await
+        .unwrap();
+    fixture.write("keep.txt", "do not stage");
+    let mut paths = Vec::new();
+    let mut expected = Vec::new();
+    for (n, name) in names.iter().enumerate().rev() {
+        let path = fixture.workspace.join(name);
+        if n % 2 == 0 {
+            std::fs::remove_file(&path).unwrap();
+        } else {
+            fixture.write(name, "after");
+        }
+        paths.extend([
+            PathBuf::from(name),
+            path,
+            PathBuf::from(format!("./{name}")),
+        ]);
+        let absent = format!("missing/{name}");
+        paths.push(PathBuf::from(&absent));
+        expected.extend([name.clone(), absent]);
+    }
+    let changed = fixture
+        .manager
+        .snapshot(fixture.session_id, Uuid::new_v4(), &paths)
+        .await
+        .unwrap();
+    assert_eq!(changed.files, expected);
+    let stored = fixture.raw_names(&changed.git_tree_oid);
+    assert_eq!(stored.len(), names.len() / 2 + 2);
+    for (n, name) in names.iter().enumerate() {
+        assert_eq!(stored.contains(name), n % 2 == 1, "{name}");
+    }
+    assert_eq!(
+        fixture.tree_file(&changed.git_tree_oid, &names[259]),
+        "after"
+    );
+    assert_eq!(fixture.tree_file(&changed.git_tree_oid, &names[1]), "after");
+    assert_eq!(
+        fixture.tree_file(&changed.git_tree_oid, "keep.txt"),
+        "unchanged"
+    );
+    assert!(!stored.contains(&"ignored.tmp".to_owned()));
+    assert!(!fixture.workspace.join(".git").exists());
+}
+
+#[tokio::test]
+async fn snapshot_rejects_embedded_nul_before_any_path_list_is_staged() {
+    let fixture = fixture().await;
+    let target = fixture.write("tracked", "before");
+    let seed = fixture
+        .manager
+        .snapshot(
+            fixture.session_id,
+            Uuid::new_v4(),
+            std::slice::from_ref(&target),
+        )
+        .await
+        .unwrap();
+    fixture.write("tracked", "after");
+    let err = fixture
+        .manager
+        .snapshot(
+            fixture.session_id,
+            Uuid::new_v4(),
+            &[target, PathBuf::from("missing\0tracked")],
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        SnapshotError::Other(_) | SnapshotError::Io(_)
+    ));
+    assert_eq!(
+        fixture.manager.latest(fixture.session_id).await.unwrap(),
+        Some(seed)
+    );
+    assert_eq!(fixture.read("tracked"), "after");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn lossy_names_and_metadata_errors_cannot_turn_into_a_different_snapshot_target() {
+    use std::os::unix::ffi::OsStringExt;
+    let fixture = fixture().await;
+    fixture.write("real/name", "untouched");
+    fixture.write("invalid�name", "untouched");
+    fixture.write("file", "not a directory");
+    let seed = fixture
+        .manager
+        .snapshot(fixture.session_id, Uuid::new_v4(), &[])
+        .await
+        .unwrap();
+    let invalid = PathBuf::from(std::ffi::OsString::from_vec(b"invalid\xffname".to_vec()));
+    fixture.write(r"real\name", "distinct");
+    // APFS rejects ill-formed UTF-8 at creation. A caller can still
+    // request a snapshot of this path before attempting to create it.
+    #[cfg(not(target_os = "macos"))]
+    std::fs::write(fixture.workspace.join(&invalid), "distinct").unwrap();
+    for path in [PathBuf::from(r"real\name"), invalid] {
+        let err = fixture
+            .manager
+            .snapshot(fixture.session_id, Uuid::new_v4(), &[path])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SnapshotError::Other(_)));
+    }
+    let err = fixture
+        .manager
+        .snapshot(
+            fixture.session_id,
+            Uuid::new_v4(),
+            &[PathBuf::from("file/child")],
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SnapshotError::Io(_)), "{err:?}");
+    assert_eq!(
+        fixture.manager.latest(fixture.session_id).await.unwrap(),
+        Some(seed)
+    );
+    assert_eq!(fixture.read("real/name"), "untouched");
+    assert_eq!(fixture.read("invalid�name"), "untouched");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn native_windows_separators_share_a_single_normalized_incremental_entry() {
+    let fixture = fixture().await;
+    let path = fixture.write("src/[test] 東京.txt", "before");
+    let seed = fixture
+        .manager
+        .snapshot(
+            fixture.session_id,
+            Uuid::new_v4(),
+            std::slice::from_ref(&path),
+        )
+        .await
+        .unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let delta = fixture
+        .manager
+        .snapshot(
+            fixture.session_id,
+            Uuid::new_v4(),
+            &[
+                PathBuf::from(r"src\[test] 東京.txt"),
+                PathBuf::from("src/[test] 東京.txt"),
+                path.clone(),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(delta.files, ["src/[test] 東京.txt"]);
+    assert!(fixture.raw_names(&delta.git_tree_oid).is_empty());
+    fixture.manager.restore(seed.id).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "before");
+    fixture.manager.restore(delta.id).await.unwrap();
+    assert!(!path.exists());
+}
+
+fn emulate_older_record(fixture: &Fixture, id: Uuid, names: &[&str]) {
+    let db = rusqlite::Connection::open(fixture.manager.db_path()).unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE snapshots SET files_json=?1 WHERE id=?2",
+            rusqlite::params![serde_json::to_string(names).unwrap(), id.to_string()],
+        )
+        .unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn older_records_validate_all_destinations_before_removing_an_existing_file() {
+    let fixture = fixture().await;
+    let saved = fixture
+        .manager
+        .snapshot(
+            fixture.session_id,
+            Uuid::new_v4(),
+            &[PathBuf::from("future")],
+        )
+        .await
+        .unwrap();
+    fixture.write("future", "keep");
+    emulate_older_record(&fixture, saved.id, &["future", ".git/HEAD"]);
+    let err = fixture.manager.restore(saved.id).await.unwrap_err();
+    assert!(matches!(err, SnapshotError::Other(_)));
+    assert_eq!(fixture.read("future"), "keep");
+    assert!(!fixture.workspace.join(".git").exists());
+}
+
+#[tokio::test]
+async fn unicode_spelling_matches_the_hidden_tree_for_live_deleted_and_legacy_names() {
+    let fixture = fixture().await;
+    let nfd = "cafe\u{301}.txt";
+    let nfc = "café.txt";
+    let original = fixture.write(nfd, "old");
+    let composed = fixture.workspace.join(nfc);
+    let paths = [original.clone(), composed.clone()];
+    if !composed.exists() {
+        // On byte-preserving filesystems these are independent files.
+        fixture.write(nfc, "other");
+        let captured = fixture
+            .manager
+            .snapshot(fixture.session_id, Uuid::new_v4(), &paths)
+            .await;
+        #[cfg(target_os = "macos")]
+        if let Err(error) = &captured {
+            // The volume holding the hidden index may compose names that
+            // the workspace treats as distinct. A collision must fail closed.
+            assert!(error.to_string().contains("ambiguous Unicode spelling"));
+            assert!(fixture
+                .manager
+                .latest(fixture.session_id)
+                .await
+                .unwrap()
+                .is_none());
+            return;
+        }
+        let saved = captured.unwrap();
+        assert_eq!(saved.files, [nfd, nfc]);
+        fixture.write(nfd, "changed");
+        fixture.write(nfc, "different");
+        fixture.manager.restore(saved.id).await.unwrap();
+        assert_eq!(fixture.read(nfd), "old");
+        assert_eq!(fixture.read(nfc), "other");
+        return;
+    }
+
+    let seed = fixture
+        .manager
+        .snapshot(fixture.session_id, Uuid::new_v4(), &paths)
+        .await
+        .unwrap();
+    assert_eq!(seed.files, fixture.raw_names(&seed.git_tree_oid));
+    assert_eq!(seed.files, [nfc]);
+    fixture.write(nfc, "edited");
+    let updated = fixture
+        .manager
+        .snapshot(
+            fixture.session_id,
+            Uuid::new_v4(),
+            std::slice::from_ref(&original),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.files, [nfc]);
+    std::fs::remove_file(&original).unwrap();
+    let deleted = fixture
+        .manager
+        .snapshot(
+            fixture.session_id,
+            Uuid::new_v4(),
+            std::slice::from_ref(&original),
+        )
+        .await
+        .unwrap();
+    assert_eq!(deleted.files, [nfc]);
+    assert!(fixture.raw_names(&deleted.git_tree_oid).is_empty());
+    fixture.manager.restore(updated.id).await.unwrap();
+    assert_eq!(fixture.read(nfd), "edited");
+    emulate_older_record(&fixture, seed.id, &[nfd]);
+    fixture.manager.restore(seed.id).await.unwrap();
+    assert_eq!(fixture.read(nfc), "old");
+    fixture.manager.restore(deleted.id).await.unwrap();
+    assert!(!original.exists() && !composed.exists());
+    let future = fixture
+        .manager
+        .snapshot(fixture.session_id, Uuid::new_v4(), &paths)
+        .await
+        .unwrap();
+    assert_eq!(future.files, [nfc]);
+    fixture.write(nfd, "created");
+    fixture.manager.restore(future.id).await.unwrap();
+    assert!(!original.exists());
+}
+
+#[tokio::test]
+async fn mixed_ignored_incremental_add_preserves_prior_index_and_snapshot() {
+    let fixture = fixture().await;
+    let target = fixture.write("tracked", "old");
+    fixture.write(".gitignore", "ignored.tmp\n");
+    let ignored = fixture.write("ignored.tmp", "private");
+    let seed = fixture
+        .manager
+        .snapshot(fixture.session_id, Uuid::new_v4(), &[])
+        .await
+        .unwrap();
+    fixture.write("tracked", "changed");
+    let err = fixture
+        .manager
+        .snapshot(fixture.session_id, Uuid::new_v4(), &[target, ignored])
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SnapshotError::Git(_)), "{err:?}");
+    assert_eq!(
+        fixture
+            .manager
+            .latest(fixture.session_id)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&seed)
+    );
+    let next = fixture
+        .manager
+        .snapshot(
+            fixture.session_id,
+            Uuid::new_v4(),
+            &[PathBuf::from("future")],
+        )
+        .await
+        .unwrap();
+    assert_eq!(next.git_tree_oid, seed.git_tree_oid);
+    assert_eq!(fixture.tree_file(&next.git_tree_oid, "tracked"), "old");
+    assert_eq!(fixture.read("tracked"), "changed");
+    assert_eq!(fixture.read("ignored.tmp"), "private");
+    assert!(!fixture.workspace.join(".git").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn older_lossy_record_cannot_delete_unrelated_slash_path() {
+    let fixture = fixture().await;
+    fixture.write(r"real\name", "literal");
+    let saved = fixture
+        .manager
+        .snapshot(
+            fixture.session_id,
+            Uuid::new_v4(),
+            &[PathBuf::from("future")],
+        )
+        .await
+        .unwrap();
+    assert!(fixture
+        .raw_names(&saved.git_tree_oid)
+        .contains(&r"real\name".to_owned()));
+    emulate_older_record(&fixture, saved.id, &["future", "real/name"]);
+    fixture.write("future", "keep");
+    fixture.write("real/name", "unrelated");
+    let err = fixture.manager.restore(saved.id).await.unwrap_err();
+    assert!(
+        err.to_string().contains("ambiguous legacy snapshot path"),
+        "{err:?}"
+    );
+    assert_eq!(fixture.read("future"), "keep");
+    assert_eq!(fixture.read("real/name"), "unrelated");
+    assert_eq!(fixture.read(r"real\name"), "literal");
 }

@@ -1038,6 +1038,19 @@ impl Runtime {
         render_instructions_section(&self.mcp.instructions())
     }
 
+    /// Settle an explicit idle connection change. Default-model turns reuse
+    /// the composed prompt, so refresh that snapshot alongside the live tools.
+    /// Custom primaries, command overrides and children compose on demand.
+    pub(crate) fn update_mcp_connection(&mut self, outcome: McpServerOutcome) {
+        self.mcp_outcomes.retain(|old| old.name() != outcome.name());
+        self.mcp_outcomes.push(outcome);
+        self.mcp_outcomes.sort_by(|a, b| a.name().cmp(b.name()));
+        self.system_prompt = self.main_system_prompt_for_model(
+            self.mcp_instructions_section().as_deref(),
+            &self.model.id,
+        );
+    }
+
     /// T101: attach the interactive `question` tool bound to `broker` to the
     /// runtime's main tool set (idempotent: replaces any previous question
     /// tool).

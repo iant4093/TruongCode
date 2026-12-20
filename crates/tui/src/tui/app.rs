@@ -75,6 +75,8 @@ mod fast;
 mod fork_host;
 #[path = "local_commands.rs"]
 mod local_commands;
+#[path = "mcp_host.rs"]
+mod mcp_host;
 #[path = "media_host.rs"]
 mod media_host;
 #[path = "model_host.rs"]
@@ -126,6 +128,10 @@ struct SubtaskOutcome {
 
 /// Results sent back from background turn / compaction tasks.
 enum Background {
+    Mcp {
+        ticket: Uuid,
+        outcome: Box<opencode_integrations::mcp::McpServerOutcome>,
+    },
     Stats {
         id: Uuid,
         report: Option<Arc<super::stats::Report>>,
@@ -781,6 +787,11 @@ impl Host {
         {
             return;
         }
+        if matches!(self.state.overlay, Overlay::Mcp(_))
+            && !matches!(effect, Effect::ToggleMcp(_) | Effect::Quit)
+        {
+            return;
+        }
         if matches!(self.state.overlay, Overlay::Lineage(_))
             && !matches!(effect, Effect::Lineage { .. } | Effect::Quit)
         {
@@ -885,6 +896,8 @@ impl Host {
             && matches!(
                 effect,
                 Effect::SendPrompt(_)
+                    | Effect::OpenMcp { .. }
+                    | Effect::ToggleMcp(_)
                     | Effect::Workspace { .. }
                     | Effect::RunShell { .. }
                     | Effect::ChangeDirectory { .. }
@@ -927,6 +940,8 @@ impl Host {
             Effect::Terminal(action) => self.terminal_action = Some(action),
             // Workspace replacement temporarily owns two hosts. Keep that
             // uncommon future off every keypress and tab's stack on Windows.
+            Effect::OpenMcp { session, query } => self.show_mcp(session, query),
+            Effect::ToggleMcp(ticket) => self.toggle_mcp(ticket),
             Effect::Workspace { session, action } => {
                 Box::pin(self.workspace_action(session, action)).await;
             }
@@ -2712,6 +2727,7 @@ impl Host {
 
     async fn handle_background(&mut self, message: Background) {
         match message {
+            Background::Mcp { ticket, outcome } => self.finish_mcp(ticket, *outcome),
             Background::Files { id, result } => self.file_results(id, result),
             Background::Stats { id, report } => {
                 self.state
@@ -3004,6 +3020,7 @@ mod tests {
     mod file_search;
     mod fork_picker;
     mod lineage;
+    mod mcp;
     mod media;
     mod move_session;
     mod palette;
@@ -5276,6 +5293,7 @@ mod tests {
             Background::ShellCompleted { .. } => panic!("expected a turn result, got shell wakeup"),
             Background::Media { .. } => panic!("expected a turn result, got a preview"),
             Background::Excerpt { .. } => panic!("expected a turn result, got file lines"),
+            Background::Mcp { .. } => panic!("expected a turn result, got MCP"),
             Background::Stats { .. } => panic!("expected a turn result, got statistics"),
             Background::Files { .. } => panic!("expected a turn result, got file names"),
         }
@@ -5301,6 +5319,7 @@ mod tests {
             Background::Compact { .. } => panic!("expected a subtask result, got compaction"),
             Background::Media { .. } => panic!("expected a subtask result, got a preview"),
             Background::Excerpt { .. } => panic!("expected a subtask result, got file lines"),
+            Background::Mcp { .. } => panic!("expected a subtask result, got MCP"),
             Background::Stats { .. } => panic!("expected a subtask result, got statistics"),
             Background::Files { .. } => panic!("expected a subtask result, got file names"),
             Background::ShellCompleted { .. } => {

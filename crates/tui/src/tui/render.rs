@@ -51,6 +51,7 @@ mod diagnostics;
 mod excerpt;
 mod export;
 mod fork;
+mod mcp;
 mod media;
 mod models;
 mod palette;
@@ -102,6 +103,13 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState) {
             menu.layout(page, limit);
             return;
         }
+    }
+    if let Overlay::Mcp(menu) = &mut state.overlay {
+        menu.visible = menu.ticket.is_some()
+            && mcp::fits(frame.area(), menu)
+            && state.pending_permission.is_none()
+            && state.pending_question.is_none()
+            && state.pending_secret.is_none();
     }
     if let Overlay::Lineage(menu) = &mut state.overlay {
         menu.prepare(
@@ -1684,6 +1692,19 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
         Overlay::Fast(_) => {
             add_key_hint(&mut spans, "Esc", "keep draft", theme);
         }
+        Overlay::Mcp(menu) if menu.working => {}
+        Overlay::Mcp(menu) if menu.ticket.is_some() => {
+            if menu.visible {
+                add_key_hint(&mut spans, "Ctrl+Y", "confirm", theme);
+            }
+            add_key_hint(&mut spans, "Esc", "cancel", theme);
+        }
+        Overlay::Mcp(_) => {
+            add_key_hint(&mut spans, "Enter", "review", theme);
+            add_key_hint(&mut spans, "↑↓", "choose", theme);
+            add_key_hint(&mut spans, "F5", "refresh", theme);
+            add_key_hint(&mut spans, "Esc", "close", theme);
+        }
         Overlay::Workspaces(menu) if menu.review.is_some() => {
             add_key_hint(&mut spans, "Y", "move chat", theme);
             add_key_hint(&mut spans, "N / Esc", "cancel", theme);
@@ -2213,6 +2234,7 @@ fn render_modal_overlays(frame: &mut Frame, area: Rect, state: &AppState, theme:
     match &state.overlay {
         Overlay::Model { selected } => models::render_picker(frame, area, state, *selected, theme),
         Overlay::Sessions { .. } => render_session_picker(frame, area, state, theme),
+        Overlay::Mcp(menu) => mcp::draw(frame, area, menu, theme),
         Overlay::Workspaces(menu) => render_workspaces(frame, area, menu, theme),
         Overlay::Tabs { .. } => render_tab_picker(frame, area, state, theme),
         Overlay::Debug(_) => {}

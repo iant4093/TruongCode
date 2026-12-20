@@ -40,7 +40,7 @@
 //! files are not captured in the tree; a recorded path that is absent from the
 //! tree is removed on restore, as documented by the snapshot contract.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
@@ -374,15 +374,30 @@ impl Inner {
         message_id: Uuid,
         paths: &[PathBuf],
     ) -> Result<SnapshotRecord, SnapshotError> {
-        let mut files: Vec<String> = Vec::new();
+        let mut files = Vec::new();
+        let mut seen = HashSet::new();
         for path in paths {
             let relative = self.workspace_relative(path)?;
-            if !files.contains(&relative) {
+            if seen.insert(relative.clone()) {
                 files.push(relative);
             }
         }
 
         self.ensure_git_dir()?;
+        #[cfg(target_os = "macos")]
+        {
+            let aliases = self.git_spellings(&files)?;
+            if !aliases.is_empty() {
+                seen.clear();
+                files.retain_mut(|path| {
+                    if let Some(spelling) = aliases.get(path) {
+                        path.clone_from(spelling);
+                    }
+                    seen.insert(path.clone())
+                });
+            }
+        }
+        drop(seen);
         self.stage_snapshot_paths(&files)?;
         let git_tree_oid = write_tree_id(|| self.run_git(&["write-tree"]))?;
 
@@ -415,48 +430,60 @@ impl Inner {
     /// `--literal-pathspecs` keeps file names containing glob characters
     /// (`*`, `?`, `[`) from being interpreted as pathspec patterns.
     fn stage_snapshot_paths(&self, files: &[String]) -> Result<(), SnapshotError> {
-        let index_seeded = self.git_dir.join("index").is_file();
-        if !index_seeded || files.is_empty() {
+        let index = staging::metadata(&self.git_dir.join("index"))?;
+        let seed = index.is_none() || files.is_empty();
+        if index.is_some_and(|meta| !meta.is_file()) {
+            return Err(SnapshotError::Io(
+                "snapshot index is not a regular file".into(),
+            ));
+        }
+        let mut stageable = Vec::new();
+        let mut missing = HashSet::new();
+        for relative in files {
+            let path = self.canonical_workspace_root.join(relative);
+            match staging::metadata(&path)? {
+                Some(meta) if meta.is_dir() || (meta.is_symlink() && path.is_dir()) => {
+                    return Err(SnapshotError::Other(format!(
+                        "path {relative} is a directory; snapshots track files only"
+                    )));
+                }
+                Some(_) if !seed => stageable.push(relative.clone()),
+                None if !seed => {
+                    missing.insert(relative.as_str());
+                }
+                _ => {}
+            }
+        }
+        if seed {
             self.run_git_in(&["add", "-A"], None)?;
             return Ok(());
         }
 
-        let mut stageable: Vec<String> = Vec::new();
-        let mut missing: Vec<&str> = Vec::new();
-        for relative in files {
-            if self
-                .workspace_root
-                .join(relative)
-                .symlink_metadata()
-                .is_ok()
-            {
-                stageable.push(relative.clone());
-            } else {
-                missing.push(relative.as_str());
-            }
-        }
-        // A missing path that is still tracked was deleted: stage the removal.
-        // `git ls-files` stays silent (and succeeds) when nothing matches, so
-        // not-yet-created targets are skipped without an error.
-        if !missing.is_empty() {
-            let mut args: Vec<&str> = vec!["ls-files", "-z", "--"];
-            args.extend(missing.iter().copied());
+        // Missing paths can be tracked deletions or future creations. Only
+        // the former belong in this add. Git may also list descendants of
+        // a missing directory, so keep only exact matches.
+        let queries = missing
+            .iter()
+            .copied()
+            .map(staging::lookup_name)
+            .collect::<Result<Vec<_>, _>>()?;
+        for batch in staging::batches(&queries) {
+            let mut args = vec!["--literal-pathspecs", "ls-files", "-z", "--"];
+            args.extend_from_slice(batch);
             let output = self.run_git(&args)?;
             for entry in output.split(|byte| *byte == 0) {
-                let Ok(tracked) = std::str::from_utf8(entry) else {
-                    continue;
-                };
-                if missing.contains(&tracked) {
-                    stageable.push(tracked.to_owned());
+                if let Ok(name) = std::str::from_utf8(entry) {
+                    if missing.remove(name) {
+                        stageable.push(name.to_owned());
+                    }
                 }
             }
         }
         if stageable.is_empty() {
             return Ok(());
         }
-        let mut args: Vec<&str> = vec!["--literal-pathspecs", "add", "-A", "--"];
-        args.extend(stageable.iter().map(String::as_str));
-        self.run_git_in(&args, Some(&stageable))?;
+
+        self.run_git_in(&["--literal-pathspecs", "add", "-A"], Some(&stageable))?;
         Ok(())
     }
 
@@ -487,17 +514,72 @@ impl Inner {
             )));
         }
         let entries = self.list_tree(&record.git_tree_oid)?;
+        // Resolve the entire undo scope before mutating anything. In
+        // particular an older macOS record may retain the decomposed name
+        // while Git stored the composed spelling. A missed blob must not
+        // be interpreted as an instruction to delete a workspace file.
+        let mut plan = Vec::with_capacity(record.files.len());
         for relative in &record.files {
-            let relative_path = validate_relative_path(relative)?;
-            let absolute = self.canonical_workspace_root.join(&relative_path);
-            match entries.get(relative.as_bytes()) {
-                Some(entry) => {
-                    if entry.kind != "blob" {
-                        return Err(SnapshotError::Git(format!(
-                            "snapshot path `{relative}` is a `{}` rather than a file in tree {}",
-                            entry.kind, record.git_tree_oid
+            let path = validate_relative_path(relative)?;
+            let absolute = self.canonical_workspace_root.join(path);
+            if let Some(parent) = absolute.parent() {
+                ensure_restore_parent_inside(parent, &self.canonical_workspace_root)?;
+            }
+            plan.push((relative, absolute, entries.get(relative.as_bytes())));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let aliases = self.git_spellings(&record.files)?;
+            for (relative, _, entry) in &mut plan {
+                if let Some(stored) = aliases
+                    .get(relative.as_str())
+                    .and_then(|key| entries.get(key.as_bytes()))
+                {
+                    if entry.is_some() {
+                        return Err(SnapshotError::Other(format!(
+                            "ambiguous Unicode spelling for snapshot path {relative}"
                         )));
                     }
+                    *entry = Some(stored);
+                }
+            }
+        }
+        #[cfg(unix)]
+        {
+            // Older captures persisted Unix backslashes as separators and
+            // invalid bytes as U+FFFD. If the tree still has such an entry,
+            // its lossy alias is not a safe deletion target.
+            let deletions: HashSet<_> = plan
+                .iter()
+                .filter(|(name, _, entry)| entry.is_none() && name.contains(['/', '\u{fffd}']))
+                .map(|(name, _, _)| name.as_str())
+                .collect();
+            if !deletions.is_empty() {
+                for raw in entries.keys() {
+                    if raw.contains(&b'\\') || std::str::from_utf8(raw).is_err() {
+                        let alias = String::from_utf8_lossy(raw).replace('\\', "/");
+                        if deletions.contains(alias.as_str()) {
+                            return Err(SnapshotError::Other(format!(
+                                "ambiguous legacy snapshot path {alias}"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        for (relative, _, entry) in &plan {
+            if let Some(entry) = entry {
+                if entry.kind != "blob" {
+                    return Err(SnapshotError::Git(format!(
+                        "snapshot path {relative} is a {} rather than a file in tree {}",
+                        entry.kind, record.git_tree_oid
+                    )));
+                }
+            }
+        }
+        for (relative, absolute, entry) in plan {
+            match entry {
+                Some(entry) => {
                     let content = self.run_git(&["cat-file", "blob", &entry.oid])?;
                     let Some(parent) = absolute.parent() else {
                         return Err(SnapshotError::Io(format!(
@@ -648,11 +730,15 @@ impl Inner {
                 input.display()
             )));
         }
-        if self.canonical_workspace_root.join(&cleaned).is_dir() {
-            return Err(SnapshotError::Other(format!(
-                "path {} is a directory; snapshots track files only",
-                input.display()
-            )));
+        // A lossy string or a literal Unix backslash would turn into
+        // another file when persisted as a slash-normalized UTF-8 name.
+        if cleaned
+            .to_str()
+            .is_none_or(|name| name.contains('\0') || (!cfg!(windows) && name.contains('\\')))
+        {
+            return Err(SnapshotError::Other(
+                "snapshot path cannot be represented as a normalized UTF-8 file name".into(),
+            ));
         }
         Ok(normalize_path(&cleaned))
     }
@@ -744,21 +830,41 @@ impl Inner {
         let work_tree = staging
             .as_ref()
             .map_or(self.git_work_tree.as_path(), tempfile::TempDir::path);
-        let output = git_command(&self.git_dir, Some(work_tree))
-            .args(args)
-            .output()
-            .map_err(|error| {
+        let run = |dry_run: bool| -> Result<Vec<u8>, SnapshotError> {
+            let mut command = git_command(&self.git_dir, Some(work_tree));
+            command.args(args);
+            if let Some(names) = files.filter(|names| !names.is_empty()) {
+                if dry_run {
+                    command.arg("--dry-run").stdout(std::process::Stdio::null());
+                }
+                if staging::fits_argv(names) {
+                    command.arg("--").args(names);
+                } else {
+                    command
+                        .args(["--pathspec-from-file=-", "--pathspec-file-nul"])
+                        .stdin(staging::pathspec_file(names)?);
+                }
+            }
+            let output = command.output().map_err(|error| {
                 SnapshotError::Git(format!("failed to run `git {}`: {error}", args.join(" ")))
             })?;
-        if !output.status.success() {
-            return Err(SnapshotError::Git(format!(
-                "`git {}` failed with {}: {}",
-                args.join(" "),
-                output.status,
-                String::from_utf8_lossy(&output.stderr).trim()
-            )));
+            if !output.status.success() {
+                return Err(SnapshotError::Git(format!(
+                    "`git {}` failed with {}: {}",
+                    args.join(" "),
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                )));
+            }
+            Ok(output.stdout)
+        };
+        // Even a single Git add may stage valid names before returning an
+        // error for an ignored path. Check the whole batch against the same
+        // prepared tree first. Seeding and one-file captures need one add.
+        if files.is_some_and(|names| names.len() > 1) {
+            run(true)?;
         }
-        Ok(output.stdout)
+        run(false)
     }
 
     /// Parse `git ls-tree -r -z <tree>` into path (raw bytes) -> entry.
@@ -1085,6 +1191,10 @@ pub(crate) fn git_command(git_dir: &Path, work_tree: Option<&Path>) -> Command {
         "GIT_EXTERNAL_DIFF",
         "GIT_PREFIX",
         "GIT_QUARANTINE_PATH",
+        "GIT_LITERAL_PATHSPECS",
+        "GIT_GLOB_PATHSPECS",
+        "GIT_NOGLOB_PATHSPECS",
+        "GIT_ICASE_PATHSPECS",
     ] {
         command.env_remove(key);
     }
@@ -1301,7 +1411,7 @@ fn write_restored_file(
 /// the workspace root.
 pub(crate) fn validate_relative_path(relative: &str) -> Result<PathBuf, SnapshotError> {
     if relative.is_empty()
-        || relative.contains('\\')
+        || relative.contains(['\\', '\0'])
         || (cfg!(windows) && unsafe_windows_snapshot(Path::new(relative)))
     {
         return Err(SnapshotError::Other(format!(
@@ -1652,6 +1762,10 @@ mod platform_tests {
             "GIT_COMMON_DIR",
             "GIT_CONFIG_COUNT",
             "GIT_OBJECT_DIRECTORY",
+            "GIT_LITERAL_PATHSPECS",
+            "GIT_GLOB_PATHSPECS",
+            "GIT_NOGLOB_PATHSPECS",
+            "GIT_ICASE_PATHSPECS",
         ] {
             assert_eq!(env.get(std::ffi::OsStr::new(name)), Some(&None));
         }

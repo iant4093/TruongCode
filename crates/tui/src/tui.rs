@@ -88,6 +88,7 @@ mod followups;
 mod fork;
 mod fork_picker;
 mod lineage;
+mod mcp;
 mod media;
 mod models;
 mod navigation;

@@ -14,6 +14,165 @@ use super::{
     git_command, normalize_path, strip_verbatim_prefix, validate_relative_path, SnapshotError,
 };
 
+/// Keep room for Git's options and executable path below the Windows
+/// CreateProcess ceiling. UTF-8 bytes bound UTF-16 units, and normalized
+/// Windows paths need at most two wrapping quotes and a separator.
+const PATH_ARG_BUDGET: usize = 16 * 1024;
+
+pub(super) fn fits_argv(names: &[String]) -> bool {
+    names.iter().map(|name| name.len() + 3).sum::<usize>() <= PATH_ARG_BUDGET
+}
+
+/// An exceptionally deep Windows name may exceed the entire argv budget.
+/// Query its nearest representable parent and let the caller intersect the
+/// result with the exact requested names. Never broaden an add this way.
+pub(super) fn lookup_name(name: &str) -> Result<&str, SnapshotError> {
+    if name.len() + 3 <= PATH_ARG_BUDGET {
+        return Ok(name);
+    }
+    name.rmatch_indices('/')
+        .find(|(offset, _)| *offset > 0 && offset + 3 <= PATH_ARG_BUDGET)
+        .map(|(offset, _)| &name[..offset])
+        .ok_or_else(|| SnapshotError::Other("snapshot file name is too long for Git".into()))
+}
+
+/// Index queries such as ls-files cannot read NUL-delimited pathspecs
+/// from stdin. Bound each batch by the encoded length, not a file count.
+pub(super) fn batches<'a>(mut names: &'a [&'a str]) -> impl Iterator<Item = &'a [&'a str]> {
+    std::iter::from_fn(move || {
+        if names.is_empty() {
+            return None;
+        }
+        let mut remaining = PATH_ARG_BUDGET;
+        let count = names
+            .iter()
+            .take_while(|name| {
+                let Some(next) = remaining.checked_sub(name.len() + 3) else {
+                    return false;
+                };
+                remaining = next;
+                true
+            })
+            .count();
+        let (batch, rest) = names.split_at(count.max(1));
+        names = rest;
+        Some(batch)
+    })
+}
+
+pub(super) fn metadata(path: &Path) -> Result<Option<fs::Metadata>, SnapshotError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(SnapshotError::Io(format!(
+            "inspect snapshot path {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+/// Anonymous stdin avoids both argv limits and blocked stdin/stdout pipes.
+/// NUL separators preserve whitespace, quotes and embedded newlines.
+pub(super) fn pathspec_file(names: &[String]) -> Result<File, SnapshotError> {
+    let prepare = || -> io::Result<File> {
+        let mut file = tempfile::tempfile()?;
+        {
+            let mut output = io::BufWriter::new(&mut file);
+            for name in names {
+                output.write_all(name.as_bytes())?;
+                output.write_all(&[0])?;
+            }
+            output.flush()?;
+        }
+        file.rewind()?;
+        Ok(file)
+    };
+    prepare().map_err(|error| SnapshotError::Io(format!("prepare snapshot path list: {error}")))
+}
+
+#[cfg(target_os = "macos")]
+impl super::Inner {
+    /// With core.precomposeUnicode, Git can store a different spelling
+    /// from the one returned by the filesystem. check-attr echoes one
+    /// path per argument, in order, even for a deleted or future file.
+    /// Consult only the hidden index and ignore the attribute values.
+    pub(super) fn git_spellings(
+        &self,
+        files: &[String],
+    ) -> Result<std::collections::HashMap<String, String>, SnapshotError> {
+        let unicode = files
+            .iter()
+            .filter(|name| !name.is_ascii())
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        if unicode.iter().any(|name| name.len() + 3 > PATH_ARG_BUDGET) {
+            return Err(SnapshotError::Other(
+                "snapshot file name is too long for Git".into(),
+            ));
+        }
+        let mut aliases = std::collections::HashMap::new();
+        let malformed = || SnapshotError::Git("invalid path response from git check-attr".into());
+        for batch in batches(&unicode) {
+            let mut args = vec![
+                "--literal-pathspecs",
+                "check-attr",
+                "--cached",
+                "-z",
+                "snapshot",
+                "--",
+            ];
+            args.extend_from_slice(batch);
+            let output = self.run_git(&args)?;
+            let mut fields = output.split(|byte| *byte == 0);
+            for &original in batch {
+                let raw = fields.next().ok_or_else(malformed)?;
+                if fields.next() != Some(b"snapshot".as_slice()) || fields.next().is_none() {
+                    return Err(malformed());
+                }
+                if raw == original.as_bytes() {
+                    continue;
+                }
+                let spelling = std::str::from_utf8(raw).map_err(|_| malformed())?;
+                let path = validate_relative_path(spelling)?;
+                verify_alias(&self.canonical_workspace_root, Path::new(original), &path)?;
+                aliases.insert(original.to_owned(), spelling.to_owned());
+            }
+            if fields.next() != Some(b"".as_slice()) || fields.next().is_some() {
+                return Err(malformed());
+            }
+        }
+        Ok(aliases)
+    }
+}
+
+/// A workspace on a different volume may distinguish two spellings which
+/// the hidden Git repository combines. Check missing tails and parents too.
+#[cfg(target_os = "macos")]
+fn verify_alias(root: &Path, original: &Path, spelling: &Path) -> Result<(), SnapshotError> {
+    use std::os::unix::fs::MetadataExt;
+    let ambiguous = || {
+        SnapshotError::Other(format!(
+            "ambiguous Unicode spelling for snapshot path {}",
+            original.display()
+        ))
+    };
+    if original.components().count() != spelling.components().count() {
+        return Err(ambiguous());
+    }
+    for (a, b) in original.ancestors().zip(spelling.ancestors()) {
+        if a == b {
+            break;
+        }
+        match (metadata(&root.join(a))?, metadata(&root.join(b))?) {
+            (None, None) => {}
+            (Some(left), Some(right)) if left.dev() == right.dev() && left.ino() == right.ino() => {
+            }
+            _ => return Err(ambiguous()),
+        }
+    }
+    Ok(())
+}
+
 /// None requests an initial full seed. An empty list is an index-only operation.
 /// Also exercise this code in unit tests on hosts without MAX_PATH.
 pub(crate) fn prepare(
@@ -218,6 +377,33 @@ impl Tree<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn git_path_lists_bound_queries_and_keep_raw_nul_delimiters() {
+        use std::io::Read;
+        let names: Vec<_> = (0..620)
+            .map(|i| format!("folder/[{i}] café 東京 🦀\n\".txt"))
+            .collect();
+        assert!(!fits_argv(&names));
+        let refs: Vec<_> = names.iter().map(String::as_str).collect();
+        let mut seen = Vec::new();
+        for batch in batches(&refs) {
+            assert!(!batch.is_empty());
+            assert!(batch.iter().map(|name| name.len() + 3).sum::<usize>() <= PATH_ARG_BUDGET);
+            seen.extend_from_slice(batch);
+        }
+        assert_eq!(seen, refs);
+        let mut bytes = Vec::new();
+        pathspec_file(&names)
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        assert_eq!(bytes, format!("{}\0", names.join("\0")).as_bytes());
+        let deep = format!("{}file", "目录/".repeat(3500));
+        let parent = lookup_name(&deep).unwrap();
+        assert!(parent.len() + 3 <= PATH_ARG_BUDGET);
+        assert!(deep.starts_with(&format!("{parent}/")));
+    }
 
     #[test]
     fn deep_staging_keeps_rules_and_excludes_unrelated_bytes_and_links() {
