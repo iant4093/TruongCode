@@ -1,0 +1,163 @@
+// @vitest-environment jsdom
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { App } from '../App';
+import { setFieldValue } from '../lib/fieldEdit';
+import { loadPreferences, PREFS_STORAGE_KEY } from '../lib/preferences';
+import { displayPrefs } from '../lib/settingsWindow';
+import { snapshot, userMessage } from './fixtures';
+
+const host = vi.hoisted(() => ({ invoke: vi.fn(), open: vi.fn(), sync: vi.fn() }));
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: host.invoke,
+  Channel: class { constructor(public onmessage: (value: unknown) => void) {} },
+}));
+vi.mock('@tauri-apps/api/app', () => ({ getVersion: async () => '1.0.0' }));
+vi.mock('@tauri-apps/api/event', () => ({ listen: async () => () => {} }));
+vi.mock('../components/TerminalPanel', () => ({ TerminalPanel: () => null }));
+
+let root: Root;
+let container: HTMLDivElement;
+const originalScroll = Element.prototype.scrollIntoView;
+const one = (selector: string) => container.querySelector<HTMLElement>(selector)!;
+const pop = '[aria-label="Open display settings in a new window"]';
+const click = (selector: string) => act(async () => one(selector).click());
+const action = (payload: unknown, index = -1) => act(async () =>
+  host.open.mock.calls.at(index)![0].actions.onmessage(payload));
+const key = (key: string, code: string) => act(async () => {
+  window.dispatchEvent(new KeyboardEvent('keydown', { key, code, bubbles: true, cancelable: true, ctrlKey: true }));
+});
+const settings = () => key(',', 'Comma');
+const wrap = '[aria-label="Wrap code blocks"]';
+
+beforeEach(async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('__TAURI_INTERNALS__', {});
+  vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+  Element.prototype.scrollIntoView = vi.fn();
+  localStorage.clear();
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
+    autoAcceptPermissions: false, hiddenModels: ['private-model'], sidebarVisible: true,
+  }));
+  host.open.mockReset().mockResolvedValue(undefined);
+  host.sync.mockReset().mockResolvedValue(undefined);
+  host.invoke.mockReset().mockImplementation(async (name: string, args) => {
+    switch (name) {
+      case 'bootstrap': return snapshot({ messages: [userMessage('m', 'Original chat', 1)] });
+      case 'open_settings_window': return host.open(args);
+      case 'sync_settings_window': return host.sync(args);
+      case 'get_home_overview': return { workspace_path: '/work/demo', projects: [], sessions: [] };
+      case 'get_composer_menu': return { files: [], commands: [], skills: [], mcp_prompts: [] };
+      case 'list_empty_sessions':
+      case 'list_projects':
+      case 'pending_questions':
+      case 'pending_secret_requests': return [];
+      default: throw new Error('Unexpected native request ' + name);
+    }
+  });
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+  await act(async () => root.render(createElement(App)));
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  container.remove();
+  Element.prototype.scrollIntoView = originalScroll;
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  localStorage.clear();
+  for (const name of ['send_prompt', 'reply_permission', 'set_permission', 'new_session',
+    'subscribe_settings_window', 'settings_window_control', 'settings_window_action']) {
+    expect(host.invoke.mock.calls.some(([command]) => command === name)).toBe(false);
+  }
+});
+
+it('opens the current page only on success and leaves the draft and any later page alone', async () => {
+  const draft = 'My private draft';
+  await act(async () => setFieldValue(one('.composer-input') as HTMLTextAreaElement, draft, draft.length));
+  await settings();
+  await click('#settings-tab-timeline');
+  host.open.mockRejectedValueOnce('private host error');
+  await click(pop);
+  expect(one('#settings-tab-timeline').getAttribute('aria-selected')).toBe('true');
+  expect(container.textContent).toContain('Could not open a separate settings window');
+  expect(container.textContent).not.toContain('private host error');
+  let finish!: () => void;
+  host.open.mockReturnValueOnce(new Promise<void>((resolve) => { finish = resolve; }));
+  await click(pop);
+  expect((one(pop) as HTMLButtonElement).disabled).toBe(true);
+  await click('#settings-tab-appearance');
+  await act(async () => finish());
+  expect(one('#settings-tab-appearance').getAttribute('aria-selected')).toBe('true');
+  await click(pop);
+  expect(host.open.mock.calls.map(([value]) => value.tab)).toEqual(['timeline', 'timeline', 'appearance']);
+  expect((one('.composer-input') as HTMLTextAreaElement).value).toBe(draft);
+  const last = host.open.mock.calls.at(-1)![0];
+  expect(last.preferences).toEqual(displayPrefs(loadPreferences()));
+  expect(JSON.stringify(last)).not.toContain('private');
+  expect(last.preferences).not.toHaveProperty('openTabs');
+});
+
+it('routes only display changes and host navigation, ignoring stale callbacks and preserving unrelated state', async () => {
+  await settings();
+  await click(pop);
+  expect(host.open.mock.calls[0]![0].tab).toBe('layout');
+  const previous = loadPreferences();
+  await action({ type: 'change', patch: { wrapCodeBlocks: true, timelineWidth: 'wide' } });
+  expect(one('.workbench-shell').dataset.timelineWidth).toBe('wide');
+  expect(loadPreferences()).toEqual({ ...previous, wrapCodeBlocks: true, timelineWidth: 'wide' });
+  expect(host.sync).toHaveBeenLastCalledWith({ preferences: displayPrefs(loadPreferences()) });
+  await action({ type: 'open', tab: 'timeline' });
+  expect(one('#settings-tab-timeline').getAttribute('aria-selected')).toBe('true');
+  await click(wrap);
+  expect(host.sync).toHaveBeenLastCalledWith({ preferences: {
+    ...displayPrefs(previous), timelineWidth: 'wide', wrapCodeBlocks: false,
+  } });
+  await click(pop);
+  await action({ type: 'change', patch: { zoom: 120 } }, 0);
+  await action({ type: 'change', patch: { zoom: 120, autoAcceptPermissions: true } });
+  await action({ type: 'open', tab: 'unrecognized' });
+  expect(loadPreferences()).toEqual({ ...previous, timelineWidth: 'wide' });
+  expect(one('.workbench-shell')).not.toBeNull();
+  await action({ type: 'open', tab: 'permissions' });
+  expect(one('#settings-tab-permissions').getAttribute('aria-selected')).toBe('true');
+  expect(one(pop)).toBeNull();
+});
+
+it('rolls back a failed save and confirms the previous value, including after a closed window', async () => {
+  await settings();
+  await click(pop);
+  const previous = loadPreferences();
+  const write = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('quota'); });
+  try {
+    await action({ type: 'change', patch: { zoom: 120 } });
+  } finally {
+    write.mockRestore();
+  }
+  expect(loadPreferences()).toEqual(previous);
+  expect(document.documentElement.dataset.zoom).toBe(String(previous.zoom));
+  expect(host.sync).toHaveBeenCalledWith({ preferences: displayPrefs(previous) });
+  host.sync.mockRejectedValueOnce('The settings window is closed.');
+  await settings();
+  await click('#settings-tab-timeline');
+  await click(wrap);
+  const calls = host.sync.mock.calls.length;
+  await click(wrap);
+  expect(host.sync).toHaveBeenCalledTimes(calls);
+  await click(pop);
+  await action({ type: 'change', patch: { zoom: 120 } });
+  expect(document.documentElement.dataset.zoom).toBe('120');
+  expect(loadPreferences().zoom).toBe(120);
+});
+
+it('opens default appearance from the command palette without traversing the settings page', async () => {
+  await key('k', 'KeyK');
+  await act(async () => setFieldValue(one('.palette-search-input') as HTMLInputElement, 'display settings', 16));
+  await click(pop);
+  expect(host.open.mock.calls[0][0].tab).toBe('appearance');
+  expect(one('.settings-view')).toBeNull();
+  expect(one('.composer-input')).not.toBeNull();
+});

@@ -13,6 +13,7 @@ import type { SettingHit } from '../lib/settingsSearch';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
   ArrowLeft,
+  AppWindow,
   Bell,
   Bot,
   Boxes,
@@ -170,6 +171,8 @@ export function SettingsView({
   onOpenWorkspace,
   onOpenSetup,
   onBack,
+  onPopOut,
+  popOutBlocked,
   onRefreshOverview,
   onSetPermission,
   onAddPermissionRule,
@@ -305,6 +308,8 @@ export function SettingsView({
   onOpenWorkspace: () => void;
   onOpenSetup: () => void;
   onBack: () => void;
+  onPopOut?: () => void;
+  popOutBlocked?: boolean;
   onRefreshOverview: () => void;
   onSetPermission: (action: string, effect: PermissionEffect) => void;
   onAddPermissionRule: (
@@ -416,6 +421,14 @@ export function SettingsView({
           <ArrowLeft size={14} aria-hidden="true" />
           Back to workbench
         </button>
+        {onPopOut && ['preferences', 'timeline', 'appearance'].includes(activeTab) && (
+          <button type="button" className="settings-back-link" onClick={onPopOut}
+            aria-label="Open display settings in a new window" title="Open display settings in a new window"
+            disabled={inFlight || popOutBlocked}>
+            <AppWindow size={14} aria-hidden="true" />
+            Open in new window
+          </button>
+        )}
         <div
           className="settings-tabs"
           role="tablist"

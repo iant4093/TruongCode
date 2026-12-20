@@ -773,6 +773,14 @@ impl Host {
     }
 
     async fn execute_effect(&mut self, effect: Effect) {
+        if matches!(self.state.overlay, Overlay::Debug(_))
+            && !matches!(
+                effect,
+                Effect::CopyDebug(_) | Effect::Quit | Effect::CancelTurn
+            )
+        {
+            return;
+        }
         if matches!(self.state.overlay, Overlay::Lineage(_))
             && !matches!(effect, Effect::Lineage { .. } | Effect::Quit)
         {
@@ -955,6 +963,7 @@ impl Host {
                     });
                 }
             }
+            Effect::CopyDebug(ticket) => self.state.copy_debug(ticket).await,
             Effect::Copy(target) => super::clipboard::copy(&mut self.state, target).await,
             Effect::Media { session, action } => self.media_action(session, action),
             Effect::Queue(request) => {
@@ -1366,6 +1375,7 @@ impl Host {
         self.job_seq = self.job_seq.wrapping_add(1);
         let job_id = self.job_seq;
         self.active_job = Some(job_id);
+        self.state.debug.start();
         self.state
             .followups
             .begin(self.session_id, job_id, source == TurnSource::Queue);
@@ -1396,6 +1406,7 @@ impl Host {
         self.job_seq = self.job_seq.wrapping_add(1);
         let job_id = self.job_seq;
         self.active_job = Some(job_id);
+        self.state.debug.start();
         let runner = self.runner.clone();
         self.turn_runner = Some(runner.clone());
         let sender = self.bg_tx.clone();
@@ -1421,6 +1432,7 @@ impl Host {
                     | Overlay::Media(_)
                     | Overlay::Diagnostics(_)
                     | Overlay::Stats(_)
+                    | Overlay::Debug(_)
                     | Overlay::Lineage(_)
                     | Overlay::Palette(_)
                     | Overlay::Excerpt(_)
@@ -1452,6 +1464,7 @@ impl Host {
         self.job_seq = self.job_seq.wrapping_add(1);
         let job_id = self.job_seq;
         self.active_job = Some(job_id);
+        self.state.debug.start();
         self.denied_at_turn_start = self.runtime.permission_tracker.is_denied();
         let runner = self.runner.clone();
         self.turn_runner = Some(runner.clone());
@@ -2335,6 +2348,7 @@ impl Host {
         self.job_seq = self.job_seq.wrapping_add(1);
         let job_id = self.job_seq;
         self.active_job = Some(job_id);
+        self.state.debug.start();
         self.denied_at_turn_start = self.runtime.permission_tracker.is_denied();
         self.turn_runner = Some(runner.clone());
         let sender = self.bg_tx.clone();
@@ -2470,6 +2484,7 @@ impl Host {
         self.job_seq = self.job_seq.wrapping_add(1);
         let job_id = self.job_seq;
         self.active_job = Some(job_id);
+        self.state.debug.start();
         self.denied_at_turn_start = self.runtime.permission_tracker.is_denied();
         self.turn_runner = Some(runner.clone());
         self.subtask = Some(ActiveSubtask {
@@ -2768,6 +2783,7 @@ impl Host {
                 // `TurnFinished` is published before `run_turn` returns; pull
                 // any events still queued so the reducer sees them first.
                 self.drain_events();
+                self.state.debug.finish();
                 let denied =
                     self.runtime.permission_tracker.is_denied() && !self.denied_at_turn_start;
                 match result {
@@ -2826,6 +2842,7 @@ impl Host {
                 self.secrets.cancel_all();
                 let mark = self.state.transcript.len();
                 self.drain_events();
+                self.state.debug.finish();
                 self.state.busy = false;
                 self.state.cancelling = false;
                 let cancelled = self.runner.is_cancelled();
@@ -2932,6 +2949,7 @@ impl Host {
                 // modal that was resolved as the turn wound down and lets the
                 // parent session events settle before the card completes.
                 self.drain_events();
+                self.state.debug.finish();
                 self.state
                     .finish_subtask(&call_id, &output, is_error, truncated, stop);
             }
@@ -2968,6 +2986,7 @@ pub(crate) fn report_mcp_outcomes(runtime: &Runtime) {
 
 #[cfg(test)]
 mod tests {
+    mod debug;
     mod diagnostics;
     mod display;
     mod excerpt;

@@ -176,6 +176,7 @@ use super::compaction::{
     DEFAULT_COMPACTION_THRESHOLD,
 };
 use super::continuation::{Continuation, Finish};
+use super::delegation::Report;
 use super::dispatch::MutationLocks;
 use super::request::{build_completion_request, compute_cost_usd};
 use super::steer::{SteerChannel, SteerError, SteerMessage, SteerReceipt, SteerTurnGuard};
@@ -1533,6 +1534,29 @@ impl AgentRunner {
                 ));
             }
 
+            // A partial report can trigger useful work or a provider retry.
+            // If that consumed the penultimate step, preserve the last call
+            // for the original siblings still awaiting automatic delivery.
+            if steps + 1 == max_steps {
+                if let Some(results) = self
+                    .delegation
+                    .finish_pending(&config.cancel, Report::Deferred)
+                    .await
+                {
+                    if let Err(error) = self.persist_steers(&mut history, session_id, vec![results])
+                    {
+                        return Err(self.abort_turn(steps, error));
+                    }
+                    continuation.reset();
+                }
+                if config.cancel.is_cancelled() {
+                    return Ok(self.finish_turn(
+                        steps,
+                        TurnStopReason::Cancelled,
+                        last_assistant.as_ref(),
+                    ));
+                }
+            }
             // T81: step boundary. Persist claimed completion notices for
             // background shells that finished since the previous boundary
             // (including while the session was idle, or while the previous
@@ -1954,8 +1978,13 @@ impl AgentRunner {
                             }
                         }
                         if steps < max_steps {
+                            let report = if steps + 1 == max_steps {
+                                Report::All
+                            } else {
+                                Report::Ready
+                            };
                             if let Some(results) =
-                                self.delegation.finish_pending(&config.cancel).await
+                                self.delegation.finish_pending(&config.cancel, report).await
                             {
                                 if let Err(error) =
                                     self.persist_steers(&mut history, session_id, vec![results])

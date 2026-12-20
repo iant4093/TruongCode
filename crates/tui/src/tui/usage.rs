@@ -70,6 +70,7 @@ enum Latest {
 #[derive(Default)]
 pub(super) struct Usage {
     routes: HashMap<String, ProviderKind>,
+    pub(super) providers: usize,
     current: Option<Route>,
     seen: HashSet<Uuid>,
     summaries: HashSet<Uuid>,
@@ -91,6 +92,7 @@ impl fmt::Debug for Usage {
 
 impl Usage {
     pub(super) fn catalog(&mut self, catalog: &ModelCatalog) {
+        self.providers = catalog.providers.len();
         self.routes = catalog
             .models
             .iter()
@@ -104,6 +106,7 @@ impl Usage {
     pub(super) fn reset(&mut self) {
         *self = Self {
             routes: std::mem::take(&mut self.routes),
+            providers: self.providers,
             ..Self::default()
         };
     }
@@ -316,6 +319,10 @@ impl AppState {
             }
         }
         self.usage.latest = Latest::Missing;
+    }
+
+    pub(super) fn ready_adapter(&self) -> Option<&'static str> {
+        self.route().map(|route| adapter(route.kind))
     }
 
     fn route(&self) -> Option<&Route> {

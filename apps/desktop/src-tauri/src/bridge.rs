@@ -47,7 +47,11 @@ impl<R: tauri::Runtime> TauriEventSink<R> {
 impl<R: tauri::Runtime> EventSink for TauriEventSink<R> {
     fn emit(&self, event: &AgentEvent) {
         use tauri::Emitter;
-        if let Err(error) = self.app.emit(AGENT_EVENT_NAME, event) {
+        if let Err(error) = self.app.emit_filter(
+            AGENT_EVENT_NAME,
+            event,
+            crate::settings_window::workbench_target,
+        ) {
             tracing::warn!(
                 %error,
                 event = AGENT_EVENT_NAME,

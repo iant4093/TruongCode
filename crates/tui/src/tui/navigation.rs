@@ -105,6 +105,7 @@ impl AppState {
             "fast" => return Some(self.review_fast(true)),
             "tabs" => return Some(self.tab_command(args)),
             "stats" => return Some(self.open_stats(args.trim(), true)),
+            "debug" => return Some(self.open_debug(args.trim(), true)),
             "diagnostics" => {
                 self.open_diagnostics(args.trim(), true);
                 return Some(Vec::new());

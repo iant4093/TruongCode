@@ -52,6 +52,7 @@ pub mod secret_tools;
 pub mod session_import;
 pub mod session_search;
 pub mod settings;
+mod settings_window;
 pub mod setup;
 mod system_tray;
 pub mod terminal;
@@ -302,7 +303,20 @@ fn create_main_window<R: tauri::Runtime>(
         .hidden_title(true)
         .traffic_light_position(tauri::LogicalPosition::new(20.0, 18.0));
 
-    builder.build()
+    let window = builder
+        .on_page_load(|window, load| {
+            if matches!(load.event(), tauri::webview::PageLoadEvent::Started) {
+                settings_window::disconnect(window.app_handle());
+            }
+        })
+        .build()?;
+    let handle = app.handle().clone();
+    window.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Destroyed) {
+            settings_window::disconnect(&handle);
+        }
+    });
+    Ok(window)
 }
 
 /// Register the desktop invoke commands on a Tauri builder.
@@ -325,7 +339,13 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
         // a generic fs plugin) performs the actual file write.
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
-        .invoke_handler(tauri::generate_handler![
+        .manage(settings_window::Bridge::default())
+        .invoke_handler(settings_window::scoped(tauri::generate_handler![
+            settings_window::open_settings_window,
+            settings_window::sync_settings_window,
+            settings_window::subscribe_settings_window,
+            settings_window::settings_window_action,
+            settings_window::settings_window_control,
             system_tray::set_close_to_tray,
             bootstrap,
             send_prompt,
@@ -483,5 +503,5 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             browser::clear_browser_downloads,
             browser::open_browser_download,
             browser::reveal_browser_download,
-        ])
+        ]))
 }

@@ -163,24 +163,26 @@ pub async fn install_native_update<R: Runtime>(
                 let previous = emitted_counter.load(Ordering::Relaxed);
                 if should_emit_progress(total_downloaded, previous, content_length) {
                     emitted_counter.store(total_downloaded, Ordering::Relaxed);
-                    let _ = progress_app.emit(
+                    let _ = progress_app.emit_filter(
                         UPDATE_PROGRESS_EVENT,
                         serde_json::json!({
                             "downloaded": total_downloaded,
                             "total": content_length,
                             "finished": false,
                         }),
+                        crate::settings_window::workbench_target,
                     );
                 }
             },
             move || {
-                let _ = finish_app.emit(
+                let _ = finish_app.emit_filter(
                     UPDATE_PROGRESS_EVENT,
                     serde_json::json!({
                         "downloaded": downloaded.load(Ordering::Relaxed),
                         "total": serde_json::Value::Null,
                         "finished": true,
                     }),
+                    crate::settings_window::workbench_target,
                 );
             },
         )

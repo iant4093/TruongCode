@@ -1,20 +1,34 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
-import { App } from './App';
+import { getCurrentWebview } from '@tauri-apps/api/webview';
+import { isTauri } from './lib/tauri';
 import { loadSidebarWidth } from './lib/sidebarLayout';
 import './styles/theme.css';
 import './styles/workbench.css';
 
-// T71: apply the persisted resizable-sidebar width before the first React
-// paint so the shell never flashes the 208px default or shifts after mount.
-// The Sidebar keeps this CSS variable in sync while dragging / via keyboard.
-document.documentElement.style.setProperty(
-  '--sidebar-width',
-  `${loadSidebarWidth(undefined, typeof window === 'undefined' ? undefined : window.innerWidth)}px`,
-);
+const root = ReactDOM.createRoot(document.getElementById('root')!);
 
-ReactDOM.createRoot(document.getElementById('root')!).render(
-  <React.StrictMode>
-    <App />
-  </React.StrictMode>,
-);
+async function mount() {
+  // The native label alone selects a surface. A URL or another local WebView
+  // must never start a second workbench or load its saved drafts and settings.
+  const label = isTauri() ? getCurrentWebview().label : 'main';
+  if (label === 'settings') {
+    const { SettingsWindow } = await import('./components/SettingsWindow');
+    root.render(<React.StrictMode><SettingsWindow /></React.StrictMode>);
+    return;
+  }
+  if (label !== 'main') throw new Error('Unknown desktop window');
+
+  // Apply the persisted width before the first React paint.
+  document.documentElement.style.setProperty(
+    '--sidebar-width', loadSidebarWidth(undefined, window.innerWidth) + 'px',
+  );
+  const { App } = await import('./App');
+  root.render(<React.StrictMode><App /></React.StrictMode>);
+}
+
+void mount().catch(() => root.render(
+  <div className="content-viewport" role="alert">
+    Could not start this window. <button type="button" className="button" onClick={() => window.location.reload()}>Try again</button>
+  </div>,
+));

@@ -113,7 +113,7 @@ async fn local_pasteboard(text: &str) -> io::Result<()> {
     .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
 }
 
-async fn send(text: &str) -> io::Result<&'static str> {
+pub(super) async fn send(text: &str) -> io::Result<&'static str> {
     #[cfg(target_os = "macos")]
     if std::env::var_os("SSH_CONNECTION").is_none() && std::env::var_os("SSH_TTY").is_none() {
         local_pasteboard(text).await?;

@@ -216,6 +216,8 @@ pub enum Effect {
     OpenDocs(Uuid),
     /// Read a scoped usage report for this specific view and date range.
     ReadStats(Uuid),
+    /// Copy a redacted overview only from the active debug view.
+    CopyDebug(Uuid),
     /// Copy from the current view only.
     Copy(CopyTarget),
     /// Configure or confirm a readable transcript export for this chat.
@@ -1180,6 +1182,8 @@ pub enum Overlay {
     Diagnostics(super::diagnostics::DiagnosticsMenu),
     /// Local usage over retained workspace history.
     Stats(Box<super::stats::View>),
+    /// In-memory system diagnostics for the current chat.
+    Debug(Box<super::debug::View>),
     /// Independent top-level branches of the current chat.
     Lineage(Box<super::lineage::Picker>),
     /// Search local actions without placing the filter into the draft.
@@ -1306,6 +1310,7 @@ impl Overlay {
                 | Overlay::Diagnostics(_)
                 | Overlay::Stats(_)
                 | Overlay::Lineage(_)
+                | Overlay::Debug(_)
                 | Overlay::Palette(_)
                 | Overlay::Excerpt(_)
                 | Overlay::Export(_)
@@ -1385,6 +1390,7 @@ pub struct AppState {
     /// Summed token usage and cost for the active session.
     pub tokens: TokenTotals,
     pub(super) usage: super::usage::Usage,
+    pub(super) debug: Box<super::debug::Monitor>,
     /// Whether a turn (or explicit compaction) is running.
     pub busy: bool,
     /// The current foreground step's transient pre-stream retry notice.
@@ -1503,6 +1509,7 @@ impl AppState {
             .unwrap_or_else(|| workspace_root.display().to_string());
         Self {
             mini_replay: None,
+            debug: Box::default(),
             workspace_root,
             workspace_name,
             session_id: None,
@@ -1718,6 +1725,7 @@ impl AppState {
     /// Used for startup, `/clear`, Ctrl+N and Ctrl+L session switches. The
     /// editor and its recall history are local to one workspace and chat.
     pub fn begin_session(&mut self, session: &SessionRecord, messages: &[Message]) {
+        self.debug.reset_session();
         self.file_menu.reset();
         let local = session.workspace_path == opencode_core::normalize_path(&self.workspace_root);
         if local {
@@ -1948,6 +1956,7 @@ impl AppState {
             if current != event_session {
                 return;
             }
+            self.debug.observe(event);
         }
         if matches!(
             event,
@@ -3347,6 +3356,7 @@ impl AppState {
                 | Overlay::Fork(_)
                 | Overlay::Stats(_)
                 | Overlay::Lineage(_)
+                | Overlay::Debug(_)
         ) {
             self.close_overlay();
             self.suppress_repeat = true;
@@ -3583,6 +3593,7 @@ impl AppState {
                 menu.select(wrap_index(menu.selected, menu.rows.len(), delta));
             }
             Overlay::Stats(menu) => menu.scroll(delta),
+            Overlay::Debug(menu) => menu.scroll(delta),
             Overlay::Lineage(menu) => {
                 menu.select(wrap_index(menu.selected, menu.rows.len(), delta))
             }
@@ -3727,6 +3738,7 @@ impl AppState {
             | Overlay::Diagnostics(_)
             | Overlay::Stats(_)
             | Overlay::Lineage(_)
+            | Overlay::Debug(_)
             | Overlay::Palette(_)
             | Overlay::Excerpt(_)
             | Overlay::Fork(_)
@@ -3787,6 +3799,7 @@ impl AppState {
                         | BuiltinCommand::Media
                         | BuiltinCommand::Diagnostics
                         | BuiltinCommand::Stats
+                        | BuiltinCommand::Debug
                         | BuiltinCommand::Timeline
                         | BuiltinCommand::Find
                         | BuiltinCommand::Parent
@@ -3819,6 +3832,7 @@ impl AppState {
                         | BuiltinCommand::Media
                         | BuiltinCommand::Diagnostics
                         | BuiltinCommand::Stats
+                        | BuiltinCommand::Debug
                         | BuiltinCommand::Lineage
                 ) {
                     self.composer.clear();
@@ -3877,6 +3891,7 @@ impl AppState {
                     }
                     BuiltinCommand::Status => vec![Effect::ShowStatus],
                     BuiltinCommand::Stats => self.open_stats("", true),
+                    BuiltinCommand::Debug => self.open_debug("", true),
                     BuiltinCommand::Lineage => self.request_lineage(true),
                     BuiltinCommand::Copy => vec![Effect::Copy(CopyTarget::Reply)],
                     BuiltinCommand::Variants => vec![Effect::OpenVariants],

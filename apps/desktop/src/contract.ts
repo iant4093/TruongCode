@@ -3,13 +3,40 @@
 // all accounting, provider, tool, permission, session and snapshot logic lives
 // in Rust. Keep this file as the single source of truth for the JS/Rust wire
 // shapes when building the real UI (T3.2).
-import { invoke } from '@tauri-apps/api/core';
+import { Channel, invoke } from '@tauri-apps/api/core';
+import type { DisplayPrefs, SettingsWindowAction, SettingsWindowTab } from './lib/settingsWindow';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { getVersion } from '@tauri-apps/api/app';
 import { isTauri } from './lib/tauri';
 import type { ImageMime } from './lib/attachments';
 import { captureJson, checkedCapture, type DiagnosticCapture } from './lib/diagnostics';
 import { normalizeUpdateFeed, normalizeUpdateProgress } from './lib/update';
+
+/** Main owns the preferences. The native singleton gets only the display subset. */
+export function openSettingsWindow(
+  tab: SettingsWindowTab, preferences: DisplayPrefs, receive: (action: unknown) => void,
+): Promise<void> {
+  return invoke('open_settings_window', { tab, preferences, actions: new Channel(receive) });
+}
+
+export function syncSettingsWindow(preferences: DisplayPrefs): Promise<void> {
+  return invoke('sync_settings_window', { preferences });
+}
+
+/** Dedicated settings window only. No generic event listeners or window ids. */
+export function subscribeSettingsWindow(receive: (update: unknown) => void): Promise<void> {
+  return invoke('subscribe_settings_window', { updates: new Channel(receive) });
+}
+
+export function settingsWindowAction(action: SettingsWindowAction): Promise<void> {
+  return invoke('settings_window_action', { action });
+}
+
+export function settingsWindowControl(
+  control: 'drag' | 'minimize' | 'toggleMaximize' | 'isMaximized' | 'close',
+): Promise<boolean> {
+  return invoke('settings_window_control', { control });
+}
 
 /** Tauri event name carrying every `AgentEvent` emitted by the runtime event bus. */
 export const AGENT_EVENT_NAME = 'agent-event';

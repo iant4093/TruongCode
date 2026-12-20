@@ -279,11 +279,19 @@ impl<R: tauri::Runtime> TauriTerminalSink<R> {
 
 impl<R: tauri::Runtime> TerminalEventSink for TauriTerminalSink<R> {
     fn output(&self, event: &TerminalOutputEvent) {
-        let _ = self.app.emit(TERMINAL_OUTPUT_EVENT, event);
+        let _ = self.app.emit_filter(
+            TERMINAL_OUTPUT_EVENT,
+            event,
+            crate::settings_window::workbench_target,
+        );
     }
 
     fn exit(&self, event: &TerminalExitEvent) {
-        let _ = self.app.emit(TERMINAL_EXIT_EVENT, event);
+        let _ = self.app.emit_filter(
+            TERMINAL_EXIT_EVENT,
+            event,
+            crate::settings_window::workbench_target,
+        );
     }
 }
 

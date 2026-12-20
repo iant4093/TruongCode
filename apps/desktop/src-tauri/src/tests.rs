@@ -4081,6 +4081,24 @@ fn capability_webview_scope_keeps_main_and_excludes_child_browser_webviews() {
         "plugin:window|start_dragging",
         "plugin:notification|is_permission_granted",
     ];
+    // The standalone settings window is local, but uses no plugin
+    // capabilities. Even window controls must address only their caller.
+    for command in scoped_commands.into_iter().chain([
+        "plugin:event|listen",
+        "plugin:event|emit",
+        "plugin:window|close",
+        "plugin:window|hide",
+        "plugin:window|set_focus",
+        "plugin:updater|install",
+        "plugin:process|exit",
+    ]) {
+        assert!(
+            authority
+                .resolve_access(command, "settings", "settings", &local)
+                .is_none(),
+            "Settings must not receive {command}"
+        );
+    }
     // Every tab gets its own monotonic child label (`browser-1`, `browser-2`, …).
     let child_labels = [
         crate::browser::tab_webview_label(1),
@@ -35959,3 +35977,4 @@ async fn context_policy_follows_the_selected_runner_without_creating_one_for_a_d
 
 mod fork_origin;
 mod session_control;
+mod settings_window;

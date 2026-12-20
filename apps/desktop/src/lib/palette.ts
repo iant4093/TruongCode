@@ -45,6 +45,7 @@ export type PaletteCommandId =
   | 'next-message'
   | 'open-project'
   | 'settings'
+  | 'settings-window'
   | 'rename-session'
   | 'generate-title'
   | 'export-session'
@@ -129,6 +130,7 @@ export interface PaletteCommandInput {
   modelPresets?: readonly ModelPresetChoice[];
   canGoForward?: boolean;
   settingsLocked?: boolean;
+  settingsWindow?: { blocked: boolean };
   textRenderingBlocked?: string;
   artifactsBlocked?: string;
   diagnosticsBlocked?: string;
@@ -296,6 +298,14 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
       keywords: ['preferences', 'config', 'configuration'],
       shortcut: hints.settings,
     },
+    ...(input.settingsWindow ? [{
+      id: 'settings-window' as const,
+      label: 'Open display settings in a new window',
+      description: 'Appearance, timeline and layout',
+      keywords: ['preferences', 'pop out', 'detached'],
+      disabled: input.settingsWindow.blocked,
+      disabledReason: input.settingsWindow.blocked ? 'Another action is in progress' : undefined,
+    }] : []),
     {
       id: 'rename-session',
       label: 'Rename session…',

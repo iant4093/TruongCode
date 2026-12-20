@@ -1,0 +1,191 @@
+use super::*;
+use crate::settings_window::{workbench_target, LABEL};
+use tauri::{ipc::InvokeResponseBody, EventTarget};
+
+fn display() -> Value {
+    json!({
+        "colorScheme":"dark","themePreset":"default","uiFont":"system","codeFont":"system",
+        "textRendering":"default","zoom":100,"reduceMotion":"system","timelineWidth":"focused",
+        "wrapCodeBlocks":false,"wrapFileLines":true,"foldUserMessages":false,
+        "scrollToBottomOnSubmit":true,"findPreviews":true,"interfaceLayout":"side",
+        "sidebarVisible":true,"rememberChatPanels":true
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn isolated_settings_window_reuses_one_child_and_the_live_workbench_channel() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let app = crate::with_commands(
+        mock_builder().channel_interceptor(move |view, id, _, body| {
+            let InvokeResponseBody::Json(raw) = body else {
+                panic!("Expected JSON")
+            };
+            let data: Value = serde_json::from_str(raw).unwrap();
+            tx.send((view.label().to_string(), id.0, data)).unwrap();
+            true
+        }),
+    )
+    .build(mock_context_with_updater_plugin())
+    .unwrap();
+    let main = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let open = |tab: &str, actions: &str| {
+        invoke_ipc(
+            &main,
+            "open_settings_window",
+            json!({"actions":actions,"preferences":display(),"tab":tab}),
+        )
+    };
+    let sync =
+        |value: Value| invoke_ipc(&main, "sync_settings_window", json!({"preferences":value}));
+    assert_eq!(
+        sync(display()).unwrap_err(),
+        "The settings window is closed."
+    );
+    assert!(open("transcript", "__CHANNEL__:9").is_err());
+    assert!(app.get_webview_window(LABEL).is_none());
+    open("appearance", "__CHANNEL__:10").unwrap();
+    let child = app.get_webview_window(LABEL).unwrap();
+    let subscribe =
+        |id: &str| invoke_ipc(&child, "subscribe_settings_window", json!({"updates":id}));
+    subscribe("__CHANNEL__:21").unwrap();
+    let receive = || rx.recv_timeout(EVENT_TIMEOUT).unwrap();
+    assert_eq!(
+        receive(),
+        (
+            LABEL.to_owned(),
+            21,
+            json!({"tab":"appearance","preferences":display()})
+        )
+    );
+
+    let submit =
+        |action: Value| invoke_ipc(&child, "settings_window_action", json!({"action":action}));
+    let change = json!({"type":"change","patch":{"themePreset":"warm","zoom":110}});
+    submit(change.clone()).unwrap();
+    assert_eq!(receive(), ("main".to_owned(), 10, change));
+    let mut current = display();
+    current["themePreset"] = json!("warm");
+    current["zoom"] = json!(110);
+    sync(current.clone()).unwrap();
+    assert_eq!(
+        receive(),
+        (
+            LABEL.to_owned(),
+            21,
+            json!({"tab":null,"preferences":current})
+        )
+    );
+    // Remount replaces the subscriber. Reopening retargets the same window
+    // and only the latest main callback can receive a child action.
+    subscribe("__CHANNEL__:22").unwrap();
+    assert_eq!(
+        receive(),
+        (
+            LABEL.to_owned(),
+            22,
+            json!({"tab":"appearance","preferences":current})
+        )
+    );
+    open("timeline", "__CHANNEL__:11").unwrap();
+    assert_eq!(app.webview_windows().len(), 2);
+    assert_eq!(
+        receive(),
+        (
+            LABEL.to_owned(),
+            22,
+            json!({"tab":"timeline","preferences":display()})
+        )
+    );
+    let inline = json!({"type":"open","tab":"providers"});
+    submit(inline.clone()).unwrap();
+    assert_eq!(receive(), ("main".to_owned(), 11, inline.clone()));
+    assert_eq!(
+        invoke_ipc(
+            &child,
+            "settings_window_control",
+            json!({"control":"isMaximized"})
+        )
+        .unwrap(),
+        json!(false)
+    );
+    for bad in [
+        json!({"type":"change","patch":{"autoAcceptPermissions":true}}),
+        json!({"type":"change","patch":{"terminalShell":"bad"}}),
+        json!({"type":"change","patch":{"colorScheme":"light","openTabs":[]}}),
+        json!({"type":"change","patch":{"zoom":101}}),
+        json!({"type":"change","patch":{"uiFont":[]}}),
+        json!({"type":"change","patch":{"findPreviews":"true"}}),
+        json!({"type":"change","patch":{}}),
+        json!({"type":"change","patch":{"colorScheme":"light"},"payload":"sneak"}),
+        json!({"type":"open","tab":"../../../bad"}),
+        json!({"type":"open","tab":"appearance","path":"file://removed"}),
+        json!({"type":"set_permissions"}),
+    ] {
+        assert!(submit(bad.clone()).is_err(), "{bad}");
+    }
+    let mut extra = display();
+    extra["latestDraft"] = json!("private");
+    assert!(sync(extra).is_err());
+    assert!(sync(json!({"timelineWidth":"wide"})).is_err());
+    assert!(rx.try_recv().is_err());
+    crate::settings_window::disconnect(app.handle());
+    assert!(submit(inline).is_err());
+    assert!(sync(display()).is_err());
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn even_local_child_webviews_cannot_invoke_workbench_commands_or_plugins() {
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    let view = |label: &str| {
+        WebviewWindowBuilder::new(&app, label, Default::default())
+            .build()
+            .unwrap()
+    };
+    let main = view("main");
+    let child = view(LABEL);
+    let browser = view("browser-6");
+    for view in [&child, &browser] {
+        for name in [
+            "bootstrap",
+            "send_prompt",
+            "terminal_open",
+            "set_close_to_tray",
+            "install_update",
+            "save_provider",
+            "read_image_attachment",
+            "remote_start",
+            "resolve_permission",
+            "open_settings_window",
+            "sync_settings_window",
+            "arbitrary_command",
+        ] {
+            assert_eq!(
+                invoke_ipc(view, name, json!({})).unwrap_err(),
+                "This command is unavailable from this window.",
+                "{name}"
+            );
+        }
+    }
+    for view in [&main, &browser] {
+        for name in [
+            "settings_window_action",
+            "subscribe_settings_window",
+            "settings_window_control",
+        ] {
+            assert_eq!(
+                invoke_ipc(view, name, json!({})).unwrap_err(),
+                "This command is unavailable from this window.",
+                "{name}"
+            );
+        }
+    }
+    assert!(workbench_target(&EventTarget::app()));
+    assert!(workbench_target(&EventTarget::webview("main")));
+    assert!(!workbench_target(&EventTarget::webview(LABEL)));
+    assert!(!workbench_target(&EventTarget::webview("browser-1")));
+}

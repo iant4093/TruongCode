@@ -92,6 +92,22 @@ export const WindowsCaptionButtons: FC = () => {
       listeners.delete(setMaximized);
     };
   }, []);
+  return <CaptionButtons maximized={maximized}
+    onMinimize={run((w) => w.minimize())}
+    onToggle={run(async (w) => {
+      await w.toggleMaximize();
+      await syncWindowState();
+    })}
+    onClose={run((w) => w.close())} />;
+};
+
+/** Shared caption glyphs. Each native window supplies only its own controls. */
+export const CaptionButtons: FC<{
+  maximized: boolean;
+  onMinimize: () => void;
+  onToggle: () => void;
+  onClose: () => void;
+}> = ({ maximized, onMinimize, onToggle, onClose }) => {
   return (
     <div className="caption-buttons">
       <button
@@ -99,7 +115,7 @@ export const WindowsCaptionButtons: FC = () => {
         className="caption-button"
         aria-label="Minimize window"
         title="Minimize"
-        onClick={run((w) => w.minimize())}
+        onClick={onMinimize}
       >
         <Glyph kind="minimize" />
       </button>
@@ -108,10 +124,7 @@ export const WindowsCaptionButtons: FC = () => {
         className="caption-button"
         aria-label={maximized ? 'Restore window' : 'Maximize window'}
         title={maximized ? 'Restore Down' : 'Maximize'}
-        onClick={run(async (w) => {
-          await w.toggleMaximize();
-          await syncWindowState();
-        })}
+        onClick={onToggle}
       >
         <Glyph kind={maximized ? 'restore' : 'maximize'} />
       </button>
@@ -120,7 +133,7 @@ export const WindowsCaptionButtons: FC = () => {
         className="caption-button caption-close"
         aria-label="Close window"
         title="Close"
-        onClick={run((w) => w.close())}
+        onClick={onClose}
       >
         <Glyph kind="close" />
       </button>

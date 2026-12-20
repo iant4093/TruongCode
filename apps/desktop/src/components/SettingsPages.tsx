@@ -29,6 +29,7 @@ import { modelDisplayName } from '../lib/format';
 import { modelDisplayLabel, providerLabel } from '../lib/view';
 import { sameProjectPath } from '../lib/projects';
 import { openExternalUrl } from '../lib/tauri';
+import type { DisplayPrefs } from '../lib/settingsWindow';
 import { trayAvailable } from '../lib/tray';
 import {
   CODE_FONT_OPTIONS,
@@ -605,6 +606,63 @@ function TerminalPreferencesCard({
   );
 }
 
+type DisplayPanelProps = {
+  preferences: DisplayPrefs;
+  onChangePreferences: (patch: Partial<DisplayPrefs>) => void;
+};
+
+export function LayoutOptions({
+  preferences, onChangePreferences, sidebarShortcut, children,
+}: DisplayPanelProps & { sidebarShortcut?: string; children?: React.ReactNode }) {
+  return (
+    <div className="card settings-pref-card" role="group" aria-label="Interface layout">
+      <Row title="Interface layout" description={INTERFACE_LAYOUT_NOTE}>
+        <SegmentedControl
+          label="Interface layout"
+          value={preferences.interfaceLayout}
+          options={INTERFACE_LAYOUT_OPTIONS}
+          onChange={(next) =>
+            onChangePreferences({ interfaceLayout: next as InterfaceLayout })
+          }
+        />
+      </Row>
+      {preferences.interfaceLayout === 'side' && (
+        <Row
+          title="Sidebar"
+          description={
+            sidebarShortcut ? `Toggle with ${sidebarShortcut}.` : 'Toggle the sidebar.'
+          }
+        >
+          <ToggleSwitch
+            checked={preferences.sidebarVisible}
+            onChange={(next) => onChangePreferences({ sidebarVisible: next })}
+            label="Show sidebar"
+          />
+        </Row>
+      )}
+      {preferences.interfaceLayout === 'inbox' && (
+        <Row
+          title="Sidebar"
+          description="Inbox always keeps the sidebar open. Top tabs are hidden while Inbox is active; your open tabs are kept for switching back."
+        >
+          <span data-testid="inbox-layout-note">
+            <Badge tone="muted">Always on</Badge>
+          </span>
+        </Row>
+      )}
+      {children}
+      <Row title="Remember panels per chat"
+        description="Restore Files or Review when returning to a chat. Leave off to share the side panel.">
+        <ToggleSwitch
+          label="Remember panels per chat"
+          checked={preferences.rememberChatPanels}
+          onChange={(rememberChatPanels) => onChangePreferences({ rememberChatPanels })}
+        />
+      </Row>
+    </div>
+  );
+}
+
 export function PreferencesPanel({
   phase,
   board,
@@ -718,41 +776,8 @@ export function PreferencesPanel({
       </div>
 
       <SectionTitle>Interface</SectionTitle>
-      <div className="card settings-pref-card" role="group" aria-label="Interface layout">
-        <Row title="Interface layout" description={INTERFACE_LAYOUT_NOTE}>
-          <SegmentedControl
-            label="Interface layout"
-            value={preferences.interfaceLayout}
-            options={INTERFACE_LAYOUT_OPTIONS}
-            onChange={(next) =>
-              onChangePreferences({ interfaceLayout: next as InterfaceLayout })
-            }
-          />
-        </Row>
-        {preferences.interfaceLayout === 'side' && (
-          <Row
-            title="Sidebar"
-            description={
-              sidebarShortcut ? `Toggle with ${sidebarShortcut}.` : 'Toggle the sidebar.'
-            }
-          >
-            <ToggleSwitch
-              checked={preferences.sidebarVisible}
-              onChange={(next) => onChangePreferences({ sidebarVisible: next })}
-              label="Show sidebar"
-            />
-          </Row>
-        )}
-        {preferences.interfaceLayout === 'inbox' && (
-          <Row
-            title="Sidebar"
-            description="Inbox always keeps the sidebar open. Top tabs are hidden while Inbox is active; your open tabs are kept for switching back."
-          >
-            <span data-testid="inbox-layout-note">
-              <Badge tone="muted">Always on</Badge>
-            </span>
-          </Row>
-        )}
+      <LayoutOptions preferences={preferences} onChangePreferences={onChangePreferences}
+        sidebarShortcut={sidebarShortcut}>
         {trayAvailable() && (
           <Row
             title="Close to tray"
@@ -766,15 +791,7 @@ export function PreferencesPanel({
             />
           </Row>
         )}
-        <Row title="Remember panels per chat"
-          description="Restore Files or Review when returning to a chat. Leave off to share the side panel.">
-          <ToggleSwitch
-            label="Remember panels per chat"
-            checked={preferences.rememberChatPanels}
-            onChange={(rememberChatPanels) => onChangePreferences({ rememberChatPanels })}
-          />
-        </Row>
-      </div>
+      </LayoutOptions>
 
       <div className="card settings-pref-card" role="group" aria-label="Composer and permission preferences">
         <Row title="Follow-up behavior" description={followupNote}>
@@ -1015,13 +1032,7 @@ export function PreferencesPanel({
 // Timeline
 // ---------------------------------------------------------------------------
 
-export function TimelinePanel({
-  preferences,
-  onChangePreferences,
-}: {
-  preferences: UiPreferences;
-  onChangePreferences: (patch: Partial<UiPreferences>) => void;
-}) {
+export function TimelinePanel({ preferences, onChangePreferences }: DisplayPanelProps) {
   return (
     <section aria-labelledby="settings-timeline-title">
       <div className="settings-page-head">
@@ -1086,13 +1097,7 @@ export function TimelinePanel({
 // Appearance
 // ---------------------------------------------------------------------------
 
-export function AppearancePanel({
-  preferences,
-  onChangePreferences,
-}: {
-  preferences: UiPreferences;
-  onChangePreferences: (patch: Partial<UiPreferences>) => void;
-}) {
+export function AppearancePanel({ preferences, onChangePreferences }: DisplayPanelProps) {
   const zoomSegments = ZOOM_OPTIONS.map(([value, label]) => [String(value), label] as const);
   const renderers = textRenderingOptions();
   const { current, next } = resolveTextRendering(preferences.textRendering, renderers);

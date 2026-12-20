@@ -141,6 +141,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("Ctrl+Home / End", "First message or follow latest"),
     ("?", "Open this help (empty composer)"),
     ("F1", "Open offline help · /help or /docs"),
+    ("/debug", "Private overview · /debug panel or /debug console"),
     ("/", "Slash command palette at the start of the composer"),
     ("@", "Insert path · @file#2-8 previews lines · Ctrl+Y inserts"),
     (
@@ -923,6 +924,7 @@ impl AppState {
                 | Overlay::Model { .. }
                 | Overlay::Palette(_)
                 | Overlay::Stats(_)
+                | Overlay::Debug(_)
                 | Overlay::Lineage(_)
                 | Overlay::Workspaces(_)
                 | Overlay::Tabs { .. }
@@ -1234,6 +1236,9 @@ impl AppState {
         }
         if matches!(self.overlay, Overlay::Lineage(_)) {
             return self.lineage_key(key);
+        }
+        if matches!(self.overlay, Overlay::Debug(_)) {
+            return self.debug_key(key);
         }
         if matches!(self.overlay, Overlay::Stats(_)) {
             return self.handle_stats_key(key);

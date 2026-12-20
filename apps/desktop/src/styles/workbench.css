@@ -9135,6 +9135,115 @@ html[data-resolved-scheme='light'] .windows-captions-layer .caption-button:not(.
 }
 
 /* Settings: OpenCode-style vertical nav inside the main panel. */
+/* A dedicated window shares the workbench settings panels, with a native
+   overlay title bar on macOS and the template caption controls on Windows. */
+.display-settings-window {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  background: var(--surface-main);
+}
+
+.display-titlebar {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: none;
+  height: 51px;
+  border-bottom: 1px solid var(--border-titlebar);
+  user-select: none;
+}
+
+.display-titlebar h1 {
+  flex: 1;
+  height: 100%;
+  margin: 0;
+  padding-inline: 88px;
+  text-align: center;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 50px;
+}
+
+.display-titlebar.windows-captions-layer h1 {
+  padding-inline: 18px;
+  text-align: left;
+}
+
+.display-settings-window .content-viewport {
+  container-type: inline-size;
+  flex: 1;
+  min-height: 0;
+  padding: 22px;
+  zoom: var(--ui-zoom, 1);
+}
+
+.display-settings-more {
+  display: grid;
+  gap: 6px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.display-settings-more .settings-select {
+  min-width: 0;
+  width: 100%;
+}
+
+.display-settings-error {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 12px;
+  color: var(--text-secondary);
+}
+
+@container (max-width: 740px) {
+  .display-settings-window .settings-pref-row {
+    flex-wrap: wrap;
+    row-gap: 8px;
+  }
+
+  .display-settings-window .settings-pref-row:has(.toggle-switch) {
+    flex-wrap: nowrap;
+  }
+
+  .display-settings-window .settings-pref-control {
+    flex-wrap: wrap;
+    max-width: 100%;
+  }
+
+  .display-settings-window .theme-preset-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container (max-width: 560px) {
+  .display-settings-window .settings-view.settings-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .display-settings-window .settings-nav {
+    display: grid;
+    grid-template-columns: 1fr minmax(110px, 1fr);
+    align-items: center;
+    gap: 6px 14px;
+  }
+
+  .display-settings-window .settings-tabs {
+    grid-row: span 2;
+  }
+
+  .display-settings-more {
+    border: 0;
+    padding: 0;
+  }
+}
+
 .settings-view.settings-layout {
   max-width: 1040px;
   margin: 0 auto;

@@ -24,6 +24,7 @@ enum Action {
     Native(Builtin),
     Custom(usize),
     Setting(usize),
+    Debug(&'static str),
     Locate(Uuid),
     Stash,
     Latest,
@@ -90,6 +91,7 @@ impl Row {
             Status => ("Show usage and status", "Session", ""),
             Lineage => ("Fork source and direct copies", "Session", ""),
             Stats => ("Workspace usage statistics", "Workspace", ""),
+            Debug => ("View debug info", "System", ""),
             View => ("Display and input settings", "System", "F3"),
             Help => ("Keyboard shortcuts, help and docs", "System", "F1"),
             Exit => ("Exit TruongCode", "System", "Esc ×2"),
@@ -171,8 +173,16 @@ impl Row {
                     | Action::Next
                     | Action::Previous
                     | Action::Setting(_)
+                    | Action::Debug(_)
                     | Action::Native(
-                        Help | Find | Timeline | View | Diagnostics | Queue | Status | Stats
+                        Help | Find
+                            | Timeline
+                            | View
+                            | Diagnostics
+                            | Queue
+                            | Status
+                            | Stats
+                            | Debug
                     )
             )
         {
@@ -185,6 +195,7 @@ impl Row {
                     | Action::Next
                     | Action::Previous
                     | Action::Setting(_)
+                    | Action::Debug(_)
                     | Action::Unread
                     | Action::Reopen
                     | Action::Locate(_)
@@ -202,6 +213,7 @@ impl Row {
                             | Child
                             | Status
                             | Stats
+                            | Debug
                     )
             )
         {
@@ -353,6 +365,27 @@ impl AppState {
                 _ => {}
             }
         }
+        // A project /debug command keeps its slash name. The native
+        // information view remains reachable from the system palette.
+        if !self
+            .commands
+            .iter()
+            .any(|entry| entry.is_builtin() && entry.name == "debug")
+        {
+            add(Row::new(Action::Debug(""), "View debug info", "System", ""));
+        }
+        add(Row::new(
+            Action::Debug("panel"),
+            "Toggle debug panel",
+            "System",
+            "",
+        ));
+        add(Row::new(
+            Action::Debug("console"),
+            "Toggle activity console",
+            "System",
+            "",
+        ));
         for (action, title, key) in [
             (Action::Stash, "Browse stashed drafts", "F10"),
             (Action::Latest, "Follow latest message", "Ctrl+End"),
@@ -527,6 +560,7 @@ impl AppState {
                 Status => return vec![Effect::ShowStatus],
                 Stats => return self.open_stats("", false),
                 Lineage => return self.request_lineage(false),
+                Debug => return self.open_debug("", false),
                 Skills => return vec![Effect::OpenSkills(String::new())],
                 Variants => return vec![Effect::OpenVariants],
                 Media => return self.request_media(false),
@@ -562,6 +596,7 @@ impl AppState {
                 Fast => return self.review_fast(false),
                 _ => {}
             },
+            Action::Debug(target) => return self.open_debug(target, false),
             Action::Setting(selected) => self.overlay = Overlay::Transcript { selected },
             Action::Locate(id) => return vec![Effect::FindSession { session, id }],
             Action::Stash => self.open_stash(),

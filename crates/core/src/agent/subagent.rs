@@ -905,7 +905,7 @@ impl Tool for SubagentTool {
                     "model":{"type":"string","description":"Only when explicitly requested by the user. Choose a catalog ID from action=models, optionally with #variant. Repeat the same model on resume."},
                     "include_shells":{"type":"boolean","description":"With action=wait and no thread, wait for the first background shell or worker in this session. Requires Build and bash_wait."},
                     "ids":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"string"},"description":"With action=cancel in Build, stop selected background threads or shell IDs in this session. Use ids instead of thread. Prefix a thread that looks like a shell ID with thread:. Stopping shells requires bash_kill."},
-                    "timeout_ms":{"type":"integer","minimum":1,"description":"Bound a wait in milliseconds, up to 120000. Mixed waits default to 30000."},
+                    "timeout_ms":{"type":"integer","minimum":1,"description":"Bound a wait in milliseconds. Worker waits default to 120000, mixed waits to 30000. Maximum 120000. On timeout no result is claimed and you can wait again."},
                     "prompt": {
                         "type": "string",
                         "description": "The task for the subagent. Include full context for a fresh child."
@@ -1224,13 +1224,19 @@ impl SubagentTool {
                 )),
             }
         };
-        if let Some(ms) = args.timeout_ms {
-            tokio::time::timeout(Duration::from_millis(ms.min(120_000)), control)
-                .await
-                .unwrap_or_else(|_| Ok(ToolOutput::text("Wait timed out. No result was claimed.")))
-        } else {
-            control.await
+        if args.action != Action::Wait {
+            return control.await;
         }
+        let ms = args.timeout_ms.unwrap_or(120_000).min(120_000);
+        tokio::time::timeout(Duration::from_millis(ms), control)
+            .await
+            .unwrap_or_else(|_| {
+                let mut output = ToolOutput::text(format!(
+                    "Wait timed out after {ms} ms. No result was claimed. Use action=wait again to collect it."
+                ));
+                output.metadata = json!({"status":"running","timed_out":true,"timeout_ms":ms});
+                Ok(output)
+            })
     }
 
     fn inventory(&self, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {

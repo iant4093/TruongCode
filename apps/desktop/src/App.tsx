@@ -211,6 +211,7 @@ import {
   toContextSections,
   type ContextMenuIcon,
 } from './components/ContextMenu';
+import { useSettingsWindow, type SettingsWindowTab } from './lib/settingsWindow';
 import { useTypeToCompose } from './lib/typeToCompose';
 import { Composer } from './components/Composer';
 import { ShellComposer } from './components/ShellComposer';
@@ -3131,22 +3132,23 @@ export function App() {
 
   // Persist + apply UI preferences immediately (localStorage, T9). The store
   // is presentation-only; nothing security-related is read from it here.
-  function updatePreferences(patch: Partial<UiPreferences>) {
+  function updatePreferences(patch: Partial<UiPreferences>, requireSave = false): boolean {
     const prev = ref.current.preferences;
     const next: UiPreferences = { ...prev, ...patch };
+    if (!savePreferences(next) && requireSave) return false;
     if (prev.rememberChatPanels && !next.rememberChatPanels) writeChatDocks([]);
     const enablingDesktopNotification =
       (patch.notifyAgent === true && !prev.notifyAgent) ||
       (patch.notifyPermissions === true && !prev.notifyPermissions) ||
       (patch.notifyQuestions === true && !prev.notifyQuestions) ||
       (patch.notifyErrors === true && !prev.notifyErrors);
-    savePreferences(next);
     applyPreferencesToDocument(next);
     update((s) => ({ ...s, preferences: next }));
     // Ask for OS permission the first time a desktop notification toggle is
     // switched on (never on app start); denial is reflected inline on the
     // Notifications page instead of repeated prompts.
     if (enablingDesktopNotification) void requestNotificationPermission();
+    return true;
   }
 
   /**
@@ -9582,6 +9584,9 @@ export function App() {
       case 'settings':
         handleOpenSettings();
         return;
+      case 'settings-window':
+        void popOutSettings();
+        return;
       case 'rename-session':
         handleOpenRename();
         return;
@@ -10833,6 +10838,38 @@ export function App() {
   }
   function handleRemoteTailscaleDisable(): void {
     void runRemoteAction(() => disableRemoteTailscale());
+  }
+
+  function settingsWindowLocked(cur: AppState) {
+    return settingsActionLocked(cur) || !!cur.permissionPending || cur.fast?.status === 'confirming' ||
+      cur.renameOpen || !!cur.rewindTarget || !!cur.deleteTarget || !!cur.moveTarget;
+  }
+
+  const settingsWindow = useSettingsWindow(state.preferences, {
+    readPreferences: () => ref.current.preferences,
+    report: (message) => pushToast('error', message),
+    accept: (action) => {
+      if (settingsWindowLocked(ref.current)) return false;
+      if (action.type === 'change') return updatePreferences(action.patch, true);
+      openSettingsView(action.tab);
+      return true;
+    },
+  });
+
+  async function popOutSettings() {
+    const cur = ref.current;
+    if (!isTauri() || settingsWindowLocked(cur)) return;
+    const inline = cur.view === 'settings';
+    const tab: SettingsWindowTab = !inline ? 'appearance'
+      : cur.settingsTab === 'preferences' ? 'layout'
+      : cur.settingsTab === 'timeline' ? 'timeline' : 'appearance';
+    if (!await settingsWindow.open(tab)) return;
+    const now = ref.current;
+    // Never discard an in-progress provider form or leave a new page the user
+    // reached while the native window was being created.
+    if (inline && ['preferences', 'timeline', 'appearance'].includes(cur.settingsTab) &&
+        now.view === 'settings' && now.settingsTab === cur.settingsTab &&
+        !settingsWindowLocked(now) && sameComposerOrigin(now.board, cur.board)) handleOpenWorkbench();
   }
 
   // --- View switching ------------------------------------------------------
@@ -12760,6 +12797,7 @@ export function App() {
     canGoBack,
     canGoForward,
     settingsLocked: navigationLocked(state),
+    settingsWindow: isTauri() ? { blocked: settingsWindow.pending || settingsWindowLocked(state) } : undefined,
     titleGenerationBlocked: titleGenerationBlocked(state),
     shellMode: state.shellMode,
     promptModeBlocked: state.shellMode ? undefined : shellModeBlocked(state),
@@ -13752,6 +13790,8 @@ export function App() {
         appVersion={state.appVersion}
         phase={state.phase}
         activeTab={state.settingsTab}
+        onPopOut={isTauri() ? () => void popOutSettings() : undefined}
+        popOutBlocked={settingsWindow.pending || settingsWindowLocked(state)}
         reveal={state.settingsReveal}
         onSelectTab={onSettingsTabStable}
         board={board}

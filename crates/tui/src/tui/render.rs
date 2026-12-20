@@ -62,12 +62,26 @@ const MAX_COMPACTION_LINES: usize = 16;
 
 /// Render one complete frame of the TUI.
 pub fn draw(frame: &mut Frame, state: &AppState) {
-    draw_frame(frame, state);
+    if super::debug::draw(frame, state).is_none() {
+        draw_frame(frame, state);
+    }
 }
 
 /// Resolve a jump only after the frame is laid out. The next wheel event and
 /// PageUp/PageDown can use ordinary scroll offsets regardless of wrapping.
 pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
+    let start = Instant::now();
+    if let Some(layout) = super::debug::draw(frame, state) {
+        if let Overlay::Debug(view) = &mut state.overlay {
+            view.rendered(layout);
+        }
+    } else {
+        draw_chat(frame, state);
+    }
+    state.debug.painted(start.elapsed());
+}
+
+fn draw_chat(frame: &mut Frame, state: &mut AppState) {
     if matches!(state.overlay, Overlay::Files { .. }) {
         // A result may have re-ordered the menu between an input event
         // and the next frame. Wait until the highlighted row can be seen.
@@ -237,7 +251,11 @@ fn draw_frame(frame: &mut Frame, state: &AppState) -> Option<Viewport> {
         footer_height,
     );
 
-    render_status(frame, status_area, state, &theme);
+    if state.debug.panel && state.prompt_available() {
+        super::debug::panel(frame, status_area, state, &theme);
+    } else {
+        render_status(frame, status_area, state, &theme);
+    }
     if tabs_height > 0 {
         render_tab_strip(frame, tabs_area, state, &theme);
     }
@@ -1607,6 +1625,7 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
             add_key_hint(&mut spans, "Ctrl+U", "clear filter", theme);
             add_key_hint(&mut spans, "PgUp/Dn", "page", theme);
         }
+        Overlay::Debug(_) => {}
         Overlay::Lineage(_) => {
             add_key_hint(&mut spans, "↑↓", "select", theme);
             add_key_hint(&mut spans, "Enter", "open chat", theme);
@@ -2183,6 +2202,7 @@ fn render_modal_overlays(frame: &mut Frame, area: Rect, state: &AppState, theme:
         Overlay::Sessions { .. } => render_session_picker(frame, area, state, theme),
         Overlay::Workspaces(menu) => render_workspaces(frame, area, menu, theme),
         Overlay::Tabs { .. } => render_tab_picker(frame, area, state, theme),
+        Overlay::Debug(_) => {}
         Overlay::Lineage(menu) => render_lineage(frame, area, menu, theme),
         Overlay::Queue(menu) => render_queue(frame, area, state, menu, theme),
         Overlay::Media(menu) => media::render_browser(frame, area, menu, theme),

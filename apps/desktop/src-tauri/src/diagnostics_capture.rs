@@ -13,7 +13,7 @@ use tauri_plugin_dialog::DialogExt;
 const MAX_BYTES: u64 = 4096;
 const INVALID: &str = "Choose a valid TruongCode v1 diagnostics file.";
 const SAVE_FAILED: &str = "Choose a new .tcdiag file in a writable folder.";
-const MAIN_ONLY: &str = "Diagnostics require the main app window.";
+pub(crate) const MAIN_ONLY: &str = "Diagnostics require the main app window.";
 static PICKER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(Serialize, Deserialize)]

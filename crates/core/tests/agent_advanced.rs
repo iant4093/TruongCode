@@ -5678,6 +5678,131 @@ mod background_explore {
         assert_eq!(results[5].output, "alpha · explore · resumable");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn automatic_report_releases_ready_sibling_and_reserves_the_last_step() {
+        let gate = Arc::new(Gate::default());
+        let child = Arc::new(ScriptedProvider::new(vec![
+            call("hold", "gate", json!({})),
+            answer("ready finding"),
+            answer("later finding"),
+        ]));
+        let mut h = harness(
+            Options::new(vec![
+                start("alpha"),
+                call("ready", "gate", json!({})),
+                start("beta"),
+                answer("draft"),
+                call("release", "gate", json!({"release":true})),
+                answer("parent answer"),
+            ])
+            .with_max_steps(6)
+            .with_tools(vec![gate])
+            .with_subagent(SubagentConfig::new(child, cheap_model())),
+        );
+        let results = finish(&mut h).await;
+        assert_eq!(results.len(), 4);
+        let requests = h.requests();
+        let first = text_of(requests[4].messages.last().unwrap());
+        assert!(first.contains("ready finding"));
+        assert!(!first.contains("later finding"));
+        let second = text_of(requests[5].messages.last().unwrap());
+        assert!(!second.contains("ready finding"));
+        assert!(second.contains("later finding"));
+        for text in ["ready finding", "later finding"] {
+            assert_eq!(
+                h.messages(h.session_id)
+                    .iter()
+                    .filter(|row| text_of(row).contains(text))
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_wait_deadlines_leave_jobs_claimable_for_retry() {
+        let gate = Arc::new(Gate::default());
+        let child = Arc::new(ScriptedProvider::new(vec![
+            call("hold", "gate", json!({})),
+            answer("delivered"),
+        ]));
+        let mut h = harness(
+            Options::new(vec![
+                start("reader"),
+                call("ready", "gate", json!({})),
+                action("named", "reader", "wait"),
+                call("any", "subagent", json!({"action":"wait"})),
+                call("short", "subagent", json!({"action":"wait","timeout_ms":8})),
+                call(
+                    "capped",
+                    "subagent",
+                    json!({"action":"wait","thread":"reader","timeout_ms":900000}),
+                ),
+                call("release", "gate", json!({"release":true})),
+                action("retry", "reader", "wait"),
+                answer("parent answer"),
+            ])
+            .with_tools(vec![gate])
+            .with_subagent(SubagentConfig::new(child, cheap_model())),
+        );
+        let started = tokio::time::Instant::now();
+        let result = tokio::time::timeout(Duration::from_secs(365), h.run("run"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.reason, TurnStopReason::Completed);
+        assert!(started.elapsed() >= Duration::from_millis(360_008));
+        let results = collect_tool_results(&h.messages(h.session_id));
+        for (row, ms) in results[2..6].iter().zip([120000, 120000, 8, 120000]) {
+            assert!(!row.is_error);
+            assert!(row.output.contains(&format!("timed out after {ms} ms")));
+            assert!(row.output.contains("No result was claimed"));
+        }
+        assert_eq!(results[7].output, "delivered");
+        assert_eq!(h.store.created_sessions().len(), 1);
+        assert!(!h
+            .messages(h.session_id)
+            .iter()
+            .any(|message| text_of(message).contains("delivered")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn explicit_wait_after_partial_report_does_not_duplicate_the_remaining_result() {
+        let gate = Arc::new(Gate::default());
+        let child = Arc::new(ScriptedProvider::new(vec![
+            call("hold", "gate", json!({})),
+            answer("ready finding"),
+            answer("later finding"),
+        ]));
+        let mut h = harness(
+            Options::new(vec![
+                start("alpha"),
+                call("ready", "gate", json!({})),
+                start("beta"),
+                answer("draft"),
+                call("release", "gate", json!({"release":true})),
+                action("collect", "alpha", "wait"),
+                answer("parent answer"),
+            ])
+            .with_max_steps(7)
+            .with_tools(vec![gate])
+            .with_subagent(SubagentConfig::new(child, cheap_model())),
+        );
+        let results = finish(&mut h).await;
+        assert_eq!(results[4].output, "later finding");
+        let messages = h.messages(h.session_id);
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|row| text_of(row).contains("ready finding"))
+                .count(),
+            1
+        );
+        assert!(!messages
+            .iter()
+            .any(|row| text_of(row).contains("later finding")));
+    }
+
     #[tokio::test]
     async fn wait_any_returns_ready_thread_while_earlier_worker_is_blocked() {
         let gate = Arc::new(Gate::default());

@@ -1,0 +1,189 @@
+// @vitest-environment jsdom
+import { act, createElement, StrictMode } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { SettingsWindow } from '../components/SettingsWindow';
+import { DEFAULT_PREFERENCES } from '../lib/preferences';
+import { displayPrefs, type DisplayUpdate } from '../lib/settingsWindow';
+
+const host = vi.hoisted(() => ({
+  invoke: vi.fn(), listen: vi.fn(), nativeWindow: vi.fn(), action: vi.fn(), subscribe: vi.fn(),
+}));
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: host.invoke,
+  Channel: class { constructor(public onmessage: (v: unknown) => void) {} },
+}));
+vi.mock('@tauri-apps/api/window', () => ({ getCurrentWindow: host.nativeWindow }));
+vi.mock('@tauri-apps/api/event', () => ({ listen: host.listen }));
+
+const preferences = displayPrefs(DEFAULT_PREFERENCES);
+const updates = (tab: DisplayUpdate['tab'], patch: Partial<DisplayUpdate['preferences']> = {}) =>
+  ({ tab, preferences: { ...preferences, ...patch } });
+let container: HTMLDivElement;
+let root: Root;
+const one = (selector: string) => container.querySelector<HTMLElement>(selector)!;
+const click = (selector: string) => act(async () => one(selector).click());
+const label = (name: string) => '[aria-label="' + name + '"]';
+const update = (payload: unknown, index = -1) =>
+  act(async () => host.subscribe.mock.calls.at(index)![0].onmessage(payload));
+const key = (key: string, opts?: KeyboardEventInit) => act(async () => {
+  (document.activeElement ?? window).dispatchEvent(new KeyboardEvent('keydown', {
+    key, bubbles: true, cancelable: true, ...opts,
+  }));
+});
+
+beforeEach(() => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('__TAURI_INTERNALS__', {});
+  vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+  vi.stubGlobal('navigator', { userAgent: 'Darwin', platform: 'MacIntel' });
+  vi.spyOn(Storage.prototype, 'setItem');
+  vi.spyOn(Storage.prototype, 'getItem');
+  host.subscribe.mockReset().mockImplementation(async (channel) => channel.onmessage(updates('timeline')));
+  host.action.mockReset().mockResolvedValue(undefined);
+  host.invoke.mockReset().mockImplementation(async (cmd, args) => {
+    switch (cmd) {
+      case 'subscribe_settings_window': return host.subscribe(args.updates);
+      case 'settings_window_action': return host.action(args.action);
+      case 'settings_window_control': return args.control === 'toggleMaximize';
+      default: throw new Error('Unexpected command ' + cmd);
+    }
+  });
+  container = document.createElement('div');
+  document.body.append(container);
+  root = createRoot(container);
+});
+
+async function mount() {
+  await act(async () => root.render(createElement(StrictMode, {}, createElement(SettingsWindow))));
+  expect(host.subscribe).toHaveBeenCalledOnce();
+  expect(one('[data-tauri-drag-region]')).toBeNull();
+}
+
+afterEach(() => {
+  act(() => root.unmount());
+  container.remove();
+  document.documentElement.classList.remove('is-maximized');
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  expect(Storage.prototype.setItem).not.toHaveBeenCalled();
+  expect(Storage.prototype.getItem).not.toHaveBeenCalled();
+  vi.restoreAllMocks();
+  expect(host.listen).not.toHaveBeenCalled();
+  expect(host.nativeWindow).not.toHaveBeenCalled();
+  for (const [cmd] of host.invoke.mock.calls) {
+    expect(['subscribe_settings_window', 'settings_window_action', 'settings_window_control']).toContain(cmd);
+  }
+});
+
+it('renders the requested page, follows native retargeting and handles roving focus without moving during IME', async () => {
+  await mount();
+  expect(one('.caption-buttons')).toBeNull();
+  expect(one('#display-tab-timeline').getAttribute('aria-selected')).toBe('true');
+  act(() => one('#display-tab-timeline').focus());
+  await key('ArrowDown', { isComposing: true });
+  expect(document.activeElement).toBe(one('#display-tab-timeline'));
+  await key('ArrowDown');
+  expect(document.activeElement).toBe(one('#display-tab-layout'));
+  expect(one(label('Remember panels per chat'))).not.toBeNull();
+  await update(updates(null, { colorScheme: 'light', zoom: 120, interfaceLayout: 'top' }));
+  expect(one('#display-tab-layout').getAttribute('aria-selected')).toBe('true');
+  expect(one(label('Show sidebar'))).toBeNull();
+  expect(document.documentElement.dataset.zoom).toBe('120');
+  expect(document.documentElement.dataset.resolvedScheme).toBe('light');
+  await key('Home');
+  expect(document.activeElement).toBe(one('#display-tab-appearance'));
+  expect(one(label('UI Font'))).not.toBeNull();
+  await update(updates('timeline'));
+  expect(one(label('Wrap code blocks'))).not.toBeNull();
+  expect(host.action).not.toHaveBeenCalled();
+});
+
+it('acknowledges saved values in order without writing storage or borrowing other preferences', async () => {
+  await mount();
+  await click(label('Wrap code blocks'));
+  await click(label('Collapse long messages'));
+  expect(host.action.mock.calls).toEqual([[{ type: 'change', patch: { wrapCodeBlocks: true } }]]);
+  expect(one(label('Wrap code blocks')).getAttribute('aria-checked')).toBe('false');
+  await update(updates(null, { wrapCodeBlocks: true, codeFont: 'menlo' }));
+  expect(host.action).toHaveBeenLastCalledWith({ type: 'change', patch: { foldUserMessages: true } });
+  expect(one(label('Wrap code blocks')).getAttribute('aria-checked')).toBe('true');
+  await update(updates(null, { wrapCodeBlocks: true, codeFont: 'menlo' }));
+  expect(one('[role=alert]').textContent).toContain('did not save');
+  expect(one(label('Collapse long messages')).getAttribute('aria-checked')).toBe('false');
+  await click(label('Collapse long messages'));
+  await update(updates(null, { wrapCodeBlocks: true, foldUserMessages: true }));
+  expect(one('[role=alert]')).toBeNull();
+  expect(one(label('Collapse long messages')).getAttribute('aria-checked')).toBe('true');
+});
+
+it('keeps host settings in the workbench and offers inline recovery after IPC failure', async () => {
+  await mount();
+  const page = one('.display-settings-more select') as HTMLSelectElement;
+  await act(async () => {
+    page.value = 'secrets';
+    page.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await click('.settings-back-link');
+  expect(host.action).toHaveBeenCalledWith({ type: 'open', tab: 'secrets' });
+  expect(one('input[type=password]')).toBeNull();
+  host.action.mockRejectedValueOnce('sensitive details');
+  await click(label('Wrap code blocks'));
+  expect(one('[role=alert]').textContent).toContain('Retry connection');
+  expect(container.textContent).not.toContain('sensitive details');
+  await click('[role=alert] button');
+  expect(host.subscribe).toHaveBeenCalledTimes(2);
+  expect(one('[role=alert]')).toBeNull();
+});
+
+it('drops obsolete and malformed subscriptions, including a response that arrives after timeout', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  host.subscribe.mockResolvedValueOnce(undefined);
+  await mount();
+  expect(one('[role=status]').textContent).toContain('Loading');
+  await act(async () => vi.advanceTimersByTimeAsync(5000));
+  expect(one('[role=alert]')).not.toBeNull();
+  await click('[role=alert] button');
+  await update(updates('layout'), 0);
+  expect(one('#display-tab-timeline').getAttribute('aria-selected')).toBe('true');
+  await update({ tab: 'layout', preferences: DEFAULT_PREFERENCES });
+  expect(one('[role=alert]')).not.toBeNull();
+  expect(one('.settings-pref-card')).toBeNull();
+  await update(updates('appearance'));
+  expect(one('.settings-pref-card')).toBeNull();
+  host.subscribe.mockRejectedValueOnce('private error');
+  await click('[role=alert] button');
+  expect(container.textContent).not.toContain('private error');
+  expect(one('[role=alert]')).not.toBeNull();
+  await click('[role=alert] button');
+  expect(one('[role=alert]')).toBeNull();
+  await click(label('Wrap code blocks'));
+  await act(async () => vi.advanceTimersByTimeAsync(5000));
+  expect(one('[role=alert]')).not.toBeNull();
+});
+
+it('uses only self-scoped native caption and drag controls on Windows', async () => {
+  vi.stubGlobal('navigator', { userAgent: 'Windows NT', platform: 'Win32' });
+  await mount();
+  const controls = () => host.invoke.mock.calls.filter(([cmd]) => cmd === 'settings_window_control')
+    .map(([, args]) => args.control);
+  const drag = (selector: string, button: number, isPrimary = true) => act(async () => {
+    one(selector).dispatchEvent(new PointerEvent('pointerdown', { button, isPrimary, bubbles: true }));
+  });
+  await drag('h1', 1);
+  await drag('h1', 0, false);
+  await drag('.caption-button', 0);
+  expect(controls()).not.toContain('drag');
+  await drag('h1', 0);
+  await click(label('Minimize window'));
+  await click(label('Maximize window'));
+  expect(one(label('Restore window'))).not.toBeNull();
+  await click(label('Restore window'));
+  await key('w', { ctrlKey: true, isComposing: true });
+  await key('w', { ctrlKey: true });
+  await click(label('Close window'));
+  expect(controls().filter((entry) => entry !== 'isMaximized')).toEqual([
+    'drag', 'minimize', 'toggleMaximize', 'toggleMaximize', 'close', 'close',
+  ]);
+  expect(one(label('Close to tray'))).toBeNull();
+});

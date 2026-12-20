@@ -63,6 +63,10 @@ impl AppState {
             form.error = None;
             return;
         }
+        if let super::state::Overlay::Debug(menu) = &mut self.overlay {
+            menu.disarm();
+            return;
+        }
         if let super::state::Overlay::Lineage(menu) = &mut self.overlay {
             menu.disarm();
             return;
