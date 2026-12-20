@@ -22,6 +22,8 @@ import type { ModelDto } from '../contract';
 import { normalizePresets, type ModelPreset } from './modelPresets';
 import { normalizeTextRendering, resolveTextRendering, type TextRendering } from './textRendering';
 import {
+  KEYMAP_ACTIONS,
+  effectiveKeymap,
   sanitizeKeymapOverrides,
   type KeymapOverrides,
 } from './keymap';
@@ -588,6 +590,58 @@ export function loadPreferences(
     // Storage may be full/denied; the in-memory migrated prefs still apply.
   }
   return legacy;
+}
+
+export type SaveShortcuts = (
+  patch: Pick<UiPreferences, 'keymapOverrides'>,
+  expected: KeymapOverrides,
+) => void | 'stale' | 'failed';
+
+/** Read the latest stored preferences and change only the reviewed bindings
+ * in one synchronous write. Never apply half a move or overwrite newer keys.
+ * Return the canonical map for the UI only after storage accepts the write. */
+export function saveShortcutEdit(
+  current: UiPreferences,
+  expected: KeymapOverrides,
+  requested: KeymapOverrides,
+  storage: PreferenceStorage | null = defaultStorage(),
+  isMac = detectMacForPreferences(),
+): KeymapOverrides | 'stale' | 'failed' {
+  if (!storage) return 'failed';
+  try {
+    const before = sanitizeKeymapOverrides(expected, isMac);
+    const stamp = JSON.stringify(before);
+    const version = (keys: unknown) => JSON.stringify(sanitizeKeymapOverrides(keys, isMac));
+    if (version(current.keymapOverrides) !== stamp) return 'stale';
+    const raw = storage.getItem(PREFS_STORAGE_KEY);
+    if (raw === null && (Object.keys(before).length || storage.getItem(LEGACY_PREFS_STORAGE_KEY) !== null)) {
+      return 'stale';
+    }
+    const stored: unknown = raw === null ? current : JSON.parse(raw);
+    if (!isRecord(stored)) return 'failed';
+    const keys = stored.keymapOverrides ?? {};
+    if (!isRecord(keys)) return 'failed';
+    if (version(keys) !== stamp) return 'stale';
+    const next = sanitizeKeymapOverrides(requested, isMac);
+    const effective = effectiveKeymap(next, isMac);
+    const merged = { ...keys };
+    for (const { id } of KEYMAP_ACTIONS) {
+      // A malformed or conflicting override must not silently save defaults.
+      if (requested[id] && JSON.stringify(requested[id]) !== JSON.stringify(effective.bindings[id])) {
+        return 'failed';
+      }
+      if (JSON.stringify(before[id]) === JSON.stringify(next[id])) continue;
+      if (next[id]) merged[id] = next[id];
+      else delete merged[id];
+    }
+    if (version(merged) !== JSON.stringify(next)) return 'stale';
+    const body = JSON.stringify({ ...stored, keymapOverrides: merged });
+    if (storage.getItem(PREFS_STORAGE_KEY) !== raw) return 'stale';
+    storage.setItem(PREFS_STORAGE_KEY, body);
+    return next;
+  } catch {
+    return 'failed';
+  }
 }
 
 /** Persist preferences; returns false when storage is unavailable or throws. */

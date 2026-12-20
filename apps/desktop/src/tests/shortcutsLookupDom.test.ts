@@ -4,7 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { setFieldValue } from '../lib/fieldEdit';
-import { loadPreferences } from '../lib/preferences';
+import { loadPreferences, PREFS_STORAGE_KEY } from '../lib/preferences';
 import { snapshot } from './fixtures';
 
 const host = vi.hoisted(() => ({ invoke: vi.fn() }));
@@ -15,7 +15,12 @@ vi.mock('../components/TerminalPanel', () => ({ TerminalPanel: () => null }));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-it('reveals filtered shortcuts from Settings and the switcher and never launches a looked-up action', async () => {
+async function withShortcuts(check: (controls: {
+  get: (selector: string) => HTMLElement;
+  key: (target: EventTarget, key: string, ctrlKey?: boolean) => PromiseLike<void>;
+  type: (selector: string, text: string) => PromiseLike<void>;
+  viaPalette: () => Promise<void>;
+}) => Promise<void>) {
   const displayed = snapshot();
   const beforeScroll = Element.prototype.scrollIntoView;
   const container = document.createElement('div');
@@ -51,12 +56,24 @@ it('reveals filtered shortcuts from Settings and the switcher and never launches
     await type('.palette-search-input', 'terminal leader');
     await act(async () => get('.palette-setting-row[aria-label="Terminal leader"]').click());
   };
-  const filter = '[aria-label="Filter keyboard shortcuts"]';
-  const leader = '[data-shortcut-row="terminalLeader"]';
   try {
     await act(async () => root.render(createElement(App)));
     await viaPalette();
     expect(get('#settings-tab-shortcuts').getAttribute('aria-selected')).toBe('true');
+    await check({ get, key, type, viaPalette });
+  } finally {
+    act(() => root.unmount());
+    container.remove();
+    Element.prototype.scrollIntoView = beforeScroll;
+    localStorage.clear();
+    vi.unstubAllGlobals();
+  }
+}
+
+it('reveals filtered shortcuts from Settings and the switcher and never launches a looked-up action', async () => {
+  await withShortcuts(async ({ get, key, type, viaPalette }) => {
+    const filter = '[aria-label="Filter keyboard shortcuts"]';
+    const leader = '[data-shortcut-row="terminalLeader"]';
     await act(async () => get('[aria-label="Find by key"]').click());
     await key(get(filter), 'k', true);
     await act(async () => {
@@ -83,11 +100,45 @@ it('reveals filtered shortcuts from Settings and the switcher and never launches
     expect(loadPreferences().keymapOverrides).toEqual({});
     expect(host.invoke.mock.calls.some(([command]) =>
       ['send_prompt', 'terminal_open', 'reply_permission', 'terminal_write'].includes(command))).toBe(false);
-  } finally {
-    act(() => root.unmount());
-    container.remove();
-    Element.prototype.scrollIntoView = beforeScroll;
-    localStorage.clear();
-    vi.unstubAllGlobals();
-  }
+  });
+});
+
+it.each(['saved', 'full', 'changed'])('persists an entire shortcut move only when safe (%s)', async (scenario) => {
+  await withShortcuts(async ({ get, key }) => {
+    await act(async () => get('[data-shortcut-edit="quickOpen"]').click());
+    await key(window, 'k', true);
+    expect(get('[data-shortcut-move="quickOpen"]')).not.toBeNull();
+    expect(loadPreferences().keymapOverrides).toEqual({});
+    const current = JSON.parse(localStorage.getItem(PREFS_STORAGE_KEY) ?? '{}');
+    const overrides = scenario === 'changed' ? { commandPalette: ['F8'] } : {};
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ ...current, zoom: 110, keymapOverrides: overrides }));
+    const original = Storage.prototype.setItem;
+    const writes = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (
+      this: Storage, name: string, value: string,
+    ) {
+      if (scenario === 'full' && name === PREFS_STORAGE_KEY) throw new Error('storage-error-private');
+      original.call(this, name, value);
+    });
+    try {
+      await act(async () => get('[data-shortcut-move="quickOpen"]').click());
+      const saved = loadPreferences();
+      expect(saved.zoom).toBe(110);
+      const moves = writes.mock.calls.filter(([name]) => name === PREFS_STORAGE_KEY);
+      expect(moves).toHaveLength(scenario === 'changed' ? 0 : 1);
+      if (scenario === 'saved') {
+        expect(saved.keymapOverrides).toEqual({ commandPalette: ['Mod+Shift+P'], quickOpen: ['Mod+K'] });
+        expect(get('[data-shortcut-keycap="quickOpen:0"]').textContent).toBe('Ctrl+K');
+        expect(get('[data-shortcut-keycap="commandPalette:0"]').textContent).toBe('Ctrl+Shift+P');
+      } else {
+        expect(saved.keymapOverrides).toEqual(overrides);
+        expect(get('[data-shortcut-keycap="quickOpen:0"]').textContent).toBe('Ctrl+P');
+        expect(get('[data-shortcut-keycap="commandPalette:0"]').textContent).toBe('Ctrl+K');
+        expect(get('[data-shortcut-error="quickOpen"]').textContent).toContain(
+          scenario === 'changed' ? 'Shortcuts changed' : 'Could not save shortcuts');
+        expect(document.body.textContent).not.toContain('storage-error-private');
+      }
+    } finally {
+      writes.mockRestore();
+    }
+  });
 });

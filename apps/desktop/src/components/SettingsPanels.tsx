@@ -43,6 +43,7 @@ import {
   keymapResetConflict,
   removeKeymapChord,
   resetKeymapAction,
+  sanitizeKeymapOverrides,
   setKeymapActionChord,
   shortcutGroups,
   unbindKeymapAction,
@@ -50,7 +51,8 @@ import {
   type KeymapOverrides,
   type KeymapRow,
 } from '../lib/keymap';
-import type { UiPreferences } from '../lib/preferences';
+import type { SaveShortcuts, UiPreferences } from '../lib/preferences';
+import { confirmShortcutMove, previewShortcutMove, type ShortcutMove } from '../lib/keymapTransfer';
 import { emitToast } from '../lib/toastBus';
 import {
   PERMISSION_ACTION_META,
@@ -1148,6 +1150,7 @@ type ShortcutActionRow = Extract<KeymapRow, { kind: 'action' }>;
 type ShortcutFixedRow = Extract<KeymapRow, { kind: 'fixed' }>;
 
 interface ShortcutRecording {
+  expected: KeymapOverrides;
   actionId: KeymapActionId;
   /** `replace` re-records an existing chord; `add` appends another chord. */
   mode: 'replace' | 'add';
@@ -1177,8 +1180,8 @@ function afterPaint(callback: () => void): void {
  * its platform default, Reset all clears every override. Recording captures
  * the next chord on window (capture phase, so the shell handler never sees
  * it); Esc cancels, Backspace/Delete unbinds. Invalid/reserved/conflicting
- * chords are refused with inline + toast errors and never touch the stored
- * keymap. Fixed rows are marked `Fixed` and have no edit controls. Changes
+ * chords never update settings on capture. Safe conflicts can be moved by
+ * explicit confirmation. Fixed rows have no edit controls. Changes
  * persist immediately through the existing validated UI preferences
  * (`keymapOverrides`).
  */
@@ -1187,7 +1190,7 @@ export function ShortcutsPanel({
   onChangePreferences,
 }: {
   preferences: Pick<UiPreferences, 'keymapOverrides'>;
-  onChangePreferences: (patch: Partial<UiPreferences>) => void;
+  onChangePreferences: SaveShortcuts;
 }) {
   const isMac = detectMacPlatform();
   const overrides: KeymapOverrides = preferences.keymapOverrides ?? {};
@@ -1198,7 +1201,12 @@ export function ShortcutsPanel({
   const matches = groups.reduce((total, group) => total + group.rows.length, 0);
   const customCount = useMemo(() => customizedActionCount(overrides, isMac), [isMac, overrides]);
   const [recording, setRecording] = useState<ShortcutRecording | null>(null);
-  const [error, setError] = useState<{ actionId: KeymapActionId; message: string } | null>(null);
+  const [error, setError] = useState<{
+    actionId: KeymapActionId;
+    message: string;
+    move?: ShortcutMove;
+  } | null>(null);
+  const move = error?.move;
   const rowRefs = useRef(new Map<KeymapActionId, HTMLDivElement>());
   // Always read the latest persisted overrides inside the capture listener so
   // a quick second recording never validates against a stale map.
@@ -1214,6 +1222,40 @@ export function ShortcutsPanel({
     });
   }
 
+  function reportFailure(actionId: KeymapActionId | null, stale: boolean) {
+    const message = stale
+      ? 'Shortcuts changed. Review the current bindings before trying again.'
+      : 'Could not save shortcuts. Your bindings are unchanged.';
+    setRecording(null);
+    setError(actionId === null ? null : { actionId, message });
+    emitToast('error', message);
+  }
+
+  function save(actionId: KeymapActionId | null, next: KeymapOverrides, expected = overridesRef.current) {
+    try {
+      const failure = onChangePreferences({ keymapOverrides: next }, expected);
+      if (!failure) return true;
+      reportFailure(actionId, failure === 'stale');
+    } catch {
+      reportFailure(actionId, false);
+    }
+    return false;
+  }
+
+  function moveShortcut(offer: ShortcutMove) {
+    if (!recording || move !== offer || recording.actionId !== offer.target) return;
+    const next = confirmShortcutMove(overridesRef.current, offer, isMac);
+    if (!next) {
+      reportFailure(offer.target, true);
+      return;
+    }
+    if (!save(offer.target, next, recording.expected)) return;
+    setRecording(null);
+    setError(null);
+    emitToast('info', 'Shortcut moved.');
+    focusRowControl(offer.target, '[data-shortcut-edit]');
+  }
+
   function startRecording(
     actionId: KeymapActionId,
     mode: 'replace' | 'add',
@@ -1221,7 +1263,8 @@ export function ShortcutsPanel({
     replaceAll = false,
   ): void {
     setError(null);
-    setRecording({ actionId, mode, index, replaceAll });
+    const expected = sanitizeKeymapOverrides(overridesRef.current, isMac);
+    setRecording({ actionId, mode, index, replaceAll, expected });
     afterPaint(() => rowRefs.current.get(actionId)?.focus());
   }
 
@@ -1235,7 +1278,7 @@ export function ShortcutsPanel({
   function unbindAction(actionId: KeymapActionId): void {
     setRecording(null);
     setError(null);
-    onChangePreferences({ keymapOverrides: unbindKeymapAction(overridesRef.current, actionId) });
+    if (!save(actionId, unbindKeymapAction(overridesRef.current, actionId))) return;
     focusRowControl(actionId, '[data-shortcut-edit]');
   }
 
@@ -1248,7 +1291,7 @@ export function ShortcutsPanel({
       return;
     }
     setError(null);
-    onChangePreferences({ keymapOverrides: resetKeymapAction(overridesRef.current, actionId) });
+    if (!save(actionId, resetKeymapAction(overridesRef.current, actionId))) return;
     focusRowControl(actionId, '[data-shortcut-edit]');
   }
 
@@ -1268,7 +1311,7 @@ export function ShortcutsPanel({
     }
     setRecording(null);
     setError(null);
-    onChangePreferences({ keymapOverrides: result.overrides });
+    if (!save(actionId, result.overrides)) return;
     const remaining = effectiveKeymap(result.overrides, isMac).bindings[actionId];
     afterPaint(() => {
       const row = rowRefs.current.get(actionId);
@@ -1290,7 +1333,7 @@ export function ShortcutsPanel({
   function resetAll(): void {
     setRecording(null);
     setError(null);
-    onChangePreferences({ keymapOverrides: {} });
+    if (!save(null, {})) return;
     emitToast('info', 'Shortcuts reset to their defaults.');
   }
 
@@ -1300,12 +1343,35 @@ export function ShortcutsPanel({
   // pressed keys from reaching the shell, a focused button or the WebView.
   useEffect(() => {
     if (recording === null) return;
+    const { actionId, mode, index, replaceAll, expected } = recording;
+    if (JSON.stringify(sanitizeKeymapOverrides(overridesRef.current, isMac)) !== JSON.stringify(expected)) {
+      reportFailure(actionId, true);
+      return;
+    }
+    function dismiss() {
+      setRecording(null);
+      setError(null);
+    }
     const onKeyDown = (event: KeyboardEvent) => {
+      if (document.querySelector('[aria-modal="true"]') ||
+          (event.target instanceof Element && event.target !== document.body &&
+           !rowRefs.current.get(actionId)?.contains(event.target))) {
+        dismiss();
+        return;
+      }
+      if (event.isComposing || event.keyCode === 229) return;
+      const plain = !event.metaKey && !event.ctrlKey && !event.altKey;
+      if (move && plain && !event.repeat) {
+        // Leave native Tab order and deliberate button activation available.
+        // Never treat the conflicting chord or a held Enter as confirmation.
+        if (event.key === 'Tab') return;
+        if ((event.key === 'Enter' || event.key === ' ') && !event.shiftKey &&
+            event.target instanceof HTMLButtonElement && event.target === document.activeElement &&
+            event.target.matches('[data-shortcut-move], [data-shortcut-cancel]')) return;
+      }
       event.preventDefault();
       event.stopPropagation();
       if (event.repeat) return;
-      if (event.isComposing || event.keyCode === 229) return;
-      const { actionId, mode, index, replaceAll } = recording;
       if (event.key === 'Escape') {
         setRecording(null);
         setError(null);
@@ -1321,9 +1387,8 @@ export function ShortcutsPanel({
       ) {
         setRecording(null);
         setError(null);
-        onChangePreferences({
-          keymapOverrides: unbindKeymapAction(overridesRef.current, actionId),
-        });
+        // Backspace dismisses a move review without unbinding either command.
+        if (!move && !save(actionId, unbindKeymapAction(overridesRef.current, actionId), expected)) return;
         focusRowControl(actionId, '[data-shortcut-edit]');
         return;
       }
@@ -1344,21 +1409,31 @@ export function ShortcutsPanel({
               isMac,
             );
       if (!result.ok) {
-        // Inline + toast; stay in recording mode so another chord can be tried
-        // (Esc still cancels) and never write the rejected chord.
-        setError({ actionId, message: result.issue.message });
-        emitToast('error', result.issue.message);
+        // A move changes just one slot. Even Edit on a multi-key target
+        // preserves its alternatives and explicitly names the replaced key.
+        const offer = result.issue.kind === 'conflict'
+          ? previewShortcutMove(overridesRef.current, actionId, chord, mode === 'add' ? null : index, isMac)
+          : null;
+        const message = offer?.description ?? result.issue.message;
+        setError({ actionId, message, move: offer ?? undefined });
+        emitToast('error', message);
         return;
       }
       setRecording(null);
       setError(null);
-      onChangePreferences({ keymapOverrides: result.overrides });
+      if (!save(actionId, result.overrides, expected)) return;
       focusRowControl(actionId, '[data-shortcut-edit]');
     };
     window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
+    window.addEventListener('blur', dismiss);
+    document.addEventListener('visibilitychange', dismiss);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('blur', dismiss);
+      document.removeEventListener('visibilitychange', dismiss);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [recording, isMac, onChangePreferences]);
+  }, [recording, move, isMac, onChangePreferences, overrides]);
 
   function renderActionRow(row: ShortcutActionRow) {
     const { action, bindings, keys, changed } = row;
@@ -1454,7 +1529,9 @@ export function ShortcutsPanel({
           {isRecording ? (
             <div className="shortcut-actions">
               <span className="shortcut-recording-hint" role="status">
-                {replaceAll
+                {move
+                  ? 'Review the move below, press another shortcut or cancel.'
+                  : replaceAll
                   ? 'Press keys… · replaces all chords for this action · Esc cancels'
                   : 'Press keys… · Esc cancels · Backspace unbinds'}
               </span>
@@ -1530,8 +1607,16 @@ export function ShortcutsPanel({
           )}
         </div>
         {rowError !== null && (
-          <div className="shortcut-error" role="alert" data-shortcut-error={action.id}>
-            {rowError}
+          <div className={move ? 'shortcut-move' : 'shortcut-error'} data-shortcut-error={action.id}>
+            <span role="alert" id={'shortcut-feedback-' + action.id}>{rowError}</span>
+            {isRecording && move && (
+              <button type="button" className="button shortcut-action-btn"
+                data-shortcut-move={action.id}
+                aria-describedby={'shortcut-feedback-' + action.id}
+                onClick={() => moveShortcut(move)}>
+                Move shortcut
+              </button>
+            )}
           </div>
         )}
       </div>

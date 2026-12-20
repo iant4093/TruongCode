@@ -891,7 +891,11 @@ impl Host {
             }
             Effect::Tab { session, action } => self.tab_action(session, action).await,
             Effect::Terminal(action) => self.terminal_action = Some(action),
-            Effect::Workspace { session, action } => self.workspace_action(session, action).await,
+            // Workspace replacement temporarily owns two hosts. Keep that
+            // uncommon future off every keypress and tab's stack on Windows.
+            Effect::Workspace { session, action } => {
+                Box::pin(self.workspace_action(session, action)).await;
+            }
             Effect::ReviewFast { session, slash } => self.review_fast(session, slash),
             Effect::ConfirmFast(id) => self.confirm_fast(id),
             Effect::SendPrompt(prompt) => self.start_turn(prompt, TurnSource::Prompt),

@@ -1724,16 +1724,15 @@ export function unbindKeymapAction(
   return { ...overrides, [actionId]: [] };
 }
 
-/** A per-row reset must not silently replace a user's newline with a send
- * shortcut or drop a global key. Reset all remains a separate explicit action. */
+// A reset must never reclaim a moved key at the expense of another row.
+// Reset all remains an explicit way to restore every default together.
 export function keymapResetConflict(
   overrides: KeymapOverrides, actionId: KeymapActionId, isMac: boolean,
 ): string | null {
   const { byChord } = effectiveKeymap(overrides, isMac);
   for (const key of defaultsFor(actionId, isMac)) {
     const owner = byChord[key];
-    if (!owner || owner === actionId ||
-        (!isComposerAction(owner) && !isComposerAction(actionId) && owner !== 'terminalLeader')) continue;
+    if (!owner || owner === actionId) continue;
     return formatChord(key, isMac) + ' is already used by “' + keymapAction(owner).label + '”. Unbind or change it first.';
   }
   return null;

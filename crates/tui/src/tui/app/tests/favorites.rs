@@ -362,3 +362,16 @@ async fn reload_reads_global_stars_and_never_replays_project_preferences_or_chan
     assert!(endpoint.turn_requests().is_empty());
     endpoint.shutdown();
 }
+
+// Each layer that awaits a keypress stores its future inline. A workspace
+// rebuild used to triple this size and overflow the Windows debug test stack
+// when opening favorites after a model switch. Keep room for nested callers.
+#[tokio::test]
+async fn shortcut_future_leaves_stack_space_for_nested_key_handlers() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    let size = std::mem::size_of_val(&workspace_shortcut(&mut host, '.'));
+    assert!(size < 16 * 1024, "shortcut future uses {size} bytes");
+    endpoint.shutdown();
+}

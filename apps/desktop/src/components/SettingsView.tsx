@@ -54,7 +54,7 @@ import type { UpdateState } from '../lib/update';
 import type { RemoteStatus } from '../contract';
 import { SETTINGS_TABS, type SettingsTabId } from '../lib/settings';
 import { ServerPanel } from './ServerPanel';
-import type { UiPreferences } from '../lib/preferences';
+import type { SaveShortcuts, UiPreferences } from '../lib/preferences';
 import type { ContextMenuPoint } from '../lib/contextMenu';
 import type { ShellPhase } from './Sidebar';
 import { CommandsPanel } from './CommandsPanel';
@@ -129,6 +129,7 @@ export function SettingsView({
   preferences,
   sidebarShortcut,
   onChangePreferences,
+  onSaveShortcuts,
   notificationsPermission,
   onRequestNotificationPermission,
   onToggleModelVisibility,
@@ -246,6 +247,7 @@ export function SettingsView({
   /** T50: effective toggle-sidebar hint (`''` when unbound). */
   sidebarShortcut?: string;
   onChangePreferences: (patch: Partial<UiPreferences>) => void;
+  onSaveShortcuts: SaveShortcuts;
   notificationsPermission: 'unknown' | 'granted' | 'denied' | 'unsupported';
   onRequestNotificationPermission: () => void;
   onToggleModelVisibility: (modelId: string) => void;
@@ -533,7 +535,7 @@ export function SettingsView({
             <ShortcutsPanel
               key={shortcutVisit}
               preferences={preferences}
-              onChangePreferences={onChangePreferences}
+              onChangePreferences={onSaveShortcuts}
             />
           )}
 

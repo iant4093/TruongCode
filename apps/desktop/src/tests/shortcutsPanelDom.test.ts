@@ -510,6 +510,90 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     expect(row('commandPalette').textContent).toContain('⌥⌘P');
   });
 
+  it('moves a navigation shortcut only after explicit approval and protects it against silent reclaim', () => {
+    renderPanel({ quickOpen: ['Mod+P', 'F2'] });
+    click(button('[data-shortcut-edit="quickOpen"]'));
+    press({ key: 'k', code: 'KeyK', metaKey: true });
+    const move = button('[data-shortcut-move="quickOpen"]');
+    const alert = row('quickOpen').querySelector('[role="alert"]')!;
+    expect(move.getAttribute('aria-describedby')).toBe(alert.id);
+    expect(alert.textContent).toContain('in place of ⌘P');
+    expect(alert.textContent).toContain('keeps ⇧⌘P');
+    expect(document.activeElement).not.toBe(move);
+    expect(press({ key: 'Tab' }).defaultPrevented).toBe(false);
+    act(() => move.focus());
+    const held = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, repeat: true });
+    act(() => { move.dispatchEvent(held); });
+    expect(held.defaultPrevented).toBe(true);
+    expect(changes).toEqual([]);
+    click(move);
+    expect(changes).toHaveLength(1);
+    expect(lastOverrides()).toEqual({ commandPalette: ['Mod+Shift+P'], quickOpen: ['Mod+K', 'F2'] });
+    expect(row('commandPalette').querySelector('[data-shortcut-keycap]')?.textContent).toBe('⇧⌘P');
+    expect(row('quickOpen').querySelector('[data-shortcut-keycap]')?.textContent).toBe('⌘K');
+    expect(container.querySelector('[data-shortcut-move]')).toBeNull();
+    click(button('[data-shortcut-reset="commandPalette"]'));
+    expect(row('commandPalette').querySelector('[role="alert"]')?.textContent).toContain('Quick Open');
+    expect(changes).toHaveLength(1);
+    click(button('[data-shortcut-reset-all]'));
+    expect(lastOverrides()).toEqual({});
+  });
+
+  it('dismisses a conflict with cancel, Esc, Backspace, focus loss or a permission dialog', () => {
+    renderPanel();
+    for (const mode of ['click', 'Escape', 'Backspace', 'blur', 'modal']) {
+      click(button('[data-shortcut-add="commandPalette"]'));
+      press({ key: 'p', metaKey: true });
+      expect(container.querySelector('[data-shortcut-move]')).not.toBeNull();
+      expect(row('commandPalette').textContent).toContain('will have no shortcut');
+      if (mode === 'click') click(button('[data-shortcut-cancel]'));
+      else if (mode === 'blur') act(() => { window.dispatchEvent(new Event('blur')); });
+      else if (mode === 'modal') {
+        const modal = document.createElement('div');
+        modal.setAttribute('aria-modal', 'true');
+        document.body.appendChild(modal);
+        try {
+          expect(press({ key: 'Enter' }).defaultPrevented).toBe(false);
+        } finally {
+          modal.remove();
+        }
+      } else press({ key: mode });
+      expect(changes).toEqual([]);
+      expect(container.querySelector('[data-shortcut-move]')).toBeNull();
+      expect(row('commandPalette').classList.contains('is-recording')).toBe(false);
+    }
+  });
+
+  it('does not offer to take an access, send, leader or reserved key', () => {
+    renderPanel({ terminalLeader: ['F2'], composerSend: ['F3'] });
+    click(button('[data-shortcut-edit="quickOpen"]'));
+    for (const event of [
+      { key: 'A', metaKey: true, shiftKey: true }, { key: 'F2' }, { key: 'F3' },
+      { key: 'g', ctrlKey: true }, { key: 'q', metaKey: true },
+    ]) {
+      press(event);
+      expect(row('quickOpen').querySelector('[role=alert]')).not.toBeNull();
+      expect(container.querySelector('[data-shortcut-move]')).toBeNull();
+      expect(changes).toEqual([]);
+    }
+  });
+
+  it('cancels a review if another render supplies new assignments', () => {
+    const save = vi.fn();
+    const render = (keymapOverrides: KeymapOverrides) => act(() => root.render(createElement(ShortcutsPanel, {
+      preferences: { keymapOverrides }, onChangePreferences: save,
+    })));
+    render({});
+    click(button('[data-shortcut-edit="quickOpen"]'));
+    press({ key: 'k', metaKey: true });
+    const previous = button('[data-shortcut-move="quickOpen"]');
+    render({ commandPalette: ['F8'] });
+    expect(container.querySelector('[data-shortcut-move]')).toBeNull();
+    expect(row('quickOpen').querySelector('[role=alert]')?.textContent).toContain('Shortcuts changed');
+    click(previous);
+    expect(save).not.toHaveBeenCalled();
+  });
+
   it('cancels recording on Esc without touching the keymap, and captures keys before the shell', () => {
     renderPanel();
     const bubbleSpy = vi.fn();

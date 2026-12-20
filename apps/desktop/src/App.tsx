@@ -460,6 +460,8 @@ import {
   applyPreferencesToDocument,
   loadPreferences,
   savePreferences,
+  saveShortcutEdit,
+  type SaveShortcuts,
   setProviderModelsVisible,
   toggleFavouriteModel,
   toggleHiddenModel,
@@ -3084,6 +3086,16 @@ export function App() {
       );
     }
   }
+
+  const saveShortcuts: SaveShortcuts = ({ keymapOverrides }, expected) => {
+    const cur = ref.current;
+    if (cur.view !== 'settings' || cur.settingsTab !== 'shortcuts' ||
+        cur.board.permissions.length || cur.secretRequests.pending.length || cur.questions.pending.length ||
+        document.querySelector('[aria-modal="true"]')) return 'stale';
+    const saved = saveShortcutEdit(cur.preferences, expected, keymapOverrides);
+    if (typeof saved === 'string') return saved;
+    update((s) => ({ ...s, preferences: { ...s.preferences, keymapOverrides: saved } }));
+  };
 
   // Persist + apply UI preferences immediately (localStorage, T9). The store
   // is presentation-only; nothing security-related is read from it here.
@@ -13643,6 +13655,7 @@ export function App() {
         preferences={state.preferences}
         sidebarShortcut={shortcuts.toggleSidebar}
         onChangePreferences={updatePreferences}
+        onSaveShortcuts={saveShortcuts}
         notificationsPermission={state.notificationsPermission}
         onRequestNotificationPermission={() => void requestNotificationPermission()}
         onToggleModelVisibility={handleToggleModelVisibility}
