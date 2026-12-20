@@ -3668,6 +3668,10 @@ html[data-reduce-motion='true'] .tool-result-image-loading {
   line-height: 1.55;
 }
 
+.onboarding-subtitle bdi {
+  overflow-wrap: anywhere;
+}
+
 .onboarding-title-row {
   display: flex;
   align-items: center;
@@ -19617,6 +19621,10 @@ html[data-resolved-scheme='light'] .composer-popup-session-meta {
 }
 
 .composer-quotes {
+  max-height: min(40dvh, 280px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
   display: flex;
   flex-direction: column;
   gap: 5px;
@@ -19625,6 +19633,7 @@ html[data-resolved-scheme='light'] .composer-popup-session-meta {
 }
 
 .composer-quotes-head {
+  flex: none;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -19685,6 +19694,7 @@ html[data-resolved-scheme='light'] .composer-popup-session-meta {
 }
 
 .composer-quote {
+  flex: none;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -19705,6 +19715,7 @@ html[data-resolved-scheme='light'] .composer-popup-session-meta {
 }
 
 .composer-quote-source {
+  margin-right: auto;
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -19718,9 +19729,116 @@ html[data-resolved-scheme='light'] .composer-popup-session-meta {
   white-space: nowrap;
 }
 
+.composer-quote-source > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .composer-quote-source svg {
   flex: none;
   color: var(--text-muted);
+}
+
+.composer-quote-action {
+  flex: none;
+  padding: 2px 5px;
+  background: transparent;
+  border: 0;
+  border-radius: 5px;
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.composer-quote-action:hover:not(:disabled) {
+  color: var(--text-primary);
+  background: var(--surface-input);
+}
+
+.composer-quote-action:focus-visible {
+  outline: 2px solid var(--border-strong);
+}
+
+.composer-quote-action:disabled {
+  opacity: 0.45;
+}
+
+.composer-quote-comment {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  color: var(--text-primary);
+  font-size: 12px;
+}
+
+.composer-quote[data-editing] .composer-quote-text {
+  display: block;
+  max-height: 4.35em;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+.quote-comment-editor {
+  scroll-margin-block: 8px;
+  container-type: inline-size;
+  display: grid;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.quote-comment-editor textarea {
+  width: 100%;
+  min-width: 0;
+  resize: vertical;
+  max-height: 24dvh;
+  color: var(--text-primary);
+  background: var(--surface-input);
+  font-size: 12px;
+}
+
+.quote-comment-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.quote-comment-actions > span {
+  flex: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.quote-comment-actions [role='alert'] {
+  color: var(--danger-text);
+}
+
+.quote-comment-actions button:first-of-type {
+  margin-inline-start: auto;
+}
+
+.quote-comment-actions .button {
+  min-height: 24px;
+  padding: 3px 7px;
+  font-size: 11px;
+}
+
+@container (max-width: 325px) {
+  .quote-comment-actions [role='alert'] {
+    flex-basis: 100%;
+  }
+}
+
+@container (max-width: 470px) {
+  .quote-comment-hint {
+    display: none;
+  }
 }
 
 .composer-quote-remove {

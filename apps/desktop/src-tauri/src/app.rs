@@ -172,6 +172,34 @@ enum DisplayedPrompt {
 pub(crate) const PAIRED_PROMPT_CHANGED: &str =
     "The active chat changed. Check the project, chat, agent, model and mode before sending again.";
 
+pub(crate) const PAIRED_ACTION_CHANGED: &str =
+    "The active chat changed or the turn ended. Check the desktop before trying again.";
+
+/// The chat and exact active turn a paired page displayed. A second turn
+/// in the same session must never inherit a delayed Stop or mode change.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PairedAction {
+    pub chat: EffortTarget,
+    pub mode: AgentMode,
+    pub turn: Option<Uuid>,
+}
+
+impl PairedAction {
+    fn matches(&self, state: &Inner, runtime: &Runtime) -> bool {
+        !state.display_switching
+            && !state.transitioning
+            // Pending turns have no token yet and cannot be controlled.
+            && state.busy == self.turn.is_some()
+            && state.displayed_turn_id() == self.turn
+            && !self.chat.session_id.is_some_and(|id| {
+                // A separate command under this chat is not the visible turn.
+                state.running.values().any(|turn| turn.command_parent == Some(id))
+            })
+            && self.chat.owns_paired_prompt(self.mode, state, runtime)
+    }
+}
+
 const EFFORT_CHANGED: &str = "The chat changed. Choose the reasoning effort again.";
 const EFFORT_BUSY: &str = "Finish the running turn before changing reasoning effort.";
 
@@ -602,6 +630,12 @@ impl Inner {
         };
     }
 
+    fn displayed_turn_id(&self) -> Option<Uuid> {
+        let session = self.session.as_ref()?;
+        let turn = self.running.get(&session.id)?;
+        (session.parent_id.is_none() && turn.command_parent.is_none()).then_some(turn.id)
+    }
+
     /// T70: every running (or starting) session id in stable order.
     fn running_session_ids(&self) -> Vec<String> {
         let mut ids: Vec<Uuid> = self.running.keys().copied().collect();
@@ -673,6 +707,8 @@ const TURN_RETIRE_GRACE: std::time::Duration = std::time::Duration::from_millis(
 /// runtime (`Inner::runtime`/`bridge`) is separate; the frontend folds events
 /// by session id.
 struct RunningTurn {
+    // In-memory identity for this run only, never a session or message ID.
+    id: Uuid,
     // Acquired before reserving the pending turn, including draft sends.
     _directory: Arc<PathBuf>,
     session_id: Uuid,
@@ -2562,6 +2598,7 @@ impl AppRuntime {
             state.running.insert(
                 child_session.id,
                 RunningTurn {
+                    id: Uuid::new_v4(),
                     _directory: directory,
                     session_id: child_session.id,
                     command_parent: Some(session.id),
@@ -2779,6 +2816,7 @@ impl AppRuntime {
         state.running.insert(
             session.id,
             RunningTurn {
+                id: Uuid::new_v4(),
                 _directory: directory,
                 session_id: session.id,
                 command_parent: None,
@@ -2888,33 +2926,44 @@ impl AppRuntime {
     /// by background Stop controls; this displayed-session command is unchanged
     /// for the composer Stop button, Esc and Ctrl+G.
     pub async fn cancel_turn(&self) -> Result<bool, String> {
-        let (cancelled, subtree) = {
-            let state = self.inner.lock().await;
-            if state.retired {
-                return Err("the TruongCode runtime has been shut down".to_owned());
-            }
-            if state.transitioning {
-                return Ok(false);
-            }
-            let displayed = state.session.as_ref().map(|session| session.id);
-            match displayed.and_then(|id| state.running.get(&id)) {
-                Some(turn) => {
-                    turn.runner.cancel();
-                    let subtree = subtree_session_ids(&turn.runtime, turn.session_id);
-                    (true, subtree)
-                }
-                None => (false, Vec::new()),
-            }
-        };
-        if cancelled {
-            // T43/T70: a waiting `question` tool of THIS turn must clear its
-            // pending entry + dock immediately, without touching questions
-            // pending in other concurrent sessions.
-            self.questions.cancel_for_sessions(&subtree);
-            // T111: same for a waiting `request_secret` prompt of THIS turn.
-            self.secrets.cancel_for_sessions(&subtree);
+        self.cancel_displayed_turn(None).await
+    }
+
+    pub(crate) async fn cancel_displayed_turn(
+        &self,
+        expected: Option<&PairedAction>,
+    ) -> Result<bool, String> {
+        let state = self.inner.lock().await;
+        if state.retired {
+            return Err("the TruongCode runtime has been shut down".to_owned());
         }
-        Ok(cancelled)
+        if let Some(expected) = expected {
+            if expected.turn.is_none()
+                || !state
+                    .runtime
+                    .as_ref()
+                    .is_some_and(|runtime| expected.matches(&state, runtime))
+            {
+                return Err(PAIRED_ACTION_CHANGED.into());
+            }
+        }
+        if state.transitioning {
+            return Ok(false);
+        }
+        let displayed = state.session.as_ref().map(|session| session.id);
+        let Some(turn) = displayed.and_then(|id| state.running.get(&id)) else {
+            return Ok(false);
+        };
+        turn.runner.cancel();
+        let subtree = subtree_session_ids(&turn.runtime, turn.session_id);
+        // Keep paired cleanup bound to this turn until its questions and
+        // secret requests are gone. Preserve native Stop's lock lifetime.
+        if expected.is_none() {
+            drop(state);
+        }
+        self.questions.cancel_for_sessions(&subtree);
+        self.secrets.cancel_for_sessions(&subtree);
+        Ok(true)
     }
 
     /// T78: request cancellation of the running turn owned by `session_id`.
@@ -3115,6 +3164,26 @@ impl AppRuntime {
         expected_session_id: Option<Uuid>,
         expected_draft_workspace: Option<&str>,
     ) -> Result<AgentMode, String> {
+        self.switch_guarded_mode(mode, expected_session_id, expected_draft_workspace, None)
+            .await
+    }
+
+    pub(crate) async fn switch_paired_mode(
+        &self,
+        mode: AgentMode,
+        action: &PairedAction,
+    ) -> Result<AgentMode, String> {
+        self.switch_guarded_mode(mode, None, None, Some(action))
+            .await
+    }
+
+    async fn switch_guarded_mode(
+        &self,
+        mode: AgentMode,
+        expected_session_id: Option<Uuid>,
+        expected_draft_workspace: Option<&str>,
+        paired: Option<&PairedAction>,
+    ) -> Result<AgentMode, String> {
         let mut state = self.inner.lock().await;
         if state.retired {
             return Err("the TruongCode runtime has been shut down".to_owned());
@@ -3129,6 +3198,16 @@ impl AppRuntime {
             Some(runtime) => Arc::clone(runtime),
             None => return Err(state.unavailable_error()),
         };
+        if let Some(action) = paired {
+            if !action.matches(&state, &runtime) {
+                return Err(PAIRED_ACTION_CHANGED.into());
+            }
+            // A downgrade can reach only the reviewed running primary.
+            // Never enable editing during a turn or stop a hidden command.
+            if mode == AgentMode::Build && state.busy {
+                return Err("Finish the running turn before enabling editing.".into());
+            }
+        }
         require_primary(state.session.as_ref())?;
         if let Some(workspace) = expected_draft_workspace {
             if mode != AgentMode::Build
@@ -3979,7 +4058,7 @@ impl AppRuntime {
         }
         // Phase 1: validate the moved subtree is idle and claim the lifecycle
         // lock WITHOUT cancelling any turn (unrelated turns keep running).
-        let (runtime, session, moved_subtree) = {
+        let (runtime, review) = {
             let mut state = self.inner.lock().await;
             if state.retired {
                 return Err("the TruongCode runtime has been shut down".to_owned());
@@ -3994,18 +4073,30 @@ impl AppRuntime {
                 Some(runtime) => Arc::clone(runtime),
                 None => return Err(state.unavailable_error()),
             };
-            let session = runtime
+            let review = runtime
                 .repository
-                .get_session(target_id)
-                .map_err(|error| format!("failed to load session `{target_id}`: {error}"))?
-                .ok_or_else(|| format!("session `{target_id}` was not found"))?;
-            let moved_subtree = moved_session_subtree(&runtime, &session);
-            if moved_subtree.iter().any(|id| state.session_turn_busy(*id)) {
+                .review_session_move(target_id)
+                .map_err(|error| match error {
+                    opencode_storage::repository::StorageError::SessionNotFound(_) => {
+                        format!("session `{target_id}` was not found")
+                    }
+                    _ => {
+                        "Could not review all affected chats. The session has not moved.".to_owned()
+                    }
+                })?;
+            if review.sessions().any(|row| {
+                state.session_turn_busy(row.id)
+                    || state
+                        .user_shell
+                        .as_ref()
+                        .is_some_and(|(_, runner)| runner.config().session_id == row.id)
+            }) {
                 return Err(MOVE_SESSION_BUSY_ERROR.to_owned());
             }
             state.transitioning = true;
-            (runtime, session, moved_subtree)
+            (runtime, review)
         };
+        let session = review.root();
         let result: Result<(), String> = async {
             // Phase 2: resolve + validate the target against the known safe
             // catalog (projects + their worktrees) on a blocking worker.
@@ -4038,7 +4129,7 @@ impl AppRuntime {
             let displayed = self.inner.lock().await.session.clone();
             let displayed_affected = displayed
                 .as_ref()
-                .is_some_and(|current| moved_subtree.contains(&current.id));
+                .is_some_and(|current| review.sessions().any(|row| row.id == current.id));
             let built_runtime = if displayed_affected {
                 let display_session = displayed
                     .as_ref()
@@ -4060,13 +4151,33 @@ impl AppRuntime {
 
             // Phase 4: commit the move atomically (rows + descendants + detach
             // old-workspace snapshot rows).
-            let moved = runtime
-                .repository
-                .move_session_to_workspace(target_id, target_key.clone())
-                .map_err(|error| format!("failed to move session `{target_id}`: {error}"))?;
-            if !moved.changed {
-                return Err(MOVE_SESSION_SAME_WORKSPACE_ERROR.to_owned());
-            }
+            let commit = {
+                let state = self.inner.lock().await;
+                if state.retired
+                    || state.runtime.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &runtime))
+                    || !validated.directory.is_current()
+                    || built_runtime.as_ref().is_some_and(|built| built.workspace_key != target_key)
+                {
+                    Err("The destination or workspace changed. Review the move again.".to_owned())
+                } else {
+                    runtime.repository.move_session_if_current(&review, &target_key).map_err(|error| {
+                        match error {
+                            opencode_storage::repository::StorageError::SessionMoveChanged(_) =>
+                                "The chat, its workers or its undo history changed. Review the move again.".to_owned(),
+                            _ => format!("Could not move session `{target_id}`. The original chat is unchanged."),
+                        }
+                    })
+                }
+            };
+            let moved = match commit {
+                Ok(outcome) if outcome.changed => outcome,
+                result => {
+                    if let Some(built) = built_runtime {
+                        built.shutdown().await;
+                    }
+                    return Err(result.err().unwrap_or_else(|| MOVE_SESSION_SAME_WORKSPACE_ERROR.to_owned()));
+                }
+            };
             // T81: background shells of the moved subtree belong to the old
             // workspace; stop them so the new workspace starts clean. Other
             // sessions' shells are untouched.
@@ -4087,7 +4198,7 @@ impl AppRuntime {
             // Phase 5: swap the display runtime when the displayed session
             // moved; unaffected turns keep their own runtimes.
             if let Some(built) = built_runtime {
-                let (new_runtime, new_bridge) = self.adopt_runtime(built);
+                let (new_runtime, new_bridge) = self.adopt_display_runtime(built);
                 let display_id = displayed
                     .as_ref()
                     .map(|current| current.id)
@@ -4114,10 +4225,6 @@ impl AppRuntime {
                     }
                     (old_runtime, old_bridge)
                 };
-                // T105: a displayed session moved to another workspace makes
-                // that workspace the displayed one; this path uses
-                // `adopt_runtime` directly, so re-point the watcher here.
-                self.sync_workspace_watch(&new_runtime.workspace_root);
                 retire_runtime(old_bridge, old_runtime).await;
             }
             Ok(())
@@ -8097,6 +8204,14 @@ impl AppRuntime {
 
     /// Build the JSON snapshot of the current state (runtime must exist).
     pub(crate) async fn snapshot(&self) -> Result<WorkspaceSnapshot, String> {
+        self.snapshot_with_turn().await.map(|(view, _)| view)
+    }
+
+    /// Capture the paired control token under the same display lock as the
+    /// snapshot. It is only serialized for an authenticated paired client.
+    pub(crate) async fn snapshot_with_turn(
+        &self,
+    ) -> Result<(WorkspaceSnapshot, Option<Uuid>), String> {
         // T82/T86: apply a deferred custom-agent/custom-skill runtime refresh
         // before building the snapshot (a save/delete while a displayed turn
         // ran defers it here, so the picker, `subagent` schema and `skill`
@@ -8116,6 +8231,7 @@ impl AppRuntime {
             busy,
             running_session_id,
             running_session_ids,
+            turn_id,
             agent,
             foreground_shells,
             policy,
@@ -8134,6 +8250,7 @@ impl AppRuntime {
                 state.busy,
                 state.running_session_id,
                 state.running_session_ids(),
+                state.displayed_turn_id(),
                 state.agent.clone(),
                 displayed_foreground_shells(&state),
                 context_policy(&state),
@@ -8183,7 +8300,7 @@ impl AppRuntime {
                 })?,
             None => Vec::new(),
         };
-        Ok(WorkspaceSnapshot {
+        let snapshot = WorkspaceSnapshot {
             context_policy: policy,
             workspace_path: runtime.workspace_key.clone(),
             base_model_id: runtime.model.id.clone(),
@@ -8209,7 +8326,8 @@ impl AppRuntime {
             messages: messages.iter().map(MessageDto::from).collect(),
             models: models(&runtime),
             warnings,
-        })
+        };
+        Ok((snapshot, turn_id))
     }
 
     /// Retry the initial startup after a stored error (for example once the
@@ -9461,8 +9579,9 @@ struct MoveTargetCatalog {
 }
 
 /// T89: a canonicalized, allowed target returned from [`validate_move_target`].
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct ValidatedMoveTarget {
+    directory: crate::worktrees::WorkspaceDirectory,
     /// Normalized (`/`) canonical workspace key stored on the session row.
     key: String,
     /// Canonical directory path used to build the target display runtime.
@@ -9693,36 +9812,14 @@ fn validate_move_target(
             "Cannot move the session to `{raw}`: it is not a known project workspace or worktree."
         ));
     }
+    let directory = crate::worktrees::WorkspaceDirectory::open(&canonical).map_err(|_| {
+        "Could not verify the destination directory. Refresh the list and try again.".to_owned()
+    })?;
     Ok(ValidatedMoveTarget {
+        directory,
         key,
         path: canonical,
     })
-}
-
-/// T89: `root` plus every descendant that `move_session_to_workspace` will
-/// move with it (descendants still belonging to `root`'s workspace). Used for
-/// the idle check, the displayed-runtime rebuild decision and history cleanup.
-fn moved_session_subtree(runtime: &Runtime, root: &SessionRecord) -> Vec<Uuid> {
-    let mut moved = vec![root.id];
-    let Ok(sessions) = runtime.repository.list_sessions() else {
-        return moved;
-    };
-    let mut visited = vec![root.id];
-    let mut index = 0usize;
-    while index < visited.len() {
-        let parent = visited[index];
-        index += 1;
-        for session in &sessions {
-            if session.parent_id != Some(parent) || visited.contains(&session.id) {
-                continue;
-            }
-            visited.push(session.id);
-            if session.workspace_path == root.workspace_path && !moved.contains(&session.id) {
-                moved.push(session.id);
-            }
-        }
-    }
-    moved
 }
 
 impl crate::dto::FastTarget {

@@ -77,6 +77,7 @@ export function SecretEditorModal({
   row,
   overview,
   initialScope = 'project',
+  initialName,
   locked = false,
   onCancel,
   onSave,
@@ -87,13 +88,15 @@ export function SecretEditorModal({
   overview: EnvSecretsOverview | null;
   /** Default scope for a new secret (Project unless an empty-state CTA says otherwise). */
   initialScope?: EnvSecretScope;
+  /** Validated /secret name only. Values are never prefilled. */
+  initialName?: string;
   /** True while an update is installing or the runtime is not editable. */
   locked?: boolean;
   onCancel: () => void;
   onSave: (input: EnvSecretInput) => Promise<string | null>;
 }) {
   const editing = row !== null;
-  const [name, setName] = useState(row?.name ?? '');
+  const [name, setName] = useState(row?.name ?? initialName ?? '');
   const [scope, setScope] = useState<EnvSecretScope>(row?.scope ?? initialScope);
   const [value, setValue] = useState('');
   const [showValue, setShowValue] = useState(false);
@@ -113,10 +116,10 @@ export function SecretEditorModal({
   });
 
   useEffect(() => {
-    // Rotate starts on the new value; add starts on the name.
-    if (editing) valueRef.current?.focus();
+    // A named /secret can start in the masked field, like a rotation.
+    if (editing || initialName) valueRef.current?.focus();
     else nameRef.current?.focus();
-  }, [editing]);
+  }, [editing, initialName]);
 
   const effectiveName = editing ? row.name : name;
   const rotateHint = !editing && secretWillRotate(overview, name, scope);
@@ -316,7 +319,9 @@ export function SecretEditorModal({
               {editing
                 ? 'Scope is locked when rotating.'
                 : scope === 'project'
-                  ? 'Project secrets apply only to this workspace and override a global secret with the same name.'
+                  ? initialName !== undefined && overview?.workspace_name
+                    ? <>Applies only to <bdi title={overview.workspace_path}>{overview.workspace_name}</bdi> and overrides a global secret with the same name.</>
+                    : 'Project secrets apply only to this workspace and override a global secret with the same name.'
                   : 'Global secrets apply to every workspace.'}
             </span>
             {rotateHint && (
@@ -412,7 +417,8 @@ export function SecretEditorModal({
           )}
           {locked && (
             <p className="muted workspace-busy" role="status">
-              <Spinner size={13} /> Secrets are read-only right now.
+              <Spinner size={13} /> {initialName !== undefined && overview === null
+                ? 'Checking this project…' : 'Secrets are read-only right now.'}
             </p>
           )}
           {submitting && (

@@ -47,7 +47,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{watch, Mutex};
 use uuid::Uuid;
 
-use crate::app::{AppRuntime, EffortTarget, ModelPresetInput, PAIRED_PROMPT_CHANGED};
+use crate::app::{
+    AppRuntime, EffortTarget, ModelPresetInput, PairedAction, PAIRED_ACTION_CHANGED,
+    PAIRED_PROMPT_CHANGED,
+};
 use crate::dto::SendPromptResult;
 
 pub const DEFAULT_PORT: u16 = 38421;
@@ -88,7 +91,7 @@ pub trait RemoteBackend: Send + Sync {
         owner: EffortTarget,
         mode: AgentMode,
     ) -> BoxFut<'a, SendPromptResult>;
-    fn cancel_turn<'a>(&'a self) -> BoxFut<'a, ()>;
+    fn cancel_turn<'a>(&'a self, target: PairedAction) -> BoxFut<'a, ()>;
     fn reply_permission<'a>(
         &'a self,
         request_id: String,
@@ -103,15 +106,18 @@ pub trait RemoteBackend: Send + Sync {
         target: EffortTarget,
         choice: RemoteModelChoice,
     ) -> BoxFut<'a, ()>;
-    fn switch_mode<'a>(&'a self, mode: AgentMode) -> BoxFut<'a, ()>;
+    fn switch_mode<'a>(&'a self, mode: AgentMode, target: PairedAction) -> BoxFut<'a, ()>;
 }
 
 impl RemoteBackend for AppRuntime {
     fn snapshot<'a>(&'a self) -> BoxFut<'a, Value> {
         Box::pin(async move {
-            let snapshot = AppRuntime::snapshot(self).await?;
+            let (snapshot, turn) = self.snapshot_with_turn().await?;
             let mut value = serde_json::to_value(snapshot)
                 .map_err(|error| format!("failed to encode state: {error}"))?;
+            if let Some(turn) = turn {
+                value["active_turn_id"] = json!(turn);
+            }
             // Binary attachments stay on the desktop; the remote web client
             // gets a short `[image: name]` placeholder instead of megabytes of
             // base64 on every polled state response (see the helper docs).
@@ -143,8 +149,8 @@ impl RemoteBackend for AppRuntime {
     ) -> BoxFut<'a, SendPromptResult> {
         Box::pin(self.send_paired_prompt(prompt, owner, mode))
     }
-    fn cancel_turn<'a>(&'a self) -> BoxFut<'a, ()> {
-        Box::pin(async move { AppRuntime::cancel_turn(self).await.map(|_| ()) })
+    fn cancel_turn<'a>(&'a self, target: PairedAction) -> BoxFut<'a, ()> {
+        Box::pin(async move { self.cancel_displayed_turn(Some(&target)).await.map(|_| ()) })
     }
     fn reply_permission<'a>(
         &'a self,
@@ -187,8 +193,8 @@ impl RemoteBackend for AppRuntime {
             Ok(())
         })
     }
-    fn switch_mode<'a>(&'a self, mode: AgentMode) -> BoxFut<'a, ()> {
-        Box::pin(async move { AppRuntime::switch_mode(self, mode).await.map(|_| ()) })
+    fn switch_mode<'a>(&'a self, mode: AgentMode, target: PairedAction) -> BoxFut<'a, ()> {
+        Box::pin(async move { self.switch_paired_mode(mode, &target).await.map(|_| ()) })
     }
 }
 
@@ -791,16 +797,61 @@ async fn post_prompt(
     Ok(response)
 }
 
+// A paired control must be an object. Only the original empty Stop body
+// and mode-only request can fall back to the owner captured on receipt.
+type ActionFields = serde_json::Map<String, Value>;
+
+fn displayed_action(snapshot: &Value) -> Result<PairedAction, ApiError> {
+    let stale = || ApiError::new(StatusCode::CONFLICT, PAIRED_ACTION_CHANGED);
+    let chat = displayed_owner(snapshot, PAIRED_ACTION_CHANGED)?;
+    let mode = serde_json::from_value(snapshot["mode"].clone()).map_err(|_| stale())?;
+    let turn: Option<Uuid> =
+        serde_json::from_value(snapshot["active_turn_id"].clone()).map_err(|_| stale())?;
+    if snapshot["busy"].as_bool() != Some(turn.is_some()) {
+        return Err(stale());
+    }
+    Ok(PairedAction { chat, mode, turn })
+}
+
+async fn action_target(
+    ctx: &RemoteContext,
+    mut fields: ActionFields,
+) -> Result<PairedAction, ApiError> {
+    let target = fields.remove("target");
+    if !fields.is_empty() {
+        return Err(invalid_body());
+    }
+    match target {
+        // Explicit nulls identify a new thread or an idle chat. Missing
+        // fields cannot be interpreted as permission to use the current turn.
+        Some(value) if value["chat"].get("session_id").is_some() && value.get("turn").is_some() => {
+            serde_json::from_value(value).map_err(|_| invalid_body())
+        }
+        Some(_) => Err(invalid_body()),
+        None => {
+            let snapshot = ctx
+                .backend
+                .snapshot()
+                .await
+                .map_err(ApiError::from_backend)?;
+            displayed_action(&snapshot)
+        }
+    }
+}
+
 async fn post_cancel(
     State(ctx): State<Arc<RemoteContext>>,
     headers: HeaderMap,
-    body: Result<Json<Value>, JsonRejection>,
+    body: Result<Json<ActionFields>, JsonRejection>,
 ) -> ApiResult {
     ctx.require_auth(&headers)?;
     require_csrf(&headers)?;
-    let _ = parse_json(body)?;
+    let target = action_target(&ctx, parse_json(body)?).await?;
+    if target.turn.is_none() || target.chat.session_id.is_none() {
+        return Err(ApiError::new(StatusCode::CONFLICT, PAIRED_ACTION_CHANGED));
+    }
     ctx.backend
-        .cancel_turn()
+        .cancel_turn(target)
         .await
         .map_err(ApiError::from_backend)?;
     ctx.state_response().await
@@ -1113,20 +1164,16 @@ async fn post_model(
     ctx.state_response().await
 }
 
-#[derive(Deserialize)]
-struct ModeBody {
-    mode: String,
-}
-
 async fn post_mode(
     State(ctx): State<Arc<RemoteContext>>,
     headers: HeaderMap,
-    body: Result<Json<ModeBody>, JsonRejection>,
+    body: Result<Json<ActionFields>, JsonRejection>,
 ) -> ApiResult {
     ctx.require_auth(&headers)?;
     require_csrf(&headers)?;
-    let body = parse_json(body)?;
-    let mode = match body.mode.trim() {
+    let mut body = parse_json(body)?;
+    let requested = body.remove("mode").ok_or_else(invalid_body)?;
+    let mode = match requested.as_str().ok_or_else(invalid_body)?.trim() {
         "build" => AgentMode::Build,
         "plan" => AgentMode::Plan,
         other => {
@@ -1135,8 +1182,9 @@ async fn post_mode(
             )))
         }
     };
+    let target = action_target(&ctx, body).await?;
     ctx.backend
-        .switch_mode(mode)
+        .switch_mode(mode, target)
         .await
         .map_err(ApiError::from_backend)?;
     ctx.state_response().await

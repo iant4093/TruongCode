@@ -199,7 +199,10 @@ fn directory_id(file: &File) -> io::Result<(u64, u64)> {
 
 // Keep each directory open through review so moving it away and creating
 // a different checkout at the same spelling cannot reuse its identity.
-pub(super) struct Pin {
+/// An open handle to the exact canonical directory that the user reviewed.
+/// Keep it through a staged move and recheck it before committing the move.
+#[derive(Debug)]
+pub struct Pin {
     path: PathBuf,
     id: (u64, u64),
     _file: File,
@@ -210,7 +213,13 @@ impl PartialEq for Pin {
     }
 }
 impl Pin {
-    pub(super) fn open(path: &Path) -> Result<Self, WorktreeError> {
+    /// Detect replacement at the same path, including redirection through a symlink.
+    pub fn is_current(&self) -> bool {
+        Self::open(&self.path).is_ok_and(|current| current == *self)
+    }
+
+    /// Check both the spelling and physical identity before accepting the directory.
+    pub fn open(path: &Path) -> Result<Self, WorktreeError> {
         let path = exact(path)?;
         let mut options = fs::OpenOptions::new();
         options.read(true);

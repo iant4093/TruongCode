@@ -810,6 +810,252 @@ describe('Selecting source in the active chat', () => {
     window.dispatchEvent(new KeyboardEvent('keydown', { key, code, ctrlKey: true, bubbles: true, cancelable: true }));
   });
 
+
+  const quoteNote = () => container.querySelector<HTMLTextAreaElement>('.quote-comment-editor textarea')!;
+  const savedNote = () => container.querySelector('.composer-quote-comment')?.textContent;
+  const noteButton = () => container.querySelector<HTMLButtonElement>('.composer-quote-action')!;
+  async function openNote() {
+    await act(async () => noteButton().click());
+    expect(document.activeElement).toBe(quoteNote());
+  }
+  async function typeNote(text: string, field = quoteNote()) {
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, text);
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  }
+  async function noteKey(key: string, init: KeyboardEventInit = {}) {
+    const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init });
+    await act(async () => { quoteNote().dispatchEvent(event); });
+    return event;
+  }
+
+  it('edits, cancels and clears an annotation without changing the source quote, prompt or send rule', async () => {
+    await mount(false, false, 'build');
+    await quoteSource();
+    await typeDraft('');
+    await openNote();
+    expect((await noteKey('Enter', { shiftKey: true })).defaultPrevented).toBe(false);
+    await typeNote('  Check this <tag>\nwhy?  ');
+    await noteKey('Enter', { ctrlKey: true });
+    expect(quoteNote()).not.toBeNull();
+    await noteKey('Enter');
+    expect(document.activeElement).toBe(editor());
+    expect(savedNote()).toBe('Check this <tag>\nwhy?');
+    expect(container.querySelector('.composer-quote-comment tag')).toBeNull();
+    expect(container.querySelector<HTMLButtonElement>('.composer-send')!.disabled).toBe(true);
+    await enterDraft();
+    expectNoSubmissions();
+    expect(noteButton().textContent).toBe('Edit comment');
+    await openNote();
+    expect(quoteNote().value).toBe('Check this <tag>\nwhy?');
+    await typeNote('Discard');
+    await noteKey('Escape');
+    expect(savedNote()).toBe('Check this <tag>\nwhy?');
+    await openNote();
+    await typeNote('');
+    const remove = container.querySelector<HTMLButtonElement>('.quote-comment-actions .button-primary')!;
+    expect(remove.textContent).toBe('Remove comment');
+    await act(async () => remove.click());
+    expect(savedNote()).toBeUndefined();
+    expect(noteButton().textContent).toBe('Add comment');
+    expect(container.querySelector('.composer-quote-text')?.textContent).toBe('  let x = 2;');
+    expect(editor().value).toBe('');
+    expectNoSubmissions();
+  });
+
+  it('keeps composition, file paste, large edits and shortcuts inside the editor during a run', async () => {
+    await mount(true, false, 'build');
+    await quoteSource();
+    await openNote();
+    await typeNote('First');
+    act(() => { quoteNote().dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })); });
+    await noteKey('Enter');
+    await noteKey('Escape');
+    expect(quoteNote().value).toBe('First');
+    act(() => { quoteNote().dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })); });
+    await noteKey('Enter', { isComposing: true });
+    await noteKey('t', { ctrlKey: true });
+    expect(bridge.invoke.mock.calls.some(([cmd]) => cmd === 'begin_new_thread')).toBe(false);
+    const fakePaste = new Event('paste', { bubbles: true, cancelable: true });
+    Object.defineProperty(fakePaste, 'clipboardData', { value: {
+      files: [new File(['%PDF-1.7\n%%EOF'], 'ignored.pdf', { type: 'application/pdf' })],
+    } });
+    await act(async () => { quoteNote().dispatchEvent(fakePaste); });
+    expect(fakePaste.defaultPrevented).toBe(false);
+    expect(staged()).toBeNull();
+    await typeNote('X'.repeat(100_000));
+    expect(quoteNote().value).toBe('First');
+    expect(container.querySelector('.quote-comment-actions [role=alert]')?.textContent).toContain('1200');
+    await noteKey('Enter');
+    expect(quoteNote()).not.toBeNull();
+    await typeNote('Second');
+    await enterDraft();
+    await enterDraft(true);
+    expect(container.querySelector<HTMLButtonElement>('.composer-steer')!.disabled).toBe(true);
+    expect(queueForSession(loadQueueStore(), owner.id)).toEqual([]);
+    expectNoSubmissions();
+    await noteKey('Escape');
+    expect(bridge.invoke.mock.calls.some(([cmd]) => cmd === 'cancel_turn')).toBe(false);
+    expect(editor().value).toBe('My parent draft');
+    expect(savedNote()).toBeUndefined();
+  });
+
+  it('holds the draft while approval owns focus and cannot submit or answer from the editor', async () => {
+    await mount(true, false, 'build');
+    await quoteSource();
+    await openNote();
+    await typeNote('Keep my note');
+    const request = { id: 'guarded', action: 'shell' as const, session_id: owner.id, target: 'build' };
+    await act(async () => bridge.agentEvent?.({ payload: { type: 'permission_requested', request } }));
+    expect(container.querySelector('.permission-dialog')).not.toBeNull();
+    expect(quoteNote().disabled).toBe(true);
+    expect(document.activeElement).not.toBe(quoteNote());
+    await typeNote('Late update');
+    await noteKey('Enter');
+    expect(bridge.invoke.mock.calls.some(([name]) => name === 'reply_permission')).toBe(false);
+    expectNoSubmissions();
+    await act(async () => bridge.agentEvent?.({
+      payload: { type: 'permission_resolved', request_id: request.id, decision: 'deny' },
+    }));
+    expect(quoteNote().disabled).toBe(false);
+    expect(quoteNote().value).toBe('Keep my note');
+    await noteKey('Enter');
+    expect(savedNote()).toBe('Keep my note');
+  });
+
+  it('restores a rejected note with exactly its own quoted block, then retries once', async () => {
+    await mount(false, false, 'build');
+    await quoteSource();
+    await openNote();
+    await typeNote('Keep this private until sent');
+    const submit = new Event('submit', { bubbles: true, cancelable: true });
+    await act(async () => { container.querySelector('.composer-card')!.dispatchEvent(submit); });
+    expectNoSubmissions();
+    await noteKey('Enter');
+    const reject = rejectLater();
+    await enterDraft();
+    expect(sent()[0][1].prompt).toBe(
+      'Quoted context:\n> [File · src/main.rs:2]   let x = 2;\n\nKeep this private until sent\n\nMy parent draft',
+    );
+    await reject();
+    expect(savedNote()).toBe('Keep this private until sent');
+    expect(quoteNote()).toBeNull();
+    expect(JSON.stringify(localStorage)).not.toContain('Keep this private until sent');
+    await enterDraft();
+    expect(sent()).toHaveLength(2);
+    expect(sent()[1]).toEqual(sent()[0]);
+  });
+
+  it('retires an unfinished annotation on a display change, even on return to the same chat', async () => {
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
+      openTabs: [{ id: 'owner-tab', sessionId: owner.id }],
+    }));
+    await mount(false, false, 'build');
+    rejectLater();
+    await quoteSource();
+    await openNote();
+    const old = quoteNote();
+    await typeNote('Local annotation');
+    await shortcut('t', 'KeyT');
+    expect(bridge.invoke).toHaveBeenCalledWith('begin_new_thread');
+    expect(old.isConnected).toBe(false);
+    expect(container.querySelector('.composer-quote')).toBeNull();
+    await shortcut('1', 'Digit1');
+    expect(bridge.invoke).toHaveBeenCalledWith('load_session', { sessionId: owner.id });
+    await quoteSource();
+    await openNote();
+    await typeNote('Late text', old);
+    expect(quoteNote().value).toBe('');
+    expect(JSON.stringify(localStorage)).not.toMatch(/Local annotation|Late text/);
+    expectNoSubmissions();
+  });
+
+  it.each(['send', 'queue', 'steer'])('rejects stale %s expansion after a quote edit', async (delivery) => {
+    bridge.prompts = [{
+      name: 'review', server: 'demo', command: 'demo:review', title: null, hint: null,
+      description: 'Review', arguments: [{ name: 'topic', required: true, description: null }],
+    }];
+    await mount(delivery === 'steer', false, 'build');
+    await quoteSource();
+    await typeDraft('/demo:review topic');
+    let finish!: (value: { text: string }) => void;
+    const pending = new Promise<{ text: string }>((resolve) => { finish = resolve; });
+    const host = bridge.invoke.getMockImplementation()!;
+    bridge.invoke.mockImplementation(async (name: string, ...args: unknown[]) =>
+      name === 'invoke_mcp_prompt' ? pending : host(name, ...args));
+    await enterDraft(delivery === 'queue');
+    expect(bridge.invoke.mock.calls.filter(([name]) => name === 'invoke_mcp_prompt')).toHaveLength(1);
+    await openNote();
+    await typeNote('New annotation');
+    await noteKey('Enter');
+    await act(async () => finish({ text: 'expanded prompt' }));
+    expectNoSubmissions();
+    expect(queueForSession(loadQueueStore(), owner.id)).toEqual([]);
+    expect(editor().value).toBe('/demo:review topic');
+    expect(savedNote()).toBe('New annotation');
+  });
+
+  it('keeps a newer editor intact after a late steer rejection and never queues the stale payload', async () => {
+    await mount(true, false, 'build');
+    await quoteSource();
+    await openNote();
+    await typeNote('Earlier');
+    await noteKey('Enter');
+    const reject = rejectLater('steer_prompt');
+    await enterDraft();
+    const steered = bridge.invoke.mock.calls.filter(([name]) => name === 'steer_prompt');
+    expect(steered).toHaveLength(1);
+    expect(steered[0][1].prompt).toContain('\n\nEarlier\n\nMy parent draft');
+    await openNote();
+    await typeNote('Newer');
+    await reject();
+    expect(quoteNote().value).toBe('Newer');
+    expect(editor().value).toBe('My parent draft');
+    expect(queueForSession(loadQueueStore(), owner.id)).toEqual([]);
+  });
+
+  it('does not erase a changed comment after a successful steer was admitted with older text', async () => {
+    await mount(true, false, 'build');
+    await quoteSource();
+    const host = bridge.invoke.getMockImplementation()!;
+    let resolve!: (value: { session_id: string; message_id: string }) => void;
+    const pending = new Promise<{ session_id: string; message_id: string }>((done) => { resolve = done; });
+    bridge.invoke.mockImplementation(async (name: string, ...args: unknown[]) =>
+      name === 'steer_prompt' ? pending : host(name, ...args));
+    await enterDraft();
+    expect(bridge.invoke.mock.calls.filter(([name]) => name === 'steer_prompt')).toHaveLength(1);
+    await openNote();
+    await typeNote('Still composing');
+    await act(async () => resolve({ session_id: owner.id, message_id: 'steered' }));
+    expect(quoteNote().value).toBe('Still composing');
+    expect(editor().value).toBe('My parent draft');
+    expect(JSON.stringify(localStorage)).not.toContain('Still composing');
+    await noteKey('Enter');
+    expect(savedNote()).toBe('Still composing');
+  });
+
+  it('queues the annotated passage once and keeps all context if its combined prompt is too long', async () => {
+    await mount(true, false, 'build');
+    await quoteSource();
+    await openNote();
+    await typeNote('What about the second line?');
+    await noteKey('Enter');
+    const tooLarge = 'x'.repeat(49_950);
+    await typeDraft(tooLarge);
+    await enterDraft(true);
+    expect(editor().value).toBe(tooLarge);
+    expect(savedNote()).toBe('What about the second line?');
+    expect(queueForSession(loadQueueStore(), owner.id)).toEqual([]);
+    await typeDraft('Review');
+    await enterDraft(true);
+    expect(queueForSession(loadQueueStore(), owner.id).map((entry) => entry.text)).toEqual([
+      'Quoted context:\n> [File · src/main.rs:2]   let x = 2;\n\nWhat about the second line?\n\nReview',
+    ]);
+    expect(container.querySelector('.composer-quote')).toBeNull();
+    expectNoSubmissions();
+  });
+
   it('restores untouched text, PDF and source quote together and retries the same prompt exactly once', async () => {
     await mount(false, false, 'build');
     await quoteSource();

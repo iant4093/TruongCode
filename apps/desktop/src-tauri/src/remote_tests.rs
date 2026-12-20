@@ -226,6 +226,7 @@ impl RemoteBackend for MockBackend {
             }
             state.calls.push(("send_prompt".to_owned(), json!(prompt)));
             state.snapshot["busy"] = json!(true);
+            state.snapshot["active_turn_id"] = json!(Uuid::new_v4());
             let receipt = SendPromptResult {
                 session_id: owner.session_id.unwrap_or_else(Uuid::new_v4),
                 created_workspace: owner.session_id.is_none().then_some(owner.workspace),
@@ -236,13 +237,15 @@ impl RemoteBackend for MockBackend {
             Ok(receipt)
         })
     }
-    fn cancel_turn<'a>(&'a self) -> BoxFut<'a, ()> {
+    fn cancel_turn<'a>(&'a self, target: PairedAction) -> BoxFut<'a, ()> {
         Box::pin(async move {
-            self.record("cancel_turn", json!({}));
-            self.state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .snapshot["busy"] = json!(false);
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if target.turn.is_none() || displayed_action(&state.snapshot).ok() != Some(target) {
+                return Err(PAIRED_ACTION_CHANGED.into());
+            }
+            state.calls.push(("cancel_turn".to_owned(), json!({})));
+            state.snapshot["busy"] = json!(false);
+            state.snapshot["active_turn_id"] = Value::Null;
             Ok(())
         })
     }
@@ -321,9 +324,16 @@ impl RemoteBackend for MockBackend {
             Ok(())
         })
     }
-    fn switch_mode<'a>(&'a self, mode: AgentMode) -> BoxFut<'a, ()> {
+    fn switch_mode<'a>(&'a self, mode: AgentMode, target: PairedAction) -> BoxFut<'a, ()> {
         Box::pin(async move {
-            self.record("switch_mode", json!(mode));
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if (mode == AgentMode::Build && target.turn.is_some())
+                || displayed_action(&state.snapshot).ok() != Some(target)
+            {
+                return Err(PAIRED_ACTION_CHANGED.into());
+            }
+            state.calls.push(("switch_mode".to_owned(), json!(mode)));
+            state.snapshot["mode"] = json!(mode);
             Ok(())
         })
     }
@@ -2238,4 +2248,140 @@ async fn paired_prompts_require_a_complete_current_target_or_capture_legacy_owne
     assert_eq!(status, StatusCode::OK);
     assert_eq!(legacy["promptResult"], json!({"session_id":id}));
     assert_eq!(app.backend.call_names(), vec!["send_prompt", "send_prompt"]);
+}
+
+#[tokio::test]
+async fn paired_controls_reject_partial_targets_pending_turns_and_workers() {
+    let app = test_app();
+    let (token, _) = login(&app).await;
+    let chat = json!({"workspace":"/work/current","agent":"build","model":"m1","session_id":null});
+    for invalid in [
+        Value::Null,
+        json!({}),
+        json!({"chat":chat,"mode":"build"}),
+        json!({"chat":chat,"turn":null}),
+        json!({"chat":chat,"mode":"plan","turn":"bad-id"}),
+        json!({"chat":{"workspace":"/work/current","agent":"build","model":"m1"},"mode":"build","turn":null}),
+    ] {
+        for (path, body) in [
+            ("/api/cancel", json!({"target":invalid})),
+            ("/api/mode", json!({"target":invalid,"mode":"plan"})),
+        ] {
+            let (status, _) = post(&app.router, path, &token, body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+    }
+    for (path, body) in [
+        ("/api/mode", json!(["plan"])),
+        ("/api/cancel", json!([])),
+        ("/api/cancel", json!({"turn":"missing-chat"})),
+        (
+            "/api/mode",
+            json!({"mode":"plan","workspace":"/work/current"}),
+        ),
+    ] {
+        let (status, _) = post(&app.router, path, &token, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    let (status, _) = post(&app.router, "/api/cancel", &token, json!({})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    for worker in [false, true] {
+        {
+            let mut state = app.backend.state.lock().unwrap();
+            state.snapshot["busy"] = json!(true);
+            if worker {
+                state.snapshot["session"] = json!({"id":Uuid::new_v4(),"parent_id":Uuid::new_v4()});
+                state.snapshot["active_turn_id"] = json!(Uuid::new_v4());
+            }
+        }
+        for (path, body) in [
+            ("/api/mode", json!({"mode":"plan"})),
+            ("/api/cancel", json!({})),
+        ] {
+            let (status, _) = post(&app.router, path, &token, body).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+        }
+    }
+    assert!(app.backend.calls().is_empty());
+}
+
+#[tokio::test]
+async fn paired_controls_bind_the_mode_and_turn_even_when_the_session_is_reused() {
+    let app = test_app();
+    let (token, _) = login(&app).await;
+    let (status, data) = post(
+        &app.router,
+        "/api/prompt",
+        &token,
+        json!({"prompt":"start"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let session = &data["snapshot"]["session"]["id"];
+    let turn = &data["snapshot"]["active_turn_id"];
+    assert_ne!(session, turn);
+    assert!(turn.is_string());
+    let chat =
+        json!({"workspace":"/work/current","agent":"build","model":"m1","session_id":session});
+    let before = json!({"chat":chat,"mode":"build","turn":turn});
+    let (status, data) = post(
+        &app.router,
+        "/api/mode",
+        &token,
+        json!({"mode":"plan","target":before}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(data["snapshot"]["mode"], "plan");
+    assert_eq!(data["snapshot"]["active_turn_id"], *turn);
+    let (status, _) = post(&app.router, "/api/cancel", &token, json!({"target":before})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let after = json!({"chat":chat,"mode":"plan","turn":turn});
+    let (status, _) = post(
+        &app.router,
+        "/api/mode",
+        &token,
+        json!({"mode":"build","target":after}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, data) = post(&app.router, "/api/cancel", &token, json!({"target":after})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(data["snapshot"]["busy"], false);
+    let (status, data) = post(
+        &app.router,
+        "/api/prompt",
+        &token,
+        json!({"prompt":"again"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(data["snapshot"]["session"]["id"], *session);
+    assert_ne!(data["snapshot"]["active_turn_id"], *turn);
+    let (status, _) = post(&app.router, "/api/cancel", &token, json!({"target":after})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, data) = post(&app.router, "/api/cancel", &token, json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(data["snapshot"]["busy"], false);
+    let idle = json!({"chat":chat,"mode":"plan","turn":null});
+    let (status, data) = post(
+        &app.router,
+        "/api/mode",
+        &token,
+        json!({"mode":"build","target":idle}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(data["snapshot"]["mode"], "build");
+    assert_eq!(
+        app.backend.call_names(),
+        vec![
+            "send_prompt",
+            "switch_mode",
+            "cancel_turn",
+            "send_prompt",
+            "cancel_turn",
+            "switch_mode"
+        ]
+    );
 }

@@ -62,12 +62,18 @@ export interface QuoteDraft {
 /** One quote card attached to the composer. */
 export interface MessageQuote extends QuoteDraft {
   id: string;
+  /** A separate user paragraph. Source surfaces can never supply this. */
+  comment?: string;
+  /** Present only in the live, in-memory editor. Never serialized. */
+  commentDraft?: string;
 }
 
 /** Maximum number of quote cards attached to one composer. */
 export const MAX_QUOTES = 3;
 /** Per-quote cap (after normalization), including the ellipsis when truncated. */
 export const MAX_QUOTE_CHARS = 1200;
+/** Bound each annotation separately so it never takes space from evidence. */
+export const MAX_QUOTE_COMMENT_CHARS = 1_200;
 /** Source selections are explicit line ranges. Reject oversized selections in the viewer. */
 export const MAX_FILE_CONTEXT_CHARS = 12_000;
 function quoteLimit(role: QuoteRole): number {
@@ -298,6 +304,52 @@ export function addMessageQuote(
   return { quotes: [...quotes, quote], added: true, reason: 'added', quote };
 }
 
+export type QuoteCommentAction =
+  | { type: 'open' | 'cancel' | 'save' }
+  | { type: 'edit'; text: string };
+
+export function validQuoteComment(text: string): boolean {
+  // Count Unicode code points like quote text. Reject a large paste before
+  // walking or copying the full string, and never split a surrogate pair.
+  return typeof text === 'string' && text.length <= MAX_QUOTE_COMMENT_CHARS * 2 &&
+    !/[\uD800-\uDFFF]/u.test(text) && Array.from(text).length <= MAX_QUOTE_COMMENT_CHARS;
+}
+
+export function editingQuoteComment(quotes: readonly MessageQuote[]): boolean {
+  return quotes.some((quote) => quote.commentDraft !== undefined);
+}
+
+/** An edit is tied to the exact card revision. A late event from a previous
+ * editor cannot reopen the card or overwrite a more recent edit. Every
+ * accepted edit changes the list reference used by async submission guards. */
+export function changeQuoteComment(
+  quotes: readonly MessageQuote[],
+  target: MessageQuote,
+  action: QuoteCommentAction,
+): readonly MessageQuote[] {
+  if (!quotes.includes(target)) return quotes;
+  const next = { ...target };
+  if (action.type === 'open') {
+    if (editingQuoteComment(quotes)) return quotes;
+    next.commentDraft = target.comment ?? '';
+  } else {
+    if (target.commentDraft === undefined) return quotes;
+    if (action.type === 'edit') {
+      if (!validQuoteComment(action.text) || action.text === target.commentDraft) return quotes;
+      next.commentDraft = action.text;
+    } else {
+      if (action.type === 'save') {
+        if (!validQuoteComment(target.commentDraft)) return quotes;
+        const text = target.commentDraft.replace(/\r\n?/g, '\n').trim();
+        if (text) next.comment = text;
+        else delete next.comment;
+      }
+      delete next.commentDraft;
+    }
+  }
+  return quotes.map((quote) => quote === target ? next : quote);
+}
+
 /** Remove one card by id; unknown ids return the same array reference. */
 export function removeMessageQuote(
   quotes: readonly MessageQuote[],
@@ -342,8 +394,8 @@ export function formatQuoteBlock(
  *
  *   <user prompt>
  *
- * The header appears once; each quote is its own blockquote block separated by
- * a blank line. With no valid quote the prompt is returned **unchanged** (so
+ * The header appears once. Each quote is its own blockquote, followed by
+ * the user's optional comment as a separate, unquoted paragraph. With no valid quote the prompt is returned **unchanged** (so
  * ordinary sends keep their exact historical payload). An empty/whitespace
  * prompt yields only the quoted-context block (image-only sends can carry
  * quotes). At most `MAX_QUOTES` blocks are included and every block is
@@ -361,7 +413,9 @@ export function composePromptWithQuotes(
       capQuoteText(normalizeQuoteTextForSource(quote.role, quote.text), quoteLimit(quote.role)),
       quote.detail,
     );
-    if (block.length > 0) blocks.push(block);
+    if (!block) continue;
+    const comment = quote.comment && validQuoteComment(quote.comment) ? quote.comment.trim() : '';
+    blocks.push(comment ? block + '\n\n' + comment : block);
   }
   if (blocks.length === 0) return prompt;
   const context = `${QUOTE_CONTEXT_HEADER}\n${blocks.join('\n\n')}`;

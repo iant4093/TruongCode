@@ -215,7 +215,7 @@ describe('filterCommands', () => {
       'model',
     ]);
     expect(filterCommands(commands, '')).toHaveLength(9);
-    const many = Array.from({ length: 20 }, (_, index) => command(`cmd${index}`, 'x'));
+    const many = Array.from({ length: MAX_SLASH_ITEMS + 1 }, (_, index) => command(`cmd${index}`, 'x'));
     expect(filterCommands(many, '')).toHaveLength(MAX_SLASH_ITEMS);
     expect(filterCommands(commands, '', 0)).toEqual([]);
     expect(filterCommands(commands, '', 3).map((entry) => entry.name)).toEqual([
@@ -356,6 +356,8 @@ describe('desktop command list', () => {
       'new',
       'init',
       'settings',
+      'secret',
+      'connect',
       'model',
       'rename',
       'export',
@@ -400,6 +402,8 @@ describe('desktop command list', () => {
       'review',
       'init',
       'settings',
+      'secret',
+      'connect',
       'model',
       'rename',
       'export',
@@ -433,6 +437,8 @@ describe('desktop command list', () => {
       'review',
       'init',
       'settings',
+      'secret',
+      'connect',
       'model',
       'rename',
       'export',
@@ -444,7 +450,7 @@ describe('desktop command list', () => {
       'mcp',
       'reload',
     ]);
-    expect(visible).toHaveLength(17);
+    expect(visible).toHaveLength(19);
     expect(visible.some((entry) => entry.name === 'plan' || entry.name === 'build')).toBe(false);
     expect(MAX_SLASH_ITEMS).toBeGreaterThanOrEqual(visible.length);
     expect(visible[visible.length - 1]?.name).toBe('reload');

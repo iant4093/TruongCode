@@ -63,8 +63,8 @@
 mod removal;
 mod reviewed;
 pub use reviewed::{
-    review_managed_worktrees, review_worktree_create, ManagedWorktree, ReviewedWorktreeCreate,
-    ReviewedWorktrees,
+    review_managed_worktrees, review_worktree_create, ManagedWorktree, Pin as WorkspaceDirectory,
+    ReviewedWorktreeCreate, ReviewedWorktrees,
 };
 
 use std::fmt;

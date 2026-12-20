@@ -333,3 +333,145 @@ fn move_rejects_unknown_sessions_and_blank_targets_without_side_effects() {
         assert_eq!(snapshot_ids(&repository, root).len(), 1);
     }
 }
+
+#[test]
+fn reviewed_move_detects_changed_turns_snapshots_agents_and_workers_without_side_effects() {
+    let repository = open();
+    let root = create(&repository, OLD, "Chat");
+    let first = child(&repository, root, OLD, "Worker");
+    let other = create(&repository, OTHER, "Unrelated");
+    append_text(&repository, first, "First message");
+    add_snapshot(&repository, first, "first", 1);
+    let refused = |before: &crate::repository::SessionMoveReview| {
+        let snapshots = snapshot_ids(&repository, first);
+        let result = repository.move_session_if_current(before, TARGET);
+        assert!(matches!(result, Err(StorageError::SessionMoveChanged(id)) if id == root));
+        assert_eq!(workspace_of(&repository, root), OLD);
+        assert_eq!(workspace_of(&repository, first), OLD);
+        assert_eq!(snapshot_ids(&repository, first), snapshots);
+    };
+    let before = repository.review_session_move(root).unwrap();
+    assert_eq!(before.snapshot_count(), 1);
+    assert_eq!(before.root().id, root);
+    assert_eq!(
+        before.sessions().map(|row| row.id).collect::<Vec<_>>(),
+        vec![root, first]
+    );
+    append_text(&repository, first, "New turn");
+    refused(&before);
+
+    let before = repository.review_session_move(root).unwrap();
+    let mut message = repository.load_messages(first).unwrap().remove(0);
+    message.parts = vec![MessagePart::Text {
+        text: "Changed while reviewing".into(),
+    }];
+    repository.save_message(&message).unwrap();
+    refused(&before);
+
+    let before = repository.review_session_move(root).unwrap();
+    let tree = snapshot_ids(&repository, first)[0];
+    repository.delete_snapshot(tree).unwrap();
+    add_snapshot(&repository, first, "replaced", 1);
+    refused(&before);
+
+    let before = repository.review_session_move(root).unwrap();
+    repository
+        .set_session_agent(root, Some("reviewer"))
+        .unwrap();
+    refused(&before);
+
+    let before = repository.review_session_move(root).unwrap();
+    let next = child(&repository, first, OLD, "Nested");
+    refused(&before);
+    let before = repository.review_session_move(root).unwrap();
+    repository
+        .update_session_title(next, "Changed title")
+        .unwrap();
+    refused(&before);
+    let current = repository.review_session_move(root).unwrap();
+    append_text(&repository, other, "Unrelated turn");
+    add_snapshot(&repository, other, "outside", 3);
+    let result = repository
+        .move_session_if_current(&current, TARGET)
+        .unwrap();
+    assert_eq!(result.moved_session_ids, vec![root, first, next]);
+    assert_eq!(result.detached_snapshots, 1);
+    assert_eq!(snapshot_ids(&repository, other).len(), 1);
+    assert_eq!(workspace_of(&repository, other), OTHER);
+    assert!(
+        matches!(repository.move_session_if_current(&current, OTHER),
+        Err(StorageError::SessionMoveChanged(id)) if id == root)
+    );
+    assert_eq!(workspace_of(&repository, root), TARGET);
+}
+
+#[test]
+fn move_review_visits_only_reachable_rows_once_and_preserves_breadth_first_order() {
+    let db = open();
+    let root = create(&db, OLD, "Root");
+    let mut siblings = [
+        child(&db, root, OLD, "Left"),
+        child(&db, root, OLD, "Right"),
+    ];
+    siblings.sort();
+    let foreign = child(&db, siblings[0], OTHER, "Elsewhere");
+    let closer = child(&db, siblings[1], OLD, "Third");
+    let farther = child(&db, foreign, OLD, "Fourth");
+    let unrelated = create(&db, OTHER, "Independent");
+    {
+        let connection = db.lock().unwrap();
+        // Legacy data may contain a cycle or a corrupt row in a different
+        // project. Neither may force a scan of every user transcript.
+        connection
+            .execute(
+                "UPDATE sessions SET parent_id = ?1 WHERE id = ?2",
+                rusqlite::params![farther.to_string(), root.to_string()],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE sessions SET mode = 'invalid' WHERE id = ?1",
+                [unrelated.to_string()],
+            )
+            .unwrap();
+    }
+    let review = db.review_session_move(root).unwrap();
+    let expected = vec![root, siblings[0], siblings[1], closer, farther];
+    assert_eq!(
+        review.sessions().map(|row| row.id).collect::<Vec<_>>(),
+        expected
+    );
+    let outcome = db.move_session_if_current(&review, TARGET).unwrap();
+    assert_eq!(outcome.moved_session_ids, expected);
+    assert_eq!(workspace_of(&db, foreign), OTHER);
+    assert!(db.get_session(unrelated).is_err());
+    assert_eq!(
+        db.move_session_to_workspace(root, OLD)
+            .unwrap()
+            .moved_session_ids,
+        expected
+    );
+}
+
+#[test]
+fn reviewed_move_rolls_back_when_a_later_descendant_cannot_be_updated() {
+    let db = open();
+    let root = create(&db, OLD, "Root");
+    let other = child(&db, root, OLD, "Child");
+    add_snapshot(&db, root, "first", 1);
+    let review = db.review_session_move(root).unwrap();
+    db.lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_child BEFORE UPDATE OF workspace_path ON sessions
+        WHEN OLD.parent_id IS NOT NULL BEGIN SELECT RAISE(ABORT,'child locked'); END;",
+        )
+        .unwrap();
+    assert!(matches!(
+        db.move_session_if_current(&review, TARGET),
+        Err(StorageError::Sqlite(_))
+    ));
+    assert_eq!(workspace_of(&db, root), OLD);
+    assert_eq!(workspace_of(&db, other), OLD);
+    assert_eq!(db.review_session_move(root).unwrap(), review);
+}

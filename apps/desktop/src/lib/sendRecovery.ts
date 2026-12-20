@@ -1,6 +1,6 @@
 import { MAX_ATTACHMENT_COUNT, MAX_TOTAL_ATTACHMENT_BYTES, sameComposerOrigin, type PendingAttachment } from './attachments';
 import { MAX_DRAFT_LENGTH } from './drafts';
-import { MAX_FILE_CONTEXT_CHARS, MAX_QUOTES, type MessageQuote } from './messageQuotes';
+import { MAX_FILE_CONTEXT_CHARS, MAX_QUOTES, validQuoteComment, type MessageQuote } from './messageQuotes';
 import type { WorkbenchState } from './workbench';
 
 export interface AttachmentRead {
@@ -54,7 +54,9 @@ export function keepRejectedDraft(failed: RejectedDraft): boolean {
     failed.pendingAttachments.length <= MAX_ATTACHMENT_COUNT &&
     failed.pendingAttachments.reduce((sum, item) => sum + item.size, 0) <= MAX_TOTAL_ATTACHMENT_BYTES &&
     failed.quotes.length <= MAX_QUOTES &&
-    failed.quotes.every((quote) => quote.text.length <= MAX_FILE_CONTEXT_CHARS);
+    failed.quotes.every((quote) => quote.text.length <= MAX_FILE_CONTEXT_CHARS &&
+      quote.commentDraft === undefined &&
+      (quote.comment === undefined || validQuoteComment(quote.comment)));
 }
 
 export function rejectedDraft(input: ComposerState): RejectedDraft {

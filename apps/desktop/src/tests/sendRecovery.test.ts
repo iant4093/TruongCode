@@ -1,6 +1,7 @@
 import { expect, it } from 'vitest';
 import { MAX_TOTAL_ATTACHMENT_BYTES, type PendingDocument } from '../lib/attachments';
 import { MAX_DRAFT_LENGTH } from '../lib/drafts';
+import { MAX_QUOTE_COMMENT_CHARS } from '../lib/messageQuotes';
 import {
   changedInputs, composerEmpty, keepRejectedDraft, ownsRejectedDraft, rejectedDraft,
   sameSubmission, type ComposerState,
@@ -42,6 +43,18 @@ it('ties explicit recovery to a root and workspace and fences anonymous draft re
   const anonymous = { ...composer, board: { ...composer.board, activeSessionId: null } };
   expect(ownsRejectedDraft(anonymous, rejectedDraft(anonymous))).toBe(true);
   expect(ownsRejectedDraft({ ...anonymous, composerOwner: 7 }, rejectedDraft(anonymous))).toBe(false);
+});
+
+it('recovers saved comments within budget and never restores an unfinished editor', () => {
+  const input = { ...composer, quotes: [{ ...quote, comment: 'Question' }] };
+  const failed = rejectedDraft(input);
+  expect(keepRejectedDraft(failed)).toBe(true);
+  expect(failed.quotes[0]).toEqual(input.quotes[0]);
+  expect(keepRejectedDraft({ ...failed, quotes: [{ ...quote, commentDraft: '' }] })).toBe(false);
+  expect(keepRejectedDraft({
+    ...failed, quotes: [{ ...quote, comment: 'X'.repeat(MAX_QUOTE_COMMENT_CHARS + 1) }],
+  })).toBe(false);
+  expect(sameSubmission(input, { ...input, quotes: [{ ...quote, comment: 'Updated' }] })).toBe(false);
 });
 
 it('retains one bounded payload without transcript, expanded prompt, access or service tier', () => {

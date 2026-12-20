@@ -972,6 +972,7 @@
       return typeof w === 'string' && w.trim().length > 0;
     }) : [];
     snapshot.busy = !!snapRaw.busy;
+    snapshot.activeTurnId = pickField(snapRaw, 'activeTurnId', 'active_turn_id');
     snapshot.mode = str(snapRaw.mode, 'build');
     snapshot.modelId = str(pickField(snapRaw, 'modelId', 'model_id'));
     snapshot.workspacePath = str(pickField(snapRaw, 'workspacePath', 'workspace_path'));
@@ -1306,8 +1307,9 @@
     modePlan.setAttribute('aria-pressed', mode === 'plan' ? 'true' : 'false');
     var mutate = canMutate();
     modeExplore.disabled = true;
-    modeBuild.disabled = !mutate;
-    modePlan.disabled = !mutate;
+    var control = actionTarget(snap);
+    modeBuild.disabled = !mutate || !control || control.turn !== null;
+    modePlan.disabled = !mutate || !control;
 
     newSessionBtn.disabled = !mutate;
     newSessionTopBtn.disabled = !mutate;
@@ -2096,7 +2098,7 @@
     sendBtn.setAttribute('aria-disabled', sendAllowed ? 'false' : 'true');
 
     stopBtn.hidden = !busy;
-    stopBtn.disabled = !busy || !live || state.actionInFlight !== null;
+    stopBtn.disabled = !busy || !actionTarget(snap) || !live || state.actionInFlight !== null;
     stopBtn.classList.toggle('is-busy', cancelling);
     stopBtn.setAttribute('aria-busy', cancelling ? 'true' : 'false');
     var stopSpinner = stopBtn.querySelector('.stop-spinner');
@@ -3164,27 +3166,66 @@
 
   async function setMode(mode) {
     var snap = snapshot();
-    if (!snap || state.actionInFlight) return;
-    if (snap.mode === mode) return;
+    var target = actionTarget(snap);
+    if (!target || state.actionInFlight || snap.mode === mode) return;
+    if (mode === 'build' && target.turn !== null) return;
     var issue = connectionIssueMessage();
     if (issue) {
       setActionError(issue);
       return;
     }
-    var res = await performAction('mode', '/api/mode', { mode: mode }, { prefix: 'Couldn’t switch mode.' });
-    if (res.ok) announce('Mode set to ' + modeLabel(mode) + '.');
+    var res = await performAction('mode', '/api/mode', { mode: mode, target: target }, { prefix: 'Couldn’t switch mode.' });
+    if (res.ok && stillDisplayed(target) && snapshot().mode === mode) announce('Mode set to ' + modeLabel(mode) + '.');
   }
 
   // A poll can replace the desktop chat while a sheet is open or a
   // request is pending. Never send a selection to the replacement chat.
   function pickerTarget(snap) {
-    if (!draftKeyFor(snap) || snap.busy || !snap.modelId) return null;
+    return snap && !snap.busy ? chatTarget(snap) : null;
+  }
+
+  function chatTarget(snap) {
+    if (!draftKeyFor(snap) || !snap.modelId) return null;
     return {
       workspace: snap.workspacePath,
       session_id: snap.session ? String(snap.session.id) : null,
       agent: str(snap.agent, 'build'),
       model: snap.modelId,
     };
+  }
+
+  function actionTarget(snap) {
+    var chat = chatTarget(snap);
+    if (!chat) return null;
+    var turn = snap.activeTurnId;
+    // No token is published for a pending turn or a hidden command.
+    if (snap.busy && (!chat.session_id || typeof turn !== 'string' || !turn)) return null;
+    if (!snap.busy && turn != null) return null;
+    return { chat: chat, mode: snap.mode, turn: turn || null };
+  }
+
+  function stillDisplayed(target) {
+    var current = actionTarget(snapshot());
+    return current && (current.turn === null || current.turn === target.turn) &&
+      JSON.stringify(current.chat) === JSON.stringify(target.chat);
+  }
+
+  function bindTurnControl(button, activate) {
+    // A poll can switch the action's owner while a finger or key is held.
+    var pressedFor = null;
+    function remember() { pressedFor = JSON.stringify(actionTarget(snapshot())); }
+    button.addEventListener('pointerdown', remember);
+    button.addEventListener('pointercancel', function () { pressedFor = null; });
+    button.addEventListener('keydown', function (event) {
+      if (event.key !== 'Enter' && event.key !== ' ') return;
+      if (event.repeat) event.preventDefault();
+      else remember();
+    });
+    button.addEventListener('click', function (event) {
+      var stale = pressedFor !== null && pressedFor !== JSON.stringify(actionTarget(snapshot()));
+      pressedFor = null;
+      if (!button.disabled && !stale && event.detail < 2) activate();
+    });
   }
 
   function pickerOwner(snap) {
@@ -3408,19 +3449,19 @@
 
   async function cancelPrompt() {
     if (state.actionInFlight) return;
-    var snap = snapshot();
-    if (!snap || !snap.busy) return;
+    var target = actionTarget(snapshot());
+    if (!target || !target.turn) return;
     var issue = connectionIssueMessage();
     if (issue) {
       setActionError(issue);
       return;
     }
-    var res = await performAction('cancel', '/api/cancel', {}, { prefix: 'Couldn’t stop TruongCode.' });
-    if (res.ok) {
+    var res = await performAction('cancel', '/api/cancel', { target: target }, { prefix: 'Couldn’t stop TruongCode.' });
+    if (res.ok && stillDisplayed(target)) {
       announce('Stop requested.');
       state.pinnedToBottom = true;
       window.requestAnimationFrame(function () {
-        scrollToBottom(false);
+        if (stillDisplayed(target)) scrollToBottom(false);
       });
     }
   }
@@ -3975,8 +4016,8 @@
     });
     drawerCloseBtn.addEventListener('click', function () { closeDrawer(true); });
     drawerScrim.addEventListener('click', function () { closeDrawer(true); });
-    modeBuild.addEventListener('click', function () { void setMode('build'); });
-    modePlan.addEventListener('click', function () { void setMode('plan'); });
+    bindTurnControl(modeBuild, function () { void setMode('build'); });
+    bindTurnControl(modePlan, function () { void setMode('plan'); });
 
     // Model picker
     modelChip.addEventListener('click', openModelSheet);
@@ -4064,7 +4105,7 @@
       e.preventDefault();
       if (!sendBtn.disabled && !sendBtn.hidden) void sendPrompt();
     });
-    stopBtn.addEventListener('click', function () { void cancelPrompt(); });
+    bindTurnControl(stopBtn, function () { void cancelPrompt(); });
     jumpLatest.addEventListener('click', function () {
       state.pinnedToBottom = true;
       scrollToBottom(true);

@@ -39,6 +39,9 @@ use uuid::Uuid;
 
 use crate::migrations::{LATEST_SCHEMA_VERSION, MIGRATIONS};
 
+mod move_session;
+pub use move_session::SessionMoveReview;
+
 // Read-modify-write transactions reserve the writer slot before their
 // first SELECT. A deferred transaction upgrading a stale WAL snapshot
 // can otherwise fail immediately despite the busy timeout when two
@@ -73,6 +76,9 @@ pub enum StorageError {
     /// A session move was requested with an empty/blank target workspace path.
     #[error("workspace path cannot be empty")]
     InvalidWorkspacePath,
+    /// The selected transcript, descendant set or undo history changed during review.
+    #[error("the session changed while preparing its move: {0}")]
+    SessionMoveChanged(Uuid),
     /// [`SqliteRepository::append_message`] was called with an id that is already stored.
     #[error("message already exists: {0}; use `save_message` to rewrite it")]
     MessageAlreadyExists(Uuid),
@@ -604,95 +610,7 @@ impl SqliteRepository {
         id: Uuid,
         workspace_path: impl Into<String>,
     ) -> Result<SessionMoveOutcome, StorageError> {
-        let workspace_path = workspace_path.into();
-        if workspace_path.trim().is_empty() {
-            return Err(StorageError::InvalidWorkspacePath);
-        }
-        let mut connection = self.lock()?;
-        let transaction =
-            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let existing =
-            select_session(&transaction, id)?.ok_or(StorageError::SessionNotFound(id))?;
-        let previous_workspace_path = existing.workspace_path.clone();
-        if existing.workspace_path == workspace_path {
-            transaction.commit()?;
-            return Ok(SessionMoveOutcome {
-                session: existing,
-                previous_workspace_path,
-                moved_session_ids: Vec::new(),
-                detached_snapshots: 0,
-                changed: false,
-            });
-        }
-        let all: Vec<SessionRecord> = {
-            let mut statement = transaction.prepare(
-                "SELECT id, parent_id, title, workspace_path, mode, model_id, created_at, updated_at \
-                 FROM sessions ORDER BY id ASC",
-            )?;
-            let rows = statement
-                .query_map([], raw_session)?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            rows.into_iter()
-                .map(RawSession::into_record)
-                .collect::<Result<Vec<_>, _>>()?
-        };
-        // Walk every descendant (regardless of its workspace) and move the ones
-        // that belong to the target session's old workspace. Descendants in
-        // other workspaces are visited so their own children are still seen,
-        // but the foreign rows themselves are never rewritten.
-        let mut visited: Vec<Uuid> = vec![id];
-        let mut moved_ids: Vec<Uuid> = vec![id];
-        let mut index = 0usize;
-        while let Some(parent) = visited.get(index).copied() {
-            index += 1;
-            for record in &all {
-                if record.parent_id != Some(parent) || visited.contains(&record.id) {
-                    continue;
-                }
-                visited.push(record.id);
-                if record.workspace_path == previous_workspace_path {
-                    moved_ids.push(record.id);
-                }
-            }
-        }
-        let now = now_millis();
-        let mut updated_root: Option<SessionRecord> = None;
-        let mut detached_snapshots = 0usize;
-        for moved_id in &moved_ids {
-            let record = if *moved_id == id {
-                &existing
-            } else {
-                match all.iter().find(|record| record.id == *moved_id) {
-                    Some(record) => record,
-                    None => continue,
-                }
-            };
-            let updated_at = now.max(record.updated_at.saturating_add(1));
-            transaction.execute(
-                "UPDATE sessions SET workspace_path = ?1, updated_at = ?2 WHERE id = ?3",
-                params![workspace_path, updated_at, moved_id.to_string()],
-            )?;
-            detached_snapshots = detached_snapshots.saturating_add(transaction.execute(
-                "DELETE FROM snapshots WHERE session_id = ?1",
-                params![moved_id.to_string()],
-            )?);
-            if *moved_id == id {
-                updated_root = Some(SessionRecord {
-                    workspace_path: workspace_path.clone(),
-                    updated_at,
-                    ..existing.clone()
-                });
-            }
-        }
-        transaction.commit()?;
-        let session = updated_root.ok_or(StorageError::SessionNotFound(id))?;
-        Ok(SessionMoveOutcome {
-            session,
-            previous_workspace_path,
-            moved_session_ids: moved_ids,
-            detached_snapshots,
-            changed: true,
-        })
+        self.commit_move(id, workspace_path.into(), None)
     }
 
     /// T65: the custom primary agent selected for `session_id`, or `None` for

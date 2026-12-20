@@ -16,7 +16,7 @@ function view(workspace = a, chat: string | null = null, parent: string | null =
     busy: false, messages: [], sessions: [], models: [{ id: 'local', provider: 'fake' }],
   };
 }
-type Snapshot = ReturnType<typeof view>;
+type Snapshot = ReturnType<typeof view> & { active_turn_id?: string };
 
 let frame: HTMLIFrameElement;
 afterEach(() => {
@@ -30,7 +30,7 @@ function deferred() {
   return { response, release };
 }
 
-async function mount(initial = view()) {
+async function mount(initial: Snapshot = view()) {
   frame = document.createElement('iframe');
   document.body.appendChild(frame);
   const browser = frame.contentWindow as Window & typeof globalThis;
@@ -55,6 +55,10 @@ async function mount(initial = view()) {
     }
     requests.push({ path, body: JSON.parse(String(init.body)) });
     if (path === '/api/prompt') return prompt.response;
+    if (path === '/api/cancel' || path === '/api/mode') {
+      prompt = deferred();
+      return prompt.response;
+    }
     if (path === '/api/auth/logout') return Response.json({ ok: true });
     throw new Error('Unexpected companion action');
   };
@@ -197,4 +201,90 @@ it('rejects stale receipts, keeps subsequent edits and prevents worker sends', a
   expect(phone.requests).toHaveLength(2);
   await phone.change(view(a, id));
   expect(phone.input.value).toBe('additional note');
+});
+
+const firstTurn = '01234567-abcd-4345-8678-0123456789ab';
+const nextTurn = '11111111-abcd-4345-8678-0123456789ab';
+const chat = { workspace: a, session_id: id, model: 'local', agent: 'critic' };
+
+it('binds Stop and Plan to the displayed running turn and only enables editing when idle', async () => {
+  const running = { ...view(a, id), mode: 'build', busy: true, active_turn_id: firstTurn };
+  const phone = await mount(running);
+  const plan = phone.button('modePlan');
+  const build = phone.button('modeBuild');
+  const stop = phone.button('stopBtn');
+  expect(plan.disabled).toBe(false);
+  expect(stop.disabled).toBe(false);
+  plan.click();
+  expect(phone.requests).toEqual([{
+    path: '/api/mode', body: { mode: 'plan', target: { chat, mode: 'build', turn: firstTurn } },
+  }]);
+  expect(stop.disabled).toBe(true);
+  const downgraded = { ...running, mode: 'plan' };
+  await phone.finish({ snapshot: downgraded }, downgraded);
+  expect(build.disabled).toBe(true);
+  build.click();
+  stop.click();
+  stop.click();
+  expect(phone.requests).toHaveLength(2);
+  expect(phone.requests[1]).toEqual({
+    path: '/api/cancel', body: { target: { chat, mode: 'plan', turn: firstTurn } },
+  });
+  const idle = view(a, id);
+  await phone.finish({ snapshot: idle }, idle);
+  expect(stop.disabled).toBe(true);
+  expect(build.disabled).toBe(false);
+  build.click();
+  expect(phone.requests[2]).toEqual({
+    path: '/api/mode', body: { mode: 'build', target: { chat, mode: 'plan', turn: null } },
+  });
+  await phone.finish({ snapshot: { ...idle, mode: 'build' } }, { ...idle, mode: 'build' });
+});
+
+it('does not retarget a held Stop tap or mode key after a poll and leaves rejected actions alone', async () => {
+  const running = { ...view(a, id), mode: 'build', busy: true, active_turn_id: firstTurn };
+  const phone = await mount(running);
+  const stop = phone.button('stopBtn');
+  const plan = phone.button('modePlan');
+  const browser = frame.contentWindow as Window & typeof globalThis;
+  stop.dispatchEvent(new browser.Event('pointerdown'));
+  plan.dispatchEvent(new browser.KeyboardEvent('keydown', { key: ' ' }));
+  const replacement = { ...running, active_turn_id: nextTurn };
+  await phone.change(replacement);
+  stop.click();
+  plan.click();
+  expect(phone.requests).toEqual([]);
+  stop.click();
+  expect(phone.requests).toEqual([{
+    path: '/api/cancel', body: { target: { chat, mode: 'build', turn: nextTurn } },
+  }]);
+  await phone.finish({ error: 'The active chat changed.' }, view(b), 409);
+  await vi.waitFor(() => expect(phone.workspace()).toBe(b));
+  expect(phone.requests).toHaveLength(1);
+  expect(phone.banner()).toContain('The active chat changed.');
+});
+
+it('keeps editing grants scoped to their project and disables controls for pending and worker turns', async () => {
+  const phone = await mount();
+  const build = phone.button('modeBuild');
+  const browser = frame.contentWindow as Window & typeof globalThis;
+  build.dispatchEvent(new browser.Event('pointerdown'));
+  await phone.change(view(b));
+  build.click();
+  expect(phone.requests).toEqual([]);
+  build.click();
+  expect(phone.requests).toEqual([{
+    path: '/api/mode',
+    body: { mode: 'build', target: { chat: { ...chat, workspace: b, session_id: null }, mode: 'plan', turn: null } },
+  }]);
+  const pending = { ...view(b, id), busy: true };
+  await phone.finish({ snapshot: pending }, pending);
+  for (const snapshot of [pending, { ...view(b, other, id), busy: true, active_turn_id: nextTurn }]) {
+    await phone.change(snapshot);
+    for (const key of ['modeBuild', 'modePlan', 'stopBtn']) {
+      expect(phone.button(key).disabled).toBe(true);
+      phone.button(key).click();
+    }
+  }
+  expect(phone.requests).toHaveLength(1);
 });

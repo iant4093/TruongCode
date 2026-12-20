@@ -1,5 +1,5 @@
 use super::*;
-use crate::app::{EffortTarget, PAIRED_PROMPT_CHANGED};
+use crate::app::{EffortTarget, PairedAction, PAIRED_ACTION_CHANGED, PAIRED_PROMPT_CHANGED};
 
 fn target(snapshot: &WorkspaceSnapshot) -> EffortTarget {
     EffortTarget {
@@ -193,6 +193,213 @@ async fn remote_target_rejects_stale_saved_agents_without_clearing_them() {
     assert_eq!(repo.get_session_agent(chat).unwrap(), None);
     assert!(app.running_turns_debug().await.is_empty());
     assert!(non_title_requests(&provider).is_empty());
+    app.shutdown().await;
+    provider.shutdown().await;
+}
+
+async fn action(app: &AppRuntime) -> PairedAction {
+    let (view, turn) = app.snapshot_with_turn().await.unwrap();
+    let wire = crate::remote::RemoteBackend::snapshot(app).await.unwrap();
+    assert_eq!(wire["active_turn_id"], json!(turn));
+    assert!(serde_json::to_value(&view)
+        .unwrap()
+        .get("active_turn_id")
+        .is_none());
+    PairedAction {
+        chat: target(&view),
+        mode: view.mode,
+        turn,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_actions_stop_and_plan_belong_to_exactly_one_turn() {
+    let (first, release) = ScriptedTurn::gated(text_turn("first done"));
+    let (second, held) = ScriptedTurn::gated(text_turn("must be cancelled"));
+    let provider = MockProvider::start(vec![first, second]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (app, sink) = start_runtime(&fixture).await;
+    let id = app.send_prompt("first").await.unwrap().session_id;
+    wait_for_turn_requests(&provider, 1, EVENT_TIMEOUT).await;
+    let before = action(&app).await;
+    assert!(before.turn.is_some() && before.turn != Some(id));
+    assert_eq!(
+        app.switch_paired_mode(AgentMode::Plan, &before)
+            .await
+            .unwrap(),
+        AgentMode::Plan
+    );
+    let reviewing = action(&app).await;
+    assert_eq!(reviewing.turn, before.turn);
+    assert_eq!(reviewing.mode, AgentMode::Plan);
+    assert_eq!(
+        app.cancel_displayed_turn(Some(&before)).await.unwrap_err(),
+        PAIRED_ACTION_CHANGED
+    );
+    assert!(app
+        .switch_paired_mode(AgentMode::Build, &reviewing)
+        .await
+        .unwrap_err()
+        .contains("Finish the running turn"));
+    release.send(()).unwrap();
+    let done = wait_until_idle(&app, EVENT_TIMEOUT).await;
+    assert_eq!(assistant_prose(&done.messages), "first done");
+    assert_eq!(done.mode, AgentMode::Plan);
+    let idle = action(&app).await;
+    assert_eq!(idle.turn, None);
+    assert_eq!(
+        app.cancel_displayed_turn(Some(&idle)).await.unwrap_err(),
+        PAIRED_ACTION_CHANGED
+    );
+
+    app.send_prompt("second").await.unwrap();
+    wait_for_turn_requests(&provider, 2, EVENT_TIMEOUT).await;
+    let now = action(&app).await;
+    assert_eq!(now.chat, reviewing.chat);
+    assert_eq!(now.mode, reviewing.mode);
+    assert_ne!(now.turn, reviewing.turn);
+    assert_eq!(
+        app.cancel_displayed_turn(Some(&reviewing))
+            .await
+            .unwrap_err(),
+        PAIRED_ACTION_CHANGED
+    );
+    assert_eq!(
+        app.switch_paired_mode(AgentMode::Build, &idle)
+            .await
+            .unwrap_err(),
+        PAIRED_ACTION_CHANGED
+    );
+    assert_eq!(action(&app).await, now);
+    assert!(app.cancel_displayed_turn(Some(&now)).await.unwrap());
+    wait_for_event(
+        &sink,
+        |event| {
+            matches!(event, AgentEvent::TurnFinished {
+        reason: TurnStopReason::Cancelled, session_id, ..
+    } if *session_id == id)
+        },
+        EVENT_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    drop(held);
+    wait_until_idle(&app, EVENT_TIMEOUT).await;
+    let current = action(&app).await;
+    assert_eq!(
+        app.switch_paired_mode(AgentMode::Build, &current)
+            .await
+            .unwrap(),
+        AgentMode::Build
+    );
+    assert_eq!(app.bootstrap().await.unwrap().mode, AgentMode::Build);
+    app.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_actions_do_not_cancel_a_hidden_or_replacement_chat() {
+    let (first, release) = ScriptedTurn::gated(text_turn("still alive"));
+    let (second, held) = ScriptedTurn::gated(text_turn("stopped"));
+    let provider = MockProvider::start(vec![first, second]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (app, sink) = start_runtime(&fixture).await;
+    let a = app.new_session().await.unwrap().session.id;
+    let b = app.new_session().await.unwrap().session.id;
+    app.load_session(&a.to_string()).await.unwrap();
+    app.send_prompt("background").await.unwrap();
+    wait_for_turn_requests(&provider, 1, EVENT_TIMEOUT).await;
+    let hidden = action(&app).await;
+    app.load_session(&b.to_string()).await.unwrap();
+    app.send_prompt("displayed").await.unwrap();
+    wait_for_turn_requests(&provider, 2, EVENT_TIMEOUT).await;
+    let displayed = action(&app).await;
+    assert_ne!(hidden.turn, displayed.turn);
+    for stale in [
+        hidden.clone(),
+        PairedAction {
+            turn: displayed.turn,
+            ..hidden
+        },
+    ] {
+        assert_eq!(
+            app.cancel_displayed_turn(Some(&stale)).await.unwrap_err(),
+            PAIRED_ACTION_CHANGED
+        );
+        assert_eq!(
+            app.switch_paired_mode(AgentMode::Plan, &stale)
+                .await
+                .unwrap_err(),
+            PAIRED_ACTION_CHANGED
+        );
+    }
+    assert_eq!(action(&app).await, displayed);
+    assert!(app.cancel_displayed_turn(Some(&displayed)).await.unwrap());
+    assert!(matches!(
+        wait_for_turn_finished(&sink, b, EVENT_TIMEOUT).await,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Cancelled,
+            ..
+        }
+    ));
+    drop(held);
+    release.send(()).unwrap();
+    assert!(matches!(
+        wait_for_turn_finished(&sink, a, EVENT_TIMEOUT).await,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Completed,
+            ..
+        }
+    ));
+    let view = wait_until_idle(&app, EVENT_TIMEOUT).await;
+    assert_eq!(view.session.unwrap().id, b);
+    assert_eq!(
+        assistant_prose(&app.load_session(&a.to_string()).await.unwrap().messages),
+        "still alive"
+    );
+    app.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_actions_enable_editing_only_in_the_displayed_primary_project() {
+    let provider = MockProvider::start(vec![]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (app, _) = start_runtime(&fixture).await;
+    app.begin_new_thread().await.unwrap();
+    app.switch_mode(AgentMode::Plan).await.unwrap();
+    let old = action(&app).await;
+    let other = fixture.add_workspace("next");
+    app.open_workspace(&other.to_string_lossy()).await.unwrap();
+    app.begin_new_thread().await.unwrap();
+    app.switch_mode(AgentMode::Plan).await.unwrap();
+    let current = action(&app).await;
+    assert_eq!(
+        app.switch_paired_mode(AgentMode::Build, &old)
+            .await
+            .unwrap_err(),
+        PAIRED_ACTION_CHANGED
+    );
+    assert_eq!(action(&app).await, current);
+    assert_eq!(
+        app.switch_paired_mode(AgentMode::Build, &current)
+            .await
+            .unwrap(),
+        AgentMode::Build
+    );
+    assert!(app.list_sessions().await.unwrap().is_empty());
+    let id = app.new_session().await.unwrap().session.id;
+    let child = create_history_child(&fixture, &workspace_key(&other), "Review", id);
+    app.load_session(&child.to_string()).await.unwrap();
+    let worker = action(&app).await;
+    assert_eq!(worker.turn, None);
+    assert_eq!(
+        app.switch_paired_mode(AgentMode::Build, &worker)
+            .await
+            .unwrap_err(),
+        PAIRED_ACTION_CHANGED
+    );
+    assert_eq!(provider.request_count(), 0);
     app.shutdown().await;
     provider.shutdown().await;
 }

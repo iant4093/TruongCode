@@ -34,7 +34,7 @@ export const MAX_COMPOSER_ITEMS = 10;
  * itself is height-capped and scrolls when the composer sits low in a short
  * viewport (e.g. 940×640 empty state). Typing filters the full command list.
  */
-export const MAX_SLASH_ITEMS = 20;
+export const MAX_SLASH_ITEMS = 24;
 
 /**
  * Maximum number of skill rows offered in the `@` mention popup. Skills are
@@ -697,6 +697,20 @@ const DESKTOP_COMMANDS: Record<string, ComposerCommand> = {
     template: null,
     builtin: true,
   },
+  secret: {
+    name: 'secret',
+    description: 'Add a shell secret in a masked dialog',
+    hint: '[NAME]',
+    template: null,
+    builtin: true,
+  },
+  connect: {
+    name: 'connect',
+    description: 'Open provider and API key setup',
+    hint: null,
+    template: null,
+    builtin: true,
+  },
   model: {
     name: 'model',
     description: 'Switch the active model',
@@ -779,6 +793,8 @@ const DESKTOP_ORDER = [
   'review',
   'init',
   'settings',
+  'secret',
+  'connect',
   'model',
   'rename',
   'export',
@@ -941,7 +957,11 @@ export function buildDesktopCommands(menu: ComposerMenu | null, offerSpeed = fal
         : fallback,
     );
   }
-  commands.push(...customs);
+  commands.push(...customs.map((command) =>
+    /^(secret|connect)$/i.test(command.name)
+      ? { ...command, hint: 'Custom template · no inline arguments' }
+      : command,
+  ));
   const taken = new Set(commands.map((command) => command.name.trim().toLowerCase()));
   for (const prompt of menu?.mcp_prompts ?? []) {
     const name = prompt.command.trim();

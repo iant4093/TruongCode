@@ -80,6 +80,10 @@ import {
   listenMcpCatalogChanged,
   listenQuestionEvents,
   listenSecretRequestEvents,
+  listEnvSecrets,
+  setEnvSecret,
+  type EnvSecretInput,
+  type EnvSecretsOverview,
   listenWorkspaceFilesChanged,
   listenUpdateProgress,
   loadSession,
@@ -274,6 +278,8 @@ import { PermissionModal } from './components/PermissionModal';
 import { PROJECT_MENU_ID, ProjectMenu } from './components/ProjectMenu';
 import { QuickOpen } from './components/QuickOpen';
 import { QuestionBanner, QuestionDock } from './components/QuestionDock';
+import { SecretEditorModal } from './components/SecretsPanel';
+import { isSetupCommand, isSetupPrefix, setupCommand, type SetupAction } from './lib/secretCommands';
 import { SecretRequestModal } from './components/SecretRequestModal';
 import { QueuedFollowUps } from './components/QueuedFollowUps';
 import { QuoteSelectionPopover } from './components/QuoteSelectionPopover';
@@ -318,11 +324,14 @@ import {
   QUOTE_DUPLICATE_TOAST,
   QUOTE_LIMIT_TOAST,
   addMessageQuote,
+  changeQuoteComment,
   composePromptWithQuotes,
+  editingQuoteComment,
   hasQueueablePrompt,
   hasSendablePrompt,
   removeMessageQuote,
   type MessageQuote,
+  type QuoteCommentAction,
   type QuoteDraft,
 } from './lib/messageQuotes';
 import { clearTranscriptSelection } from './lib/messageQuotesDom';
@@ -758,6 +767,12 @@ interface FirstSend {
   needsSync: boolean;
 }
 
+interface ComposerSecret {
+  workspace: string;
+  name: string;
+  overview: EnvSecretsOverview | null;
+}
+
 interface AppState {
   phase: Phase;
   view: AppView;
@@ -766,6 +781,9 @@ interface AppState {
   questions: QuestionsState;
   /** T111: pending masked secret requests + save/skip status (the value lives in the modal). */
   secretRequests: SecretRequestsState;
+  /** The value is owned exclusively by the masked editor. */
+  secretEditor: ComposerSecret | null;
+  setupFromComposer: boolean;
   startupError: string;
   /** Re-opened onboarding from Settings while the runtime is already ready. */
   setupReconfigure: boolean;
@@ -1309,6 +1327,8 @@ function initialAppState(): AppState {
     board: initialState(),
     questions: initialQuestionsState(),
     secretRequests: initialSecretRequestsState(),
+    secretEditor: null,
+    setupFromComposer: false,
     startupError: '',
     setupReconfigure: false,
     draft: '',
@@ -1514,6 +1534,16 @@ export function App() {
     // same tab before the old reply arrives must not restore its authority.
     const prior = ref.current;
     const selectionOwnerChanged = !sameSelectionOwner(prior.board, next.board);
+    if (next.secretEditor && (
+      next.phase !== 'ready' || next.view !== 'workbench' || next.setupReconfigure ||
+      next.workspaceBusy || next.pendingSessionId !== null || next.shellMode ||
+      !sameComposerOrigin(prior.board, next.board) || isUpdateInFlight(next.update.phase) ||
+      currentPermission(next.board.permissions) || next.questions.pending.length ||
+      next.secretRequests.pending.length
+    )) {
+      next = { ...next, secretEditor: null };
+    }
+    if (!next.setupReconfigure && next.setupFromComposer) next = { ...next, setupFromComposer: false };
     if (next.switchingEffort && (selectionTransition(next) || next.selection ||
         !ownsEffortSelection(next.board, next.switchingEffort))) {
       next = { ...next, switchingEffort: null };
@@ -1744,7 +1774,7 @@ export function App() {
 
   /** Save/clear the draft for one session (`null` = the new-thread bucket). */
   function persistDraftForSession(sessionId: string | null, value: string): void {
-    if (value.length > MAX_DRAFT_LENGTH) return;
+    if (value.length > MAX_DRAFT_LENGTH || isSetupCommand(value)) return;
     const current = draftsRef.current;
     if (sessionId === null) {
       if (value === (current.new ?? '')) return;
@@ -2433,7 +2463,7 @@ export function App() {
         ) return;
         const item = queueForSession(queuesRef.current, sessionId)[0];
         if (item === undefined) return;
-        if (holdQueuedDirectory(item.text, sessionId)) return;
+        if (holdQueuedLocalAction(item.text, sessionId)) return;
         try {
           // T91: carry the queued custom-command overrides (agent/model/
           // subtask) through the hidden-session send as well.
@@ -2514,7 +2544,7 @@ export function App() {
     const queued = queueForSession(queuesRef.current, targetSessionId);
     const current = queued.find((entry) => entry.id === item.id);
     if (current === undefined) return;
-    if (holdQueuedDirectory(current.text, targetSessionId)) return;
+    if (holdQueuedLocalAction(current.text, targetSessionId)) return;
     clearFast();
     drainingRef.current = expectedKey;
     try {
@@ -2684,10 +2714,11 @@ export function App() {
   async function handleQueueDraft(intent?: QueueIntent) {
     flushPendingDeltas();
     const cur = ref.current;
-    if (cur.attachmentRead || cur.selection || cur.switchingEffort) return;
+    if (editingQuoteComment(cur.quotes) || cur.attachmentRead || cur.selection || cur.switchingEffort) return;
     if (workerParentId(cur.board) !== null || cur.fast?.status === 'confirming' || consumeSpeedCommand(cur)) return;
     clearFast();
     if (consumeDirectoryCommand(cur)) return;
+    if (consumeSetupCommand(cur)) return;
     const first = intent === 'first';
     if (first && (!cur.board.busy || cur.board.cancelling)) return;
     // T34: the queue is text-only. Never enqueue (or silently drop) a prompt
@@ -2798,10 +2829,11 @@ export function App() {
   async function handleSteerDraft(intent?: 'in-place') {
     flushPendingDeltas();
     const cur = ref.current;
-    if (cur.attachmentRead) return;
+    if (editingQuoteComment(cur.quotes) || cur.attachmentRead) return;
     if (workerParentId(cur.board) !== null || cur.fast?.status === 'confirming' || consumeSpeedCommand(cur)) return;
     clearFast();
     if (consumeDirectoryCommand(cur)) return;
+    if (consumeSetupCommand(cur)) return;
     if (cur.phase !== 'ready' || cur.resyncing || cur.pendingSessionId !== null) return;
     if (cur.pendingAttachments.length > 0) {
       pushToast('error', IMAGE_ERRORS.steer);
@@ -2934,6 +2966,7 @@ export function App() {
 
   /** Inline edit save; returns a user-facing error or null on success. */
   function handleEditQueued(id: string, text: string): string | null {
+    if (isSetupCommand(text)) return 'Run this local command directly in the composer.';
     if (directoryArgument(text) !== undefined) return 'Run /cd directly in an idle chat.';
     const sessionId = ref.current.board.activeSessionId;
     const result = updateQueuedPrompt(queuesRef.current, sessionId, id, text);
@@ -2961,7 +2994,12 @@ export function App() {
   // --- Composer menu (slash commands + @ workspace files) ------------------
   // Older versions could queue raw /cd text. Leave it editable but never
   // auto-send it or change a background chat's directory on the user's behalf.
-  function holdQueuedDirectory(text: string, sessionId: string | null): boolean {
+  function holdQueuedLocalAction(text: string, sessionId: string | null): boolean {
+    if (isSetupCommand(text)) {
+      heldQueuesRef.current.add(queueStorageKey(sessionId));
+      pushToast('warning', 'Use the composer directly to open a local setup action.');
+      return true;
+    }
     if (directoryArgument(text) === undefined) return false;
     heldQueuesRef.current.add(queueStorageKey(sessionId));
     pushToast('warning', 'A queued /cd was paused. Run it directly in an idle chat.');
@@ -2981,6 +3019,83 @@ export function App() {
       .some((item) => item.builtin && item.name === alias);
     if (builtin) toggleFast(true);
     return builtin;
+  }
+
+  function closeComposerSecret(editor: ComposerSecret | null) {
+    if (!editor || ref.current.secretEditor !== editor) return;
+    update((s) => ({ ...s, secretEditor: null, focusSignal: s.focusSignal + 1 }));
+  }
+
+  async function saveComposerSecret(editor: ComposerSecret | null, input: EnvSecretInput) {
+    if (!editor?.overview || ref.current.secretEditor !== editor ||
+        editor.workspace !== ref.current.board.workspacePath) return 'Reopen the editor in this project.';
+    try {
+      const result = await setEnvSecret({ ...input, workspace_path: editor.workspace });
+      if (ref.current.secretEditor === editor) {
+        closeComposerSecret(editor);
+        if (result.workspace_path === editor.workspace) pushToast('success', 'Secret saved.');
+        else pushToast('warning', 'The project changed. Check Secrets in Settings.');
+      }
+      return null;
+    } catch {
+      // Transport errors can include untrusted request data. Never display
+      // them or interpolate the name or value into logs and notifications.
+      return 'Could not save the secret. Check the project and try again.';
+    }
+  }
+
+  async function openComposerSecret(name: string, workspace: string) {
+    const editor: ComposerSecret = { name, workspace, overview: null };
+    update((s) => ({ ...s, secretEditor: editor }));
+    try {
+      const overview = await listEnvSecrets();
+      if (ref.current.secretEditor !== editor) return;
+      if (overview.workspace_path === workspace) {
+        update((s) => ({ ...s, secretEditor: { ...editor, overview } }));
+        return;
+      }
+    } catch {
+      // Do not render a raw transport error in a credentials workflow.
+    }
+    if (ref.current.secretEditor === editor) {
+      closeComposerSecret(editor);
+      pushToast('warning', 'Could not check this project. Reopen the secret editor to try again.');
+    }
+  }
+
+  // Enter, queue, steer and the popup all use the same local action. A bare
+  // custom alias can still prefill its template. It never receives arguments.
+  function consumeSetupCommand(cur: AppState, picked?: SetupAction): boolean {
+    const command = setupCommand(picked ? '/' + picked : cur.draft);
+    if (!command) return false;
+    if (!workbenchInputAvailable(cur) || cur.shellMode || cur.attachmentRead ||
+        cur.sendingTurnId || sendInFlightRef.current || mcpPromptBusyRef.current ||
+        workerParentId(cur.board) !== null || !cur.board.workspacePath) return true;
+    if (!picked && command.bare) {
+      const shadow = cur.composerMenu?.commands.find((item) =>
+        !item.builtin && !item.mcp && item.template !== null && item.name === command.action);
+      if (shadow) {
+        handleComposerCommand(shadow);
+        return true;
+      }
+    }
+    const session = cur.board.activeSessionId;
+    const saved = draftForSession(session);
+    const draft = saved === cur.draft || isSetupPrefix(saved) ? '' : saved;
+    persistDraftForSession(session, draft);
+    update((s) => ({
+      ...s, draft, fast: null, historyDraft: '', historyCursor: null, focusSignal: s.focusSignal + 1,
+    }));
+    if (command.action === 'secret') {
+      void openComposerSecret(command.name, cur.board.workspacePath);
+    } else if (cur.board.busy || cur.board.cancelling || runningSessionIdsForTabs(cur.board).size > 0) {
+      pushToast('info', 'Finish running turns before connecting a provider.');
+    } else if (cur.quotes.length || cur.pendingAttachments.length) {
+      pushToast('info', 'Send or remove staged context before connecting a provider.');
+    } else {
+      openProviderSetup(true);
+    }
+    return true;
   }
 
   function consumeDirectoryCommand(cur: AppState): boolean {
@@ -3071,15 +3186,15 @@ export function App() {
     | { busy: true }
     | null
   > {
+    if (isSetupCommand(rawDraft)) return { busy: true };
     const customMatch = matchCustomCommandDraft(
       rawDraft,
       ref.current.composerMenu?.commands ?? [],
     );
     if (customMatch !== null) {
-      return {
-        text: expandCustomCommandTemplate(customMatch.template, customMatch.argsText),
-        overrides: commandOverridesForMatch(customMatch),
-      };
+      const text = expandCustomCommandTemplate(customMatch.template, customMatch.argsText);
+      if (isSetupCommand(text)) return { error: 'Use a local setup command directly, outside a template.' };
+      return { text, overrides: commandOverridesForMatch(customMatch) };
     }
     const match = matchMcpPromptDraft(rawDraft, ref.current.composerMenu?.mcp_prompts ?? []);
     if (match === null) return null;
@@ -4618,6 +4733,7 @@ export function App() {
   function handleWindowFocus() {
     const cur = ref.current;
     const modalOpenNow =
+      cur.secretEditor !== null ||
       cur.fast?.status === 'confirming' ||
       cur.usageSession !== null ||
       cur.diagnostics !== null ||
@@ -5804,6 +5920,7 @@ export function App() {
     const review = reviewMedia(s.board, files, overrides);
     // Local composer actions consume no attachments. A custom command with
     // the same spelling takes precedence and does require validation.
+    if (isSetupCommand(s.draft)) return { ...review, blocked: null };
     if (!match && (directoryArgument(s.draft) !== undefined ||
         (/^\/(fast|speed)$/i.test(s.draft.trim()) && fastTarget(s.board)))) {
       return { ...review, blocked: null };
@@ -5814,11 +5931,12 @@ export function App() {
   async function handleSend(source?: DirectSubmit) {
     flushPendingDeltas();
     const cur = ref.current;
-    if (cur.attachmentRead || cur.selection || cur.switchingEffort) return;
+    if (editingQuoteComment(cur.quotes) || cur.attachmentRead || cur.selection || cur.switchingEffort) return;
     if (workerParentId(cur.board) !== null || cur.fast?.status === 'confirming' || consumeSpeedCommand(cur)) return;
     const speed = source !== 'queue-fallback' && !cur.draft.trimStart().startsWith('/') ? cur.fast : null;
     if (!speed) clearFast();
     if (consumeDirectoryCommand(cur)) return;
+    if (consumeSetupCommand(cur)) return;
     if (
       cur.phase !== 'ready' ||
       cur.board.busy ||
@@ -8413,7 +8531,7 @@ export function App() {
   }
 
   function navigationLocked(cur: AppState): boolean {
-    return cur.switchingEffort !== null || cur.selection !== null || displayTransitionLocked(cur);
+    return !!cur.secretEditor || cur.switchingEffort !== null || cur.selection !== null || displayTransitionLocked(cur);
   }
 
   function terminalLeaderAvailable(s: AppState): boolean {
@@ -10580,8 +10698,12 @@ export function App() {
   // new-thread bucket) and leaves history-browsing mode. History recall itself
   // updates only the visible draft, so the saved in-progress draft is never
   // overwritten until the user edits, sends, or switches sessions.
-  const handleDraftChange = useCallback((next: string) => {
-    persistDraftForSession(ref.current.board.activeSessionId, next);
+  const handleDraftChange = useCallback((input: string) => {
+    const command = setupCommand(input);
+    const next = command?.input ?? input;
+    // Keep a previous prompt parked while a slash action is being entered.
+    // Never copy the action or its arguments to drafts or sidebar previews.
+    if (!command && !isSetupPrefix(next)) persistDraftForSession(ref.current.board.activeSessionId, next);
     update((s) =>
       s.draft === next && s.historyCursor === null && s.historyDraft === ''
         ? s
@@ -10669,6 +10791,20 @@ export function App() {
     return true;
   }, [update]);
 
+  function quoteCommentLocked(s: AppState): boolean {
+    return s.view !== 'workbench' || s.shellMode || displayTransitionLocked(s) ||
+      workerParentId(s.board) !== null || !!s.questions.pending.length || !!s.secretRequests.pending.length;
+  }
+
+  const handleQuoteComment = useCallback((target: MessageQuote, action: QuoteCommentAction) => {
+    const cur = ref.current;
+    if (cur.composerOwner !== state.composerOwner || quoteCommentLocked(cur)) return false;
+    const quotes = changeQuoteComment(cur.quotes, target, action);
+    if (quotes === cur.quotes) return false;
+    update((s) => ({ ...s, quotes }));
+    return true;
+  }, [state.composerOwner, update]);
+
   /** T46: remove one quote card (X on the card). */
   const handleRemoveQuote = useCallback((id: string) => {
     update((s) => {
@@ -10691,7 +10827,7 @@ export function App() {
   function handleHistoryNavigate(direction: HistoryDirection) {
     const cur = ref.current;
     const history = promptHistoryRef.current;
-    if (history.length === 0) return;
+    if (history.length === 0 || isSetupCommand(cur.draft)) return;
     if (direction === 'older') {
       const next = historyStep(cur.historyCursor, history.length, 'older');
       if (next === null) return;
@@ -10734,6 +10870,10 @@ export function App() {
   function handleComposerCommand(command: ComposerCommand) {
     const cur = ref.current;
     if (cur.phase !== 'ready') return;
+    if (command.builtin && (command.name === 'secret' || command.name === 'connect')) {
+      consumeSetupCommand(cur, command.name);
+      return;
+    }
     if (command.builtin && (command.name === 'fast' || command.name === 'speed')) {
       if (cur.composerMenu && buildDesktopCommands(cur.composerMenu, true)
         .some((item) => item.builtin && item.name === command.name)) toggleFast(true);
@@ -10760,6 +10900,10 @@ export function App() {
     // and focus it; nothing runs until the user sends.
     const template = command.template ?? commandPrefill(name);
     if (template !== null) {
+      if (isSetupCommand(template)) {
+        pushToast('warning', 'Use a local setup command directly, outside a template.');
+        return;
+      }
       persistDraftForSession(ref.current.board.activeSessionId, template);
       update((s) => ({
         ...s,
@@ -11073,7 +11217,7 @@ export function App() {
 
   // Re-open guided setup from Settings while the runtime is already running:
   // switch provider, rotate an API key or choose another default model.
-  function openSetupFromSettings() {
+  function openProviderSetup(fromComposer: boolean) {
     const cur = ref.current;
     if (
       cur.phase !== 'ready' ||
@@ -11088,6 +11232,7 @@ export function App() {
       ...s,
       view: 'workbench',
       setupReconfigure: true,
+      setupFromComposer: fromComposer,
       workspaceDock: closeWorkspaceDockTab(s.workspaceDock, 'inspector'),
       followLatest: true,
       showJump: false,
@@ -11095,13 +11240,14 @@ export function App() {
   }
 
   function cancelSetupReconfigure() {
+    const fromComposer = ref.current.setupFromComposer;
     update((s) => ({
       ...s,
       setupReconfigure: false,
-      view: 'settings',
+      view: fromComposer ? 'workbench' : 'settings',
       focusSignal: s.focusSignal + 1,
     }));
-    if (ref.current.phase === 'ready') {
+    if (!fromComposer && ref.current.phase === 'ready') {
       void refreshSettingsOverview();
       void refreshSettingsSetup();
       void refreshHomeOverview(true);
@@ -11238,7 +11384,7 @@ export function App() {
   // on every platform (Cmd+R on macOS is swallowed so the WebView never reloads).
   function handleKeydown(event: KeyboardEvent) {
     const cur = ref.current;
-    if (event.defaultPrevented || cur.phase !== 'ready') return;
+    if (event.defaultPrevented || cur.phase !== 'ready' || cur.secretEditor || cur.setupFromComposer) return;
     // An IME composition owns the key event; never resolve shortcuts mid-compose.
     if (event.isComposing || event.keyCode === 229) return;
     const mod = event.metaKey || event.ctrlKey;
@@ -12382,8 +12528,10 @@ export function App() {
       state.newThreadBaselineModelId,
       baseModel(board),
     );
+    const savedText = draftsRef.current.new ?? '';
+    const text = active && !isSetupCommand(state.draft) ? state.draft : savedText;
     const input: NewThreadDraftInput = {
-      text: state.draft,
+      text,
       imageCount: state.pendingAttachments.length,
       quoteCount: state.quotes.length,
       agent: board.agent,
@@ -12392,7 +12540,6 @@ export function App() {
       baselineModelId: baseline,
       defaultAccessMode: defaultAccess,
     };
-    const savedText = draftsRef.current.new ?? '';
     const savedAccessChanged =
       state.accessModes[NEW_CHAT_ACCESS_KEY] !== undefined && access !== defaultAccess;
     const effort = active ? state.draftEffort : newThreadMeta?.effort;
@@ -12425,7 +12572,7 @@ export function App() {
     if (queued) flags.push(`${queued} queued`);
     if (effort !== undefined) flags.push(`Effort: ${effort}`);
     return {
-      text: active ? state.draft : savedText,
+      text,
       imageCount: active ? state.pendingAttachments.length : 0,
       quoteCount: active ? state.quotes.length : 0,
       flags: [...new Set(flags)],
@@ -12696,6 +12843,7 @@ export function App() {
     if (!state.diagnostics) diagnosticsFocus.current = null;
   }, [state.diagnostics]);
   const modalOpen =
+    state.secretEditor !== null ||
     state.fast?.status === 'confirming' ||
     state.usageSession !== null ||
     state.diagnostics !== null ||
@@ -13860,6 +14008,7 @@ export function App() {
         onOpenSettings={handleOpenSettings}
         onPickDirectory={pickWorkspaceDirectory}
         reconfigure={state.setupReconfigure}
+        fromProject={state.setupFromComposer ? board.workspacePath : undefined}
         onCancel={state.setupReconfigure ? cancelSetupReconfigure : undefined}
       />
     </div>
@@ -13953,7 +14102,7 @@ export function App() {
         onCancelInstall={handleCancelInstall}
         onConfirmInstall={() => void handleConfirmInstall()}
         onOpenWorkspace={openWorkspaceDialog}
-        onOpenSetup={openSetupFromSettings}
+        onOpenSetup={() => openProviderSetup(false)}
         onBack={handleOpenWorkbench}
         onRefreshOverview={() => void refreshSettingsOverview()}
         onSetPermission={(action, effect) => void handleSetPermission(action, effect)}
@@ -14156,6 +14305,8 @@ export function App() {
               onBeginAttachmentRead={beginAttachmentRead}
               media={media}
               quotes={state.quotes}
+              onQuoteComment={handleQuoteComment}
+              quoteCommentLocked={quoteCommentLocked(state)}
               onRemoveQuote={handleRemoveQuote}
               onClearQuotes={handleClearQuotes}
               mcpPromptHint={mcpPromptHint}
@@ -14788,6 +14939,17 @@ export function App() {
           onceOnly={localShellRequest || permissionRoot === null}
           onAcceptAllInChat={localShellRequest || permissionRoot === null ? undefined : () => handlePermissionAcceptAllInChat(permissionRequest)}
           onDecide={(decision) => handlePermissionDecision(permissionRequest, decision)}
+        />
+      )}
+
+      {state.secretEditor && (
+        <SecretEditorModal
+          row={null}
+          initialName={state.secretEditor.name}
+          overview={state.secretEditor.overview}
+          locked={!state.secretEditor.overview}
+          onCancel={() => closeComposerSecret(state.secretEditor)}
+          onSave={(input) => saveComposerSecret(state.secretEditor, input)}
         />
       )}
 

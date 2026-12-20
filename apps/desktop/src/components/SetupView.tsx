@@ -290,6 +290,7 @@ export function SetupView({
   onOpenSettings,
   onPickDirectory = pickWorkspaceDirectory,
   reconfigure = false,
+  fromProject,
   onCancel,
 }: {
   /** The last `bootstrap()` error; shown only in collapsed technical details. */
@@ -300,7 +301,9 @@ export function SetupView({
   onPickDirectory?: () => Promise<string | null>;
   /** Re-opened from Settings while the workbench is already running. */
   reconfigure?: boolean;
-  /** Return to Settings while reconfiguring. */
+  /** The active project when opened from the composer. */
+  fromProject?: string;
+  /** Return to the view that opened setup. */
   onCancel?: () => void;
 }) {
   const [attempt, setAttempt] = useState(0);
@@ -351,7 +354,7 @@ export function SetupView({
       .then((next) => {
         if (cancelled) return;
         setInfo(next);
-        setWorkspace(next.workspace_path);
+        setWorkspace(fromProject ?? next.workspace_path);
         setProviderId(initialProviderId(next));
         setModelId('');
         setApiKey('');
@@ -380,7 +383,7 @@ export function SetupView({
     return () => {
       cancelled = true;
     };
-  }, [attempt]);
+  }, [attempt, fromProject]);
 
   const provider = info === null ? null : providerById(info, providerId);
   const preferredProviderId = info === null ? null : initialProviderId(info);
@@ -599,6 +602,9 @@ export function SetupView({
             <div className="onboarding-loading-title">Preparing setup…</div>
           </div>
         </div>
+        {fromProject && onCancel && (
+          <Footer startupError="" onOpenSettings={onOpenSettings} onCancel={onCancel} />
+        )}
       </div>
     );
   }
@@ -614,7 +620,7 @@ export function SetupView({
     return (
       <div className="onboarding-view onboarding-fallback-view">
         <header className="onboarding-head">
-          <span className="onboarding-eyebrow">First-run setup</span>
+          <span className="onboarding-eyebrow">{fromProject ? 'Model & provider' : 'First-run setup'}</span>
           <h2>Setup needs attention</h2>
           <p className="onboarding-subtitle">
             Couldn&apos;t load setup. Fix the error below, then retry.
@@ -633,10 +639,16 @@ export function SetupView({
               </details>
             )}
             <div className="onboarding-actions">
-              <button type="button" className="button button-quiet" onClick={onOpenSettings}>
-                <SettingsIcon size={14} aria-hidden="true" />
-                Settings &amp; updates
-              </button>
+              {fromProject && onCancel ? (
+                <button type="button" className="button button-quiet onboarding-settings-link" onClick={onCancel}>
+                  Cancel setup
+                </button>
+              ) : (
+                <button type="button" className="button button-quiet" onClick={onOpenSettings}>
+                  <SettingsIcon size={14} aria-hidden="true" />
+                  Settings &amp; updates
+                </button>
+              )}
               <span className="onboarding-actions-spacer" />
               <button
                 type="button"
@@ -666,7 +678,9 @@ export function SetupView({
           </span>
           <h2>{reconfigure ? 'Update your provider' : 'Welcome to TruongCode'}</h2>
           <p className="onboarding-subtitle">
-            {reconfigure ? 'Switch provider, key or model.' : 'Choose a provider.'}
+            {fromProject
+              ? <>Opened from <bdi className="mono" title={fromProject}>{fromProject}</bdi>. Saving changes your default provider across projects.</>
+              : reconfigure ? 'Switch provider, key or model.' : 'Choose a provider.'}
           </p>
         </header>
 

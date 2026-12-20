@@ -366,3 +366,17 @@ fn native_application_data_path_can_be_reviewed_created_and_removed() {
     remove_worktree(&repo.active, &data, &normalize_path(&expected)).unwrap();
     assert!(!expected.exists());
 }
+
+#[test]
+fn staging_another_directory_at_the_same_path_invalidates_the_original_handle() {
+    let repo = init_repo();
+    let path = repo.data.join("destination");
+    fs::create_dir(&path).unwrap();
+    let reviewed = WorkspaceDirectory::open(&path).unwrap();
+    assert!(reviewed.is_current());
+    fs::rename(&path, repo.data.join("old")).unwrap();
+    assert!(!reviewed.is_current());
+    fs::create_dir(&path).unwrap();
+    assert!(!reviewed.is_current());
+    assert!(WorkspaceDirectory::open(&path).unwrap().is_current());
+}

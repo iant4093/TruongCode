@@ -14,6 +14,8 @@
 //
 // No React/DOM/Tauri here so the logic is unit-testable in isolation.
 
+import { isSetupCommand } from './secretCommands';
+
 export interface ComposerStorage {
   getItem: (key: string) => string | null;
   setItem: (key: string, value: string) => void;
@@ -69,7 +71,7 @@ function cleanDrafts(source: Record<string, unknown>): DraftMap {
     const key = rawKey.trim();
     if (!isDraftKey(key)) continue;
     if (typeof value !== 'string') continue;
-    if (value.length === 0 || value.length > MAX_DRAFT_LENGTH) continue;
+    if (value.length === 0 || value.length > MAX_DRAFT_LENGTH || isSetupCommand(value)) continue;
     entries.push([key, value]);
   }
   // Keep the most recently written entries (object insertion order).
@@ -130,7 +132,7 @@ export function clearDraftEntry(drafts: DraftMap, key: string): DraftMap {
  * [`MAX_DRAFT_ENTRIES`] entries with the written key as most recent.
  */
 export function setDraftEntry(drafts: DraftMap, key: string, value: string): DraftMap {
-  if (!isDraftKey(key)) return drafts;
+  if (!isDraftKey(key) || isSetupCommand(value)) return drafts;
   if (value.length === 0) return clearDraftEntry(drafts, key);
   if (value.length > MAX_DRAFT_LENGTH) return drafts;
   const next: DraftMap = {};
@@ -164,7 +166,7 @@ export function cleanPromptHistory(prompts: readonly unknown[]): string[] {
   for (const entry of prompts) {
     if (typeof entry !== 'string') continue;
     const prompt = entry.trim();
-    if (prompt.length === 0 || prompt.length > MAX_HISTORY_PROMPT_LENGTH) continue;
+    if (prompt.length === 0 || prompt.length > MAX_HISTORY_PROMPT_LENGTH || isSetupCommand(prompt)) continue;
     if (result.length > 0 && result[result.length - 1] === prompt) continue;
     result.push(prompt);
     if (result.length >= MAX_PROMPT_HISTORY) break;
@@ -216,7 +218,7 @@ export function savePromptHistory(
 export function recordPrompt(prompts: readonly string[], raw: string): string[] {
   const prompt = raw.trim();
   const cleaned = cleanPromptHistory(prompts);
-  if (prompt.length === 0 || prompt.length > MAX_HISTORY_PROMPT_LENGTH) return cleaned;
+  if (prompt.length === 0 || prompt.length > MAX_HISTORY_PROMPT_LENGTH || isSetupCommand(prompt)) return cleaned;
   if (cleaned[0] === prompt) return cleaned;
   return [prompt, ...cleaned].slice(0, MAX_PROMPT_HISTORY);
 }

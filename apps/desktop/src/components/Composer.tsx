@@ -139,6 +139,7 @@ import {
 } from '../lib/accessMode';
 import { caretOnFirstLine, caretOnLastLine, type HistoryDirection } from '../lib/drafts';
 import { describeError } from '../lib/format';
+import { setupCommand } from '../lib/secretCommands';
 import { MAX_QUEUE_ITEMS, resolveComposerSubmitAction } from '../lib/followups';
 import { homeSessionTitle } from '../lib/home';
 import {
@@ -152,10 +153,13 @@ import {
   COMPOSER_QUOTE_STEER_PLACEHOLDER,
   MAX_QUOTES,
   QUOTE_COPY,
+  editingQuoteComment,
   hasSendablePrompt,
   quoteSourceLabel,
   type MessageQuote,
+  type QuoteCommentAction,
 } from '../lib/messageQuotes';
+import { QuoteCommentEditor } from './QuoteCommentEditor';
 import type { FollowUpBehavior } from '../lib/preferences';
 import { isTauri } from '../lib/tauri';
 import type { ComposeTarget } from '../lib/typeToCompose';
@@ -187,7 +191,7 @@ function ComposerImpl({
   busy,
   cancelling,
   statusText,
-  canSend,
+  canSend: sendAllowed,
   locked,
   keepFocusWhileLocked = false,
   lockedPlaceholder,
@@ -260,6 +264,8 @@ function ComposerImpl({
   onBeginAttachmentRead,
   media,
   quotes,
+  onQuoteComment,
+  quoteCommentLocked = false,
   onRemoveQuote,
   onClearQuotes,
   mcpPromptHint = null,
@@ -415,6 +421,8 @@ function ComposerImpl({
   media?: MediaReview;
   /** T46: quote cards attached to this composer (in-memory, per session). */
   quotes: readonly MessageQuote[];
+  onQuoteComment?: (quote: MessageQuote, action: QuoteCommentAction) => boolean;
+  quoteCommentLocked?: boolean;
   /** Remove one quote card by id. */
   onRemoveQuote: (id: string) => void;
   /** Remove every quote card (Clear all). */
@@ -489,7 +497,9 @@ function ComposerImpl({
   // text-or-image rule (shared pure helper, unit-tested) still decides Send,
   // Enter and Queue. With quotes and no prompt text the placeholder asks for a
   // question instead.
-  const hasText = hasSendablePrompt(value, attachments.length);
+  const editingComment = editingQuoteComment(quotes);
+  const canSend = sendAllowed && !editingComment;
+  const hasText = !editingComment && hasSendablePrompt(value, attachments.length);
   const hasQuotes = quotes.length > 0;
   const quoteWaitingForPrompt = hasQuotes && value.trim().length === 0;
   // T55: the busy Enter behavior follows the Follow-up behavior preference.
@@ -600,15 +610,16 @@ function ComposerImpl({
     setAgentOpen(false);
   }, [modelPickerOpen]);
 
+  const setup = useMemo(() => setupCommand(value), [value]);
   const trigger = useMemo(() => {
-    if (dismissed || locked) return null;
+    if (dismissed || locked || (setup && !setup.bare)) return null;
     if (/^\/cd[ \t]/i.test(value) && commands.some((c) => c.builtin && c.name === 'cd')) {
       const query = directoryArgument(value);
       if (query == null || !workspacePath || /[\r\n]/.test(value)) return null;
       return { kind: 'directory' as const, query, start: 0, end: value.length };
     }
     return detectComposerTrigger(value, caret);
-  }, [value, caret, dismissed, locked, commands, workspacePath]);
+  }, [value, caret, dismissed, locked, commands, workspacePath, setup]);
 
   const completingDirectory = trigger?.kind === 'directory';
   const directories = useMemo(() => completingDirectory ? indexedDirectories(files) : [],
@@ -783,7 +794,7 @@ function ComposerImpl({
     if (focusSignal > 0) {
       queueMicrotask(() => {
         const textarea = textareaRef.current;
-        if (!editablePrompt(textarea)) return;
+        if (!editablePrompt(textarea) || textarea.closest('[inert]')) return;
         // T43: the agent question dock owns focus while it is pending. A send's
         // optimistic focus bump is queued before the question event renders the
         // dock, so without this guard it would steal focus from the first option.
@@ -839,7 +850,7 @@ function ComposerImpl({
       onCommand(item.command);
       queueMicrotask(() => {
         const textarea = textareaRef.current;
-        if (editablePrompt(textarea)) textarea.focus();
+        if (editablePrompt(textarea) && !textarea.closest('[inert]')) textarea.focus();
       });
       return;
     }
@@ -1131,6 +1142,7 @@ function ComposerImpl({
     event.preventDefault();
     dragDepthRef.current = 0;
     setDragActive(false);
+    if (event.target instanceof Element && event.target.closest('.quote-comment-editor')) return;
     void addAttachmentFiles(droppedFiles(event.dataTransfer));
   }
 
@@ -1731,6 +1743,7 @@ function ComposerImpl({
               <div
                 key={quote.id}
                 className="composer-quote"
+                data-editing={quote.commentDraft !== undefined || undefined}
                 data-testid="composer-quote"
                 data-quote-role={quote.role}
                 data-quote-detail={quote.detail}
@@ -1741,8 +1754,19 @@ function ComposerImpl({
                 <div className="composer-quote-head">
                   <span className="composer-quote-source">
                     <QuoteIcon size={11} strokeWidth={1.9} aria-hidden="true" />
-                    {quoteSourceLabel(quote.role, quote.detail)}
+                    <span title={quoteSourceLabel(quote.role, quote.detail)}>
+                      {quoteSourceLabel(quote.role, quote.detail)}
+                    </span>
                   </span>
+                  {onQuoteComment && quote.commentDraft === undefined && (
+                    <button type="button" className="composer-quote-action"
+                      disabled={locked || quoteCommentLocked || editingComment}
+                      onClick={() => {
+                        if (onQuoteComment(quote, { type: 'open' })) setDismissed(true);
+                      }}>
+                      {quote.comment ? 'Edit comment' : 'Add comment'}
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="composer-quote-remove"
@@ -1762,6 +1786,20 @@ function ComposerImpl({
                 >
                   {quote.text}
                 </div>
+                {onQuoteComment && quote.commentDraft !== undefined ? (
+                  <QuoteCommentEditor
+                    quote={quote}
+                    disabled={locked || quoteCommentLocked}
+                    spellcheck={spellcheck}
+                    onChange={(action) => {
+                      if (onQuoteComment(quote, action) && (action.type === 'save' || action.type === 'cancel')) {
+                        textareaRef.current?.focus({ preventScroll: true });
+                      }
+                    }}
+                  />
+                ) : quote.comment && (
+                  <div className="composer-quote-comment" title={quote.comment}>{quote.comment}</div>
+                )}
               </div>
             ))}
           </div>
@@ -1903,7 +1941,9 @@ function ComposerImpl({
           }
           aria-keyshortcuts={keys.aria}
           title={busy ? keys.promptBusy : keys.promptIdle}
-          spellCheck={spellcheck}
+          spellCheck={!setup && spellcheck}
+          autoComplete={setup ? 'off' : undefined}
+          autoCorrect={setup ? 'off' : undefined}
           value={value}
           onChange={(event) => {
             if (locked) return;
@@ -1919,7 +1959,15 @@ function ComposerImpl({
           readOnly={locked && keepFocusWhileLocked}
           aria-disabled={locked || undefined}
         />
-        {mcpPromptHint && (
+        {setup && !setup.bare && (
+          <div className="composer-mcp-hint" role="status">
+            <span className="composer-popup-badge">Local</span>
+            <span>{setup.action === 'secret'
+              ? 'Use /secret [NAME]. Enter the value only in the masked dialog.'
+              : 'Use /connect without arguments. Add your key in provider setup.'}</span>
+          </div>
+        )}
+        {!setup && mcpPromptHint && (
           <div
             className={`composer-mcp-hint${mcpPromptHint.error ? ' is-error' : ''}`}
             role="status"
@@ -2241,7 +2289,8 @@ function ComposerImpl({
                 className="button button-primary composer-send"
                 disabled={!canSend || locked || attachmentBusy !== null || !!media?.blocked}
                 aria-label="Send prompt"
-                title={media?.blocked ?? (keys.send + ' · Shift-click to send in place')}
+                title={editingComment ? 'Save or cancel the quote comment first' :
+                  media?.blocked ?? (keys.send + ' · Shift-click to send in place')}
                 aria-description="Shift-click to keep your place in the chat"
                 aria-keyshortcuts={keys.sendAria}
                 onClick={(event) => {
