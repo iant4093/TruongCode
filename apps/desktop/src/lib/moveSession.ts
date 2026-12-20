@@ -18,7 +18,9 @@ export const MOVE_NO_TARGETS_MESSAGE = 'No other workspaces or worktrees are ava
  * target.
  */
 export const MOVE_HISTORY_NOTE =
-  'Messages, title, model, agent and drafts stay with this session. Snapshot history resets: undo, redo and rewind only cover edits made after the move, and old snapshots are never restored into the new workspace.';
+  'Messages, title, model, agent and drafts stay with this session. Snapshot history resets. ' +
+  'Undo, redo and rewind cover only later edits. Old snapshots are never restored into the new workspace. ' +
+  'The move clears working directories, effort overrides, worker names and shell logs. It stops background shells. Files stay in place.';
 
 /** Label for one selectable location (project root vs worktree + branch). */
 export function moveLocationKindLabel(location: MoveTargetLocation): string {

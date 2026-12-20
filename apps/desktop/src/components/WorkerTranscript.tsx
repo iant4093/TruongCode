@@ -1,18 +1,23 @@
 import { ArrowUpLeft, GitBranch, Square } from 'lucide-react';
+import type { WorkerChoice } from '../lib/workerTranscript';
 
 interface WorkerTranscriptProps {
-  parentId: string;
+  parent?: WorkerChoice;
+  root?: WorkerChoice;
   locked: boolean;
-  onParent: (id: string) => void;
+  parentShortcut?: string;
+  onOpen: (choice: WorkerChoice) => void;
   onStop?: () => void;
   cancelling: boolean;
 }
 
 /** The transcript, permissions and pending worker questions remain live. */
 export function WorkerTranscript({
-  parentId,
+  parent,
+  root,
   locked,
-  onParent,
+  parentShortcut,
+  onOpen,
   onStop,
   cancelling,
 }: WorkerTranscriptProps) {
@@ -21,7 +26,8 @@ export function WorkerTranscript({
       <GitBranch size={16} aria-hidden="true" />
       <div className="worker-transcript-copy">
         <strong>Worker transcript</strong>
-        <span>View only. Send follow-ups in the parent chat.</span>
+        <span>View only. {!parent ? 'Parent chat unavailable.' : root
+          ? 'Send follow-ups in the root chat.' : 'Send follow-ups in the parent chat.'}</span>
       </div>
       <div className="worker-transcript-actions">
         {onStop !== undefined && (
@@ -30,11 +36,19 @@ export function WorkerTranscript({
             {cancelling ? 'Stopping…' : 'Stop'}
           </button>
         )}
+        {root && (
+          <button type="button" className="button button-quiet" title={root.title}
+            disabled={locked} onClick={() => onOpen(root)}>
+            Open root chat
+          </button>
+        )}
         <button
           type="button"
           className="button"
-          disabled={locked}
-          onClick={() => onParent(parentId)}
+          disabled={locked || !parent}
+          title={parent?.title}
+          aria-keyshortcuts={parent ? parentShortcut : undefined}
+          onClick={() => { if (parent) onOpen(parent); }}
         >
           <ArrowUpLeft size={14} aria-hidden="true" />
           Open parent chat

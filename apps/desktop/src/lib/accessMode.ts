@@ -29,6 +29,7 @@
 // Everything here is pure (no React/Tauri) so Vitest can lock the behavior.
 
 import type { PermissionRequest, SessionDto } from '../contract';
+import { sessionRoots } from './sessionTree';
 import { completeRemoval, readMoveReview } from './moveReview';
 import type { PreferenceStorage } from './preferences';
 
@@ -219,16 +220,7 @@ export function rootSessionIdFor(
   sessions: readonly Pick<SessionDto, 'id' | 'parent_id'>[],
   sessionId: string,
 ): string {
-  const byId = new Map(sessions.map((session) => [session.id, session]));
-  let current = sessionId;
-  const seen = new Set<string>();
-  while (!seen.has(current)) {
-    seen.add(current);
-    const parent = byId.get(current)?.parent_id ?? null;
-    if (parent === null || parent.length === 0 || !byId.has(parent)) break;
-    current = parent;
-  }
-  return current;
+  return sessionRoots(sessions).get(sessionId) ?? sessionId;
 }
 
 /**

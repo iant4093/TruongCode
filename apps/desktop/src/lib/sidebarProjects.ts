@@ -219,8 +219,10 @@ export function buildSidebarModel(input: SidebarModelInput): SidebarModel {
   );
   for (const session of boardSessions) push(workspacePath, session);
 
+  // Only the active workspace's full board is authoritative for worker
+  // ancestry. Never attach a cached child to a project by matching ids.
   const overviewSessions = filterVisibleSessions(
-    input.overview?.sessions ?? [],
+    (input.overview?.sessions ?? []).filter((row) => row.parent_id === null),
     ui,
     activeSessionId,
     pendingDeletedIds,

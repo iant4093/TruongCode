@@ -33792,11 +33792,25 @@ async fn move_session_ipc_commands_are_registered_with_the_documented_wire_shape
     assert_eq!(target_location["is_current"], false);
     assert_eq!(target_location["is_active"], false);
 
-    // `move_session` takes camelCase `{ sessionId, workspacePath }`.
+    // The selected destination owns a one-time review, even when the
+    // submitted path will subsequently fail independent validation.
+    let prepare = |destination: &str| {
+        let review = invoke_ipc(
+            &webview,
+            "prepare_session_move",
+            json!({"sessionId": session_id, "workspacePath": destination}),
+        )
+        .expect("prepare session move");
+        assert_eq!(review["session_id"], session_id.as_str());
+        assert_eq!(review["destination"], destination);
+        assert_eq!(review["title"], "Move over IPC");
+        review["review_id"].as_str().expect("review ID").to_owned()
+    };
+    let token = prepare(&worktree_path);
     let wrong_arg = invoke_ipc(
         &webview,
         "move_session",
-        json!({"sessionId": session_id, "workspace_path": worktree_path}),
+        json!({"sessionId": session_id, "workspace_path": worktree_path, "reviewId": token}),
     )
     .expect_err("snake_case workspace_path is not the wire contract");
     assert!(
@@ -33806,7 +33820,7 @@ async fn move_session_ipc_commands_are_registered_with_the_documented_wire_shape
     let moved = invoke_ipc(
         &webview,
         "move_session",
-        json!({"sessionId": session_id, "workspacePath": worktree_path}),
+        json!({"sessionId": session_id, "workspacePath": worktree_path, "reviewId": token}),
     )
     .expect("move_session over IPC");
     assert_eq!(moved["workspace_path"], worktree_path.as_str());
@@ -33835,7 +33849,7 @@ async fn move_session_ipc_commands_are_registered_with_the_documented_wire_shape
     let rejected = invoke_ipc(
         &webview,
         "move_session",
-        json!({"sessionId": session_id, "workspacePath": outside.to_str().expect("utf-8")}),
+        json!({"sessionId": session_id, "workspacePath": outside.to_str().expect("utf-8"), "reviewId": prepare(&source_key)}),
     )
     .expect_err("unknown directory over IPC");
     assert!(
@@ -33848,7 +33862,7 @@ async fn move_session_ipc_commands_are_registered_with_the_documented_wire_shape
     let same = invoke_ipc(
         &webview,
         "move_session",
-        json!({"sessionId": session_id, "workspacePath": worktree_path}),
+        json!({"sessionId": session_id, "workspacePath": worktree_path, "reviewId": prepare(&source_key)}),
     )
     .expect_err("same workspace over IPC");
     assert!(
@@ -33865,7 +33879,7 @@ async fn move_session_ipc_commands_are_registered_with_the_documented_wire_shape
     let back = invoke_ipc(
         &webview,
         "move_session",
-        json!({"sessionId": session_id, "workspacePath": source_key}),
+        json!({"sessionId": session_id, "workspacePath": source_key, "reviewId": prepare(&source_key)}),
     )
     .expect("move back to the project root over IPC");
     assert_eq!(back["workspace_path"], source_key.as_str());
@@ -36015,9 +36029,11 @@ async fn context_policy_follows_the_selected_runner_without_creating_one_for_a_d
 
 mod draft_picks;
 mod fork_origin;
+mod move_review;
 mod reload;
 mod remote_target;
 mod session_control;
 mod session_effort;
 mod settings_window;
+mod worker_guards;
 mod worktree_removal;

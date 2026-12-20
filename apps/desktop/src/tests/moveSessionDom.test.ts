@@ -6,7 +6,7 @@
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { MoveTargets } from '../contract';
+import type { MoveTargets, SessionMovePreview } from '../contract';
 import { MoveSessionModal } from '../components/MoveSessionModal';
 import { MOVE_HISTORY_NOTE, MOVE_NO_TARGETS_MESSAGE } from '../lib/moveSession';
 
@@ -59,6 +59,14 @@ const TARGETS: MoveTargets = {
   warnings: [],
 };
 
+function preview(path: string): SessionMovePreview {
+  return {
+    session_id: TARGETS.session_id, review_id: 'review-' + path, title: 'Harden the runner',
+    source: A, destination: path, workers: 2, snapshots: 4,
+    branch: TARGETS.groups.flatMap((group) => group.locations).find((loc) => loc.path === path)?.branch ?? null,
+  };
+}
+
 const ONLY_CURRENT: MoveTargets = {
   session_id: 'session-1',
   workspace_path: A,
@@ -99,6 +107,8 @@ function renderModal(
     error?: string | null;
     workspacePath?: string;
     loadTargets?: () => Promise<MoveTargets>;
+    prepare?: (id: string, path: string) => Promise<SessionMovePreview>;
+    discard?: (token: string) => Promise<void>;
   } = {},
 ): Harness {
   const container = document.createElement('div');
@@ -106,6 +116,8 @@ function renderModal(
   const root = createRoot(container);
   const onCancel = vi.fn();
   const onConfirm = vi.fn();
+  const prepare = options.prepare ?? (async (_: string, path: string) => preview(path));
+  const discard = options.discard ?? (async () => undefined);
   const loadTargets = vi.fn(options.loadTargets ?? (async () => TARGETS));
   let current = {
     running: options.running ?? false,
@@ -118,7 +130,10 @@ function renderModal(
     act(() => {
       root.render(
         createElement(MoveSessionModal, {
+          sessionId: TARGETS.session_id,
           sessionTitle: 'Harden the runner',
+          prepare,
+          discard,
           workspacePath: current.workspacePath,
           running: current.running,
           busy: current.busy,
@@ -286,22 +301,24 @@ describe('MoveSessionModal — loading, locations and confirm', () => {
     act(() => {
       radio(B_WT).click();
     });
+    await flush();
     expect(radio(B_WT).checked).toBe(true);
     expect(radio(A_WT).checked).toBe(false);
     expect(confirmButton().dataset.targetPath).toBe(B_WT);
     expect(confirmButton().getAttribute('title')).toBe('Move session to borealis-side');
     click(confirmButton());
     expect(harness.onConfirm).toHaveBeenCalledTimes(1);
-    expect(harness.onConfirm).toHaveBeenCalledWith(B_WT);
+    expect(harness.onConfirm).toHaveBeenCalledWith(B_WT, 'review-' + B_WT);
     expect(harness.onCancel).not.toHaveBeenCalled();
 
     // Pick a project root and confirm it too.
     act(() => {
       radio(B).click();
     });
+    await flush();
     click(confirmButton());
     expect(harness.onConfirm).toHaveBeenCalledTimes(2);
-    expect(harness.onConfirm).toHaveBeenLastCalledWith(B);
+    expect(harness.onConfirm).toHaveBeenLastCalledWith(B, 'review-' + B);
   });
 
   it('cancels via Cancel, Escape and backdrop click while idle', async () => {
@@ -381,7 +398,7 @@ describe('MoveSessionModal — running, busy and error states', () => {
     await flush();
     expect(harness.container.querySelector('[data-testid="move-session-error"]')).toBeNull();
     click(confirmButton());
-    expect(harness.onConfirm).toHaveBeenCalledWith(A_WT);
+    expect(harness.onConfirm).toHaveBeenCalledWith(A_WT, 'review-' + A_WT);
   });
 
   it('shows the empty state and keeps confirm disabled when only the current location exists', async () => {
@@ -500,5 +517,61 @@ describe('MoveSessionModal — keyboard and focus trap', () => {
     expect(dialog().textContent).toContain('never restored into the new workspace');
     expect(confirmButton().className).toContain('button-primary');
     expect(confirmButton().className).not.toContain('button-danger');
+  });
+});
+
+describe('Move session review ownership', () => {
+  it('drops a late directory review and confirms only the visible revision and counts', async () => {
+    const discard = vi.fn(async (_token: string) => {});
+    let finish!: (value: SessionMovePreview) => void;
+    const waiting = new Promise<SessionMovePreview>((resolve) => { finish = resolve; });
+    const { onConfirm, container } = renderModal({
+      prepare: async (_id, path) => path === A_WT ? waiting : { ...preview(path), workers: 1, snapshots: 1 },
+      discard,
+    });
+    await flush();
+    expect(confirmButton().disabled).toBe(true);
+    click(confirmButton());
+    expect(onConfirm).not.toHaveBeenCalled();
+    act(() => radio(B).click());
+    await flush();
+    await act(async () => finish(preview(A_WT)));
+    expect(discard).toHaveBeenCalledWith('review-' + A_WT);
+    expect(container.querySelector('#move-session-impact')?.textContent).toContain('1 worker chat moves');
+    expect(container.querySelector('#move-session-impact')?.textContent).toContain('1 undo point will be cleared');
+    click(confirmButton());
+    expect(onConfirm).toHaveBeenCalledExactlyOnceWith(B, 'review-' + B);
+    await flush();
+  });
+
+  it.each([
+    ['branch', { branch: 'different' }],
+    ['source', { source: '/other-repo' }],
+    ['directory', { destination: B_WT }],
+    ['session', { session_id: 'unrelated' }],
+    ['history', { snapshots: -1 }],
+    ['review', { review_id: '' }],
+  ])('refuses a mismatched %s until the user refreshes the review', async (_, changes) => {
+    let first = true;
+    const { onConfirm, container } = renderModal({
+      prepare: async (_id, path) => first ? { ...preview(path), ...(changes as Partial<SessionMovePreview>) } : preview(path),
+    });
+    await flush();
+    expect(confirmButton().disabled).toBe(true);
+    click(confirmButton());
+    expect(onConfirm).not.toHaveBeenCalled();
+    first = false;
+    click(container.querySelector<HTMLButtonElement>('#move-session-impact button')!);
+    await flush();
+    expect(confirmButton().disabled).toBe(false);
+    expect(container.querySelector('#move-session-impact')?.textContent).toContain('4 undo points will be cleared');
+  });
+
+  it('releases the selected directory handle when the dialog closes', async () => {
+    const discard = vi.fn(async (_token: string) => {});
+    const harness = renderModal({ discard });
+    await flush();
+    act(() => harness.root.unmount());
+    expect(discard).toHaveBeenCalledExactlyOnceWith('review-' + A_WT);
   });
 });

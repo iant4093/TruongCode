@@ -187,6 +187,8 @@ describe('copy helpers', () => {
     expect(MOVE_HISTORY_NOTE).toContain('Snapshot history resets');
     expect(MOVE_HISTORY_NOTE).toContain('never restored into the new workspace');
     expect(MOVE_HISTORY_NOTE).toMatch(/undo, redo and rewind/i);
+    expect(MOVE_HISTORY_NOTE).toContain('working directories, effort overrides, worker names and shell logs');
+    expect(MOVE_HISTORY_NOTE).toContain('stops background shells');
     expect(MOVE_NO_TARGETS_MESSAGE).toBe('No other workspaces or worktrees are available.');
   });
 

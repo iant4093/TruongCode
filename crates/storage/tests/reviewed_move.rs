@@ -201,3 +201,24 @@ fn transaction_rechecks_requesting_chat_even_after_a_valid_family_review() {
         .unwrap();
     refused(caller.id);
 }
+
+#[test]
+fn replaced_directory_rolls_back_an_otherwise_current_manual_move() {
+    let repo = SqliteRepository::open_in_memory().unwrap();
+    let row = repo
+        .create_session(&NewSession::new("source", "test"))
+        .unwrap();
+    assert!(repo.set_manual_directory(row.id, "source", "src").unwrap());
+    let review = repo.review_session_move(row.id).unwrap();
+    let result = repo.move_session_if_current_and(&review, "new", || false);
+    assert!(matches!(result, Err(StorageError::SessionMoveChanged(id)) if id==row.id));
+    assert_eq!(review, repo.review_session_move(row.id).unwrap());
+    let moved = repo
+        .move_session_if_current_and(&review, "new", || true)
+        .unwrap();
+    assert!(moved.changed);
+    assert_eq!(
+        repo.get_session(row.id).unwrap().unwrap().workspace_path,
+        "new"
+    );
+}

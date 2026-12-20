@@ -56,6 +56,42 @@ interface Hidden {
   board: Source;
 }
 
+/** Resolve every ancestor within a single workspace. Never join a child on
+ * the visible board to an apparent parent in another running chat's cache.
+ * A different workspace claiming even an intermediate id is ambiguous. */
+export function permissionSessionOwner(
+  board: Source,
+  hidden: ReadonlyMap<string, Hidden>,
+  running: readonly string[],
+  sessionId: string,
+  displayedId: string | null,
+): { workspace: string; root: string } | null {
+  const boards = [board];
+  for (const id of running) {
+    const cache = hidden.get(id);
+    if (!cache) continue;
+    if (cache.sessionId !== id || cache.workspacePath !== cache.board.workspacePath ||
+        cache.board.activeSession?.id !== id) return null;
+    boards.push(cache.board);
+  }
+  const owners = new Map<string, string>();
+  const ambiguous = new Set<string>();
+  const sources = boards.map((source) => {
+    const rows = source.activeSession ? [...source.sessions, source.activeSession] : source.sessions;
+    for (const row of rows) {
+      if (owners.has(row.id) && owners.get(row.id) !== source.workspacePath) ambiguous.add(row.id);
+      owners.set(row.id, source.workspacePath);
+    }
+    return { rows, workspace: source.workspacePath };
+  });
+  const workspace = owners.get(sessionId);
+  if (!workspace || !validAccessWorkspace(workspace)) return null;
+  const sessions = sources.filter((source) => source.workspace === workspace)
+    .flatMap((source) => source.rows.filter((row) => !ambiguous.has(row.id)));
+  const root = permissionRootFor(sessions, sessionId, workspace === board.workspacePath ? displayedId : null, running);
+  return root ? { root, workspace } : null;
+}
+
 /**
  * Permission events have a session id, not a workspace path. A live id alone
  * is insufficient because the window also serves running chats in other
@@ -74,24 +110,7 @@ export function workspaceRequestFallback(
 ): boolean {
   if (choice.workspace !== board.workspacePath || !validAccessWorkspace(board.workspacePath) ||
       !request.id?.trim() || !request.target?.trim() || !request.session_id?.trim() || !root) return false;
-  let scope: string | undefined;
-  const sessions: Owner[] = [];
-  const include = (source: Source) => {
-    const claims = (row: Owner) => row.id === root || row.id === request.session_id;
-    if (!source.sessions.some(claims) && !(source.activeSession && claims(source.activeSession))) return true;
-    if (!validAccessWorkspace(source.workspacePath) || (scope && scope !== source.workspacePath)) return false;
-    scope = source.workspacePath;
-    for (const row of source.sessions) sessions.push(row);
-    if (source.activeSession) sessions.push(source.activeSession);
-    return true;
-  };
-  if (!include(board)) return false;
-  for (const id of running) {
-    const cache = hidden.get(id);
-    if (!cache) continue;
-    if (cache.sessionId !== id || cache.workspacePath !== cache.board.workspacePath ||
-        cache.board.activeSession?.id !== id || !include(cache.board)) return false;
-  }
-  if (!scope || permissionRootFor(sessions, request.session_id, null, running) !== root) return false;
-  return scope === choice.workspace ? choice.enabled : global;
+  const owner = permissionSessionOwner(board, hidden, running, request.session_id, null);
+  if (!owner || owner.root !== root) return false;
+  return owner.workspace === choice.workspace ? choice.enabled : global;
 }

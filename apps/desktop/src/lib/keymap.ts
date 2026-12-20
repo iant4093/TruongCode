@@ -93,6 +93,8 @@ export type KeymapActionId =
   | 'nextTab'
   | 'prevTab'
   | 'toggleSidebar'
+  | 'parentSession'
+  | 'workerSessions'
   | 'previousSession'
   | 'nextSession'
   | 'previousUnseen'
@@ -370,6 +372,20 @@ export const KEYMAP_ACTIONS: readonly KeymapAction[] = [
     description: 'Choose where a new worktree starts for a draft chat',
     // Mod+Alt+B already belongs to Review on macOS and Browser on Windows.
     defaults: { mac: ['Mod+Alt+Shift+B'], other: ['Mod+Alt+Shift+B'] },
+  },
+  {
+    id: 'parentSession',
+    group: 'sessions',
+    label: 'Open parent chat',
+    description: 'Go up one level from a worker transcript',
+    defaults: { mac: ['Mod+Alt+ArrowUp'], other: ['Mod+Alt+ArrowUp'] },
+  },
+  {
+    id: 'workerSessions',
+    group: 'sessions',
+    label: 'Browse workers',
+    description: 'Find worker transcripts for the current chat',
+    defaults: { mac: ['Mod+Alt+ArrowDown'], other: ['Mod+Alt+ArrowDown'] },
   },
   {
     id: 'previousSession',
@@ -1506,6 +1522,8 @@ function buildDefaultSwallow(isMac: boolean): Set<string> {
       action.id === 'previousMessage' ||
       action.id === 'nextMessage' ||
       action.id === 'jumpMessage' ||
+      action.id === 'workerSessions' ||
+      action.id === 'parentSession' ||
       action.id === 'previousSession' ||
       action.id === 'nextSession' ||
       action.id === 'previousUnseen' ||
@@ -1820,7 +1838,7 @@ export function sanitizeKeymapOverrides(raw: unknown, isMac: boolean): KeymapOve
   // unbind the new action if another saved action already uses its chord.
   for (const id of [
     'selectProject', 'searchCommands', 'attachFile', 'selectDraftWorkspace', 'chooseDraftBranch',
-    'closeSessionTab',
+    'closeSessionTab', 'workerSessions', 'parentSession',
   ] as const) {
     if (candidate[id] !== undefined) continue;
     if (defaultsFor(id, isMac).some((key) => Object.entries(candidate).some(

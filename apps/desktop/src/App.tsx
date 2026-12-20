@@ -25,6 +25,7 @@ import {
   FolderPlus,
   Pencil,
   FolderTree,
+  GitBranch,
   Globe2,
   Info,
   Library,
@@ -74,6 +75,8 @@ import {
   invokeMcpPrompt,
   listOpenInEditors,
   listMoveTargets,
+  prepareSessionMove,
+  discardSessionMove,
   listProjects,
   listWorktrees,
   listenAgentEvents,
@@ -212,7 +215,7 @@ import { createDiagnosticCapture, type DiagnosticAction, type DiagnosticCapture 
 import { FastModeDialog } from './components/FastModeDialog';
 import { WorkspaceAccessDialog } from './components/WorkspaceAccessDialog';
 import {
-  validAccessWorkspace, workspaceAccessLabel, workspaceFallback, workspaceRequestFallback,
+  permissionSessionOwner, validAccessWorkspace, workspaceAccessLabel, workspaceFallback, workspaceRequestFallback,
   type WorkspaceAccess, type WorkspaceAccessTarget,
 } from './lib/workspaceAccess';
 import {
@@ -252,7 +255,9 @@ import { ShellComposer } from './components/ShellComposer';
 import { ForkOrigin } from './components/ForkOrigin';
 import { canOpenFork, FORK_DISCONNECTED, forgetFork, forkLinks, type ForkScope } from './lib/forkOrigin';
 import { WorkerTranscript } from './components/WorkerTranscript';
-import { workerParentId } from './lib/workerTranscript';
+import {
+  sameWorkerChoice, workerFamily, workerParentId, type WorkerChoice,
+} from './lib/workerTranscript';
 import { DeleteSessionModal } from './components/DeleteSessionModal';
 import { FileViewer } from './components/FileViewer';
 import {
@@ -489,7 +494,6 @@ import {
   effectiveAccessMode,
   loadAccessModes,
   permissionAutoApproved,
-  permissionRootFor,
   requiresOneTimeConsent,
   rootSessionIdFor,
   saveAccessModes,
@@ -1230,6 +1234,10 @@ function initialNarrow(): boolean {
     : false;
 }
 
+function workerFamilyFor(s: AppState) {
+  return workerFamily(s.board, s.sessionUi, s.pendingDelete?.hiddenIds ?? [], runningSessionIdsForTabs(s.board));
+}
+
 function sectionOwnersFor(s: AppState) {
   return sectionOwners(s.board.workspacePath, s.board.sessions, s.board.activeSession, s.overview?.sessions ?? [],
     [...s.sessionUi.pinned, ...(s.pendingDelete?.hiddenIds ?? [])]);
@@ -1786,6 +1794,11 @@ export function App() {
     if (next.workspaceAccess && (next.workspaceAccess.workspace !== next.board.workspacePath ||
         next.phase !== 'ready' || next.setupReconfigure)) {
       next = { ...next, workspaceAccess: null };
+    }
+    if (next.paletteOpen && next.paletteMode === 'workers' &&
+        (changedOwner || next.view !== 'workbench' || next.permissionPending || next.board.permissions.length ||
+          next.questions.pending.length || next.secretRequests.pending.length)) {
+      next = { ...next, paletteOpen: false };
     }
     if (next.tabSelection || next.tabSectionDialog) {
       const dialog = next.tabSectionDialog;
@@ -3675,7 +3688,7 @@ export function App() {
   /** T60: composer access control — change only the displayed root chat's mode. */
   function handleAccessModeChange(next: AccessMode): void {
     const cur = ref.current;
-    if (cur.workspaceAccessDialog) return;
+    if (cur.workspaceAccessDialog || workerParentId(cur.board) !== null) return;
     const rootId =
       cur.board.activeSessionId === null
         ? null
@@ -5418,18 +5431,17 @@ export function App() {
   }
 
   // --- Agent event folding -------------------------------------------------
-  function permissionOwner(board: WorkbenchState, sessionId: string) {
-    const running = runningSessionIdsOf(board);
-    const sessions = [...board.sessions];
-    if (board.activeSession) sessions.push(board.activeSession);
-    for (const id of running) {
-      const cache = hiddenRunningRef.current.get(id);
-      if (cache) sessions.push(...cache.board.sessions);
-    }
-    const root = permissionRootFor(sessions, sessionId, board.activeSessionId, running);
+  function permissionScope(board: WorkbenchState, sessionId: string) {
+    const scope = permissionSessionOwner(
+      board, hiddenRunningRef.current, runningSessionIdsOf(board), sessionId, board.activeSessionId,
+    );
     const first = firstSendRef.current;
     // A racing resync may list a newly created owner before its IPC reply.
-    return first && root && !first.known.has(root) ? null : root;
+    return first && scope && !first.known.has(scope.root) ? null : scope;
+  }
+
+  function permissionOwner(board: WorkbenchState, sessionId: string) {
+    return permissionScope(board, sessionId)?.root ?? null;
   }
 
   function requestAccessMode(cur: AppState, request: PermissionRequest, root: string | null): AccessMode {
@@ -6826,12 +6838,14 @@ export function App() {
   // sidebar clicks keep focusing the composer as before.
   async function handleSelectSession(
     sessionId: string,
-    options: { focusComposer?: boolean; fork?: ForkScope } = {},
+    options: { focusComposer?: boolean; fork?: ForkScope; worker?: WorkerChoice } = {},
   ) {
-    const { fork } = options;
+    const { fork, worker } = options;
     const focusComposer = options.focusComposer !== false;
     flushPendingDeltas();
     const cur = ref.current;
+    if (worker && (worker.id !== sessionId || workerNavigationBlocked(cur) ||
+        !sameWorkerChoice(workerFamilyFor(cur), worker))) return;
     // A fork link is scoped to the displayed chat, even if a stale click or
     // a newer project overview still identifies its target elsewhere.
     if (fork && (forkNavigationBlocked(cur) ||
@@ -6863,7 +6877,7 @@ export function App() {
     // another workspace. The cross-workspace opener snapshots that workspace,
     // keeps a running turn alive (view-while-running) and handles pending
     // delete flush, drafts, unread and tab sync.
-    if (!fork && sessionIsInAnotherWorkspace(sessionId)) {
+    if (!fork && !worker && sessionIsInAnotherWorkspace(sessionId)) {
       await handleOpenSession(sessionId);
       return;
     }
@@ -6873,9 +6887,12 @@ export function App() {
     // another model/workspace without touching the running runtime.
     captureHiddenRunningView();
     update((s) => ({ ...s, pendingSessionId: sessionId }));
-    const releaseStaleFork = () => {
-      if (!fork || (ref.current.pendingSessionId === sessionId &&
-          sameComposerOrigin(cur.board, ref.current.board))) return false;
+    const releaseStaleLink = () => {
+      const now = ref.current;
+      if ((!fork && !worker) || (now.pendingSessionId === sessionId && sameComposerOrigin(cur.board, now.board) &&
+          (!worker || (cur.composerOwner === now.composerOwner && sameWorkerChoice(workerFamilyFor(now), worker))))) {
+        return false;
+      }
       if (ref.current.pendingSessionId === sessionId) update((s) => ({ ...s, pendingSessionId: null }));
       return true;
     };
@@ -6883,7 +6900,11 @@ export function App() {
       const detail = fork
         ? await loadForkRelative(sessionId, fork.fromSessionId, fork.workspace)
         : await loadSession(sessionId);
-      if (releaseStaleFork()) return;
+      if (releaseStaleLink()) return;
+      if (worker && (detail.session.id !== worker.id || detail.session.parent_id !== worker.parentId ||
+          detail.messages.some((row) => row.session_id !== worker.id))) {
+        throw new Error('The conversation changed. Reopen the worker list to try again.');
+      }
       if (fork && (detail.session.id !== sessionId || detail.session.parent_id !== null ||
           detail.messages.some((row) => row.session_id !== sessionId) ||
           (cur.board.activeSession?.fork_origin?.session_id !== sessionId && detail.session.fork_origin &&
@@ -6915,7 +6936,7 @@ export function App() {
       clearSessionUnread(sessionId);
       clearSessionUnread(detail.session.id);
     } catch (reason) {
-      if (releaseStaleFork()) return;
+      if (releaseStaleLink()) return;
       const message = describeError(reason);
       if (fork && message === FORK_DISCONNECTED) {
         update((s) => ({ ...s, pendingSessionId: null, board: forgetFork(s.board, fork, sessionId) }));
@@ -7159,7 +7180,7 @@ export function App() {
    * the session leaves the active workspace's list. On failure the dialog
    * stays open with the host's clean inline error.
    */
-  async function confirmMoveSession(targetPath: string) {
+  async function confirmMoveSession(targetPath: string, reviewId: string) {
     flushPendingDeltas();
     const cur = ref.current;
     const target = cur.moveTarget;
@@ -7181,7 +7202,7 @@ export function App() {
     }
     update((s) => ({ ...s, moving: true, moveError: null }));
     try {
-      const snapshot = await moveSession(target.sessionId, targetPath);
+      const snapshot = await moveSession(target.sessionId, targetPath, reviewId);
       const displayedMoved =
         snapshot.session?.id === target.sessionId &&
         sameProjectPath(snapshot.workspace_path, targetPath);
@@ -8568,7 +8589,7 @@ export function App() {
   // Keep the original focus anchor while moving between picker scopes.
   function switchPalette(mode: PaletteMode) {
     update((s) => ({ ...s, paletteMode: mode }));
-    if (mode !== 'commands' && mode !== 'projects') void refreshHomeOverview(true);
+    if (mode !== 'commands' && mode !== 'projects' && mode !== 'workers') void refreshHomeOverview(true);
     if (mode === 'quick' || mode === 'projects') void refreshProjects(true);
   }
 
@@ -9161,6 +9182,31 @@ export function App() {
     if (cur.pendingAttachments.length || cur.quotes.length) return 'Send or remove staged context first';
     if (cur.rejected?.activeSessionId === null) return 'Recover or dismiss the failed draft first';
     if (cur.draft && cur.draft !== draftForSession(cur.board.activeSessionId)) return 'Finish editing this draft first';
+  }
+
+  function workerNavigationBlocked(cur: AppState) {
+    if (!workbenchInputAvailable(cur, true) || cur.worktreeMenuAnchor || cur.board.cancelling ||
+        cur.setupFromComposer || cur.importing || cur.worktreeBusy) return 'Finish the current action first';
+    if (document.querySelector('[data-source-editor], [data-review-comment-input], .followup-queue-edit-input')) {
+      return 'Finish editing before switching chats';
+    }
+    return historySwitchBlocked(cur);
+  }
+
+  function browseWorkers(anchor?: HTMLElement) {
+    const cur = ref.current;
+    if (cur.composerOwner !== state.composerOwner || workerNavigationBlocked(cur) ||
+        !workerFamilyFor(cur).rows.length) return;
+    if (cur.paletteOpen) switchPalette('workers');
+    else openPalette('workers', anchor);
+  }
+
+  function openWorker(choice: WorkerChoice | undefined) {
+    const cur = ref.current;
+    if (!choice || cur.composerOwner !== state.composerOwner || workerNavigationBlocked(cur) ||
+        !sameWorkerChoice(workerFamilyFor(cur), choice)) return;
+    if (cur.paletteOpen) closePalette(false);
+    void handleSelectSession(choice.id, { worker: choice, focusComposer: false });
   }
 
   function closedSearchFor(cur: AppState): { scope: ClosedSearch; sessions: HomeSession[] } {
@@ -10236,6 +10282,11 @@ export function App() {
       case 'choose-draft-branch':
         openDraftWorktree(id === 'select-draft-workspace' ? 'location' : 'branch', true);
         return;
+      case 'worker-sessions': return browseWorkers();
+      case 'worker-parent': return openWorker(family.parent);
+      case 'worker-root': return openWorker(family.root);
+      case 'worker-previous': return openWorker(family.previous);
+      case 'worker-next': return openWorker(family.next);
       case 'archived-sessions': return switchPalette('archived');
       case 'search-closed-tabs': return switchPalette('closed');
     }
@@ -10302,8 +10353,8 @@ export function App() {
       case 'previous-session':
       case 'next-session': {
         const target = adjacentSessionId(
-          filterVisibleSessions(cur.board.sessions, cur.sessionUi, cur.board.activeSessionId),
-          cur.board.activeSessionId,
+          filterVisibleSessions(cur.board.sessions, cur.sessionUi, cur.board.activeSessionId, cur.pendingDelete?.hiddenIds),
+          workerFamilyFor(cur).rows[0]?.rootId ?? cur.board.activeSessionId,
           id === 'previous-session' ? 'previous' : 'next',
           cur.sessionUi.pinned,
         );
@@ -10828,6 +10879,7 @@ export function App() {
       cur.phase !== 'ready' ||
       cur.board.busy ||
       cur.undoing ||
+      workerParentId(cur.board) !== null ||
       cur.resyncing ||
       cur.board.activeSessionId === null
     ) {
@@ -10872,6 +10924,7 @@ export function App() {
       cur.phase !== 'ready' ||
       cur.board.busy ||
       cur.redoing ||
+      workerParentId(cur.board) !== null ||
       cur.resyncing ||
       cur.board.activeSessionId === null
     ) {
@@ -10973,6 +11026,7 @@ export function App() {
     if (
       cur.phase !== 'ready' ||
       cur.compacting ||
+      workerParentId(cur.board) !== null ||
       cur.resyncing ||
       isUpdateInFlight(cur.update.phase)
     ) {
@@ -11024,6 +11078,11 @@ export function App() {
     decision: PermissionDecision,
   ): Promise<{ ok: boolean; message?: string }> {
     const review = sessionReview(request);
+    if (decision === 'allow_always' && (requiresOneTimeConsent(request) ||
+        currentPermission(ref.current.board.permissions) !== request ||
+        !permissionScope(ref.current.board, request.session_id))) {
+      return { ok: false, message: 'Could not verify the chat. Allow this request once instead.' };
+    }
     if (review) {
       const current = ref.current;
       if (currentPermission(current.board.permissions) !== request) {
@@ -11065,17 +11124,22 @@ export function App() {
   async function handlePermissionAcceptAllInChat(
     request: PermissionRequest,
   ): Promise<{ ok: boolean; message?: string }> {
-    const rootId = permissionOwner(ref.current.board, request.session_id);
+    const owner = permissionScope(ref.current.board, request.session_id);
     if (requiresOneTimeConsent(request)) {
       return { ok: false, message: 'This request needs a one-time decision.' };
     }
-    if (!rootId || currentPermission(ref.current.board.permissions)?.id !== request.id) {
+    if (!owner || currentPermission(ref.current.board.permissions) !== request) {
       return { ok: false, message: 'Could not verify the chat. Allow this request once instead.' };
     }
     const result = await handlePermissionDecision(request, 'allow');
     if (result.ok) {
-      applyAccessMode(rootId, 'acceptAll');
-      pushToast('success', ACCEPT_ALL_IN_CHAT_TOAST);
+      const current = permissionScope(ref.current.board, request.session_id);
+      if (current?.root === owner.root && current.workspace === owner.workspace) {
+        applyAccessMode(owner.root, 'acceptAll');
+        pushToast('success', ACCEPT_ALL_IN_CHAT_TOAST);
+      } else {
+        pushToast('info', 'Allowed once. The chat changed before access could be saved.');
+      }
     }
     return result;
   }
@@ -12373,6 +12437,19 @@ export function App() {
       cur.resyncing ||
       isUpdateInFlight(cur.update.phase);
 
+    if (action === 'workerSessions' || action === 'parentSession') {
+      const target = event.target instanceof Element ? event.target : document.activeElement;
+      if (busyGuard || event.repeat || workerNavigationBlocked(cur) ||
+          target?.closest('input, select, textarea, [contenteditable], .xterm, [role="dialog"], [role="menu"]') ||
+          document.querySelector('.composer-popup, .plus-menu, .composer-access-menu, .dropdown-menu, [aria-modal="true"]')) return;
+      const current = workerFamilyFor(cur);
+      if (action === 'workerSessions' ? current.rows.length === 0 : !current.parent) return;
+      event.preventDefault();
+      if (action === 'workerSessions') browseWorkers();
+      else openWorker(current.parent);
+      return;
+    }
+
     if (action === 'selectDraftWorkspace' || action === 'chooseDraftBranch') {
       if (busyGuard || event.repeat || event.getModifierState?.('AltGraph') ||
           /^(Dead|Process|Unidentified|Compose)$/.test(event.key)) return;
@@ -12397,8 +12474,8 @@ export function App() {
         return;
       }
       const nextId = adjacentSessionId(
-        filterVisibleSessions(cur.board.sessions, cur.sessionUi, cur.board.activeSessionId),
-        cur.board.activeSessionId,
+        filterVisibleSessions(cur.board.sessions, cur.sessionUi, cur.board.activeSessionId, cur.pendingDelete?.hiddenIds),
+        workerFamilyFor(cur).rows[0]?.rootId ?? cur.board.activeSessionId,
         action === 'previousSession' ? 'previous' : 'next',
         cur.sessionUi.pinned,
       );
@@ -13175,6 +13252,11 @@ export function App() {
   // T23: queued follow-ups for the active session (the `new` bucket before any
   // session exists). The strip renders only while non-empty.
   const workerParent = workerParentId(board);
+  const family = useMemo(() => workerFamilyFor(state), [
+    board.workspacePath, board.activeSessionId, board.activeSession, board.sessions, board.runningSessionIds,
+    board.runningSessionId, board.busy, state.sessionUi, state.pendingDelete,
+  ]);
+  const workerBlocked = family.rows.length ? workerNavigationBlocked(state) : undefined;
   const onEnableEditing = useCallback(() => {
     void handleEnableEditing(board.activeSessionId, board.workspacePath);
   }, [board.activeSessionId, board.workspacePath]);
@@ -13383,7 +13465,7 @@ export function App() {
   // Archive search intentionally excludes hidden and pending-delete rows.
   const paletteSessions = useMemo(() => {
     if (!state.paletteOpen || state.paletteMode === 'commands' || state.paletteMode === 'projects' ||
-        state.paletteMode === 'closed') {
+        state.paletteMode === 'closed' || state.paletteMode === 'workers') {
       return { visible: NO_SESSIONS, archived: NO_SESSIONS };
     }
     const all = new Map((state.overview?.sessions ?? NO_SESSIONS).map((row) => [row.id, row]));
@@ -13830,10 +13912,10 @@ export function App() {
     busy: board.busy,
     inspectorOpen: dockTabOpen(state.workspaceDock, 'inspector'),
     canPrevious:
-      adjacentSessionId(visibleSessions, board.activeSessionId, 'previous', state.sessionUi.pinned) !==
+      adjacentSessionId(visibleSessions, family.rows[0]?.rootId ?? board.activeSessionId, 'previous', state.sessionUi.pinned) !==
       null,
     canNext:
-      adjacentSessionId(visibleSessions, board.activeSessionId, 'next', state.sessionUi.pinned) !==
+      adjacentSessionId(visibleSessions, family.rows[0]?.rootId ?? board.activeSessionId, 'next', state.sessionUi.pinned) !==
       null,
     canUnseen: unseenIds.length > 0,
     canCycleVariant: board.reasoningVariants.length > 1,
@@ -13842,6 +13924,8 @@ export function App() {
     modelBlocked: state.view === 'workbench' ? selectionBlocked : undefined,
     archived: !!board.activeSessionId && isSessionArchived(state.sessionUi, board.activeSessionId),
     worker: workerParent !== null,
+    family,
+    workerBlocked,
     autoAccept: state.preferences.autoAcceptPermissions,
     workspaceAccess: { label: workspaceChoiceLabel, blocked: accessBlocked },
     hasProject: !!board.workspacePath,
@@ -14621,6 +14705,14 @@ export function App() {
         )}
         {workbenchActionsVisible && (
           <div className="session-header-actions-group" role="group" aria-label="Session actions">
+            {family.rows.length > 0 && (
+              <button type="button" className="icon-button topbar-action worker-picker-trigger"
+                aria-label="Browse workers" aria-haspopup="dialog" aria-keyshortcuts={shortcutAriaMap.workerSessions}
+                title={workerBlocked || ['Browse workers', shortcuts.workerSessions].filter(Boolean).join(' · ')}
+                disabled={!!workerBlocked} onClick={(event) => browseWorkers(event.currentTarget)}>
+                <GitBranch size={15} aria-hidden="true" />
+              </button>
+            )}
             {board.activeSessionId && workerParent === null && (
               <button type="button" className="icon-button topbar-action artifact-trigger"
                 aria-label="Open chat artifacts" title="Open chat artifacts" aria-haspopup="dialog"
@@ -14743,7 +14835,7 @@ export function App() {
                     ? 'Restoring the latest snapshot…'
                     : 'Undo — restore the latest file snapshot for this session'
                 }
-                disabled={!board.activeSessionId || board.busy || state.undoing || state.resyncing}
+                disabled={!board.activeSessionId || workerParent !== null || board.busy || state.undoing || state.resyncing}
                 onClick={() => void handleUndo()}
               >
                 {state.undoing ? (
@@ -14761,7 +14853,7 @@ export function App() {
                     ? 'Restoring the undone snapshot…'
                     : 'Redo — restore the most recently undone file snapshot for this session'
                 }
-                disabled={!board.activeSessionId || board.busy || state.redoing || state.resyncing}
+                disabled={!board.activeSessionId || workerParent !== null || board.busy || state.redoing || state.resyncing}
                 onClick={() => void handleRedo()}
               >
                 {state.redoing ? (
@@ -15016,9 +15108,11 @@ export function App() {
         )}
         {workerParent !== null ? (
           <WorkerTranscript
-            parentId={workerParent}
-            locked={queueLocked || updateBusy}
-            onParent={(id) => void handleSelectSession(id)}
+            parent={family.parent}
+            root={family.root}
+            locked={queueLocked || updateBusy || !!workerBlocked}
+            parentShortcut={shortcutAriaMap.parentSession}
+            onOpen={openWorker}
             cancelling={board.cancelling}
             onStop={
               board.busy && runningSessionIdFor(board) === board.activeSessionId
@@ -15862,10 +15956,11 @@ export function App() {
           busy={state.moving}
           error={state.moveError}
           loadTargets={() => listMoveTargets(state.moveTarget?.sessionId ?? '')}
+          sessionId={state.moveTarget.sessionId}
+          prepare={prepareSessionMove}
+          discard={discardSessionMove}
           onCancel={closeMoveDialog}
-          onConfirm={(targetPath) => {
-            void confirmMoveSession(targetPath);
-          }}
+          onConfirm={confirmMoveSession}
         />
       )}
 
@@ -15984,6 +16079,9 @@ export function App() {
           watchTick={state.paletteWatchTick}
           commands={paletteCommandList}
           sessions={closedHistory?.sessions ?? paletteSessions.visible}
+          workers={family.rows}
+          workerBlocked={workerBlocked}
+          onOpenWorker={openWorker}
           closedSearch={closedHistory?.scope}
           onOpenHistory={pickHistory}
           archived={paletteSessions.archived}

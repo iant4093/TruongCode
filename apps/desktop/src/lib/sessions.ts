@@ -7,11 +7,14 @@
 
 import type { SessionDto } from '../contract';
 import { orderPinnedFirst } from './sessionState';
+import { sessionDescendants, sessionRoots } from './sessionTree';
 
 export interface SessionRow {
   session: SessionDto;
-  /** 0 for a top-level thread, 1 for a nested subagent child session. */
-  depth: 0 | 1;
+  /** Visual depth. An orphan stays visible at depth zero and remains a worker. */
+  depth: number;
+  /** Null when the complete ancestor chain cannot be verified. */
+  rootId?: string | null;
   isChild: boolean;
 }
 
@@ -39,12 +42,18 @@ export function layoutSessions(
   sessions: readonly SessionDto[],
   pinned: readonly string[] = [],
 ): SessionRow[] {
-  const sorted = sortSessionsNewestFirst(sessions);
-  const byId = new Map(sorted.map((session) => [session.id, session]));
+  const roots = sessionRoots(sessions);
+  const byId = new Map<string, SessionDto>();
+  for (const session of sortSessionsNewestFirst(sessions)) {
+    const previous = byId.get(session.id);
+    // A conflicting worker row must never turn into an editable primary.
+    if (!previous || (previous.parent_id === null && session.parent_id !== null)) byId.set(session.id, session);
+  }
   const children = new Map<string, SessionDto[]>();
   const topLevel: SessionDto[] = [];
-  for (const session of orderPinnedFirst(sorted, pinned)) {
-    if (session.parent_id && byId.has(session.parent_id)) {
+  const pinnedRoots = pinned.filter((id) => byId.get(id)?.parent_id === null);
+  for (const session of orderPinnedFirst([...byId.values()], pinnedRoots)) {
+    if (session.parent_id && byId.has(session.parent_id) && roots.get(session.id)) {
       const list = children.get(session.parent_id) ?? [];
       list.push(session);
       children.set(session.parent_id, list);
@@ -53,11 +62,12 @@ export function layoutSessions(
     }
   }
   const rows: SessionRow[] = [];
-  for (const session of topLevel) {
-    rows.push({ session, depth: 0, isChild: false });
-    for (const child of children.get(session.id) ?? []) {
-      rows.push({ session: child, depth: 1, isChild: true });
-    }
+  const stack = topLevel.reverse().map((session) => ({ session, depth: 0 }));
+  while (stack.length) {
+    const { session, depth } = stack.pop()!;
+    rows.push({ session, depth, isChild: session.parent_id !== null, rootId: roots.get(session.id) ?? null });
+    const nested = children.get(session.id) ?? [];
+    for (let i = nested.length - 1; i >= 0; i--) stack.push({ session: nested[i]!, depth: depth + 1 });
   }
   return rows;
 }
@@ -103,18 +113,7 @@ export function sessionSubtreeIds(
   sessions: readonly Pick<SessionDto, 'id' | 'parent_id'>[],
   rootId: string,
 ): string[] {
-  const ids = [rootId];
-  const seen = new Set(ids);
-  for (let index = 0; index < ids.length; index += 1) {
-    const parent = ids[index];
-    for (const session of sessions) {
-      if (session.parent_id === parent && !seen.has(session.id)) {
-        seen.add(session.id);
-        ids.push(session.id);
-      }
-    }
-  }
-  return ids;
+  return [...sessionDescendants(sessions, [rootId])];
 }
 
 /**
@@ -164,7 +163,7 @@ export function sessionTitle(session: Pick<SessionDto, 'title'> | null | undefin
  * Filter laid-out session rows by a title query (trimmed, case-insensitive).
  *
  * A top-level thread matches on its own title. A subagent child matches when
- * either its own title or its parent's title matches, so a matching parent
+ * either its own title or any ancestor's title matches, so a matching parent
  * keeps its nested children visible ("preserve nesting"). Rows are returned in
  * their original order with their original depth; an empty query keeps every
  * row and a query with no title hits returns an empty list.
@@ -172,15 +171,10 @@ export function sessionTitle(session: Pick<SessionDto, 'title'> | null | undefin
 export function filterSessionRows(rows: readonly SessionRow[], query: string): SessionRow[] {
   const needle = query.trim().toLowerCase();
   if (needle.length === 0) return [...rows];
-  const byId = new Map(rows.map((row) => [row.session.id, row]));
-  return rows.filter((row) => {
-    if (sessionTitle(row.session).toLowerCase().includes(needle)) return true;
-    if (!row.isChild || !row.session.parent_id) return false;
-    const parent = byId.get(row.session.parent_id);
-    return (
-      parent !== undefined && sessionTitle(parent.session).toLowerCase().includes(needle)
-    );
-  });
+  const sessions = rows.map((row) => row.session);
+  const matches = sessions.filter((session) => sessionTitle(session).toLowerCase().includes(needle));
+  const visible = sessionDescendants(sessions, matches.map((session) => session.id));
+  return rows.filter((row) => visible.has(row.session.id));
 }
 
 /** Insert or replace a session in the list, keeping newest-first order. */

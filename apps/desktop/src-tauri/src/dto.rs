@@ -186,6 +186,19 @@ pub struct MoveTargetGroup {
     pub locations: Vec<MoveTargetLocation>,
 }
 
+/// Exact destructive effects for the currently selected move destination.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SessionMovePreview {
+    pub review_id: Uuid,
+    pub session_id: Uuid,
+    pub title: String,
+    pub source: String,
+    pub destination: String,
+    pub branch: Option<String>,
+    pub workers: usize,
+    pub snapshots: usize,
+}
+
 /// T89: valid move targets for one session, returned by `move_session_targets`.
 ///
 /// `groups` is ordered with the session's current project first, then the

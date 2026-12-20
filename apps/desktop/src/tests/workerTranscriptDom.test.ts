@@ -2735,3 +2735,176 @@ describe('Configuration reload in the current chat', () => {
     expectNoSubmissions();
   });
 });
+
+describe('nested worker navigation', () => {
+  const originalScroll = Element.prototype.scrollIntoView;
+  beforeEach(() => { Element.prototype.scrollIntoView = vi.fn(); });
+  afterEach(() => { Element.prototype.scrollIntoView = originalScroll; });
+  const leaf = { ...worker, id: '10000000-1000-4000-8000-000000000051', title: 'Trace parser', parent_id: worker.id };
+  const sibling = { ...leaf, id: '10000000-1000-4000-8000-000000000052', title: 'Trace lexer' };
+  const separate = { ...owner, id: '10000000-1000-4000-8000-000000000053', title: 'Independent chat' };
+  const sessions = [owner, worker, leaf, sibling, separate];
+  const calls = (cmd: string) => bridge.invoke.mock.calls.filter(([name]) => name === cmd);
+  const element = <T extends HTMLElement = HTMLElement>(query: string) => {
+    const el = document.querySelector<T>(query);
+    if (!el) throw new Error('Missing element ' + query);
+    return el;
+  };
+  const press = async (target: HTMLElement, key: string, options: KeyboardEventInit = {}) => {
+    const event = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key, ...options });
+    await act(async () => { target.focus(); target.dispatchEvent(event); });
+    return event.defaultPrevented;
+  };
+  const click = (query: string) => act(async () => element(query).click());
+  const row = (id: string) => '.session-row[data-session-id="' + id + '"]';
+  const workerRow = (name: string) => '.palette-worker-row[aria-label="' + name + '"]';
+  const command = (name: string) => '.palette-command-row[aria-label="' + name + '"]';
+  const search = (term: string) => act(async () => {
+    const input = element<HTMLInputElement>('.palette-panel input');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, term);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  const openCommands = () => press(element('.session-row.is-active'), 'k', { code: 'KeyK', ctrlKey: true });
+  const active = (session: SessionDto) => {
+    expect(element(row(session.id)).getAttribute('aria-current')).toBe('true');
+  };
+  const ask = (id: string) => act(async () => bridge.agentEvent?.({ payload: {
+    type: 'permission_requested', request: { id: 'permission', action: 'edit', session_id: id, target: 'readme.txt' },
+  } }));
+  async function start(initial: SessionDto = owner, rows = sessions, running?: SessionDto) {
+    const display = (selected: SessionDto) => ({
+      ...snapshot(selected, running === selected), sessions: rows,
+      running_session_id: running?.id ?? null, running_session_ids: running ? [running.id] : [],
+    });
+    bridge.invoke.mockImplementation(async (cmd: string, args?: { sessionId: string }) => {
+      switch (cmd) {
+        case 'bootstrap': return display(initial);
+        case 'load_session': return display(rows.find((entry) => entry.id === args?.sessionId)!);
+        case 'get_home_overview': return { workspace_path: '/work/demo', sessions: [], projects: [] };
+        case 'get_composer_menu': return { files: [], commands: [], skills: [], mcp_prompts: [] };
+        case 'reply_permission': return true;
+        case 'pending_questions': case 'pending_secret_requests': case 'list_empty_sessions': case 'list_projects': return [];
+        default: throw new Error('Unexpected native command ' + cmd);
+      }
+    });
+    saveDrafts({ [draftStorageKey(owner.id)]: 'Do not change this draft' });
+    saveQueueStore(enqueuePrompt(loadQueueStore(), worker.id, 'Earlier queued worker prompt').store);
+    await act(async () => root.render(createElement(App)));
+  }
+
+  it('opens a second-level worker from the scoped picker, jumps to its immediate parent and restores the root draft', async () => {
+    await start();
+    expect(element(row(leaf.id)).dataset.workerDepth).toBe('2');
+    expect(element(row(worker.id)).dataset.workerDepth).toBe('1');
+    const down = { ctrlKey: true, altKey: true, code: 'ArrowDown' };
+    expect(await press(element('.composer-input'), 'ArrowDown', down)).toBe(false);
+    expect(document.querySelector('.palette-panel')).toBeNull();
+    expect(await press(element(row(owner.id)), 'ArrowDown', down)).toBe(true);
+    expect(element('.palette-panel').getAttribute('aria-label')).toBe('Browse workers');
+    expect(document.querySelector(workerRow(separate.title))).toBeNull();
+    expect(element(workerRow(owner.title)).getAttribute('aria-disabled')).toBe('true');
+    await search('trace parser');
+    expect(document.querySelectorAll('.palette-worker-row')).toHaveLength(1);
+    expect(element(workerRow(leaf.title)).getAttribute('aria-description')).toContain(worker.title);
+    await press(element('.palette-panel input'), 'Enter');
+    active(leaf);
+    expect(element('.worker-transcript').textContent).toContain('Send follow-ups in the root chat');
+    expect(document.querySelector('.composer-input, .followup-queue')).toBeNull();
+    await click('.worker-transcript button:last-child');
+    active(worker);
+    expect(document.querySelector('.composer-input, .followup-queue')).toBeNull();
+    expect(await press(element(row(worker.id)), 'ArrowUp', {
+      ctrlKey: true, altKey: true, code: 'ArrowUp',
+    })).toBe(true);
+    active(owner);
+    expect(element<HTMLTextAreaElement>('.composer-input').value).toBe('Do not change this draft');
+    expect(calls('load_session').map((args) => args[1].sessionId)).toEqual([leaf.id, worker.id, owner.id]);
+    expect(calls('open_session_anywhere')).toEqual([]);
+    expect(calls('search_workspace_files')).toEqual([]);
+    expectNoSubmissions();
+  });
+
+  it('cycles within a single parent and disables mutating commands while worker copy and fork remain available', async () => {
+    await start(leaf);
+    expect(element<HTMLButtonElement>('button[aria-label="Undo"]').disabled).toBe(true);
+    expect(element<HTMLButtonElement>('button[aria-label="Redo"]').disabled).toBe(true);
+    await openCommands();
+    for (const name of ['Compact context', 'Undo latest snapshot', 'Redo', 'Rename session…']) {
+      expect(element(command(name)).getAttribute('aria-disabled')).toBe('true');
+      await click(command(name));
+    }
+    expect(element(command('Fork session')).getAttribute('aria-disabled')).toBeNull();
+    expect(element(command('Copy session ID')).getAttribute('aria-disabled')).toBeNull();
+    await click(command('Next worker'));
+    active(sibling);
+    await openCommands();
+    await click(command('Previous worker'));
+    active(leaf);
+    await openCommands();
+    await click(command('Open root chat'));
+    active(owner);
+    for (const blocked of ['undo_snapshot', 'redo_snapshot', 'compact_now', 'rename_session']) {
+      expect(calls(blocked)).toHaveLength(0);
+    }
+    expectNoSubmissions();
+  });
+
+  it('retains an active nested branch when Recent folds and shows a running sibling without cancelling', async () => {
+    localStorage.setItem('truongcode.tab-sections.v1', JSON.stringify([{
+      workspace: '/work/demo', id: 'first', name: 'Work', members: [owner.id, separate.id], recentFolded: true,
+    }]));
+    await start(leaf, sessions, sibling);
+    active(leaf);
+    expect(element(row(leaf.id)).dataset.sectionMember).toBe('first');
+    expect(element(row(sibling.id)).dataset.running).toBe('true');
+    expect(document.querySelector(row(separate.id))).toBeNull();
+    await click('.worker-picker-trigger');
+    expect(element(workerRow(sibling.title)).textContent).toContain('Running');
+    await click(workerRow(owner.title));
+    active(owner);
+    expect(calls('cancel_turn')).toHaveLength(0);
+    expectNoSubmissions();
+  });
+
+  it('holds the current transcript after a mismatched parent reply and never adopts the wrong draft', async () => {
+    await start(leaf);
+    bridge.invoke.mockResolvedValueOnce(snapshot(separate, false));
+    await click('.worker-transcript button:last-child');
+    active(leaf);
+    expect(document.querySelector('.composer-input')).toBeNull();
+    await click('.worker-transcript button:first-child');
+    active(owner);
+    expect(element<HTMLTextAreaElement>('.composer-input').value).toBe('Do not change this draft');
+    expectNoSubmissions();
+  });
+
+  it('keeps orphaned transcripts read-only and only offers one-time decisions for unknown ancestry', async () => {
+    saveAccessModes({ [owner.id]: 'acceptAll', [worker.id]: 'acceptAll', [leaf.id]: 'acceptAll' });
+    await start(leaf, [owner, leaf]);
+    active(leaf);
+    expect(element('.worker-transcript').textContent).toContain('Parent chat unavailable');
+    expect(element<HTMLButtonElement>('.worker-transcript button').disabled).toBe(true);
+    expect(document.querySelector('.composer-input, .worker-picker-trigger')).toBeNull();
+    await press(element(row(leaf.id)), 'ArrowUp', { ctrlKey: true, altKey: true, code: 'ArrowUp' });
+    expect(calls('load_session')).toHaveLength(0);
+    await ask(leaf.id);
+    const modal = element('.permission-dialog');
+    expect(modal.textContent).not.toMatch(/Accept all in this chat|Always allow|Allow always/i);
+    expect(calls('reply_permission')).toHaveLength(0);
+    expectNoSubmissions();
+  });
+
+  it('gives pending permission priority over the picker and restores only the verified root mode', async () => {
+    saveAccessModes({ [worker.id]: 'acceptAll', [leaf.id]: 'acceptAll' });
+    await start();
+    await click('.worker-picker-trigger');
+    await ask(leaf.id);
+    expect(document.querySelector('.palette-panel')).toBeNull();
+    expect(element('.permission-dialog').textContent).toContain('Accept all in this chat');
+    expect(calls('reply_permission')).toHaveLength(0);
+    await press(element(row(owner.id)), 'ArrowDown', { ctrlKey: true, altKey: true, code: 'ArrowDown' });
+    expect(document.querySelector('.palette-panel')).toBeNull();
+    expect(calls('load_session')).toHaveLength(0);
+    expectNoSubmissions();
+  });
+});

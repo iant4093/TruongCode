@@ -124,6 +124,7 @@ export function sessionMenuSections(options: SessionMenuOptions): SessionMenuSec
       id: 'rename',
       label: 'Rename',
       description: 'New title',
+      ...(options.isChild ? { disabled: true, hint: 'Worker transcripts are view-only' } : {}),
     },
     {
       id: 'fork',

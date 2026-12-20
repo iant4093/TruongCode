@@ -892,6 +892,28 @@ pub async fn move_session_targets(
     state.inner().move_session_targets(&session_id).await
 }
 
+/// Pin one selected destination and the chat family before showing the consequences.
+#[tauri::command]
+pub async fn prepare_session_move(
+    state: State<'_, Arc<AppRuntime>>,
+    session_id: String,
+    workspace_path: String,
+) -> Result<crate::dto::SessionMovePreview, String> {
+    state
+        .inner()
+        .prepare_session_move(&session_id, &workspace_path)
+        .await
+}
+
+#[tauri::command]
+pub async fn discard_session_move(
+    state: State<'_, Arc<AppRuntime>>,
+    review_id: uuid::Uuid,
+) -> Result<(), String> {
+    state.inner().discard_session_move(review_id).await;
+    Ok(())
+}
+
 /// T89: move an idle session to a known project workspace or worktree.
 /// `sessionId` / `workspacePath` are camelCase on the JS wire. Refuses a running
 /// target session (`Turn is running. Stop it first, then move the session.`)
@@ -902,10 +924,11 @@ pub async fn move_session(
     state: State<'_, Arc<AppRuntime>>,
     session_id: String,
     workspace_path: String,
+    review_id: uuid::Uuid,
 ) -> Result<WorkspaceSnapshot, String> {
     state
         .inner()
-        .move_session(&session_id, &workspace_path)
+        .move_checked(&session_id, &workspace_path, Some(review_id))
         .await
 }
 

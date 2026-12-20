@@ -91,6 +91,7 @@ import { fileQueryTarget } from '../lib/files';
 import type { SettingHit } from '../lib/settingsSearch';
 import { homeSessionProject, homeSessionTitle } from '../lib/home';
 import type { ClosedHit } from '../lib/closedTabs';
+import type { WorkerChoice } from '../lib/workerTranscript';
 
 const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
   'search-commands': Command,
@@ -136,6 +137,11 @@ const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
   'find-in-session': Search,
   'open-file': FileText,
   'toggle-files': FolderTree,
+  'worker-sessions': GitBranch,
+  'worker-parent': ArrowUp,
+  'worker-root': Home,
+  'worker-previous': ArrowUp,
+  'worker-next': ArrowDown,
   'previous-session': ArrowUp,
   'next-session': ArrowDown,
   'previous-unseen': ArrowUp,
@@ -183,6 +189,8 @@ const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
 const LISTBOX_ID = 'command-palette-listbox';
 const optionDomId = (key: string) => `palette-option-${encodeURIComponent(key)}`;
 const MODES: Record<PaletteMode, { title: string; hint: string; empty: string }> = {
+  workers: { title: 'Browse workers', hint: 'Find a worker by title or ID',
+    empty: 'Try a title, a parent chat, or the start of a session ID.' },
   closed: { title: 'Recently closed tabs', hint: 'Search recently closed tabs and recent chats',
     empty: 'Try another chat title or project name.' },
   all: { title: 'Command palette', hint: 'Search commands, files and sessions', empty: 'Try a command, file or session title.' },
@@ -199,6 +207,9 @@ function fileSearchError(reason: unknown): string {
 }
 
 export function CommandPalette({
+  workers,
+  workerBlocked,
+  onOpenWorker,
   closedSearch,
   onOpenHistory,
   watchTick = 0,
@@ -219,6 +230,7 @@ export function CommandPalette({
   onOpenFile,
   searchFiles = searchWorkspaceFiles,
 }: {
+  onOpenWorker?: (choice: WorkerChoice) => void;
   onOpenSetting?: (setting: SettingHit) => void;
   onOpenHistory?: (hit: ClosedHit, query: string) => void;
   onOpenProject?: (path: string) => void;
@@ -313,11 +325,11 @@ export function CommandPalette({
         trimmedQuery,
         pinnedIds,
         fileQuery ? fileResults : [],
-        { mode: currentMode, projects, projectBlocked, archived, recentFiles, closedSearch,
+        { mode: currentMode, projects, projectBlocked, archived, recentFiles, closedSearch, workers, workerBlocked,
           includeSettings, settingsBlocked },
       ),
     [commands, sessions, pinnedIds, trimmedQuery, fileQuery, fileResults, currentMode, projects, projectBlocked,
-      archived, recentFiles, closedSearch, includeSettings, settingsBlocked],
+      archived, recentFiles, closedSearch, workers, workerBlocked, includeSettings, settingsBlocked],
   );
   const entries = results.entries;
 
@@ -362,6 +374,8 @@ export function CommandPalette({
     if (!entry || !isPaletteEntrySelectable(entry)) return;
     if (entry.kind === 'command') {
       onCommand(entry.command.id);
+    } else if (entry.kind === 'worker') {
+      onOpenWorker?.(entry.choice);
     } else if (entry.kind === 'closed' || entry.kind === 'recent') {
       onOpenHistory?.(entry.hit, trimmedQuery);
     } else if (entry.kind === 'setting') {
@@ -436,6 +450,7 @@ export function CommandPalette({
   // not "no matches" yet — the subtle Files loading row is shown instead.
   const nothing = entries.length === 0 && !(fileQuery && filesLoading);
   const headings: Record<PaletteGroup, string> = {
+    worker: 'Chat and workers',
     closed: 'Recently closed',
     recent: 'Recent chats',
     setting: 'Settings',
@@ -515,6 +530,21 @@ export function CommandPalette({
           <span className="palette-row-label">{label}</span>
           {disabled ? <span className="palette-row-reason">{entry.disabledReason}</span>
             : group !== label && <span className="palette-row-meta">{group}</span>}
+        </div>
+      );
+    }
+    if (entry.kind === 'worker') {
+      const { title, parentTitle, running, depth } = entry.choice;
+      const description = [depth ? 'Worker of ' + parentTitle : 'Root chat', running && 'Running', entry.disabledReason]
+        .filter(Boolean).join(' · ');
+      const Icon = depth ? GitBranch : MessageSquare;
+      return (
+        <div key={key} {...common} data-worker-depth={depth} aria-label={title} aria-description={description}
+          title={title + ' — ' + description}>
+          <span className="palette-row-icon" aria-hidden="true"><Icon size={15} strokeWidth={1.7} /></span>
+          <span className="palette-row-label">{title}</span>
+          {running && <span className="palette-worker-live">Running</span>}
+          <span className="palette-row-meta">{entry.disabledReason || parentTitle || 'Root chat'}</span>
         </div>
       );
     }

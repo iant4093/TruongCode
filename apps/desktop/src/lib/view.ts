@@ -66,6 +66,8 @@ export interface ShortcutHints {
   cycleAgent: string;
   /** mod+shift+. — cycle to the previous primary agent (no-op when none). */
   reverseCycleAgent: string;
+  parentSession: string;
+  workerSessions: string;
   /** alt+up — previous top-level session in this workspace. */
   previousSession: string;
   /** alt+down — next top-level session in this workspace. */
@@ -146,6 +148,8 @@ export function shortcutHints(isMac: boolean, overrides: KeymapOverrides = {}): 
     cycleVariant: label('cycleVariant'),
     cycleAgent: label('cycleAgent'),
     reverseCycleAgent: label('reverseCycleAgent'),
+    parentSession: label('parentSession'),
+    workerSessions: label('workerSessions'),
     previousSession: label('previousSession'),
     nextSession: label('nextSession'),
     previousUnseen: label('previousUnseen'),

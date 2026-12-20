@@ -94,6 +94,7 @@ use tokio::sync::Mutex;
 mod draft_picks;
 mod reload;
 pub use draft_picks::DraftSelection;
+mod move_review;
 mod session_control;
 mod worktree_removal;
 use tokio::task::JoinHandle;
@@ -497,6 +498,7 @@ impl DesktopOptions {
 
 /// Mutable state guarded by one short-lived Tokio mutex.
 struct Inner {
+    move_slot: move_review::MoveSlot,
     draft_effort: Option<draft_picks::DraftEffort>,
     runtime: Option<Arc<Runtime>>,
     /// Displayed session (may differ from the running turn's session, T56).
@@ -581,6 +583,7 @@ struct Inner {
 impl Inner {
     fn new(mode: AgentMode) -> Self {
         Self {
+            move_slot: move_review::MoveSlot::default(),
             draft_effort: None,
             runtime: None,
             session: None,
@@ -1271,6 +1274,36 @@ fn require_primary(session: Option<&SessionRecord>) -> Result<(), String> {
     } else {
         Ok(())
     }
+}
+
+/// A primary chat may explicitly undo an edit made by its own worker. A
+/// worker transcript itself is always view-only. Validate every parent in
+/// storage so missing, cross-project and circular links cannot grant access.
+fn verify_worker_history(
+    runtime: &Runtime,
+    displayed: Option<Uuid>,
+    session: &SessionRecord,
+) -> Result<(), String> {
+    let Some(mut parent) = session.parent_id else {
+        return Ok(());
+    };
+    let mut seen = BTreeSet::from([session.id]);
+    while seen.insert(parent) {
+        let row = runtime
+            .repository
+            .get_session(parent)
+            .map_err(|_| WORKER_TRANSCRIPT)?
+            .filter(|row| row.workspace_path == runtime.workspace_key)
+            .ok_or(WORKER_TRANSCRIPT)?;
+        if let Some(next) = row.parent_id {
+            parent = next;
+        } else if Some(row.id) == displayed {
+            return Ok(());
+        } else {
+            break;
+        }
+    }
+    Err(WORKER_TRANSCRIPT.to_owned())
 }
 
 /// T65: load the persisted primary agent for `session` and fall back to Build
@@ -3953,6 +3986,7 @@ impl AppRuntime {
                 .session
                 .as_ref()
                 .ok_or("Start a conversation before renaming.")?;
+            require_primary(Some(session))?;
             let runtime = state
                 .runtime
                 .as_ref()
@@ -4071,6 +4105,16 @@ impl AppRuntime {
         session_id: &str,
         workspace_path: &str,
     ) -> Result<WorkspaceSnapshot, String> {
+        self.move_checked(session_id, workspace_path, None).await
+    }
+
+    /// Desktop IPC always requires the single-use review selected by the dialog.
+    pub(crate) async fn move_checked(
+        &self,
+        session_id: &str,
+        workspace_path: &str,
+        review_id: Option<Uuid>,
+    ) -> Result<WorkspaceSnapshot, String> {
         let target_id = parse_session_id(session_id)?;
         let raw_target = workspace_path.trim();
         if raw_target.is_empty() {
@@ -4078,7 +4122,7 @@ impl AppRuntime {
         }
         // Phase 1: validate the moved subtree is idle and claim the lifecycle
         // lock WITHOUT cancelling any turn (unrelated turns keep running).
-        let (runtime, review) = {
+        let (runtime, review, prepared) = {
             let mut state = self.inner.lock().await;
             if state.retired {
                 return Err("the TruongCode runtime has been shut down".to_owned());
@@ -4104,6 +4148,7 @@ impl AppRuntime {
                         "Could not review all affected chats. The session has not moved.".to_owned()
                     }
                 })?;
+            require_primary(Some(review.root()))?;
             if review.sessions().any(|row| {
                 state.session_turn_busy(row.id)
                     || state
@@ -4113,8 +4158,14 @@ impl AppRuntime {
             }) {
                 return Err(MOVE_SESSION_BUSY_ERROR.to_owned());
             }
+            let prepared = review_id
+                .map(|token| state.move_slot.take(token))
+                .transpose()?;
+            if let Some(guard) = &prepared {
+                guard.check(&runtime, state.session.as_ref(), &review)?;
+            }
             state.transitioning = true;
-            (runtime, review)
+            (runtime, review, prepared)
         };
         let session = review.root();
         let result: Result<(), String> = async {
@@ -4127,7 +4178,7 @@ impl AppRuntime {
                 .map_err(|error| format!("failed to list sessions: {error}"))?;
             let active_key = runtime.workspace_key.clone();
             let session_workspace = session.workspace_path.clone();
-            let requested = raw_target.to_owned();
+            let requested = workspace_path.to_owned();
             let validated = tokio::task::spawn_blocking(move || {
                 let catalog = build_move_target_catalog(
                     &sessions,
@@ -4135,14 +4186,18 @@ impl AppRuntime {
                     &session_workspace,
                     &data_dir,
                 );
-                validate_move_target(&requested, &catalog.allowed)
+                let target = validate_move_target(&requested, &catalog.allowed)?;
+                if target.key == session_workspace {
+                    return Err(MOVE_SESSION_SAME_WORKSPACE_ERROR.to_owned());
+                }
+                if let Some(guard) = prepared {
+                    guard.check_target(&catalog, &target, &requested)?;
+                }
+                Ok::<_, String>(target)
             })
             .await
             .map_err(|error| format!("Move target check failed: {error}"))??;
             let target_key = validated.key.clone();
-            if target_key == session.workspace_path {
-                return Err(MOVE_SESSION_SAME_WORKSPACE_ERROR.to_owned());
-            }
 
             // Phase 3: if the displayed session moves with this subtree, build
             // the target display runtime BEFORE committing the DB move.
@@ -4180,7 +4235,7 @@ impl AppRuntime {
                 {
                     Err("The destination or workspace changed. Review the move again.".to_owned())
                 } else {
-                    runtime.repository.move_session_if_current(&review, &target_key).map_err(|error| {
+                    runtime.repository.move_session_if_current_and(&review, &target_key, || validated.directory.is_current()).map_err(|error| {
                         match error {
                             opencode_storage::repository::StorageError::SessionMoveChanged(_) =>
                                 "The chat, its workers or its undo history changed. Review the move again.".to_owned(),
@@ -4697,6 +4752,7 @@ impl AppRuntime {
                     .clone()
                     .ok_or_else(|| "There is no active session to rewind.".to_owned())?
             };
+            require_primary(Some(&active))?;
             if active.id != target_id {
                 return Err(format!(
                     "session `{target_id}` is not the active session; open it before rewinding"
@@ -7838,12 +7894,13 @@ impl AppRuntime {
             ),
             None => None,
         };
-        let (runtime, target) = {
+        let (runtime, target, displayed) = {
             let mut state = self.inner.lock().await;
             if state.retired {
                 return Err("the TruongCode runtime has been shut down".to_owned());
             }
-            if state.transitioning {
+            state.check_worktree_removal()?;
+            if state.transitioning || state.display_switching {
                 return Err(
                     "another workspace operation is in progress; try again in a moment".to_owned(),
                 );
@@ -7874,8 +7931,9 @@ impl AppRuntime {
                     SnapshotDirection::Undo => "no active session to undo".to_owned(),
                     SnapshotDirection::Redo => "no active session to redo".to_owned(),
                 })?;
+            require_primary(state.session.as_ref())?;
             state.transitioning = true;
-            (runtime, target)
+            (runtime, target, state.session.as_ref().map(|row| row.id))
         };
         let result =
             async {
@@ -7890,6 +7948,7 @@ impl AppRuntime {
                         session.workspace_path
                     ));
                 }
+                verify_worker_history(&runtime, displayed, &session)?;
                 let outcome =
                     match direction {
                         SnapshotDirection::Undo => undo_last_snapshot(&runtime, target)

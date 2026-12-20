@@ -204,7 +204,25 @@ impl SqliteRepository {
         review: &SessionMoveReview,
         workspace_path: impl Into<String>,
     ) -> Result<SessionMoveOutcome, StorageError> {
-        self.commit_move(review.root.id, workspace_path.into(), Some(review))
+        self.move_session_if_current_and(review, workspace_path, || true)
+    }
+
+    /// Apply a user-reviewed move only while the selected directory still
+    /// matches its open handle. The callback runs under the write lock just
+    /// before commit. It must not re-enter the repository.
+    pub fn move_session_if_current_and(
+        &self,
+        review: &SessionMoveReview,
+        workspace_path: impl Into<String>,
+        destination_current: impl FnOnce() -> bool,
+    ) -> Result<SessionMoveOutcome, StorageError> {
+        self.guarded_move(
+            review.root.id,
+            workspace_path.into(),
+            Some(review),
+            None,
+            destination_current,
+        )
     }
 
     /// A move on behalf of another primary must start from a Build chat

@@ -2,14 +2,14 @@
 // (and the tab → Session actions menu). Loads the host's safe target catalog
 // (`move_session_targets`), groups locations by project (project root + Git
 // worktrees), marks the session's current workspace `Current` and disabled,
-// and confirms with `onConfirm(targetPath)`. A running target session cannot
+// and confirms with `onConfirm(targetPath, reviewId)`. A running target session cannot
 // confirm (disabled + `Stop the turn before moving` hint). Inline loading,
 // empty, load-error/Retry, warning/Retry, busy and host-error states match the
 // template alertdialog styling; Esc/backdrop cancel when idle, Tab is trapped
 // and the first selectable radio receives focus for keyboard picking.
 import { useEffect, useRef, useState } from 'react';
 import { GitBranch, Folder, FolderInput, Info, RefreshCw } from 'lucide-react';
-import type { MoveTargets } from '../contract';
+import type { MoveTargets, SessionMovePreview } from '../contract';
 import { describeError } from '../lib/format';
 import {
   MOVE_BUSY_HINT,
@@ -29,6 +29,9 @@ import { Spinner } from './ui';
 
 export function MoveSessionModal({
   sessionTitle,
+  sessionId,
+  prepare,
+  discard,
   workspacePath,
   running,
   busy,
@@ -39,6 +42,9 @@ export function MoveSessionModal({
 }: {
   /** Display title of the session being moved. */
   sessionTitle: string;
+  sessionId: string;
+  prepare: (sessionId: string, path: string) => Promise<SessionMovePreview>;
+  discard: (reviewId: string) => Promise<void>;
   /** The session's current workspace (fallback copy while loading). */
   workspacePath: string;
   /** T89: the target session owns a running/starting turn — confirm disabled. */
@@ -50,7 +56,7 @@ export function MoveSessionModal({
   /** Load `move_session_targets`; called on mount and by every Retry. */
   loadTargets: () => Promise<MoveTargets>;
   onCancel: () => void;
-  onConfirm: (targetPath: string) => void | Promise<void>;
+  onConfirm: (targetPath: string, reviewId: string) => void | Promise<void>;
 }) {
   const panelRef = useRef<HTMLDivElement>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
@@ -68,7 +74,10 @@ export function MoveSessionModal({
   const loadSequenceRef = useRef(0);
   const initialFocusRef = useRef(false);
 
-  const title = sessionTitle.trim().length > 0 ? sessionTitle.trim() : 'Untitled session';
+  const [prepared, setPrepared] = useState<SessionMovePreview | null>(null);
+  const [reviewError, setReviewError] = useState<string | null>(null);
+  const [reviewNonce, setReviewNonce] = useState(0);
+  const submitted = useRef<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -192,7 +201,47 @@ export function MoveSessionModal({
   const options = moveTargetOptions(targets);
   const hasTargets = hasSelectableMoveTargets(targets);
   const selectionError = moveSelectionError(targets, selectedPath);
+  const branch = options.find((item) => item.location.path === selectedPath)?.location.branch;
+  useEffect(() => {
+    setPrepared(null);
+    setReviewError(null);
+    if (!targets || !selectedPath || selectionError || loadError || loading || busy || running) return;
+    if (targets.session_id !== sessionId) {
+      setReviewError('This chat changed. Reopen the move dialog.');
+      return;
+    }
+    let stale = false;
+    let token: string | null = null;
+    const release = (id: string) => { void discard(id).catch(() => undefined); };
+    void prepare(sessionId, selectedPath).then((value) => {
+      token = value.review_id;
+      if (stale) {
+        if (token) release(token);
+        return;
+      }
+      if (!token || typeof token !== 'string' || value.session_id !== sessionId ||
+          value.source !== targets.workspace_path || value.destination !== selectedPath || value.branch !== branch ||
+          typeof value.title !== 'string' ||
+          ![value.workers, value.snapshots].every((n) => Number.isSafeInteger(n) && n >= 0)) {
+        setReviewError('The chat or destination changed. Refresh the locations to review again.');
+        return;
+      }
+      setPrepared(value);
+    }).catch(() => {
+      if (!stale) setReviewError('Could not verify the chat and destination. Refresh and try again.');
+    });
+    return () => {
+      stale = true;
+      if (token && token !== submitted.current) release(token);
+    };
+  }, [prepare, discard, targets, sessionId, selectedPath, branch, selectionError, loadError,
+      loading, busy, running, reviewNonce]);
+
+  const review = prepared?.session_id === sessionId && prepared.destination === selectedPath &&
+    prepared.source === targets?.workspace_path && prepared.branch === branch ? prepared : null;
+  const title = (review?.title ?? sessionTitle).trim() || 'Untitled session';
   const confirmDisabled =
+    review === null || submitted.current === review.review_id ||
     busy ||
     running ||
     loading ||
@@ -213,8 +262,14 @@ export function MoveSessionModal({
           : 'Choose a target location first';
 
   function submit() {
-    if (confirmDisabled || selectedPath === null) return;
-    void onConfirm(selectedPath);
+    if (confirmDisabled || selectedPath === null || !review || submitted.current === review.review_id) return;
+    submitted.current = review.review_id;
+    setPrepared(null);
+    void Promise.resolve(onConfirm(selectedPath, review.review_id)).finally(() => {
+      // A failed move still consumes the review. Always request a fresh
+      // comparison before offering another attempt.
+      setReviewNonce((value) => value + 1);
+    });
   }
 
   return (
@@ -410,6 +465,21 @@ export function MoveSessionModal({
             </p>
           )}
 
+        {!busy && !running && !loading && !loadError && !selectionError && selectedPath && (
+          <div className="move-session-impact" role="status" id="move-session-impact">
+            {reviewError ? (
+              <>
+                <span>{reviewError}</span>
+                <button type="button" className="button" onClick={retry}>Refresh</button>
+              </>
+            ) : review ? (
+              <span>
+                {review.workers} worker {review.workers === 1 ? 'chat moves' : 'chats move'} with this session.
+                {' '}{review.snapshots} undo {review.snapshots === 1 ? 'point will' : 'points will'} be cleared.
+              </span>
+            ) : <span>Checking workers and undo history…</span>}
+          </div>
+        )}
         <p id="move-session-note" className="move-session-note">
           <Info size={13} aria-hidden="true" />
           <span>{MOVE_HISTORY_NOTE}</span>
@@ -439,6 +509,7 @@ export function MoveSessionModal({
             onClick={submit}
             disabled={confirmDisabled}
             title={confirmTitle}
+            aria-describedby={review ? 'move-session-impact move-session-note' : 'move-session-note'}
             data-testid="move-session-confirm"
             data-target-path={selectedPath ?? undefined}
           >

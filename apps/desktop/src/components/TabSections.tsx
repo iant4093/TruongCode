@@ -199,7 +199,9 @@ export function sectionRecent(
   render: (row: SidebarSessionRow, props: SectionRowProps) => ReactNode,
 ) {
   return sectionRows(rows, controls, 'recent', (row) => {
-    const owner = controls?.owners.get(row.session.parent_id ?? row.session.id);
+    const root = row.rootId === undefined ? row.session.parent_id ?? row.session.id : row.rootId;
+    if (!root) return null;
+    const owner = controls?.owners.get(root);
     return owner?.workspace === row.workspacePath ? owner : null;
   }, (row) => row.isChild, keep, unread, render);
 }

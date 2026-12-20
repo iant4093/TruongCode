@@ -2661,6 +2661,25 @@ export function listMoveTargets(sessionId: string): Promise<MoveTargets> {
   return invoke<MoveTargets>('move_session_targets', { sessionId });
 }
 
+export interface SessionMovePreview {
+  review_id: string;
+  session_id: string;
+  title: string;
+  source: string;
+  destination: string;
+  branch: string | null;
+  workers: number;
+  snapshots: number;
+}
+
+export function prepareSessionMove(sessionId: string, workspacePath: string): Promise<SessionMovePreview> {
+  return invoke<SessionMovePreview>('prepare_session_move', { sessionId, workspacePath });
+}
+
+export function discardSessionMove(reviewId: string): Promise<void> {
+  return invoke<void>('discard_session_move', { reviewId });
+}
+
 /**
  * T89: move an idle session (and its subagent children) to a known project
  * workspace or worktree. The host validates the target against the move
@@ -2673,8 +2692,9 @@ export function listMoveTargets(sessionId: string): Promise<MoveTargets> {
 export function moveSession(
   sessionId: string,
   workspacePath: string,
+  reviewId: string,
 ): Promise<WorkspaceSnapshot> {
-  return invoke<WorkspaceSnapshot>('move_session', { sessionId, workspacePath });
+  return invoke<WorkspaceSnapshot>('move_session', { sessionId, workspacePath, reviewId });
 }
 
 export function listModels(): Promise<ModelDto[]> {

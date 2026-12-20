@@ -6069,6 +6069,17 @@ html[data-reduce-motion='true'] .tool-result-image-loading {
   font-size: 11.5px;
 }
 
+.move-session-impact {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.45;
+}
+
 .move-session-note {
   display: flex;
   align-items: flex-start;
@@ -27125,4 +27136,26 @@ html[data-resolved-scheme='light'] .websearch-result-fallback {
   display: flex;
   justify-content: flex-end;
   gap: 8px;
+}
+
+/* Nested worker transcripts. Bound indentation for imported trees so the
+   title still fits in the 208px sidebar. */
+.session-row.is-child[data-worker-depth]:not([data-worker-depth='0'], [data-worker-depth='1']) {
+  padding-left: 38px;
+}
+.session-row.is-child[data-section-member][data-worker-depth]:not([data-worker-depth='0'], [data-worker-depth='1']) {
+  padding-left: 48px;
+}
+.palette-worker-row[data-worker-depth='1'] { padding-left: 24px; }
+.palette-worker-row:not([data-worker-depth='0'], [data-worker-depth='1']) { padding-left: 38px; }
+.palette-worker-row .palette-row-meta {
+  max-width: 36%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.palette-worker-live {
+  flex: none;
+  color: var(--ok);
+  font-size: 11px;
 }

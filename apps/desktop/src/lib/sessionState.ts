@@ -1,3 +1,5 @@
+import { sessionDescendants } from './sessionTree';
+
 // Presentation-only local session state (T20 + T31): pinned, archived, unread,
 // muted and hidden session ids.
 //
@@ -340,24 +342,8 @@ export function filterVisibleSessions<T extends { id: string; parent_id: string 
   keepId: string | null = null,
   pendingDeletedIds: readonly string[] = [],
 ): T[] {
-  const archived = new Set(state.archived);
-  const hidden = new Set(state.hidden);
-  const pending = new Set(pendingDeletedIds);
-  if (archived.size === 0 && hidden.size === 0 && pending.size === 0) return [...sessions];
-  return sessions.filter((session) => {
-    if (session.id === keepId && !pending.has(session.id)) return true;
-    if (archived.has(session.id) || hidden.has(session.id) || pending.has(session.id)) {
-      return false;
-    }
-    if (session.parent_id !== null) {
-      if (
-        archived.has(session.parent_id) ||
-        hidden.has(session.parent_id) ||
-        pending.has(session.parent_id)
-      ) {
-        return false;
-      }
-    }
-    return true;
-  });
+  if (!state.archived.length && !state.hidden.length && !pendingDeletedIds.length) return [...sessions];
+  const pending = sessionDescendants(sessions, pendingDeletedIds);
+  const hidden = sessionDescendants(sessions, [...state.archived, ...state.hidden]);
+  return sessions.filter(({ id }) => !pending.has(id) && (id === keepId || !hidden.has(id)));
 }

@@ -115,7 +115,7 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     return patch.keymapOverrides;
   }
 
-  it('renders six groups, 60 editable rows and 10 fixed rows with no edit controls on fixed rows', () => {
+  it('renders six groups, 62 editable rows and 10 fixed rows with no edit controls on fixed rows', () => {
     renderPanel();
     expect(Array.from(container.querySelectorAll('.shortcut-group-title')).map((el) => el.textContent?.trim())).toEqual([
       'General',
@@ -127,7 +127,7 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     ]);
     const editable = container.querySelectorAll('.shortcut-edit-row');
     const fixed = container.querySelectorAll('.shortcut-fixed-row');
-    expect(editable).toHaveLength(60);
+    expect(editable).toHaveLength(62);
     expect(fixed).toHaveLength(10);
     // Default palette row shows the current keycaps (⌘K + ⇧⌘P) and the action buttons.
     const palette = row('commandPalette');
@@ -210,7 +210,7 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
       expect(visible()).toEqual([]);
       expect(container.querySelector('.shortcut-filter-count')?.textContent).toBe('No shortcuts match');
       click(button('[aria-label="Clear shortcut filter"]'));
-      expect(visible()).toHaveLength(70);
+      expect(visible()).toHaveLength(72);
       expect(document.activeElement).toBe(search());
       expect(changes).toEqual([]);
       expect(toasts).toEqual([]);
@@ -245,7 +245,7 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     click(find());
     filterKey('Backspace');
     expect(search().value).toBe('');
-    expect(visible()).toHaveLength(70);
+    expect(visible()).toHaveLength(72);
     expect(changes).toEqual([]);
   });
 

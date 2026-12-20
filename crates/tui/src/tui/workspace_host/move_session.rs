@@ -124,7 +124,9 @@ impl Host {
             let outcome = self
                 .runtime
                 .repository
-                .move_session_if_current(&review.family, &selected.workspace_path)
+                .move_session_if_current_and(&review.family, &selected.workspace_path, || {
+                    review.directory.is_current()
+                })
                 .map_err(|_| MODIFIED)?;
             Ok((next, outcome))
         }

@@ -81,9 +81,8 @@ export interface InboxWaitingSource {
  *
  *  * A subagent child (in the active board list) resolves to its root chat via
  *    the existing `rootSessionIdFor` parent walk.
- *  * An id that is not in the displayed board belongs to the single running
- *    turn's subtree (T64: the running turn can live in another workspace while
- *    another session/workspace is displayed) → the running session root.
+ *  * In legacy single-turn snapshots an id outside the board belongs to the running
+ *    turn's subtree. Concurrent snapshots require known ancestry or an exact running id.
  *  * Approval wins over a question when both target the same root (OpenCode's
  *    permission → form → busy precedence).
  *
@@ -117,7 +116,7 @@ export function resolveInboxWaitingSignals(input: {
       // (legacy); with several runs and an unknown child we keep the raw id.
       if (runningIds.includes(source.sessionId)) {
         root = source.sessionId;
-      } else if (runningIds.length === 1) {
+      } else if (input.runningSessionIds === undefined && runningIds.length === 1) {
         root = runningIds[0] ?? source.sessionId;
       }
     }

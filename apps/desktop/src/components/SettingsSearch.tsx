@@ -45,8 +45,13 @@ export function SettingsSearch({ activeTab, onSelectTab, reveal }: {
     if (!panel) return;
     const element = settingsTarget(panel, target.label);
     // Wait for SettingsView to reset the scroll position after a tab switch.
+    const previousFocus = document.activeElement;
     const frame = requestAnimationFrame(() => {
       if (!panel.isConnected || document.querySelector('[aria-modal="true"]')) return;
+      // A newer interaction (especially Find by key) owns its focus. Blurring
+      // a capture field here would also send the next key to the workbench.
+      const current = document.activeElement;
+      if (current && current !== document.body && (current !== previousFocus || panel.contains(current))) return;
       panel.focus({ preventScroll: true });
       element.scrollIntoView?.({ block: 'center' });
       element.classList.add('settings-search-highlight');

@@ -694,6 +694,7 @@ function SidebarImpl({
             muted ? ' is-muted' : ''
           }${running ? ' is-running' : ''}${stopping ? ' is-stopping' : ''}`}
           aria-current={active ? 'true' : undefined}
+          data-worker-depth={row.isChild ? row.depth : undefined}
           data-session-id={row.session.id}
           data-project-path={row.workspacePath}
           data-unread={unread ? 'true' : undefined}

@@ -160,6 +160,8 @@ const MAC_KEYS: Record<KeymapActionId, string[]> = {
   nextTab: ['⌥⌘→', '⌃Tab'],
   prevTab: ['⌥⌘←', '⌃⇧Tab'],
   toggleSidebar: ['⇧⌘B'],
+  parentSession: ['⌥⌘↑'],
+  workerSessions: ['⌥⌘↓'],
   previousSession: ['⌥↑'],
   nextSession: ['⌥↓'],
   previousUnseen: ['⌥⇧↑'],
@@ -223,6 +225,8 @@ const OTHER_KEYS: Record<KeymapActionId, string[]> = {
   nextTab: ['Ctrl+Alt+→', 'Ctrl+Tab'],
   prevTab: ['Ctrl+Alt+←', 'Ctrl+Shift+Tab'],
   toggleSidebar: ['Ctrl+Shift+B'],
+  parentSession: ['Ctrl+Alt+↑'],
+  workerSessions: ['Ctrl+Alt+↓'],
   previousSession: ['Alt+↑'],
   nextSession: ['Alt+↓'],
   previousUnseen: ['Alt+Shift+↑'],
@@ -290,6 +294,8 @@ describe('action registry', () => {
       'cycleAgent',
       'reverseCycleAgent',
       'toggleAutoAccept',
+      'parentSession',
+      'workerSessions',
       'previousSession',
       'nextSession',
       'previousUnseen',
@@ -309,7 +315,8 @@ describe('action registry', () => {
     // T271: Add selection to chat from a source file.
     // T278: Back, Forward, MCP servers and Providers.
     // T285: nine independently rebindable model presets.
-    expect(ACTION_IDS).toHaveLength(60);
+    // T516 adds two worker navigation shortcuts.
+    expect(ACTION_IDS).toHaveLength(62);
     expect(KEYMAP_GROUPS.map((group) => group.title)).toEqual([
       'General',
       'Tabs',
@@ -1350,6 +1357,8 @@ describe('fixed shortcut helpers (hardcoded in App, never editable)', () => {
           action.id === 'jumpMessage' ||
           action.id === 'previousMessage' ||
           action.id === 'nextMessage' ||
+          action.id === 'workerSessions' ||
+          action.id === 'parentSession' ||
           action.id === 'previousSession' ||
           action.id === 'nextSession' ||
           action.id === 'previousUnseen' ||
@@ -1451,7 +1460,7 @@ describe('Settings → Shortcuts model', () => {
       'Models',
       'Terminal',
     ]);
-    expect(shortcutRowCounts(mac)).toEqual({ editable: 60, fixed: 10 });
+    expect(shortcutRowCounts(mac)).toEqual({ editable: 62, fixed: 10 });
     for (const group of mac) {
       for (const row of group.rows) {
         if (row.kind === 'action') {
@@ -1466,7 +1475,7 @@ describe('Settings → Shortcuts model', () => {
       }
     }
     const other = shortcutGroups(false);
-    expect(shortcutRowCounts(other)).toEqual({ editable: 60, fixed: 11 });
+    expect(shortcutRowCounts(other)).toEqual({ editable: 62, fixed: 11 });
     expect(other.flatMap((group) => group.rows).find((row) =>
       row.kind === 'fixed' && row.id === 'searchClosedTabs')?.keys).toEqual(['Ctrl+H']);
     for (const group of other) {
@@ -1829,6 +1838,27 @@ describe('Quick switcher shortcuts', () => {
       expect(resolveKeymapAction(eventFor('Mod+Alt+O', mac), effectiveKeymap(migrated, mac), mac)).toBe('commandPalette');
       expect(checkKeymapChord('Mod+Alt+O', 'newSession', null, {}, mac)).toMatchObject({
         kind: 'conflict', actionId: 'selectDraftWorkspace',
+      });
+    }
+  });
+
+  it('keeps worker navigation distinct from session, unread and tab shortcuts and preserves older bindings', () => {
+    for (const mac of [true, false]) {
+      const resolve = (chord: string, saved = {}) =>
+        resolveKeymapAction(eventFor(chord, mac), effectiveKeymap(saved, mac), mac);
+      expect(resolve('Mod+Alt+ArrowDown')).toBe('workerSessions');
+      expect(resolve('Mod+Alt+ArrowUp')).toBe('parentSession');
+      expect(resolve('Alt+ArrowDown')).toBe('nextSession');
+      expect(resolve('Alt+Shift+ArrowUp')).toBe('previousUnseen');
+      expect(resolve('Mod+Alt+ArrowRight')).toBe('nextTab');
+      const saved = { commandPalette: ['Mod+Alt+ArrowDown', 'Mod+Alt+ArrowUp'] };
+      const migrated = sanitizeKeymapOverrides(saved, mac);
+      expect(migrated).toEqual({ ...saved, workerSessions: [], parentSession: [] });
+      expect(resolve('Mod+Alt+ArrowUp', migrated)).toBe('commandPalette');
+      expect(resolve('F7', { workerSessions: ['F7'] })).toBe('workerSessions');
+      expect(resolve('Mod+Alt+ArrowUp', { parentSession: [] })).toBeNull();
+      expect(checkKeymapChord('Mod+Alt+ArrowDown', 'parentSession', null, {}, mac)).toMatchObject({
+        kind: 'conflict', actionId: 'workerSessions',
       });
     }
   });

@@ -20,7 +20,7 @@ async function withShortcuts(check: (controls: {
   key: (target: EventTarget, key: string, ctrlKey?: boolean) => PromiseLike<void>;
   type: (selector: string, text: string) => PromiseLike<void>;
   viaPalette: () => Promise<void>;
-}) => Promise<void>) {
+}) => Promise<void>, beforeReveal?: () => void) {
   const displayed = snapshot();
   const beforeScroll = Element.prototype.scrollIntoView;
   const container = document.createElement('div');
@@ -59,6 +59,7 @@ async function withShortcuts(check: (controls: {
   };
   try {
     await act(async () => root.render(createElement(App)));
+    beforeReveal?.();
     await viaPalette();
     expect(get('#settings-tab-shortcuts').getAttribute('aria-selected')).toBe('true');
     await check({ get, key, type, viaPalette });
@@ -101,6 +102,38 @@ it('reveals filtered shortcuts from Settings and the switcher and never launches
     expect(loadPreferences().keymapOverrides).toEqual({});
     expect(host.invoke.mock.calls.some(([command]) =>
       ['send_prompt', 'terminal_open', 'reply_permission', 'terminal_write'].includes(command))).toBe(false);
+  });
+});
+
+it.each(['before key', 'before repeat'])('keeps shortcut capture when the search frame arrives %s', async (timing) => {
+  const frames = new Map<number, FrameRequestCallback>();
+  let serial = 0;
+  await withShortcuts(async ({ get, key }) => {
+    const input = get('[aria-label="Filter keyboard shortcuts"]');
+    await act(async () => get('[aria-label="Find by key"]').click());
+    expect(document.activeElement).toBe(input);
+    if (timing === 'before repeat') await key(input, 'k', true);
+    expect(frames.size).toBeGreaterThan(0);
+    await act(async () => {
+      for (const [id, frame] of [...frames]) {
+        if (frames.delete(id)) frame(performance.now());
+      }
+    });
+    expect(document.activeElement).toBe(input);
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'k', ctrlKey: true, repeat: timing === 'before repeat', bubbles: true, cancelable: true,
+      }));
+    });
+    expect(get('.palette-search-input')).toBeNull();
+    expect(get('[data-shortcut-row="commandPalette"]')).not.toBeNull();
+    expect(get('[data-shortcut-row="terminalLeader"]')).toBeNull();
+  }, () => {
+    vi.stubGlobal('requestAnimationFrame', (fn: FrameRequestCallback) => {
+      frames.set(++serial, fn);
+      return serial;
+    });
+    vi.stubGlobal('cancelAnimationFrame', (id: number) => frames.delete(id));
   });
 });
 

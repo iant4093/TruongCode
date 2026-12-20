@@ -6,6 +6,8 @@
 // `CommandPalette.tsx` and `App.tsx`.
 
 import type { HomeSession, WorkspaceFileMatch } from '../contract';
+import type { WorkerChoice, WorkerFamily } from './workerTranscript';
+import { sessionDescendants } from './sessionTree';
 import { closedSearchRows, type ClosedSearch, type ClosedHit } from './closedTabs';
 import { homeSessionProject, homeSessionTitle, sortHomeSessions } from './home';
 import { orderPinnedFirst } from './sessionState';
@@ -25,7 +27,7 @@ export const PALETTE_FILE_LIMIT = 8;
 /** T69: debounce before the palette asks the host for workspace file matches. */
 export const PALETTE_FILE_DEBOUNCE_MS = 150;
 
-export type PaletteMode = 'all' | 'commands' | 'quick' | 'projects' | 'archived' | 'closed';
+export type PaletteMode = 'all' | 'commands' | 'quick' | 'projects' | 'archived' | 'closed' | 'workers';
 
 export const PALETTE_PROJECT_LIMIT = 5;
 
@@ -36,6 +38,11 @@ export type PaletteCommandId =
   | 'find-in-session'
   | 'open-file'
   | 'toggle-files'
+  | 'worker-sessions'
+  | 'worker-parent'
+  | 'worker-root'
+  | 'worker-previous'
+  | 'worker-next'
   | 'previous-session'
   | 'next-session'
   | 'previous-unseen'
@@ -141,6 +148,8 @@ export interface PaletteCommandInput {
   fast?: { armed: boolean; blocked?: string };
   archived?: boolean;
   worker?: boolean;
+  family?: WorkerFamily;
+  workerBlocked?: string;
   autoAccept?: boolean;
   workspaceAccess?: { label: string; blocked?: string };
   hasProject?: boolean;
@@ -182,6 +191,7 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
   const { hints, hasSession, busy, inspectorOpen, canPrevious, canNext, canUnseen, canCycleVariant } =
     input;
   const noSession = hasSession ? undefined : 'No active session';
+  const primaryOnly = noSession ?? (input.worker ? 'Open a primary chat' : undefined);
   const busyReason = busy ? 'Unavailable while a turn is running' : undefined;
   const titleBlocked = noSession ?? busyReason ?? input.titleGenerationBlocked;
   const speedBlocked = input.worker ? 'Open a primary chat' : busyReason ??
@@ -321,8 +331,8 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
       description: 'Rename thread',
       keywords: ['title', 'edit', 'name'],
       shortcut: hints.rename,
-      disabled: !hasSession,
-      disabledReason: noSession,
+      disabled: !!primaryOnly,
+      disabledReason: primaryOnly,
     },
     {
       id: 'generate-title',
@@ -385,16 +395,16 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
       label: 'Undo latest snapshot',
       description: 'Restore latest snapshot',
       keywords: ['restore', 'revert', 'rollback', 'files'],
-      disabled: !hasSession || busy,
-      disabledReason: noSession ?? busyReason,
+      disabled: !!primaryOnly || busy,
+      disabledReason: primaryOnly ?? busyReason,
     },
     {
       id: 'redo',
       label: 'Redo',
       description: 'Redo the last undone snapshot',
       keywords: ['redo', 'restore', 'snapshot', 'reapply', 'files'],
-      disabled: !hasSession || busy,
-      disabledReason: noSession ?? busyReason,
+      disabled: !!primaryOnly || busy,
+      disabledReason: primaryOnly ?? busyReason,
     },
     {
       id: 'toggle-inspector',
@@ -432,8 +442,8 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
       label: 'Compact context',
       description: 'Summarize the conversation into a compaction block',
       keywords: ['summarize', 'compress', 'summarise', 'context'],
-      disabled: !hasSession || busy,
-      disabledReason: noSession ?? busyReason,
+      disabled: !!primaryOnly || busy,
+      disabledReason: primaryOnly ?? busyReason,
     },
     {
       id: 'open-model',
@@ -533,13 +543,31 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
     },
   ];
   const locked = input.settingsLocked ? 'Another action is in progress' : undefined;
-  const primaryOnly = noSession ?? (input.worker ? 'Open a primary chat' : undefined);
   const agentBlocked = input.agentBlocked ?? locked ?? busyReason ?? (input.canCycleAgent ? undefined : 'No other primary agent');
   const tabBlocked = locked ?? (input.hasOtherTabs ? undefined : 'No other tab');
   const add = (
     id: PaletteCommandId, label: string, description: string, keywords: string[],
     shortcut?: string, blocked?: string,
   ) => commands.push({ id, label, description, keywords, shortcut, disabled: !!blocked, disabledReason: blocked });
+  if (input.family?.rows.length) {
+    const blocked = input.workerBlocked ?? locked;
+    add('worker-sessions', 'Browse workers…', 'Search this chat and its worker transcripts',
+      ['subagents', 'child', 'session.child.first'], hints.workerSessions, blocked);
+    if (input.family.parent) {
+      add('worker-parent', 'Open parent chat', 'Go up one level from this worker',
+        ['subagent', 'session.parent'], hints.parentSession, blocked);
+    }
+    if (input.family.root) {
+      add('worker-root', 'Open root chat', 'Return to the primary chat to send follow-ups',
+        ['worker', 'subagent', 'session.root'], undefined, blocked);
+    }
+    if (input.family.previous && input.family.next) {
+      add('worker-previous', 'Previous worker', 'Open the previous worker with this parent',
+        ['sibling', 'subagent', 'session.child.previous'], undefined, blocked);
+      add('worker-next', 'Next worker', 'Open the next worker with this parent',
+        ['sibling', 'subagent', 'session.child.next'], undefined, blocked);
+    }
+  }
   add('search-commands', 'Search commands…', 'Show only actions', ['actions', 'commands.search'], hints.searchCommands);
   add('select-project', 'Select project…', 'Search by name or path', ['workspace', 'project.select'], hints.projectSwitch, locked);
   if (input.draftWorktree && !hasSession && !input.worker) {
@@ -667,6 +695,7 @@ export function filterPaletteSessions(
 }
 
 export type PaletteEntry =
+  | { kind: 'worker'; choice: WorkerChoice; disabledReason?: string }
   | { kind: 'closed'; hit: ClosedHit }
   | { kind: 'recent'; hit: ClosedHit }
   | { kind: 'setting'; setting: SettingHit; disabledReason?: string }
@@ -677,6 +706,7 @@ export type PaletteEntry =
 
 /** Stable React key / aria option id for an entry. */
 export function paletteEntryKey(entry: PaletteEntry): string {
+  if (entry.kind === 'worker') return 'worker:' + entry.choice.id;
   if (entry.kind === 'closed') return 'closed:' + entry.hit.tab?.id;
   if (entry.kind === 'recent') return 'recent:' + entry.hit.sessionId;
   if (entry.kind === 'setting') return 'setting:' + entry.setting.tab + ':' + entry.setting.label;
@@ -689,7 +719,7 @@ export function paletteEntryKey(entry: PaletteEntry): string {
 /** Session and file rows are always selectable; commands only when enabled. */
 export function isPaletteEntrySelectable(entry: PaletteEntry): boolean {
   if (entry.kind === 'closed' || entry.kind === 'recent') return !entry.hit.disabledReason;
-  if (entry.kind === 'project' || entry.kind === 'setting') return !entry.disabledReason;
+  if (entry.kind === 'project' || entry.kind === 'setting' || entry.kind === 'worker') return !entry.disabledReason;
   return entry.kind !== 'command' || entry.command.disabled !== true;
 }
 
@@ -706,6 +736,8 @@ export function boundPaletteFiles(
 }
 
 export interface PaletteScope {
+  workers?: readonly WorkerChoice[];
+  workerBlocked?: string;
   closedSearch?: ClosedSearch;
   includeSettings?: boolean;
   settingsBlocked?: string;
@@ -740,6 +772,22 @@ export function paletteResults(
   scope: PaletteScope = {},
 ): PaletteResults {
   const { mode = 'all' } = scope;
+  if (mode === 'workers') {
+    const workers = scope.workers ?? [];
+    const needle = query.trim().normalize().toLowerCase();
+    const hits = sessionDescendants(
+      workers.map((row) => ({ id: row.id, parent_id: row.parentId })),
+      workers.filter((row) => row.title.normalize().toLowerCase().includes(needle) ||
+        row.id.toLowerCase().startsWith(needle)).map((row) => row.id),
+    );
+    return {
+      order: ['worker'], projects: [], commands: [], sessions: [], files: [],
+      entries: workers.filter((row) => hits.has(row.id)).map((choice) => ({
+        kind: 'worker', choice,
+        disabledReason: choice.id === choice.sourceId ? 'Current' : scope.workerBlocked,
+      })),
+    };
+  }
   if (mode === 'closed') {
     const hits = scope.closedSearch ? closedSearchRows(sessions, query, scope.closedSearch) : [];
     return {
@@ -777,7 +825,7 @@ export function paletteResults(
     ? ['project', 'session', 'setting', 'file', 'command']
     : ['command', 'setting', 'file', 'session'];
   const groups = { command: commandEntries, file: fileEntries, project: projects, session: sessionEntries,
-    setting: settingEntries, closed: [], recent: [] };
+    setting: settingEntries, closed: [], recent: [], worker: [] };
   return {
     order,
     commands: matchedCommands,

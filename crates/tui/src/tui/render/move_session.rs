@@ -52,6 +52,7 @@ fn content(bounds: Rect, review: &MoveReview, theme: &Theme) -> Option<Vec<Line<
         Line::raw(format!("Workers moving with this chat · {workers}")),
         Line::raw(format!("Undo points to discard · {snapshots}")),
         Line::raw("Files stay in place. Destination settings apply."),
+        Line::raw("Clears folder, effort overrides and worker names."),
     ];
     lines.extend(path_rows(
         "To  ",
