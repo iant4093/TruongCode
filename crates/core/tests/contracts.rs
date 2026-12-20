@@ -316,6 +316,7 @@ fn agent_event_wire_tags_and_round_trips_cover_every_variant() {
             mode: AgentMode::Build,
             model_id: "test".into(),
             created_at: 1,
+            message_id: Some(message_id),
             prompt: Some("Inspect changes".into()),
         },
         AgentEvent::SessionUpdated {

@@ -37,7 +37,7 @@ pub enum AgentEvent {
     },
     /// A user-approved handoff to another primary chat. Unlike an ordinary
     /// creation it must never take over a blank draft. A prompt is present
-    /// only when the receiver has admitted the new turn.
+    /// only after the receiving chat has stored its user message.
     SessionHandoff {
         session_id: Uuid,
         source_session_id: Uuid,
@@ -46,6 +46,9 @@ pub enum AgentEvent {
         mode: AgentMode,
         model_id: String,
         created_at: i64,
+        /// The newly persisted prompt. Absent on a blank chat or older event.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<Uuid>,
         prompt: Option<String>,
     },
     SessionUpdated {

@@ -245,6 +245,7 @@ function matchLiveTurn(
       const liveRequest = liveTurns[index].request;
       if (
         liveRequest !== null &&
+        liveRequest.id === null &&
         liveRequest.text === persisted.request.text &&
         (liveRequest.steered === true) === steered
       ) {

@@ -92,6 +92,7 @@ impl AppState {
                     | "reload"
                     | "media"
                     | "export"
+                    | "lineage"
             )
         {
             let index = self
@@ -111,7 +112,8 @@ impl AppState {
             "queue" => {
                 return Some(self.queue_request(super::queue::QueueAction::Inspect { slash: true }))
             }
-            "exit" | "status" | "parent" | "help" | "view" | "reload" | "media" | "export" => {
+            "exit" | "status" | "parent" | "help" | "view" | "reload" | "media" | "export"
+            | "lineage" => {
                 self.push_notice(NoticeKind::Warning, format!("/{name} takes no arguments."));
             }
             "open" | "worktrees" => {

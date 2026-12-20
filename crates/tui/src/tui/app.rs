@@ -773,6 +773,16 @@ impl Host {
     }
 
     async fn execute_effect(&mut self, effect: Effect) {
+        if matches!(self.state.overlay, Overlay::Lineage(_))
+            && !matches!(effect, Effect::Lineage { .. } | Effect::Quit)
+        {
+            return;
+        }
+        if matches!(effect, Effect::Lineage { .. })
+            && !matches!(self.state.overlay, Overlay::None | Overlay::Lineage(_))
+        {
+            return;
+        }
         if matches!(self.state.overlay, Overlay::Stats(_))
             && !matches!(
                 effect,
@@ -903,6 +913,9 @@ impl Host {
                 self.fork_picker_action(session, action).await
             }
             Effect::Tab { session, action } => self.tab_action(session, action).await,
+            Effect::Lineage { session, ticket } => {
+                Box::pin(self.lineage_action(session, ticket)).await;
+            }
             Effect::Terminal(action) => self.terminal_action = Some(action),
             // Workspace replacement temporarily owns two hosts. Keep that
             // uncommon future off every keypress and tab's stack on Windows.
@@ -1396,6 +1409,7 @@ impl Host {
                     | Overlay::Media(_)
                     | Overlay::Diagnostics(_)
                     | Overlay::Stats(_)
+                    | Overlay::Lineage(_)
                     | Overlay::Palette(_)
                     | Overlay::Excerpt(_)
                     | Overlay::Export(_)
@@ -2950,6 +2964,7 @@ mod tests {
     mod favorites;
     mod file_search;
     mod fork_picker;
+    mod lineage;
     mod media;
     mod palette;
     mod queue;

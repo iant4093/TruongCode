@@ -1233,6 +1233,18 @@ impl AgentRunner {
         self.run_turn_with_images(prompt, Vec::new()).await
     }
 
+    /// Run a text turn and report its assigned user message ID exactly once,
+    /// immediately after a successful save and before starting the provider.
+    /// A turn cancelled before persistence produces no receipt.
+    pub async fn run_turn_with_receipt(
+        &self,
+        prompt: &str,
+        on_persisted: &(dyn Fn(Uuid) + Sync),
+    ) -> Result<TurnOutcome, AgentError> {
+        self.run_turn_inner(Some(prompt), Vec::new(), false, Some(on_persisted))
+            .await
+    }
+
     /// Run one user turn that may also carry image attachments.
     ///
     /// Identical to [`AgentRunner::run_turn`] except that the persisted user
@@ -1255,7 +1267,8 @@ impl AgentRunner {
             .into_iter()
             .map(UserAttachment::Image)
             .collect::<Vec<_>>();
-        self.run_turn_inner(Some(prompt), attachments, false).await
+        self.run_turn_inner(Some(prompt), attachments, false, None)
+            .await
     }
 
     /// T115: run one user turn that may carry ordered image and PDF document
@@ -1280,7 +1293,8 @@ impl AgentRunner {
         prompt: &str,
         attachments: Vec<UserAttachment>,
     ) -> Result<TurnOutcome, AgentError> {
-        self.run_turn_inner(Some(prompt), attachments, false).await
+        self.run_turn_inner(Some(prompt), attachments, false, None)
+            .await
     }
 
     /// Whether this runner can request paid Fast processing for its exact model.
@@ -1298,7 +1312,8 @@ impl AgentRunner {
         prompt: &str,
         attachments: Vec<UserAttachment>,
     ) -> Result<TurnOutcome, AgentError> {
-        self.run_turn_inner(Some(prompt), attachments, true).await
+        self.run_turn_inner(Some(prompt), attachments, true, None)
+            .await
     }
 
     /// T90: run a **background-resume turn** for this runner's session.
@@ -1323,7 +1338,7 @@ impl AgentRunner {
     /// leaves pending notices unclaimed; a cancel after the first boundary
     /// keeps whatever notice was already persisted (at-most-once claim).
     pub async fn run_background_resume_turn(&self) -> Result<TurnOutcome, AgentError> {
-        self.run_turn_inner(None, Vec::new(), false).await
+        self.run_turn_inner(None, Vec::new(), false, None).await
     }
 
     /// Shared implementation of user turns (`prompt = Some`) and T90
@@ -1335,6 +1350,7 @@ impl AgentRunner {
         prompt: Option<&str>,
         attachments: Vec<UserAttachment>,
         fast: bool,
+        on_persisted: Option<&(dyn Fn(Uuid) + Sync)>,
     ) -> Result<TurnOutcome, AgentError> {
         let config = &self.config;
         let session_id = config.session_id;
@@ -1426,6 +1442,9 @@ impl AgentRunner {
             let user_message = Message::new(session_id, Role::User, parts, now_millis());
             if let Err(error) = config.store.save_message(&user_message) {
                 return Err(self.abort_turn(0, error));
+            }
+            if let Some(report) = on_persisted {
+                report(user_message.id);
             }
             history.push(user_message);
         }

@@ -220,7 +220,16 @@ export interface ReadPdfAttachment {
 // DTOs returned by the desktop host (`src-tauri/src/dto.rs`)
 // ---------------------------------------------------------------------------
 
+/** At the time of the copy. Message ids belong to the original transcript. */
+export interface ForkOriginDto {
+  session_id: string;
+  copied_messages: number;
+  boundary: { type: 'before' | 'through'; message_id: string } | { type: 'empty' };
+}
+
 export interface SessionDto {
+  /** A workspace-local fork, independent of worker ownership. */
+  fork_origin?: ForkOriginDto | null;
   id: string;
   parent_id: string | null;
   title: string;
@@ -970,7 +979,9 @@ export type AgentEvent =
       mode: AgentMode;
       model_id: string;
       created_at: number;
-      /** Null for a newly created chat. A string is an admitted user prompt. */
+      /** Missing on older hosts and blank creations. */
+      message_id?: string | null;
+      /** Null for a newly created chat. A string is a saved user prompt. */
       prompt: string | null;
     }
   | {
@@ -2675,6 +2686,11 @@ export function pruneEmptySessions(keepIds: readonly string[]): Promise<string[]
 /** Make an existing workspace session active and return its stored transcript. */
 export function loadSession(sessionId: string): Promise<SessionDetail> {
   return invoke<SessionDetail>('load_session', { sessionId });
+}
+
+/** Open a directly related local chat only while both endpoints still match. */
+export function loadForkRelative(sessionId: string, fromSessionId: string, workspace: string): Promise<SessionDetail> {
+  return invoke<SessionDetail>('load_fork_relative', { sessionId, fromSessionId, workspace });
 }
 
 /** Rebuild the runtime for another catalog model; keeps the workspace and active session. */

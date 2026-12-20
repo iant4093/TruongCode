@@ -43,7 +43,7 @@ impl Tab {
     }
 }
 
-fn title_text(title: &str) -> String {
+pub(super) fn title_text(title: &str) -> String {
     let title = super::markdown::sanitize(title)
         .split_whitespace()
         .collect::<Vec<_>>()

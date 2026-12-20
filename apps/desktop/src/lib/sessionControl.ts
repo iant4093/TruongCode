@@ -4,14 +4,15 @@ import type { TurnView } from './ledger';
 import type { WorkbenchState } from './workbench';
 
 /** The receiver's cache starts at the handoff, unlike a cached chat the user
- * previously viewed. Only the latest matching prompt can own the new stream. */
+ * previously viewed. Only use text as a fallback for older hosts. */
 export function mergeHandoffTurns(
   messages: readonly MessageDto[], history: readonly TurnView[], live: WorkbenchState,
 ): MergedLiveTranscript {
-  const prompt = live.turns[0]?.request?.text;
+  const request = live.turns[0]?.request;
   let start = history.length;
   for (let index = history.length - 1; index >= 0; index--) {
-    if (history[index].request?.text === prompt && !history[index].request?.steered) {
+    const saved = history[index].request;
+    if (request?.id ? request.id === saved?.id : request && saved?.text === request.text && !saved.steered) {
       start = index;
       break;
     }

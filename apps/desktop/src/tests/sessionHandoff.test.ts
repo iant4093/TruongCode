@@ -1,6 +1,7 @@
 import { expect, it } from 'vitest';
 import type { AgentEvent } from '../contract';
 import { mergeHandoffTurns } from '../lib/sessionControl';
+import { mergeLiveTurns } from '../lib/backgroundSessions';
 import {
   adoptSentSession, applyAgentEvent, beginOptimisticTurn, hiddenHandoffBoard,
   stateFromSessionDetail, stateFromSnapshot,
@@ -108,4 +109,29 @@ it('ignores foreign workspaces, child sessions, self-targets and unusable prompt
     { ...handoff, prompt: '   ' },
   ];
   for (const event of invalid) expect(applyAgentEvent(state, event)).toBe(state);
+});
+
+it('keeps an identical stale prompt separate until the exact receiver message is available', () => {
+  const receipt = { ...handoff, message_id: 'received-again' };
+  const sourceBoard = applyAgentEvent(stateFromSnapshot(snapshot()), receipt, 100);
+  const live = applyAgentEvent(hiddenHandoffBoard(sourceBoard, receipt, 100)!, delta, 101);
+  const stale = stateFromSnapshot(snapshot({ session: receiver, sessions: [source, receiver], messages: earlier }));
+  expect(live.turns[0].request?.id).toBe(receipt.message_id);
+  const background = mergeLiveTurns(earlier, stale.turns, live);
+  expect(background.turns.map((turn) => turn.request?.id)).toEqual(['first', receipt.message_id]);
+  const pending = mergeHandoffTurns(earlier, stale.turns, live);
+  expect(pending.turns.map((turn) => turn.request?.id)).toEqual(['first', receipt.message_id]);
+  expect(pending.turns[0].blocks).toMatchObject([{ text: 'Earlier' }]);
+  expect(pending.turns[1].blocks).toMatchObject([{ text: delta.delta }]);
+  expect(pending.streamingTurnId).toBe(pending.turns[1].id);
+
+  const messages = [...earlier, userMessage(receipt.message_id, request, 100, receiver.id)];
+  const hydrated = stateFromSnapshot(snapshot({ session: receiver, sessions: [source, receiver], messages }));
+  const joined = mergeHandoffTurns(messages, hydrated.turns, live);
+  expect(joined.turns.map((turn) => turn.request?.id)).toEqual(['first', receipt.message_id]);
+  expect(joined.turns[1].blocks).toMatchObject([{ text: delta.delta }]);
+  expect(applyAgentEvent(hydrated, receipt)).toBe(hydrated);
+  const displayed = applyAgentEvent(stale, receipt);
+  expect(displayed.turns[1].request?.id).toBe(receipt.message_id);
+  expect(applyAgentEvent(displayed, receipt)).toBe(displayed);
 });

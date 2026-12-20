@@ -157,6 +157,8 @@ pub enum TabAction {
 pub enum Effect {
     /// Revalidate both sides before switching or closing an open session.
     Tab { session: Uuid, action: TabAction },
+    /// Browse this chat's fork links or visit the last displayed selection.
+    Lineage { session: Uuid, ticket: Option<Uuid> },
     /// Ask for a local price confirmation without sending the draft.
     ReviewFast { session: Uuid, slash: bool },
     /// Authorize only the previously displayed review with this id.
@@ -1178,6 +1180,8 @@ pub enum Overlay {
     Diagnostics(super::diagnostics::DiagnosticsMenu),
     /// Local usage over retained workspace history.
     Stats(Box<super::stats::View>),
+    /// Independent top-level branches of the current chat.
+    Lineage(Box<super::lineage::Picker>),
     /// Search local actions without placing the filter into the draft.
     Palette(super::palette::Palette),
     /// Review a workspace file range before reading it and before insertion.
@@ -1301,6 +1305,7 @@ impl Overlay {
                 | Overlay::Media(_)
                 | Overlay::Diagnostics(_)
                 | Overlay::Stats(_)
+                | Overlay::Lineage(_)
                 | Overlay::Palette(_)
                 | Overlay::Excerpt(_)
                 | Overlay::Export(_)
@@ -3337,7 +3342,11 @@ impl AppState {
         }
         if matches!(
             self.overlay,
-            Overlay::Diagnostics(_) | Overlay::Export(_) | Overlay::Fork(_) | Overlay::Stats(_)
+            Overlay::Diagnostics(_)
+                | Overlay::Export(_)
+                | Overlay::Fork(_)
+                | Overlay::Stats(_)
+                | Overlay::Lineage(_)
         ) {
             self.close_overlay();
             self.suppress_repeat = true;
@@ -3574,6 +3583,9 @@ impl AppState {
                 menu.select(wrap_index(menu.selected, menu.rows.len(), delta));
             }
             Overlay::Stats(menu) => menu.scroll(delta),
+            Overlay::Lineage(menu) => {
+                menu.select(wrap_index(menu.selected, menu.rows.len(), delta))
+            }
             Overlay::Diagnostics(menu) => {
                 menu.select(wrap_index(menu.selected, menu.matches.len(), delta));
             }
@@ -3714,6 +3726,7 @@ impl AppState {
             | Overlay::Media(_)
             | Overlay::Diagnostics(_)
             | Overlay::Stats(_)
+            | Overlay::Lineage(_)
             | Overlay::Palette(_)
             | Overlay::Excerpt(_)
             | Overlay::Fork(_)
@@ -3806,6 +3819,7 @@ impl AppState {
                         | BuiltinCommand::Media
                         | BuiltinCommand::Diagnostics
                         | BuiltinCommand::Stats
+                        | BuiltinCommand::Lineage
                 ) {
                     self.composer.clear();
                 }
@@ -3863,6 +3877,7 @@ impl AppState {
                     }
                     BuiltinCommand::Status => vec![Effect::ShowStatus],
                     BuiltinCommand::Stats => self.open_stats("", true),
+                    BuiltinCommand::Lineage => self.request_lineage(true),
                     BuiltinCommand::Copy => vec![Effect::Copy(CopyTarget::Reply)],
                     BuiltinCommand::Variants => vec![Effect::OpenVariants],
                     BuiltinCommand::Skills => vec![Effect::OpenSkills(String::new())],

@@ -226,11 +226,13 @@ pub enum BuiltinCommand {
     Export,
     /// Workspace usage and activity over retained history.
     Stats,
+    /// Navigate independent local forks.
+    Lineage,
 }
 
 impl BuiltinCommand {
     /// Every built-in command in palette order.
-    pub const ALL: [BuiltinCommand; 36] = [
+    pub const ALL: [BuiltinCommand; 37] = [
         BuiltinCommand::Plan,
         BuiltinCommand::Build,
         BuiltinCommand::Compact,
@@ -267,6 +269,7 @@ impl BuiltinCommand {
         BuiltinCommand::Diagnostics,
         BuiltinCommand::Export,
         BuiltinCommand::Stats,
+        BuiltinCommand::Lineage,
     ];
 
     pub(super) fn yields_to_custom(self) -> bool {
@@ -296,6 +299,7 @@ impl BuiltinCommand {
                 | Self::Diagnostics
                 | Self::Export
                 | Self::Stats
+                | Self::Lineage
         )
     }
 
@@ -338,6 +342,7 @@ impl BuiltinCommand {
             BuiltinCommand::Diagnostics => "diagnostics",
             BuiltinCommand::Export => "export",
             BuiltinCommand::Stats => "stats",
+            BuiltinCommand::Lineage => "lineage",
         }
     }
 
@@ -375,6 +380,7 @@ impl BuiltinCommand {
             BuiltinCommand::Queue => "Pause and edit waiting prompts · Ctrl+X Q",
             BuiltinCommand::Media => "Browse images and PDFs · Ctrl+X I",
             BuiltinCommand::Diagnostics => "Search language-server issues · Ctrl+X L or /problems",
+            BuiltinCommand::Lineage => "Browse the fork source and direct copies in this workspace",
             BuiltinCommand::Stats => "Workspace activity and estimates · /stats 7, 30, year or all",
             BuiltinCommand::Export => "Save visible prompts and replies · Ctrl+X X",
             BuiltinCommand::Skills => "Insert a skill mention · F5 or /skills filter",
@@ -1368,7 +1374,8 @@ mod tests {
                 "media",
                 "diagnostics",
                 "export",
-                "stats"
+                "stats",
+                "lineage"
             ]
         );
         assert!(palette.iter().all(SlashCommand::is_builtin));
@@ -1392,7 +1399,11 @@ mod tests {
         assert!(redo.contains(&4));
         let agent = filter_slash_commands(&palette, "agent");
         assert_eq!(agent, vec![8]);
-        assert_eq!(filter_slash_commands(&palette, "").len(), 36);
+        assert_eq!(filter_slash_commands(&palette, "").len(), 37);
+        assert_eq!(
+            filter_slash_commands(&palette, "lineage").first(),
+            Some(&36)
+        );
         assert_eq!(filter_slash_commands(&palette, "stats").first(), Some(&35));
         assert_eq!(filter_slash_commands(&palette, "export").first(), Some(&34));
         assert_eq!(

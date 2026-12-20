@@ -674,7 +674,7 @@ fn session_detail_for(
     let (model, effort, variants) = effective_model_view(runtime, agent);
     Ok(SessionDetail {
         context_policy: context_policy(state),
-        session: SessionDto::from(session),
+        session: local_session_row(runtime, session),
         messages: messages.iter().map(MessageDto::from).collect(),
         model_id: model.id,
         mode,
@@ -2591,27 +2591,37 @@ impl AppRuntime {
             state.auto_resumed.insert(session.id);
         }
         state.sync_running_summary();
-        if let Some(permit) = handoff {
-            session_control::announce(&turn_runtime, &session, permit.source_id, prompt);
-        }
+        let receipt = handoff.map(|permit| (permit.source_id, session.clone(), turn_runtime));
         let inner = Arc::clone(&self.inner);
         let turn_runner = Arc::clone(&runner);
         let turn_session_id = session.id;
         let turn_prompt = prompt.map(str::to_owned);
         let handle = tokio::spawn(async move {
             // The runner emits `Error`/`TurnFinished` itself on every path.
-            let result = match turn_prompt {
-                Some(prompt) if fast.is_some() => {
+            let result = match (turn_prompt, receipt) {
+                (Some(prompt), Some((source, row, runtime))) => {
+                    turn_runner
+                        .run_turn_with_receipt(&prompt, &|message_id| {
+                            session_control::announce(
+                                &runtime,
+                                &row,
+                                source,
+                                Some((message_id, &prompt)),
+                            );
+                        })
+                        .await
+                }
+                (Some(prompt), None) if fast.is_some() => {
                     turn_runner
                         .run_turn_with_fast_mode(&prompt, attachments)
                         .await
                 }
-                Some(prompt) => {
+                (Some(prompt), None) => {
                     turn_runner
                         .run_turn_with_attachments(&prompt, attachments)
                         .await
                 }
-                None => turn_runner.run_background_resume_turn().await,
+                (None, _) => turn_runner.run_background_resume_turn().await,
             };
             if let Err(error) = result {
                 tracing::warn!(%error, "desktop agent turn failed");
@@ -3089,7 +3099,7 @@ impl AppRuntime {
         session_id: &str,
     ) -> Result<WorkspaceSnapshot, String> {
         let id = parse_session_id(session_id)?;
-        self.switch_display(id).await?;
+        self.switch_display(id, None).await?;
         self.snapshot().await
     }
 
@@ -3265,12 +3275,38 @@ impl AppRuntime {
     /// cross-model targets work whether or not anything is running.
     pub async fn load_session(&self, session_id: &str) -> Result<SessionDetail, String> {
         let id = parse_session_id(session_id)?;
-        self.switch_display(id).await
+        self.switch_display(id, None).await
+    }
+
+    /// Navigate only along a still-local, direct fork relationship.
+    pub async fn load_fork_relative(
+        &self,
+        session_id: &str,
+        from_session_id: &str,
+        workspace: &str,
+    ) -> Result<SessionDetail, String> {
+        let link = ForkLink {
+            from: parse_session_id(from_session_id)?,
+            workspace,
+        };
+        self.switch_display(parse_session_id(session_id)?, Some(link))
+            .await
     }
 
     /// T70: display `id` on a fitting display runtime, building one if needed.
     /// Never touches `state.running` (concurrent turns are independent).
-    async fn switch_display(&self, id: Uuid) -> Result<SessionDetail, String> {
+    async fn switch_display(
+        &self,
+        id: Uuid,
+        link: Option<ForkLink<'_>>,
+    ) -> Result<SessionDetail, String> {
+        let missing = || {
+            if link.is_some() {
+                FORK_UNAVAILABLE.to_owned()
+            } else {
+                format!("session `{id}` was not found")
+            }
+        };
         // Phase 1: if the current display runtime already fits, apply at once;
         // otherwise reserve `display_switching` and build a display runtime
         // outside the lock.
@@ -3292,7 +3328,13 @@ impl AppRuntime {
                 .repository
                 .get_session(id)
                 .map_err(|error| format!("failed to load session `{id}`: {error}"))?
-                .ok_or_else(|| format!("session `{id}` was not found"))?;
+                .ok_or_else(missing)?;
+            if link
+                .as_ref()
+                .is_some_and(|edge| !edge.current(&state, &display, &session))
+            {
+                return Err(FORK_UNAVAILABLE.to_owned());
+            }
             let agent = persisted_agent(&display, &session);
             if runtime_fits_session(&display, &session, &agent) {
                 return apply_display(&mut state, &display, session, &agent);
@@ -3313,7 +3355,10 @@ impl AppRuntime {
 
         // Phase 2: build the display runtime (all running turns keep streaming
         // on their own runtimes).
-        let built = match self.build_preferred(&build.0, Some(build.1), build.2).await {
+        let built = match self
+            .build_preferred(&build.0, Some(build.1.clone()), build.2)
+            .await
+        {
             Ok(runtime) => runtime,
             Err(error) => {
                 self.inner.lock().await.display_switching = false;
@@ -3342,7 +3387,7 @@ impl AppRuntime {
             Ok(None) => {
                 drop(state);
                 retire_runtime(Some(new_bridge), Some(new_runtime)).await;
-                return Err(format!("session `{id}` was not found"));
+                return Err(missing());
             }
             Err(error) => {
                 drop(state);
@@ -3350,6 +3395,21 @@ impl AppRuntime {
                 return Err(format!("failed to load session `{id}`: {error}"));
             }
         };
+        if session.workspace_path != new_runtime.workspace_key
+            || session.model_id != build.1
+            || session.mode != build.2
+            || link
+                .as_ref()
+                .is_some_and(|edge| !edge.current(&state, &new_runtime, &session))
+        {
+            drop(state);
+            retire_runtime(Some(new_bridge), Some(new_runtime)).await;
+            return Err(if link.is_some() {
+                FORK_UNAVAILABLE.to_owned()
+            } else {
+                "The chat changed while opening it. Refresh and try again.".to_owned()
+            });
+        }
         let agent = persisted_agent(&new_runtime, &session);
         let old_runtime = state.runtime.replace(Arc::clone(&new_runtime));
         let old_bridge = state.bridge.replace(new_bridge);
@@ -7868,7 +7928,14 @@ impl AppRuntime {
             running_session_id,
             running_session_ids,
             foreground_shells,
-            session: session.as_ref().map(SessionDto::from),
+            session: session.as_ref().map(|row| {
+                let mut dto = SessionDto::from(row);
+                dto.fork_origin = sessions
+                    .iter()
+                    .find(|entry| entry.id == row.id)
+                    .and_then(|entry| entry.fork_origin);
+                dto
+            }),
             sessions,
             messages: messages.iter().map(MessageDto::from).collect(),
             models: models(&runtime),
@@ -8826,13 +8893,76 @@ fn startup_error_message(workspace: &Path, error: &RuntimeError) -> String {
     )
 }
 
+fn local_session_row(runtime: &Runtime, session: &SessionRecord) -> SessionDto {
+    let mut dto = SessionDto::from(session);
+    if session.parent_id.is_none() && session.workspace_path == runtime.workspace_key {
+        dto.fork_origin = runtime
+            .repository
+            .session_fork_origin(session.id, &runtime.workspace_key)
+            .ok()
+            .flatten();
+    }
+    dto
+}
+
+const FORK_UNAVAILABLE: &str = "These chats are no longer linked in this workspace.";
+
+/// An origin link grants no cross-workspace jump. Verify from the live
+/// displayed chat and current database each time, including after a rebuild.
+struct ForkLink<'a> {
+    from: Uuid,
+    workspace: &'a str,
+}
+
+impl ForkLink<'_> {
+    fn current(&self, state: &Inner, runtime: &Runtime, target: &SessionRecord) -> bool {
+        if target.parent_id.is_some()
+            || target.id == self.from
+            || target.workspace_path != self.workspace
+            || runtime.workspace_key != self.workspace
+            || state.session.as_ref().is_none_or(|s| {
+                s.id != self.from || s.workspace_path != self.workspace || s.parent_id.is_some()
+            })
+            || state
+                .runtime
+                .as_ref()
+                .is_none_or(|rt| rt.workspace_key != self.workspace)
+        {
+            return false;
+        }
+        runtime
+            .repository
+            .session_lineage(self.from, self.workspace)
+            .is_ok_and(|links| {
+                links.is_some_and(|l| {
+                    l.origin
+                        .is_some_and(|origin| origin.session_id == target.id)
+                        || l.forks.iter().any(|copy| copy.session_id == target.id)
+                })
+            })
+    }
+}
+
 /// Sessions recorded for the runtime's workspace, newest first.
 fn workspace_sessions(runtime: &Runtime) -> Result<Vec<SessionDto>, String> {
     let sessions = runtime
         .repository
         .list_sessions_for_workspace(&runtime.workspace_key, None)
         .map_err(|error| format!("failed to list sessions: {error}"))?;
-    Ok(sessions.iter().map(SessionDto::from).collect())
+    // Resolve once per list. A corrupt or unavailable side table should
+    // never prevent the user from opening a saved conversation.
+    let origins = runtime
+        .repository
+        .workspace_fork_origins(&runtime.workspace_key)
+        .unwrap_or_default();
+    Ok(sessions
+        .iter()
+        .map(|session| {
+            let mut dto = SessionDto::from(session);
+            dto.fork_origin = origins.get(&session.id).copied();
+            dto
+        })
+        .collect())
 }
 
 /// Native archive protection also applies before the webview has loaded

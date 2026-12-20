@@ -126,6 +126,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("Ctrl+X I or /media", "View attachments · ← / → to browse"),
     ("Ctrl+X X or /export", "Save visible prompts and replies · Ctrl+Y confirms"),
     ("Ctrl+X B or /fork", "Branch before a prompt · /fork N copies through N"),
+    ("/lineage", "Open a fork’s source or a direct copy"),
     ("Ctrl+X L or /problems", "Filter live diagnostics · Tab by severity"),
     ("Ctrl+X . or Ctrl+F2", "Next favorite model"),
     ("Ctrl+X , or Ctrl+Shift+F2", "Previous favorite model"),
@@ -922,6 +923,7 @@ impl AppState {
                 | Overlay::Model { .. }
                 | Overlay::Palette(_)
                 | Overlay::Stats(_)
+                | Overlay::Lineage(_)
                 | Overlay::Workspaces(_)
                 | Overlay::Tabs { .. }
                 | Overlay::Queue(_)
@@ -1229,6 +1231,9 @@ impl AppState {
         }
         if matches!(self.overlay, Overlay::Palette(_)) {
             return self.handle_palette_key(key);
+        }
+        if matches!(self.overlay, Overlay::Lineage(_)) {
+            return self.lineage_key(key);
         }
         if matches!(self.overlay, Overlay::Stats(_)) {
             return self.handle_stats_key(key);

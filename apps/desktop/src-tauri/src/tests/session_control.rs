@@ -96,7 +96,7 @@ async fn create_asks_before_writing_and_announces_a_separate_primary_without_act
         Some("docs")
     );
     assert!(db.load_messages(target.id).unwrap().is_empty());
-    assert!(sink.events().iter().any(|e|matches!(e,AgentEvent::SessionHandoff{session_id,source_session_id,prompt:None,..} if *session_id==target.id && *source_session_id==source)));
+    assert!(sink.events().iter().any(|e|matches!(e,AgentEvent::SessionHandoff{session_id,source_session_id,prompt:None,message_id:None,..} if *session_id==target.id && *source_session_id==source)));
     assert_eq!(non_title_requests(&provider).len(), 2);
     app.shutdown().await;
     provider.shutdown().await;
@@ -145,6 +145,7 @@ async fn reviewed_prompt_starts_one_attributed_turn_and_never_changes_the_active
         let Some(AgentEvent::SessionHandoff {
             session_id,
             source_session_id,
+            message_id: Some(receipt),
             prompt: Some(prompt),
             ..
         }) = event
@@ -164,6 +165,7 @@ async fn reviewed_prompt_starts_one_attributed_turn_and_never_changes_the_active
         let history = repo(&fixture).load_messages(session_id).unwrap();
         let users: Vec<_> = history.iter().filter(|m| m.role == Role::User).collect();
         assert_eq!(users.len(), 1);
+        assert_eq!(users[0].id, receipt);
         assert!(matches!(users[0].parts.as_slice(),[MessagePart::Text{text}] if text==&prompt));
         assert_eq!(non_title_requests(&provider).len(), 3);
         app.shutdown().await;

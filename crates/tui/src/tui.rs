@@ -86,6 +86,7 @@ mod file_search;
 mod followups;
 mod fork;
 mod fork_picker;
+mod lineage;
 mod media;
 mod models;
 mod navigation;

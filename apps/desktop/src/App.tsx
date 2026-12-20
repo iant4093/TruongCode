@@ -82,6 +82,7 @@ import {
   listenWorkspaceFilesChanged,
   listenUpdateProgress,
   loadSession,
+  loadForkRelative,
   beginNewThread,
   listEmptySessions,
   pruneEmptySessions,
@@ -213,6 +214,8 @@ import {
 import { useTypeToCompose } from './lib/typeToCompose';
 import { Composer } from './components/Composer';
 import { ShellComposer } from './components/ShellComposer';
+import { ForkOrigin } from './components/ForkOrigin';
+import { canOpenFork, FORK_DISCONNECTED, forgetFork, forkLinks, type ForkScope } from './lib/forkOrigin';
 import { WorkerTranscript } from './components/WorkerTranscript';
 import { workerParentId } from './lib/workerTranscript';
 import { DeleteSessionModal } from './components/DeleteSessionModal';
@@ -6340,16 +6343,26 @@ export function App() {
     await enterNewThread();
   }
 
+  function forkNavigationBlocked(cur: AppState) {
+    return historySwitchBlocked(cur) ??
+      (workbenchInputAvailable(cur) ? undefined : 'Finish the current action first');
+  }
+
   // `focusComposer` is false for Alt+Up/Down session navigation so focus stays
   // where it was (usually the transcript) and the next alt+up/down still works;
   // sidebar clicks keep focusing the composer as before.
   async function handleSelectSession(
     sessionId: string,
-    options: { focusComposer?: boolean } = {},
+    options: { focusComposer?: boolean; fork?: ForkScope } = {},
   ) {
+    const { fork } = options;
     const focusComposer = options.focusComposer !== false;
     flushPendingDeltas();
     const cur = ref.current;
+    // A fork link is scoped to the displayed chat, even if a stale click or
+    // a newer project overview still identifies its target elsewhere.
+    if (fork && (forkNavigationBlocked(cur) ||
+        !canOpenFork(forkLinks(cur.board, cur.pendingDelete?.hiddenIds), fork, sessionId))) return;
     if (
       cur.phase !== 'ready' ||
       cur.pendingSessionId !== null ||
@@ -6377,7 +6390,7 @@ export function App() {
     // another workspace. The cross-workspace opener snapshots that workspace,
     // keeps a running turn alive (view-while-running) and handles pending
     // delete flush, drafts, unread and tab sync.
-    if (sessionIsInAnotherWorkspace(sessionId)) {
+    if (!fork && sessionIsInAnotherWorkspace(sessionId)) {
       await handleOpenSession(sessionId);
       return;
     }
@@ -6387,8 +6400,23 @@ export function App() {
     // another model/workspace without touching the running runtime.
     captureHiddenRunningView();
     update((s) => ({ ...s, pendingSessionId: sessionId }));
+    const releaseStaleFork = () => {
+      if (!fork || (ref.current.pendingSessionId === sessionId &&
+          sameComposerOrigin(cur.board, ref.current.board))) return false;
+      if (ref.current.pendingSessionId === sessionId) update((s) => ({ ...s, pendingSessionId: null }));
+      return true;
+    };
     try {
-      const detail = await loadSession(sessionId);
+      const detail = fork
+        ? await loadForkRelative(sessionId, fork.fromSessionId, fork.workspace)
+        : await loadSession(sessionId);
+      if (releaseStaleFork()) return;
+      if (fork && (detail.session.id !== sessionId || detail.session.parent_id !== null ||
+          detail.messages.some((row) => row.session_id !== sessionId) ||
+          (cur.board.activeSession?.fork_origin?.session_id !== sessionId && detail.session.fork_origin &&
+            detail.session.fork_origin.session_id !== fork.fromSessionId))) {
+        throw new Error('The returned chat does not match this fork.');
+      }
       const nextDraft = draftForSession(detail.session.id);
       const nextBoard = mergeHiddenRunningView(
         stateFromSessionDetail(ref.current.board, detail),
@@ -6414,8 +6442,12 @@ export function App() {
       clearSessionUnread(sessionId);
       clearSessionUnread(detail.session.id);
     } catch (reason) {
+      if (releaseStaleFork()) return;
       const message = describeError(reason);
-      if (isTransientSwitchError(message)) {
+      if (fork && message === FORK_DISCONNECTED) {
+        update((s) => ({ ...s, pendingSessionId: null, board: forgetFork(s.board, fork, sessionId) }));
+        pushToast('info', message);
+      } else if (isTransientSwitchError(message)) {
         // T64: only a concurrent lifecycle/display switch is refused this way;
         // show it quietly and leave the running turn + displayed session as-is.
         update((s) => ({ ...s, pendingSessionId: null }));
@@ -10450,7 +10482,7 @@ export function App() {
    */
   const handleAddQuote = useCallback((draft: QuoteDraft) => {
     const cur = ref.current;
-    if (cur.phase !== 'ready' || cur.setupReconfigure) return false;
+    if (cur.phase !== 'ready' || cur.setupReconfigure || cur.pendingSessionId !== null) return false;
     if (workerParentId(cur.board) !== null) {
       pushToast('info', 'Open the parent chat to add context to a follow-up.');
       return false;
@@ -12190,6 +12222,12 @@ export function App() {
   // T31: the target tree stays optimistically hidden from every list while its
   // 8 s Undo window is open (never persisted: a reload shows the thread again).
   const pendingDeletedIds = state.pendingDelete?.hiddenIds ?? NO_SESSION_IDS;
+  const relatedChats = useMemo(() => forkLinks(board, pendingDeletedIds),
+    [board.workspacePath, board.activeSessionId, board.activeSession, board.sessions, pendingDeletedIds]);
+  const forkOrigin = relatedChats && (
+    <ForkOrigin key={relatedChats.fromSessionId} links={relatedChats} blocked={forkNavigationBlocked(state)}
+      onOpen={(id) => void handleSelectSession(id, { fork: relatedChats })} />
+  );
   // T71: abandoned-empty-session hiding. Candidate ids come from the host
   // (`list_empty_sessions`); active/running/pinned/overlay-held/draft-bearing
   // ids stay visible. `sidebarHiddenIds` merges them into the existing
@@ -14080,6 +14118,7 @@ export function App() {
           {!emptyThread && (
             <>
               {sessionHeader}
+              {forkOrigin}
               <div className="workbench-scroll-wrap">
                 {state.findOpen && (
                   <FindBar
@@ -14185,6 +14224,7 @@ export function App() {
             )}
             <div className={emptyThread ? 'new-thread-inner' : undefined}>
               {emptyThread && <BrandWordmark />}
+              {emptyThread && forkOrigin}
               {composerDock}
               {emptyThread && ledgerNotices !== null && (
                 <div className="view-content empty-notices">{ledgerNotices}</div>

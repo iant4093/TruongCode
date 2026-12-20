@@ -8431,6 +8431,84 @@ html[data-resolved-scheme='light'] .windows-captions-layer .caption-button:not(.
   border-bottom: 1px solid rgba(255, 255, 255, 0.045);
 }
 
+/* Fork history describes the original copy, even after either side rewinds. */
+.fork-origin {
+  flex: none;
+  min-width: 0;
+  padding: 4px 18px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.new-thread-inner .fork-origin {
+  padding: 0;
+}
+
+.fork-origin-row,
+.fork-chat-link,
+.fork-copies-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.fork-origin-row > :not(.fork-chat-link) {
+  flex: none;
+}
+
+.fork-chat-link,
+.fork-copies-toggle {
+  min-width: 0;
+  padding: 3px 5px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  text-align: left;
+}
+
+.fork-chat-link {
+  flex-wrap: wrap;
+  gap: 0 10px;
+}
+
+.fork-chat-link bdi,
+.fork-chat-link span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fork-chat-link span {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.fork-copies-toggle:hover,
+.fork-chat-link:enabled:hover {
+  color: var(--text-primary);
+  background: var(--surface-input);
+}
+
+.fork-copies-toggle[aria-expanded='true'] svg {
+  transform: rotate(180deg);
+}
+
+.fork-origin ul {
+  max-height: min(24vh, 176px);
+  margin: 2px 0;
+  padding: 0 0 0 15px;
+  list-style: none;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.fork-origin li .fork-chat-link {
+  width: 100%;
+  justify-content: space-between;
+}
+
 .session-navigation {
   display: inline-flex;
   flex: none;

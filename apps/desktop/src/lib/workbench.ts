@@ -602,10 +602,11 @@ export function beginOptimisticTurn(
 function beginRequest(
   state: WorkbenchState, prompt: string, now: number,
   attachments: readonly AttachmentInput[], origin: 'optimistic' | 'handoff',
+  requestId: string | null = null,
 ): WorkbenchState {
   const counter = state.counter + 1;
   const id = `${origin}-${counter}`;
-  const request = { id: null, text: prompt, createdAt: now, ...requestAttachments(attachments) };
+  const request = { id: requestId, text: prompt, createdAt: now, ...requestAttachments(attachments) };
   const turn = createTurn(id, request, now);
   // T70: optimistically include the displayed session in the running set (it
   // may already contain other sessions' turns). A fresh draft has no id yet;
@@ -1021,8 +1022,13 @@ function applySessionHandoff(state: WorkbenchState, event: Handoff, now: number)
   const next = listed ? state : { ...state, sessions: upsertSession(state.sessions, session) };
   if (prompt === null) return next;
   if (state.activeSessionId !== id) return markSessionRunning(next, id);
+  // A refresh can hydrate the user message before its event is delivered.
+  if (event.message_id && state.turns.some((turn) => turn.request?.id === event.message_id)) return next;
   if (state.busy && state.streamingTurnId !== null) return next;
-  return { ...beginRequest(next, prompt, now, [], 'handoff'), announcement: 'Received a prompt from another chat.' };
+  return {
+    ...beginRequest(next, prompt, now, [], 'handoff', event.message_id ?? null),
+    announcement: 'Received a prompt from another chat.',
+  };
 }
 
 /** Capture only the incoming turn. The receiver's saved history is loaded if

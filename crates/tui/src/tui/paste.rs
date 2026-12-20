@@ -63,6 +63,10 @@ impl AppState {
             form.error = None;
             return;
         }
+        if let super::state::Overlay::Lineage(menu) = &mut self.overlay {
+            menu.disarm();
+            return;
+        }
         if let super::state::Overlay::Fork(menu) = &mut self.overlay {
             if self.pending_permission.is_none() {
                 menu.edit(Some(text));

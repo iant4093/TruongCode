@@ -89,6 +89,14 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
             return;
         }
     }
+    if let Overlay::Lineage(menu) = &mut state.overlay {
+        menu.prepare(
+            frame.area(),
+            state.pending_permission.is_none()
+                && state.pending_question.is_none()
+                && state.pending_secret.is_none(),
+        );
+    }
     if let Overlay::Fork(menu) = &mut state.overlay {
         fork::prepare(
             frame.area(),
@@ -1599,6 +1607,11 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
             add_key_hint(&mut spans, "Ctrl+U", "clear filter", theme);
             add_key_hint(&mut spans, "PgUp/Dn", "page", theme);
         }
+        Overlay::Lineage(_) => {
+            add_key_hint(&mut spans, "↑↓", "select", theme);
+            add_key_hint(&mut spans, "Enter", "open chat", theme);
+            add_key_hint(&mut spans, "Esc", "back", theme);
+        }
         Overlay::Stats(_) => {
             add_key_hint(&mut spans, "← →", "range", theme);
             add_key_hint(&mut spans, "↑↓", "scroll", theme);
@@ -2170,6 +2183,7 @@ fn render_modal_overlays(frame: &mut Frame, area: Rect, state: &AppState, theme:
         Overlay::Sessions { .. } => render_session_picker(frame, area, state, theme),
         Overlay::Workspaces(menu) => render_workspaces(frame, area, menu, theme),
         Overlay::Tabs { .. } => render_tab_picker(frame, area, state, theme),
+        Overlay::Lineage(menu) => render_lineage(frame, area, menu, theme),
         Overlay::Queue(menu) => render_queue(frame, area, state, menu, theme),
         Overlay::Media(menu) => media::render_browser(frame, area, menu, theme),
         Overlay::Stats(menu) => {
@@ -3118,6 +3132,82 @@ fn render_queue(
         }
     }
     frame.render_widget(Paragraph::new(Text::from(lines)), inner);
+}
+
+fn render_lineage(frame: &mut Frame, area: Rect, menu: &super::lineage::Picker, theme: &Theme) {
+    let capacity = super::lineage::Picker::capacity(area);
+    let count = menu.rows.len();
+    let page = capacity.min(count).max(1);
+    let rect = centered_rect(
+        area,
+        area.width.saturating_sub(2).min(106),
+        area.height.min(3 + 2 * page as u16),
+    );
+    let position = if count == 0 {
+        String::new()
+    } else {
+        format!(" · {} / {count}", menu.selected + 1)
+    };
+    let block = modal_block(format!("Fork lineage{position}"), theme.accent, theme);
+    let inner = block.inner(rect);
+    frame.render_widget(Clear, rect);
+    frame.render_widget(block, rect);
+    let width = usize::from(inner.width);
+    if capacity == 0 {
+        frame.render_widget(Paragraph::new("Resize to browse forks"), inner);
+        return;
+    }
+    let start = menu
+        .selected
+        .saturating_sub(page / 2)
+        .min(count.saturating_sub(page));
+    let mut lines = Vec::new();
+    if count == 0 {
+        lines.push(Line::styled(
+            "No local fork source or direct copies.",
+            theme.muted_style(),
+        ));
+        lines.push(Line::styled(
+            "/fork creates an independent chat.",
+            theme.muted_style(),
+        ));
+    }
+    for (i, row) in menu.rows.iter().enumerate().skip(start).take(page) {
+        let selected = i == menu.selected;
+        let (marker, style) = if selected {
+            ("›", Style::new().fg(theme.text).bg(theme.selection_bg))
+        } else {
+            (" ", Style::new().fg(theme.text))
+        };
+        let relation = if row.source { "Source" } else { "Copy" };
+        let id = row.session.id.to_string();
+        let id = if width >= 78 { &id } else { &id[..8] };
+        let mut title = super::tabs::title_text(&row.session.title);
+        title.retain(|c| !super::fork_picker::unsafe_character(c));
+        let name = format!("{marker} {relation} {id} · {title}");
+        lines.push(Line::styled(truncate_display(&name, width), style));
+        let cut = format!("  {}", row.cut(width >= 78));
+        lines.push(Line::styled(
+            truncate_display(&cut, width),
+            if selected {
+                Style::new().fg(theme.accent)
+            } else {
+                theme.muted_style()
+            },
+        ));
+    }
+    let hint = if count == 0 {
+        "Esc back"
+    } else if count > page {
+        "↑↓ select · PgUp/Dn · Enter open · Esc back"
+    } else {
+        "↑↓ select · Enter open · Esc back"
+    };
+    lines.push(Line::styled(
+        truncate_display(hint, width),
+        theme.muted_style(),
+    ));
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 fn render_tab_picker(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {

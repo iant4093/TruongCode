@@ -2743,6 +2743,60 @@ async fn cancelled_during_tool_execution_synthesizes_result_and_ends_cancelled()
 }
 
 #[tokio::test]
+async fn receipt_identifies_each_persisted_prompt_before_the_provider_opens() {
+    let h = harness(Options::new(vec![
+        Script::ok(vec![text("one"), done()]),
+        Script::ok(vec![text("two"), done()]),
+    ]));
+    let receipts = std::sync::Mutex::new(Vec::new());
+    for previous in 0..2 {
+        h.runner
+            .run_turn_with_receipt("repeat", &|id| {
+                assert_eq!(h.requests().len(), previous);
+                let history = h.messages();
+                let last = history.last().unwrap();
+                assert_eq!(last.role, Role::User);
+                assert_eq!(last.id, id);
+                receipts.lock().unwrap().push(id);
+            })
+            .await
+            .unwrap();
+    }
+    let msgs = h.messages();
+    assert_ne!(msgs[0].id, msgs[2].id);
+    assert_eq!(receipts.into_inner().unwrap(), [msgs[0].id, msgs[2].id]);
+}
+
+#[tokio::test]
+async fn unsaved_or_cancelled_prompts_cannot_emit_a_receipt() {
+    let error = harness(Options::new(vec![]).with_store(Arc::new(FailingStore {
+        fail_load: false,
+        fail_save: true,
+    })));
+    let no_receipt = |_| panic!("unsaved prompt");
+    assert!(matches!(
+        error
+            .runner
+            .run_turn_with_receipt("lost", &no_receipt)
+            .await,
+        Err(AgentError::Storage(_))
+    ));
+    let cancelled = harness(Options::new(vec![]));
+    cancelled.cancel.cancel();
+    assert_eq!(
+        cancelled
+            .runner
+            .run_turn_with_receipt("stop", &no_receipt)
+            .await
+            .unwrap()
+            .reason,
+        TurnStopReason::Cancelled
+    );
+    assert!(error.requests().is_empty());
+    assert!(cancelled.requests().is_empty());
+}
+
+#[tokio::test]
 async fn pre_cancelled_token_makes_no_provider_call_and_persists_nothing() {
     let mut h = harness(Options::new(vec![Script::ok(vec![text("never"), done()])]));
     h.cancel.cancel();

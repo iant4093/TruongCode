@@ -1129,6 +1129,20 @@ pub async fn load_session(
     state.inner().load_session(&session_id).await
 }
 
+/// Follow a source or direct copy of the displayed conversation.
+#[tauri::command]
+pub async fn load_fork_relative(
+    state: State<'_, Arc<AppRuntime>>,
+    session_id: String,
+    from_session_id: String,
+    workspace: String,
+) -> Result<SessionDetail, String> {
+    state
+        .inner()
+        .load_fork_relative(&session_id, &from_session_id, &workspace)
+        .await
+}
+
 /// Every model in the loaded catalog.
 #[tauri::command]
 pub async fn list_models(state: State<'_, Arc<AppRuntime>>) -> Result<Vec<ModelDto>, String> {

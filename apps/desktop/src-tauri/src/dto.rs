@@ -22,6 +22,10 @@ pub struct SessionDto {
     pub id: Uuid,
     /// Parent session for `subagent` child sessions.
     pub parent_id: Option<Uuid>,
+    /// A separate, historical fork link only in the active workspace. Plain
+    /// metadata conversions (including export) intentionally omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_origin: Option<opencode_storage::fork_origin::ForkOrigin>,
     /// Human-readable title (empty until titled).
     pub title: String,
     /// Mode the session runs under (`build` / `plan` / `explore`).
@@ -39,6 +43,7 @@ impl From<&SessionRecord> for SessionDto {
         Self {
             id: record.id,
             parent_id: record.parent_id,
+            fork_origin: None,
             title: record.title.clone(),
             mode: record.mode,
             model_id: record.model_id.clone(),

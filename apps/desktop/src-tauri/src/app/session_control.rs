@@ -322,7 +322,7 @@ pub(super) fn announce(
     runtime: &Runtime,
     row: &SessionRecord,
     source_session_id: Uuid,
-    prompt: Option<&str>,
+    prompt: Option<(Uuid, &str)>,
 ) {
     runtime.events.publish(AgentEvent::SessionHandoff {
         session_id: row.id,
@@ -332,7 +332,8 @@ pub(super) fn announce(
         mode: row.mode,
         model_id: row.model_id.clone(),
         created_at: row.created_at,
-        prompt: prompt.map(str::to_owned),
+        message_id: prompt.map(|(id, _)| id),
+        prompt: prompt.map(|(_, text)| text.to_owned()),
     });
 }
 

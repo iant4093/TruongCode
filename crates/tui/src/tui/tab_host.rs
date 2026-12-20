@@ -1,7 +1,10 @@
 //! One interactive runner owns the foreground. Switching tabs never detaches
 //! or cancels that runner, starts a turn, or acknowledges a completion notice.
-use super::{load_replay, Host, NoticeKind, Uuid};
-use crate::tui::state::TabAction;
+use super::{load_replay, Host, NoticeKind, Overlay, Uuid};
+use crate::tui::{
+    lineage::{Picker, Row},
+    state::TabAction,
+};
 
 const STALE: &str = "That tab changed or left this workspace. Use /sessions to check saved chats.";
 
@@ -147,5 +150,140 @@ impl Host {
             NoticeKind::Info,
             "Tab closed · Ctrl+X U to reopen · saved chat retained",
         );
+    }
+}
+
+const STALE_FORK: &str = "The fork or workspace changed. Your draft was kept. Reopen /lineage.";
+
+impl Host {
+    pub(super) async fn lineage_action(&mut self, session: Uuid, ticket: Option<Uuid>) {
+        let result = if let Some(ticket) = ticket {
+            let Overlay::Lineage(menu) = &self.state.overlay else {
+                return;
+            };
+            if menu.owner.id != session || !menu.armed_for(ticket) {
+                return;
+            }
+            let Overlay::Lineage(menu) = std::mem::replace(&mut self.state.overlay, Overlay::None)
+            else {
+                return;
+            };
+            self.state.suppress_repeat = true;
+            self.visit_fork(&menu).await
+        } else {
+            if !self.state.overlay.is_none() {
+                return;
+            }
+            self.browse_forks(session)
+        };
+        if let Err(message) = result {
+            self.state.push_notice(NoticeKind::Warning, message);
+        }
+    }
+
+    fn browse_forks(&mut self, session: Uuid) -> Result<(), &'static str> {
+        use opencode_storage::fork_origin::ForkOrigin;
+        let owner = self
+            .check_workspace_owner(session)
+            .map_err(|_| STALE_FORK)?;
+        let repo = &self.runtime.repository;
+        let workspace = &self.runtime.workspace_key;
+        let links = repo
+            .session_lineage(session, workspace)
+            .map_err(|_| STALE_FORK)?
+            .ok_or(STALE_FORK)?;
+        let mut rows = Vec::new();
+        if let Some(origin) = links.origin {
+            let source = repo
+                .get_session(origin.session_id)
+                .map_err(|_| STALE_FORK)?
+                .filter(|s| s.workspace_path == *workspace && s.parent_id.is_none())
+                .ok_or(STALE_FORK)?;
+            rows.push(Row {
+                session: source,
+                origin,
+                source: true,
+            });
+        }
+        if !links.forks.is_empty() {
+            // Use one metadata query for all copies, newest first.
+            let mut copies = links
+                .forks
+                .iter()
+                .copied()
+                .map(|f| (f.session_id, f))
+                .collect::<std::collections::HashMap<_, _>>();
+            for record in repo
+                .list_sessions_for_workspace(workspace, None)
+                .map_err(|_| STALE_FORK)?
+            {
+                if record.parent_id.is_some() {
+                    continue;
+                }
+                if let Some(copy) = copies.remove(&record.id) {
+                    rows.push(Row {
+                        session: record,
+                        origin: ForkOrigin {
+                            session_id: session,
+                            boundary: copy.boundary,
+                            copied_messages: copy.copied_messages,
+                        },
+                        source: false,
+                    });
+                }
+            }
+            if !copies.is_empty() {
+                return Err(STALE_FORK);
+            }
+        }
+        // A concurrent move can invalidate a link between the title lookup
+        // and display. Drop that snapshot before rendering private titles.
+        if self.check_workspace_owner(session).as_ref() != Ok(&owner)
+            || repo
+                .session_lineage(session, workspace)
+                .map_err(|_| STALE_FORK)?
+                .as_ref()
+                != Some(&links)
+        {
+            return Err(STALE_FORK);
+        }
+        self.state.overlay = Overlay::Lineage(Box::new(Picker::new(&self.state, owner, rows)));
+        Ok(())
+    }
+
+    async fn visit_fork(&mut self, menu: &Picker) -> Result<(), &'static str> {
+        let owner = &menu.owner;
+        let target = menu.rows.get(menu.selected).ok_or(STALE_FORK)?;
+        let next = &target.session;
+        let copy = if target.source { owner.id } else { next.id };
+        let repo = &self.runtime.repository;
+        // Validate both session snapshots and the exact edge again after
+        // replay. Never substitute a different row after a move or rename.
+        let valid = || {
+            menu.current(&self.state)
+                && self.check_workspace_owner(owner.id).as_ref() == Ok(owner)
+                && self
+                    .state
+                    .tabs
+                    .find(owner.id)
+                    .is_some_and(|tab| tab.owns(owner))
+                && next.workspace_path == self.runtime.workspace_key
+                && next.parent_id.is_none()
+                && matches!(repo.get_session(next.id), Ok(Some(ref row)) if row == next)
+                && matches!(
+                    repo.session_fork_origin(copy, &self.runtime.workspace_key),
+                    Ok(Some(link)) if link == target.origin
+                )
+        };
+        if !valid() {
+            return Err(STALE_FORK);
+        }
+        let messages = load_replay(repo, next, self.options.mini_replay).map_err(|_| STALE_FORK)?;
+        if !valid() {
+            return Err(STALE_FORK);
+        }
+        self.activate_session(next.clone(), &messages).await;
+        self.state.suppress_repeat = true;
+        Ok(())
     }
 }
