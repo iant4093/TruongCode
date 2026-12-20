@@ -26,6 +26,7 @@ use ratatui::Frame;
 
 use opencode_core::event::TurnStopReason;
 use opencode_core::mode::AgentMode;
+use opencode_core::permission::engine::requires_one_time_consent;
 use opencode_core::permission::{PermissionAction, PermissionDecision, PermissionRequest};
 use opencode_core::todo::TodoStatus;
 
@@ -1117,7 +1118,8 @@ fn composer_height(state: &AppState, width: u16) -> u16 {
         return 1;
     }
     let inner = usize::from(width.saturating_sub(2)).max(1);
-    let (rows, _, _) = composer_layout(state.composer.chars(), state.composer.cursor(), inner);
+    let (chars, cursor) = state.composer_preview();
+    let (rows, _, _) = composer_layout(&chars, cursor, inner);
     let visible = rows.len().clamp(1, MAX_COMPOSER_ROWS);
     if compact_prompt(state) {
         return visible as u16;
@@ -1149,7 +1151,7 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Them
                 ("Type a prompt…".to_owned(), theme.muted_style())
             }
         } else {
-            (state.composer.text(), theme.base())
+            (state.composer_preview().0.iter().collect(), theme.base())
         };
         frame.render_widget(Paragraph::new(Line::from(Span::styled(text, style))), area);
         return;
@@ -1205,6 +1207,14 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Them
             ),
             Span::styled(title, Style::new().fg(theme.accent_soft)),
         ]));
+    let block = if let Some(label) = state.context_hint() {
+        block.title_bottom(Line::styled(
+            truncate_display(&label, usize::from(area.width.saturating_sub(2))),
+            theme.muted_style(),
+        ))
+    } else {
+        block
+    };
     let mut inner = if compact {
         let glyph = if state.user_shell == UserShell::Off {
             "› "
@@ -1297,8 +1307,8 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Them
     }
     let inner_width = usize::from(inner.width);
     let inner_height = usize::from(inner.height);
-    let (rows, cursor_row, cursor_column) =
-        composer_layout(state.composer.chars(), state.composer.cursor(), inner_width);
+    let (chars, cursor) = state.composer_preview();
+    let (rows, cursor_row, cursor_column) = composer_layout(&chars, cursor, inner_width);
     let max_rows = inner_height.clamp(1, MAX_COMPOSER_ROWS);
     let first_visible = cursor_row.saturating_sub(max_rows.saturating_sub(1));
     let empty = state.composer.is_empty();
@@ -1421,13 +1431,16 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
         }
         return Line::from(spans);
     }
-    if state.pending_permission.is_some() {
+    if let Some(modal) = &state.pending_permission {
         if matches!(&state.overlay,Overlay::Excerpt(review) if review.grant_visible.is_none()) {
             add_key_hint(&mut spans, "Esc", "deny · enlarge to review", theme);
             return Line::from(spans);
         }
         add_key_hint(&mut spans, "y", "allow once", theme);
-        if state.user_shell != UserShell::Running && !matches!(state.overlay, Overlay::Excerpt(_)) {
+        if state.user_shell != UserShell::Running
+            && !matches!(state.overlay, Overlay::Excerpt(_))
+            && !requires_one_time_consent(modal.request.action, &modal.request.target)
+        {
             add_key_hint(&mut spans, "a", "allow always", theme);
         }
         add_key_hint(&mut spans, "n / Esc", "deny", theme);
@@ -1671,6 +1684,7 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
         }
         Overlay::Help => {
             add_key_hint(&mut spans, "PgUp / PgDn", "scroll", theme);
+            add_key_hint(&mut spans, "O", "open README online", theme);
             add_key_hint(&mut spans, "Esc", "close help", theme);
         }
         Overlay::None => {
@@ -3449,7 +3463,7 @@ fn render_help(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let inner_width = usize::from(width.saturating_sub(2)).max(1);
     let mut content: Vec<Line<'static>> = Vec::new();
     content.push(Line::from(Span::styled(
-        "Keymap",
+        "Keymap · O opens the TruongCode README online",
         Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
     )));
     let keys = |leader: bool| {
@@ -3667,7 +3681,7 @@ fn permission_content(
                 theme.success,
                 theme,
             ));
-            if allow_always {
+            if allow_always && !requires_one_time_consent(action, &request.target) {
                 lines.push(permission_choice_line(
                     "a",
                     "allow always",

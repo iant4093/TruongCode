@@ -48,6 +48,7 @@ describe('PermissionModal — T60 accept all in this chat', () => {
   }
 
   function render(options: {
+    request?: PermissionRequest;
     accessMode?: 'ask' | 'acceptEdits' | 'acceptAll';
     onDecide?: (decision: string) => Promise<DecisionResult>;
     onAcceptAllInChat?: (() => Promise<DecisionResult>) | null;
@@ -57,7 +58,7 @@ describe('PermissionModal — T60 accept all in this chat', () => {
     act(() => {
       root.render(
         createElement(PermissionModal, {
-          request: REQUEST,
+          request: options.request ?? REQUEST,
           accessMode: options.accessMode,
           onAcceptAllInChat:
             options.onAcceptAllInChat === null ? undefined : onAcceptAllInChat,
@@ -191,6 +192,59 @@ describe('PermissionModal — T60 accept all in this chat', () => {
     });
     expect(onAcceptAllInChat).not.toHaveBeenCalled();
     expect(onDecide).not.toHaveBeenCalled();
+  });
+
+  it('ignores typing outside the dialog, IME, held keys and already claimed events', async () => {
+    const { onDecide, onAcceptAllInChat } = render();
+    const outside = document.createElement('textarea');
+    container.appendChild(outside);
+    const allow = decisionButtons()[0];
+    await act(async () => {
+      outside.focus();
+      key('y');
+      key('c');
+      allow.focus();
+      outside.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', bubbles: true }));
+      for (const extra of [{ isComposing: true }, { keyCode: 229 }, { repeat: true }]) {
+        allow.dispatchEvent(new KeyboardEvent('keydown', { key: 'y', bubbles: true, ...extra }));
+      }
+      const claimed = new KeyboardEvent('keydown', { key: 'c', bubbles: true, cancelable: true });
+      claimed.preventDefault();
+      allow.dispatchEvent(claimed);
+      for (const key of ['Enter', ' ']) {
+        const held = new KeyboardEvent('keydown', { key, repeat: true, bubbles: true, cancelable: true });
+        allow.dispatchEvent(held);
+        expect(held.defaultPrevented).toBe(true);
+      }
+    });
+    expect(onDecide).not.toHaveBeenCalled();
+    expect(onAcceptAllInChat).not.toHaveBeenCalled();
+    await act(async () => key('y'));
+    expect(onDecide).toHaveBeenCalledWith('allow');
+  });
+
+  it('offers only explicit decisions for tool summaries even with Accept all enabled', async () => {
+    const { onDecide, onAcceptAllInChat } = render({
+      accessMode: 'acceptAll',
+      request: {
+        ...REQUEST,
+        action: 'read',
+        target: 'history://calls/33333333-3333-4333-8333-333333333333',
+        description: 'Show tool categories once.',
+      },
+    });
+    expect(decisionButtons().map((button) => button.dataset.decision)).toEqual(['allow', 'deny']);
+    expect(container.textContent).toContain('Show tool categories once.');
+    expect(container.textContent?.toLowerCase()).not.toContain('accept all');
+    expect(container.textContent?.toLowerCase()).not.toContain('always');
+    await act(async () => {
+      key('a');
+      key('C');
+    });
+    expect(onDecide).not.toHaveBeenCalled();
+    expect(onAcceptAllInChat).not.toHaveBeenCalled();
+    await act(async () => key('y'));
+    expect(onDecide).toHaveBeenCalledWith('allow');
   });
 
   it('still sends allow / allow_always / deny clicks through onDecide', async () => {

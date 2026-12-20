@@ -1,10 +1,7 @@
 //! User-owned TUI favorites. Only provider/model keys are persisted. The
 //! workspace catalog can hide a key but cannot change it or choose the path.
-use std::{
-    fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
-    path::Path,
-};
+use super::preference_store::{self, StoreLock};
+use std::{io, path::Path};
 
 use opencode_core::model::ModelSpec;
 use serde::{Deserialize, Serialize};
@@ -12,25 +9,6 @@ use serde::{Deserialize, Serialize};
 const FILE: &str = "tui-model-favorites.json";
 const LOCK: &str = ".tui-model-favorites.lock";
 const MAX_BYTES: u64 = 64 * 1024;
-
-struct FavoritesLock(File);
-
-impl FavoritesLock {
-    fn acquire(directory: &Path) -> io::Result<Self> {
-        let file = open(&directory.join(LOCK), true)?;
-        file.try_lock()
-            .map_err(|_| io::Error::other("Model favorites are busy"))?;
-        Ok(Self(file))
-    }
-}
-
-impl Drop for FavoritesLock {
-    fn drop(&mut self) {
-        // A concurrent fork can briefly hold a duplicate file description
-        // until exec. Release the lock even while that copy is still open.
-        let _ = self.0.unlock();
-    }
-}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -61,57 +39,11 @@ fn invalid() -> io::Error {
     io::Error::other("Invalid model favorites file")
 }
 
-fn regular(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return false;
-        }
-    }
-    meta.is_file()
-}
-
-fn open(path: &Path, lock: bool) -> io::Result<File> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if !regular(&meta) => return Err(invalid()),
-        Err(error) if !lock || error.kind() != io::ErrorKind::NotFound => return Err(error),
-        _ => {}
-    }
-    let mut options = OpenOptions::new();
-    options.read(true).write(lock).create(lock);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let file = options.open(path)?;
-    if !regular(&file.metadata()?) {
-        return Err(invalid());
-    }
-    Ok(file)
-}
-
 impl Favorites {
     fn read(directory: &Path) -> io::Result<Self> {
-        let file = match open(&directory.join(FILE), false) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
-            result => result?,
+        let Some(bytes) = preference_store::read(&directory.join(FILE), MAX_BYTES)? else {
+            return Ok(Self::default());
         };
-        let mut bytes = Vec::new();
-        file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_BYTES {
-            return Err(invalid());
-        }
         let mut preferences: Self = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
         if !preferences.favorites.iter().all(Key::valid) {
             return Err(invalid());
@@ -156,20 +88,14 @@ impl Favorites {
         if !key.valid() || model.retired_replacement.is_some() || !catalog.contains(model) {
             return Err(invalid());
         }
-        let _lock = FavoritesLock::acquire(directory)?;
+        let _lock = StoreLock::acquire(&directory.join(LOCK))?;
         let mut latest = Self::read(directory)?;
         latest.favorites.retain(|old| *old != key);
         if enabled {
             latest.favorites.insert(0, key);
         }
         let bytes = serde_json::to_vec(&latest).map_err(|_| invalid())?;
-        if bytes.len() as u64 > MAX_BYTES {
-            return Err(invalid());
-        }
-        let mut file = tempfile::NamedTempFile::new_in(directory)?;
-        file.write_all(&bytes)?;
-        file.as_file().sync_all()?;
-        file.persist(directory.join(FILE))?;
+        preference_store::replace(directory, FILE, &bytes, MAX_BYTES)?;
         Ok(latest.selectable(catalog))
     }
 
@@ -184,7 +110,9 @@ impl Favorites {
 
 #[cfg(test)]
 mod tests {
+    use super::preference_store::open;
     use super::*;
+    use std::fs;
 
     fn model(id: &str) -> ModelSpec {
         ModelSpec {
@@ -279,15 +207,15 @@ mod tests {
     #[test]
     fn releasing_favorites_does_not_depend_on_the_last_file_handle() {
         let dir = tempfile::tempdir().unwrap();
-        let lock = FavoritesLock::acquire(dir.path()).unwrap();
+        let lock = StoreLock::acquire(&dir.path().join(LOCK)).unwrap();
         let duplicate = lock.0.try_clone().unwrap();
-        assert!(FavoritesLock::acquire(dir.path()).is_err());
+        assert!(StoreLock::acquire(&dir.path().join(LOCK)).is_err());
         drop(lock);
-        let new_lock = FavoritesLock::acquire(dir.path()).unwrap();
+        let new_lock = StoreLock::acquire(&dir.path().join(LOCK)).unwrap();
         drop(duplicate);
-        assert!(FavoritesLock::acquire(dir.path()).is_err());
+        assert!(StoreLock::acquire(&dir.path().join(LOCK)).is_err());
         drop(new_lock);
-        assert!(FavoritesLock::acquire(dir.path()).is_ok());
+        assert!(StoreLock::acquire(&dir.path().join(LOCK)).is_ok());
     }
 
     #[cfg(unix)]

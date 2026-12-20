@@ -19,6 +19,8 @@
 //! can verify the "exactly once, including on Drop" contract without touching a
 //! real terminal or panicking the test harness.
 
+pub(super) mod title;
+
 use std::io::{self, Stdout, Write};
 
 use crossterm::cursor::{Hide, Show};
@@ -81,6 +83,7 @@ pub fn restore_terminal() {
 }
 
 fn leave_screen() -> io::Result<()> {
+    title::restore();
     let mut stdout = io::stdout();
     // On native Windows consoles Crossterm restores the mode captured when
     // mouse reporting was enabled. That mode was raw. Always restore cooked

@@ -1,13 +1,15 @@
 //! Presentation and input preferences are local. Only switches, enums and
 //! bounded numbers are persisted, never session or prompt data.
 
+use super::preference_store::{self, StoreLock};
 use super::state::{AppState, Overlay, ToolStatus, TranscriptEntry};
 use serde::{Deserialize, Serialize};
-use std::io::{self, Read};
+use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 const SETTINGS: &str = "tui-view.json";
+const LOCK: &str = ".tui-view.lock";
 const MAX_SETTINGS_BYTES: u64 = 4096;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -59,6 +61,9 @@ pub(super) struct TranscriptDisplay {
     pub diff_wrap: DiffWrap,
     pub keep_position: bool,
     pub animations: bool,
+    pub terminal_title: bool,
+    pub file_context: bool,
+    pub paste_summary: bool,
     pub prompt_hints: bool,
     tab_strip: TabStrip,
     pub mouse_capture: bool,
@@ -80,6 +85,9 @@ impl Default for TranscriptDisplay {
             diff_wrap: DiffWrap::default(),
             keep_position: false,
             animations: true,
+            terminal_title: false,
+            file_context: true,
+            paste_summary: true,
             prompt_hints: true,
             tab_strip: TabStrip::default(),
             mouse_capture: true,
@@ -108,10 +116,13 @@ pub(super) enum Setting {
     Speed,
     Acceleration,
     Leader,
+    Title,
+    FileContext,
+    PasteSummary,
 }
 
 impl Setting {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 19] = [
         Self::Verbosity,
         Self::Scrollbar,
         Self::Exploration,
@@ -128,6 +139,9 @@ impl Setting {
         Self::Speed,
         Self::Acceleration,
         Self::Leader,
+        Self::Title,
+        Self::FileContext,
+        Self::PasteSummary,
     ];
 
     pub fn label(self) -> &'static str {
@@ -148,6 +162,9 @@ impl Setting {
             Self::Speed => "Scroll speed",
             Self::Acceleration => "Scroll acceleration",
             Self::Leader => "Ctrl+X timeout",
+            Self::Title => "Terminal title",
+            Self::FileContext => "File context",
+            Self::PasteSummary => "Paste summary",
         }
     }
 
@@ -172,46 +189,58 @@ impl Setting {
             Self::Mouse => "Turn off mouse capture to select text in your terminal. PgUp and PgDn still scroll.",
             Self::Speed => "Lines per wheel tick, from 0.25 to 10. Fractions accumulate until a full line is reached.",
             Self::Acceleration => "Quick wheel gestures scroll farther. Pickers still move one item at a time.",
+            Self::Title => "Show TruongCode and current activity in the terminal title. Chat names and paths stay private.",
+            Self::FileContext => "Show selected file references and included lines in the draft. Ctrl+X G jumps to a reference.",
+            Self::PasteSummary => "Fold large pastes while editing. Ctrl+X V reveals them. The prompt keeps the full text.",
             Self::Leader => "Wait 250 to 10000 milliseconds for a shortcut after Ctrl+X.",
         }
     }
 }
 
 impl TranscriptDisplay {
-    pub fn load(directory: &Path) -> Self {
-        let path = directory.join(SETTINGS);
-        let read = || {
-            let meta = std::fs::symlink_metadata(&path).ok()?;
-            if !meta.file_type().is_file() || meta.len() > MAX_SETTINGS_BYTES {
-                return None;
-            }
-            let mut bytes = Vec::new();
-            std::fs::File::open(path)
-                .ok()?
-                .take(MAX_SETTINGS_BYTES + 1)
-                .read_to_end(&mut bytes)
-                .ok()?;
-            if bytes.len() as u64 > MAX_SETTINGS_BYTES {
-                return None;
-            }
-            let view = serde_json::from_slice::<Self>(&bytes).ok()?;
-            ((1..=40).contains(&view.wheel_quarters)
-                && (250..=10_000).contains(&view.leader_ms)
-                && view.leader_ms.is_multiple_of(250))
-            .then_some(view)
+    fn read(directory: &Path) -> io::Result<Self> {
+        let Some(bytes) = preference_store::read(&directory.join(SETTINGS), MAX_SETTINGS_BYTES)?
+        else {
+            return Ok(Self::default());
         };
-        read().unwrap_or_default()
+        let view = serde_json::from_slice::<Self>(&bytes)?;
+        if (1..=40).contains(&view.wheel_quarters)
+            && (250..=10_000).contains(&view.leader_ms)
+            && view.leader_ms.is_multiple_of(250)
+        {
+            Ok(view)
+        } else {
+            Err(io::Error::other("Invalid terminal display preferences"))
+        }
     }
 
-    pub fn save(self, directory: &Path) -> io::Result<()> {
-        let path = directory.join(SETTINGS);
-        if std::fs::symlink_metadata(&path).is_ok_and(|meta| !meta.file_type().is_file()) {
-            return Err(io::Error::other("invalid transcript preferences file"));
+    pub fn load(directory: &Path) -> Self {
+        Self::read(directory).unwrap_or_default()
+    }
+
+    /// Merge this terminal's explicit changes with the latest saved values.
+    /// Never replace invalid, future-version or busy files with defaults.
+    pub fn save(self, directory: &Path, previous: Option<Self>) -> io::Result<()> {
+        let _lock = StoreLock::acquire(&directory.join(LOCK))?;
+        let latest = Self::read(directory)?;
+        let mut next = serde_json::to_value(self)?;
+        if let Some(previous) = previous {
+            let before = serde_json::to_value(previous)?;
+            let current = serde_json::to_value(latest)?;
+            if let Some(values) = next.as_object_mut() {
+                for (key, value) in values {
+                    if before.get(key) == Some(value) {
+                        value.clone_from(&current[key]);
+                    }
+                }
+            }
         }
-        let mut file = tempfile::NamedTempFile::new_in(directory)?;
-        serde_json::to_writer(file.as_file_mut(), &self)?;
-        file.persist(path)?;
-        Ok(())
+        preference_store::replace(
+            directory,
+            SETTINGS,
+            &serde_json::to_vec(&next)?,
+            MAX_SETTINGS_BYTES,
+        )
     }
 
     pub fn value(self, option: Setting) -> String {
@@ -275,6 +304,9 @@ impl TranscriptDisplay {
                 }
             }
             Setting::Animations => toggle(self.animations),
+            Setting::Title => toggle(self.terminal_title),
+            Setting::FileContext => toggle(self.file_context),
+            Setting::PasteSummary => toggle(self.paste_summary),
             Setting::Hints => toggle(self.prompt_hints),
             Setting::Tabs => match self.tab_strip {
                 TabStrip::Auto => "Auto",
@@ -332,6 +364,9 @@ impl TranscriptDisplay {
             ),
             Setting::OnSend => self.keep_position = !self.keep_position,
             Setting::Animations => self.animations = !self.animations,
+            Setting::Title => self.terminal_title = !self.terminal_title,
+            Setting::FileContext => self.file_context = !self.file_context,
+            Setting::PasteSummary => self.paste_summary = !self.paste_summary,
             Setting::Hints => self.prompt_hints = !self.prompt_hints,
             Setting::Tabs => cycle(
                 &mut self.tab_strip,
@@ -654,7 +689,7 @@ mod tests {
         std::os::unix::fs::symlink(&target, &link).unwrap();
         let view = TranscriptDisplay::load(directory.path());
         assert_eq!(view, TranscriptDisplay::default());
-        assert!(view.save(directory.path()).is_err());
+        assert!(view.save(directory.path(), None).is_err());
         assert!(link.is_symlink());
         assert_eq!(std::fs::read_to_string(target).unwrap(), original);
     }

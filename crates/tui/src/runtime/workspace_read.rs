@@ -35,13 +35,14 @@ impl Tool for WorkspaceRead {
     }
     fn definition(&self) -> ToolDefinition {
         let mut def = ReadTool::for_agent().definition();
-        def.description.push_str(" When the user asks about previous work, history://search lists recent workspace sessions or ranks matches from recent visible text. Read history://<UUID> for visible entries, newest first. Both require approval. Use 1-based offset and limit 1–20. Prefer an anchor instead of offset to keep a stable position when the session changes.");
+        def.description.push_str(" When the user asks about previous work, history://search lists recent workspace sessions or ranks matches from recent visible text. Read history://<UUID> for visible entries, newest first, or add query to search that session. Both require approval. Use 1-based offset and limit 1–20. Prefer an anchor instead of offset to keep a stable position when the session changes.");
         def.description.push_str(" Read output://<UUID> to page a long tool result in this session using the suggested 1-based offset and column.");
         def.parameters["properties"]["subagents"] = serde_json::json!({"type":"boolean","description":"Only for history:// search or reads. Set true when the user requests prior worker conversations. Requires separate approval."});
+        def.parameters["properties"]["calls"] = serde_json::json!({"type":"boolean","description":"Only for history://<UUID> without query. When the user asks about tool usage, include one-line tool categories alongside text. No arguments or results. Requires separate consent on each read."});
         def.parameters["properties"]["anchor"] = serde_json::json!({"type":"string","description":"history://<UUID> only. Visible part UUID printed by history search or read. Use without offset."});
         def.parameters["properties"]["direction"] = serde_json::json!({"type":"string","enum":["around","before","after"],"description":"history://<UUID> only. Around includes the anchor (default). Before reads older entries and after reads newer entries, excluding the anchor. After without an anchor starts at the oldest. Omit offset."});
         def.parameters["properties"]["column"] = serde_json::json!({"type":"integer","minimum":1,"description":"1-based character of first output line, selected history anchor (around), or first returned entry"});
-        def.parameters["properties"]["query"] = serde_json::json!({"type":"string","description":"Optional history://search only (2–160 characters, up to 16 terms). Words match any. Use double quotes for phrases, prefix* for word starts, uppercase AND, OR, NOT between terms."});
+        def.parameters["properties"]["query"] = serde_json::json!({"type":"string","description":"Optional for history://search and history://<UUID> (2–160 characters, up to 16 terms). Words match any. Use double quotes for phrases, prefix* for word starts, uppercase AND, OR, NOT between terms. Single-session search scans visible entries in order. Page with anchor and direction before/after. Omit query to read a match by anchor and column."});
         def
     }
     fn permission_action(&self) -> Option<PermissionAction> {

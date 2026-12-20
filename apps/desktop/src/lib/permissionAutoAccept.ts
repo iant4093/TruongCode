@@ -17,8 +17,11 @@
 //
 // Pure/DI so Vitest can prove the silence without React or Tauri.
 
-import type { PermissionDecision } from '../contract';
+import type { PermissionDecision, PermissionRequest } from '../contract';
+import { requiresOneTimeConsent } from './accessMode';
 import type { ToastKind } from './toastBus';
+
+type AutoAcceptRequest = Pick<PermissionRequest, 'id' | 'action' | 'target'>;
 
 /** Error toast copy when an auto-approval IPC call rejects (unchanged from T60). */
 export const AUTO_ACCEPT_ERROR_TOAST =
@@ -37,7 +40,7 @@ export interface AutoAcceptController {
    * an IPC failure toasts once per in-flight burst and resolves `false`; a
    * stale request (`false`) stays silent.
    */
-  accept: (requestId: string) => Promise<boolean>;
+  accept: (request: AutoAcceptRequest) => Promise<boolean>;
   /** How many auto-approvals are awaiting the host (tests/diagnostics). */
   inFlight: () => number;
 }
@@ -50,10 +53,11 @@ export function createAutoAcceptController(runtime: AutoAcceptRuntime): AutoAcce
   let inFlight = 0;
   let failureReported = false;
   return {
-    async accept(requestId: string): Promise<boolean> {
+    async accept(request: AutoAcceptRequest): Promise<boolean> {
+      if (requiresOneTimeConsent(request)) return false;
       inFlight += 1;
       try {
-        return await runtime.reply(requestId, 'allow');
+        return await runtime.reply(request.id, 'allow');
       } catch {
         if (!failureReported) {
           failureReported = true;

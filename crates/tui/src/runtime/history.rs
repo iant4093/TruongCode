@@ -1,9 +1,13 @@
 //! User-approved recall of visible text from the current workspace only.
 mod anchors;
 mod query;
+mod scoped;
+#[cfg(test)]
+mod scoped_tests;
 
 use opencode_core::secret_redaction::Redactor;
 use opencode_core::{normalize_path, PermissionAction, ToolContext, ToolError, ToolOutput};
+use opencode_storage::recall::RecallView;
 use opencode_storage::repository::{SqliteRepository, StorageError};
 use opencode_tools::env_secrets::EnvSecretProvider;
 use query::{Frequencies, Query};
@@ -18,6 +22,8 @@ struct Args {
     path: String,
     #[serde(default)]
     subagents: bool,
+    #[serde(default)]
+    calls: bool,
     query: Option<String>,
     offset: Option<usize>,
     limit: Option<usize>,
@@ -53,16 +59,21 @@ pub(super) async fn execute(
     let limit = args.limit.unwrap_or(7);
     let column = args.column.unwrap_or(1);
     let query = args.query.as_deref().unwrap_or_default().trim();
+    if args.calls && (id.is_none() || args.query.is_some()) {
+        return Err(ToolError::InvalidInput(
+            "Tool summaries require history://<session UUID> without a search query.".into(),
+        ));
+    }
     if column == 0
-        || (id.is_none() && args.column.is_some())
+        || (args.column.is_some() && (id.is_none() || args.query.is_some()))
         || offset == 0
         || offset > 100_000
         || limit == 0
         || limit > 20
-        || (id.is_some() && args.query.is_some())
+        || (id.is_some() && args.query.is_some() && query.is_empty())
         || (!query.is_empty() && !(2..=160).contains(&query.chars().count()))
     {
-        return Err(ToolError::InvalidInput("Use offset 1–100000, limit 1–20, positive column for entries and a 2–160 character query only for history://search.".into()));
+        return Err(ToolError::InvalidInput("Use offset 1–100000, limit 1–20, and a 2–160 character query for search. Only a direct read accepts a positive column.".into()));
     }
     if id.is_none() && (args.anchor.is_some() || args.direction.is_some()) {
         return Err(ToolError::InvalidInput(
@@ -71,6 +82,14 @@ pub(super) async fn execute(
     }
     let start = args.start()?;
     let query = Query::parse(query)?;
+    if !query.is_empty()
+        && (matches!(args.direction, Some(anchors::Direction::Around))
+            || (args.anchor.is_some() && args.direction.is_none()))
+    {
+        return Err(ToolError::InvalidInput(
+            "Use direction=before or direction=after with a search anchor. Omit query to read around the match.".into(),
+        ));
+    }
     let workspace = normalize_path(&ctx.workspace_root);
     let caller = ctx.session_id;
     let session = repo
@@ -84,14 +103,27 @@ pub(super) async fn execute(
         || "history://search".to_owned(),
         |id| format!("history://{id}"),
     );
+    if ctx.cancel.is_cancelled() {
+        return Err(ToolError::Cancelled);
+    }
     ctx.check_permission(PermissionAction::Read, target).await?;
     if args.subagents {
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
         let scope = id.map_or_else(|| "search".to_owned(), |id| id.to_string());
         ctx.check_permission(
             PermissionAction::Read,
             format!("history://subagents/{scope}"),
         )
         .await?;
+    }
+    if let Some(id) = id.filter(|_| args.calls) {
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        ctx.check_permission(PermissionAction::Read, format!("history://calls/{id}"))
+            .await?;
     }
     if ctx.cancel.is_cancelled() {
         return Err(ToolError::Cancelled);
@@ -110,6 +142,12 @@ pub(super) async fn execute(
             redactor: &redactor,
         };
         let result = match id {
+            Some(id) if !query.is_empty() => {
+                recall.search_session(id, start, &query, limit, || cancel.is_cancelled())
+            }
+            Some(id) if args.calls => {
+                recall.read_view(id, start, column, RecallView::WithCalls(limit))
+            }
             Some(id) => recall.read(id, start, column, limit),
             None => recall.search(&query, offset, limit, || cancel.is_cancelled()),
         };
@@ -141,6 +179,12 @@ fn excerpt(text: &str, max: usize) -> String {
         result.push('…')
     }
     result.replace(char::is_control, " ")
+}
+
+fn match_preview(text: &str, position: usize) -> (usize, String) {
+    let skip = position.saturating_sub(50);
+    let preview: String = text.chars().skip(skip).take(231).collect();
+    (skip + 1, excerpt(&preview, 230))
 }
 
 impl Recall<'_> {
@@ -188,10 +232,9 @@ impl Recall<'_> {
                         continue;
                     };
                     terms |= hit.terms;
-                    let skip = hit.position.saturating_sub(50);
-                    let preview: String = text.chars().skip(skip).take(231).collect();
-                    let location = if skip > 0 {
-                        format!(" column={}", skip + 1)
+                    let (column, preview) = match_preview(&text, hit.position);
+                    let location = if column > 1 {
+                        format!(" column={column}")
                     } else {
                         String::new()
                     };
@@ -200,7 +243,7 @@ impl Recall<'_> {
                         row.anchor,
                         index + 1,
                         row.role,
-                        excerpt(&preview, 230)
+                        preview
                     );
                     snippets.push((hit.terms, snippet));
                 }

@@ -210,6 +210,8 @@ pub enum Effect {
     CycleVariant,
     /// Show local session information.
     ShowStatus,
+    /// Open the project README on an explicit key press in help.
+    OpenDocs(Uuid),
     /// Read a scoped usage report for this specific view and date range.
     ReadStats(Uuid),
     /// Copy from the current view only.
@@ -585,9 +587,13 @@ pub fn format_tokens(tokens: u64) -> String {
     }
 }
 
+mod marks;
+
 /// Multi-line prompt composer with cursor and prompt history.
 #[derive(Debug, Clone, Default)]
 pub struct Composer {
+    marks: marks::Marks,
+    draft_marks: marks::Marks,
     chars: Vec<char>,
     cursor: usize,
     history: Vec<String>,
@@ -622,6 +628,8 @@ impl Composer {
 
     /// Replace the whole text and put the cursor at the end.
     pub fn set_text(&mut self, text: &str) {
+        self.marks = Default::default();
+        self.draft_marks = Default::default();
         self.chars = text.chars().collect();
         self.cursor = self.chars.len();
         self.history_pos = None;
@@ -629,6 +637,8 @@ impl Composer {
 
     /// Clear the text, draft and history cursor (history itself is kept).
     pub fn clear(&mut self) {
+        self.marks = Default::default();
+        self.draft_marks = Default::default();
         self.chars.clear();
         self.cursor = 0;
         self.history_pos = None;
@@ -637,6 +647,7 @@ impl Composer {
 
     /// Insert one character at the cursor.
     pub fn insert_char(&mut self, ch: char) {
+        self.marks.edit(self.cursor..self.cursor, 1);
         self.chars.insert(self.cursor, ch);
         self.cursor += 1;
         self.history_pos = None;
@@ -646,6 +657,7 @@ impl Composer {
     pub fn insert_str(&mut self, text: &str) {
         let inserted: Vec<char> = text.chars().collect();
         let count = inserted.len();
+        self.marks.edit(self.cursor..self.cursor, count);
         self.chars.splice(self.cursor..self.cursor, inserted);
         self.cursor += count;
         self.history_pos = None;
@@ -657,6 +669,7 @@ impl Composer {
             return false;
         }
         self.cursor -= 1;
+        self.marks.edit(self.cursor..self.cursor + 1, 0);
         self.chars.remove(self.cursor);
         self.history_pos = None;
         true
@@ -690,6 +703,7 @@ impl Composer {
         if self.cursor >= self.chars.len() {
             return false;
         }
+        self.marks.edit(self.cursor..self.cursor + 1, 0);
         self.chars.remove(self.cursor);
         self.history_pos = None;
         true
@@ -730,19 +744,24 @@ impl Composer {
         let end = end.min(len).max(start);
         let inserted: Vec<char> = replacement.chars().collect();
         let count = inserted.len();
+        self.marks.edit(start..end, count);
         self.chars.splice(start..end, inserted);
         self.cursor = start + count;
         self.history_pos = None;
     }
 
-    /// Take the trimmed prompt out of the composer, recording it in history.
+    /// Take the prompt out of the composer, preserving large paste whitespace.
     /// Returns `None` when the composer is blank.
     pub fn take_prompt(&mut self) -> Option<String> {
         let raw = self.text();
-        let prompt = raw.trim().to_owned();
-        if prompt.is_empty() {
+        if raw.trim().is_empty() {
             return None;
         }
+        let prompt = if self.marks.has_paste() {
+            raw
+        } else {
+            raw.trim().to_owned()
+        };
         self.record_prompt(&prompt);
         self.clear();
         Some(prompt)
@@ -762,6 +781,7 @@ impl Composer {
         match self.history_pos {
             None => {
                 self.draft = self.text();
+                self.draft_marks = std::mem::take(&mut self.marks);
                 let position = self.history.len() - 1;
                 self.history_pos = Some(position);
                 self.chars = self.history[position].chars().collect();
@@ -792,6 +812,7 @@ impl Composer {
         } else {
             self.history_pos = None;
             self.chars = self.draft.chars().collect();
+            self.marks = std::mem::take(&mut self.draft_marks);
             self.cursor = self.chars.len();
         }
         true

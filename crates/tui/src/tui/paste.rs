@@ -154,6 +154,10 @@ impl AppState {
             return;
         };
         self.close_overlay();
-        self.composer.insert_str(&text);
+        if self.user_shell == super::state::UserShell::Off {
+            self.composer.insert_paste(&text);
+        } else {
+            self.composer.insert_str(&text);
+        }
     }
 }

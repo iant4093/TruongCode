@@ -44,7 +44,7 @@ fn old_preference_files_gain_defaults_and_invalid_numeric_values_are_rejected() 
         }
         assert_eq!(view.wheel_quarters, if reverse { 1 } else { 40 });
         assert_eq!(view.leader_ms, if reverse { 250 } else { 10_000 });
-        view.save(dir.path()).unwrap();
+        view.save(dir.path(), None).unwrap();
         assert_eq!(TranscriptDisplay::load(dir.path()), view);
     }
     for bad in [
@@ -279,4 +279,59 @@ fn enhanced_terminal_navigation_skips_non_user_rows_and_never_edits_the_draft() 
     }
     assert_eq!(state.composer.text(), "draft");
     assert!(state.composer.history().is_empty());
+}
+
+#[test]
+fn display_saves_merge_disjoint_edits_and_never_replace_unknown_or_busy_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(SETTINGS);
+    std::fs::write(&path, r#"{"animations":false}"#).unwrap();
+    let old = TranscriptDisplay::load(dir.path());
+    assert!(!old.animations && !old.terminal_title && old.file_context && old.paste_summary);
+    let first = TranscriptDisplay {
+        terminal_title: true,
+        ..old
+    };
+    let second = TranscriptDisplay {
+        file_context: false,
+        ..old
+    };
+    first.save(dir.path(), Some(old)).unwrap();
+    let lock = StoreLock::acquire(&dir.path().join(LOCK)).unwrap();
+    assert!(second.save(dir.path(), Some(old)).is_err());
+    assert_eq!(TranscriptDisplay::load(dir.path()), first);
+    drop(lock);
+    second.save(dir.path(), Some(old)).unwrap();
+    assert_eq!(
+        TranscriptDisplay::load(dir.path()),
+        TranscriptDisplay {
+            terminal_title: true,
+            ..second
+        }
+    );
+    for bad in [
+        r#"{"future_setting":true}"#.to_owned(),
+        "{".into(),
+        " ".repeat(MAX_SETTINGS_BYTES as usize + 1),
+    ] {
+        std::fs::write(&path, &bad).unwrap();
+        assert!(old.save(dir.path(), None).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn display_preferences_reject_symlinked_data_and_lock_files() {
+    let defaults = TranscriptDisplay::default();
+    for name in [SETTINGS, LOCK] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("outside");
+        let text = r#"{"terminal_title":true}"#;
+        std::fs::write(&path, text).unwrap();
+        std::os::unix::fs::symlink(&path, dir.path().join(name)).unwrap();
+        assert_eq!(TranscriptDisplay::load(dir.path()), defaults);
+        assert!(defaults.save(dir.path(), None).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
 }

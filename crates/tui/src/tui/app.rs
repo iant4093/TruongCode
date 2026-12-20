@@ -623,9 +623,17 @@ impl Host {
         let mut dirty = true;
         // enter_terminal enables capture on both Unix and Windows.
         let mut mouse_capture = true;
+        let mut title_failed = false;
         loop {
             if dirty {
                 self.sync_file_search();
+                if !title_failed && super::terminal::title::update(&self.state).is_err() {
+                    title_failed = true;
+                    self.state.push_notice(
+                        NoticeKind::Warning,
+                        "Could not update this terminal's title.",
+                    );
+                }
                 if mouse_capture != self.state.view.mouse_capture {
                     if super::terminal::set_mouse_capture(
                         terminal.backend_mut(),
@@ -720,12 +728,17 @@ impl Host {
         match event {
             Event::Key(key) => {
                 let prior_view = self.state.view;
+                let reset = matches!(self.state.overlay, Overlay::Transcript { .. })
+                    && matches!(key.code, crossterm::event::KeyCode::Char('r' | 'R'));
                 let effects = self.state.handle_key(key, Instant::now());
                 if prior_view != self.state.view
                     && self
                         .state
                         .view
-                        .save(&self.runtime.loaded.paths.data_dir)
+                        .save(
+                            &self.runtime.loaded.paths.data_dir,
+                            (!reset).then_some(prior_view),
+                        )
                         .is_err()
                 {
                     self.state.push_notice(
@@ -906,6 +919,20 @@ impl Host {
             Effect::SetVariant(effort) => self.set_variant(effort, true),
             Effect::CycleVariant => self.cycle_variant(),
             Effect::ShowStatus => self.show_status(),
+            Effect::OpenDocs(session) => {
+                if self.session_id == session
+                    && self.state.session_id == Some(session)
+                    && matches!(self.state.overlay, Overlay::Help)
+                    && self.state.prompt_available()
+                    && !self.quitting
+                    && super::docs::open().is_err()
+                {
+                    self.state.push_notice(
+                        NoticeKind::Warning,
+                        format!("Could not open a browser. Visit {}", super::docs::README),
+                    );
+                }
+            }
             Effect::ReadStats(id) => {
                 if let Some(read) = self.state.stats_reader(&self.runtime, self.session_id, id) {
                     let sender = self.bg_tx.clone();

@@ -113,6 +113,8 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("Ctrl+X F", "Review draft for one Fast turn · est. 2× token cost"),
     ("Ctrl+X P / W / R", "Projects / Git worktrees / reload workspace"),
     ("Ctrl+X C", "Expand or fold the current or latest summary"),
+    ("Ctrl+X G", "Jump to a selected file or reviewed range in this draft"),
+    ("Ctrl+X V", "Show or fold long pastes in this draft"),
     ("Ctrl+X ↓ / ↑", "First worker / parent chat"),
     ("Ctrl+X ← / →", "Previous / next sibling worker"),
     #[cfg(unix)]
@@ -137,7 +139,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("Alt+PgUp / PgDn", "Previous or next message"),
     ("Ctrl+Home / End", "First message or follow latest"),
     ("?", "Open this help (empty composer)"),
-    ("F1", "Open this help from anywhere"),
+    ("F1", "Open offline help · /help or /docs"),
     ("/", "Slash command palette at the start of the composer"),
     ("@", "Insert path · @file#2-8 previews lines · Ctrl+Y inserts"),
     (
@@ -325,6 +327,18 @@ impl AppState {
                 match key.code {
                     KeyCode::Char('f' | 'F') => return self.review_fast(false),
                     KeyCode::Char('i' | 'I') => return self.request_media(false),
+                    KeyCode::Char('g' | 'G') => {
+                        if self.overlay.is_none() {
+                            self.jump_file_reference();
+                        }
+                        return Vec::new();
+                    }
+                    KeyCode::Char('v' | 'V') => {
+                        if self.overlay.is_none() {
+                            self.toggle_pastes();
+                        }
+                        return Vec::new();
+                    }
                     KeyCode::Char('x' | 'X') => return self.request_export(false),
                     KeyCode::Char('b' | 'B') => return self.fork_picker(false),
                     KeyCode::Char('l' | 'L') => {
@@ -1042,9 +1056,13 @@ impl AppState {
         let Some(modal) = self.pending_permission.as_mut() else {
             return Vec::new();
         };
+        let once_only = opencode_core::permission::engine::requires_one_time_consent(
+            modal.request.action,
+            &modal.request.target,
+        );
         if modal.answered.is_some()
             || (modifier && !cancel)
-            || (excerpt && key.kind != KeyEventKind::Press)
+            || ((excerpt || once_only) && key.kind != KeyEventKind::Press)
         {
             return Vec::new();
         }
@@ -1052,7 +1070,9 @@ impl AppState {
             KeyCode::Char('y' | 'Y') if !hidden => {
                 Some(opencode_core::permission::PermissionDecision::Allow)
             }
-            KeyCode::Char('a' | 'A') if self.user_shell != UserShell::Running && !excerpt => {
+            KeyCode::Char('a' | 'A')
+                if self.user_shell != UserShell::Running && !excerpt && !once_only =>
+            {
                 Some(opencode_core::permission::PermissionDecision::AllowAlways)
             }
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
@@ -1240,7 +1260,7 @@ impl AppState {
                     KeyCode::Down => self.move_overlay_selection(1),
                     KeyCode::Home | KeyCode::End | KeyCode::PageUp | KeyCode::PageDown => {
                         let last = Setting::ALL.len() - 1;
-                        let page = Setting::ALL.len() / 2;
+                        let page = 8;
                         let selected = match key.code {
                             KeyCode::Home => 0,
                             KeyCode::End => last,
@@ -1307,6 +1327,16 @@ impl AppState {
                 Vec::new()
             }
             Overlay::Help => {
+                if key.code == KeyCode::Char('o')
+                    && key.modifiers.is_empty()
+                    && key.kind == KeyEventKind::Press
+                    && self.prompt_available()
+                {
+                    self.suppress_repeat = true;
+                    if let Some(session) = self.session_id {
+                        return vec![Effect::OpenDocs(session)];
+                    }
+                }
                 if !ctrl && !alt {
                     match key.code {
                         KeyCode::Down => self.help_offset = self.help_offset.saturating_add(1),
@@ -2229,6 +2259,40 @@ mod tests {
             );
             assert!(!state.quit_armed);
         }
+    }
+
+    #[test]
+    fn history_call_prompt_only_offers_an_explicit_one_time_decision() {
+        let mut state = state();
+        let now = Instant::now();
+        let request = PermissionRequest {
+            id: Uuid::new_v4(),
+            session_id: Uuid::new_v4(),
+            action: PermissionAction::Read,
+            target: format!("history://calls/{}", Uuid::new_v4()),
+            description: None,
+        };
+        let theme = crate::tui::theme::Theme::default();
+        let lines = crate::tui::render::permission_modal_lines(&request, None, 80, &theme);
+        assert!(!lines.iter().any(|line| line.to_string().contains("always")));
+        state.pending_permission = Some(crate::tui::state::PermissionModal {
+            request: request.clone(),
+            answered: None,
+        });
+        let footer = crate::tui::render::footer_line(&state, &theme).to_string();
+        assert!(footer.contains("allow once") && !footer.contains("always"));
+        let mut repeat = press(KeyCode::Char('y'));
+        repeat.kind = KeyEventKind::Repeat;
+        for key in [repeat, press(KeyCode::Char('a')), press(KeyCode::Char('A'))] {
+            assert!(state.handle_key(key, now).is_empty());
+        }
+        assert_eq!(
+            state.handle_key(press(KeyCode::Char('y')), now),
+            vec![Effect::AnswerPermission {
+                request_id: request.id,
+                decision: PermissionDecision::Allow,
+            }]
+        );
     }
 
     #[test]

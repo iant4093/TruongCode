@@ -1,7 +1,7 @@
 //! Stable, permission-scoped navigation of visible conversation parts.
 use super::{storage_error, unavailable, Args, Recall};
 use opencode_core::{ToolError, ToolOutput};
-use opencode_storage::recall::{RecallEntry, RecallStart, RecallWindow};
+use opencode_storage::recall::{RecallEntry, RecallStart, RecallView, RecallWindow};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::VecDeque;
@@ -43,16 +43,19 @@ impl Recall<'_> {
         column: usize,
         limit: usize,
     ) -> Result<ToolOutput, ToolError> {
+        self.read_view(id, start, column, RecallView::Text(limit))
+    }
+
+    pub(super) fn read_view(
+        &self,
+        id: Uuid,
+        start: RecallStart,
+        column: usize,
+        view: RecallView,
+    ) -> Result<ToolOutput, ToolError> {
         let window = self
             .repo
-            .recall_context(
-                self.workspace,
-                self.caller,
-                id,
-                start,
-                limit,
-                self.subagents,
-            )
+            .recall_view(self.workspace, self.caller, id, start, view, self.subagents)
             .map_err(storage_error)?;
         let oldest_first = matches!(start, RecallStart::After(_) | RecallStart::Oldest);
         if window.focus.is_none()
@@ -98,7 +101,12 @@ impl Recall<'_> {
                 break;
             }
         }
-        Ok(page.render(oldest_first, more_older, more_newer))
+        let mut result = page.render(oldest_first, more_older, more_newer);
+        if matches!(view, RecallView::WithCalls(_)) {
+            result.content.push_str("Keep calls=true when paging through tool categories. Calls do not indicate success.\n");
+            result.metadata["calls"] = json!(true);
+        }
+        Ok(result)
     }
 }
 

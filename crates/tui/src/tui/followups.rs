@@ -164,7 +164,9 @@ impl AppState {
         {
             return None;
         }
-        let prompt = self.followups.remove(session, 0)?.trim().to_owned();
+        // Keep indentation and final newlines from a queued paste. The
+        // plain-prompt check above already rejects blank or command input.
+        let prompt = self.followups.remove(session, 0)?;
         self.composer.record_prompt(&prompt);
         self.transcript.push(TranscriptEntry::User {
             text: prompt.clone(),

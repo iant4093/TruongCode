@@ -74,7 +74,7 @@ describe('access mode options + labels', () => {
       'Auto-allow file edits; still ask for shell and other actions.',
     );
     expect(accessModeDescription('acceptAll')).toBe(
-      'Auto-allow all permission requests in this chat. Deny rules still apply.',
+      'Auto-allow requests except those requiring one-time consent. Deny rules still apply.',
     );
     for (const mode of ['ask', 'acceptEdits', 'acceptAll'] as const) {
       expect(accessModeLabel(mode)).toBe(
@@ -265,23 +265,39 @@ describe('root chat resolution (permissions allowed for a session subtree)', () 
 describe('auto-approval decision matrix (mode × action)', () => {
   it('Ask never auto-approves any action', () => {
     for (const action of ALL_ACTIONS) {
-      expect(permissionAutoApproved('ask', action), action).toBe(false);
+      expect(permissionAutoApproved('ask', { action, target: 'src/lib.rs' }), action).toBe(false);
     }
   });
 
   it('Accept edits auto-approves only the canonical edit action (write/edit/apply_patch)', () => {
     for (const action of ALL_ACTIONS) {
-      expect(permissionAutoApproved('acceptEdits', action), action).toBe(action === 'edit');
+      expect(permissionAutoApproved('acceptEdits', { action, target: 'src/lib.rs' }), action).toBe(action === 'edit');
     }
     // Shell/read/webfetch/subagent/mcp/browser still prompt.
     for (const action of ['shell', 'read', 'webfetch', 'subagent', 'mcp', 'browser'] as const) {
-      expect(permissionAutoApproved('acceptEdits', action), action).toBe(false);
+      expect(permissionAutoApproved('acceptEdits', { action, target: 'src/lib.rs' }), action).toBe(false);
     }
   });
 
-  it('Accept all auto-approves every action that reaches the UI (only allow-once)', () => {
+  it('keeps tool summaries out of direct, inherited and legacy Accept all', () => {
+    const target = 'history://calls/22222222-2222-4222-8222-222222222222';
+    for (const mode of [
+      effectiveAccessMode({}, 'root', true),
+      effectiveAccessMode({ root: 'acceptAll' }, 'root', false),
+      'ask',
+      'acceptEdits',
+    ] as const) {
+      expect(permissionAutoApproved(mode, { action: 'read', target })).toBe(false);
+      expect(permissionAutoApproved(mode, { action: 'read', target: target.replaceAll('/', '\\') })).toBe(false);
+    }
+    for (const ordinary of ['history://search', 'history://subagents/search', 'history://22222222-2222-4222-8222-222222222222']) {
+      expect(permissionAutoApproved('acceptAll', { action: 'read', target: ordinary })).toBe(true);
+    }
+  });
+
+  it('Accept all auto-approves each ordinary action (only allow-once)', () => {
     for (const action of ALL_ACTIONS) {
-      expect(permissionAutoApproved('acceptAll', action), action).toBe(true);
+      expect(permissionAutoApproved('acceptAll', { action, target: 'src/lib.rs' }), action).toBe(true);
     }
   });
 

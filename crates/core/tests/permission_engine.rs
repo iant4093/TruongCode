@@ -1247,3 +1247,104 @@ async fn even_trusted_agent_allows_cannot_enroll_a_project_in_paid_classificatio
         );
     }
 }
+
+#[tokio::test]
+async fn history_call_summaries_require_exact_global_consent_even_with_yes() {
+    use PermissionEffect::{Allow, Ask, Deny};
+    use PermissionScope::{Global, Project};
+    let action = PermissionAction::Read;
+    let id = Uuid::new_v4();
+    let target = format!("history://calls/{id}");
+    let trusted = rule(action, &target, Allow, Global);
+    let project = rule(action, &target, Allow, Project);
+    let ordinary = format!("history://{id}");
+    for mode in [PermissionMode::AutoApprove, PermissionMode::NonInteractive] {
+        for (rules, effect) in [
+            (vec![], Ask),
+            (vec![rule(action, "*", Allow, Global)], Ask),
+            (vec![rule(action, "history://calls/*", Allow, Global)], Ask),
+            (vec![rule(action, &ordinary, Allow, Global)], Ask),
+            (vec![project.clone()], Ask),
+            (vec![trusted.clone()], Allow),
+            (vec![trusted.clone(), rule(action, "*", Ask, Project)], Ask),
+            (vec![rule(action, "*", Deny, Global), trusted.clone()], Deny),
+            (
+                vec![
+                    trusted.clone(),
+                    rule(action, "*", Deny, Project),
+                    project.clone(),
+                ],
+                Deny,
+            ),
+            (
+                vec![rule(action, "*", Deny, Project), trusted.clone()],
+                Deny,
+            ),
+        ] {
+            let (engine, mut events) = {
+                let bus = EventBus::new(8);
+                let events = bus.subscribe();
+                (PermissionEngine::new(bus, rules, mode).unwrap(), events)
+            };
+            assert_eq!(engine.evaluate(action, &target), effect);
+            for path in [&target, &target.replace('/', "\\")] {
+                let actual = engine.request(request(action, path)).await.unwrap();
+                assert_eq!(
+                    actual,
+                    if effect == Allow {
+                        PermissionDecision::Allow
+                    } else {
+                        PermissionDecision::Deny
+                    }
+                );
+            }
+            assert_no_event(&mut events);
+        }
+    }
+    let engine =
+        PermissionEngine::new(EventBus::new(8), vec![], PermissionMode::AutoApprove).unwrap();
+    assert_eq!(
+        engine.request(request(action, &ordinary)).await.unwrap(),
+        PermissionDecision::Allow
+    );
+    let (engine, _) = interactive(vec![rule(action, &ordinary, Allow, Project)]);
+    assert_eq!(engine.evaluate(action, &ordinary), Allow);
+}
+
+#[tokio::test]
+async fn history_call_consent_rejects_always_and_leaves_the_prompt_open() {
+    let action = PermissionAction::Read;
+    let target = format!("history://calls/{}", Uuid::new_v4());
+    let (engine, mut events) = interactive(vec![]);
+    let engine = engine.with_approval_hook(Arc::new(|_, _| {
+        panic!("one-time consent must not be saved")
+    }));
+    for decision in [PermissionDecision::Allow, PermissionDecision::Deny] {
+        let mut req = request(action, &target);
+        req.description = Some("untrusted tool arguments".into());
+        let mut answer = Box::pin(engine.request(req));
+        assert!(futures::poll!(answer.as_mut()).is_pending());
+        let AgentEvent::PermissionRequested { request: prompt } = next_event(&mut events).await
+        else {
+            panic!("Expected one-time consent");
+        };
+        let description = prompt.description.as_deref().unwrap();
+        assert!(description.contains("tool categories"));
+        assert!(description.contains("once"));
+        assert!(!description.contains("untrusted"));
+        assert_eq!(prompt.target, target);
+        assert!(
+            !engine
+                .respond(prompt.id, PermissionDecision::AllowAlways)
+                .await
+        );
+        assert!(futures::poll!(answer.as_mut()).is_pending());
+        assert_no_event(&mut events);
+        assert!(engine.respond(prompt.id, decision).await);
+        assert_eq!(answer.await.unwrap(), decision);
+        assert!(
+            matches!(next_event(&mut events).await, AgentEvent::PermissionResolved { decision: actual, .. } if actual == decision)
+        );
+        assert_eq!(engine.evaluate(action, &target), PermissionEffect::Ask);
+    }
+}

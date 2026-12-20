@@ -90,7 +90,7 @@ impl Row {
             Status => ("Show usage and status", "Session", ""),
             Stats => ("Workspace usage statistics", "Workspace", ""),
             View => ("Display and input settings", "System", "F3"),
-            Help => ("Keyboard shortcuts and help", "System", "F1"),
+            Help => ("Keyboard shortcuts, help and docs", "System", "F1"),
             Exit => ("Exit TruongCode", "System", "Esc ×2"),
         };
         let mut row = Self::new(Action::Native(command), title, group, key);
@@ -137,6 +137,11 @@ impl Row {
         if !self.command.is_empty() && self.command.eq_ignore_ascii_case(canonical) {
             return Some(10_000);
         }
+        let query = if matches!(self.action, Action::Setting(_)) {
+            query.strip_prefix("toggle ").unwrap_or(query)
+        } else {
+            query
+        };
         let title = self.title.to_lowercase();
         if title == query {
             return Some(9_000);

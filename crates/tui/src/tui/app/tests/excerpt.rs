@@ -207,6 +207,7 @@ async fn nested_selection_needs_visible_read_permission_and_separate_insert() {
     assert_eq!(host.state.composer.text(), original);
     insert(&mut host).await;
     assert!(host.state.overlay.is_none());
+    assert!(display(&mut host, 110, 26).contains("Included lines · src/deep/demo.rs#2-3"));
     let result = host.state.composer.text();
     assert!(result.starts_with("Check 二 \n\nLocal file \"src/deep/demo.rs\", lines 2-3"));
     assert!(result.ends_with("\n2: selected-α\n3: selected-β\n~~~\n\n carefully"));

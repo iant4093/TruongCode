@@ -11,7 +11,7 @@
 import { Fragment, useEffect, useRef, useState } from 'react';
 import { ShieldAlert, ShieldCheck } from 'lucide-react';
 import type { PermissionDecision, PermissionRequest } from '../contract';
-import { type AccessMode, accessModeLabel } from '../lib/accessMode';
+import { type AccessMode, accessModeLabel, requiresOneTimeConsent } from '../lib/accessMode';
 import {
   ACCEPT_ALL_IN_CHAT_HINT,
   PERMISSION_CHOICES,
@@ -36,9 +36,9 @@ function choiceClass(tone: PermissionTone): string {
 export function PermissionModal({
   request,
   onDecide,
-  onceOnly = false,
+  onceOnly: explicitOnceOnly = false,
   accessMode,
-  onAcceptAllInChat,
+  onAcceptAllInChat: acceptAll,
 }: {
   request: PermissionRequest;
   onceOnly?: boolean;
@@ -53,6 +53,8 @@ export function PermissionModal({
    */
   onAcceptAllInChat?: () => Promise<{ ok: boolean; message?: string }>;
 }) {
+  const onceOnly = explicitOnceOnly || requiresOneTimeConsent(request);
+  const onAcceptAllInChat = onceOnly ? undefined : acceptAll;
   const [submitting, setSubmitting] = useState(false);
   const [awaiting, setAwaiting] = useState(false);
   const [chosen, setChosen] = useState<PermissionDecision | 'accept-all' | null>(null);
@@ -140,6 +142,7 @@ export function PermissionModal({
   // Enter/choices cannot race an in-flight decision.
   useEffect(() => {
     const handleWindowKeydown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
       if (event.key === 'Tab') {
         const buttons = focusableButtons();
         if (buttons.length === 0) {
@@ -163,6 +166,12 @@ export function PermissionModal({
         }
         return;
       }
+      const panel = panelRef.current;
+      if (!panel?.contains(document.activeElement) ||
+          (event.target instanceof Node && !panel.contains(event.target))) return;
+      // Holding Enter to send a message must not activate a newly focused
+      // button, including the next request waiting behind this one.
+      if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
       if (event.metaKey || event.ctrlKey || event.altKey || event.repeat) return;
       if (submitting || awaiting) return;
       const choice = choiceForKey(event.key);
@@ -240,7 +249,7 @@ export function PermissionModal({
               <span className="permission-desc">{request.description}</span>
             </div>
           )}
-          {accessMode !== undefined && (
+          {!onceOnly && accessMode !== undefined && (
             <div className="permission-row">
               <span className="permission-label">Access</span>
               <span className="permission-value" data-testid="permission-chat-access">

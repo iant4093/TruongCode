@@ -158,6 +158,7 @@ import {
 } from '../lib/messageQuotes';
 import type { FollowUpBehavior } from '../lib/preferences';
 import { isTauri } from '../lib/tauri';
+import type { ComposeTarget } from '../lib/typeToCompose';
 import { modelDisplayLabel, workspaceBasename, type ShortcutAria } from '../lib/view';
 import { Dropdown } from './Dropdown';
 import { PLUS_MENU_ID, PlusMenu, type PlusMenuAction } from './PlusMenu';
@@ -175,6 +176,7 @@ type PopupItem =
 
 function ComposerImpl({
   attachFileRef,
+  composeTarget,
   sessionId,
   value,
   onChange,
@@ -255,6 +257,7 @@ function ComposerImpl({
   value: string;
   sessionId?: string | null;
   attachFileRef?: Ref<() => Promise<void>>;
+  composeTarget?: Ref<ComposeTarget>;
   onChange: (next: string) => void;
   busy: boolean;
   cancelling: boolean;
@@ -928,6 +931,10 @@ function ComposerImpl({
     };
   }, [sessionId, workspacePath]);
   useImperativeHandle(attachFileRef, () => attachFile);
+  useImperativeHandle(composeTarget, () => ({
+    field: locked || attachmentBusy || plusBusy || dragActive ? null : textareaRef.current,
+    addFiles: addAttachmentFiles,
+  }));
 
   function startRead(): AttachmentRead | null {
     if (reader.current) return null;
@@ -989,16 +996,16 @@ function ComposerImpl({
   }
 
   /** Read browser `File`s (drop, paste, browser-preview picker) and stage them. */
-  async function addAttachmentFiles(files: readonly File[]): Promise<void> {
+  async function addAttachmentFiles(files: readonly File[], stillAllowed?: () => boolean): Promise<void> {
     if (files.length === 0 || locked || attachmentBusy) return;
     const read = startRead();
     if (!read) return;
     setAttachmentBusy(files.some(isPdfFile) ? 'document' : 'image');
     try {
       const result = await stageAttachmentFiles(attachmentsRef.current, files, nextAttachmentId);
-      if (stillReading(read)) applyAttachmentResult(result);
+      if (stillReading(read) && (!stillAllowed || stillAllowed())) applyAttachmentResult(result);
     } catch (reason) {
-      if (stillReading(read)) onAttachError(`Could not attach the file: ${describeError(reason)}`);
+      if (stillReading(read) && (!stillAllowed || stillAllowed())) onAttachError(`Could not attach the file: ${describeError(reason)}`);
     } finally {
       finishRead(read);
     }

@@ -2893,6 +2893,7 @@
     if (p.error) permissionFoot.textContent = 'Nothing has run yet. Choose again, or deny the request.';
     else if (p.submitting) permissionFoot.textContent = 'Sending your decision…';
     else if (p.awaiting) permissionFoot.textContent = 'Decision sent. Waiting for TruongCode to continue…';
+    else if (permAlwaysBtn.hidden) permissionFoot.textContent = 'This request needs a one-time decision.';
     else permissionFoot.textContent = PERMISSION_DEFAULT_FOOT;
   }
 
@@ -2912,6 +2913,10 @@
     } else if (state.authenticated) {
       focusComposer();
     }
+  }
+
+  function requiresOneTimeConsent(req) {
+    return req.action === 'read' && str(req.target).replace(/\\/g, '/').startsWith('history://calls/');
   }
 
   function renderPermission() {
@@ -2941,6 +2946,7 @@
       permissionOverlay.hidden = false;
       syncInert();
     }
+    permAlwaysBtn.hidden = requiresOneTimeConsent(req);
     permissionAction.textContent = actionLabel(req.action);
     var target = str(req.target);
     permissionTarget.textContent = target || '(not specified)';
@@ -3272,7 +3278,8 @@
     if (!p.open || p.submitting || p.awaiting) return;
     var pending = pendingPermissions();
     var req = pending[0];
-    if (!req) return;
+    if (!req || p.requestId !== String(req.id)) return;
+    if (decision === 'allow_always' && requiresOneTimeConsent(req)) return;
     p.submitting = true;
     p.chosen = decision;
     p.error = null;

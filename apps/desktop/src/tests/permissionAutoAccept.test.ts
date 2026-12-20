@@ -10,6 +10,10 @@ import {
   type AutoAcceptRuntime,
 } from '../lib/permissionAutoAccept';
 
+function permission(id: string, action: PermissionAction = 'edit', target = 'src/lib.rs') {
+  return { id, action, target };
+}
+
 interface Deferred<T> {
   promise: Promise<T>;
   resolve: (value: T) => void;
@@ -43,8 +47,8 @@ describe('quiet auto-accept sender (T74)', () => {
     const controller = createAutoAcceptController(runtime);
     const actions: readonly PermissionAction[] = ['edit', 'shell', 'read'];
     for (const [index, action] of actions.entries()) {
-      expect(permissionAutoApproved('acceptAll', action), action).toBe(true);
-      await expect(controller.accept(`req-${index}`)).resolves.toBe(true);
+      expect(permissionAutoApproved('acceptAll', permission('current', action)), action).toBe(true);
+      await expect(controller.accept(permission(`req-${index}`, action))).resolves.toBe(true);
     }
     expect(reply.mock.calls).toEqual([
       ['req-0', 'allow'],
@@ -60,11 +64,27 @@ describe('quiet auto-accept sender (T74)', () => {
   it('Accept edits auto-accepts only edit silently; shell is not sent through the quiet sender', async () => {
     const { reply, toast, runtime } = harness();
     const controller = createAutoAcceptController(runtime);
-    expect(permissionAutoApproved('acceptEdits', 'edit')).toBe(true);
-    await controller.accept('edit-only');
+    expect(permissionAutoApproved('acceptEdits', permission('current', 'edit'))).toBe(true);
+    await controller.accept(permission('edit-only'));
     expect(reply).toHaveBeenCalledTimes(1);
     expect(reply).toHaveBeenCalledWith('edit-only', 'allow');
-    expect(permissionAutoApproved('acceptEdits', 'shell')).toBe(false);
+    expect(permissionAutoApproved('acceptEdits', permission('current', 'shell'))).toBe(false);
+    expect(toast).not.toHaveBeenCalled();
+  });
+
+  it('skips one-time consent even in a mixed batch sent directly to Accept all', async () => {
+    const { reply, toast, runtime } = harness();
+    const controller = createAutoAcceptController(runtime);
+    const requests = [
+      permission('ordinary', 'read', 'history://search'),
+      permission('calls', 'read', 'history://calls/22222222-2222-4222-8222-222222222222'),
+      permission('file'),
+    ];
+    expect(await Promise.all(requests.map((request) => controller.accept(request)))).toEqual([
+      true, false, true,
+    ]);
+    expect(reply.mock.calls).toEqual([['ordinary', 'allow'], ['file', 'allow']]);
+    expect(controller.inFlight()).toBe(0);
     expect(toast).not.toHaveBeenCalled();
   });
 
@@ -72,7 +92,7 @@ describe('quiet auto-accept sender (T74)', () => {
     const reply = vi.fn(async () => false);
     const toast = vi.fn();
     const controller = createAutoAcceptController({ reply, toast });
-    await expect(controller.accept('stale-request')).resolves.toBe(false);
+    await expect(controller.accept(permission('stale-request'))).resolves.toBe(false);
     expect(reply).toHaveBeenCalledWith('stale-request', 'allow');
     expect(toast).not.toHaveBeenCalled();
     expect(controller.inFlight()).toBe(0);
@@ -84,7 +104,7 @@ describe('quiet auto-accept sender (T74)', () => {
     });
     const toast = vi.fn();
     const controller = createAutoAcceptController({ reply, toast });
-    await expect(controller.accept('req-fail')).resolves.toBe(false);
+    await expect(controller.accept(permission('req-fail'))).resolves.toBe(false);
     expect(toast).toHaveBeenCalledTimes(1);
     expect(toast).toHaveBeenCalledWith('error', AUTO_ACCEPT_ERROR_TOAST);
     expect(AUTO_ACCEPT_ERROR_TOAST).toBe(
@@ -107,9 +127,9 @@ describe('quiet auto-accept sender (T74)', () => {
     const controller = createAutoAcceptController({ reply, toast });
 
     const inFlight = [
-      controller.accept('a'),
-      controller.accept('b'),
-      controller.accept('c'),
+      controller.accept(permission('a')),
+      controller.accept(permission('b')),
+      controller.accept(permission('c')),
     ];
     expect(controller.inFlight()).toBe(3);
     first.reject(new Error('bridge down'));
@@ -124,7 +144,7 @@ describe('quiet auto-accept sender (T74)', () => {
     reply.mockImplementationOnce(async () => {
       throw new Error('bridge still down');
     });
-    await expect(controller.accept('later')).resolves.toBe(false);
+    await expect(controller.accept(permission('later'))).resolves.toBe(false);
     expect(toast).toHaveBeenCalledTimes(2);
   });
 
@@ -138,8 +158,8 @@ describe('quiet auto-accept sender (T74)', () => {
     const toast = vi.fn();
     const controller = createAutoAcceptController({ reply, toast });
 
-    const accepted = controller.accept('ok');
-    const rejected = controller.accept('failed');
+    const accepted = controller.accept(permission('ok'));
+    const rejected = controller.accept(permission('failed'));
     ok.resolve(true);
     failed.reject(new Error('bridge down'));
     await expect(accepted).resolves.toBe(true);
@@ -162,7 +182,7 @@ describe('quiet auto-accept sender (T74)', () => {
       { id: 'four', action: 'webfetch' },
     ];
     for (const request of requests) {
-      await controller.accept(request.id);
+      await controller.accept(permission(request.id, request.action));
     }
     expect(toast).not.toHaveBeenCalled();
     const kinds = toast.mock.calls.map((call) => call[0]);

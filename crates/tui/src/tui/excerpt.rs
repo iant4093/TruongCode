@@ -324,6 +324,8 @@ impl AppState {
         }
         self.composer
             .replace_token(ticket.start, ticket.cursor, &replacement);
+        self.composer
+            .note_file(ticket.start + prefix.len(), &ticket.label(), true);
         self.close_overlay();
         self.suppress_repeat = true;
         Ok(())

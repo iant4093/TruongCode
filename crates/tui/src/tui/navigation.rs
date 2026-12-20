@@ -40,6 +40,7 @@ impl AppState {
             "settings" => "view",
             "thinking" | "effort" => "variants",
             "usage" => "status",
+            "docs" => "help",
             "quit" | "q" => "exit",
             _ => return None,
         };

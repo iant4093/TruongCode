@@ -209,6 +209,7 @@ import {
   toContextSections,
   type ContextMenuIcon,
 } from './components/ContextMenu';
+import { useTypeToCompose } from './lib/typeToCompose';
 import { Composer } from './components/Composer';
 import { ShellComposer } from './components/ShellComposer';
 import { WorkerTranscript } from './components/WorkerTranscript';
@@ -434,6 +435,7 @@ import {
   loadAccessModes,
   permissionAutoApproved,
   permissionRootFor,
+  requiresOneTimeConsent,
   rootSessionIdFor,
   saveAccessModes,
   setChatAccessMode,
@@ -4990,14 +4992,14 @@ export function App() {
       const requestRoot = permissionOwner(cur.board, request.session_id);
       const requestAccess = requestRoot === null ? 'ask'
         : effectiveAccessMode(cur.accessModes, requestRoot, cur.preferences.autoAcceptPermissions);
-      if (permissionAutoApproved(requestAccess, request.action)) {
+      if (permissionAutoApproved(requestAccess, request)) {
         // T74: auto-accepted actions are quiet — answer allow-once with no
         // info toast, permission chime or OS notification. The composer's
         // Access badge (Accept edits / Accept all) is the status indicator;
         // only an auto-approval IPC failure toasts (coalesced when several
         // auto-accepts are in flight). Returning here also keeps these
         // requests away from the prompt-only sound/notification code below.
-        void getAutoAcceptController().accept(request.id);
+        void getAutoAcceptController().accept(request);
         return;
       }
       // Real prompt (not auto-accepted): subtle chime while focused; an OS
@@ -8177,7 +8179,11 @@ export function App() {
   }
 
   function terminalLeaderAvailable(s: AppState): boolean {
-    return !navigationLocked(s) && s.view === 'workbench' && s.terminalOpen && !s.worktreeBusy &&
+    return s.terminalOpen && workbenchInputAvailable(s);
+  }
+
+  function workbenchInputAvailable(s: AppState): boolean {
+    return !navigationLocked(s) && s.view === 'workbench' && !s.worktreeBusy &&
       !s.permissionPending && !s.board.permissions.length && !s.questions.pending.length && !s.usageSession &&
       !s.secretRequests.pending.length && !s.findOpen && !s.fileViewerOpen && !s.paletteOpen &&
       !s.quickOpenOpen && !s.modelPickerOpen && !s.mcpPickerOpen && !s.messageNavSession &&
@@ -8185,6 +8191,14 @@ export function App() {
       !s.rewindTarget && !s.moveTarget && !s.deleteTarget && !s.diagnostics && !s.artifactLibrary &&
       s.fast?.status !== 'confirming';
   }
+
+  const composeInput = useTypeToCompose(state, () => {
+    const cur = ref.current;
+    if (!windowFocusedRef.current || !workbenchInputAvailable(cur) || cur.shellMode ||
+        cur.terminalOpen || dockTabOpen(cur.workspaceDock, 'browser') || cur.workspaceDock.expanded ||
+        workerParentId(cur.board) !== null || sendInFlightRef.current || mcpPromptBusyRef.current) return null;
+    return cur;
+  });
 
   function historyTarget(cur: AppState, direction: Direction): Place | null {
     if (navigationLocked(cur) || !cur.navigation.current) return null;
@@ -10074,6 +10088,9 @@ export function App() {
     request: PermissionRequest,
   ): Promise<{ ok: boolean; message?: string }> {
     const rootId = permissionOwner(ref.current.board, request.session_id);
+    if (requiresOneTimeConsent(request)) {
+      return { ok: false, message: 'This request needs a one-time decision.' };
+    }
     if (!rootId || currentPermission(ref.current.board.permissions)?.id !== request.id) {
       return { ok: false, message: 'Could not verify the chat. Allow this request once instead.' };
     }
@@ -11304,6 +11321,8 @@ export function App() {
       const chord = chordFromEvent(event, IS_MAC_PLATFORM);
       if (chord !== null && defaultSwallowChords(IS_MAC_PLATFORM).has(chord)) {
         event.preventDefault();
+      } else {
+        composeInput.key(event);
       }
       return;
     }
@@ -13838,6 +13857,7 @@ export function App() {
               />
             ) : <Composer
               attachFileRef={attachFileRef}
+              composeTarget={composeInput.target}
               sessionId={board.activeSessionId}
               onShell={enterShell}
               value={state.draft}

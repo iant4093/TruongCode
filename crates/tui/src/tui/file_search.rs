@@ -299,6 +299,9 @@ impl AppState {
         let end = self.composer.cursor().min(self.composer.chars().len());
         self.composer
             .replace_token(start.min(end), end, &replacement);
+        if super::excerpt::valid_relative(path) {
+            self.composer.note_file(start.min(end), path, false);
+        }
         self.overlay = Overlay::None;
         self.file_menu.reset();
     }

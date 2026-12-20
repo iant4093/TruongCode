@@ -10,7 +10,7 @@
 //   ask         – prompt as today (default; identical to plain OpenCode).
 //   acceptEdits – auto-allow `edit` requests only; shell/read/webfetch/
 //                 subagent/mcp/browser still prompt.
-//   acceptAll   – auto-allow every permission request in this chat.
+//   acceptAll   – auto-allow requests that permit automatic approval.
 //
 // The mode is stored per *root chat* (a subagent child resolves to its parent
 // root) in its own localStorage map, separate from the global UI preferences.
@@ -27,7 +27,7 @@
 //
 // Everything here is pure (no React/Tauri) so Vitest can lock the behavior.
 
-import type { PermissionAction, SessionDto } from '../contract';
+import type { PermissionRequest, SessionDto } from '../contract';
 import type { PreferenceStorage } from './preferences';
 
 export type AccessMode = 'ask' | 'acceptEdits' | 'acceptAll';
@@ -60,7 +60,7 @@ export const ACCESS_MODE_OPTIONS: readonly AccessModeOption[] = [
   {
     value: 'acceptAll',
     label: 'Accept all',
-    description: 'Auto-allow all permission requests in this chat. Deny rules still apply.',
+    description: 'Auto-allow requests except those requiring one-time consent. Deny rules still apply.',
   },
 ] as const;
 
@@ -261,10 +261,17 @@ export function permissionRootFor(
   return null;
 }
 
+type PermissionTarget = Pick<PermissionRequest, 'action' | 'target'>;
+
+/** Keep in sync with requires_one_time_consent in the permission engine. */
+export function requiresOneTimeConsent({ action, target }: PermissionTarget): boolean {
+  return action === 'read' && target.replaceAll('\\', '/').startsWith('history://calls/');
+}
+
 /**
  * Whether an access mode auto-approves one `ask` permission request.
  *
- *  * `acceptAll` – every action.
+ *  * `acceptAll` – every action eligible for automatic approval.
  *  * `acceptEdits` – only `edit` (write/edit/apply_patch report the canonical
  *    `edit` action); shell, read, webfetch, subagent, mcp and browser still ask.
  *  * `ask` – never.
@@ -272,12 +279,13 @@ export function permissionRootFor(
  * Only called for requests the host already emitted, i.e. requests that would
  * otherwise show the permission modal. Explicit `deny` rules never get here.
  */
-export function permissionAutoApproved(mode: AccessMode, action: PermissionAction): boolean {
+export function permissionAutoApproved(mode: AccessMode, request: PermissionTarget): boolean {
+  if (requiresOneTimeConsent(request)) return false;
   switch (mode) {
     case 'acceptAll':
       return true;
     case 'acceptEdits':
-      return action === 'edit';
+      return request.action === 'edit';
     case 'ask':
       return false;
   }

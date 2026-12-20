@@ -22,6 +22,9 @@
 //! 3. **No matching rule means `Ask`.**
 //! 4. Reading conversation history requires an exact allow for the requested
 //!    virtual path. A generic file read grant still prompts for consent.
+//! 5. Targets requiring [one-time consent](requires_one_time_consent) accept
+//!    only an exact global grant or a single interactive approval. Any deny
+//!    takes precedence. Neither project grants nor automatic modes suffice.
 //!
 //! [`PermissionRule::pattern`] is compiled with `globset` (default options, so
 //! `*` and `?` also match `/`; use `**` for recursive path patterns) and is
@@ -59,7 +62,8 @@
 //!     queued request. Auto-approve and non-interactive modes never publish
 //!     prompt events because no prompt is shown.
 //!   * [`PermissionMode::AutoApprove`] (`--yes`): resolves
-//!     `Ok(PermissionDecision::Allow)` without waiting.
+//!     `Ok(PermissionDecision::Allow)` without waiting, except that
+//!     requests requiring one-time consent are denied.
 //!   * [`PermissionMode::NonInteractive`]: resolves `Ok(PermissionDecision::Deny)`
 //!     without waiting, so an unattended run never hangs.
 //!
@@ -123,8 +127,8 @@ pub enum PermissionMode {
     /// Present prompts on the engine's [`EventBus`] and wait for
     /// [`PermissionEngine::respond`].
     Interactive,
-    /// `--yes`: treat every `Ask` as `Allow` without prompting or emitting
-    /// events. Explicit `Deny` rules still win.
+    /// Approve prompts without emitting events. Explicit denies and requests
+    /// requiring one-time consent still fail closed.
     AutoApprove,
     /// Non-interactive runs: treat every `Ask` as `Deny` immediately, never
     /// hang, and never emit prompt events.
@@ -433,19 +437,25 @@ impl PermissionEngine {
     /// rules would allow the call. `AutoApprove` and `NonInteractive` behave
     /// exactly as for a base-rules `Ask` (allow without prompting / deny
     /// without prompting), and `AllowAlways` installs its project allow rule
-    /// and calls the approval hook as usual.
+    /// and calls the approval hook as usual. Requests requiring one-time
+    /// consent cannot be answered automatically or saved as a project rule.
     pub async fn prompt(
         &self,
         request: PermissionRequest,
     ) -> Result<PermissionDecision, PermissionError> {
+        let consent = one_time_consent_description(request.action, &request.target);
         match self.mode {
             PermissionMode::Interactive => {
                 let mut request = request;
+                if let Some(description) = consent {
+                    request.description = Some(description.into());
+                }
                 if is_paid_classification(request.action, &request.target) {
                     request.description = Some("Send text or JSON to OpenAI GPT-6 Luna for a separately billed classification. Always allow covers future classifications in this project.".into());
                 }
                 self.enqueue_and_wait(request).await
             }
+            PermissionMode::AutoApprove if consent.is_some() => Ok(PermissionDecision::Deny),
             PermissionMode::AutoApprove => Ok(PermissionDecision::Allow),
             PermissionMode::NonInteractive => Ok(PermissionDecision::Deny),
         }
@@ -457,7 +467,8 @@ impl PermissionEngine {
     /// `decision` was delivered to the waiting [`PermissionRequester::request`]
     /// future. Returns `false` for unknown ids, requests that are still queued
     /// behind another prompt, requests that were already resolved or abandoned,
-    /// and duplicate answers to the same prompt.
+    /// and duplicate answers to the same prompt. An unsupported persistent
+    /// approval returns false and leaves a one-time prompt pending.
     ///
     /// On success, an [`PermissionDecision::AllowAlways`] decision first
     /// installs the in-memory project `Allow` rule; the engine then publishes
@@ -470,6 +481,11 @@ impl PermissionEngine {
             let mut queue = self.state.lock_queue();
             match queue.active.as_mut() {
                 Some(active) if active.request.id == request_id && !active.claimed => {
+                    if decision == PermissionDecision::AllowAlways
+                        && requires_one_time_consent(active.request.action, &active.request.target)
+                    {
+                        return false;
+                    }
                     let Some(sender) = active.sender.take() else {
                         return false;
                     };
@@ -652,6 +668,28 @@ fn normalize_target(target: &str) -> String {
     normalize_path(Path::new(target))
 }
 
+/// Whether a prompt must be answered explicitly for this operation alone.
+/// UI clients must also exclude these requests from bulk auto-approval.
+pub fn requires_one_time_consent(action: PermissionAction, target: &str) -> bool {
+    one_time_consent_description(action, target).is_some()
+}
+
+fn one_time_consent_description(action: PermissionAction, target: &str) -> Option<&'static str> {
+    let normalized;
+    let target = if target.contains('\\') {
+        normalized = normalize_target(target);
+        &normalized
+    } else {
+        target
+    };
+    match action {
+        PermissionAction::Read if target.starts_with("history://calls/") => {
+            Some("Show tool categories from this session once. Arguments and results stay private.")
+        }
+        _ => None,
+    }
+}
+
 // A local worker and a separate, paid request are different grants even
 // though both use the delegation permission channel.
 fn is_paid_classification(action: PermissionAction, target: &str) -> bool {
@@ -664,24 +702,31 @@ fn evaluate_rules(
     action: PermissionAction,
     normalized_target: &str,
 ) -> PermissionEffect {
+    let once_only = requires_one_time_consent(action, normalized_target);
     let mut last_match: Option<PermissionEffect> = None;
     let mut last_allow_pattern: Option<&str> = None;
     for compiled in rules {
         if compiled.rule.action != action || !compiled.matcher.is_match(normalized_target) {
             continue;
         }
-        if compiled.rule.scope == PermissionScope::Global
+        if (once_only || compiled.rule.scope == PermissionScope::Global)
             && compiled.rule.effect == PermissionEffect::Deny
         {
             return PermissionEffect::Deny;
+        }
+        if once_only
+            && compiled.rule.scope == PermissionScope::Project
+            && compiled.rule.effect == PermissionEffect::Allow
+        {
+            continue;
         }
         last_match = Some(compiled.rule.effect);
         if compiled.rule.effect == PermissionEffect::Allow {
             last_allow_pattern = Some(&compiled.rule.pattern);
         }
     }
-    let requires_exact_allow = (action == PermissionAction::Read
-        && normalized_target.starts_with("history://"))
+    let requires_exact_allow = once_only
+        || (action == PermissionAction::Read && normalized_target.starts_with("history://"))
         || is_paid_classification(action, normalized_target);
     if requires_exact_allow
         && last_match == Some(PermissionEffect::Allow)

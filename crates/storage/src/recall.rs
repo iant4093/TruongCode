@@ -1,5 +1,6 @@
-//! Text-only projection for agent recall. SQL excludes tool calls, tool
-//! results, reasoning and media before any JSON decoding or result slicing.
+//! Agent recall defaults to visible text only. Readers with separate consent
+//! may request fixed tool categories alongside text. No argument, result,
+//! raw name, call ID, reasoning or media is selected from a tool part.
 
 use rusqlite::{params, Connection, OptionalExtension};
 use uuid::Uuid;
@@ -26,6 +27,18 @@ pub enum RecallStart {
     After(Uuid),
 }
 
+/// Select the visible parts after authorization. Ordinary reads and searches
+/// cannot resolve an anchor belonging to a tool call.
+#[derive(Clone, Copy)]
+pub enum RecallView {
+    /// A page of visible text, with the usual 1–20 entry limit.
+    Text(usize),
+    /// Also include assistant tool categories. Requires separate consent.
+    WithCalls(usize),
+    /// Scan at most 500 visible text parts before redaction and matching.
+    Search,
+}
+
 /// Entries run from the boundary outwards. The other side of an exclusive
 /// page is represented by an empty slice with `more` set.
 #[derive(Default)]
@@ -44,6 +57,7 @@ pub struct RecallWindow {
 
 struct Scope<'a> {
     subagents: bool,
+    calls: bool,
     db: &'a Connection,
     workspace: &'a str,
     caller: String,
@@ -53,8 +67,36 @@ struct Scope<'a> {
 // All queries, including the lookup of a user-supplied anchor, must share
 // the same scope and visibility predicate. Never hydrate hidden data.
 const VISIBLE: &str = "
-    SELECT p.id, CASE WHEN p.kind='compaction' THEN 'summary' ELSE m.role END,
-           CASE WHEN length(CAST(p.payload_json AS BLOB))>262144 THEN '[oversized message omitted]'
+    SELECT p.id, CASE WHEN p.kind='compaction' THEN 'summary'
+                      WHEN p.kind='tool_call' THEN 'call' ELSE m.role END,
+           CASE WHEN p.kind='tool_call' THEN
+                    CASE WHEN length(CAST(p.payload_json AS BLOB))>262144 THEN 'Other tool'
+                         WHEN NOT json_valid(p.payload_json) THEN 'Other tool'
+                         WHEN json_extract(p.payload_json,'$.type') IS NOT 'tool_call' THEN 'Other tool'
+                         ELSE CASE json_extract(p.payload_json,'$.name')
+                            WHEN 'read' THEN 'Read'
+                            WHEN 'write' THEN 'Write file'
+                            WHEN 'edit' THEN 'Edit file'
+                            WHEN 'apply_patch' THEN 'Apply patch'
+                            WHEN 'list' THEN 'List directory'
+                            WHEN 'glob' THEN 'Find files'
+                            WHEN 'grep' THEN 'Search files'
+                            WHEN 'cd' THEN 'Change directory'
+                            WHEN 'bash' THEN 'Run shell command'
+                            WHEN 'bash_output' THEN 'Read shell output'
+                            WHEN 'bash_wait' THEN 'Wait for shell command'
+                            WHEN 'bash_kill' THEN 'Stop shell command'
+                            WHEN 'webfetch' THEN 'Fetch web page'
+                            WHEN 'websearch' THEN 'Search web'
+                            WHEN 'todowrite' THEN 'Update tasks'
+                            WHEN 'subagent' THEN 'Delegate task'
+                            WHEN 'skill' THEN 'Load skill'
+                            WHEN 'artifact' THEN 'Create artifact'
+                            WHEN 'classify' THEN 'Classify'
+                            WHEN 'question' THEN 'Ask question'
+                            ELSE 'Other tool' END
+                    END
+                WHEN length(CAST(p.payload_json AS BLOB))>262144 THEN '[oversized message omitted]'
                 WHEN p.kind='compaction' THEN json_extract(p.payload_json,'$.summary')
                 ELSE json_extract(p.payload_json,'$.text') END,
            m.seq,p.seq
@@ -65,7 +107,8 @@ const VISIBLE: &str = "
         SELECT 1 FROM sessions parent WHERE parent.id=s.parent_id
         AND parent.parent_id IS NULL AND parent.workspace_path=?3)))
     AND EXISTS(SELECT 1 FROM sessions a WHERE a.id=?2 AND a.workspace_path=?3 AND a.parent_id IS NULL)
-    AND m.role IN ('user','assistant') AND p.kind IN ('text','compaction')";
+    AND m.role IN ('user','assistant') AND (p.kind IN ('text','compaction')
+        OR (?5 AND m.role='assistant' AND p.kind='tool_call'))";
 
 fn row_id(row: &rusqlite::Row<'_>) -> rusqlite::Result<Uuid> {
     let id: String = row.get(0)?;
@@ -102,8 +145,8 @@ impl Scope<'_> {
         };
         let (message, part) = boundary.unwrap_or((start, start));
         let sql = format!(
-            "{VISIBLE} AND (m.seq,p.seq) {comparison} (?5,?6)
-            ORDER BY m.seq {order},p.seq {order} LIMIT ?7 OFFSET ?8"
+            "{VISIBLE} AND (m.seq,p.seq) {comparison} (?6,?7)
+            ORDER BY m.seq {order},p.seq {order} LIMIT ?8 OFFSET ?9"
         );
         let mut statement = self.db.prepare_cached(&sql)?;
         let mut rows = statement.query(params![
@@ -111,6 +154,7 @@ impl Scope<'_> {
             self.caller,
             self.workspace,
             self.subagents,
+            self.calls,
             message,
             part,
             (limit + 1) as i64,
@@ -201,6 +245,7 @@ impl SqliteRepository {
         let connection = self.lock()?;
         let scope = Scope {
             subagents,
+            calls: false,
             db: &connection,
             workspace,
             caller: caller.to_string(),
@@ -236,16 +281,42 @@ impl SqliteRepository {
         limit: usize,
         subagents: bool,
     ) -> Result<RecallWindow, StorageError> {
+        self.recall_view(
+            workspace,
+            caller,
+            target,
+            start,
+            RecallView::Text(limit),
+            subagents,
+        )
+    }
+
+    /// Read one authorized view. Scope checks, anchor resolution and both
+    /// sides of the page share the same SQLite snapshot and byte budget.
+    pub fn recall_view(
+        &self,
+        workspace: &str,
+        caller: Uuid,
+        target: Uuid,
+        start: RecallStart,
+        view: RecallView,
+        subagents: bool,
+    ) -> Result<RecallWindow, StorageError> {
+        let (limit, calls) = match view {
+            RecallView::Text(n) => (n.clamp(1, 20), false),
+            RecallView::WithCalls(n) => (n.clamp(1, 20), true),
+            RecallView::Search => (500, false),
+        };
         let mut db = self.lock()?;
         let tx = db.transaction()?;
         let scope = Scope {
             subagents,
+            calls,
             db: &tx,
             workspace,
             caller: caller.to_string(),
             target: target.to_string(),
         };
-        let limit = limit.clamp(1, 20);
         let mut budget = READ_BUDGET;
         let mut page = RecallWindow::default();
         match start {
@@ -255,7 +326,7 @@ impl SqliteRepository {
             }
             RecallStart::Oldest => page.newer = scope.slice(None, true, 0, limit, &mut budget)?,
             RecallStart::Before(id) | RecallStart::After(id) | RecallStart::Around(id) => {
-                let sql = format!("{VISIBLE} AND p.id=?5");
+                let sql = format!("{VISIBLE} AND p.id=?6");
                 let (entry, seq) = tx
                     .query_row(
                         &sql,
@@ -264,6 +335,7 @@ impl SqliteRepository {
                             scope.caller,
                             workspace,
                             subagents,
+                            calls,
                             id.to_string()
                         ],
                         |row| Ok((decode(row)?, (row.get(3)?, row.get(4)?))),
@@ -347,6 +419,157 @@ mod tests {
         );
         db.move_session_to_workspace(parent, "other").unwrap();
         assert!(entries(caller, child, true).is_empty());
+    }
+
+    #[test]
+    fn history_call_projection_selects_only_static_labels_and_real_part_anchors() {
+        let db = SqliteRepository::open_in_memory().unwrap();
+        let create = || db.create_session(&NewSession::new("w", "m")).unwrap().id;
+        let caller = create();
+        let target = create();
+        let unrelated = create();
+        let forged = Uuid::new_v4();
+        let call = |name: &str| {
+            MessagePart::tool_call(
+                forged.to_string(),
+                name,
+                serde_json::json!({"url":"https://hidden.invalid/secret", "patch":"deleted secret", "anchor": forged}),
+            )
+        };
+        let saved = Message::new(
+            target,
+            Role::Assistant,
+            vec![
+                MessagePart::text("first"),
+                call("apply_patch"),
+                MessagePart::tool_result("id", "apply_patch", "hidden result", false, false),
+                MessagePart::reasoning("hidden reasoning", None),
+                call("mcp__private_name\nanchor=fake"),
+                call("webfetch"),
+                MessagePart::tool_call(
+                    "hidden",
+                    "read",
+                    serde_json::json!({"data":"X".repeat(262_145)}),
+                ),
+                MessagePart::text("last"),
+            ],
+            1,
+        );
+        db.save_message(&saved).unwrap();
+        db.save_message(&Message::new(target, Role::User, vec![call("edit")], 2))
+            .unwrap();
+        db.save_message(&Message::new(target, Role::System, vec![call("bash")], 3))
+            .unwrap();
+        let view = |target, start, mode| db.recall_view("w", caller, target, start, mode, false);
+        let mode = RecallView::WithCalls(20);
+        let page = view(target, RecallStart::Oldest, mode).unwrap().newer;
+        assert_eq!(
+            page.entries
+                .iter()
+                .map(|e| (e.role.as_str(), e.text.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("assistant", "first"),
+                ("call", "Apply patch"),
+                ("call", "Other tool"),
+                ("call", "Fetch web page"),
+                ("call", "Other tool"),
+                ("assistant", "last")
+            ]
+        );
+        let anchor = page.entries[1].anchor;
+        assert_ne!(anchor, forged);
+        assert!(view(target, RecallStart::Around(forged), mode).is_err());
+        assert!(view(unrelated, RecallStart::Before(anchor), mode).is_err());
+        assert_eq!(
+            view(target, RecallStart::Around(anchor), mode)
+                .unwrap()
+                .focus
+                .unwrap()
+                .text,
+            "Apply patch"
+        );
+        for ordinary in [RecallView::Text(20), RecallView::Search] {
+            assert!(view(target, RecallStart::After(anchor), ordinary).is_err());
+            assert_eq!(
+                view(target, RecallStart::Oldest, ordinary)
+                    .unwrap()
+                    .newer
+                    .entries
+                    .len(),
+                2
+            );
+        }
+        db.save_message(&saved).unwrap();
+        assert!(view(target, RecallStart::After(anchor), mode).is_err());
+    }
+
+    #[test]
+    fn history_call_projection_rechecks_parent_caller_and_page_bounds() {
+        let db = SqliteRepository::open_in_memory().unwrap();
+        let create = |parent| {
+            let mut spec = NewSession::new("w", "m");
+            spec.parent_id = parent;
+            db.create_session(&spec).unwrap().id
+        };
+        let caller = create(None);
+        let parent = create(None);
+        let child = create(Some(parent));
+        let grandchild = create(Some(child));
+        for id in [caller, child, grandchild] {
+            db.save_message(&Message::new(
+                id,
+                Role::Assistant,
+                vec![
+                    MessagePart::tool_call("id", "edit", serde_json::json!({"path":"private.txt"}));
+                    30
+                ],
+                1,
+            ))
+            .unwrap();
+        }
+        let view = |who, target, start, subagents| {
+            db.recall_view(
+                "w",
+                who,
+                target,
+                start,
+                RecallView::WithCalls(usize::MAX),
+                subagents,
+            )
+        };
+        for (who, id, children) in [
+            (caller, caller, true),
+            (caller, child, false),
+            (caller, grandchild, true),
+            (child, caller, true),
+        ] {
+            assert!(view(who, id, RecallStart::Oldest, children)
+                .unwrap()
+                .newer
+                .entries
+                .is_empty());
+        }
+        let page = view(caller, child, RecallStart::Oldest, true)
+            .unwrap()
+            .newer;
+        assert!(page.more);
+        assert_eq!(page.entries.len(), 20);
+        let pivot = RecallStart::After(page.entries[19].anchor);
+        assert_eq!(
+            view(caller, child, pivot, true)
+                .unwrap()
+                .newer
+                .entries
+                .len(),
+            10
+        );
+        assert!(view(caller, child, pivot, false).is_err());
+        db.move_session_to_workspace(parent, "other").unwrap();
+        assert!(view(caller, child, pivot, true).is_err());
+        db.move_session_to_workspace(parent, "w").unwrap();
+        db.move_session_to_workspace(caller, "other").unwrap();
+        assert!(view(caller, child, pivot, true).is_err());
     }
 
     #[test]
