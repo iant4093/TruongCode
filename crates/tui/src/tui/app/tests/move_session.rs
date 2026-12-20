@@ -1,0 +1,273 @@
+use super::*;
+use crossterm::event::KeyEventKind;
+use opencode_core::permission::engine::PermissionMode;
+use opencode_core::{normalize_path, SnapshotRecord};
+
+fn seed(host: &mut Host, target: &Path) -> SessionRecord {
+    let id = host.session_id;
+    host.rename_session(id, "Plan a release".to_owned());
+    host.runtime
+        .repository
+        .create_session(
+            &NewSession::new(normalize_path(target), "test-cheap").with_title("Destination notes"),
+        )
+        .unwrap()
+}
+
+async fn review(host: &mut Host) {
+    submit_draft(host, "/move").await;
+    let list = rendered_screen(&host.state);
+    assert!(
+        list.contains("Move chat to") && list.contains("second project"),
+        "{list}"
+    );
+    host_key_plain(host, KeyCode::Enter).await;
+    let confirm = rendered_screen(&host.state);
+    assert!(
+        confirm.contains("Move this chat?") && confirm.contains("second project"),
+        "{confirm}"
+    );
+}
+
+#[tokio::test]
+async fn terminal_move_requires_explicit_confirmation_and_rebuilds_the_destination() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let target = second_workspace(&f);
+    let mut options = f.options();
+    options.auto_approve = true;
+    let runtime = Runtime::build(options.runtime_options()).await.unwrap();
+    let mut host = Host::new(runtime, options).unwrap();
+    let original = host.runtime.workspace_root.clone();
+    let primary = host.session_id;
+    let existing = seed(&mut host, &target);
+    let db = host.runtime.repository.clone();
+    let chat = db.get_session(primary).unwrap().unwrap();
+    let worker = db
+        .create_session(
+            &NewSession::new(chat.workspace_path.clone(), "test-model").with_parent_id(primary),
+        )
+        .unwrap();
+    let message = Message::text(primary, Role::User, "Preserved transcript", 1);
+    db.append_message(&message).unwrap();
+    let checkpoint = SnapshotRecord {
+        id: Uuid::new_v4(),
+        session_id: worker.id,
+        message_id: message.id,
+        git_tree_oid: "1".repeat(40),
+        files: vec!["src/edited.rs".to_owned()],
+        created_at: 2,
+    };
+    db.insert_snapshot(&checkpoint).unwrap();
+    f.write_workspace_file("keep.txt", "untouched");
+    review(&mut host).await;
+    let preview = rendered_screen(&host.state);
+    assert!(
+        preview.contains("Workers moving with this chat · 1"),
+        "{preview}"
+    );
+    assert!(preview.contains("Undo points to discard · 1"));
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    host.state.handle_paste("y");
+    let repeated =
+        KeyEvent::new_with_kind(KeyCode::Char('y'), KeyModifiers::NONE, KeyEventKind::Repeat);
+    assert!(host.state.handle_key(repeated, Instant::now()).is_empty());
+    host_key_plain(&mut host, KeyCode::Char('n')).await;
+    assert_eq!(host.runtime.workspace_root, original);
+    assert_eq!(db.review_session_move(primary).unwrap().snapshot_count(), 1);
+    assert!(host.state.auto_approve && host.state.composer.is_empty());
+    review(&mut host).await;
+    host_key_plain(&mut host, KeyCode::Char('y')).await;
+    assert_eq!(
+        host.runtime.workspace_root,
+        target,
+        "{}",
+        rendered_screen(&host.state)
+    );
+    assert_eq!(host.session_id, primary);
+    assert_eq!(host.runner.config().session_id, primary);
+    assert_eq!(host.runner.config().model.id, chat.model_id);
+    assert!(host
+        .runner
+        .config()
+        .system_prompt
+        .contains("Second project rules"));
+    assert!(host.runtime.loaded.config.mcp_servers.is_empty());
+    assert!(!host.options.auto_approve && !host.state.auto_approve);
+    assert_eq!(
+        host.runtime.permission_engine.mode(),
+        PermissionMode::Interactive
+    );
+    assert_eq!(
+        db.get_session(worker.id).unwrap().unwrap().workspace_path,
+        normalize_path(&target)
+    );
+    assert_eq!(db.review_session_move(primary).unwrap().snapshot_count(), 0);
+    assert_eq!(db.get_session(existing.id).unwrap().unwrap(), existing);
+    assert_eq!(db.load_messages(primary).unwrap(), vec![message]);
+    assert!(rendered_screen(&host.state).contains("Preserved transcript"));
+    assert_eq!(
+        std::fs::read(original.join("keep.txt")).unwrap(),
+        b"untouched"
+    );
+    assert!(!target.join("keep.txt").exists() && !target.join("startup-ran").exists());
+    assert!(provider.turn_requests().is_empty());
+    host.runtime.shutdown().await;
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn terminal_move_refuses_changed_source_replaced_folder_and_invalid_project_config() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let target = second_workspace(&f);
+    let mut host = test_host(&f).await;
+    let original = host.runtime.workspace_root.clone();
+    let id = host.session_id;
+    seed(&mut host, &target);
+    let db = host.runtime.repository.clone();
+    review(&mut host).await;
+    db.append_message(&Message::text(id, Role::User, "arrived while reviewing", 3))
+        .unwrap();
+    host_key_plain(&mut host, KeyCode::Char('y')).await;
+    assert_eq!(host.runtime.workspace_root, original);
+    assert_eq!(
+        db.get_session(id).unwrap().unwrap().workspace_path,
+        normalize_path(&original)
+    );
+    assert_eq!(db.list_sessions().unwrap().len(), 2);
+    review(&mut host).await;
+    std::fs::rename(&target, target.with_extension("previous")).unwrap();
+    std::fs::create_dir(&target).unwrap();
+    host_key_plain(&mut host, KeyCode::Char('y')).await;
+    assert_eq!(host.runtime.workspace_root, original);
+    assert_eq!(
+        db.get_session(id).unwrap().unwrap().workspace_path,
+        normalize_path(&original)
+    );
+    std::fs::write(target.join("opencode.toml"), "[invalid SECRET_DO_NOT_ECHO").unwrap();
+    review(&mut host).await;
+    host_key_plain(&mut host, KeyCode::Char('y')).await;
+    assert_eq!(host.runtime.workspace_root, original);
+    assert_eq!(host.session_id, id);
+    assert_eq!(db.list_sessions().unwrap().len(), 2);
+    assert!(!rendered_screen(&host.state).contains("SECRET_DO_NOT_ECHO"));
+    assert!(provider.turn_requests().is_empty());
+    host.runtime.shutdown().await;
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn terminal_move_protects_parked_inputs_and_returns_to_a_project_without_chats() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let target = second_workspace(&f);
+    let mut host = test_host(&f).await;
+    let source = host.runtime.workspace_root.clone();
+    let id = host.session_id;
+    let existing = seed(&mut host, &target);
+    host.state.composer.set_text("source stash");
+    host.state.stash_draft();
+    submit_draft(&mut host, "/open ../second project").await;
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.session_id, existing.id);
+    host.state.composer.set_text("destination input");
+    workspace_shortcut(&mut host, 'p').await;
+    host_type(&mut host, "Plan a release").await;
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.session_id, id);
+    host.state.composer.set_text("private source draft");
+    workspace_shortcut(&mut host, 'p').await;
+    host_type(&mut host, "second project").await;
+    host_key(&mut host, KeyCode::Char('m'), KeyModifiers::CONTROL).await;
+    assert!(host.state.overlay.is_none());
+    assert_eq!(host.state.composer.text(), "private source draft");
+    assert_eq!(host.runtime.workspace_root, source);
+    host.state.composer.clear();
+    workspace_shortcut(&mut host, 'p').await;
+    host_type(&mut host, "second project").await;
+    host_key(&mut host, KeyCode::Char('m'), KeyModifiers::CONTROL).await;
+    assert!(rendered_screen(&host.state).contains("Move this chat?"));
+    host_key_plain(&mut host, KeyCode::Char('y')).await;
+    assert_eq!(host.session_id, id);
+    assert_eq!(host.runtime.workspace_root, target);
+    assert!(host.state.composer.is_empty());
+    assert_eq!(host.state.stash_len(), 0);
+    host.load_session(existing.id).await;
+    assert_eq!(host.state.composer.text(), "destination input");
+    workspace_shortcut(&mut host, 'p').await;
+    host_type(&mut host, source.file_name().unwrap().to_str().unwrap()).await;
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.runtime.workspace_root, source);
+    assert_ne!(host.session_id, id);
+    assert!(host.state.composer.is_empty());
+    assert_eq!(host.state.stash_len(), 1);
+    assert!(provider.turn_requests().is_empty());
+    host.runtime.shutdown().await;
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn terminal_move_to_an_existing_checkout_never_runs_setup_or_creates_a_spare_chat() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    let primary = host.session_id;
+    f.write_workspace_file(
+        "opencode.toml",
+        "[worktree]\nstartup = 'echo no > startup-ran'\n",
+    );
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["add", "opencode.toml"],
+        &[
+            "-c",
+            "user.email=test@example.test",
+            "-c",
+            "user.name=Test",
+            "commit",
+            "-qm",
+            "Test",
+        ],
+    ] {
+        let output = std::process::Command::new("git")
+            .current_dir(&f.workspace)
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let checkout = crate::worktrees::create_for_run(
+        &host.runtime.workspace_root,
+        &f.paths.data_dir,
+        "review-work",
+    )
+    .unwrap();
+    submit_draft(&mut host, "/move review-work").await;
+    let screen = rendered_screen(&host.state);
+    assert!(
+        screen.contains("Move chat to") && screen.contains("review-work"),
+        "{screen}"
+    );
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    host_key_plain(&mut host, KeyCode::Char('y')).await;
+    assert_eq!(
+        host.runtime.workspace_key,
+        checkout.path,
+        "{}",
+        rendered_screen(&host.state)
+    );
+    assert_eq!(host.session_id, primary);
+    assert_eq!(host.runtime.repository.list_sessions().unwrap().len(), 1);
+    assert!(!host.runtime.workspace_root.join("startup-ran").exists());
+    assert!(provider.turn_requests().is_empty());
+    host.runtime.shutdown().await;
+    provider.shutdown();
+}

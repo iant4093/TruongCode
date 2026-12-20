@@ -403,3 +403,148 @@ async fn remote_actions_enable_editing_only_in_the_displayed_primary_project() {
     app.shutdown().await;
     provider.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_new_is_bound_to_the_reviewed_project_and_never_starts_from_a_worker() {
+    let provider = MockProvider::start(vec![]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (app, _) = start_runtime(&fixture).await;
+    let old = action(&app).await;
+    let other = fixture.add_workspace("next");
+    app.open_workspace(&other.to_string_lossy()).await.unwrap();
+    app.begin_new_thread().await.unwrap();
+    let fresh = action(&app).await;
+    assert_eq!(
+        app.new_session_checked(Some(&old)).await.unwrap_err(),
+        PAIRED_ACTION_CHANGED
+    );
+    assert!(app.list_sessions().await.unwrap().is_empty());
+    let id = crate::remote::RemoteBackend::new_session(app.as_ref(), fresh.clone())
+        .await
+        .unwrap();
+    assert_eq!(app.bootstrap().await.unwrap().session.unwrap().id, id);
+    assert_eq!(
+        app.new_session_checked(Some(&fresh)).await.unwrap_err(),
+        PAIRED_ACTION_CHANGED
+    );
+    let parent = action(&app).await;
+    let child = create_history_child(&fixture, &workspace_key(&other), "Review", id);
+    app.load_session(&child.to_string()).await.unwrap();
+    let worker = action(&app).await;
+    let before = app.list_sessions().await.unwrap();
+    for stale in [worker, parent] {
+        assert_eq!(
+            app.new_session_checked(Some(&stale)).await.unwrap_err(),
+            PAIRED_ACTION_CHANGED
+        );
+    }
+    let expected = crate::app::TitleTarget {
+        session_id: child,
+        workspace: workspace_key(&other),
+        title: "Review".into(),
+    };
+    let refused =
+        crate::remote::RemoteBackend::rename_session(app.as_ref(), "replacement".into(), expected)
+            .await
+            .unwrap_err();
+    assert!(refused.contains("view-only"));
+    assert_eq!(app.list_sessions().await.unwrap(), before);
+    assert_eq!(provider.request_count(), 0);
+    app.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_rename_preserves_a_newer_persisted_title_and_refreshes_it_on_the_phone() {
+    use crate::remote::RemoteBackend;
+    let provider = MockProvider::start(vec![]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (app, _) = start_runtime(&fixture).await;
+    let original = app.new_session().await.unwrap().session;
+    let reviewed = |title: &str| crate::app::TitleTarget {
+        session_id: original.id,
+        workspace: workspace_key(&fixture.workspace),
+        title: title.into(),
+    };
+    let repo = opencode_storage::repository::SqliteRepository::open(
+        opencode_tui::runtime::database_path(&fixture.paths),
+    )
+    .unwrap();
+    // A detached title update can land before the next desktop snapshot.
+    repo.update_session_title(original.id, "Generated").unwrap();
+    let stale =
+        RemoteBackend::rename_session(app.as_ref(), "overwrite".into(), reviewed(&original.title))
+            .await;
+    assert!(stale.unwrap_err().contains("chat changed"));
+    let view = RemoteBackend::snapshot(app.as_ref()).await.unwrap();
+    assert_eq!(view["session"]["title"], "Generated");
+    RemoteBackend::rename_session(app.as_ref(), "Manually saved".into(), reviewed("Generated"))
+        .await
+        .unwrap();
+    let next = app.new_session().await.unwrap().session;
+    assert!(RemoteBackend::rename_session(
+        app.as_ref(),
+        "wrong chat".into(),
+        reviewed("Manually saved")
+    )
+    .await
+    .is_err());
+    assert_eq!(
+        repo.get_session(original.id).unwrap().unwrap().title,
+        "Manually saved"
+    );
+    assert_eq!(
+        repo.get_session(next.id).unwrap().unwrap().title,
+        next.title
+    );
+    app.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_new_can_leave_a_reviewed_turn_running_while_rename_requires_idle() {
+    use crate::remote::RemoteBackend;
+    let (turn, release) = ScriptedTurn::gated(text_turn("still working"));
+    let provider = MockProvider::start(vec![turn]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (app, sink) = start_runtime(&fixture).await;
+    let original = app.new_session().await.unwrap().session;
+    let before = action(&app).await;
+    app.send_prompt("a task").await.unwrap();
+    wait_for_turn_requests(&provider, 1, EVENT_TIMEOUT).await;
+    let running = action(&app).await;
+    let reviewed = crate::app::TitleTarget {
+        session_id: original.id,
+        workspace: running.chat.workspace.clone(),
+        title: original.title,
+    };
+    assert_eq!(
+        RemoteBackend::new_session(app.as_ref(), before)
+            .await
+            .unwrap_err(),
+        PAIRED_ACTION_CHANGED
+    );
+    assert!(
+        RemoteBackend::rename_session(app.as_ref(), "late".into(), reviewed)
+            .await
+            .unwrap_err()
+            .contains("Finish the running turn")
+    );
+    let next = RemoteBackend::new_session(app.as_ref(), running)
+        .await
+        .unwrap();
+    assert_ne!(next, original.id);
+    release.send(()).unwrap();
+    assert!(matches!(
+        wait_for_turn_finished(&sink, original.id, EVENT_TIMEOUT).await,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Completed,
+            ..
+        }
+    ));
+    let displayed = wait_until_idle(&app, EVENT_TIMEOUT).await;
+    assert_eq!(displayed.session.unwrap().id, next);
+    assert!(displayed.messages.is_empty());
+    app.shutdown().await;
+    provider.shutdown().await;
+}

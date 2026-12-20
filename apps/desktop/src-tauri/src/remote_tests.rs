@@ -277,15 +277,30 @@ impl RemoteBackend for MockBackend {
             Ok(())
         })
     }
-    fn new_session<'a>(&'a self) -> BoxFut<'a, ()> {
+    fn new_session<'a>(&'a self, target: PairedAction) -> BoxFut<'a, Uuid> {
         Box::pin(async move {
-            self.record("new_session", json!({}));
-            Ok(())
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if displayed_action(&state.snapshot).ok() != Some(target) {
+                return Err(PAIRED_ACTION_CHANGED.into());
+            }
+            let id = Uuid::new_v4();
+            state.snapshot["session"] = json!({"id":id, "title":"", "parent_id":null});
+            state.snapshot["busy"] = json!(false);
+            state.snapshot["active_turn_id"] = Value::Null;
+            state.calls.push(("new_session".to_owned(), json!({})));
+            Ok(id)
         })
     }
-    fn rename_session<'a>(&'a self, title: String) -> BoxFut<'a, ()> {
+    fn rename_session<'a>(&'a self, title: String, target: TitleTarget) -> BoxFut<'a, ()> {
         Box::pin(async move {
-            self.record("rename_session", json!(title));
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if displayed_title(&state.snapshot).ok() != Some(target) {
+                return Err(RENAME_CHANGED.into());
+            }
+            state
+                .calls
+                .push(("rename_session".to_owned(), json!(title)));
+            state.snapshot["session"]["title"] = json!(title);
             Ok(())
         })
     }
@@ -2382,6 +2397,77 @@ async fn paired_controls_bind_the_mode_and_turn_even_when_the_session_is_reused(
             "send_prompt",
             "cancel_turn",
             "switch_mode"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn paired_new_and_rename_validate_the_reviewed_owner_and_title_on_the_wire() {
+    let app = test_app();
+    let (token, _) = login(&app).await;
+    let chat = json!({"workspace":"/work/current","model":"m1","agent":"build","session_id":null});
+    let target = json!({"chat":chat,"mode":"build","turn":null});
+    let new = "/api/session/new";
+    let rename = "/api/session/rename";
+    for (path, invalid) in [
+        (new, json!({"target":null})),
+        (new, json!({"workspace":"other"})),
+        (rename, json!({"title":"late","target":null})),
+        (
+            rename,
+            json!({"title":"late","target":{"session_id":Uuid::new_v4(),"workspace":"/work/current"}}),
+        ),
+        (
+            rename,
+            json!({"title":"late","target":{"session_id":Uuid::new_v4(),"workspace":"/work/current","title":"","extra":true}}),
+        ),
+        (rename, json!({"title":"late","session_id":Uuid::new_v4()})),
+    ] {
+        let (status, _) = post(&app.router, path, &token, invalid).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    assert!(app.backend.calls().is_empty());
+    let (status, data) = post(&app.router, new, &token, json!({"target":target})).await;
+    assert_eq!(status, StatusCode::OK);
+    let id = &data["createdSessionId"];
+    assert!(id.is_string());
+    assert_eq!(data["snapshot"]["session"]["id"], *id);
+    let (status, _) = post(&app.router, new, &token, json!({"target":target})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let old = json!({"session_id":id,"workspace":"/work/current","title":""});
+    let (status, data) = post(
+        &app.router,
+        rename,
+        &token,
+        json!({"title":" Title ","target":old}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(data["snapshot"]["session"]["title"], "Title");
+    for stale in [
+        old,
+        json!({"session_id":id,"workspace":"/work/other","title":"Title"}),
+        json!({"session_id":Uuid::new_v4(),"workspace":"/work/current","title":"Title"}),
+    ] {
+        let (status, error) = post(
+            &app.router,
+            rename,
+            &token,
+            json!({"title":"must not apply","target":stale}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(!error.to_string().contains("must not apply"));
+    }
+    let (status, data) = post(&app.router, rename, &token, json!({"title":"Legacy"})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(data["snapshot"]["session"]["title"], "Legacy");
+    assert_eq!(
+        app.backend.calls(),
+        vec![
+            ("new_session".to_owned(), json!({})),
+            ("rename_session".to_owned(), json!("Title")),
+            ("rename_session".to_owned(), json!("Legacy")),
         ]
     );
 }

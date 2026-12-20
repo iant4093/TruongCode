@@ -1684,6 +1684,16 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
         Overlay::Fast(_) => {
             add_key_hint(&mut spans, "Esc", "keep draft", theme);
         }
+        Overlay::Workspaces(menu) if menu.review.is_some() => {
+            add_key_hint(&mut spans, "Y", "move chat", theme);
+            add_key_hint(&mut spans, "N / Esc", "cancel", theme);
+        }
+        Overlay::Workspaces(menu) if menu.list == super::workspace::WorkspaceList::Move => {
+            add_key_hint(&mut spans, "Enter", "review move", theme);
+            add_key_hint(&mut spans, "↑↓", "choose", theme);
+            add_key_hint(&mut spans, "F5", "refresh", theme);
+            add_key_hint(&mut spans, "Esc", "close", theme);
+        }
         Overlay::Workspaces(menu) => {
             add_key_hint(&mut spans, "Enter", "open", theme);
             add_key_hint(&mut spans, "↑↓", "choose", theme);
@@ -1693,6 +1703,9 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
                 "worktrees"
             };
             add_key_hint(&mut spans, "Tab", list, theme);
+            if !matches!(menu.list, super::workspace::WorkspaceList::Folder(_)) {
+                add_key_hint(&mut spans, "Ctrl+M", "move chat", theme);
+            }
             add_key_hint(&mut spans, "F5", "refresh", theme);
             add_key_hint(&mut spans, "Esc", "close", theme);
         }
@@ -3401,6 +3414,44 @@ fn render_workspaces(
     menu: &super::workspace::WorkspaceMenu,
     theme: &Theme,
 ) {
+    if let Some(review) = &menu.review {
+        let rect = centered_rect(
+            area,
+            area.width.saturating_sub(2).min(100),
+            area.height.saturating_sub(2).min(16),
+        );
+        let block = modal_block("Move this chat?".to_owned(), theme.accent, theme);
+        let inner = block.inner(rect);
+        frame.render_widget(Clear, rect);
+        frame.render_widget(block, rect);
+        let chat = review.family.root();
+        let title = super::tabs::title_text(&chat.title);
+        let source = markdown::sanitize(&chat.workspace_path);
+        let target = markdown::sanitize(&opencode_core::normalize_path(&review.destination.path));
+        let workers = review.family.sessions().count().saturating_sub(1);
+        let snapshots = review.family.snapshot_count();
+        let text = vec![
+            Line::styled(
+                truncate_display(&title, usize::from(inner.width)),
+                Style::new().fg(theme.accent),
+            ),
+            Line::raw(format!("Workers moving with this chat · {workers}")),
+            Line::raw(format!("Undo points to discard · {snapshots}")),
+            Line::raw("Files stay in place. Destination settings apply."),
+            Line::styled(format!("To    {target}"), Style::new().fg(theme.text)),
+            Line::styled(format!("From  {source}"), theme.muted_style()),
+            Line::raw(""),
+            Line::styled(
+                "Y Move chat   N / Esc Cancel",
+                Style::new().fg(theme.accent),
+            ),
+        ];
+        frame.render_widget(
+            Paragraph::new(text).wrap(ratatui::widgets::Wrap { trim: false }),
+            inner,
+        );
+        return;
+    }
     let size = menu.matches.len().clamp(1, 7) as u16;
     let rect = centered_rect(
         area,
@@ -3446,7 +3497,9 @@ fn render_workspaces(
             theme.muted_style(),
         ));
     }
-    let hint = if matches!(menu.list, super::workspace::WorkspaceList::Projects) {
+    let hint = if menu.list == super::workspace::WorkspaceList::Move {
+        "Enter to review the move. Files stay in place."
+    } else if matches!(menu.list, super::workspace::WorkspaceList::Projects) {
         "Use /open <folder> to open another project"
     } else {
         "Drafts and attachments stay with each project"

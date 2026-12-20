@@ -68,6 +68,7 @@ impl Row {
             Fork => ("Fork conversation", "Session", "Ctrl+X B"),
             Open => ("Open a project", "Workspace", "Ctrl+X P"),
             Worktrees => ("Browse Git worktrees", "Workspace", "Ctrl+X W"),
+            Move => ("Move current chat", "Workspace", ""),
             Cd => ("Change working directory", "Workspace", ""),
             Reload => ("Reload workspace", "Workspace", "Ctrl+X R"),
             Undo => ("Undo changes", "Workspace", "Ctrl+U"),
@@ -574,6 +575,9 @@ impl AppState {
                         },
                         false,
                     )
+                }
+                Move => {
+                    return self.workspace_command(Some(WorkspaceList::Move), String::new(), false)
                 }
                 Open | Worktrees => {
                     return self.workspace_command(

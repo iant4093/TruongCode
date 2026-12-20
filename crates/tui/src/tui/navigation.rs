@@ -89,6 +89,7 @@ impl AppState {
                     | "view"
                     | "open"
                     | "worktrees"
+                    | "move"
                     | "reload"
                     | "media"
                     | "export"
@@ -117,7 +118,7 @@ impl AppState {
             | "lineage" => {
                 self.push_notice(NoticeKind::Warning, format!("/{name} takes no arguments."));
             }
-            "open" | "worktrees" => {
+            "open" | "worktrees" | "move" => {
                 use super::workspace::WorkspaceList;
                 if args.chars().any(char::is_control) {
                     self.push_notice(NoticeKind::Warning, "Use one line for a folder or filter.");
@@ -125,6 +126,8 @@ impl AppState {
                 }
                 let list = if folder {
                     WorkspaceList::Folder(args.trim().into())
+                } else if name.eq_ignore_ascii_case("move") {
+                    WorkspaceList::Move
                 } else if name.eq_ignore_ascii_case("worktrees") {
                     WorkspaceList::Worktrees
                 } else {

@@ -48,8 +48,8 @@ use tokio::sync::{watch, Mutex};
 use uuid::Uuid;
 
 use crate::app::{
-    AppRuntime, EffortTarget, ModelPresetInput, PairedAction, PAIRED_ACTION_CHANGED,
-    PAIRED_PROMPT_CHANGED,
+    AppRuntime, EffortTarget, ModelPresetInput, PairedAction, TitleTarget, PAIRED_ACTION_CHANGED,
+    PAIRED_PROMPT_CHANGED, WORKER_TRANSCRIPT,
 };
 use crate::dto::SendPromptResult;
 
@@ -98,8 +98,8 @@ pub trait RemoteBackend: Send + Sync {
         decision: PermissionDecision,
     ) -> BoxFut<'a, bool>;
     fn open_session_anywhere<'a>(&'a self, session_id: String) -> BoxFut<'a, ()>;
-    fn new_session<'a>(&'a self) -> BoxFut<'a, ()>;
-    fn rename_session<'a>(&'a self, title: String) -> BoxFut<'a, ()>;
+    fn new_session<'a>(&'a self, target: PairedAction) -> BoxFut<'a, Uuid>;
+    fn rename_session<'a>(&'a self, title: String, target: TitleTarget) -> BoxFut<'a, ()>;
     fn open_workspace<'a>(&'a self, path: String) -> BoxFut<'a, ()>;
     fn apply_model_choice<'a>(
         &'a self,
@@ -112,7 +112,18 @@ pub trait RemoteBackend: Send + Sync {
 impl RemoteBackend for AppRuntime {
     fn snapshot<'a>(&'a self) -> BoxFut<'a, Value> {
         Box::pin(async move {
-            let (snapshot, turn) = self.snapshot_with_turn().await?;
+            let (mut snapshot, turn) = self.snapshot_with_turn().await?;
+            // A detached title generator can update storage without replacing
+            // the displayed row. Review the same title as the project list.
+            if let Some(active) = &mut snapshot.session {
+                if let Some(row) = snapshot
+                    .sessions
+                    .iter()
+                    .find(|row| row.id == active.id && row.parent_id == active.parent_id)
+                {
+                    active.title.clone_from(&row.title);
+                }
+            }
             let mut value = serde_json::to_value(snapshot)
                 .map_err(|error| format!("failed to encode state: {error}"))?;
             if let Some(turn) = turn {
@@ -166,11 +177,15 @@ impl RemoteBackend for AppRuntime {
                 .map(|_| ())
         })
     }
-    fn new_session<'a>(&'a self) -> BoxFut<'a, ()> {
-        Box::pin(async move { AppRuntime::new_session(self).await.map(|_| ()) })
+    fn new_session<'a>(&'a self, target: PairedAction) -> BoxFut<'a, Uuid> {
+        Box::pin(async move {
+            self.new_session_checked(Some(&target))
+                .await
+                .map(|detail| detail.session.id)
+        })
     }
-    fn rename_session<'a>(&'a self, title: String) -> BoxFut<'a, ()> {
-        Box::pin(async move { AppRuntime::rename_session(self, &title).await.map(|_| ()) })
+    fn rename_session<'a>(&'a self, title: String, target: TitleTarget) -> BoxFut<'a, ()> {
+        Box::pin(async move { self.rename_checked(&title, Some(target)).await.map(|_| ()) })
     }
     fn open_workspace<'a>(&'a self, path: String) -> BoxFut<'a, ()> {
         Box::pin(async move { AppRuntime::open_workspace(self, &path).await.map(|_| ()) })
@@ -797,8 +812,8 @@ async fn post_prompt(
     Ok(response)
 }
 
-// A paired control must be an object. Only the original empty Stop body
-// and mode-only request can fall back to the owner captured on receipt.
+// Paired controls require objects. Only legacy requests with no target
+// or unexpected keys can use the owner captured on receipt.
 type ActionFields = serde_json::Map<String, Value>;
 
 fn displayed_action(snapshot: &Value) -> Result<PairedAction, ApiError> {
@@ -926,38 +941,83 @@ async fn post_session_open(
 async fn post_session_new(
     State(ctx): State<Arc<RemoteContext>>,
     headers: HeaderMap,
-    body: Result<Json<Value>, JsonRejection>,
+    body: Result<Json<ActionFields>, JsonRejection>,
 ) -> ApiResult {
     ctx.require_auth(&headers)?;
     require_csrf(&headers)?;
-    let _ = parse_json(body)?;
-    ctx.backend
-        .new_session()
+    let target = action_target(&ctx, parse_json(body)?).await?;
+    let id = ctx
+        .backend
+        .new_session(target)
         .await
         .map_err(ApiError::from_backend)?;
-    ctx.state_response().await
+    let mut response = ctx.state_response().await?;
+    response.0["createdSessionId"] = json!(id);
+    Ok(response)
 }
 
-#[derive(Deserialize)]
-struct SessionRenameBody {
-    title: String,
+const RENAME_CHANGED: &str = "The chat changed. Reopen Rename to review its current title.";
+
+fn displayed_title(snapshot: &Value) -> Result<TitleTarget, ApiError> {
+    let stale = || ApiError::new(StatusCode::CONFLICT, RENAME_CHANGED);
+    let owner = displayed_owner(snapshot, RENAME_CHANGED)?;
+    if snapshot["busy"].as_bool() != Some(false) {
+        return Err(stale());
+    }
+    Ok(TitleTarget {
+        workspace: owner.workspace,
+        session_id: owner.session_id.ok_or_else(stale)?,
+        title: snapshot["session"]["title"]
+            .as_str()
+            .ok_or_else(stale)?
+            .to_owned(),
+    })
 }
 
 async fn post_session_rename(
     State(ctx): State<Arc<RemoteContext>>,
     headers: HeaderMap,
-    body: Result<Json<SessionRenameBody>, JsonRejection>,
+    body: Result<Json<ActionFields>, JsonRejection>,
 ) -> ApiResult {
     ctx.require_auth(&headers)?;
     require_csrf(&headers)?;
-    let body = parse_json(body)?;
-    if body.title.trim().is_empty() {
+    let mut fields = parse_json(body)?;
+    let title = fields.remove("title").ok_or_else(invalid_body)?;
+    let title = title.as_str().ok_or_else(invalid_body)?.trim().to_owned();
+    if title.is_empty() {
         return Err(ApiError::bad("Title cannot be empty."));
     }
+    // Require exactly the three TitleTarget fields, including the old
+    // title even when it is blank. Never infer the owner of a partial body.
+    let target = match fields.remove("target") {
+        Some(value) if fields.is_empty() && value.as_object().is_some_and(|row| row.len() == 3) => {
+            serde_json::from_value(value).map_err(|_| invalid_body())?
+        }
+        None if fields.is_empty() => {
+            let snapshot = ctx
+                .backend
+                .snapshot()
+                .await
+                .map_err(ApiError::from_backend)?;
+            displayed_title(&snapshot)?
+        }
+        _ => return Err(invalid_body()),
+    };
     ctx.backend
-        .rename_session(body.title)
+        .rename_session(title, target)
         .await
-        .map_err(ApiError::from_backend)?;
+        .map_err(|error| {
+            if error == WORKER_TRANSCRIPT || error.contains("chat changed") {
+                ApiError::new(StatusCode::CONFLICT, RENAME_CHANGED)
+            } else if error.starts_with("Finish the running turn") {
+                ApiError::new(
+                    StatusCode::CONFLICT,
+                    "Finish the running turn before renaming this chat.",
+                )
+            } else {
+                ApiError::from_backend(error)
+            }
+        })?;
     ctx.state_response().await
 }
 

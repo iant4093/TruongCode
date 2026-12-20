@@ -112,6 +112,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("Ctrl+X E", "Edit draft in VISUAL or EDITOR"),
     ("Ctrl+X F", "Review draft for one Fast turn · est. 2× token cost"),
     ("Ctrl+X P / W / R", "Projects / Git worktrees / reload workspace"),
+    ("/move", "Review moving this chat · Ctrl+M in a workspace list"),
     ("Ctrl+X C", "Expand or fold the current or latest summary"),
     ("Ctrl+X G", "Jump to a selected file or reviewed range in this draft"),
     ("Ctrl+X V", "Show or fold long pastes in this draft"),
@@ -1429,6 +1430,19 @@ impl AppState {
                 }
                 Vec::new()
             }
+            Overlay::Workspaces(menu) if menu.review.is_some() => {
+                if key.kind == KeyEventKind::Press && !ctrl && !alt {
+                    match key.code {
+                        KeyCode::Char('y' | 'Y') => return self.confirm_workspace_move(),
+                        KeyCode::Esc | KeyCode::Char('n' | 'N') => {
+                            self.close_overlay();
+                            self.suppress_repeat = true;
+                        }
+                        _ => {}
+                    }
+                }
+                Vec::new()
+            }
             Overlay::Workspaces(_) if !alt => {
                 let press = key.kind == KeyEventKind::Press;
                 match key.code {
@@ -1437,6 +1451,9 @@ impl AppState {
                     KeyCode::Down if !ctrl => self.move_overlay_selection(1),
                     KeyCode::Enter if !ctrl && press => return self.accept_overlay_selection(),
                     KeyCode::Tab if !ctrl && press => return self.refresh_workspaces(true),
+                    KeyCode::Char('m' | 'M') if ctrl && press => {
+                        return self.choose_workspace(true)
+                    }
                     KeyCode::F(5) if press => return self.refresh_workspaces(false),
                     KeyCode::Char('r' | 'R') if ctrl && press => {
                         return self.refresh_workspaces(false)

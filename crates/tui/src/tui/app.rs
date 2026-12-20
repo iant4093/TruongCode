@@ -3005,6 +3005,7 @@ mod tests {
     mod fork_picker;
     mod lineage;
     mod media;
+    mod move_session;
     mod palette;
     mod queue;
     mod stats;

@@ -230,11 +230,13 @@ pub enum BuiltinCommand {
     Lineage,
     /// Private system information, panel and activity console.
     Debug,
+    /// Move the current chat to a known project or worktree.
+    Move,
 }
 
 impl BuiltinCommand {
     /// Every built-in command in palette order.
-    pub const ALL: [BuiltinCommand; 38] = [
+    pub const ALL: [BuiltinCommand; 39] = [
         BuiltinCommand::Plan,
         BuiltinCommand::Build,
         BuiltinCommand::Compact,
@@ -273,6 +275,7 @@ impl BuiltinCommand {
         BuiltinCommand::Stats,
         BuiltinCommand::Lineage,
         BuiltinCommand::Debug,
+        BuiltinCommand::Move,
     ];
 
     pub(super) fn yields_to_custom(self) -> bool {
@@ -294,6 +297,7 @@ impl BuiltinCommand {
                 | Self::View
                 | Self::Open
                 | Self::Worktrees
+                | Self::Move
                 | Self::Reload
                 | Self::Fast
                 | Self::Tabs
@@ -338,6 +342,7 @@ impl BuiltinCommand {
             BuiltinCommand::View => "view",
             BuiltinCommand::Open => "open",
             BuiltinCommand::Worktrees => "worktrees",
+            BuiltinCommand::Move => "move",
             BuiltinCommand::Reload => "reload",
             BuiltinCommand::Fast => "fast",
             BuiltinCommand::Tabs => "tabs",
@@ -379,6 +384,7 @@ impl BuiltinCommand {
             BuiltinCommand::View => "Display, scrolling and input · F3 or /settings",
             BuiltinCommand::Open => "Recent projects · /projects or /open <folder>",
             BuiltinCommand::Worktrees => "Browse Git worktrees · Ctrl+X W",
+            BuiltinCommand::Move => "Move chat to a project or Git worktree after review",
             BuiltinCommand::Reload => "Reload config, prompts, skills and tools · Ctrl+X R",
             BuiltinCommand::Fast => "Review one Fast turn · est. 2× token cost · Ctrl+X F",
             BuiltinCommand::Tabs => "Browse open chats · Ctrl+X T · /tabs reopen",
@@ -1382,7 +1388,8 @@ mod tests {
                 "export",
                 "stats",
                 "lineage",
-                "debug"
+                "debug",
+                "move"
             ]
         );
         assert!(palette.iter().all(SlashCommand::is_builtin));
@@ -1406,7 +1413,7 @@ mod tests {
         assert!(redo.contains(&4));
         let agent = filter_slash_commands(&palette, "agent");
         assert_eq!(agent, vec![8]);
-        assert_eq!(filter_slash_commands(&palette, "").len(), 38);
+        assert_eq!(filter_slash_commands(&palette, "").len(), 39);
         assert_eq!(filter_slash_commands(&palette, "debug").first(), Some(&37));
         assert_eq!(
             filter_slash_commands(&palette, "lineage").first(),

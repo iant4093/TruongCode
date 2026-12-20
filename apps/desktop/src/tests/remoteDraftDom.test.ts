@@ -40,6 +40,7 @@ async function mount(initial: Snapshot = view()) {
   const button = (key: string) => doc.getElementById(key) as HTMLButtonElement;
   const send = button('sendBtn');
   let snapshot = initial;
+  let pendingPermissions: unknown[] = [];
   let polls = 0;
   let delayedPoll: ReturnType<typeof deferred> | null = null;
   let prompt = deferred();
@@ -51,11 +52,11 @@ async function mount(initial: Snapshot = view()) {
       polls++;
       const wait = delayedPoll;
       delayedPoll = null;
-      return wait?.response ?? Response.json({ snapshot, pendingPermissions: [] });
+      return wait?.response ?? Response.json({ snapshot, pendingPermissions });
     }
     requests.push({ path, body: JSON.parse(String(init.body)) });
     if (path === '/api/prompt') return prompt.response;
-    if (path === '/api/cancel' || path === '/api/mode') {
+    if (['/api/cancel', '/api/mode', '/api/session/new', '/api/session/rename'].includes(path)) {
       prompt = deferred();
       return prompt.response;
     }
@@ -77,6 +78,11 @@ async function mount(initial: Snapshot = view()) {
   }
   return {
     input, button, workspace, banner, edit, requests,
+    title: doc.getElementById('renameInput') as HTMLInputElement,
+    async permissions(next: unknown[]) {
+      pendingPermissions = next;
+      await poll();
+    },
     async change(next: Snapshot) {
       snapshot = next;
       await poll();
@@ -286,5 +292,118 @@ it('keeps editing grants scoped to their project and disables controls for pendi
       phone.button(key).click();
     }
   }
+  expect(phone.requests).toHaveLength(1);
+});
+
+function titled(title: string) {
+  const next = view(a, id);
+  if (!next.session) throw new Error('Expected a chat for renaming');
+  next.session.title = title;
+  return next;
+}
+
+it('binds each New button to its original project and ignores a late creation receipt elsewhere', async () => {
+  const phone = await mount(view(a, id));
+  const browser = frame.contentWindow as Window & typeof globalThis;
+  const first = phone.button('newSessionIconBtn');
+  first.dispatchEvent(new browser.Event('pointerdown'));
+  await phone.change(view(b, other));
+  first.click();
+  expect(phone.requests).toEqual([]);
+  for (const name of ['newSessionIconBtn', 'newSessionTopBtn', 'newSessionBtn']) {
+    await phone.change(view(a, id));
+    const before = phone.requests.length;
+    phone.button(name).click();
+    phone.button(name).click();
+    expect(phone.requests).toHaveLength(before + 1);
+    expect(phone.requests[before]).toEqual({
+      path: '/api/session/new', body: { target: { chat, mode: 'plan', turn: null } },
+    });
+    const created = view(a, other);
+    await phone.finish({ snapshot: created, createdSessionId: other }, created);
+  }
+  phone.button('homeBtn').click();
+  phone.button('newSessionBtn').click();
+  const switched = view(b, id);
+  await phone.finish({ snapshot: switched, createdSessionId: other }, switched);
+  expect(phone.workspace()).toBe(b);
+  expect(phone.button('homeBtn').getAttribute('aria-current')).toBe('page');
+});
+
+it('posts the exact original title, closes on title drift and rejects stale hidden submissions', async () => {
+  const phone = await mount(view(a, id));
+  const dialog = phone.button('renameOverlay');
+  const open = phone.button('renameBtn');
+  const save = phone.button('renameSaveBtn');
+  open.click();
+  expect(dialog.hidden).toBe(false);
+  expect(phone.title.value).toBe('First');
+  phone.title.value = 'My pending edit';
+  await phone.change(view(a, id));
+  expect(phone.title.value).toBe('My pending edit');
+  await phone.change(titled('Generated'));
+  expect(dialog.hidden).toBe(true);
+  expect(phone.title.value).toBe('');
+  phone.title.value = 'stale hidden value';
+  save.click();
+  expect(phone.requests).toEqual([]);
+  open.click();
+  expect(phone.title.value).toBe('Generated');
+  phone.title.value = '  A new title  ';
+  save.click();
+  save.click();
+  expect(phone.requests).toEqual([{
+    path: '/api/session/rename',
+    body: { title: 'A new title', target: { workspace: a, session_id: id, title: 'Generated' } },
+  }]);
+  const saved = titled('A new title');
+  await phone.finish({ snapshot: saved }, saved);
+  expect(dialog.hidden).toBe(true);
+  expect(phone.title.value).toBe('');
+  expect(phone.button('sessionTitle').textContent).toBe('A new title');
+});
+
+it('does not apply a title to a replacement project or open controls behind a permission review', async () => {
+  const phone = await mount(view(a, id));
+  const open = phone.button('renameBtn');
+  const save = phone.button('renameSaveBtn');
+  const dialog = phone.button('renameOverlay');
+  open.click();
+  phone.title.value = 'Private project title';
+  await phone.change(view(b, id));
+  expect(dialog.hidden).toBe(true);
+  expect(phone.title.value).toBe('');
+  save.click();
+  open.click();
+  expect(phone.title.value).toBe('First');
+  await phone.permissions([{ id: other, session_id: id, action: 'edit', target: 'file.txt' }]);
+  expect(phone.button('permissionOverlay').hidden).toBe(false);
+  expect(dialog.hidden).toBe(true);
+  open.click();
+  save.click();
+  phone.button('newSessionBtn').click();
+  expect(dialog.hidden).toBe(true);
+  await phone.permissions([]);
+  await phone.change(view(b, other, id));
+  for (const name of ['renameBtn', 'newSessionIconBtn', 'newSessionTopBtn', 'newSessionBtn']) {
+    expect(phone.button(name).disabled).toBe(true);
+    phone.button(name).click();
+  }
+  expect(phone.requests).toEqual([]);
+});
+
+it('retains rejected title edits only while the original idle primary is displayed', async () => {
+  const phone = await mount(view(a, id));
+  phone.button('renameBtn').click();
+  phone.title.value = 'Try again';
+  phone.button('renameSaveBtn').click();
+  await phone.finish({ error: 'Could not save.' }, view(a, id), 409);
+  expect(phone.button('renameOverlay').hidden).toBe(false);
+  expect(phone.title.value).toBe('Try again');
+  await phone.change({ ...view(a, id), busy: true, active_turn_id: firstTurn });
+  expect(phone.button('renameOverlay').hidden).toBe(true);
+  expect(phone.button('renameBtn').disabled).toBe(true);
+  expect(phone.title.value).toBe('');
+  expect(phone.button('newSessionBtn').disabled).toBe(false);
   expect(phone.requests).toHaveLength(1);
 });

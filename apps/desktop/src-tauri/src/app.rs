@@ -310,8 +310,8 @@ pub const HOME_SESSION_LIMIT: usize = 200;
 /// Maximum length (Unicode scalar values) accepted by `rename_session`.
 pub const SESSION_TITLE_MAX_CHARS: usize = 120;
 
-/// The exact chat and original title shown when a suggestion was requested.
-#[derive(serde::Deserialize)]
+/// The exact chat and original title shown when reviewing a rename or requesting a suggestion.
+#[derive(PartialEq, Eq, serde::Deserialize)]
 pub struct TitleTarget {
     pub session_id: Uuid,
     pub workspace: String,
@@ -1255,7 +1255,7 @@ fn normalize_agent(runtime: &Runtime, agent: &str) -> String {
     }
 }
 
-const WORKER_TRANSCRIPT: &str =
+pub(crate) const WORKER_TRANSCRIPT: &str =
     "This worker transcript is view-only. Continue in the parent chat or start a new chat.";
 
 fn require_primary(session: Option<&SessionRecord>) -> Result<(), String> {
@@ -3392,6 +3392,13 @@ impl AppRuntime {
     /// without cancelling any running turn (including a turn running in the
     /// previously displayed session). New chats default to the Build agent.
     pub async fn new_session(&self) -> Result<SessionDetail, String> {
+        self.new_session_checked(None).await
+    }
+
+    pub(crate) async fn new_session_checked(
+        &self,
+        expected: Option<&PairedAction>,
+    ) -> Result<SessionDetail, String> {
         let mut state = self.inner.lock().await;
         if state.retired {
             return Err("the TruongCode runtime has been shut down".to_owned());
@@ -3405,6 +3412,11 @@ impl AppRuntime {
             Some(runtime) => Arc::clone(runtime),
             None => return Err(state.unavailable_error()),
         };
+        // An explicit paired New may leave the displayed turn running,
+        // but it cannot apply to another project, worker, or replacement turn.
+        if expected.is_some_and(|owner| !owner.matches(&state, &runtime)) {
+            return Err(PAIRED_ACTION_CHANGED.into());
+        }
         let mode = state.mode;
         let new_session = NewSession::new(runtime.workspace_key.clone(), runtime.model.id.clone())
             .with_mode(mode);

@@ -14,6 +14,8 @@ pub enum WorkspaceList {
     Projects,
     /// Existing Git checkouts of the displayed repository.
     Worktrees,
+    /// Existing projects and sibling checkouts available for a reviewed move.
+    Move,
     /// Preview the exact path passed to /open, relative to this workspace.
     Folder(PathBuf),
 }
@@ -29,8 +31,20 @@ pub enum WorkspaceAction {
     },
     /// Revalidate the chosen destination before staging its runtime.
     Switch(WorkspaceTarget),
+    /// Review changes to the current chat without altering either workspace.
+    ReviewMove(WorkspaceTarget),
+    /// Commit only after explicit confirmation and a fresh ownership check.
+    Move(Box<MoveReview>),
     /// Replace the runtime while keeping the current chat.
     Reload,
+}
+
+/// The selected family and open directory survive until dismissal or confirmation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MoveReview {
+    pub(super) family: opencode_storage::repository::SessionMoveReview,
+    pub(super) destination: WorkspaceTarget,
+    pub(super) directory: std::sync::Arc<crate::worktrees::WorkspaceDirectory>,
 }
 
 /// Identity saved with a displayed row. No shell commands or configuration.
@@ -65,6 +79,7 @@ pub struct WorkspaceMenu {
     pub(super) matches: Vec<usize>,
     pub(super) selected: usize,
     pub(super) query: String,
+    pub(super) review: Option<Box<MoveReview>>,
 }
 
 impl WorkspaceMenu {
@@ -82,6 +97,7 @@ impl WorkspaceMenu {
             matches: Vec::new(),
             selected: 0,
             query: String::new(),
+            review: None,
         };
         menu.edit(Some(query));
         if let Some(path) = selected {
@@ -97,6 +113,7 @@ impl WorkspaceMenu {
     pub(super) fn title(&self) -> &'static str {
         match self.list {
             WorkspaceList::Projects => "Recent projects",
+            WorkspaceList::Move => "Move chat to",
             WorkspaceList::Worktrees => "Git worktrees",
             WorkspaceList::Folder(_) => "Open folder",
         }
@@ -109,6 +126,9 @@ impl WorkspaceMenu {
     }
 
     pub(super) fn edit(&mut self, text: Option<&str>) {
+        if self.review.is_some() {
+            return;
+        }
         if let Some(text) = text {
             let room = 256usize.saturating_sub(self.query.chars().count());
             self.query
@@ -174,17 +194,62 @@ impl AppState {
         vec![Effect::Workspace { session, action }]
     }
 
+    pub(super) fn choose_workspace(&mut self, move_requested: bool) -> Vec<Effect> {
+        let Overlay::Workspaces(menu) = &self.overlay else {
+            return Vec::new();
+        };
+        let Some(row) = menu.selection() else {
+            return Vec::new();
+        };
+        if menu.review.is_some() {
+            return Vec::new();
+        }
+        let action = if move_requested || menu.list == WorkspaceList::Move {
+            if row.current || matches!(menu.list, WorkspaceList::Folder(_)) {
+                self.push_notice(
+                    NoticeKind::Warning,
+                    "Choose a different project or a listed Git worktree.",
+                );
+                return Vec::new();
+            }
+            WorkspaceAction::ReviewMove(row.target.clone())
+        } else {
+            WorkspaceAction::Switch(row.target.clone())
+        };
+        let session = menu.session;
+        self.overlay = Overlay::None;
+        self.suppress_repeat = true;
+        vec![Effect::Workspace { session, action }]
+    }
+
+    pub(super) fn confirm_workspace_move(&mut self) -> Vec<Effect> {
+        let Overlay::Workspaces(menu) = &mut self.overlay else {
+            return Vec::new();
+        };
+        let Some(review) = menu.review.take() else {
+            return Vec::new();
+        };
+        let session = menu.session;
+        self.overlay = Overlay::None;
+        self.suppress_repeat = true;
+        vec![Effect::Workspace {
+            session,
+            action: WorkspaceAction::Move(review),
+        }]
+    }
+
     pub(super) fn refresh_workspaces(&mut self, toggle: bool) -> Vec<Effect> {
         let Overlay::Workspaces(menu) = &self.overlay else {
             return Vec::new();
         };
         let list = match (&menu.list, toggle) {
+            (WorkspaceList::Move, _) => WorkspaceList::Move,
             (WorkspaceList::Worktrees, true) => WorkspaceList::Projects,
             (_, true) => WorkspaceList::Worktrees,
             (current, false) => current.clone(),
         };
         let selected = menu.selection().map(|row| row.target.path.clone());
-        let query = if toggle {
+        let query = if toggle && menu.list != WorkspaceList::Move {
             String::new()
         } else {
             menu.query.clone()

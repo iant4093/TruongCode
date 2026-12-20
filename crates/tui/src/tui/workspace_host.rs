@@ -1,6 +1,9 @@
 //! Stage workspace runtimes with the same loader and broker wiring as startup.
 //! The old host remains live until the destination has been checked twice.
 //! No process-wide directory changes, worktree setup commands or key copying.
+#[path = "workspace_host/move_session.rs"]
+mod move_session;
+
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -43,7 +46,8 @@ pub(super) struct Workspaces {
 
 struct Parked {
     directory: DirectoryId,
-    session: Uuid,
+    // None when the last active chat has moved out of this project.
+    session: Option<Uuid>,
     model: String,
     input: WorkspaceInput,
     history: SnapshotHistory,
@@ -176,6 +180,11 @@ impl Host {
                 selected,
             } => {
                 let rows = self.workspace_rows(&list).await?;
+                if rows.is_empty() && list == WorkspaceList::Move {
+                    return Err(
+                        "No other project or worktree is available. Open another project first.",
+                    );
+                }
                 if rows.is_empty() {
                     return Err(
                         "No available folders. Use /open <folder> to preview a local directory.",
@@ -185,6 +194,8 @@ impl Host {
                     Overlay::Workspaces(WorkspaceMenu::new(session, list, rows, &query, selected));
                 Ok(())
             }
+            WorkspaceAction::ReviewMove(target) => self.review_move(session, target).await,
+            WorkspaceAction::Move(review) => self.commit_move(session, *review).await,
             WorkspaceAction::Switch(target) => {
                 if self.runtime.workspace_root == target.path {
                     self.state.push_notice(
@@ -270,8 +281,13 @@ impl Host {
             if path == self.runtime.workspace_root {
                 return row.id == self.session_id;
             }
-            if let Some(parked) = self.workspaces.parked.get(path) {
-                return row.id == parked.session;
+            if let Some(active) = self
+                .workspaces
+                .parked
+                .get(path)
+                .and_then(|saved| saved.session)
+            {
+                return row.id == active;
             }
             flags.get(&row.id) != Some(&true) && seen.insert(row.workspace_path.clone())
         });
@@ -291,7 +307,9 @@ impl Host {
             let identity = directory_id(path)?;
             let session = by_workspace.get(path).copied();
             if let Some(saved) = self.workspaces.parked.get(path) {
-                if saved.directory != identity || Some(saved.session) != session.map(|s| s.id) {
+                if saved.directory != identity
+                    || saved.session.is_some() && saved.session != session.map(|s| s.id)
+                {
                     return Err(STALE);
                 }
             }
@@ -327,10 +345,28 @@ impl Host {
             })
         };
         match list {
-            WorkspaceList::Projects => Ok(chats
-                .iter()
-                .filter_map(|s| row(Path::new(&s.workspace_path), None, None).ok())
-                .collect()),
+            WorkspaceList::Projects => {
+                let mut rows: Vec<_> = chats
+                    .iter()
+                    .filter_map(|s| row(Path::new(&s.workspace_path), None, None).ok())
+                    .collect();
+                let mut empty: Vec<_> = self
+                    .workspaces
+                    .parked
+                    .iter()
+                    .filter_map(|(path, saved)| {
+                        (saved.session.is_none() && !by_workspace.contains_key(path.as_path()))
+                            .then_some(path)
+                    })
+                    .collect();
+                empty.sort();
+                rows.extend(
+                    empty
+                        .into_iter()
+                        .filter_map(|path| row(path, None, None).ok()),
+                );
+                Ok(rows)
+            }
             WorkspaceList::Folder(input) => {
                 let path = self.runtime.workspace_root.join(input);
                 if !path.is_absolute() {
@@ -340,28 +376,53 @@ impl Host {
                     .map_err(|_| "Folder unavailable. Check the path after /open.")?;
                 Ok(vec![row(&path, None, None)?])
             }
-            WorkspaceList::Worktrees => {
-                let trees = self.worktree_inventory().await?;
-                Ok(trees
-                    .worktrees
-                    .into_iter()
-                    .filter(|tree| !tree.prunable)
-                    .filter_map(|tree| {
-                        let mut branch = tree.branch.unwrap_or_else(|| "detached".to_owned());
-                        if tree.is_main {
-                            branch.push_str(" · main checkout");
+            WorkspaceList::Worktrees | WorkspaceList::Move => {
+                let moving = *list == WorkspaceList::Move;
+                let mut rows = Vec::new();
+                let mut seen = HashSet::new();
+                match self.worktree_inventory().await {
+                    Ok(trees) => {
+                        for tree in trees.worktrees.into_iter().filter(|tree| !tree.prunable) {
+                            let mut branch = tree.branch.unwrap_or_else(|| "detached".to_owned());
+                            if tree.is_main {
+                                branch.push_str(" · main checkout");
+                            }
+                            if tree.locked {
+                                branch.push_str(" · locked");
+                            }
+                            let path = Path::new(&tree.path);
+                            if let Ok(choice) =
+                                row(path, Some(branch), Some(trees.repo_root.clone()))
+                            {
+                                if !moving || !choice.current {
+                                    seen.insert(choice.target.path.clone());
+                                    rows.push(choice);
+                                }
+                            }
                         }
-                        if tree.locked {
-                            branch.push_str(" · locked");
+                    }
+                    Err(error) if !moving => return Err(error),
+                    Err(_) => {}
+                }
+                if moving {
+                    for chat in &chats {
+                        let path = Path::new(&chat.workspace_path);
+                        if path != self.runtime.workspace_root && !seen.contains(path) {
+                            if let Ok(choice) = row(path, None, None) {
+                                rows.push(choice);
+                            }
                         }
-                        row(
-                            Path::new(&tree.path),
-                            Some(branch),
-                            Some(trees.repo_root.clone()),
-                        )
-                        .ok()
-                    })
-                    .collect())
+                    }
+                    for choice in &mut rows {
+                        choice.resume = if choice.target.repository.is_some() {
+                            "Git worktree"
+                        } else {
+                            "Project"
+                        }
+                        .into();
+                    }
+                }
+                Ok(rows)
             }
         }
     }
@@ -383,7 +444,9 @@ impl Host {
             return Err(STALE);
         }
         if let Some(saved) = self.workspaces.parked.get(&target.path) {
-            if saved.directory != target.identity || Some(saved.session) != target.session {
+            if saved.directory != target.identity
+                || saved.session.is_some() && saved.session != target.session
+            {
                 return Err(STALE);
             }
         }
@@ -438,6 +501,7 @@ impl Host {
             Some(self.runtime.model.id.clone())
         } else {
             saved
+                .filter(|s| s.session.is_some())
                 .map(|s| s.model.clone())
                 .or_else(|| chat.as_ref().map(|s| s.model_id.clone()))
         };
@@ -469,7 +533,7 @@ impl Host {
             } else if let Some(saved) = saved {
                 runtime.snapshot_history = saved.history.clone();
             }
-            let mut next = Host::open(runtime, options, chat, agent).map_err(|_| STORAGE)?;
+            let mut next = Host::open(runtime, options, chat.clone(), agent).map_err(|_| STORAGE)?;
             if reload && !next.reload_variant(self) {
                 return Err("The selected reasoning effort is unavailable. Check the model configuration first.");
             }
@@ -518,6 +582,15 @@ impl Host {
         } else {
             if let Some(mut parked) = next.workspaces.parked.remove(&target.path) {
                 next.state.swap_workspace_input(&mut parked.input);
+                if parked.session.is_none() {
+                    if let Some(row) = &chat {
+                        next.state.enter_tab(row);
+                    } else if let Ok(Some(row)) =
+                        next.runtime.repository.get_session(next.session_id)
+                    {
+                        next.state.enter_tab(&row);
+                    }
+                }
             }
             let mut input = WorkspaceInput::default();
             self.state.swap_workspace_input(&mut input);
@@ -525,7 +598,7 @@ impl Host {
                 self.runtime.workspace_root.clone(),
                 Parked {
                     directory,
-                    session: self.session_id,
+                    session: Some(self.session_id),
                     model: self.runtime.model.id.clone(),
                     input,
                     history: self.runtime.snapshot_history.clone(),

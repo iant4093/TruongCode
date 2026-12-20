@@ -3677,17 +3677,8 @@ impl AppState {
             };
             return self.tab_request(TabAction::Select(id), false);
         }
-        if let Overlay::Workspaces(menu) = &self.overlay {
-            let Some(row) = menu.selection() else {
-                return Vec::new();
-            };
-            let effect = Effect::Workspace {
-                session: menu.session,
-                action: super::workspace::WorkspaceAction::Switch(row.target.clone()),
-            };
-            self.overlay = Overlay::None;
-            self.suppress_repeat = true;
-            return vec![effect];
+        if matches!(self.overlay, Overlay::Workspaces(_)) {
+            return self.choose_workspace(false);
         }
         if let Overlay::Sessions { action, .. } = &self.overlay {
             if !action.is_browse() {
@@ -3896,6 +3887,7 @@ impl AppState {
                         | BuiltinCommand::View
                         | BuiltinCommand::Open
                         | BuiltinCommand::Worktrees
+                        | BuiltinCommand::Move
                         | BuiltinCommand::Reload
                         | BuiltinCommand::Fast
                         | BuiltinCommand::Tabs
@@ -3936,6 +3928,11 @@ impl AppState {
                     }
                     BuiltinCommand::Open => self.workspace_command(
                         Some(super::workspace::WorkspaceList::Projects),
+                        String::new(),
+                        true,
+                    ),
+                    BuiltinCommand::Move => self.workspace_command(
+                        Some(super::workspace::WorkspaceList::Move),
                         String::new(),
                         true,
                     ),

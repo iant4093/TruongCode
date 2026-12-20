@@ -250,6 +250,11 @@ impl Tabs {
 
 impl AppState {
     pub(super) fn leave_tab(&mut self) {
+        self.park_tab_input(self.session_id, self.scroll_back);
+    }
+
+    /// Stash the previously active destination tab before a moved chat takes focus.
+    pub(super) fn park_tab_input(&mut self, session: Option<Uuid>, scroll_back: usize) {
         let mut composer = std::mem::take(&mut self.composer);
         let files = std::mem::take(&mut self.pending_files);
         if self.user_shell != UserShell::Off {
@@ -259,11 +264,11 @@ impl AppState {
         if composer.is_empty()
             && composer.history().is_empty()
             && files.iter().len() == 0
-            && self.scroll_back == 0
+            && scroll_back == 0
         {
             return;
         }
-        let Some(owner) = self.session_id.and_then(|id| self.tabs.find(id)).cloned() else {
+        let Some(owner) = session.and_then(|id| self.tabs.find(id)).cloned() else {
             return;
         };
         self.tabs.inputs.insert(
@@ -272,7 +277,7 @@ impl AppState {
                 owner,
                 composer,
                 files,
-                scroll_back: self.scroll_back,
+                scroll_back,
             },
         );
     }

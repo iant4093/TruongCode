@@ -207,6 +207,8 @@ pub struct Pin {
     id: (u64, u64),
     _file: File,
 }
+impl Eq for Pin {}
+
 impl PartialEq for Pin {
     fn eq(&self, other: &Self) -> bool {
         self.path == other.path && self.id == other.id

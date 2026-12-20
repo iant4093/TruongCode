@@ -166,6 +166,7 @@
     variantReturnFocus: null,
     variantListSig: null,
     renameReturnFocus: null,
+    renameTarget: null,
     drawerOpen: false,
     drawerReturnFocus: null,
     permission: {
@@ -1280,7 +1281,7 @@
     if (sessionTitle.textContent !== title) sessionTitle.textContent = title;
     sessionTitle.classList.toggle('is-home-title', isHome);
     renameBtn.hidden = isHome || !hasSession;
-    renameBtn.disabled = !hasSession || !canMutate();
+    renameBtn.disabled = !renameTarget(snap) || !canMutate();
     busyBadge.hidden = !(snap && snap.busy);
 
     var model = currentModel();
@@ -1311,9 +1312,10 @@
     modeBuild.disabled = !mutate || !control || control.turn !== null;
     modePlan.disabled = !mutate || !control;
 
-    newSessionBtn.disabled = !mutate;
-    newSessionTopBtn.disabled = !mutate;
-    newSessionIconBtn.disabled = !mutate;
+    var canCreate = mutate && !!control && !pendingPermissions().length;
+    newSessionBtn.disabled = !canCreate;
+    newSessionTopBtn.disabled = !canCreate;
+    newSessionIconBtn.disabled = !canCreate;
     logoutBtn.disabled = state.actionInFlight !== null;
 
     homeBtn.classList.toggle('is-active', isHome);
@@ -2839,15 +2841,30 @@
     renameError.textContent = '';
   }
 
+  function renameTarget(snap) {
+    if (!pickerTarget(snap) || !snap.session || pendingPermissions().length) return null;
+    return { workspace: snap.workspacePath, session_id: String(snap.session.id), title: snap.session.title };
+  }
+
+  function ownsRenameDialog() {
+    var current = renameTarget(snapshot());
+    var opened = state.renameTarget;
+    return current && opened && current.workspace === opened.workspace &&
+      current.session_id === opened.session_id && current.title === opened.title;
+  }
+
   function openRenameDialog() {
-    var snap = snapshot();
-    if (!snap || !snap.session || state.actionInFlight) return;
+    var target = renameTarget(snapshot());
+    if (!target || !canMutate() || overlayIsOpen()) return;
+    state.renameTarget = target;
     state.renameReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : renameBtn;
-    renameInput.value = str(snap.session.title);
+    renameInput.value = target.title;
     clearRenameError();
     renameOverlay.hidden = false;
+    syncRenamePending();
     syncInert();
     window.requestAnimationFrame(function () {
+      if (state.renameTarget !== target || renameOverlay.hidden) return;
       try {
         renameInput.focus({ preventScroll: true });
         renameInput.select();
@@ -2859,6 +2876,8 @@
     if (renameOverlay.hidden) return;
     if (!force && state.actionInFlight === 'rename') return;
     renameOverlay.hidden = true;
+    state.renameTarget = null;
+    renameInput.value = '';
     clearRenameError();
     syncInert();
     if (restoreFocus !== false) {
@@ -3148,15 +3167,21 @@
   }
 
   async function createNewSession() {
-    if (state.actionInFlight) return;
+    var target = actionTarget(snapshot());
+    if (!target || state.actionInFlight || overlayIsOpen() || pendingPermissions().length) return;
     var issue = connectionIssueMessage();
     if (issue) {
       setActionError(issue);
       return;
     }
     var wasDrawer = state.drawerOpen;
-    var res = await performAction('new-session', '/api/session/new', {}, { prefix: 'Couldn’t start a new session.' });
-    if (res.ok) {
+    var res = await performAction('new-session', '/api/session/new', { target: target }, { prefix: 'Couldn’t start a new session.' });
+    if (res.ok && !overlayIsOpen()) {
+      // A desktop switch can win the race after creation. Only move
+      // keyboard focus if the confirmed thread is still displayed.
+      var current = chatTarget(snapshot());
+      if (!current || current.workspace !== target.chat.workspace ||
+          !current.session_id || current.session_id !== res.data.createdSessionId) return;
       closeDrawer(false);
       setView('session', { focusComposer: true });
       if (wasDrawer) focusComposer();
@@ -3323,7 +3348,8 @@
   }
 
   async function submitRename() {
-    if (state.actionInFlight) return;
+    if (state.actionInFlight || renameOverlay.hidden || !ownsRenameDialog()) return;
+    var target = state.renameTarget;
     var title = renameInput.value.trim();
     clearRenameError();
     if (!title) {
@@ -3333,17 +3359,19 @@
       } catch (_) {}
       return;
     }
-    var snap = snapshot();
-    if (!snap || !snap.session) return;
     var issue = connectionIssueMessage();
     if (issue) {
       showRenameError(issue);
       return;
     }
-    var res = await performAction('rename', '/api/session/rename', { title: title }, { silent: true });
+    var res = await performAction('rename', '/api/session/rename', { title: title, target: target }, { silent: true });
+    if (state.renameTarget !== target) return;
     if (res.ok) {
-      closeRenameDialog(true);
-      announce('Session renamed to ' + title + '.');
+      var current = renameTarget(snapshot());
+      var confirmed = current && current.workspace === target.workspace &&
+        current.session_id === target.session_id && current.title === title;
+      closeRenameDialog(!!confirmed);
+      if (confirmed) announce('Session renamed to ' + title + '.');
     } else if (state.authenticated) {
       var message = res.error && res.error.message ? res.error.message : "Couldn't rename the session. Please try again.";
       if (!renameOverlay.hidden) {
@@ -3558,6 +3586,10 @@
     if (prevSnap && pickerOwner(prevSnap) !== pickerOwner(snap)) {
       closeModelSheet(false);
       closeVariantSheet(false);
+    }
+    if (state.renameTarget && state.actionInFlight !== 'rename' && !ownsRenameDialog()) {
+      closeRenameDialog(false, true);
+      if (!pendingPermissions().length) setActionError('The chat or its title changed. Reopen Rename to review it.');
     }
     var newKey = draftKeyFor(snap);
     if (newKey !== state.draftKey) {
@@ -4002,9 +4034,9 @@
     });
 
     // Header / navigation
-    newSessionBtn.addEventListener('click', function () { void createNewSession(); });
-    newSessionTopBtn.addEventListener('click', function () { void createNewSession(); });
-    newSessionIconBtn.addEventListener('click', function () { void createNewSession(); });
+    [newSessionBtn, newSessionTopBtn, newSessionIconBtn].forEach(function (button) {
+      bindTurnControl(button, function () { void createNewSession(); });
+    });
     logoutBtn.addEventListener('click', function () { void handleLogout(); });
     homeBtn.addEventListener('click', openHome);
     sidebarBrandBtn.addEventListener('click', openHome);
@@ -4051,7 +4083,7 @@
     });
 
     // Rename dialog
-    renameBtn.addEventListener('click', openRenameDialog);
+    bindTurnControl(renameBtn, openRenameDialog);
     renameForm.addEventListener('submit', function (e) {
       e.preventDefault();
       void submitRename();
