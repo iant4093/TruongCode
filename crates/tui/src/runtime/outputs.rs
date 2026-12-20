@@ -1,6 +1,5 @@
 //! Page successful tool output after redaction without granting filesystem
 //! access to the state directory. Handles are random and scoped by SQLite.
-use opencode_core::secret_redaction::Redactor;
 use opencode_core::{normalize_path, PermissionAction, ToolContext, ToolError, ToolOutput};
 use opencode_storage::repository::SqliteRepository;
 use opencode_tools::env_secrets::EnvSecretProvider;
@@ -82,15 +81,10 @@ pub(super) async fn read(
             ToolError::NotFound("Tool output expired or unavailable in this session.".into())
         })?;
     // Secrets may have changed since capture. Scrub again before splitting.
-    let values = secrets
-        .redaction_values()
+    let redactor = secrets
+        .output_redactor(&[])
         .map_err(|_| ToolError::Other("Unable to safely redact the saved output.".into()))?;
-    page(
-        &Redactor::new(values).redact(&content),
-        offset,
-        column,
-        limit,
-    )
+    page(&redactor.redact(&content), offset, column, limit)
 }
 
 fn page(text: &str, offset: usize, column: usize, limit: usize) -> Result<ToolOutput, ToolError> {

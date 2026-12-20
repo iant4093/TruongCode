@@ -900,6 +900,80 @@ async fn message_conversion_preserves_order_and_omits_step_meta() {
 // =============================================================================
 
 #[tokio::test]
+async fn observed_chat_and_responses_retry_only_up_to_the_budget_with_effective_delays() {
+    for suffix in ["/v1", "/v1/responses"] {
+        let server = MockServer::start(vec![
+            parse_cassette_turn(
+                r#"{"status":429,"headers":{"retry-after-ms":"3.3","retry-after":"50"}}"#,
+                "milliseconds",
+            ),
+            parse_cassette_turn(
+                r#"{"status":529,"headers":{"retry-after":"0"}}"#,
+                "immediate",
+            ),
+            parse_cassette_turn(
+                r#"{"status":502,"headers":{"retry-after":"0.006"}}"#,
+                "fraction",
+            ),
+            parse_cassette_turn(
+                r#"{"status":503,"headers":{"retry-after":"0"}}"#,
+                "exhausted",
+            ),
+        ])
+        .await;
+        let client = provider(&format!("{}{suffix}", server.base_url));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let result = client
+            .stream_observed(
+                base_request(),
+                false,
+                Arc::new(move |attempt, delay, status| tx.send((attempt, delay, status)).unwrap()),
+            )
+            .await;
+        let Err(error) = result else {
+            panic!("The final 503 must exhaust the retry budget");
+        };
+        assert_eq!(error.status(), Some(503));
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            vec![
+                (1, Duration::from_millis(4), Some(429)),
+                (2, Duration::ZERO, Some(529)),
+                (3, Duration::from_millis(6), Some(502)),
+            ]
+        );
+        let sent = server.requests();
+        assert_eq!(sent.len(), 4);
+        assert!(sent.iter().all(|req| req.body == sent[0].body));
+    }
+}
+
+#[tokio::test]
+async fn observed_document_processing_failure_skips_the_retry_observer() {
+    let server = MockServer::start(vec![CassetteTurn {
+        status: 503,
+        headers: HashMap::from([("x-should-retry".into(), "true".into())]),
+        sse_frames: vec!["PRIVATE".into()],
+    }])
+    .await;
+    let client = provider(&server.base_url).with_provider_id("openrouter");
+    let Err(error) = client
+        .stream_observed(
+            media_request(false),
+            false,
+            Arc::new(|_, _, _| panic!("Document parsing may already have been billed")),
+        )
+        .await
+    else {
+        panic!("The document error must surface before streaming");
+    };
+    assert_eq!(error.status(), Some(503));
+    assert!(error.to_string().contains("billed"));
+    assert!(!error.to_string().contains("PRIVATE"));
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
 async fn retries_429_then_succeeds_with_two_attempts() {
     let server = MockServer::from_cassette("retry_429_then_200.jsonl").await;
     let provider = provider(&format!("{}/v1", server.base_url));

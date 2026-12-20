@@ -50,6 +50,22 @@ pub trait EnvSecretProvider: Send + Sync + fmt::Debug {
     fn redaction_values(&self) -> Result<Vec<String>, String> {
         Ok(self.resolve()?.into_values().collect())
     }
+
+    /// Build a matcher including values captured before a rotation. Runtime
+    /// providers can add protected credentials without exposing them through
+    /// the shell environment or the list of environment secrets.
+    fn output_redactor(&self, additional: &[String]) -> Result<Redactor, String> {
+        let mut values = self.redaction_values()?;
+        values.extend_from_slice(additional);
+        self.credential_redactor(&values)
+    }
+
+    /// Include saved provider credentials without reading the environment
+    /// secret store. This lets a short, ordinary file read still mask provider
+    /// keys while a damaged environment secret store is being repaired.
+    fn credential_redactor(&self, values: &[String]) -> Result<Redactor, String> {
+        Ok(Redactor::new(values))
+    }
 }
 
 /// Fixed in-memory provider used by tests and embedders.
@@ -127,9 +143,9 @@ type OutputHandler = dyn Fn(&ToolContext, &mut ToolOutput) + Send + Sync;
 ///
 /// The decorator resolves the provider on every call (so rotations apply to the
 /// next call) and is a pass-through when the provider resolves to no eligible
-/// values. If the provider itself fails, the tool still runs and its result is
-/// returned unredacted: a corrupt store must not make `read`/`glob` unusable
-/// (shell tools report the store error themselves before spawning anything).
+/// values. Standalone tools may use best-effort redaction without an output
+/// handler. With a handler, incomplete redaction precludes caching. A failed
+/// credential lookup always withholds the result from the runtime.
 #[derive(Clone)]
 pub struct RedactingTool {
     inner: Arc<dyn Tool>,
@@ -192,21 +208,39 @@ impl Tool for RedactingTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        let plain_file = self.name() == "read"
+            && args
+                .get("path")
+                .and_then(Value::as_str)
+                .is_some_and(|path| !path.contains("://"));
         let result = self.inner.execute(args, ctx).await;
-        let Ok(values) = self.provider.redaction_values() else {
-            if self.output_handler.is_some()
-                && result.as_ref().is_ok_and(|output| {
-                    output.content.len() > crate::truncate::MAX_TOOL_OUTPUT_BYTES
-                        || output.content.lines().count() > crate::truncate::MAX_TOOL_OUTPUT_LINES
-                })
-            {
-                return Err(ToolError::Other(
-                    "Tool ran but its large result could not be safely redacted.".into(),
-                ));
+        let Ok(redactor) = self.provider.output_redactor(&[]) else {
+            if self.output_handler.is_none() {
+                return result;
             }
-            return result;
+            if self.name() == "bash"
+                && matches!(&result, Err(ToolError::Other(message)) if message.starts_with("could not load env secrets for shell injection:"))
+            {
+                return Err(ToolError::Other("could not load env secrets for shell injection: store unreadable or corrupt. Command not run.".into()));
+            }
+            // Preserve the plain-file recovery path. No log, cache, history,
+            // tool failure, or large body may take this fallback.
+            let short_file = plain_file
+                && result.as_ref().is_ok_and(|output| {
+                    output.content.len() <= crate::truncate::MAX_TOOL_OUTPUT_BYTES
+                        && output.content.lines().count() <= crate::truncate::MAX_TOOL_OUTPUT_LINES
+                });
+            if short_file {
+                if let (Ok(output), Ok(credentials)) =
+                    (result, self.provider.credential_redactor(&[]))
+                {
+                    return Ok(redact_tool_output(output, &credentials));
+                }
+            }
+            return Err(ToolError::Other(
+                "Tool result withheld because credentials could not be safely redacted.".into(),
+            ));
         };
-        let redactor = Redactor::new(values);
         let mut output = match result {
             Ok(output) => redact_tool_output(output, &redactor),
             Err(error) => return Err(redact_tool_error(error, &redactor)),

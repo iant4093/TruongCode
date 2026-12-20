@@ -1575,6 +1575,14 @@ impl EventRenderer {
                     eprintln!("tool {} ok", display::label(name));
                 }
             }
+            AgentEvent::ProviderRetry {
+                attempt,
+                delay_ms,
+                status,
+                ..
+            } => {
+                eprintln!("{}", tui::state::retry_label(*attempt, *delay_ms, *status));
+            }
             AgentEvent::StepFinished {
                 usage, cost_usd, ..
             } => {

@@ -53,7 +53,7 @@ const sections: Record<SettingsTabId, readonly Section[]> = {
     ['Volume', 'chime audio mute sound'],
   ],
   shortcuts: [
-    ['Shortcuts', 'keyboard keybindings chords remap reset hotkeys'],
+    ['Shortcuts', 'keyboard keybindings chords remap reset hotkeys find by key filter'],
     ['Terminal leader', 'prefix shortcut key shell terminal sequence keyboard'],
   ],
   providers: [['Providers', 'connect credentials api key setup anthropic openai']],

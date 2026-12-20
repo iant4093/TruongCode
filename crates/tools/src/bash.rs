@@ -62,7 +62,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
-use crate::env_secrets::{redactor_for_values, EnvSecretProvider};
+use crate::env_secrets::EnvSecretProvider;
 use crate::handoff::ForegroundShells;
 use crate::path_guard::guard_workspace_path;
 
@@ -189,10 +189,10 @@ impl BashTool {
 
     /// Resolve the values to redact (may include an overridden global value
     /// that is not in the effective environment map).
-    fn resolve_redaction_values(&self) -> Result<Vec<String>, ToolError> {
+    fn output_redactor(&self, injected: &[String]) -> Result<Redactor, ToolError> {
         match &self.secrets {
-            None => Ok(Vec::new()),
-            Some(provider) => provider.redaction_values().map_err(|error| {
+            None => Ok(Redactor::new(injected)),
+            Some(provider) => provider.output_redactor(injected).map_err(|error| {
                 ToolError::Other(format!(
                     "could not load env secrets for output redaction: {error}; fix or remove the secrets store and retry"
                 ))
@@ -365,9 +365,8 @@ impl Tool for BashTool {
         // the store reports for this workspace. The union keeps a concurrent
         // rotation/removal between the two reads from leaving the injected
         // (possibly stale) value unredacted.
-        let mut redaction_values: Vec<String> = secrets.values().cloned().collect();
-        redaction_values.extend(self.resolve_redaction_values()?);
-        let redactor = redactor_for_values(&redaction_values);
+        let injected: Vec<String> = secrets.values().cloned().collect();
+        let redactor = self.output_redactor(&injected)?;
 
         // Supply the real session to both PTY and piped children. Do this
         // after redactor construction so ordinary session IDs remain visible.

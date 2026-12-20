@@ -1016,6 +1016,14 @@ export type AgentEvent =
       text: string;
     }
   | {
+      type: 'provider_retry';
+      session_id: string;
+      message_id: string;
+      attempt: number;
+      delay_ms: number;
+      status: number | null;
+    }
+  | {
       type: 'step_finished';
       session_id: string;
       message_id: string;

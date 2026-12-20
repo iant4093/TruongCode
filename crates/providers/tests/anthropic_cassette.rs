@@ -1120,6 +1120,51 @@ async fn adjacent_same_role_messages_merge_into_alternating_wire_messages() {
 // =============================================================================
 
 #[tokio::test]
+async fn observed_anthropic_retries_respect_backoff_floor_and_server_ceiling() {
+    let mut turns = [("99", 429), ("0", 503), ("7.2", 529)]
+        .map(|(hint, status)| CassetteTurn {
+            status,
+            headers: HashMap::from([("retry-after-ms".into(), hint.into())]),
+            sse_frames: vec!["PRIVATE".into()],
+        })
+        .to_vec();
+    turns.push(load_cassette("retry_429_then_ok.jsonl").pop().unwrap());
+    let server = MockServer::start(turns).await;
+    let client = provider_for(&server, API_KEY).with_retry_policy(RetryPolicy {
+        max_retries: 3,
+        base_delay: Duration::from_millis(5),
+        max_delay: Duration::from_millis(5),
+        max_retry_after: Duration::from_millis(12),
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stream = client
+        .stream_observed(
+            request("claude-sonnet-4-5", vec![user_message(1, "hello")], 256),
+            false,
+            Arc::new(move |attempt, delay, status| tx.send((attempt, delay, status)).unwrap()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rx.try_iter().collect::<Vec<_>>(),
+        vec![
+            (1, Duration::from_millis(12), Some(429)),
+            (2, Duration::from_millis(5), Some(503)),
+            (3, Duration::from_millis(8), Some(529)),
+        ]
+    );
+    // No observer survives inside the response stream.
+    assert_eq!(
+        rx.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Disconnected)
+    );
+    let chunks = collect_ok(stream).await;
+    assert_eq!(chunks[0], StreamChunk::TextDelta("recovered".into()));
+    assert!(matches!(chunks.last(), Some(StreamChunk::Done { .. })));
+    assert_eq!(server.request_count(), 4);
+}
+
+#[tokio::test]
 async fn retry_after_429_then_success_uses_two_attempts() {
     let server = MockServer::start(load_cassette("retry_429_then_ok.jsonl")).await;
     let provider = provider_for(&server, API_KEY);

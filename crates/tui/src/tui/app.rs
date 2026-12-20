@@ -126,6 +126,10 @@ struct SubtaskOutcome {
 
 /// Results sent back from background turn / compaction tasks.
 enum Background {
+    Stats {
+        id: Uuid,
+        report: Option<Arc<super::stats::Report>>,
+    },
     Files {
         id: Uuid,
         result: Option<(Vec<String>, bool)>,
@@ -756,6 +760,14 @@ impl Host {
     }
 
     async fn execute_effect(&mut self, effect: Effect) {
+        if matches!(self.state.overlay, Overlay::Stats(_))
+            && !matches!(
+                effect,
+                Effect::ReadStats(_) | Effect::Quit | Effect::CancelTurn
+            )
+        {
+            return;
+        }
         if matches!(self.state.overlay, Overlay::Fork(_))
             && !matches!(effect, Effect::ForkPicker { .. } | Effect::Quit)
         {
@@ -890,6 +902,15 @@ impl Host {
             Effect::SetVariant(effort) => self.set_variant(effort, true),
             Effect::CycleVariant => self.cycle_variant(),
             Effect::ShowStatus => self.show_status(),
+            Effect::ReadStats(id) => {
+                if let Some(read) = self.state.stats_reader(&self.runtime, self.session_id, id) {
+                    let sender = self.bg_tx.clone();
+                    tokio::spawn(async move {
+                        let report = tokio::task::spawn_blocking(read).await.ok().flatten();
+                        let _ = sender.send(Background::Stats { id, report });
+                    });
+                }
+            }
             Effect::Copy(target) => super::clipboard::copy(&mut self.state, target).await,
             Effect::Media { session, action } => self.media_action(session, action),
             Effect::Queue(request) => {
@@ -1343,6 +1364,7 @@ impl Host {
                 Overlay::Queue(_)
                     | Overlay::Media(_)
                     | Overlay::Diagnostics(_)
+                    | Overlay::Stats(_)
                     | Overlay::Palette(_)
                     | Overlay::Excerpt(_)
                     | Overlay::Export(_)
@@ -2611,6 +2633,10 @@ impl Host {
     async fn handle_background(&mut self, message: Background) {
         match message {
             Background::Files { id, result } => self.file_results(id, result),
+            Background::Stats { id, report } => {
+                self.state
+                    .stats_loaded(&self.runtime, self.session_id, id, report);
+            }
             Background::Excerpt { id, update } => self.excerpt_update(id, update),
             Background::Media {
                 session,
@@ -2896,6 +2922,7 @@ mod tests {
     mod media;
     mod palette;
     mod queue;
+    mod stats;
     mod tabs;
     mod usage;
 
@@ -5050,6 +5077,7 @@ mod tests {
             Background::ShellCompleted { .. } => panic!("expected a turn result, got shell wakeup"),
             Background::Media { .. } => panic!("expected a turn result, got a preview"),
             Background::Excerpt { .. } => panic!("expected a turn result, got file lines"),
+            Background::Stats { .. } => panic!("expected a turn result, got statistics"),
             Background::Files { .. } => panic!("expected a turn result, got file names"),
         }
     }
@@ -5074,6 +5102,7 @@ mod tests {
             Background::Compact { .. } => panic!("expected a subtask result, got compaction"),
             Background::Media { .. } => panic!("expected a subtask result, got a preview"),
             Background::Excerpt { .. } => panic!("expected a subtask result, got file lines"),
+            Background::Stats { .. } => panic!("expected a subtask result, got statistics"),
             Background::Files { .. } => panic!("expected a subtask result, got file names"),
             Background::ShellCompleted { .. } => {
                 panic!("expected a subtask result, got shell wakeup")

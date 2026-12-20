@@ -1163,3 +1163,94 @@ async fn write_cassette_turn(stream: &mut TcpStream, turn: &CassetteTurn) -> std
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn inactive_and_rotated_credentials_are_hidden_before_scoring_history_or_paging_results() {
+    use opencode_core::{normalize_path, Message, Role};
+    use opencode_storage::repository::NewSession;
+
+    let env = TuiEnv::new();
+    let runtime = env.build().await;
+    let db = &runtime.repository;
+    let root = normalize_path(&env.workspace);
+    let caller = db
+        .create_session(&NewSession::new(&root, TEST_MODEL))
+        .unwrap()
+        .id;
+    let target = db
+        .create_session(&NewSession::new(&root, TEST_MODEL).with_title("Release t107-tui-test-key"))
+        .unwrap()
+        .id;
+    let text = "Notes t107-tui-test-key rotated-secret-marker";
+    db.append_message(&Message::text(target, Role::Assistant, text, 1))
+        .unwrap();
+    let owner = Message::text(caller, Role::Assistant, "result", 2);
+    db.append_message(&owner).unwrap();
+    let id = db
+        .cache_output(&root, caller, owner.id, text)
+        .unwrap()
+        .unwrap();
+    std::fs::write(env.workspace.join("note.txt"), text).unwrap();
+    // Both messages and the cache predate the second profile.
+    env.paths
+        .auth_store()
+        .save_profile("anthropic", "second", "rotated-secret-marker")
+        .unwrap();
+    let ctx = tool_context(&env.workspace, caller);
+    for args in [
+        json!({"path":"note.txt"}),
+        json!({"path":format!("history://{target}")}),
+        json!({"path":"history://search","query":"Notes"}),
+        json!({"path":format!("output://{id}")}),
+    ] {
+        let report = execute_live_tool(&runtime, "read", args, &ctx)
+            .await
+            .unwrap();
+        assert!(
+            report.content.contains("Notes *** ***"),
+            "missing scrubbed text"
+        );
+        assert!(!report.content.contains("t107-tui-test-key"));
+        assert!(!report.content.contains("rotated-secret-marker"));
+    }
+    for query in ["t107-tui-test-key", "rotated-secret-marker"] {
+        let report = execute_live_tool(
+            &runtime,
+            "read",
+            json!({"path":"history://search","query":query}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(report.content.starts_with("0 matches"));
+        assert!(!report.content.contains(&target.to_string()));
+    }
+    let output = execute_live_tool(
+        &runtime,
+        "read",
+        json!({"path":format!("output://{id}"),"column":9}),
+        &ctx,
+    )
+    .await
+    .unwrap();
+    assert!(!output.content.contains("107-tui"));
+    assert!(output.content.contains("***"));
+}
+
+#[tokio::test]
+async fn invalid_credentials_withhold_even_short_results_without_data_in_errors() {
+    let env = TuiEnv::new();
+    let runtime = env.build().await;
+    let ctx = tool_context(&env.workspace, Uuid::new_v4());
+    std::fs::write(env.workspace.join("private.txt"), "sample-secret-12345").unwrap();
+    std::fs::write(
+        &env.paths.auth_file,
+        "[providers.anthropic]\napi_key=\"sample-secret-12345",
+    )
+    .unwrap();
+    let result = execute_live_tool(&runtime, "read", json!({"path":"private.txt"}), &ctx).await;
+    let message = result.unwrap_err().to_string();
+    assert!(message.contains("safely redacted"));
+    assert!(!message.contains("sample-secret"));
+    assert!(!message.contains("private.txt"));
+}

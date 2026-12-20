@@ -60,12 +60,19 @@ pub const REDACTED_VALUE: &str = "***";
 pub const MIN_REDACTED_SECRET_LEN: usize = 6;
 
 /// Immutable, cheaply cloneable set of secret needles and their matcher.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct Redactor {
     needles: Arc<Needles>,
 }
 
-#[derive(Debug)]
+impl std::fmt::Debug for Redactor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Redactor")
+            .field("active", &self.is_active())
+            .finish_non_exhaustive()
+    }
+}
+
 struct Needles {
     /// Longest-first, grouped by first byte (order preserved inside a group).
     by_first: Box<[Vec<Vec<u8>>; 256]>,
@@ -195,10 +202,19 @@ impl Redactor {
 /// are safe to emit. A trailing suffix that could be the beginning of a secret
 /// is held back until the next chunk; [`StreamingRedactor::finish`] flushes any
 /// remainder at EOF.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct StreamingRedactor {
     redactor: Redactor,
     pending: Vec<u8>,
+}
+
+// An unfinished output chunk may end with most of a credential.
+impl std::fmt::Debug for StreamingRedactor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamingRedactor")
+            .field("redactor", &self.redactor)
+            .finish_non_exhaustive()
+    }
 }
 
 impl StreamingRedactor {
@@ -468,6 +484,18 @@ mod tests {
         assert_eq!(redactor.redact(text), text);
     }
 
+    #[test]
+    fn debug_never_includes_secret_bytes_or_partial_matches() {
+        let redactor = Redactor::new(["example-credential"]);
+        let mut stream = redactor.streaming();
+        assert!(stream.push_str("example-cred").is_empty());
+        for output in [format!("{redactor:?}"), format!("{stream:?}")] {
+            assert!(!output.contains("example"));
+            assert!(!output.contains("101, 120, 97"));
+            assert!(!output.contains("pending"));
+            assert!(!output.contains("needles"));
+        }
+    }
     #[test]
     fn streaming_redacts_a_secret_split_across_every_boundary() {
         let secret = "split-secret-42";

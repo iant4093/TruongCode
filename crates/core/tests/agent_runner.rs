@@ -102,6 +102,7 @@ struct ScriptedProvider {
     requests: Mutex<Vec<CompletionRequest>>,
     fast_requests: AtomicUsize,
     direct_pricing: AtomicBool,
+    observe_retry: AtomicBool,
 }
 
 impl ScriptedProvider {
@@ -111,6 +112,7 @@ impl ScriptedProvider {
             requests: Mutex::new(Vec::new()),
             fast_requests: AtomicUsize::new(0),
             direct_pricing: AtomicBool::new(false),
+            observe_retry: AtomicBool::new(false),
         }
     }
 
@@ -125,6 +127,23 @@ impl ScriptedProvider {
 
 #[async_trait]
 impl Provider for ScriptedProvider {
+    async fn stream_observed(
+        &self,
+        request: CompletionRequest,
+        fast: bool,
+        observer: opencode_core::provider::RetryObserver,
+    ) -> Result<ProviderStream, ProviderError> {
+        if self.observe_retry.load(Ordering::SeqCst) {
+            observer(1, Duration::from_millis(250), Some(429));
+            observer(2, Duration::from_millis(500), None);
+        }
+        if fast {
+            self.stream_fast(request).await
+        } else {
+            self.stream(request).await
+        }
+    }
+
     fn uses_direct_pricing(&self, _provider: &str) -> bool {
         self.direct_pricing.load(Ordering::SeqCst)
     }
@@ -924,6 +943,7 @@ fn event_tag(event: &AgentEvent) -> &'static str {
         AgentEvent::ContextCompacted { .. } => "context_compacted",
         AgentEvent::TodoListUpdated { .. } => "todo_list_updated",
         AgentEvent::SteerInjected { .. } => "steer_injected",
+        AgentEvent::ProviderRetry { .. } => "provider_retry",
         AgentEvent::StepFinished { .. } => "step_finished",
         AgentEvent::TurnFinished { .. } => "turn_finished",
         AgentEvent::Error { .. } => "error",
@@ -4834,4 +4854,41 @@ async fn unsupported_live_tool_images_are_replaced_only_on_the_outbound_request(
         .events()
         .iter()
         .any(|e| matches!(e,AgentEvent::ToolCallCompleted{images,..} if images.len()==1)));
+}
+
+#[tokio::test]
+async fn scheduled_provider_retries_are_scoped_progress_and_never_chat_history() {
+    let mut h = harness(Options::new(vec![Script::ok(vec![
+        text("ok"),
+        usage(2, 1),
+        done(),
+    ])]));
+    h.provider.observe_retry.store(true, Ordering::SeqCst);
+    h.run("test").await.unwrap();
+    let msgs = h.messages();
+    assert_eq!(msgs.len(), 2);
+    let answer = msgs.last().unwrap();
+    assert_eq!(answer.role, Role::Assistant);
+    assert_eq!(text_of(answer), "ok");
+    let calls: Vec<_> = h
+        .events()
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::ProviderRetry {
+                session_id,
+                message_id,
+                attempt,
+                delay_ms,
+                status,
+            } => {
+                assert_eq!(*session_id, h.session_id);
+                assert_eq!(*message_id, answer.id);
+                Some((*attempt, *delay_ms, *status))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(calls, vec![(1, 250, Some(429)), (2, 500, None)]);
+    assert_eq!(h.requests().len(), 1);
+    assert!(errors(h.events()).is_empty());
 }

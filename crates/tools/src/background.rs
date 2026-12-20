@@ -1013,7 +1013,7 @@ impl Tool for BashOutputTool {
              `bash { background: true }`. Returns status (running/exited/killed/timed_out), exit \
              code when finished, PID, command and the tail of the bounded in-memory output buffer \
              (last 64 KiB retained); when a full log file exists the result also shows \
-             `Full log: <path>` (output up to 8 MiB, kept until session shutdown; when env secrets \
+             `Full log: <path>` (output up to 8 MiB, kept until session shutdown; when credentials or env secrets \
              are configured for the workspace, configured secret values are redacted to `***` in \
              the tail, the log file and completion notices and the line reads \
              `Full log (redacted): <path>`). \

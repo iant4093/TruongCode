@@ -1567,15 +1567,23 @@ impl AgentRunner {
             );
             // Open the provider stream, racing cancellation so a stalled
             // provider cannot delay a cancelled turn.
+            let events = config.events.clone();
+            let on_retry: crate::provider::RetryObserver =
+                Arc::new(move |attempt, delay, status| {
+                    events.publish(AgentEvent::ProviderRetry {
+                        session_id,
+                        message_id: assistant_id,
+                        attempt,
+                        delay_ms: u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                        status,
+                    });
+                });
             let provider_result = tokio::select! {
                 biased;
                 _ = config.cancel.cancelled() => {
                     return Ok(self.finish_turn(steps, TurnStopReason::Cancelled, last_assistant.as_ref()));
                 }
-                result = async {
-                    if fast { config.provider.stream_fast(request).await }
-                    else { config.provider.stream(request).await }
-                } => result,
+                result = config.provider.stream_observed(request, fast, on_retry) => result,
             };
 
             let mut stream = match provider_result {

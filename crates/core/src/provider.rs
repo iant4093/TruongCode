@@ -1,6 +1,7 @@
 //! Streaming provider contract.
 
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -220,6 +221,11 @@ impl ProviderError {
 pub type ProviderStream =
     Pin<Box<dyn Stream<Item = Result<StreamChunk, ProviderError>> + Send + 'static>>;
 
+/// A scheduled pre-stream retry. The arguments are the 1-based retry number,
+/// actual backoff and HTTP status if available. No response bodies, headers,
+/// endpoints or credentials are included.
+pub type RetryObserver = Arc<dyn Fn(u32, Duration, Option<u16>) + Send + Sync>;
+
 /// One model provider adapter.
 #[async_trait]
 pub trait Provider: Send + Sync {
@@ -231,6 +237,21 @@ pub trait Provider: Send + Sync {
     /// the adapter. Once the stream yields an item, adapters must not retry
     /// silently; mid-stream failures surface as `Err` stream items.
     async fn stream(&self, request: CompletionRequest) -> Result<ProviderStream, ProviderError>;
+
+    /// Open the foreground stream with optional progress reporting by the
+    /// adapter. The default keeps the existing ordinary and premium routes.
+    async fn stream_observed(
+        &self,
+        request: CompletionRequest,
+        fast: bool,
+        _on_retry: RetryObserver,
+    ) -> Result<ProviderStream, ProviderError> {
+        if fast {
+            self.stream_fast(request).await
+        } else {
+            self.stream(request).await
+        }
+    }
 
     /// Whether this route uses the named provider's public, direct pricing.
     /// A compatible protocol or model name alone cannot establish billing.

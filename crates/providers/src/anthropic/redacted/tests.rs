@@ -420,7 +420,7 @@ async fn private_wire_errors_retain_only_safe_recovery_signals() {
             stream.write_all(format!("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
         });
         let error = native
-            .send_with_retry(&url, b"", None, prepared.private)
+            .send_with_retry(&url, b"", None, prepared.private, None)
             .await
             .unwrap_err();
         server.await.unwrap();

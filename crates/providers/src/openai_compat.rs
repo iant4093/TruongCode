@@ -33,7 +33,8 @@ use futures::{Stream, StreamExt};
 use opencode_core::document::{sanitize_document_name, PDF_MEDIA_TYPE};
 use opencode_core::message::{Message, MessagePart, Role, ToolResultImage};
 use opencode_core::provider::{
-    CompletionRequest, Provider, ProviderError, ProviderStream, ReasoningEffort, StreamChunk,
+    CompletionRequest, Provider, ProviderError, ProviderStream, ReasoningEffort, RetryObserver,
+    StreamChunk,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -440,16 +441,6 @@ impl OpenAiCompatProvider {
         String::from_utf8_lossy(&buffer).into_owned()
     }
 
-    async fn sleep_before_retry(&self, attempt: u32, error: &ProviderError) {
-        let delay = match error.retry_after() {
-            Some(retry_after) => retry_after,
-            None => self.backoff_delay(attempt),
-        };
-        if !delay.is_zero() {
-            tokio::time::sleep(delay).await;
-        }
-    }
-
     fn backoff_delay(&self, attempt: u32) -> Duration {
         let multiplier = 1u32.checked_shl(attempt).unwrap_or(u32::MAX);
         let capped = self
@@ -494,7 +485,16 @@ impl Provider for OpenAiCompatProvider {
     }
 
     async fn stream(&self, request: CompletionRequest) -> Result<ProviderStream, ProviderError> {
-        self.stream_request(request, false).await
+        self.stream_request(request, false, None).await
+    }
+
+    async fn stream_observed(
+        &self,
+        request: CompletionRequest,
+        fast: bool,
+        on_retry: RetryObserver,
+    ) -> Result<ProviderStream, ProviderError> {
+        self.stream_request(request, fast, Some(&on_retry)).await
     }
 
     fn uses_direct_pricing(&self, provider: &str) -> bool {
@@ -514,7 +514,7 @@ impl Provider for OpenAiCompatProvider {
         &self,
         request: CompletionRequest,
     ) -> Result<ProviderStream, ProviderError> {
-        self.stream_request(request, true).await
+        self.stream_request(request, true, None).await
     }
 }
 
@@ -583,6 +583,7 @@ impl OpenAiCompatProvider {
         &self,
         request: CompletionRequest,
         fast: bool,
+        on_retry: Option<&RetryObserver>,
     ) -> Result<ProviderStream, ProviderError> {
         let (url, protocol, body) = self.prepare(&request, fast)?;
         let client = self.client.as_ref().map_err(Clone::clone)?;
@@ -625,8 +626,16 @@ impl OpenAiCompatProvider {
             if !should_retry(&error) || attempt >= self.retry.max_retries {
                 return Err(error);
             }
-            self.sleep_before_retry(attempt, &error).await;
+            let delay = error
+                .retry_after()
+                .unwrap_or_else(|| self.backoff_delay(attempt));
             attempt += 1;
+            if let Some(notify) = on_retry {
+                notify(attempt, delay, error.status());
+            }
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
         }
     }
 }

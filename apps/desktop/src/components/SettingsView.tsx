@@ -7,7 +7,7 @@
 // preferences, model visibility, projects, providers, links and updates.
 // T18: the active tab is controlled by App so the model picker's Manage models
 // / Connect provider footer actions can deep-link to Models / Providers.
-import { useEffect, useRef } from 'react';
+import { useEffect, useReducer, useRef } from 'react';
 import { SettingsSearch } from './SettingsSearch';
 import type { SettingHit } from '../lib/settingsSearch';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
@@ -366,7 +366,14 @@ export function SettingsView({
     if (scroller instanceof HTMLElement) scroller.scrollTop = 0;
   }, [activeTab]);
 
+  // A jump on the already-open page must reveal even a filtered-out row.
+  const [shortcutVisit, resetShortcutsView] = useReducer((visit: number) => visit + 1, 0);
+  useEffect(() => {
+    if (reveal?.tab === 'shortcuts') resetShortcutsView();
+  }, [reveal]);
+
   function selectTab(next: SettingsTabId) {
+    if (next === 'shortcuts' && activeTab === next) resetShortcutsView();
     onSelectTab(next);
   }
 
@@ -524,6 +531,7 @@ export function SettingsView({
 
           {activeTab === 'shortcuts' && (
             <ShortcutsPanel
+              key={shortcutVisit}
               preferences={preferences}
               onChangePreferences={onChangePreferences}
             />

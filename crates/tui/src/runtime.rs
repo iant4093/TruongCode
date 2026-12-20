@@ -149,7 +149,32 @@ use crate::skills::{compose_system_prompt_with_skills, LiveSkillTool};
 #[derive(Debug, Clone)]
 struct StoreEnvSecretProvider {
     store: opencode_integrations::env_secrets::EnvSecretStore,
+    auth: opencode_integrations::config::AuthStore,
+    key_names: Vec<String>,
     workspace_root: PathBuf,
+}
+
+impl StoreEnvSecretProvider {
+    fn new(paths: &ConfigPaths, workspace: &Path, providers: &[ProviderSpec]) -> Self {
+        let mut key_names = Vec::new();
+        for provider in providers {
+            key_names.push(provider.api_key_env.clone());
+            key_names.extend(
+                opencode_integrations::config::provider_key_env_aliases(&provider.id)
+                    .iter()
+                    .copied()
+                    .map(String::from),
+            );
+        }
+        key_names.sort();
+        key_names.dedup();
+        Self {
+            store: opencode_integrations::env_secrets::EnvSecretStore::from_paths(paths),
+            auth: paths.auth_store(),
+            key_names,
+            workspace_root: workspace.to_path_buf(),
+        }
+    }
 }
 
 impl EnvSecretProvider for StoreEnvSecretProvider {
@@ -159,6 +184,25 @@ impl EnvSecretProvider for StoreEnvSecretProvider {
             .map_err(|error| error.to_string())
     }
 
+    fn credential_redactor(
+        &self,
+        additional: &[String],
+    ) -> Result<opencode_core::secret_redaction::Redactor, String> {
+        let saved = self
+            .auth
+            .load()
+            .map_err(|_| "Cannot safely read saved credentials.".to_owned())?;
+        let mut values = additional.to_vec();
+        for name in &self.key_names {
+            if name.is_empty() || name.contains(['=', '\0']) {
+                continue;
+            }
+            if let Ok(value) = std::env::var(name) {
+                values.push(value.trim().to_owned());
+            }
+        }
+        Ok(saved.output_redactor(&values))
+    }
     fn redaction_values(&self) -> Result<Vec<String>, String> {
         self.store
             .redaction_values(&self.workspace_root)
@@ -774,10 +818,9 @@ impl Runtime {
         // T107: env-secret store for this workspace (global + project scope).
         // The provider re-reads the store at every spawn/call so rotations apply
         // to the next command without a runtime rebuild.
-        let env_secret_provider: Arc<dyn EnvSecretProvider> = Arc::new(StoreEnvSecretProvider {
-            store: opencode_integrations::env_secrets::EnvSecretStore::from_paths(&loaded.paths),
-            workspace_root: workspace_root.clone(),
-        });
+        let env_secret_provider: Arc<dyn EnvSecretProvider> = Arc::new(
+            StoreEnvSecretProvider::new(&loaded.paths, &workspace_root, &loaded.catalog.providers),
+        );
         let foreground_shells = opencode_tools::handoff::ForegroundShells::default();
         let bash_tool = match background_log_root {
             Some(root) => {
@@ -2148,10 +2191,8 @@ pub async fn test_websearch(
     query: &str,
     preference: WebsearchPreference,
 ) -> Result<WebsearchTestResult, String> {
-    let provider: Arc<dyn EnvSecretProvider> = Arc::new(StoreEnvSecretProvider {
-        store: opencode_integrations::env_secrets::EnvSecretStore::from_paths(paths),
-        workspace_root: workspace_root.to_path_buf(),
-    });
+    let provider: Arc<dyn EnvSecretProvider> =
+        Arc::new(StoreEnvSecretProvider::new(paths, workspace_root, &[]));
     WebsearchTool::new()
         .with_env_secrets(provider)
         .test_search(query, preference)

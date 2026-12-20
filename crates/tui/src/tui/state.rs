@@ -210,6 +210,8 @@ pub enum Effect {
     CycleVariant,
     /// Show local session information.
     ShowStatus,
+    /// Read a scoped usage report for this specific view and date range.
+    ReadStats(Uuid),
     /// Copy from the current view only.
     Copy(CopyTarget),
     /// Configure or confirm a readable transcript export for this chat.
@@ -1153,6 +1155,8 @@ pub enum Overlay {
     Media(super::media::MediaViewer),
     /// Search current-session diagnostics without changing the draft.
     Diagnostics(super::diagnostics::DiagnosticsMenu),
+    /// Local usage over retained workspace history.
+    Stats(Box<super::stats::View>),
     /// Search local actions without placing the filter into the draft.
     Palette(super::palette::Palette),
     /// Review a workspace file range before reading it and before insertion.
@@ -1275,6 +1279,7 @@ impl Overlay {
                 | Overlay::Queue(_)
                 | Overlay::Media(_)
                 | Overlay::Diagnostics(_)
+                | Overlay::Stats(_)
                 | Overlay::Palette(_)
                 | Overlay::Excerpt(_)
                 | Overlay::Export(_)
@@ -1356,6 +1361,8 @@ pub struct AppState {
     pub(super) usage: super::usage::Usage,
     /// Whether a turn (or explicit compaction) is running.
     pub busy: bool,
+    /// The current foreground step's transient pre-stream retry notice.
+    pub(super) retrying: Option<String>,
     pub(crate) user_shell: UserShell,
     /// Whether cancellation was requested for the running turn.
     pub cancelling: bool,
@@ -1493,6 +1500,7 @@ impl AppState {
             tokens: TokenTotals::default(),
             usage: Default::default(),
             busy: false,
+            retrying: None,
             user_shell: UserShell::Off,
             cancelling: false,
             tick: 0,
@@ -1713,6 +1721,7 @@ impl AppState {
         self.folded_summaries.clear();
         self.tokens = TokenTotals::default();
         self.usage.reset();
+        self.retrying = None;
         self.busy = false;
         self.cancelling = false;
         self.last_error = None;
@@ -1914,7 +1923,29 @@ impl AppState {
                 return;
             }
         }
+        if matches!(
+            event,
+            AgentEvent::TextDelta { .. }
+                | AgentEvent::ReasoningDelta { .. }
+                | AgentEvent::ToolCallStarted { .. }
+                | AgentEvent::StepFinished { .. }
+                | AgentEvent::ContextCompacted { .. }
+                | AgentEvent::Error { .. }
+        ) {
+            self.retrying = None;
+        }
         match event {
+            AgentEvent::ProviderRetry {
+                session_id,
+                attempt,
+                delay_ms,
+                status,
+                ..
+            } => {
+                if self.busy && !self.cancelling && self.session_id == Some(*session_id) {
+                    self.retrying = Some(retry_label(*attempt, *delay_ms, *status));
+                }
+            }
             AgentEvent::SessionCreated {
                 session_id,
                 parent_id,
@@ -2065,6 +2096,7 @@ impl AppState {
                 if let Some(id) = self.stream_assistant.or(self.stream_reasoning) {
                     self.usage.finish_stream(id);
                 }
+                self.retrying = None;
                 self.busy = false;
                 self.cancelling = false;
                 self.turn_finished_seen = true;
@@ -2176,6 +2208,7 @@ impl AppState {
     /// Finish the active turn after a fatal `AgentError` that came back from
     /// the runner without a `TurnFinished` event.
     pub fn finish_turn_with_error(&mut self, message: &str) {
+        self.retrying = None;
         self.busy = false;
         self.cancelling = false;
         self.turn_finished_seen = true;
@@ -2203,6 +2236,7 @@ impl AppState {
             );
             return false;
         }
+        self.retrying = None;
         self.busy = true;
         self.cancelling = false;
         self.last_stop = None;
@@ -3195,6 +3229,7 @@ impl AppState {
     /// and keep the TUI busy until the child finishes.
     pub fn begin_subtask(&mut self, call_id: &str, arguments: Value) {
         self.overlay = Overlay::None;
+        self.retrying = None;
         self.busy = true;
         self.cancelling = false;
         self.last_error = None;
@@ -3245,6 +3280,7 @@ impl AppState {
                     .unwrap_or(u64::MAX)
             });
         }
+        self.retrying = None;
         self.busy = false;
         self.cancelling = false;
         self.turn_finished_seen = true;
@@ -3278,7 +3314,7 @@ impl AppState {
         }
         if matches!(
             self.overlay,
-            Overlay::Diagnostics(_) | Overlay::Export(_) | Overlay::Fork(_)
+            Overlay::Diagnostics(_) | Overlay::Export(_) | Overlay::Fork(_) | Overlay::Stats(_)
         ) {
             self.close_overlay();
             self.suppress_repeat = true;
@@ -3514,6 +3550,7 @@ impl AppState {
             Overlay::Media(menu) => {
                 menu.select(wrap_index(menu.selected, menu.rows.len(), delta));
             }
+            Overlay::Stats(menu) => menu.scroll(delta),
             Overlay::Diagnostics(menu) => {
                 menu.select(wrap_index(menu.selected, menu.matches.len(), delta));
             }
@@ -3653,6 +3690,7 @@ impl AppState {
             | Overlay::Queue(_)
             | Overlay::Media(_)
             | Overlay::Diagnostics(_)
+            | Overlay::Stats(_)
             | Overlay::Palette(_)
             | Overlay::Excerpt(_)
             | Overlay::Fork(_)
@@ -3712,6 +3750,7 @@ impl AppState {
                         | BuiltinCommand::Tabs
                         | BuiltinCommand::Media
                         | BuiltinCommand::Diagnostics
+                        | BuiltinCommand::Stats
                         | BuiltinCommand::Timeline
                         | BuiltinCommand::Find
                         | BuiltinCommand::Parent
@@ -3743,6 +3782,7 @@ impl AppState {
                         | BuiltinCommand::Queue
                         | BuiltinCommand::Media
                         | BuiltinCommand::Diagnostics
+                        | BuiltinCommand::Stats
                 ) {
                     self.composer.clear();
                 }
@@ -3799,6 +3839,7 @@ impl AppState {
                         Vec::new()
                     }
                     BuiltinCommand::Status => vec![Effect::ShowStatus],
+                    BuiltinCommand::Stats => self.open_stats("", true),
                     BuiltinCommand::Copy => vec![Effect::Copy(CopyTarget::Reply)],
                     BuiltinCommand::Variants => vec![Effect::OpenVariants],
                     BuiltinCommand::Skills => vec![Effect::OpenSkills(String::new())],
@@ -4037,6 +4078,7 @@ fn event_session(event: &AgentEvent) -> Option<Uuid> {
         | AgentEvent::ContextCompacted { session_id, .. }
         | AgentEvent::TodoListUpdated { session_id, .. }
         | AgentEvent::SteerInjected { session_id, .. }
+        | AgentEvent::ProviderRetry { session_id, .. }
         | AgentEvent::StepFinished { session_id, .. }
         | AgentEvent::TurnFinished { session_id, .. } => Some(*session_id),
         AgentEvent::PermissionRequested { request } => Some(request.session_id),
@@ -4045,10 +4087,65 @@ fn event_session(event: &AgentEvent) -> Option<Uuid> {
     }
 }
 
+/// The reported delay is the scheduled backoff, not a live countdown.
+pub(crate) fn retry_label(attempt: u32, ms: u64, status: Option<u16>) -> String {
+    let reason = status.map_or_else(|| "network".to_owned(), |code| format!("HTTP {code}"));
+    let wait = match ms {
+        0 => String::new(),
+        1..=999 => format!(" after {ms} ms"),
+        _ => format!(" after {:.1} s", ms as f64 / 1000.0),
+    };
+    format!("Retry {attempt}{wait} · {reason}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use opencode_core::permission::PermissionAction;
+
+    #[test]
+    fn retries_only_update_a_busy_foreground_session_until_work_resumes() {
+        let session = Uuid::new_v4();
+        let mut state = state_for(session);
+        let id = Uuid::new_v4();
+        let event = |session_id| AgentEvent::ProviderRetry {
+            session_id,
+            message_id: id,
+            attempt: 2,
+            delay_ms: 1550,
+            status: Some(503),
+        };
+        state.apply_event(&event(session));
+        assert!(state.retrying.is_none());
+        state.busy = true;
+        state.apply_event(&event(Uuid::new_v4()));
+        assert!(state.retrying.is_none());
+        state.apply_event(&event(session));
+        assert_eq!(
+            state.retrying.as_deref(),
+            Some("Retry 2 after 1.6 s · HTTP 503")
+        );
+        let count = state.transcript.len();
+        state.apply_event(&AgentEvent::TextDelta {
+            session_id: session,
+            message_id: id,
+            delta: "ok".into(),
+        });
+        assert!(state.retrying.is_none());
+        assert_eq!(state.transcript.len(), count + 1);
+        state.apply_event(&event(session));
+        state.apply_event(&AgentEvent::TurnFinished {
+            session_id: session,
+            steps: 1,
+            reason: TurnStopReason::Cancelled,
+        });
+        assert!(state.retrying.is_none());
+        assert_eq!(retry_label(1, 0, None), "Retry 1 · network");
+        assert_eq!(
+            retry_label(3, 320, Some(429)),
+            "Retry 3 after 320 ms · HTTP 429"
+        );
+    }
 
     fn state_for(session: Uuid) -> AppState {
         let mut state = AppState::new("/tmp/demo-workspace").with_model("test-model");

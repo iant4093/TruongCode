@@ -53,6 +53,7 @@ mod fork;
 mod media;
 mod models;
 mod palette;
+mod stats;
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const MAX_TOOL_OUTPUT_LINES: usize = 40;
@@ -76,6 +77,16 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
             .saturating_sub(u16::from(show_footer(state)));
         state.file_menu.needs_frame =
             !state.prompt_available() || area.width < 24 || area.height < 6 || available < 4;
+    }
+    if let Overlay::Stats(menu) = &mut state.overlay {
+        if state.pending_permission.is_none()
+            && state.pending_question.is_none()
+            && state.pending_secret.is_none()
+        {
+            let (page, limit) = stats::draw(frame, menu, &Theme::default());
+            menu.layout(page, limit);
+            return;
+        }
     }
     if let Overlay::Fork(menu) = &mut state.overlay {
         fork::prepare(
@@ -447,6 +458,12 @@ fn status_glyph(state: &AppState, theme: &Theme) -> (String, String, Style) {
                 glyph.to_owned(),
                 "cancelling".to_owned(),
                 Style::new().fg(theme.warning).add_modifier(Modifier::BOLD),
+            )
+        } else if let Some(label) = &state.retrying {
+            (
+                glyph.to_owned(),
+                label.clone(),
+                Style::new().fg(theme.warning),
             )
         } else {
             (
@@ -1569,6 +1586,11 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
             add_key_hint(&mut spans, "Ctrl+U", "clear filter", theme);
             add_key_hint(&mut spans, "PgUp/Dn", "page", theme);
         }
+        Overlay::Stats(_) => {
+            add_key_hint(&mut spans, "← →", "range", theme);
+            add_key_hint(&mut spans, "↑↓", "scroll", theme);
+            add_key_hint(&mut spans, "Esc", "close", theme);
+        }
         Overlay::Diagnostics(menu) => {
             if menu.expanded {
                 add_key_hint(&mut spans, "↑↓", "scroll", theme);
@@ -2136,6 +2158,9 @@ fn render_modal_overlays(frame: &mut Frame, area: Rect, state: &AppState, theme:
         Overlay::Tabs { .. } => render_tab_picker(frame, area, state, theme),
         Overlay::Queue(menu) => render_queue(frame, area, state, menu, theme),
         Overlay::Media(menu) => media::render_browser(frame, area, menu, theme),
+        Overlay::Stats(menu) => {
+            stats::draw(frame, menu, theme);
+        }
         Overlay::Diagnostics(menu) => diagnostics::draw(frame, area, menu, &state.problems, theme),
         Overlay::Palette(menu) => palette::draw(frame, area, state, menu, theme),
         Overlay::Excerpt(review) => excerpt::draw(frame, area, review, theme),

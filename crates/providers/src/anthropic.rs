@@ -69,7 +69,7 @@ use opencode_core::document::PDF_MEDIA_TYPE;
 use opencode_core::message::{Message, MessagePart, Role, TokenUsage, ToolResultImage};
 use opencode_core::provider::{
     CompletionRequest, PromptCacheBreakpoint, Provider, ProviderError, ProviderStream,
-    ReasoningEffort, ServiceTier, StreamChunk,
+    ReasoningEffort, RetryObserver, ServiceTier, StreamChunk,
 };
 
 /// Value of the `anthropic-version` header.
@@ -192,6 +192,7 @@ impl AnthropicProvider {
         body: &[u8],
         beta_header: Option<&str>,
         private: bool,
+        on_retry: Option<&RetryObserver>,
     ) -> Result<reqwest::Response, ProviderError> {
         let client = self.client.as_ref().map_err(Clone::clone)?;
         let mut retries_used: u32 = 0;
@@ -258,6 +259,9 @@ impl AnthropicProvider {
             }
             let delay = retry_delay(&self.retry, retries_used, error.retry_after());
             retries_used += 1;
+            if let Some(notify) = on_retry {
+                notify(retries_used, delay, error.status());
+            }
             tokio::time::sleep(delay).await;
         }
     }
@@ -280,7 +284,16 @@ impl Provider for AnthropicProvider {
     }
 
     async fn stream(&self, request: CompletionRequest) -> Result<ProviderStream, ProviderError> {
-        self.stream_request(request, false).await
+        self.stream_request(request, false, None).await
+    }
+
+    async fn stream_observed(
+        &self,
+        request: CompletionRequest,
+        fast: bool,
+        on_retry: RetryObserver,
+    ) -> Result<ProviderStream, ProviderError> {
+        self.stream_request(request, fast, Some(&on_retry)).await
     }
 
     fn uses_direct_pricing(&self, provider: &str) -> bool {
@@ -305,7 +318,7 @@ impl Provider for AnthropicProvider {
         &self,
         request: CompletionRequest,
     ) -> Result<ProviderStream, ProviderError> {
-        self.stream_request(request, true).await
+        self.stream_request(request, true, None).await
     }
 }
 
@@ -331,13 +344,20 @@ impl AnthropicProvider {
         &self,
         request: CompletionRequest,
         fast: bool,
+        on_retry: Option<&RetryObserver>,
     ) -> Result<ProviderStream, ProviderError> {
         let (prepared, report_speed) = self.prepare(&request, fast)?;
         let body = serde_json::to_vec(&prepared.body).map_err(|error| {
             ProviderError::Other(format!("failed to encode anthropic request: {error}"))
         })?;
         let response = self
-            .send_with_retry(&prepared.url, &body, prepared.beta_header, prepared.private)
+            .send_with_retry(
+                &prepared.url,
+                &body,
+                prepared.beta_header,
+                prepared.private,
+                on_retry,
+            )
             .await?;
         let capture = prepared
             .scope

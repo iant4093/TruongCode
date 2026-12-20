@@ -69,6 +69,8 @@ import type { ShellPhase } from './Sidebar';
 import { McpImportFailureModal, McpImportModal } from './McpImportModal';
 import { McpDeleteModal, McpServerModal } from './McpServerModal';
 import { ToggleSwitch } from './SettingsPages';
+import { ShortcutsFilter } from './ShortcutsFilter';
+import { filterShortcutGroups, type ShortcutFilter } from '../lib/keymapSearch';
 import { Badge, SectionTitle, Spinner } from './ui';
 
 function ConfigPathRow({ path }: { path: string }) {
@@ -1189,7 +1191,11 @@ export function ShortcutsPanel({
 }) {
   const isMac = detectMacPlatform();
   const overrides: KeymapOverrides = preferences.keymapOverrides ?? {};
-  const groups = useMemo(() => shortcutGroups(isMac, overrides), [isMac, overrides]);
+  const filterField = useRef<HTMLInputElement>(null);
+  const [filter, setFilter] = useState<ShortcutFilter>({ text: '' });
+  const allGroups = useMemo(() => shortcutGroups(isMac, overrides), [isMac, overrides]);
+  const groups = useMemo(() => filterShortcutGroups(allGroups, filter, isMac), [allGroups, filter, isMac]);
+  const matches = groups.reduce((total, group) => total + group.rows.length, 0);
   const customCount = useMemo(() => customizedActionCount(overrides, isMac), [isMac, overrides]);
   const [recording, setRecording] = useState<ShortcutRecording | null>(null);
   const [error, setError] = useState<{ actionId: KeymapActionId; message: string } | null>(null);
@@ -1202,7 +1208,8 @@ export function ShortcutsPanel({
   function focusRowControl(actionId: KeymapActionId, selector: string): void {
     afterPaint(() => {
       const row = rowRefs.current.get(actionId);
-      const target = row?.querySelector<HTMLButtonElement>(selector);
+      // Recording or unbinding a key may remove this row from a filtered list.
+      const target = row?.querySelector<HTMLButtonElement>(selector) ?? filterField.current;
       target?.focus();
     });
   }
@@ -1265,7 +1272,10 @@ export function ShortcutsPanel({
     const remaining = effectiveKeymap(result.overrides, isMac).bindings[actionId];
     afterPaint(() => {
       const row = rowRefs.current.get(actionId);
-      if (row === undefined) return;
+      if (row === undefined) {
+        filterField.current?.focus();
+        return;
+      }
       if (remaining.length === 0) {
         row.querySelector<HTMLButtonElement>('[data-shortcut-edit]')?.focus();
         return;
@@ -1587,6 +1597,8 @@ export function ShortcutsPanel({
           </button>
         </div>
       </div>
+      <ShortcutsFilter field={filterField} isMac={isMac} count={matches} query={filter}
+        disabled={recording !== null} onFilter={setFilter} />
       <div className="shortcut-groups">
         {groups.map((group) => (
           <div

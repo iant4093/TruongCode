@@ -122,6 +122,25 @@ pub struct AuthFile {
 }
 
 impl AuthFile {
+    /// Protect outbound text before slicing, searching or persisting results.
+    /// Inactive credential values stay private to this module. This only uses
+    /// the already loaded file. It never prompts for keychain access.
+    pub fn output_redactor(
+        &self,
+        additional: &[String],
+    ) -> opencode_core::secret_redaction::Redactor {
+        let saved = self
+            .providers
+            .values()
+            .flat_map(|entry| {
+                std::iter::once(&entry.api_key).chain(entry.inactive_profiles.values())
+            })
+            .map(|key| key.trim());
+        opencode_core::secret_redaction::Redactor::new(
+            additional.iter().map(String::as_str).chain(saved),
+        )
+    }
+
     /// Whether a proposed export contains any saved provider key, including
     /// inactive profiles. Only the decision leaves the store.
     pub fn contains_saved_key(&self, text: &str) -> bool {

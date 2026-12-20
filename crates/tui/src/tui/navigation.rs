@@ -102,6 +102,7 @@ impl AppState {
         match name.to_ascii_lowercase().as_str() {
             "fast" => return Some(self.review_fast(true)),
             "tabs" => return Some(self.tab_command(args)),
+            "stats" => return Some(self.open_stats(args.trim(), true)),
             "diagnostics" => {
                 self.open_diagnostics(args.trim(), true);
                 return Some(Vec::new());

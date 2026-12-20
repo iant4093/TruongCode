@@ -1,0 +1,267 @@
+//! Transform untrusted, aggregate database rows into bounded display data.
+//! Unknown IDs may contain imported user text, even if they look printable.
+use opencode_core::ProviderKind;
+use opencode_storage::stats::{Stats, Usage};
+use std::collections::{HashMap, HashSet};
+
+use crate::cli::stats::DAY;
+use crate::runtime::Runtime;
+
+pub(super) struct Labels {
+    models: HashMap<String, ProviderKind>,
+    tools: HashSet<String>,
+}
+
+#[derive(PartialEq)]
+pub(crate) struct Report {
+    pub(crate) has_history: bool,
+    pub(crate) first_day: i64,
+    pub(crate) last_day: i64,
+    pub(crate) activity: Vec<(i64, usize)>,
+    pub(crate) tokens: u64,
+    pub(crate) metrics: String,
+    pub(crate) summary: Vec<String>,
+    pub(crate) models: Vec<String>,
+    pub(crate) tools: Vec<String>,
+}
+
+fn money(usd: f64) -> String {
+    if usd.is_finite() && usd >= 0.0 {
+        format!("${usd:.5}")
+    } else {
+        "unavailable".into()
+    }
+}
+
+fn streak(activity: &[(i64, u64)]) -> usize {
+    let mut streak = 0;
+    let mut best = 0;
+    let mut prev = None;
+    for &(day, _) in activity {
+        streak = if day.checked_sub(1) == prev {
+            streak + 1
+        } else {
+            1
+        };
+        best = best.max(streak);
+        prev = Some(day);
+    }
+    best
+}
+
+// Rank distinct daily totals once in the background. Equal days get equal
+// shades, and a high-activity outlier cannot wash out the entire calendar.
+fn levels(activity: &[(i64, u64)]) -> Vec<(i64, usize)> {
+    let mut counts: Vec<_> = activity.iter().map(|(_, count)| *count).collect();
+    counts.sort_unstable();
+    counts.dedup();
+    activity
+        .iter()
+        .map(|(day, count)| {
+            let rank = counts.partition_point(|n| n <= count);
+            (*day, (4 * rank).div_ceil(counts.len()))
+        })
+        .collect()
+}
+
+fn model_line(display: &str, usage: &Usage) -> String {
+    format!(
+        "{display} · {} steps · {} in · {} out · {} read · {} written · {}",
+        usage.steps,
+        usage.input_tokens,
+        usage.output_tokens,
+        usage.cache_read_tokens,
+        usage.cache_write_tokens,
+        money(usage.cost_usd)
+    )
+}
+
+impl Labels {
+    pub(super) fn current(runtime: &Runtime) -> Self {
+        let catalog = &runtime.loaded.catalog;
+        Self {
+            models: catalog
+                .models
+                .iter()
+                .filter_map(|m| Some((m.id.clone(), catalog.provider(&m.provider)?.kind)))
+                .collect(),
+            tools: runtime
+                .tools
+                .iter()
+                .map(|tool| tool.name().to_owned())
+                .chain(["subagent".into(), "subtask".into()])
+                .collect(),
+        }
+    }
+
+    pub(super) fn summarize(self, stats: Stats, from: i64, to: i64) -> Report {
+        const LIMIT: usize = 100;
+        let mut models = Vec::new();
+        let mut tools = Vec::new();
+        let mut extra = 0_u64;
+        let mut unknown = false;
+        let mut other = Usage::default();
+        for model in &stats.models {
+            let u = &model.usage;
+            let kind = self.models.get(&model.model_id);
+            // Normalize per provider, even when one chat used several models.
+            // Inclusive input counts already contain cached tokens except
+            // when an individual step only supplied a cache breakdown.
+            extra = extra.saturating_add(match kind {
+                Some(ProviderKind::Anthropic) => {
+                    u.cache_read_tokens.saturating_add(u.cache_write_tokens)
+                }
+                Some(ProviderKind::OpenAiCompat) => model.cache_only_tokens,
+                None => {
+                    unknown |= u.cache_read_tokens != 0 || u.cache_write_tokens != 0;
+                    0
+                }
+            });
+            if kind.is_some() && models.len() < LIMIT {
+                models.push(model_line(&model.model_id, u));
+            } else {
+                other.steps = other.steps.saturating_add(u.steps);
+                other.input_tokens = other.input_tokens.saturating_add(u.input_tokens);
+                other.output_tokens = other.output_tokens.saturating_add(u.output_tokens);
+                other.cache_read_tokens =
+                    other.cache_read_tokens.saturating_add(u.cache_read_tokens);
+                other.cache_write_tokens = other
+                    .cache_write_tokens
+                    .saturating_add(u.cache_write_tokens);
+                other.cost_usd += u.cost_usd;
+            }
+        }
+        if other.steps > 0 {
+            models.push(model_line("Other models", &other));
+        }
+
+        let mut other_calls = 0_u64;
+        for tool in &stats.tools {
+            if self.tools.contains(&tool.name) && tools.len() < LIMIT {
+                tools.push(format!("{} · {}", tool.name, tool.calls));
+            } else {
+                other_calls = other_calls.saturating_add(tool.calls);
+            }
+        }
+        if other_calls > 0 {
+            tools.push(format!("Other tools · {other_calls}"));
+        }
+
+        let totals = stats.usage;
+        let tokens = totals
+            .input_tokens
+            .saturating_add(extra)
+            .saturating_add(totals.output_tokens);
+        let streak = streak(&stats.activity);
+        let metrics = format!(
+            "Sessions {} · Workers {} · Active days {} · Best streak {streak} {}",
+            stats.sessions,
+            stats.subagents,
+            stats.activity.len(),
+            if streak == 1 { "day" } else { "days" }
+        );
+        let mut summary = vec![
+            format!(
+                "User messages {} · Replies {} · Steps {} · Tool calls {}",
+                stats.user_messages, stats.assistant_messages, totals.steps, stats.tool_calls
+            ),
+            format!(
+                "Reported input {} · Output {} · Cache {} read · {} written",
+                totals.input_tokens,
+                totals.output_tokens,
+                totals.cache_read_tokens,
+                totals.cache_write_tokens
+            ),
+            format!(
+                "Recorded estimate {} · Includes copies and imports. Unpriced requests may be missing.",
+                money(totals.cost_usd)
+            ),
+        ];
+        if unknown {
+            summary.push(
+                "Cache accounting unavailable for unknown models. Total omits those cache buckets."
+                    .into(),
+            );
+        }
+        Report {
+            has_history: stats.sessions > 0 || stats.subagents > 0,
+            first_day: if from == 0 {
+                stats
+                    .activity
+                    .first()
+                    .map_or(to.saturating_sub(1) / DAY, |d| d.0)
+            } else {
+                from / DAY
+            },
+            last_day: to.saturating_sub(1) / DAY,
+            activity: levels(&stats.activity),
+            tokens,
+            metrics,
+            summary,
+            models,
+            tools,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opencode_storage::stats::{ModelUsage, ToolUsage};
+
+    #[test]
+    fn scope_uses_disjoint_cache_only_once_and_groups_unknown_labels() {
+        let labels = Labels {
+            models: HashMap::from([
+                ("a".into(), ProviderKind::Anthropic),
+                ("o".into(), ProviderKind::OpenAiCompat),
+            ]),
+            tools: HashSet::from(["read".into()]),
+        };
+        let stats = Stats {
+            usage: Usage {
+                input_tokens: 300,
+                output_tokens: 30,
+                ..Default::default()
+            },
+            models: ["a", "o", "private-model"]
+                .into_iter()
+                .map(|id| ModelUsage {
+                    model_id: id.into(),
+                    cache_only_tokens: 3,
+                    usage: Usage {
+                        input_tokens: 100,
+                        output_tokens: 10,
+                        cache_read_tokens: 20,
+                        cache_write_tokens: 5,
+                        steps: 2,
+                        ..Default::default()
+                    },
+                })
+                .collect(),
+            tools: ["read", "private-token"]
+                .into_iter()
+                .map(|name| ToolUsage {
+                    name: name.into(),
+                    calls: 2,
+                })
+                .collect(),
+            activity: vec![(0, 1), (1, 2), (2, 1), (7, 1), (8, 5)],
+            ..Stats::default()
+        };
+        let report = labels.summarize(stats, 0, DAY * 10);
+        assert_eq!(report.tokens, 330 + 25 + 3);
+        assert_eq!(
+            report.activity,
+            vec![(0, 2), (1, 3), (2, 2), (7, 2), (8, 4)]
+        );
+        assert!(levels(&[]).is_empty());
+        assert!(report.metrics.contains("Best streak 3 days"));
+        assert!(report.summary.join(" ").contains("unknown models"));
+        assert!(report.models.join(" ").contains("Other models"));
+        assert!(!report.models.join(" ").contains("private"));
+        assert_eq!(report.tools, ["read · 2", "Other tools · 2"]);
+        assert_eq!(money(f64::INFINITY), "unavailable");
+        assert_eq!(money(-0.02), "unavailable");
+    }
+}

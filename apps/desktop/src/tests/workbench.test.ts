@@ -1282,3 +1282,38 @@ describe('T71 ephemeral new-thread draft vs a background turn (T64)', () => {
     ]);
   });
 });
+
+describe('provider retry progress', () => {
+  const retry = { type: 'provider_retry', session_id: SESSION_ID, message_id: MESSAGE_ID,
+    attempt: 2, delay_ms: 2300, status: 429 } as const;
+
+  it('shows a scoped wait with no fabricated transcript entry and clears it on response', () => {
+    const idle = baseState();
+    expect(apply(idle, retry)).toBe(idle);
+    const active = beginOptimisticTurn(idle, 'please help', NOW);
+    const shown = apply(active, retry);
+    expect(streamingLabel(shown)).toBe('Retry 2 after 2.3 s · HTTP 429');
+    expect(shown.announcement).toBe(streamingLabel(shown));
+    expect(shown.turns).toBe(active.turns);
+    expect(apply(shown, { ...retry, session_id: SESSION_ID_2 })).toBe(shown);
+    expect(apply(shown, { ...retry, status: 900 })).toBe(shown);
+    expect(apply(shown, { ...retry, delay_ms: NaN })).toBe(shown);
+    const resumed = apply(shown, textDelta('OK'));
+    expect(streamingLabel(resumed)).toBe('Responding…');
+    expect(resumed.retryStatus).toBeNull();
+    expect(resumed.announcement).not.toContain('Retry');
+  });
+
+  it('keeps cancellation foremost and clears progress on finish, error or resync', () => {
+    const started = beginOptimisticTurn(baseState(), 'test', NOW);
+    const shown = apply(started, { ...retry, status: null, delay_ms: 500 });
+    expect(streamingLabel(shown)).toBe('Retry 2 after 500 ms · network');
+    const stopping = setCancelling(shown, true);
+    expect(streamingLabel(apply(stopping, retry))).toBe('Stopping…');
+    const ended = apply(stopping, { type: 'turn_finished', session_id: SESSION_ID, steps: 0, reason: 'cancelled' });
+    expect(ended.retryStatus).toBeNull();
+    expect(apply(ended, retry)).toBe(ended);
+    expect(apply(shown, { type: 'error', session_id: SESSION_ID, fatal: true, message: 'failure' }).retryStatus).toBeNull();
+    expect(stateFromSnapshot(snapshot(), shown).retryStatus).toBeNull();
+  });
+});

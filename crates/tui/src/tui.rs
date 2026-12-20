@@ -91,6 +91,7 @@ mod navigation;
 mod palette;
 mod paste;
 mod queue;
+mod stats;
 mod tabs;
 mod thumbnail;
 mod usage;

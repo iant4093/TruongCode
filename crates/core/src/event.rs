@@ -117,6 +117,15 @@ pub enum AgentEvent {
         message_id: Uuid,
         text: String,
     },
+    /// An adapter is about to retry before the first generated chunk.
+    /// This is transient progress and is never stored in the conversation.
+    ProviderRetry {
+        session_id: Uuid,
+        message_id: Uuid,
+        attempt: u32,
+        delay_ms: u64,
+        status: Option<u16>,
+    },
     StepFinished {
         session_id: Uuid,
         message_id: Uuid,

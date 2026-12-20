@@ -104,18 +104,19 @@ impl ArtifactStore {
     }
 
     fn redactor(&self) -> Result<Redactor, ToolError> {
-        let mut values = match &self.secrets {
+        let values: Vec<String> = std::env::vars_os()
+            .filter_map(|(key, value)| {
+                sensitive_variable(key.to_str()?)
+                    .then(|| value.into_string().ok())
+                    .flatten()
+            })
+            .collect();
+        match &self.secrets {
             Some(provider) => provider
-                .redaction_values()
-                .map_err(|_| ToolError::Other("cannot load artifact redaction values".into()))?,
-            None => Vec::new(),
-        };
-        values.extend(std::env::vars_os().filter_map(|(key, value)| {
-            sensitive_variable(key.to_str()?)
-                .then(|| value.into_string().ok())
-                .flatten()
-        }));
-        Ok(Redactor::new(values))
+                .output_redactor(&values)
+                .map_err(|_| ToolError::Other("cannot load artifact redaction values".into())),
+            None => Ok(Redactor::new(values)),
+        }
     }
 }
 

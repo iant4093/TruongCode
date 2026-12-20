@@ -9,6 +9,8 @@ import { act, createElement, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ShortcutsPanel } from '../components/SettingsPanels';
+import { SHORTCUT_SEARCH_TIMEOUT } from '../components/ShortcutsFilter';
+import { setFieldValue } from '../lib/fieldEdit';
 import { DEFAULT_PREFERENCES, type UiPreferences } from '../lib/preferences';
 import { applyKeymapChord, type KeymapOverrides } from '../lib/keymap';
 import { subscribeToasts, type ToastKind } from '../lib/toastBus';
@@ -168,6 +170,125 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     expect(row('fixed:composerSlash').textContent).toContain('Fixed');
     // Fixed rows are not editable: no edit button selectors exist for them.
     expect(container.querySelector('[data-shortcut-edit="fixed:zoom"]')).toBeNull();
+  });
+
+  const search = () => container.querySelector<HTMLInputElement>('[aria-label="Filter keyboard shortcuts"]')!;
+  const find = () => button('[aria-label="Find by key"]');
+  const visible = () => Array.from(container.querySelectorAll<HTMLElement>('[data-shortcut-row]'),
+    (node) => node.dataset.shortcutRow);
+  function filterKey(key: string, init: KeyboardEventInit = {}) {
+    const event = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key, ...init });
+    act(() => { search().dispatchEvent(event); });
+    return event;
+  }
+
+  it('matches text and one key at a time, never firing a shortcut or saving preferences', () => {
+    renderPanel({ terminalLeader: ['F3'] });
+    const shell = vi.fn();
+    window.addEventListener('keydown', shell);
+    try {
+      act(() => setFieldValue(search(), 'terminal prefix', 15));
+      expect(visible()).toEqual(['terminalLeader']);
+      click(find());
+      expect(document.activeElement).toBe(search());
+      expect(find().getAttribute('aria-pressed')).toBe('true');
+      expect(search().readOnly).toBe(true);
+      expect(container.querySelector('.shortcut-filter-count')?.textContent).toContain('Esc cancels');
+      expect(filterKey('Meta', { metaKey: true }).defaultPrevented).toBe(false);
+      expect(filterKey('k', { metaKey: true, code: 'KeyK' }).defaultPrevented).toBe(true);
+      expect(filterKey('k', { metaKey: true, code: 'KeyK', repeat: true }).defaultPrevented).toBe(true);
+      expect(search().value).toBe('⌘K');
+      expect(find().getAttribute('aria-pressed')).toBe('false');
+      expect(visible()).toEqual(['commandPalette']);
+      expect(search().selectionEnd).toBe(2);
+      expect(shell).not.toHaveBeenCalled();
+      click(find());
+      filterKey('F3', { code: 'F3' });
+      expect(visible()).toEqual(['terminalLeader']);
+      click(find());
+      filterKey('F4', { code: 'F4' });
+      expect(visible()).toEqual([]);
+      expect(container.querySelector('.shortcut-filter-count')?.textContent).toBe('No shortcuts match');
+      click(button('[aria-label="Clear shortcut filter"]'));
+      expect(visible()).toHaveLength(67);
+      expect(document.activeElement).toBe(search());
+      expect(changes).toEqual([]);
+      expect(toasts).toEqual([]);
+    } finally {
+      window.removeEventListener('keydown', shell);
+    }
+  });
+
+  it('cancels key lookup without changing the previous search and leaves Tab, IME and focus alone', () => {
+    renderPanel();
+    act(() => setFieldValue(search(), 'New session', 11));
+    const before = visible();
+    expect(before).toContain('newSession');
+    for (const [key, init, prevented] of [
+      ['Escape', {}, true], ['Tab', {}, false], ['Tab', { shiftKey: true }, false],
+      ['k', { metaKey: true, isComposing: true }, false], ['x', { ctrlKey: true, altKey: true }, false],
+    ] as const) {
+      click(find());
+      expect(filterKey(key, init).defaultPrevented).toBe(prevented);
+      expect(search().readOnly).toBe(false);
+      expect(search().value).toBe('New session');
+      expect(visible()).toEqual(before);
+    }
+    click(find());
+    filterKey('s');
+    expect(search().value).toBe('');
+    expect(search().readOnly).toBe(true);
+    expect(visible()).toEqual(before);
+    act(() => search().blur());
+    expect(search().readOnly).toBe(false);
+    expect(search().value).toBe('New session');
+    click(find());
+    filterKey('Backspace');
+    expect(search().value).toBe('');
+    expect(visible()).toHaveLength(67);
+    expect(changes).toEqual([]);
+  });
+
+  it('scopes lookup to the focused field and expires it after a window change or inactivity', () => {
+    vi.useFakeTimers();
+    try {
+      renderPanel();
+      click(find());
+      expect(press({ key: 'k', metaKey: true }).defaultPrevented).toBe(false);
+      expect(search().readOnly).toBe(true);
+      act(() => { window.dispatchEvent(new Event('blur')); });
+      expect(search().readOnly).toBe(false);
+      click(find());
+      act(() => { vi.advanceTimersByTime(SHORTCUT_SEARCH_TIMEOUT); });
+      expect(search().readOnly).toBe(false);
+      click(find());
+      act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+      expect(search().readOnly).toBe(false);
+      click(find());
+      act(() => { root.render(null); });
+      expect(vi.getTimerCount()).toBe(0);
+      expect(changes).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps lookup and editing separate and refocuses the filter if a changed row disappears', async () => {
+    renderPanel({ terminalLeader: ['F3'] });
+    click(find());
+    filterKey('F3');
+    click(button('[data-shortcut-edit="terminalLeader"]'));
+    expect(search().disabled).toBe(true);
+    expect(find().disabled).toBe(true);
+    press({ key: 'F4', code: 'F4' });
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    expect(lastOverrides()).toEqual({ terminalLeader: ['F4'] });
+    expect(visible()).toEqual([]);
+    expect(search().disabled).toBe(false);
+    expect(document.activeElement).toBe(search());
+    filterKey('Escape');
+    expect(visible()).toContain('terminalLeader');
+    expect(changes).toHaveLength(1);
   });
 
   it('records one terminal leader, reports conflicts accessibly and supports row and global reset', () => {

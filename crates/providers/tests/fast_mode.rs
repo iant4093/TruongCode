@@ -151,12 +151,25 @@ async fn premium_requests_to_custom_routes_fail_before_opening_a_socket() {
         let client = adapter(&provider);
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            client.stream_fast(request),
+            client.stream_fast(request.clone()),
         )
         .await
         .unwrap();
         assert!(
             matches!(result,Err(ProviderError::Unsupported{message}) if message.contains("Fast mode"))
+        );
+        let observed = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.stream_observed(
+                request,
+                true,
+                std::sync::Arc::new(|_, _, _| panic!("Unsupported routes cannot schedule a retry")),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(observed, Err(ProviderError::Unsupported { message }) if message.contains("Fast mode"))
         );
     }
     assert_eq!(

@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use super::{runtime, CliError, EXIT_SUCCESS};
 
-const DAY: i64 = 86_400_000;
+pub(crate) const DAY: i64 = 86_400_000;
 
 /// Select a time range, project scope and detail level for a usage report.
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
@@ -64,15 +64,16 @@ fn start_of_year(year: i64) -> i64 {
     (days - 719_162) * DAY
 }
 
-fn range(args: &StatsArgs, now: i64) -> (i64, i64) {
-    let end = now + 1;
-    if args.all {
+/// Shared UTC calendar for CLI reports and the terminal's workspace view.
+pub(crate) fn window(days: Option<u32>, year: Option<u16>, all: bool, now: i64) -> (i64, i64) {
+    let end = now.saturating_add(1);
+    if all {
         return (0, end);
     }
-    if let Some(days) = args.days {
+    if let Some(days) = days {
         return (((now / DAY - i64::from(days) + 1) * DAY).max(0), end);
     }
-    let year = args.year.map(i64::from).unwrap_or_else(|| {
+    let year = year.map(i64::from).unwrap_or_else(|| {
         // Find the year from an upper bound, then account for leap days.
         let mut year = 1970 + now / (365 * DAY);
         while start_of_year(year) > now {
@@ -84,12 +85,16 @@ fn range(args: &StatsArgs, now: i64) -> (i64, i64) {
     (from, start_of_year(year + 1).min(end).max(from))
 }
 
+pub(crate) fn date(millis: i64) -> String {
+    super::format_utc_millis(millis).chars().take(10).collect()
+}
+
 pub(super) fn command(args: StatsArgs) -> Result<i32, CliError> {
     let workspace = runtime::current_workspace_root()?;
     let path = runtime::database_path(&runtime::config_paths(&workspace)?);
     let selected = args.project.as_deref().unwrap_or(&workspace);
     let key = normalize_path(selected);
-    let (from, to) = range(&args, now_millis());
+    let (from, to) = window(args.days, args.year, args.all, now_millis());
     let report = Report {
         scope: if args.all_projects {
             "all projects"
@@ -119,15 +124,9 @@ pub(super) fn command(args: StatsArgs) -> Result<i32, CliError> {
 fn render(out: &mut impl Write, args: &StatsArgs, report: &Report) -> io::Result<()> {
     let stats = &report.stats;
     let limit = usize::from(args.limit);
-    let start = super::format_utc_millis(report.from_ms);
-    let last = super::format_utc_millis((report.to_ms_exclusive - 1).max(report.from_ms));
-    writeln!(
-        out,
-        "Usage · {} · {} to {} UTC",
-        report.scope,
-        &start[..10],
-        &last[..10]
-    )?;
+    let start = date(report.from_ms);
+    let last = date((report.to_ms_exclusive - 1).max(report.from_ms));
+    writeln!(out, "Usage · {} · {start} to {last} UTC", report.scope)?;
     writeln!(
         out,
         "Sessions {} · Subagents {} · Active days {}",

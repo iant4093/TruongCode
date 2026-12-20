@@ -96,11 +96,9 @@ pub(super) async fn execute(
     if ctx.cancel.is_cancelled() {
         return Err(ToolError::Cancelled);
     }
-    let redactor = Redactor::new(
-        secrets
-            .redaction_values()
-            .map_err(|_| ToolError::Other("Cannot safely redact workspace history.".into()))?,
-    );
+    let redactor = secrets
+        .output_redactor(&[])
+        .map_err(|_| ToolError::Other("Cannot safely redact workspace history.".into()))?;
     let repo = repo.clone();
     let cancel = ctx.cancel.clone();
     tokio::task::spawn_blocking(move || {

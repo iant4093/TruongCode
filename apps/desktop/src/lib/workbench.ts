@@ -78,6 +78,8 @@ export interface WorkbenchState {
   reasoningVariants: ReasoningVariant[];
   busy: boolean;
   cancelling: boolean;
+  /** Pre-stream backoff for the displayed session, never a transcript entry. */
+  retryStatus: string | null;
   /**
    * T56/T70: legacy single running id — the displayed session's id when `busy`,
    * otherwise the first running session (stable order), else null. New code
@@ -194,6 +196,7 @@ export function initialState(): WorkbenchState {
     reasoningVariants: [],
     busy: false,
     cancelling: false,
+    retryStatus: null,
     runningSessionId: null,
     runningSessionIds: [],
     activeSessionId: null,
@@ -305,6 +308,7 @@ function ensureStreamingTurn(
       streamingTurnId: turnId,
       busy: true,
       cancelling: false,
+      retryStatus: null,
     },
     turnId,
   };
@@ -609,6 +613,7 @@ export function beginOptimisticTurn(
     counter,
     busy: true,
     cancelling: false,
+    retryStatus: null,
     runningSessionIds,
     runningSessionId: state.activeSessionId ?? legacyRunningId(runningSessionIds, null, false),
     streamingTurnId: id,
@@ -629,6 +634,7 @@ export function rollbackOptimisticTurn(state: WorkbenchState, turnId: string): W
     turns,
     busy: false,
     cancelling: false,
+    retryStatus: null,
     runningSessionIds,
     runningSessionId: legacyRunningId(runningSessionIds, state.activeSessionId, false),
     streamingTurnId: state.streamingTurnId === turnId ? null : state.streamingTurnId,
@@ -838,6 +844,7 @@ export function stateFromSnapshot(
     reasoningVariants: snapshot.reasoning_variants ?? [],
     busy: snapshot.busy,
     cancelling: false,
+    retryStatus: null,
     runningSessionId,
     runningSessionIds,
     activeSessionId: snapshot.session?.id ?? null,
@@ -925,6 +932,7 @@ export function stateFromSessionDetail(
     reasoningVariants: detail.reasoning_variants ?? [],
     busy,
     cancelling: false,
+    retryStatus: null,
     runningSessionId,
     runningSessionIds,
     turns,
@@ -1064,6 +1072,7 @@ function applyErrorEvent(
   next = addNotice(next, activeTurnId(next), kind, event.message, { alert: event.fatal });
   return {
     ...next,
+    retryStatus: null,
     announcement: `${event.fatal ? 'Error' : 'Warning'}: ${event.message}`,
   };
 }
@@ -1092,6 +1101,7 @@ function applyTurnFinished(
     ...state,
     busy: false,
     cancelling: false,
+    retryStatus: null,
     runningSessionIds,
     runningSessionId: legacyRunningId(runningSessionIds, state.activeSessionId, false),
     streamingTurnId: null,
@@ -1158,6 +1168,7 @@ function applyBackgroundTurnFinished(
     ...state,
     busy: activeStillRunning,
     cancelling: activeStillRunning ? state.cancelling : false,
+    retryStatus: activeStillRunning ? state.retryStatus : null,
     runningSessionIds,
     runningSessionId: legacyRunningId(runningSessionIds, state.activeSessionId, activeStillRunning),
     permissions: state.permissions.filter((request) => !finishedTree.has(request.session_id)),
@@ -1269,8 +1280,27 @@ export function applyAgentEvent(
   if (!sessionMatches(state, sessionId)) {
     return state;
   }
-  const scoped: WorkbenchState =
+  let scoped: WorkbenchState =
     state.activeSessionId === null ? { ...state, activeSessionId: sessionId } : state;
+  if (event.type === 'provider_retry') {
+    if (!state.busy || state.cancelling || !Number.isSafeInteger(event.attempt) || event.attempt < 1 ||
+        !Number.isSafeInteger(event.delay_ms) || event.delay_ms < 0 ||
+        (event.status !== null && (!Number.isInteger(event.status) || event.status < 100 || event.status > 599))) {
+      return state;
+    }
+    const delay = event.delay_ms;
+    const wait = delay >= 1000 ? ' after ' + (delay / 1000).toFixed(1) + ' s'
+      : delay > 0 ? ' after ' + delay + ' ms' : '';
+    const reason = event.status === null ? 'network' : 'HTTP ' + event.status;
+    const label = 'Retry ' + event.attempt + wait + ' · ' + reason;
+    return { ...scoped, retryStatus: label, announcement: label };
+  }
+  if (scoped.retryStatus &&
+      (event.type === 'text_delta' || event.type === 'reasoning_delta' || event.type === 'tool_call_started' ||
+       event.type === 'step_finished' || event.type === 'context_compacted' || event.type === 'steer_injected')) {
+    scoped = { ...scoped, retryStatus: null,
+      announcement: scoped.announcement === scoped.retryStatus ? '' : scoped.announcement };
+  }
 
   switch (event.type) {
     case 'text_delta':
@@ -1370,15 +1400,14 @@ export function streamingLabel(state: WorkbenchState): string {
   if (!state.busy) {
     return '';
   }
+  if (state.cancelling) return 'Stopping…';
+  if (state.retryStatus) return state.retryStatus;
   const turn =
     (state.streamingTurnId !== null
       ? state.turns.find((entry) => entry.id === state.streamingTurnId)
       : undefined) ?? state.turns[state.turns.length - 1];
   if (!turn) {
     return 'Starting turn…';
-  }
-  if (state.cancelling) {
-    return 'Stopping…';
   }
   const running = [...turn.tools].reverse().find((tool) => tool.status === 'running');
   if (running) {

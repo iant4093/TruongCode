@@ -30092,8 +30092,11 @@ async fn background_shell_completion_auto_resumes_idle_session_with_notice_and_f
             _ => None,
         })
         .expect("background bash tool result");
-    let log_path =
-        t90_line_value(&spawn_output, "Full log: ").expect("Full log line in spawn output");
+    // Even with no injected environment secrets, the configured provider
+    // key activates the streaming redactor before this shell is spawned.
+    assert!(!spawn_output.contains("Full log: "));
+    let log_path = t90_line_value(&spawn_output, "Full log (redacted): ")
+        .expect("protected full log line in spawn output");
     let shell_id = t90_shell_id_in_output(&spawn_output).expect("shell id");
     let expected_path =
         t90_log_session_dir(&fixture, accepted.session_id).join(format!("{shell_id}.log"));

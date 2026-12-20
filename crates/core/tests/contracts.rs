@@ -370,6 +370,13 @@ fn agent_event_wire_tags_and_round_trips_cover_every_variant() {
                 status: TodoStatus::InProgress,
             }],
         },
+        AgentEvent::ProviderRetry {
+            session_id,
+            message_id,
+            attempt: 1,
+            delay_ms: 250,
+            status: Some(429),
+        },
         AgentEvent::StepFinished {
             session_id,
             message_id,
@@ -417,6 +424,7 @@ fn agent_event_wire_tags_and_round_trips_cover_every_variant() {
             "diagnostics_updated",
             "context_compacted",
             "todo_list_updated",
+            "provider_retry",
             "step_finished",
             "turn_finished",
             "error",

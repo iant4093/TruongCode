@@ -844,8 +844,8 @@ async fn corrupt_store_is_a_clean_error_never_overwritten_and_blocks_shell_injec
         corrupt
     );
 
-    // Shell injection fails cleanly without spawning; other tools still run
-    // (they pass through unredacted when the store cannot be resolved).
+    // No command may run with a corrupt store. Ordinary file reads remain
+    // available and must still scrub independently stored provider keys.
     let ctx = tool_context(&workspace, Uuid::new_v4());
     let bash = app.active_tool("bash").await.expect("bash tool");
     let error = bash
@@ -861,13 +861,24 @@ async fn corrupt_store_is_a_clean_error_never_overwritten_and_blocks_shell_injec
         corrupt
     );
 
-    std::fs::write(workspace.join("plain.txt"), "plain-readable\n").expect("write plain file");
+    fixture
+        .paths
+        .auth_store()
+        .save_api_key("other-provider", "rotate-me-synthetic-key")
+        .expect("save extra profile");
+    std::fs::write(
+        workspace.join("plain.txt"),
+        "plain-readable rotate-me-synthetic-key\n",
+    )
+    .expect("write plain file");
     let read = app.active_tool("read").await.expect("read tool");
     let plain = read
         .execute(json!({ "path": "plain.txt" }), &ctx)
         .await
         .expect("read still works with a corrupt store");
     assert!(plain.content.contains("plain-readable"));
+    assert!(plain.content.contains("plain-readable ***"));
+    assert!(!plain.content.contains("rotate-me-synthetic-key"));
 
     // Once the user removes the corrupt file the store works again.
     std::fs::remove_file(&store_path).expect("remove corrupt store");

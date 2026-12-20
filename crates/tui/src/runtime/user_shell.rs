@@ -66,7 +66,14 @@ impl super::Runtime {
             .map_err(|_| "Cannot verify the workspace secret store. Command not run.")?;
         secrets.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         secrets.dedup();
-        if secrets.iter().any(|s| !s.is_empty() && command.contains(s)) {
+        let auth = self
+            .loaded
+            .auth_store()
+            .load()
+            .map_err(|_| "Cannot verify saved credentials. Command not run.")?;
+        if auth.contains_saved_key(&command)
+            || secrets.iter().any(|s| !s.is_empty() && command.contains(s))
+        {
             return Err("Use the environment variable instead of typing a saved secret.");
         }
         let ctx = ToolContext {

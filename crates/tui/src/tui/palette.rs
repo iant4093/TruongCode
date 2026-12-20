@@ -88,6 +88,7 @@ impl Row {
             Copy => ("Copy reply or chat", "Session", ""),
             Export => ("Export visible transcript", "Session", "Ctrl+X X"),
             Status => ("Show usage and status", "Session", ""),
+            Stats => ("Workspace usage statistics", "Workspace", ""),
             View => ("Display and input settings", "System", "F3"),
             Help => ("Keyboard shortcuts and help", "System", "F1"),
             Exit => ("Exit TruongCode", "System", "Esc ×2"),
@@ -164,7 +165,9 @@ impl Row {
                     | Action::Next
                     | Action::Previous
                     | Action::Setting(_)
-                    | Action::Native(Help | Find | Timeline | View | Diagnostics | Queue | Status)
+                    | Action::Native(
+                        Help | Find | Timeline | View | Diagnostics | Queue | Status | Stats
+                    )
             )
         {
             return Some("Wait for the active turn to finish.");
@@ -192,6 +195,7 @@ impl Row {
                             | Parent
                             | Child
                             | Status
+                            | Stats
                     )
             )
         {
@@ -515,6 +519,7 @@ impl AppState {
                 Clear => return vec![Effect::NewSession],
                 Sessions => return vec![Effect::OpenSessions],
                 Status => return vec![Effect::ShowStatus],
+                Stats => return self.open_stats("", false),
                 Skills => return vec![Effect::OpenSkills(String::new())],
                 Variants => return vec![Effect::OpenVariants],
                 Media => return self.request_media(false),

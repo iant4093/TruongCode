@@ -907,6 +907,7 @@ impl AppState {
             Overlay::Transcript { .. }
                 | Overlay::Model { .. }
                 | Overlay::Palette(_)
+                | Overlay::Stats(_)
                 | Overlay::Workspaces(_)
                 | Overlay::Tabs { .. }
                 | Overlay::Queue(_)
@@ -1208,6 +1209,9 @@ impl AppState {
         }
         if matches!(self.overlay, Overlay::Palette(_)) {
             return self.handle_palette_key(key);
+        }
+        if matches!(self.overlay, Overlay::Stats(_)) {
+            return self.handle_stats_key(key);
         }
         if matches!(self.overlay, Overlay::Diagnostics(_)) {
             self.handle_diagnostic_key(key);

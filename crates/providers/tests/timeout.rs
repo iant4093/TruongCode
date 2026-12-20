@@ -1,4 +1,5 @@
 //! Both adapters must release stalled requests without replaying a partial response.
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -8,7 +9,7 @@ use opencode_providers::{
     openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider},
     ProviderTimeouts,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use uuid::Uuid;
 
@@ -76,6 +77,10 @@ enum Stall {
 }
 
 async fn exercise(adapter: Adapter, stall: Stall) {
+    exercise_mode(adapter, stall, false).await;
+}
+
+async fn exercise_mode(adapter: Adapter, stall: Stall, observed: bool) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let provider = adapter.provider(
@@ -123,7 +128,17 @@ async fn exercise(adapter: Adapter, stall: Stall) {
         }
     };
     let client = async {
-        let reply = provider.stream(request()).await;
+        let reply = if observed {
+            provider
+                .stream_observed(
+                    request(),
+                    false,
+                    Arc::new(|_, _, _| panic!("No retry is permitted")),
+                )
+                .await
+        } else {
+            provider.stream(request()).await
+        };
         if matches!(stall, Stall::ToolStart) {
             let mut stream = reply.unwrap();
             assert!(
@@ -202,5 +217,80 @@ async fn retry_veto_preserves_status_and_preferred_bounded_delay_without_replay(
         ] {
             exercise(adapter, Stall::VetoRetry(raw, millis)).await;
         }
+    }
+}
+
+#[tokio::test]
+async fn observed_vetoes_timeouts_and_partial_streams_never_announce_a_retry() {
+    for adapter in [Adapter::Anthropic, Adapter::Chat] {
+        for stall in [
+            Stall::VetoRetry("0", 0),
+            Stall::ExcessiveRetry("900"),
+            Stall::Headers,
+            Stall::ErrorBody,
+            Stall::ToolStart,
+        ] {
+            exercise_mode(adapter, stall, true).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn observed_transport_retries_have_no_status_and_cancellation_drops_the_timer() {
+    for adapter in [Adapter::Anthropic, Adapter::Chat] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let provider = adapter.provider(endpoint, ProviderTimeouts::default());
+        let server = async {
+            for first in [true, false] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut stream = tokio::io::BufReader::new(socket);
+                let mut size = None;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(length) = line.to_ascii_lowercase().strip_prefix("content-length:")
+                    {
+                        size = Some(length.trim().parse::<usize>().unwrap());
+                    }
+                }
+                let mut body = vec![0; size.unwrap()];
+                stream.read_exact(&mut body).await.unwrap();
+                if first {
+                    // Drop without sending headers to cause a transport error.
+                    continue;
+                }
+                stream.get_mut().write_all(b"HTTP/1.1 503 Unavailable\r\nRetry-After: 120\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+            }
+        };
+        let client = async {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let opening = provider.stream_observed(
+                request(),
+                false,
+                Arc::new(move |attempt, delay, status| {
+                    tx.send((attempt, delay, status)).unwrap();
+                }),
+            );
+            tokio::select! {
+                _ = opening => panic!("The second delay should still be pending"),
+                _ = async {
+                    let (attempt, delay, status) = rx.recv().await.unwrap();
+                    assert_eq!((attempt, status), (1, None));
+                    assert!((Duration::from_millis(250)..=Duration::from_millis(625)).contains(&delay));
+                    assert_eq!(rx.recv().await, Some((2, Duration::from_secs(120), Some(503))));
+                } => {}
+            }
+            assert!(rx.is_closed());
+            assert!(rx.is_empty());
+        };
+        tokio::time::timeout(LONG, async {
+            tokio::join!(server, client);
+        })
+        .await
+        .unwrap();
     }
 }
