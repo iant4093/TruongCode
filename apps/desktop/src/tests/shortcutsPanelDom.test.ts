@@ -115,7 +115,7 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     return patch.keymapOverrides;
   }
 
-  it('renders six groups, 57 editable rows and 10 fixed rows with no edit controls on fixed rows', () => {
+  it('renders six groups, 59 editable rows and 10 fixed rows with no edit controls on fixed rows', () => {
     renderPanel();
     expect(Array.from(container.querySelectorAll('.shortcut-group-title')).map((el) => el.textContent?.trim())).toEqual([
       'General',
@@ -127,7 +127,7 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     ]);
     const editable = container.querySelectorAll('.shortcut-edit-row');
     const fixed = container.querySelectorAll('.shortcut-fixed-row');
-    expect(editable).toHaveLength(57);
+    expect(editable).toHaveLength(59);
     expect(fixed).toHaveLength(10);
     // Default palette row shows the current keycaps (⌘K + ⇧⌘P) and the action buttons.
     const palette = row('commandPalette');
@@ -210,7 +210,7 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
       expect(visible()).toEqual([]);
       expect(container.querySelector('.shortcut-filter-count')?.textContent).toBe('No shortcuts match');
       click(button('[aria-label="Clear shortcut filter"]'));
-      expect(visible()).toHaveLength(67);
+      expect(visible()).toHaveLength(69);
       expect(document.activeElement).toBe(search());
       expect(changes).toEqual([]);
       expect(toasts).toEqual([]);
@@ -245,7 +245,7 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     click(find());
     filterKey('Backspace');
     expect(search().value).toBe('');
-    expect(visible()).toHaveLength(67);
+    expect(visible()).toHaveLength(69);
     expect(changes).toEqual([]);
   });
 
@@ -398,21 +398,21 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     // Clicking the second keycap records a replacement for that slot only.
     click(keycaps[1]);
     expect(row('commandPalette').textContent).toContain('Recording');
-    press({ key: 'O', code: 'KeyO', metaKey: true, altKey: true });
+    press({ key: 'Y', code: 'KeyY', metaKey: true, altKey: true });
     expect(lastOverrides()).toEqual({
-      commandPalette: ['Mod+K', 'Mod+Alt+O', 'Mod+Alt+P'],
+      commandPalette: ['Mod+K', 'Mod+Alt+Y', 'Mod+Alt+P'],
     });
     expect(
       Array.from(row('commandPalette').querySelectorAll('.shortcut-key-button')).map(
         (el) => el.textContent,
       ),
-    ).toEqual(['⌘K', '⌥⌘O', '⌥⌘P']);
+    ).toEqual(['⌘K', '⌥⌘Y', '⌥⌘P']);
 
     // Clicking the first keycap records a replacement for the first slot.
     click(row('commandPalette').querySelectorAll<HTMLButtonElement>('.shortcut-key-button')[0]);
     press({ key: 'I', code: 'KeyI', metaKey: true, altKey: true });
     expect(lastOverrides()).toEqual({
-      commandPalette: ['Mod+Alt+I', 'Mod+Alt+O', 'Mod+Alt+P'],
+      commandPalette: ['Mod+Alt+I', 'Mod+Alt+Y', 'Mod+Alt+P'],
     });
     // Reset restores all default chords.
     click(button('[data-shortcut-reset="commandPalette"]'));
@@ -714,14 +714,14 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     });
     expect(row('commandPalette').querySelector('[data-shortcut-add="commandPalette"]')).not.toBeNull();
     click(add());
-    press({ key: 'O', code: 'KeyO', metaKey: true, altKey: true });
+    press({ key: 'Y', code: 'KeyY', metaKey: true, altKey: true });
     expect(lastOverrides()).toEqual({
-      commandPalette: ['Mod+K', 'Mod+Shift+P', 'Mod+Alt+P', 'Mod+Alt+O'],
+      commandPalette: ['Mod+K', 'Mod+Shift+P', 'Mod+Alt+P', 'Mod+Alt+Y'],
     });
     const keycaps = Array.from(
       row('commandPalette').querySelectorAll<HTMLButtonElement>('.shortcut-key-button'),
     );
-    expect(keycaps.map((el) => el.textContent)).toEqual(['⌘K', '⇧⌘P', '⌥⌘P', '⌥⌘O']);
+    expect(keycaps.map((el) => el.textContent)).toEqual(['⌘K', '⇧⌘P', '⌥⌘P', '⌥⌘Y']);
     // At four chords Add disappears: the UI offers no path to a fifth chord.
     expect(row('commandPalette').querySelector('[data-shortcut-add="commandPalette"]')).toBeNull();
     // The bounded helper refuses a fifth chord and names the four-chord limit.
@@ -753,7 +753,7 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     // Start from the two default chords and add two more to reach four.
     for (const [key, code] of [
       ['P', 'KeyP'],
-      ['O', 'KeyO'],
+      ['Y', 'KeyY'],
     ] as const) {
       click(button('[data-shortcut-add="commandPalette"]'));
       press({ key, code, metaKey: true, altKey: true });
@@ -765,7 +765,7 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
       'Remove ⌘K from Command palette',
       'Remove ⇧⌘P from Command palette',
       'Remove ⌥⌘P from Command palette',
-      'Remove ⌥⌘O from Command palette',
+      'Remove ⌥⌘Y from Command palette',
     ]);
     // The remove control is a real, focusable button (keyboard/touch reachable).
     expect(removeButtons[1]?.tabIndex).toBe(0);
@@ -777,19 +777,19 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     click(removeButtons[1] ?? null);
     expect(row('commandPalette').classList.contains('is-recording')).toBe(false);
     expect(lastOverrides()).toEqual({
-      commandPalette: ['Mod+K', 'Mod+Alt+P', 'Mod+Alt+O'],
+      commandPalette: ['Mod+K', 'Mod+Alt+P', 'Mod+Alt+Y'],
     });
     expect(
       Array.from(row('commandPalette').querySelectorAll('.shortcut-key-button')).map(
         (el) => el.textContent,
       ),
-    ).toEqual(['⌘K', '⌥⌘P', '⌥⌘O']);
+    ).toEqual(['⌘K', '⌥⌘P', '⌥⌘Y']);
     expect(row('commandPalette').textContent).toContain('Custom');
     expect(row('commandPalette').querySelector('[data-shortcut-add="commandPalette"]')).not.toBeNull();
 
     // Remove the first default (⌘K), then a custom chord: one custom chord stays.
     click(button('[data-shortcut-remove="commandPalette:0"]'));
-    expect(lastOverrides()).toEqual({ commandPalette: ['Mod+Alt+P', 'Mod+Alt+O'] });
+    expect(lastOverrides()).toEqual({ commandPalette: ['Mod+Alt+P', 'Mod+Alt+Y'] });
     click(button('[data-shortcut-remove="commandPalette:1"]'));
     expect(lastOverrides()).toEqual({ commandPalette: ['Mod+Alt+P'] });
     expect(row('commandPalette').textContent).not.toContain('⌘K');

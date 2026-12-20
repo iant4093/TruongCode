@@ -718,10 +718,17 @@ const DESKTOP_COMMANDS: Record<string, ComposerCommand> = {
     template: null,
     builtin: true,
   },
+  agent: {
+    name: 'agent',
+    description: 'Cycle the primary agent or select one by name',
+    hint: '[name]',
+    template: null,
+    builtin: true,
+  },
   rename: {
     name: 'rename',
     description: 'Rename the current session',
-    hint: null,
+    hint: '[title]',
     template: null,
     builtin: true,
   },
@@ -784,6 +791,35 @@ const DESKTOP_COMMANDS: Record<string, ComposerCommand> = {
   },
 };
 
+export function hasCommandControl(text: string): boolean {
+  return /[\p{Cc}\p{Bidi_Control}\p{Zl}\p{Zp}\u200b\ufeff]/u.test(text);
+}
+
+/**
+ * A typed or pasted action can bypass the popup (Send button, Esc, queue,
+ * steer, key remapping). Identify only exact local names. The caller resolves
+ * workspace overrides before using the argument or showing a usage error.
+ * /secret, /connect and /cd have their own parsers and privacy checks.
+ */
+export function desktopAction(text: string): { name: string; words: string; error?: string } | null {
+  const token = /^\s*\/([a-z0-9_-]+)(?=$|[\s=\p{Cc}\p{Cf}])/iu.exec(text);
+  if (!token) return null;
+  const name = token[1].toLowerCase();
+  if (name === 'secret' || name === 'connect' || name === 'cd') return null;
+  if (!(Object.hasOwn(DESKTOP_COMMANDS, name) || name === 'speed' || name === 'fast')) return null;
+  // Check the untrimmed input. Tabs, line breaks and directional controls
+  // must never disappear silently from an inline title or agent id.
+  if (hasCommandControl(text)) {
+    return { name, words: '', error: 'Use one line without control characters.' };
+  }
+  const rest = text.slice(token[0].length);
+  const words = rest.trim();
+  if (words && (!/^\s/u.test(rest) || (name !== 'agent' && name !== 'rename'))) {
+    return { name, words: '', error: 'Check the arguments for /' + name + '.' };
+  }
+  return { name, words };
+}
+
 /** Display order of the desktop command menu. */
 const DESKTOP_ORDER = [
   'compact',
@@ -796,6 +832,7 @@ const DESKTOP_ORDER = [
   'secret',
   'connect',
   'model',
+  'agent',
   'rename',
   'export',
   'import',

@@ -10,6 +10,22 @@ import type {
   WorktreeStartupResult,
   WorktreeStartupStatus,
 } from '../contract';
+import { normalizeProjectPath } from './projects';
+
+export type WorktreePickerTarget = 'name' | 'location' | 'branch';
+
+/** Git reports the checkout containing the workspace, including when a user
+ * opens a subfolder. Never use another repository's last loaded inventory. */
+export function worktreesForWorkspace(list: WorktreeList | null, workspace: string): boolean {
+  if (!Array.isArray(list?.worktrees) || !Array.isArray(list.branches)) return false;
+  const current = list.worktrees.filter((row) => row.is_current);
+  if (current.length !== 1 || current[0].prunable) return false;
+  const root = normalizeProjectPath(current[0].path);
+  const path = normalizeProjectPath(workspace);
+  if (!root || !normalizeProjectPath(list.repo_root) || /(^|\/)\.{1,2}(\/|$)/.test(path)) return false;
+  if (current[0].is_main && root !== normalizeProjectPath(list.repo_root)) return false;
+  return path === root || path.startsWith(root.endsWith('/') ? root : root + '/');
+}
 
 /** Largest accepted worktree name (mirrors the Rust host). */
 export const WORKTREE_NAME_MAX_CHARS = 64;

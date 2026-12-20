@@ -31,6 +31,7 @@ import {
   worktreeBranchName,
   worktreeCanOpen,
   worktreeCountLabel,
+  type WorktreePickerTarget,
 } from '../lib/worktrees';
 import { Spinner } from './ui';
 
@@ -39,6 +40,7 @@ export const WORKTREE_MENU_ID = 'worktree-menu';
 
 export function WorktreeMenu({
   anchor,
+  target = 'name',
   list,
   loading,
   error,
@@ -46,6 +48,7 @@ export function WorktreeMenu({
   createError,
   switchLocked,
   createLocked,
+  settingsUnavailable = false,
   startupConfigured,
   onRefresh,
   onOpen,
@@ -54,6 +57,7 @@ export function WorktreeMenu({
 }: {
   /** Composer location control the popover is positioned against. */
   anchor: HTMLElement;
+  target?: WorktreePickerTarget;
   list: WorktreeList | null;
   loading: boolean;
   error: string | null;
@@ -63,6 +67,7 @@ export function WorktreeMenu({
   switchLocked: boolean;
   /** Creating is unavailable (switch lock + running turn). */
   createLocked: boolean;
+  settingsUnavailable?: boolean;
   /** T48: the active repo has a non-empty startup script; creating takes longer. */
   startupConfigured: boolean;
   onRefresh: () => void;
@@ -72,6 +77,8 @@ export function WorktreeMenu({
 }) {
   const menuRef = useRef<HTMLDivElement>(null);
   const nameRef = useRef<HTMLInputElement>(null);
+  const checkoutsRef = useRef<HTMLDivElement>(null);
+  const branchRef = useRef<HTMLSelectElement>(null);
   const callbacks = useRef({ onClose });
   callbacks.current.onClose = onClose;
   const [position, setPosition] = useState<CSSProperties>({});
@@ -81,14 +88,8 @@ export function WorktreeMenu({
   const focusedOnce = useRef(false);
 
   const options = worktreeBaseOptions(list?.branches ?? []);
-  const branchesKey = (list?.branches ?? []).join('\n');
-  useEffect(() => {
-    if (base.length > 0 && !options.some((option) => option.value === base)) {
-      setBase('');
-    }
-    // `branchesKey` stands in for the options array identity.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [base, branchesKey]);
+  // Do not silently substitute Current HEAD for a branch that disappeared.
+  const missingBase = !loading && !!base && !options.some((option) => option.value === base);
 
   // Fixed positioning against the trigger rect, clamped inside the viewport
   // and flipped upward when the composer trigger has no room below.
@@ -119,28 +120,30 @@ export function WorktreeMenu({
     };
   }, [anchor]);
 
-  // Focus the menu on open; once a loaded repository is available focus the
-  // name field so a new worktree can be typed immediately. When the list was
-  // still loading at open, the container keeps focus (Tab reaches the rows).
-  useEffect(() => {
-    const target =
-      list !== null && !isNotGitRepository(error) ? nameRef.current : menuRef.current;
-    (target ?? menuRef.current)?.focus();
-    focusedOnce.current = target === nameRef.current;
-    // Only on mount: the menu is mounted fresh for each open.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  useEffect(() => {
-    if (focusedOnce.current) return;
-    if (list !== null && !isNotGitRepository(error)) {
-      focusedOnce.current = true;
-      nameRef.current?.focus();
-    } else if (!loading && error !== null) {
-      focusedOnce.current = true;
-      menuRef.current?.focus();
+  // A command focuses a neutral checkout list or an expanded base selector.
+  // Holding Enter to run a palette command must not open the first checkout.
+  useLayoutEffect(() => {
+    if (!menuRef.current || focusedOnce.current) return;
+    if (loading || !list || error) {
+      menuRef.current.focus();
+      return;
     }
-  }, [list, loading, error]);
+    const field = target === 'location' ? checkoutsRef.current :
+      target === 'branch' ? branchRef.current : nameRef.current;
+    const focus = field && !field.matches(':disabled') ? field : menuRef.current;
+    focus.focus();
+    if (target === 'branch' && focus === field) {
+      // Short windows may need to scroll the outer popover too. Keep the
+      // selected branch and the action it applies to in the visible area.
+      focus.scrollIntoView?.({ block: 'center', inline: 'nearest' });
+    }
+    focusedOnce.current = true;
+  }, [list, loading, error, target]);
+
+  function refresh() {
+    focusedOnce.current = false;
+    onRefresh();
+  }
 
   // Click-away, focus-out and Escape. Pointer-down on the trigger itself is
   // ignored so the trigger's own click handler can toggle the menu closed.
@@ -156,7 +159,7 @@ export function WorktreeMenu({
       if (!isInside(event.target)) callbacks.current.onClose();
     };
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
       event.preventDefault();
       event.stopPropagation();
       callbacks.current.onClose();
@@ -173,8 +176,9 @@ export function WorktreeMenu({
   }, [anchor]);
 
   const creating = busy === 'create';
-  const formLocked = createLocked || creating;
-  const formError = localError ?? createError;
+  const formLocked = switchLocked || createLocked || creating || loading;
+  const formError = missingBase ? 'This branch is no longer available. Choose another base.' :
+    localError ?? createError;
   const nonGit = isNotGitRepository(error);
   const loaded = list !== null && !nonGit;
   const initialLoading = loading && list === null && error === null;
@@ -185,7 +189,7 @@ export function WorktreeMenu({
 
   async function submitCreate(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (formLocked) return;
+    if (formLocked || settingsUnavailable || missingBase) return;
     const message = validateWorktreeName(name);
     if (message !== null) {
       setLocalError(message);
@@ -208,6 +212,7 @@ export function WorktreeMenu({
       className="project-menu worktree-menu"
       role="dialog"
       aria-label="Worktrees"
+      data-target={target}
       aria-modal="false"
       tabIndex={-1}
       style={position}
@@ -230,7 +235,7 @@ export function WorktreeMenu({
           className="icon-button worktree-menu-refresh"
           aria-label="Refresh worktrees"
           title="Refresh worktrees"
-          onClick={onRefresh}
+          onClick={refresh}
           disabled={loading || busy !== null}
         >
           <RefreshCw size={13} aria-hidden="true" className={loading ? 'spin' : undefined} />
@@ -265,7 +270,7 @@ export function WorktreeMenu({
           <button
             type="button"
             className="button button-quiet worktree-menu-retry"
-            onClick={onRefresh}
+            onClick={refresh}
             disabled={loading}
           >
             <RefreshCw size={12} aria-hidden="true" />
@@ -276,12 +281,29 @@ export function WorktreeMenu({
 
       {loaded && list !== null && (
         <>
-          <div className="worktree-menu-section-label">Checkouts</div>
-          <div className="worktree-menu-list" role="group" aria-label="Worktrees">
+          <div className="worktree-menu-section-label">
+            Checkouts
+            {target === 'location' && list.worktrees.some((row) => !row.is_current && !row.prunable) && (
+              <span aria-hidden="true">↑ ↓ to choose · Enter to open</span>
+            )}
+          </div>
+          <div ref={checkoutsRef} className="worktree-menu-list" role="group" aria-label="Worktrees"
+            aria-description="Use the up and down arrows to choose a checkout. Enter opens the focused checkout."
+            tabIndex={-1}
+            onKeyDown={(event) => {
+              if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.nativeEvent.isComposing) return;
+              if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+              const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('button:enabled'));
+              if (!items.length) return;
+              event.preventDefault();
+              const current = items.indexOf(document.activeElement as HTMLButtonElement);
+              const next = event.key === 'ArrowDown' ? current + 1 : current < 0 ? items.length - 1 : current - 1;
+              items[(next + items.length) % items.length].focus();
+            }}>
             {list.worktrees.map((info) => {
               const current = info.is_current;
               const canOpen = worktreeCanOpen(info);
-              const disabled = current || switchLocked || busy !== null || !canOpen;
+              const disabled = current || loading || switchLocked || busy !== null || !canOpen;
               const badges = worktreeBadges(info);
               const title = current
                 ? `Current worktree · ${worktreeBranchLabel(info)} · ${info.path}`
@@ -343,7 +365,13 @@ export function WorktreeMenu({
 
           <div className="project-menu-separator" role="separator" />
 
-          <form className="worktree-menu-form" onSubmit={(event) => void submitCreate(event)} noValidate>
+          <form className="worktree-menu-form" onSubmit={(event) => void submitCreate(event)} noValidate
+            onKeyDown={(event) => {
+              if (target === 'name' || event.key !== 'Enter' || event.nativeEvent.isComposing ||
+                  event.keyCode === 229 || event.target instanceof HTMLButtonElement) return;
+              event.preventDefault();
+              if (!event.repeat && event.target === branchRef.current) nameRef.current?.focus();
+            }}>
             <div className="project-menu-label worktree-menu-label">New worktree</div>
             <div className="worktree-menu-fields">
               <label className="worktree-menu-field worktree-menu-field-name">
@@ -355,8 +383,8 @@ export function WorktreeMenu({
                   name="worktree-name"
                   placeholder="e.g. fix-login"
                   aria-label="New worktree name"
-                  aria-invalid={formError !== null ? true : undefined}
-                  aria-describedby={formError !== null ? 'worktree-menu-error' : undefined}
+                  aria-invalid={!missingBase && formError !== null ? true : undefined}
+                  aria-describedby={!missingBase && formError !== null ? 'worktree-menu-error' : undefined}
                   value={name}
                   onChange={(event) => {
                     setName(event.target.value);
@@ -370,13 +398,18 @@ export function WorktreeMenu({
               <label className="worktree-menu-field worktree-menu-field-base">
                 <span>Base branch</span>
                 <select
+                  ref={branchRef}
+                  size={target === 'branch' ? Math.min(4, Math.max(2, options.length)) : undefined}
                   className="text-input"
                   name="worktree-base"
                   aria-label="Base branch"
+                  aria-invalid={missingBase || undefined}
+                  aria-describedby={missingBase ? 'worktree-menu-error' : undefined}
                   value={base}
                   onChange={(event) => setBase(event.target.value)}
                   disabled={formLocked}
                 >
+                  {missingBase && <option value={base} disabled>Missing · {base}</option>}
                   {options.map((option) => (
                     <option key={option.value} value={option.value}>
                       {option.label}
@@ -393,9 +426,19 @@ export function WorktreeMenu({
             <p className="muted worktree-menu-hint" title={menuHint}>
               {menuHint}
             </p>
-            {createLocked && !creating && (
+            {settingsUnavailable && (
+              <p className="muted worktree-menu-busy-note" role="alert">
+                Refresh to verify the startup settings before creating a worktree.
+              </p>
+            )}
+            {createLocked && !creating && !settingsUnavailable && !switchLocked && (
               <p className="muted worktree-menu-busy-note">
                 Stop the running turn to create a worktree.
+              </p>
+            )}
+            {!creating && startupConfigured && (
+              <p className="muted worktree-menu-busy-note">
+                Creating a worktree runs this project’s startup script.
               </p>
             )}
             {creating && startupConfigured && (
@@ -406,7 +449,7 @@ export function WorktreeMenu({
             <button
               type="submit"
               className="button button-primary worktree-menu-create"
-              disabled={formLocked || switchLocked}
+              disabled={formLocked || settingsUnavailable || missingBase}
               aria-busy={creating ? true : undefined}
               data-worktree-creating={creating ? 'true' : undefined}
               title="Create the worktree and switch this workspace to it"

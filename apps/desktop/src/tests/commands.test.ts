@@ -434,7 +434,8 @@ describe('custom command template expansion (T79)', () => {
     };
     const commands = buildDesktopCommands(menu);
     // All desktop built-ins remain, with the custom commands after.
-    expect(commands.filter((command) => command.builtin)).toHaveLength(19);
+    expect(commands.filter((command) => command.builtin)).toHaveLength(20);
+    expect(commands.map((command) => command.name)).toContain('agent');
     expect(commands.map((command) => command.name)).toContain('secret');
     expect(commands.map((command) => command.name)).toContain('connect');
     expect(commands.map((command) => command.name)).toContain('cd');

@@ -27,6 +27,7 @@ import {
   applyMention,
   applySlash,
   buildDesktopCommands,
+  desktopAction,
   buildMcpPromptArguments,
   buildMentionItems,
   commandPrefill,
@@ -186,6 +187,28 @@ describe('subsequenceMatch', () => {
     expect(subsequenceMatch('', 'anything')).toEqual([]);
     expect(subsequenceMatch('inam', 'main.rs')).toBeNull();
     expect(subsequenceMatch('zz', 'main.rs')).toBeNull();
+  });
+});
+
+describe('submitted desktop actions', () => {
+  it('recognizes exact local names and leaves custom and MCP command tokens untouched', () => {
+    for (const name of ['agent', 'rename', 'open', 'compact', 'new', 'fast', 'speed', 'reload']) {
+      expect(desktopAction(' /' + name + '  ')).toEqual({ name, words: '' });
+    }
+    for (const text of ['/agent-tests', '/agent:run hello', '/renamed', 'explain /agent', '/toString']) {
+      expect(desktopAction(text)).toBeNull();
+    }
+    expect(desktopAction('/agent review')).toEqual({ name: 'agent', words: 'review' });
+    expect(desktopAction('/rename  🌱 Review the build  ')).toEqual({ name: 'rename', words: '🌱 Review the build' });
+    expect(desktopAction('/model unknown')?.error).toBeTruthy();
+  });
+
+  it('rejects terminal controls, newlines and bidi marks before trimming a title', () => {
+    for (const bad of ['\n', '\t', '\r', '\u0000', '\x1b[2J', '\u0085', '\u2028', '\u202e', '\u2066']) {
+      const result = desktopAction('/rename title' + bad);
+      expect(result?.error).toBeTruthy();
+      expect(result?.words).toBe('');
+    }
   });
 });
 
@@ -359,6 +382,7 @@ describe('desktop command list', () => {
       'secret',
       'connect',
       'model',
+      'agent',
       'rename',
       'export',
       'import',
@@ -405,6 +429,7 @@ describe('desktop command list', () => {
       'secret',
       'connect',
       'model',
+      'agent',
       'rename',
       'export',
       'import',
@@ -440,6 +465,7 @@ describe('desktop command list', () => {
       'secret',
       'connect',
       'model',
+      'agent',
       'rename',
       'export',
       'import',
@@ -450,7 +476,7 @@ describe('desktop command list', () => {
       'mcp',
       'reload',
     ]);
-    expect(visible).toHaveLength(19);
+    expect(visible).toHaveLength(20);
     expect(visible.some((entry) => entry.name === 'plan' || entry.name === 'build')).toBe(false);
     expect(MAX_SLASH_ITEMS).toBeGreaterThanOrEqual(visible.length);
     expect(visible[visible.length - 1]?.name).toBe('reload');

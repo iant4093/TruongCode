@@ -66,6 +66,8 @@ export type KeymapActionId =
   | 'commandPalette'
   | 'searchCommands'
   | 'selectProject'
+  | 'selectDraftWorkspace'
+  | 'chooseDraftBranch'
   | 'attachFile'
   | 'goBack'
   | 'goForward'
@@ -345,6 +347,21 @@ export const KEYMAP_ACTIONS: readonly KeymapAction[] = [
     label: 'Next message',
     description: 'Go to the next user prompt',
     defaults: { mac: ['Mod+Alt+]'], other: ['Mod+Alt+]'] },
+  },
+  {
+    id: 'selectDraftWorkspace',
+    group: 'sessions',
+    label: 'Choose draft workspace',
+    description: 'Show worktrees for a new chat in a Git project',
+    defaults: { mac: ['Mod+Alt+O'], other: ['Mod+Alt+O'] },
+  },
+  {
+    id: 'chooseDraftBranch',
+    group: 'sessions',
+    label: 'Choose base branch',
+    description: 'Choose where a new worktree starts for a draft chat',
+    // Mod+Alt+B already belongs to Review on macOS and Browser on Windows.
+    defaults: { mac: ['Mod+Alt+Shift+B'], other: ['Mod+Alt+Shift+B'] },
   },
   {
     id: 'previousSession',
@@ -1470,9 +1487,11 @@ const DEFAULT_SWALLOW: { mac: Set<string>; other: Set<string> } = {
 function buildDefaultSwallow(isMac: boolean): Set<string> {
   const chords = new Set<string>();
   for (const action of KEYMAP_ACTIONS) {
-    // Arrow navigation defaults stay native when unbound so text selection and
-    // caret movement keep working in inputs.
+    // Keep text navigation and AltGr input native when these context-specific
+    // shortcuts are unbound. Draft defaults do not hide browser commands.
     if (
+      action.id === 'selectDraftWorkspace' ||
+      action.id === 'chooseDraftBranch' ||
       isComposerAction(action.id) ||
       action.id.startsWith('modelPreset') ||
       action.id === 'addFileSelection' ||
@@ -1791,7 +1810,9 @@ export function sanitizeKeymapOverrides(raw: unknown, isMac: boolean): KeymapOve
   // Keep assignments saved before these defaults existed. In particular,
   // Open project previously owned both Mod+O and Mod+Shift+O. Explicitly
   // unbind the new action if another saved action already uses its chord.
-  for (const id of ['selectProject', 'searchCommands', 'attachFile'] as const) {
+  for (const id of [
+    'selectProject', 'searchCommands', 'attachFile', 'selectDraftWorkspace', 'chooseDraftBranch',
+  ] as const) {
     if (candidate[id] !== undefined) continue;
     if (defaultsFor(id, isMac).some((key) => Object.entries(candidate).some(
       ([owner, list]) => owner !== 'terminalLeader' && list.includes(key),

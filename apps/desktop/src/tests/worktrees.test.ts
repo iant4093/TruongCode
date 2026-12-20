@@ -27,6 +27,7 @@ import {
   worktreeBadges,
   worktreeBaseLabel,
   worktreeBaseOptions,
+  worktreesForWorkspace,
   worktreeBranchLabel,
   worktreeBranchName,
   worktreeCanOpen,
@@ -68,6 +69,24 @@ function list(overrides: Partial<WorktreeList> = {}): WorktreeList {
     ...overrides,
   };
 }
+
+describe('worktree inventory ownership', () => {
+  it('accepts checkout subfolders and linked checkouts and rejects stale paths on both platforms', () => {
+    expect(worktreesForWorkspace(list(), '/work/truongcode/bin')).toBe(true);
+    expect(worktreesForWorkspace(list(), '/work/truongcode-copy')).toBe(false);
+    expect(worktreesForWorkspace(list(), '/work/truongcode/../other')).toBe(false);
+    expect(worktreesForWorkspace(list(), '')).toBe(false);
+    const linked = worktree('dev', { path: 'C:/work/linked', is_current: true });
+    const main = worktree('project', { is_main: true, path: 'C:/repo' });
+    const inventory = list({ repo_root: main.path, worktrees: [main, linked] });
+    expect(worktreesForWorkspace(inventory, 'C:\\work\\linked\\src')).toBe(true);
+    expect(worktreesForWorkspace(inventory, 'C:/repo')).toBe(false);
+    expect(worktreesForWorkspace(inventory, 'D:/work/linked')).toBe(false);
+    expect(worktreesForWorkspace(list({ worktrees: [linked, linked] }), linked.path)).toBe(false);
+    expect(worktreesForWorkspace(list({ worktrees: [{ ...linked, prunable: true }] }), linked.path)).toBe(false);
+    expect(worktreesForWorkspace(null, linked.path)).toBe(false);
+  });
+});
 
 describe('validateWorktreeName', () => {
   it('accepts strict ASCII slugs up to exactly 64 characters', () => {

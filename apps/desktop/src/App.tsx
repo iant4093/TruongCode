@@ -349,6 +349,8 @@ import {
 } from './lib/format';
 import {
   buildDesktopCommands,
+  desktopAction,
+  hasCommandControl,
   buildMcpPromptArguments,
   commandPrefill,
   directoryArgument,
@@ -401,7 +403,7 @@ import {
   resolveSidebarSessionTarget,
   type SidebarScopeMode,
 } from './lib/sidebarProjects';
-import { adjacentSessionId, fallbackSessionId, sessionSubtreeIds, sessionTitle } from './lib/sessions';
+import { adjacentSessionId, fallbackSessionId, sessionSubtreeIds, sessionTitle, validateSessionTitle } from './lib/sessions';
 import { buildSessionLinkIndex, selectMentionSessions } from './lib/sessionMentions';
 import {
   destination,
@@ -672,6 +674,9 @@ import {
 } from './lib/keymap';
 import {
   composerWorktreeControl,
+  worktreeBaseOptions,
+  worktreesForWorkspace,
+  type WorktreePickerTarget,
   worktreeCreatedToast,
   worktreeNameFromPath,
   worktreeStartupFailed,
@@ -904,7 +909,8 @@ interface AppState {
   paletteMode: PaletteMode;
   /** Rename session dialog (Ctrl+R, palette, `/rename`). */
   renameOpen: boolean;
-  renameSuggestion: TitleTarget | null;
+  renameTarget: TitleTarget | null;
+  renameSuggest: boolean;
   renameBusy: boolean;
   renameError: string | null;
   /** Host slash commands + workspace files for the composer popups. */
@@ -920,6 +926,7 @@ interface AppState {
   worktreesError: string | null;
   /** Trigger element of the open new-thread worktree picker (null when closed). */
   worktreeMenuAnchor: HTMLElement | null;
+  worktreeMenuTarget: WorktreePickerTarget;
   /** Busy worktree action: `create`, `remove:<path>` (null when idle). */
   worktreeBusy: string | null;
   worktreeCreateError: string | null;
@@ -1216,6 +1223,19 @@ function selectionTransition(cur: AppState, restoring = false): boolean {
     (cur.board.activeSessionId !== null && !!cur.pendingDelete?.hiddenIds.includes(cur.board.activeSessionId));
 }
 
+function ownsRename(s: AppState, target: TitleTarget): boolean {
+  return s.phase === 'ready' && !s.setupReconfigure && !s.workspaceBusy && !s.pendingSessionId &&
+    !isUpdateInFlight(s.update.phase) && !s.questions.pending.length && !s.secretRequests.pending.length &&
+    !currentPermission(s.board.permissions) && !selectionDisabledReason(s.board) &&
+    s.board.workspacePath === target.workspace && s.board.activeSessionId === target.session_id &&
+    s.board.activeSession?.title === target.title;
+}
+
+function unsafeTitle(title: string): string | null {
+  return hasCommandControl(title)
+    ? 'Use a single-line title without control characters.' : null;
+}
+
 function pickerBlocked(cur: AppState): string | undefined {
   if (cur.switchingEffort) return 'Applying reasoning effort';
   if (cur.selection || cur.pendingSessionId || cur.workspaceBusy ||
@@ -1390,7 +1410,8 @@ function initialAppState(): AppState {
     paletteOpen: false,
     paletteMode: 'all',
     renameOpen: false,
-    renameSuggestion: null,
+    renameTarget: null,
+    renameSuggest: false,
     renameBusy: false,
     renameError: null,
     composerMenu: null,
@@ -1400,6 +1421,7 @@ function initialAppState(): AppState {
     worktreesLoading: false,
     worktreesError: null,
     worktreeMenuAnchor: null,
+    worktreeMenuTarget: 'name',
     worktreeBusy: null,
     worktreeCreateError: null,
     worktreeActionError: null,
@@ -1627,6 +1649,7 @@ export function App() {
       }
       next = {
         ...next,
+        worktrees: null, worktreesError: null, worktreeSettings: null,
         accessModes: projectPending(next.accessModes, pending?.access),
         historyCursor: null, historyDraft: '', draftEffort: undefined,
         newThreadBaselineModelId: null,
@@ -1666,8 +1689,15 @@ export function App() {
     if (changedOwner) {
       next = {
         ...next, composerOwner: previous.composerOwner + 1, attachmentRead: null,
-        pendingAttachments: [], quotes: [],
-        renameOpen: false, renameSuggestion: null, renameBusy: false,
+        pendingAttachments: [], quotes: [], worktreeMenuAnchor: null,
+        renameOpen: false, renameTarget: null, renameSuggest: false, renameBusy: false,
+      };
+    }
+    if (next.renameTarget && ((!next.renameOpen && !next.renameBusy) ||
+        next.view !== previous.view || !ownsRename(next, next.renameTarget))) {
+      next = {
+        ...next, renameOpen: false, renameTarget: null, renameSuggest: false,
+        renameBusy: false, renameError: null,
       };
     }
     if (changedOwner || changedInputs(previous, next) ||
@@ -1719,16 +1749,6 @@ export function App() {
   // memory only. Switching sessions/tabs clears them so an image staged for
   // one thread can never be sent into another; a reload loses them by design.
   const attachFileRef = useRef<(() => Promise<void>) | null>(null);
-
-  const titleTarget = state.renameSuggestion;
-  const staleTitle = titleTarget && (titleTarget.session_id !== state.board.activeSessionId ||
-    titleTarget.workspace !== state.board.workspacePath ||
-    titleTarget.title !== state.board.activeSession?.title || state.board.busy);
-  useEffect(() => {
-    if (staleTitle) {
-      update((s) => ({ ...s, renameOpen: false, renameSuggestion: null, renameBusy: false }));
-    }
-  }, [staleTitle, update]);
 
   // T46: quote cards belong to the thread they were captured in and live in
   // memory only (same per-session containment as pending attachments). Switching
@@ -2715,7 +2735,7 @@ export function App() {
     flushPendingDeltas();
     const cur = ref.current;
     if (editingQuoteComment(cur.quotes) || cur.attachmentRead || cur.selection || cur.switchingEffort) return;
-    if (workerParentId(cur.board) !== null || cur.fast?.status === 'confirming' || consumeSpeedCommand(cur)) return;
+    if (workerParentId(cur.board) !== null || cur.fast?.status === 'confirming' || consumeDesktopAction(cur)) return;
     clearFast();
     if (consumeDirectoryCommand(cur)) return;
     if (consumeSetupCommand(cur)) return;
@@ -2830,7 +2850,7 @@ export function App() {
     flushPendingDeltas();
     const cur = ref.current;
     if (editingQuoteComment(cur.quotes) || cur.attachmentRead) return;
-    if (workerParentId(cur.board) !== null || cur.fast?.status === 'confirming' || consumeSpeedCommand(cur)) return;
+    if (workerParentId(cur.board) !== null || cur.fast?.status === 'confirming' || consumeDesktopAction(cur)) return;
     clearFast();
     if (consumeDirectoryCommand(cur)) return;
     if (consumeSetupCommand(cur)) return;
@@ -2966,7 +2986,7 @@ export function App() {
 
   /** Inline edit save; returns a user-facing error or null on success. */
   function handleEditQueued(id: string, text: string): string | null {
-    if (isSetupCommand(text)) return 'Run this local command directly in the composer.';
+    if (isSetupCommand(text) || desktopAction(text)) return 'Run this local command directly in the composer.';
     if (directoryArgument(text) !== undefined) return 'Run /cd directly in an idle chat.';
     const sessionId = ref.current.board.activeSessionId;
     const result = updateQueuedPrompt(queuesRef.current, sessionId, id, text);
@@ -2992,12 +3012,12 @@ export function App() {
   }
 
   // --- Composer menu (slash commands + @ workspace files) ------------------
-  // Older versions could queue raw /cd text. Leave it editable but never
-  // auto-send it or change a background chat's directory on the user's behalf.
+  // Keep raw commands in older queues editable. Never submit one to a
+  // model or run its action in a background chat.
   function holdQueuedLocalAction(text: string, sessionId: string | null): boolean {
-    if (isSetupCommand(text)) {
+    if (isSetupCommand(text) || desktopAction(text)) {
       heldQueuesRef.current.add(queueStorageKey(sessionId));
-      pushToast('warning', 'Use the composer directly to open a local setup action.');
+      pushToast('warning', 'A queued local command was paused. Run it directly in the composer.');
       return true;
     }
     if (directoryArgument(text) === undefined) return false;
@@ -3006,19 +3026,26 @@ export function App() {
     return true;
   }
 
-  // Intercept before send, queue or steer can compose attachments or quotes.
-  function consumeSpeedCommand(cur: AppState): boolean {
-    const alias = /^\/(fast|speed)$/i.exec(cur.draft.trim())?.[1]?.toLowerCase();
-    if (!alias || !fastTarget(cur.board)) return false;
+  // All three submission paths can bypass the popup (paste, Esc, mouse or
+  // remapped keys). A workspace template wins the exact token. A missing
+  // menu or unsupported local command must never turn into a prompt.
+  function consumeDesktopAction(cur: AppState): boolean {
+    const action = desktopAction(cur.draft);
+    if (!action) return false;
     if (!cur.composerMenu) {
       void refreshComposerMenu(true);
-      pushToast('info', 'Wait for workspace commands to load or use the speed control beside the model.');
+      pushToast('info', 'Wait for workspace commands to load, then try again.');
       return true;
     }
-    const builtin = buildDesktopCommands(cur.composerMenu, true)
-      .some((item) => item.builtin && item.name === alias);
-    if (builtin) toggleFast(true);
-    return builtin;
+    if (matchCustomCommandDraft(cur.draft, cur.composerMenu.commands)) return false;
+    const command = buildDesktopCommands(cur.composerMenu, true)
+      .find((item) => item.builtin && item.name === action.name);
+    if (!command || action.error) {
+      pushToast('info', action.error ?? 'Select the workspace command from the menu.');
+      return true;
+    }
+    handleComposerCommand(command, action.words);
+    return true;
   }
 
   function closeComposerSecret(editor: ComposerSecret | null) {
@@ -3139,10 +3166,11 @@ export function App() {
     if (!force && now - composerMenuAtRef.current < 1500) return;
     composerMenuAtRef.current = now;
     const sequence = ++composerMenuSequence.current;
+    const owner = ref.current.composerOwner;
     const workspace = ref.current.board.workspacePath;
     try {
       const menu = await getComposerMenu();
-      if (sequence !== composerMenuSequence.current) return;
+      if (sequence !== composerMenuSequence.current || owner !== ref.current.composerOwner) return;
       update((s) => (s.phase === 'ready' && s.board.workspacePath === workspace
         ? { ...s, composerMenu: menu } : s));
     } catch {
@@ -3194,6 +3222,7 @@ export function App() {
     if (customMatch !== null) {
       const text = expandCustomCommandTemplate(customMatch.template, customMatch.argsText);
       if (isSetupCommand(text)) return { error: 'Use a local setup command directly, outside a template.' };
+      if (desktopAction(text)) return { error: 'Run a local command directly, outside a template.' };
       return { text, overrides: commandOverridesForMatch(customMatch) };
     }
     const match = matchMcpPromptDraft(rawDraft, ref.current.composerMenu?.mcp_prompts ?? []);
@@ -3255,9 +3284,11 @@ export function App() {
   // T48: each load also reads the project-level startup script settings from
   // the base repo's `opencode.toml` (`get_worktree_settings`), in parallel with
   // the inventory so the startup card is ready with the list.
+  const worktreeTriggerRef = useRef<HTMLButtonElement>(null);
   const worktreesSeqRef = useRef(0);
   async function refreshWorktrees(reset = false): Promise<void> {
     if (ref.current.phase !== 'ready') return;
+    const workspace = ref.current.board.workspacePath;
     const seq = (worktreesSeqRef.current += 1);
     update((s) =>
       s.phase === 'ready'
@@ -3284,7 +3315,7 @@ export function App() {
       listWorktrees(),
       getWorktreeSettings(),
     ]);
-    if (seq !== worktreesSeqRef.current) return;
+    if (seq !== worktreesSeqRef.current || ref.current.board.workspacePath !== workspace) return;
     if (listResult.status === 'fulfilled') {
       const list = listResult.value;
       const settings = settingsResult.status === 'fulfilled' ? settingsResult.value : null;
@@ -5921,8 +5952,7 @@ export function App() {
     // Local composer actions consume no attachments. A custom command with
     // the same spelling takes precedence and does require validation.
     if (isSetupCommand(s.draft)) return { ...review, blocked: null };
-    if (!match && (directoryArgument(s.draft) !== undefined ||
-        (/^\/(fast|speed)$/i.test(s.draft.trim()) && fastTarget(s.board)))) {
+    if (!match && (directoryArgument(s.draft) !== undefined || desktopAction(s.draft))) {
       return { ...review, blocked: null };
     }
     return review;
@@ -5932,7 +5962,7 @@ export function App() {
     flushPendingDeltas();
     const cur = ref.current;
     if (editingQuoteComment(cur.quotes) || cur.attachmentRead || cur.selection || cur.switchingEffort) return;
-    if (workerParentId(cur.board) !== null || cur.fast?.status === 'confirming' || consumeSpeedCommand(cur)) return;
+    if (workerParentId(cur.board) !== null || cur.fast?.status === 'confirming' || consumeDesktopAction(cur)) return;
     const speed = source !== 'queue-fallback' && !cur.draft.trimStart().startsWith('/') ? cur.fast : null;
     if (!speed) clearFast();
     if (consumeDirectoryCommand(cur)) return;
@@ -6289,7 +6319,7 @@ export function App() {
   }
 
   /** A synchronous refusal lets the composer keep an unaccepted @mention. */
-  function changeSelection(request: SelectionRequest, revision: number): boolean {
+  function changeSelection(request: SelectionRequest, revision: number, slash?: AppState): boolean {
     flushPendingDeltas();
     const cur = ref.current;
     if (cur.selectionRevision !== revision || pickerBlocked(cur) || cur.modelPickerOpen ||
@@ -6300,11 +6330,11 @@ export function App() {
     if (!ownsSelection(cur.board, selection)) return false;
     update((s) => ({ ...s, selection }));
     if (ref.current.selection !== selection) return false;
-    void finishSelection(selection);
+    void finishSelection(selection, slash);
     return true;
   }
 
-  async function finishSelection(selection: ModelSelection): Promise<void> {
+  async function finishSelection(selection: ModelSelection, slash?: AppState): Promise<void> {
     const { request, target } = selection;
     try {
       let snapshot: WorkspaceSnapshot;
@@ -6330,6 +6360,7 @@ export function App() {
       const draftEffort = board === current.board ? current.draftEffort
         : request.kind === 'restore' ? request.selection.effort
         : request.kind === 'model' && request.preset ? request.preset.effort ?? 'default' : undefined;
+      if (slash && board !== current.board && sameSubmission(slash, current)) handleDraftChange('');
       update((s) => ({ ...s, board, selection: null, draftEffort }));
       if (board === current.board || request.kind === 'restore') return;
       if (request.kind === 'agent') {
@@ -7811,7 +7842,38 @@ export function App() {
   // work runs through the host's list/create/remove commands; opening a
   // worktree reuses the exact open_workspace flow above (submitWorkspace) so
   // tabs/drafts/models/snapshots behave like any project switch.
-  function openWorktreeMenu(anchor: HTMLElement) {
+  function draftWorktreeBlocked(s: AppState): string | undefined {
+    const { board } = s;
+    if (s.view !== 'workbench' || board.activeSessionId !== null || board.activeSession ||
+        board.turns.length || s.shellMode) return 'Start a new chat first';
+    if (board.busy || board.cancelling || runningSessionIdsOf(board).length) return 'Wait for running turns to finish';
+    if (!workbenchInputAvailable(s, true) || s.worktreeSettingsSaving || s.worktreeBusy ||
+        s.sendingTurnId || sendInFlightRef.current || mcpPromptBusyRef.current || firstSendRef.current ||
+        s.workspaceDock.expanded) return 'Another action is in progress';
+    if (s.pendingAttachments.length || s.quotes.length || s.attachmentRead) return 'Send or remove staged context first';
+    if (s.draft && draftAt(draftBookRef.current, board.workspacePath)?.text !== s.draft) {
+      return 'Save or clear this draft first';
+    }
+    if (s.worktreesLoading) return 'Loading worktrees';
+    if (s.worktreesError || !worktreesForWorkspace(s.worktrees, board.workspacePath)) {
+      return 'Open a Git project with an available checkout';
+    }
+    return undefined;
+  }
+
+  /** Both shortcuts open the same picker as the composer button. Recheck the
+   * live owner and inventory before dismissing a palette or acting on its row. */
+  function openDraftWorktree(target: 'location' | 'branch', fromPalette = false): boolean {
+    const cur = ref.current;
+    const anchor = worktreeTriggerRef.current;
+    if (cur.paletteOpen !== fromPalette || cur.composerOwner !== state.composerOwner ||
+        cur.worktreeMenuAnchor || !anchor?.isConnected || anchor.disabled || draftWorktreeBlocked(cur)) return false;
+    if (fromPalette) closePalette(false);
+    openWorktreeMenu(anchor, target);
+    return true;
+  }
+
+  function openWorktreeMenu(anchor: HTMLElement, target: WorktreePickerTarget = 'name') {
     const cur = ref.current;
     if (
       cur.phase !== 'ready' ||
@@ -7831,6 +7893,7 @@ export function App() {
     update((s) => ({
       ...s,
       worktreeMenuAnchor: anchor,
+      worktreeMenuTarget: target,
       worktreeCreateError: null,
       worktreeActionError: null,
       projectMenuAnchor: null,
@@ -7868,6 +7931,14 @@ export function App() {
     );
   }
 
+  function currentWorktreePicker(): boolean {
+    const cur = ref.current;
+    return !!cur.worktreeMenuAnchor?.isConnected && cur.worktreeMenuAnchor === state.worktreeMenuAnchor &&
+      cur.composerOwner === state.composerOwner && cur.worktrees === state.worktrees &&
+      !cur.worktreesLoading && !cur.worktreesError && worktreesForWorkspace(cur.worktrees, cur.board.workspacePath) &&
+      (cur.worktreeMenuTarget === 'name' || !draftWorktreeBlocked(cur));
+  }
+
   /** Open a listed worktree through the shared project/workspace switch flow. */
   function handleSelectWorktree(path: string) {
     if (worktreeSwitchBlocked()) return;
@@ -7900,6 +7971,8 @@ export function App() {
     if (
       worktreeSwitchBlocked() ||
       cur.board.busy ||
+      (surface === 'menu' && (!currentWorktreePicker() || !cur.worktreeSettings ||
+        !worktreeBaseOptions(cur.worktrees?.branches ?? []).some((option) => option.value === base))) ||
       cur.board.workspacePath.trim().length === 0
     ) {
       return false;
@@ -7915,7 +7988,9 @@ export function App() {
       update((s) => ({
         ...s,
         worktreeBusy: null,
-        worktreeCreateError: describeError(reason),
+        worktreeCreateError: s.board.workspacePath === cur.board.workspacePath &&
+          (surface !== 'menu' || (s.composerOwner === cur.composerOwner && s.worktreeMenuAnchor === cur.worktreeMenuAnchor))
+          ? describeError(reason) : null,
       }));
       return false;
     }
@@ -7927,7 +8002,12 @@ export function App() {
       startup.status === 'skipped'
         ? null
         : { worktree: info.name, path: info.path, repoRoot: '', result: startup };
-    await refreshWorktrees(false);
+    if (ref.current.board.workspacePath === cur.board.workspacePath) await refreshWorktrees(false);
+    if (ref.current.board.workspacePath !== cur.board.workspacePath) {
+      update((s) => ({ ...s, worktreeBusy: null }));
+      pushToast(toast.kind, toast.text);
+      return false;
+    }
     // The report is scoped to the repository that ran the script (the base
     // repo stays the same when opening the new worktree). A skipped run clears
     // any older report so it never looks current.
@@ -7948,6 +8028,21 @@ export function App() {
     if (surface === 'settings') {
       update((s) => ({ ...s, worktreeBusy: null, worktreeCreateError: null }));
       pushToast(toast.kind, toast.text, toastExtras);
+      return true;
+    }
+    // A startup script can take long enough for the user to dismiss the
+    // picker, edit the draft or change chats. Creation is already complete.
+    // Only follow it into the checkout while the initiating picker still
+    // owns the unchanged composer and Git confirms the returned location.
+    const latest = { ...ref.current, worktreeBusy: null };
+    if (!latest.worktreeMenuAnchor?.isConnected || latest.worktreeMenuAnchor !== cur.worktreeMenuAnchor ||
+        latest.composerOwner !== cur.composerOwner || latest.composerRevision !== cur.composerRevision ||
+        latest.paletteOpen || !workbenchInputAvailable(latest, true) ||
+        (cur.worktreeMenuTarget !== 'name' && draftWorktreeBlocked(latest)) ||
+        latest.worktreesLoading || !worktreesForWorkspace(latest.worktrees, latest.board.workspacePath) ||
+        !latest.worktrees?.worktrees.some((row) => row.path === info.path && !row.is_current && !row.prunable)) {
+      update((s) => ({ ...s, worktreeBusy: null }));
+      pushToast(toast.kind, toast.text + ' Open it from Worktrees.', toastExtras);
       return true;
     }
     // Keep the picker open (and its inline error visible) when the new
@@ -8538,12 +8633,12 @@ export function App() {
     return s.terminalOpen && workbenchInputAvailable(s);
   }
 
-  function workbenchInputAvailable(s: AppState): boolean {
+  function workbenchInputAvailable(s: AppState, draftPicker = false): boolean {
     return !navigationLocked(s) && s.view === 'workbench' && !s.worktreeBusy &&
       !s.permissionPending && !s.board.permissions.length && !s.questions.pending.length && !s.usageSession &&
-      !s.secretRequests.pending.length && !s.findOpen && !s.fileViewerOpen && !s.paletteOpen &&
+      !s.secretRequests.pending.length && !s.findOpen && !s.fileViewerOpen && (!s.paletteOpen || draftPicker) &&
       !s.quickOpenOpen && !s.modelPickerOpen && !s.mcpPickerOpen && !s.messageNavSession &&
-      !s.sessionMenu && !s.projectMenuAnchor && !s.worktreeMenuAnchor && !s.renameOpen &&
+      !s.sessionMenu && !s.projectMenuAnchor && (!s.worktreeMenuAnchor || draftPicker) && !s.renameOpen &&
       !s.rewindTarget && !s.moveTarget && !s.deleteTarget && !s.diagnostics && !s.artifactLibrary &&
       s.fast?.status !== 'confirming';
   }
@@ -9672,6 +9767,10 @@ export function App() {
       case 'open-project': return switchPalette('quick');
       case 'search-commands': return switchPalette('commands');
       case 'select-project': return switchPalette('projects');
+      case 'select-draft-workspace':
+      case 'choose-draft-branch':
+        openDraftWorktree(id === 'select-draft-workspace' ? 'location' : 'branch', true);
+        return;
       case 'archived-sessions': return switchPalette('archived');
       case 'search-closed-tabs': return switchPalette('closed');
     }
@@ -9941,67 +10040,82 @@ export function App() {
     if (!cur.board.turns.some((turn) => turn.request && !turn.steerPending)) return 'Send a prompt first';
   }
 
+  function renameTarget(cur: AppState): TitleTarget | null {
+    const session = cur.board.activeSession;
+    if (!session || cur.renameBusy || cur.renameOpen || !cur.board.activeSessionId ||
+        cur.phase !== 'ready' || settingsActionLocked(cur) || selectionDisabledReason(cur.board) ||
+        workerParentId(cur.board) !== null || sendInFlightRef.current) return null;
+    return { session_id: session.id, workspace: cur.board.workspacePath, title: session.title };
+  }
+
   function handleOpenRename(suggest = false) {
     const cur = ref.current;
     if (suggest && titleGenerationBlocked(cur)) return;
-    if (cur.phase !== 'ready' || isUpdateInFlight(cur.update.phase) || cur.resyncing) return;
-    if (cur.board.activeSessionId === null) {
-      pushToast('info', 'Start a conversation before renaming.');
+    const target = renameTarget(cur);
+    if (!target) {
+      pushToast('info', 'Open an idle primary chat before renaming.');
       return;
     }
     update((s) => ({
-      ...s,
-      paletteOpen: false,
-      renameOpen: true,
-      renameSuggestion: suggest && cur.board.activeSession ? {
-        session_id: cur.board.activeSession.id,
-        workspace: cur.board.workspacePath,
-        title: cur.board.activeSession.title,
-      } : null,
-      renameBusy: false,
-      renameError: null,
-      projectMenuAnchor: null,
-      sessionMenu: null,
+      ...s, paletteOpen: false, renameOpen: true, renameTarget: target,
+      renameSuggest: suggest, renameBusy: false, renameError: null,
+      projectMenuAnchor: null, sessionMenu: null,
     }));
   }
 
-  function closeRename() {
-    if (ref.current.renameBusy) return;
+  function closeRename(target: TitleTarget | null) {
+    if (ref.current.renameBusy || ref.current.renameTarget !== target) return;
     update((s) => ({
-      ...s,
-      renameOpen: false,
-      renameSuggestion: null,
-      renameError: null,
-      focusSignal: s.focusSignal + 1,
+      ...s, renameOpen: false, renameTarget: null, renameSuggest: false,
+      renameError: null, focusSignal: s.focusSignal + 1,
     }));
   }
 
-  async function submitRename(title: string) {
+  // The same title/owner compare-and-swap protects the plain dialog,
+  // generated suggestions and an inline /rename. Never replace the transcript
+  // or a later title with a snapshot that completed in the background.
+  async function submitRename(title: string, target: TitleTarget | null, inline?: AppState) {
     const cur = ref.current;
-    if (cur.renameBusy || !cur.renameOpen) return;
-    update((s) => ({ ...s, renameBusy: true, renameError: null }));
+    if (!target || cur.renameBusy || !ownsRename(cur, target) ||
+        (inline ? cur !== inline : !cur.renameOpen || cur.renameTarget !== target)) return;
+    const problem = validateSessionTitle(title) ?? unsafeTitle(title);
+    if (problem) {
+      if (inline) pushToast('info', problem);
+      else update((s) => ({ ...s, renameError: problem }));
+      return;
+    }
+    update((s) => ({ ...s, renameBusy: true, renameTarget: target, renameError: null }));
+    if (ref.current.renameTarget !== target) return;
     try {
-      const snapshot = await renameSession(title, cur.renameSuggestion ?? undefined);
-      if (!sameComposerOrigin(cur.board, ref.current.board)) return;
+      const snapshot = await renameSession(title, target);
+      const current = ref.current;
+      if (current.renameTarget !== target) return;
+      const renamed = snapshot.session;
+      if (snapshot.workspace_path !== target.workspace || renamed?.id !== target.session_id ||
+          renamed.parent_id !== null || renamed.title !== title) {
+        throw new Error('The chat changed. Reopen it to check the title.');
+      }
+      if (inline && sameSubmission(inline, current)) handleDraftChange('');
       update((s) => ({
         ...s,
-        board: stateFromSnapshot(snapshot, s.board),
-        renameOpen: false,
-        renameSuggestion: null,
-        renameBusy: false,
-        renameError: null,
-        focusSignal: s.focusSignal + 1,
+        board: applyAgentEvent(s.board, {
+          type: 'session_updated', session_id: target.session_id, title,
+          updated_at: Math.max(renamed.updated_at, s.board.activeSession?.updated_at ?? 0),
+        }),
+        renameOpen: false, renameTarget: null, renameSuggest: false,
+        renameBusy: false, renameError: null, focusSignal: s.focusSignal + 1,
       }));
       void refreshProjects(true);
       void refreshHomeOverview(true);
       pushToast('success', 'Session renamed.');
     } catch (reason) {
-      if (!sameComposerOrigin(cur.board, ref.current.board)) return;
-      update((s) => ({
-        ...s,
-        renameBusy: false,
-        renameError: describeError(reason),
-      }));
+      if (ref.current.renameTarget !== target) return;
+      if (inline) {
+        update((s) => ({ ...s, renameBusy: false, renameTarget: null }));
+        pushToast('error', 'Could not rename the chat. Check its current title and try again.');
+      } else {
+        update((s) => ({ ...s, renameBusy: false, renameError: describeError(reason) }));
+      }
     }
   }
 
@@ -10867,17 +10981,76 @@ export function App() {
   // focus and delegate to the existing handlers so backend logic is not
   // duplicated. Mutating commands stay guarded while busy/locked and explain
   // why with a toast.
-  function handleComposerCommand(command: ComposerCommand) {
+  function handleAgentCommand(cur: AppState, name: string) {
+    if (cur.board.mode === 'explore') {
+      pushToast('info', 'Switch to a primary chat before choosing an agent.');
+      return;
+    }
+    const agents = cur.board.agents.filter((item) => item.mode === 'primary' || item.mode === 'all');
+    if (cur.board.agent !== 'build' && !agents.some((item) => item.name === cur.board.agent)) {
+      pushToast('info', 'The selected agent is unavailable. Refresh the workspace first.');
+      return;
+    }
+    const next = name || nextAgentId(cur.board.agent, agents);
+    if (!next) {
+      pushToast('info', 'No custom primary agents are loaded in this workspace.');
+      return;
+    }
+    if (next !== 'build' && !agents.some((item) => item.name === next)) {
+      pushToast('info', 'Choose an available primary agent or use /agent build.');
+      return;
+    }
+    if (next === cur.board.agent) {
+      handleDraftChange('');
+      return;
+    }
+    if (!changeSelection({ kind: 'agent', agent: next }, cur.selectionRevision, cur)) {
+      pushToast('info', 'Wait for this chat to become idle before switching agents.');
+    }
+  }
+
+  function handleComposerCommand(command: ComposerCommand, words = '') {
     const cur = ref.current;
-    if (cur.phase !== 'ready') return;
+    if (!workbenchInputAvailable(cur) || cur.shellMode || cur.attachmentRead ||
+        editingQuoteComment(cur.quotes) || workerParentId(cur.board) !== null ||
+        sendInFlightRef.current || mcpPromptBusyRef.current || cur.renameBusy) return;
     if (command.builtin && (command.name === 'secret' || command.name === 'connect')) {
       consumeSetupCommand(cur, command.name);
       return;
     }
-    if (command.builtin && (command.name === 'fast' || command.name === 'speed')) {
-      if (cur.composerMenu && buildDesktopCommands(cur.composerMenu, true)
-        .some((item) => item.builtin && item.name === command.name)) toggleFast(true);
-      return;
+    if (command.builtin) {
+      if (!cur.composerMenu && ['agent', 'rename', 'fast', 'speed'].includes(command.name)) {
+        void refreshComposerMenu(true);
+        pushToast('info', 'Wait for workspace commands to load, then try again.');
+        return;
+      }
+      if (!buildDesktopCommands(cur.composerMenu, true)
+        .some((item) => item.builtin && item.name === command.name)) return;
+      const busy = selectionDisabledReason(cur.board);
+      if (busy && !['terminal', 'open', 'settings', 'mcp'].includes(command.name)) {
+        pushToast('info', 'Wait for the running turn to finish before using /' + command.name + '.');
+        return;
+      }
+      if (['new', 'fork', 'import'].includes(command.name) &&
+          (cur.pendingAttachments.length || cur.quotes.length)) {
+        pushToast('info', 'Send or remove staged context before switching chats.');
+        return;
+      }
+      if (command.name === 'fast' || command.name === 'speed') {
+        if (fastTarget(cur.board)) toggleFast(true);
+        else pushToast('info', 'Fast mode is unavailable for this model.');
+        return;
+      }
+      if (command.name === 'agent') {
+        handleAgentCommand(cur, words);
+        return;
+      }
+      if (command.name === 'rename' && words) {
+        const target = renameTarget(cur);
+        if (!target) pushToast('info', 'Open an idle primary chat before renaming.');
+        else void submitRename(words, target, cur);
+        return;
+      }
     }
     clearFast();
     // T57: choosing an MCP prompt row inserts `/server:prompt ` into the draft
@@ -11653,6 +11826,16 @@ export function App() {
       cur.resyncing ||
       isUpdateInFlight(cur.update.phase);
 
+    if (action === 'selectDraftWorkspace' || action === 'chooseDraftBranch') {
+      if (busyGuard || event.repeat || event.getModifierState?.('AltGraph') ||
+          /^(Dead|Process|Unidentified|Compose)$/.test(event.key)) return;
+      const target = event.target instanceof Element ? event.target : document.activeElement;
+      if (target?.closest('input, select, textarea:not(.composer-input), [contenteditable], .xterm, [role="dialog"], [role="menu"]') ||
+          document.querySelector('.composer-popup, .plus-menu, .composer-access-menu, .dropdown-menu, [aria-modal="true"]')) return;
+      if (openDraftWorktree(action === 'selectDraftWorkspace' ? 'location' : 'branch')) event.preventDefault();
+      return;
+    }
+
     // Alt+Up / Alt+Down by default: previous / next top-level session in this
     // workspace (editable). Skipped inside text fields so it never steals
     // paragraph/word navigation, and blocked while a session row menu or busy
@@ -12100,15 +12283,24 @@ export function App() {
   const onReasoningEffortStable = useCallback((effort: ReasoningEffort | null) => {
     void handleSelectReasoningEffort(effort);
   }, [displayedEffort, state.selectionRevision]);
+  // A click rendered before an owner, input, catalog or selection change
+  // cannot run against the replacement draft, even on an A → B → A switch.
+  const ownsAction = useCallback(() => {
+    const current = ref.current;
+    return state.composerOwner === current.composerOwner &&
+      state.composerRevision === current.composerRevision &&
+      state.selectionRevision === current.selectionRevision &&
+      state.composerMenu === current.composerMenu;
+  }, [state.composerOwner, state.composerRevision, state.selectionRevision, state.composerMenu]);
   const onSendStable = useCallback((source?: DirectSubmit) => {
-    void handleSend(source);
-  }, []);
+    if (ownsAction()) void handleSend(source);
+  }, [ownsAction]);
   const onQueueStable = useCallback((intent?: QueueIntent) => {
-    void handleQueueDraft(intent);
-  }, []);
+    if (ownsAction()) void handleQueueDraft(intent);
+  }, [ownsAction]);
   const onSteerStable = useCallback((intent?: 'in-place') => {
-    void handleSteerDraft(intent);
-  }, []);
+    if (ownsAction()) void handleSteerDraft(intent);
+  }, [ownsAction]);
   const onQueueRemoveStable = useCallback((id: string) => {
     handleRemoveQueued(id);
   }, []);
@@ -12128,8 +12320,8 @@ export function App() {
     void handleCancel();
   }, []);
   const onComposerCommandStable = useCallback((command: ComposerCommand) => {
-    handleComposerCommand(command);
-  }, []);
+    if (ownsAction()) handleComposerCommand(command);
+  }, [ownsAction]);
 
   // T72: leaving the workbench (Home / Search / Settings) closes the dock when
   // Review is the showing tab, so returning to a session never resurrects a
@@ -13014,7 +13206,17 @@ export function App() {
   const selectionBlocked = pickerBlocked(state);
   const reasoningBlocked = effortBlocked(state);
   const speedBlocked = offersFast ? fastBlocked(state) : undefined;
+  const draftBlocked = draftWorktreeBlocked(state);
+  const draftShortcut = (id: 'selectDraftWorkspace' | 'chooseDraftBranch') => {
+    const binding = currentKeymap.bindings[id][0];
+    return binding ? formatChord(binding, IS_MAC_PLATFORM) : '';
+  };
   const paletteCommandList = state.paletteOpen ? paletteCommands({
+    draftWorktree: state.view === 'workbench' && !board.activeSessionId ? {
+      workspace: draftShortcut('selectDraftWorkspace'),
+      branch: draftShortcut('chooseDraftBranch'),
+      blocked: draftBlocked,
+    } : undefined,
     fast: offersFast ? { armed: state.fast?.status === 'armed', blocked: speedBlocked } : undefined,
     artifactsBlocked: artifactsBlocked(state),
     diagnosticsBlocked: diagnosticsBlocked(state),
@@ -13073,6 +13275,10 @@ export function App() {
     projectSwitchLocked || state.workspaceBusy || state.worktreeBusy !== null;
   const worktreeMutateLocked = worktreeSwitchLocked || board.busy;
   const worktreeControl = composerWorktreeControl(state.worktrees, state.worktreesError);
+  const pickerOpen = state.worktreeMenuAnchor !== null;
+  const staleWorktrees = pickerOpen && state.worktrees !== null &&
+    !worktreesForWorkspace(state.worktrees, board.workspacePath);
+  const draftPickerBlocked = pickerOpen && state.worktreeMenuTarget !== 'name' && !!draftBlocked;
   // T46: quote cards never satisfy the send rule; `hasSendablePrompt` is the
   // shared pure predicate (raw prompt text or image attachments), used by
   // Composer's Send/Enter/Queue enablement and App's handleSend guard too.
@@ -14320,6 +14526,8 @@ export function App() {
               worktreeTitle={worktreeControl.title}
               worktreeActive={worktreeControl.active}
               worktreeMenuOpen={state.worktreeMenuAnchor !== null}
+              worktreeTriggerRef={worktreeTriggerRef}
+              worktreeCommandsAvailable={!draftBlocked && !pickerOpen && !state.paletteOpen}
               worktreeDisabled={worktreeSwitchLocked}
               onOpenWorktreeMenu={onOpenWorktreeMenuStable}
               commands={composerCommands}
@@ -14900,19 +15108,25 @@ export function App() {
         state.view === 'workbench' && (
           <WorktreeMenu
             anchor={state.worktreeMenuAnchor}
-            list={state.worktrees}
+            target={state.worktreeMenuTarget}
+            list={staleWorktrees ? null : state.worktrees}
             loading={state.worktreesLoading}
-            error={state.worktreesError}
+            error={staleWorktrees ? 'These checkouts no longer match this workspace. Refresh the list.' : state.worktreesError}
             busy={state.worktreeBusy}
             createError={state.worktreeCreateError}
-            switchLocked={worktreeSwitchLocked}
+            switchLocked={worktreeSwitchLocked || draftPickerBlocked}
             createLocked={worktreeMutateLocked}
+            settingsUnavailable={!state.worktreeSettings && !state.worktreeSettingsLoading}
             startupConfigured={
               state.worktreeSettings !== null &&
               state.worktreeSettings.startup.trim().length > 0
             }
             onRefresh={() => void refreshWorktrees(false)}
-            onOpen={handleSelectWorktree}
+            onOpen={(path) => {
+              if (!currentWorktreePicker()) return;
+              const row = ref.current.worktrees?.worktrees.find((item) => item.path === path);
+              if (row && !row.is_current && !row.prunable) handleSelectWorktree(row.path);
+            }}
             onCreate={(name, base) => handleCreateWorktree(name, base, 'menu')}
             onClose={closeWorktreeMenu}
           />
@@ -15168,15 +15382,15 @@ export function App() {
         />
       )}
 
-      {state.renameOpen && !staleTitle && state.phase === 'ready' && (
+      {state.renameOpen && state.renameTarget && (
         <RenameSessionModal
           key={board.activeSessionId ?? 'no-session'}
-          suggestion={state.renameSuggestion}
-          currentTitle={board.activeSession?.title ?? ''}
+          suggestion={state.renameSuggest ? state.renameTarget : null}
+          currentTitle={state.renameTarget.title}
           busy={state.renameBusy}
           error={state.renameError}
-          onCancel={closeRename}
-          onSubmit={submitRename}
+          onCancel={() => closeRename(state.renameTarget)}
+          onSubmit={(title) => submitRename(title, state.renameTarget)}
         />
       )}
 

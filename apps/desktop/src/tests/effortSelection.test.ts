@@ -4,7 +4,8 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { setReasoningEffort, type AgentEvent, type WorkspaceSnapshot } from '../contract';
-import { draftStorageKey, saveDrafts } from '../lib/drafts';
+import { draftStorageKey, loadPromptHistory, saveDrafts } from '../lib/drafts';
+import { loadQueueStore } from '../lib/followups';
 import { draftAt, loadWorkspaceDrafts, saveWorkspaceDrafts } from '../lib/workspaceDrafts';
 import {
   applyEffortSelection, effortDisabledReason, effortOwner, ownsEffortSelection,
@@ -280,6 +281,134 @@ describe('desktop reasoning controls', () => {
     expect(bridge.change.mock.calls).toEqual([['set_model', { modelId: 'override', target }]]);
     expect(agent().dataset.agent).toBe('build');
     expect(draft()).toBe('Current draft');
+  });
+
+  async function typeCommand(text: string) {
+    const input = container.querySelector<HTMLTextAreaElement>('.composer-input')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, text);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    return input;
+  }
+
+  async function submitCommand(input: HTMLTextAreaElement, key = 'Enter', altKey = false) {
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key, altKey, bubbles: true, cancelable: true }));
+    });
+  }
+
+  function expectLocalAction() {
+    expect(bridge.invoke.mock.calls.filter(([cmd]) =>
+      ['send_prompt', 'send_prompt_to_session', 'steer_prompt', 'invoke_mcp_prompt', 'cancel_turn'].includes(cmd)))
+      .toEqual([]);
+    expect(loadQueueStore()).toEqual({});
+    expect(loadPromptHistory()).toEqual([]);
+  }
+
+  it('cycles and targets a primary through the slash row, Send and dismissed keyboard paths', async () => {
+    await mount({ running_session_ids: [other.id], running_session_id: other.id });
+    bridge.change.mockResolvedValueOnce(build).mockResolvedValueOnce(custom).mockResolvedValueOnce(build);
+    await typeCommand('/agent');
+    expect(container.querySelector('.composer-popup-row.is-active')?.textContent).toContain('/agent');
+    await click('.composer-popup-row.is-active');
+    expect(draft()).toBe('');
+    expect(agent().dataset.agent).toBe('build');
+    await typeCommand('/agent coach');
+    await click('[aria-label="Send prompt"]');
+    expect(draft()).toBe('');
+    const input = await typeCommand('/agent');
+    await submitCommand(input, 'Escape');
+    await submitCommand(input, 'Enter', true);
+    expect(bridge.change.mock.calls).toEqual([
+      ['set_agent', { agentId: 'build', target }],
+      ['set_agent', { agentId: 'coach', target: { ...target, agent: 'build', model: owner.model_id } }],
+      ['set_agent', { agentId: 'build', target }],
+    ]);
+    expectLocalAction();
+  });
+
+  it('applies /agent to the unsent draft and preserves a subsequent edit during the request', async () => {
+    await mount({ session: null });
+    let finish!: (value: WorkspaceSnapshot) => void;
+    bridge.change.mockImplementationOnce(() => new Promise((done) => { finish = done; }));
+    const input = await typeCommand('/agent build');
+    await submitCommand(input);
+    expect(bridge.change).toHaveBeenCalledWith('set_agent', { agentId: 'build', target: { ...target, session_id: null } });
+    await typeCommand('New work');
+    await act(async () => finish({ ...build, session: null }));
+    expect(agent().dataset.agent).toBe('build');
+    expect(draft()).toBe('New work');
+    expectLocalAction();
+  });
+
+  it.each([owner.id, worker.id])('never queues or steers a local slash action while %s runs', async (id) => {
+    await mount({ busy: id === owner.id, running_session_id: id, running_session_ids: [id] });
+    for (const command of ['/agent', '/agent build', '/rename Different', '/model', '/reload']) {
+      const input = await typeCommand(command);
+      await submitCommand(input);
+      await submitCommand(input, 'Enter', true);
+      expect(draft()).toBe(command);
+    }
+    expect(bridge.change).not.toHaveBeenCalled();
+    expect(bridge.invoke.mock.calls.filter(([cmd]) => ['rename_session', 'reload_workspace'].includes(cmd))).toEqual([]);
+    expect(container.querySelector('.model-picker-action')).toBeNull();
+    expectLocalAction();
+  });
+
+  it('refuses unknown agents, hidden workers and unsupported inline arguments without a fallback', async () => {
+    await mount({ agents: [{ ...custom.agents![0], name: 'research', mode: 'subagent' }, ...custom.agents!] });
+    for (const command of ['/agent missing', '/agent research', '/agent build extra', '/model invalid',
+      '/fast now', '/terminal command', '/new hello', '/rename first\nsecond', '/rename hi\u202etest']) {
+      await submitCommand(await typeCommand(command));
+      expect(draft()).toBe(command);
+    }
+    expect(bridge.change).not.toHaveBeenCalled();
+    expect(bridge.invoke.mock.calls.filter(([cmd]) => ['rename_session', 'begin_new_thread'].includes(cmd))).toEqual([]);
+    expectLocalAction();
+  });
+
+  it('does not clear rejected /agent text or apply a late result after leaving and returning', async () => {
+    await mount();
+    bridge.change.mockRejectedValueOnce(Error('agent unavailable'));
+    const input = await typeCommand('/agent build');
+    await submitCommand(input);
+    expect(draft()).toBe('/agent build');
+    let finish!: (value: WorkspaceSnapshot) => void;
+    bridge.change.mockImplementationOnce(() => new Promise((done) => { finish = done; }));
+    await submitCommand(input);
+    await open(other.id);
+    await open(owner.id);
+    await act(async () => finish(build));
+    expect(agent().dataset.agent).toBe('coach');
+    expect(draft()).toBe('/agent build');
+    expectLocalAction();
+  });
+
+  it('does not apply a delayed ordinary rename after leaving and reopening the same chat', async () => {
+    await mount();
+    const original = bridge.invoke.getMockImplementation()!;
+    let finish!: (value: WorkspaceSnapshot) => void;
+    bridge.invoke.mockImplementation(async (command, ...args) => command === 'rename_session'
+      ? new Promise((done) => { finish = done; }) : original(command, ...args));
+    await shortcut('r', 'KeyR');
+    const title = container.querySelector<HTMLInputElement>('#rename-title-input')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(title, 'Delayed title');
+      title.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await click('.rename-dialog [type=submit]');
+    expect(bridge.invoke).toHaveBeenCalledWith('rename_session', {
+      title: 'Delayed title',
+      expected: { workspace: target.workspace, session_id: owner.id, title: owner.title },
+    });
+    await open(other.id);
+    await open(owner.id);
+    await shortcut('r', 'KeyR');
+    await act(async () => finish({ ...custom, session: { ...owner, title: 'Delayed title' } }));
+    expect(container.querySelector<HTMLInputElement>('#rename-title-input')?.value).toBe(owner.title);
+    expect(container.textContent).not.toContain('Delayed title');
+    expectLocalAction();
   });
 
   it('binds the custom agent picker and keyboard cycle to the latest effective model', async () => {

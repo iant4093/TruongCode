@@ -273,6 +273,7 @@ describe('Composer — per-chat access control (T60)', () => {
       'secret',
       'connect',
       'model',
+      'agent',
       'rename',
       'export',
       'import',

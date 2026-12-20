@@ -17013,6 +17013,9 @@ html[data-resolved-scheme='light'] .composer-worktree-switcher.is-worktree-activ
 }
 
 .worktree-menu-section-label {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
   padding: 4px 8px 3px;
   color: var(--text-muted);
   font-size: 10.5px;
@@ -17026,12 +17029,47 @@ html[data-resolved-scheme='light'] .composer-worktree-switcher.is-worktree-activ
   display: flex;
   flex-direction: column;
   gap: 2px;
+  min-height: 68px;
   max-height: 196px;
   overflow-y: auto;
   padding-right: 1px;
 }
 
+.worktree-menu-section-label span {
+  text-transform: none;
+  letter-spacing: normal;
+}
+
+.worktree-menu[data-target='location'] .worktree-menu-list:has(button:nth-child(2)) {
+  min-height: 136px;
+}
+
+.worktree-menu-list:focus-visible {
+  outline: 2px solid var(--border-strong);
+  outline-offset: 2px;
+  border-radius: 5px;
+}
+
+.worktree-menu[data-target='branch'] .worktree-menu-fields {
+  align-items: stretch;
+  flex-direction: column;
+}
+
+.worktree-menu[data-target='branch'] .worktree-menu-field-base {
+  flex: none;
+}
+
+.worktree-menu[data-target='branch'] select {
+  width: 100%;
+  max-width: 100%;
+}
+
+.worktree-menu[data-target='branch'] option {
+  padding: 3px 5px;
+}
+
 .worktree-menu-item {
+  flex-shrink: 0;
   align-items: flex-start;
   padding: 6px 7px;
 }

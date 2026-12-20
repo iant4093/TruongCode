@@ -3,7 +3,8 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
-import type { NewThreadSelection, WorkspaceSnapshot } from '../contract';
+import type { NewThreadSelection, WorkspaceSnapshot, WorktreeCreateResult, WorktreeList } from '../contract';
+import { PREFS_STORAGE_KEY } from '../lib/preferences';
 import { ACCESS_MODE_STORAGE_KEY, loadAccessModes } from '../lib/accessMode';
 import { DRAFTS_STORAGE_KEY, loadDrafts } from '../lib/drafts';
 import { FOLLOWUPS_STORAGE_KEY, loadQueueStore } from '../lib/followups';
@@ -303,4 +304,220 @@ describe('pending project drafts', () => {
     }
     expect(bridge.send).toHaveBeenCalledTimes(1);
   });
+});
+
+describe('Git draft workspace commands', () => {
+  const checkout = (name: string, current = false) => ({
+    name, path: '/work/' + name, is_main: current, is_current: current, head: 'abc',
+    branch: current ? 'main' : 'truongcode/' + name, detached: false, prunable: false, locked: false,
+  });
+  function inventory(): WorktreeList {
+    return {
+      repo_root: alpha, repo_name: 'alpha', worktrees_dir: '/work', branches: ['main', 'release'],
+      worktrees: [checkout('alpha', true), { ...checkout('missing'), prunable: true }, checkout('bravo')],
+    };
+  }
+  const created: WorktreeCreateResult = {
+    worktree: checkout('ticket'),
+    startup: { status: 'ok', output: '', exit_code: 0, duration_ms: 15, truncated: false },
+  };
+  function git(list = inventory()) {
+    const app = bridge.invoke.getMockImplementation()!;
+    const host = {
+      list: vi.fn(async () => list),
+      settings: vi.fn(async () => ({ startup: 'echo configured', config_path: alpha + '/opencode.toml' })),
+      create: vi.fn(async () => {
+        list.worktrees.push(created.worktree);
+        return created;
+      }),
+    };
+    bridge.invoke.mockImplementation(async (cmd: string, args) => {
+      if (cmd === 'list_worktrees') return host.list();
+      if (cmd === 'get_worktree_settings') return host.settings();
+      if (cmd === 'create_worktree') return host.create();
+      return app(cmd, args);
+    });
+    return host;
+  }
+  const menu = () => document.getElementById('worktree-menu');
+  const field = (name: string) => menu()!.querySelector<HTMLElement>('[name="worktree-' + name + '"]')!;
+  const row = (name: string) => container.querySelector<HTMLElement>('.palette-command-row[aria-label="' + name + '…"]');
+  const create = () => menu()!.querySelector<HTMLButtonElement>('.worktree-menu-create')!;
+  const location = { key: 'o', code: 'KeyO', ctrlKey: true, altKey: true };
+  const branch = { key: 'B', code: 'KeyB', ctrlKey: true, altKey: true, shiftKey: true };
+  const palette = { key: 'k', code: 'KeyK', ctrlKey: true, shiftKey: true };
+
+  async function key(init: KeyboardEventInit, target: EventTarget = document.activeElement ?? window) {
+    const event = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init });
+    await act(async () => { target.dispatchEvent(event); });
+    return event.defaultPrevented;
+  }
+  async function prepare() {
+    await key(branch, input());
+    const base = field('base') as HTMLSelectElement;
+    expect(document.activeElement).toBe(base);
+    expect(base.size).toBe(3);
+    await act(async () => {
+      base.value = 'release';
+      base.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(await key({ key: 'Enter' })).toBe(true);
+    expect(document.activeElement).toBe(field('name'));
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field('name'), 'ticket');
+      field('name').dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(menu()?.textContent).toContain('from release');
+    expect(menu()?.textContent).toContain('startup script');
+    expect(await key({ key: 'Enter' })).toBe(true);
+    expect(calls('create_worktree')).toEqual([]);
+  }
+  function noWrites() {
+    expectNoSideEffects();
+    for (const command of ['open_workspace', 'create_worktree', 'save_worktree_settings', 'remove_worktree']) {
+      expect(calls(command)).toEqual([]);
+    }
+  }
+
+  it('opens a neutral checkout group, skips invalid rows and restores focus on Escape', async () => {
+    git();
+    await mount();
+    await type('Alpha only');
+    expect(await key(location, input())).toBe(true);
+    expect(menu()?.querySelector('.worktree-menu-list')).toBe(document.activeElement);
+    await key({ key: 'Enter', repeat: true });
+    expect(await key({ key: 'ArrowDown' })).toBe(true);
+    expect(document.activeElement?.getAttribute('data-worktree')).toBe('bravo');
+    await key({ key: 'Escape', isComposing: true });
+    expect(menu()).not.toBeNull();
+    expect(await key({ key: 'Escape' })).toBe(true);
+    expect(menu()).toBeNull();
+    expect(document.activeElement).toBe(container.querySelector('.composer-worktree-switcher'));
+    expect(input().value).toBe('Alpha only');
+    noWrites();
+  });
+
+  it('uses configured bindings in the palette and switches only after an explicit checkout choice', async () => {
+    git();
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
+      keymapOverrides: { selectDraftWorkspace: ['F7'], chooseDraftBranch: ['F8'] },
+    }));
+    saveWorkspaceDrafts({ entries: [{ workspace: bravo, text: 'Bravo only' }] });
+    await mount();
+    await type('Alpha only');
+    expect(container.querySelector('.composer-worktree-switcher')?.getAttribute('aria-keyshortcuts')).toBe('F7 F8');
+    expect(await key(location, input())).toBe(false);
+    expect(await key(branch, input())).toBe(false);
+    await key(palette);
+    expect(row('Choose base branch')?.textContent).toContain('F8');
+    expect(row('Choose draft workspace')?.textContent).toContain('F7');
+    await act(async () => row('Choose base branch')!.click());
+    expect(document.activeElement).toBe(field('base'));
+    await key({ key: 'Escape' });
+    expect(await key({ key: 'F8', code: 'F8' }, input())).toBe(true);
+    expect(document.activeElement).toBe(field('base'));
+    await key({ key: 'Escape' });
+    await key(palette);
+    await act(async () => row('Choose draft workspace')!.click());
+    expect(document.activeElement).toBe(menu()!.querySelector('.worktree-menu-list'));
+    noWrites();
+    await act(async () => menu()!.querySelector<HTMLElement>('[data-worktree="bravo"]')!.click());
+    expect(calls('open_workspace')).toEqual([['open_workspace', { path: bravo }]]);
+    expect(input().value).toBe('Bravo only');
+    expect(draftAt(loadWorkspaceDrafts(), alpha)?.text).toBe('Alpha only');
+    expectNoSideEffects();
+  });
+
+  it('creates once from the chosen base only through Create and opens a clean draft', async () => {
+    git();
+    await mount();
+    await type('Alpha only');
+    await prepare();
+    noWrites();
+    await act(async () => create().click());
+    expect(calls('create_worktree')).toEqual([['create_worktree', { name: 'ticket', base: 'release' }]]);
+    expect(calls('open_workspace')).toEqual([['open_workspace', { path: created.worktree.path }]]);
+    expect(input().value).toBe('');
+    expect(draftAt(loadWorkspaceDrafts(), alpha)?.text).toBe('Alpha only');
+    expectNoSideEffects();
+  });
+
+  it('does not open a checkout after the user dismisses a pending creation', async () => {
+    const list = inventory();
+    const host = git(list);
+    let finish!: (value: WorktreeCreateResult) => void;
+    host.create.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    await mount();
+    await prepare();
+    await act(async () => create().click());
+    expect(host.create).toHaveBeenCalledTimes(1);
+    await key({ key: 'Escape' });
+    await type('Still here');
+    list.worktrees.push(created.worktree);
+    await act(async () => finish(created));
+    expect(calls('open_workspace')).toEqual([]);
+    expect(input().value).toBe('Still here');
+    expect(menu()).toBeNull();
+    expectNoSideEffects();
+  });
+
+  it('blocks a missing selected branch and an unreadable startup setting after refresh', async () => {
+    const host = git();
+    await mount();
+    await prepare();
+    host.list.mockResolvedValueOnce({ ...inventory(), branches: ['main'] });
+    const refresh = () => act(async () => menu()!.querySelector<HTMLButtonElement>('.worktree-menu-refresh')!.click());
+    await refresh();
+    expect(menu()?.textContent).toContain('This branch is no longer available');
+    expect((field('base') as HTMLSelectElement).value).toBe('release');
+    expect(field('base').getAttribute('aria-invalid')).toBe('true');
+    expect(field('name').hasAttribute('aria-invalid')).toBe(false);
+    expect(create().disabled).toBe(true);
+    host.settings.mockRejectedValueOnce(new Error('unreadable'));
+    await refresh();
+    expect(menu()?.textContent).toContain('verify the startup settings');
+    expect(create().disabled).toBe(true);
+    await act(async () => create().click());
+    noWrites();
+  });
+
+  it('does not steal protected input or revive a dismissed picker on a late refresh', async () => {
+    const host = git();
+    await mount();
+    const other = document.createElement('input');
+    container.appendChild(other);
+    expect(await key(location, other)).toBe(false);
+    expect(await key({ ...location, isComposing: true }, input())).toBe(false);
+    expect(await key({ ...location, repeat: true }, input())).toBe(false);
+    expect(await key({ ...location, modifierAltGraph: true }, input())).toBe(false);
+    expect(menu()).toBeNull();
+    let finish!: (value: WorktreeList) => void;
+    host.list.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    await key(location, input());
+    expect(document.activeElement).toBe(menu());
+    await key({ key: 'Escape' });
+    other.focus();
+    await act(async () => finish(inventory()));
+    expect(menu()).toBeNull();
+    expect(document.activeElement).toBe(other);
+    noWrites();
+  });
+
+  it.each(['not Git', 'wrong checkout', 'existing chat', 'busy'] as const)(
+    'keeps draft commands inactive for %s', async (reason) => {
+      const host = git();
+      if (reason === 'not Git') host.list.mockRejectedValue(new Error('Not a git repository.'));
+      if (reason === 'wrong checkout') host.list.mockResolvedValue({ ...inventory(), worktrees: [checkout('other', true)] });
+      if (reason === 'existing chat') displayed = pending(alpha, { session: session(), sessions: [session()] });
+      if (reason === 'busy') displayed = pending(alpha, { busy: true, running_session_id: SESSION_ID, sessions: [session()] });
+      await mount();
+      expect(await key(location, input())).toBe(false);
+      expect(await key(branch, input())).toBe(false);
+      expect(menu()).toBeNull();
+      await key(palette);
+      if (reason === 'existing chat') expect(row('Choose draft workspace')).toBeNull();
+      else expect(row('Choose draft workspace')?.getAttribute('aria-disabled')).toBe('true');
+      noWrites();
+    },
+  );
 });

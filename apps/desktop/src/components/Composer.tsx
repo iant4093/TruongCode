@@ -241,6 +241,8 @@ function ComposerImpl({
   worktreeTitle,
   worktreeActive,
   worktreeMenuOpen,
+  worktreeTriggerRef,
+  worktreeCommandsAvailable,
   worktreeDisabled,
   onOpenWorktreeMenu,
   onCommand,
@@ -341,6 +343,8 @@ function ComposerImpl({
   worktreeActive: boolean;
   /** True while the App-owned worktree picker is open. */
   worktreeMenuOpen: boolean;
+  worktreeTriggerRef?: Ref<HTMLButtonElement>;
+  worktreeCommandsAvailable?: boolean;
   /** True while switching/opening is unavailable. */
   worktreeDisabled: boolean;
   /** Open the worktree picker anchored to the worktree button. */
@@ -2335,6 +2339,10 @@ function ComposerImpl({
                 className={`project-switcher composer-worktree-switcher${
                   worktreeActive ? ' is-worktree-active' : ''
                 }`}
+                ref={worktreeTriggerRef}
+                aria-keyshortcuts={worktreeCommandsAvailable
+                  ? [ariaShortcuts?.selectDraftWorkspace, ariaShortcuts?.chooseDraftBranch].filter(Boolean).join(' ') || undefined
+                  : undefined}
                 aria-haspopup="dialog"
                 aria-expanded={worktreeMenuOpen}
                 aria-controls={worktreeMenuOpen ? WORKTREE_MENU_ID : undefined}

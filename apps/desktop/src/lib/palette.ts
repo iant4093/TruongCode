@@ -76,6 +76,8 @@ export type PaletteCommandId =
   | 'focus-composer'
   | 'search-commands'
   | 'select-project'
+  | 'select-draft-workspace'
+  | 'choose-draft-branch'
   | 'open-folder'
   | 'archived-sessions'
   | 'copy-session-id'
@@ -140,6 +142,7 @@ export interface PaletteCommandInput {
   worker?: boolean;
   autoAccept?: boolean;
   hasProject?: boolean;
+  draftWorktree?: { workspace: string; branch: string; blocked?: string };
   hasActiveTab?: boolean;
   hasOtherTabs?: boolean;
   canReopenTab?: boolean;
@@ -536,6 +539,13 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
   ) => commands.push({ id, label, description, keywords, shortcut, disabled: !!blocked, disabledReason: blocked });
   add('search-commands', 'Search commands…', 'Show only actions', ['actions', 'commands.search'], hints.searchCommands);
   add('select-project', 'Select project…', 'Search by name or path', ['workspace', 'project.select'], hints.projectSwitch, locked);
+  if (input.draftWorktree && !hasSession && !input.worker) {
+    const draftBlocked = locked ?? busyReason ?? input.draftWorktree.blocked;
+    add('select-draft-workspace', 'Choose draft workspace…', 'Show worktrees in this project',
+      ['session.location.select', 'checkout', 'location', 'git'], input.draftWorktree.workspace, draftBlocked);
+    add('choose-draft-branch', 'Choose base branch…', 'Choose where a new worktree starts',
+      ['session.branch.choose', 'draft', 'git'], input.draftWorktree.branch, draftBlocked);
+  }
   add('open-folder', 'Open folder…', 'Open a project from disk', ['directory', 'open project', 'project.open'], undefined, locked ?? busyReason);
   add('archived-sessions', 'Archived sessions…', 'Open and restore an archived thread', ['sessions.archived'], undefined, locked);
   add('copy-session-id', 'Copy session ID', 'Copy the current chat identifier', ['session.copyID', 'clipboard'], undefined, noSession);

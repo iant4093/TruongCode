@@ -445,6 +445,115 @@ describe('Chat directory', () => {
   });
 });
 
+describe('Owner-checked desktop slash actions', () => {
+  const expected = { session_id: owner.id, workspace: '/work/demo', title: owner.title };
+  const input = () => container.querySelector<HTMLInputElement>('#rename-title-input');
+  const requests = (name: string) => bridge.invoke.mock.calls.filter(([cmd]) => cmd === name);
+  const rename = async () => {
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'r', code: 'KeyR', ctrlKey: true, bubbles: true, cancelable: true,
+      }));
+    });
+    expect(input()?.value).toBe(owner.title);
+  };
+  const save = async () => act(async () =>
+    container.querySelector<HTMLButtonElement>('.rename-dialog [type=submit]')!.click());
+
+  it('sends a manual rename with the original title and no suggestion request', async () => {
+    await mount(false, false, 'build');
+    await rename();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input(), 'Updated');
+      input()!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    bridge.invoke.mockResolvedValueOnce(snapshot({ ...owner, title: 'Updated' }, false));
+    await save();
+    expect(requests('rename_session')).toEqual([['rename_session', { title: 'Updated', expected }]]);
+    expect(requests('generate_title')).toHaveLength(0);
+    expect(input()).toBeNull();
+    expect(container.textContent).toContain('Updated');
+    expectNoSubmissions();
+  });
+
+  it('dismisses a plain rename when the same session title changes during editing', async () => {
+    await mount(false, false, 'build');
+    await rename();
+    const oldForm = input()!.form!;
+    await act(async () => bridge.agentEvent?.({ payload: {
+      type: 'session_updated', session_id: owner.id, title: 'Changed elsewhere', updated_at: 3,
+    } }));
+    expect(input()).toBeNull();
+    await act(async () => { oldForm.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); });
+    expect(requests('rename_session')).toHaveLength(0);
+    expect(container.textContent).toContain('Changed elsewhere');
+    expectNoSubmissions();
+  });
+
+  it('leaves the original draft on an unrelated response and applies only the verified inline title', async () => {
+    await mount(false, false, 'build');
+    const draft = await typeDraft('/rename   A better title  ');
+    bridge.invoke.mockResolvedValueOnce(snapshot(worker, false));
+    await enterDraft();
+    expect(draft.value).toBe('/rename   A better title  ');
+    expect(container.textContent).toContain('Review the results');
+    const revised = snapshot({ ...owner, title: 'A better title' }, false);
+    bridge.invoke.mockResolvedValueOnce({ ...revised, messages: [] });
+    await enterDraft(true);
+    expect(requests('rename_session')).toEqual([
+      ['rename_session', { title: 'A better title', expected }],
+      ['rename_session', { title: 'A better title', expected }],
+    ]);
+    expect(requests('generate_title')).toHaveLength(0);
+    expect(draft.value).toBe('');
+    expect(container.textContent).toContain('A better title');
+    expect(container.textContent).toContain('Review the results');
+    expectNoSubmissions();
+  });
+
+  it('ignores a delayed inline response after another rename and preserves a later edit', async () => {
+    await mount(false, false, 'build');
+    const draft = await typeDraft('/rename First request');
+    let finish!: (value: WorkspaceSnapshot) => void;
+    bridge.invoke.mockImplementationOnce(() => new Promise((done) => { finish = done; }));
+    await enterDraft();
+    await typeDraft('Continue working');
+    await act(async () => bridge.agentEvent?.({ payload: {
+      type: 'session_updated', session_id: owner.id, title: 'New title', updated_at: 10,
+    } }));
+    await act(async () => finish(snapshot({ ...owner, title: 'First request' }, false)));
+    expect(draft.value).toBe('Continue working');
+    expect(container.textContent).toContain('New title');
+    expect(container.textContent).not.toContain('First request');
+    expectNoSubmissions();
+  });
+
+  it('keeps existing /agent and /rename templates ahead of desktop built-ins', async () => {
+    bridge.commands = ['agent', 'rename'].map((name) => ({
+      name, template: 'Explain $ARGUMENTS', builtin: false, description: 'Docs', hint: null,
+    }));
+    await mount(false, false, 'build');
+    await typeDraft('/agent');
+    await enterDraft();
+    expect(container.querySelector<HTMLTextAreaElement>('.composer-input')!.value).toBe('Explain $ARGUMENTS');
+    await typeDraft('/rename terms');
+    bridge.invoke.mockResolvedValueOnce({ session_id: owner.id });
+    await enterDraft();
+    expect(requests('send_prompt')).toEqual([['send_prompt', { prompt: 'Explain terms' }]]);
+    expect(requests('rename_session')).toEqual([]);
+    expect(requests('set_agent')).toEqual([]);
+  });
+
+  it('holds old /agent text in a queue and does not invoke its local action', async () => {
+    saveQueueStore(enqueuePrompt({}, owner.id, '/agent').store);
+    await mount(false, false, 'build');
+    await act(async () => container.querySelector<HTMLButtonElement>('.followup-queue-send-next')!.click());
+    expect(queueForSession(loadQueueStore(), owner.id)[0]?.text).toBe('/agent');
+    expect(requests('set_agent')).toEqual([]);
+    expectNoSubmissions();
+  });
+});
+
 describe('Generate title', () => {
   const target = { session_id: owner.id, workspace: '/work/demo', title: owner.title };
   const originalScroll = Element.prototype.scrollIntoView;
@@ -748,6 +857,13 @@ describe('Selecting source in the active chat', () => {
     await enterDraft();
     expect(input.value).toBe('');
     expect(bridge.cd).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('.composer-quote')?.textContent).toContain('src/main.rs:2');
+    expect(container.querySelector('.composer-attachment-document')?.textContent).toContain('review.pdf');
+    await typeDraft('/new');
+    await act(async () => container.querySelector<HTMLElement>('.composer-popup-row.is-active')!.click());
+    await typeDraft('/fork');
+    await act(async () => container.querySelector<HTMLElement>('[aria-label="Send prompt"]')!.click());
+    expect(bridge.invoke.mock.calls.filter(([cmd]) => ['begin_new_thread', 'fork_session'].includes(cmd))).toEqual([]);
     expect(container.querySelector('.composer-quote')?.textContent).toContain('src/main.rs:2');
     expect(container.querySelector('.composer-attachment-document')?.textContent).toContain('review.pdf');
     expectNoSubmissions();

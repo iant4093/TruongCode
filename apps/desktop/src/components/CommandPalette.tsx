@@ -48,6 +48,7 @@ import {
   FolderTree,
   Globe2,
   Gauge,
+  GitBranch,
   GitFork,
   Home,
   MessageSquare,
@@ -94,6 +95,8 @@ import type { ClosedHit } from '../lib/closedTabs';
 const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
   'search-commands': Command,
   'select-project': FolderSearch,
+  'select-draft-workspace': GitFork,
+  'choose-draft-branch': GitBranch,
   'open-folder': FolderOpen,
   'archived-sessions': Archive,
   'copy-session-id': Copy,
