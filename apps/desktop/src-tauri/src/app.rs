@@ -99,7 +99,7 @@ use crate::bridge::{
 };
 use crate::dto::{
     project_name, reasoning_variants, CommandOverridesDto, ComposerCommand, ComposerMcpPrompt,
-    ComposerMcpPromptArgument, ComposerMenu, ComposerSkill, CustomAgentInputDto,
+    ComposerMcpPromptArgument, ComposerMenu, ComposerSkill, ContextPolicyDto, CustomAgentInputDto,
     CustomAgentSettingDto, CustomCommandInputDto, CustomSkillInputDto, EnvSecretDto,
     EnvSecretInputDto, EnvSecretsOverview, HomeOverview, HomeSessionDto, McpAuthStatusDto,
     McpImportApplyResult, McpImportPreview, McpPromptMessageDto, McpPromptResultDto, MessageDto,
@@ -637,6 +637,21 @@ fn displayed_foreground_shells(state: &Inner) -> Vec<(Uuid, String)> {
     turn.runtime.foreground_shells.running(session.id)
 }
 
+fn context_policy(state: &Inner) -> Option<ContextPolicyDto> {
+    let session = state.session.as_ref()?;
+    let runner = state.runner.as_ref()?;
+    let config = runner.config();
+    if config.session_id != session.id || session.parent_id.is_some() {
+        return None;
+    }
+    let budget = runner.compaction_budget();
+    Some(ContextPolicyDto {
+        model_id: config.model.id.clone(),
+        working_window: budget.map(|value| value.window),
+        trigger_tokens: budget.map(|value| value.trigger_tokens),
+    })
+}
+
 /// T70: build the `SessionDetail` for `session` displayed on `runtime`.
 fn session_detail_for(
     runtime: &Runtime,
@@ -656,6 +671,7 @@ fn session_detail_for(
         })?;
     let (model, effort, variants) = effective_model_view(runtime, agent);
     Ok(SessionDetail {
+        context_policy: context_policy(state),
         session: SessionDto::from(session),
         messages: messages.iter().map(MessageDto::from).collect(),
         model_id: model.id,
@@ -7712,6 +7728,7 @@ impl AppRuntime {
             running_session_ids,
             agent,
             foreground_shells,
+            policy,
         ) = {
             let state = self.inner.lock().await;
             let runtime = match &state.runtime {
@@ -7727,6 +7744,7 @@ impl AppRuntime {
                 state.running_session_ids(),
                 state.agent.clone(),
                 displayed_foreground_shells(&state),
+                context_policy(&state),
             )
         };
         // T65: report the effective model/effort/variants of the selected agent
@@ -7766,6 +7784,7 @@ impl AppRuntime {
             None => Vec::new(),
         };
         Ok(WorkspaceSnapshot {
+            context_policy: policy,
             workspace_path: runtime.workspace_key.clone(),
             base_model_id: runtime.model.id.clone(),
             model_id: model.id.clone(),
@@ -9255,6 +9274,11 @@ fn models(runtime: &Runtime) -> Vec<ModelDto> {
         .selectable_models()
         .map(|model| ModelDto {
             supports_fast: runtime.supports_fast_model(model),
+            cache_in_input: runtime
+                .loaded
+                .catalog
+                .provider(&model.provider)
+                .map(|provider| provider.kind == opencode_core::ProviderKind::OpenAiCompat),
             ..ModelDto::from(model)
         })
         .collect()

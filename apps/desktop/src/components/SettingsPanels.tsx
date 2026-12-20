@@ -1477,7 +1477,7 @@ export function ShortcutsPanel({
                 <Pencil size={12} aria-hidden="true" />
                 {bindings.length === 0 ? 'Record' : 'Edit'}
               </button>
-              {bindings.length < MAX_CHORDS_PER_ACTION && (
+              {action.id !== 'terminalLeader' && bindings.length < MAX_CHORDS_PER_ACTION && (
                 <button
                   type="button"
                   className="button shortcut-action-btn"

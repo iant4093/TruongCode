@@ -127,6 +127,8 @@ export interface UiPreferences {
   foldUserMessages: boolean;
   scrollToBottomOnSubmit: boolean;
   findPreviews: boolean;
+  /** Show a local summary of successful web tools after a turn finishes. */
+  showSources: boolean;
   /** Dark (default), Light, or System (follows prefers-color-scheme live). */
   colorScheme: ColorSchemePref;
   /** Curated dark-scheme palette (T40): default / midnight / graphite / warm. Light uses Daylight. */
@@ -219,6 +221,7 @@ export const DEFAULT_PREFERENCES: UiPreferences = {
   foldUserMessages: false,
   scrollToBottomOnSubmit: true,
   findPreviews: false,
+  showSources: false,
   colorScheme: 'dark',
   themePreset: DEFAULT_THEME_PRESET,
   zoom: 100,
@@ -459,6 +462,7 @@ export function parsePreferences(raw: unknown, isMac = detectMacForPreferences()
     foldUserMessages: boolOr(raw.foldUserMessages, DEFAULT_PREFERENCES.foldUserMessages),
     scrollToBottomOnSubmit: boolOr(raw.scrollToBottomOnSubmit, DEFAULT_PREFERENCES.scrollToBottomOnSubmit),
     findPreviews: boolOr(raw.findPreviews, DEFAULT_PREFERENCES.findPreviews),
+    showSources: raw.showSources === true,
     colorScheme: schemeOk ? (raw.colorScheme as ColorSchemePref) : DEFAULT_PREFERENCES.colorScheme,
     // T40: unknown/corrupt presets & packs fall back to Default; volume clamps to 0–100.
     themePreset: normalizeThemePreset(raw.themePreset),

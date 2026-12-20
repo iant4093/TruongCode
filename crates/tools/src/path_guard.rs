@@ -73,10 +73,11 @@ impl GuardedPath {
     }
 }
 
-/// Silent veto for paths below an approved root. The walker's directory
-/// filter prunes whole subtrees, so ordinary entries need only a leaf check.
+/// Non-interactive pruning of explicitly denied paths in an index or walk.
+/// A match can only remove a candidate. A non-match never grants permission
+/// to read, write or run a tool, or replaces workspace containment checks.
 #[derive(Clone)]
-pub(crate) struct DenyFilter {
+pub struct DenyFilter {
     requester: Arc<dyn PermissionRequester>,
     action: PermissionAction,
     workspace: PathBuf,
@@ -84,7 +85,9 @@ pub(crate) struct DenyFilter {
 }
 
 impl DenyFilter {
-    pub(crate) fn new(ctx: &ToolContext, action: PermissionAction) -> Result<Self, ToolError> {
+    /// Bind pruning to this workspace and requester. Glob and grep also
+    /// honor read denials, including on parent directories and aliases.
+    pub fn new(ctx: &ToolContext, action: PermissionAction) -> Result<Self, ToolError> {
         Ok(Self {
             requester: Arc::clone(&ctx.permission_requester),
             action,
@@ -182,7 +185,9 @@ impl DenyFilter {
         })
     }
 
-    pub(crate) fn blocked(&self, target: &GuardedPath) -> bool {
+    /// Check an already guarded target and its ancestors for an explicit
+    /// denial, without answering or requesting any permissions.
+    pub fn blocked(&self, target: &GuardedPath) -> bool {
         self.denial(&target.logical, &target.canonical).is_some()
     }
 }
@@ -395,6 +400,40 @@ mod tests {
 
         async fn latest(&self, _session_id: Uuid) -> Result<Option<SnapshotRecord>, SnapshotError> {
             Err(SnapshotError::Other("not used".to_owned()))
+        }
+    }
+
+    #[test]
+    fn index_pruning_checks_denied_ancestors_and_never_grants_a_read() {
+        struct Rules;
+        #[async_trait]
+        impl PermissionRequester for Rules {
+            fn is_explicitly_denied(&self, action: PermissionAction, target: &str) -> bool {
+                action == PermissionAction::Read && target.ends_with("/private")
+                    || action == PermissionAction::Glob && target.ends_with("/blocked.txt")
+            }
+            async fn request(
+                &self,
+                _: PermissionRequest,
+            ) -> Result<PermissionDecision, PermissionError> {
+                panic!("index pruning must not prompt or grant access")
+            }
+        }
+        let root = TempDir::new().unwrap();
+        fs::create_dir(root.path().join("private")).unwrap();
+        fs::write(root.path().join("private/item"), "test").unwrap();
+        let mut ctx = context(root.path());
+        ctx.permission_requester = Arc::new(Rules);
+        let glob = DenyFilter::new(&ctx, PermissionAction::Glob).unwrap();
+        let read = DenyFilter::new(&ctx, PermissionAction::Read).unwrap();
+        for (path, via_glob, via_read) in [
+            ("private/item", true, true),
+            ("other/blocked.txt", true, false),
+            ("elsewhere.txt", false, false),
+        ] {
+            let guarded = guard_workspace_path(&ctx, path).unwrap();
+            assert_eq!(glob.blocked(&guarded), via_glob);
+            assert_eq!(read.blocked(&guarded), via_read);
         }
     }
 

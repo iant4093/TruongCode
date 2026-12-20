@@ -7,6 +7,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use opencode_core::agent::AutoCompaction;
 use opencode_core::permission::engine::{PermissionEngine, PermissionMode};
 use opencode_core::provider::ReasoningEffort;
 use opencode_core::{
@@ -209,6 +210,53 @@ fn paths_from_env_lookup_uses_appdata_on_windows() {
 }
 
 #[test]
+fn automatic_compaction_preserves_explicit_thresholds_and_global_opt_out() {
+    for (global, project, expected, threshold) in [
+        ("auto_compaction = true", "", AutoCompaction::Metered, 0.8),
+        (
+            "compaction_threshold = 0.80",
+            "",
+            AutoCompaction::FullContext,
+            0.8,
+        ),
+        (
+            "",
+            "compaction_threshold = 0.80",
+            AutoCompaction::FullContext,
+            0.8,
+        ),
+        (
+            "compaction_threshold = 0.9",
+            "compaction_threshold = 0.7",
+            AutoCompaction::FullContext,
+            0.7,
+        ),
+        (
+            "auto_compaction = false",
+            "auto_compaction = true\ncompaction_threshold = 0.0",
+            AutoCompaction::Manual,
+            0.0,
+        ),
+        (
+            "auto_compaction = true",
+            "auto_compaction = false",
+            AutoCompaction::Manual,
+            0.8,
+        ),
+    ] {
+        let fixture = Fixture::new();
+        fixture.write_global(global);
+        fixture.write_project(project);
+        let config = fixture.load().config;
+        assert_eq!(config.auto_compaction, expected);
+        assert_eq!(config.compaction_threshold, threshold);
+    }
+    let fixture = Fixture::new();
+    fixture.write_global("auto_compaction = 'false'");
+    assert!(fixture.load_result().is_err());
+}
+
+#[test]
 fn missing_config_files_use_documented_defaults() {
     let fixture = Fixture::new();
     let loaded = fixture.load();
@@ -218,6 +266,7 @@ fn missing_config_files_use_documented_defaults() {
     assert_eq!(DEFAULT_COMPACTION_THRESHOLD, 0.80);
     assert_eq!(DEFAULT_MAX_STEPS_PER_TURN, 50);
     assert_eq!(loaded.config.compaction_threshold, 0.80);
+    assert_eq!(loaded.config.auto_compaction, AutoCompaction::Metered);
     assert_eq!(loaded.config.max_steps_per_turn, 50);
     assert_eq!(loaded.config.compaction_threshold(), 0.80);
     assert_eq!(loaded.config.max_steps(), 50);

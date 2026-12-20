@@ -2,7 +2,7 @@
 //!
 //! When a step's usage report puts the context at or above
 //! [`AgentRunnerConfig::compaction_threshold`](super::AgentRunnerConfig::compaction_threshold)
-//! of the model's `context_window`, the runner summarizes the provider-visible
+//! of the working window, the runner summarizes the provider-visible
 //! conversation **before the next provider request** (and before finishing a
 //! turn whose final step crossed the threshold, so the next turn starts from
 //! the compacted view). The summarizer is the configured cheap/explore model
@@ -30,8 +30,8 @@
 //! through its `Err` result instead.
 //!
 //! Usage is estimated from the newest [`MessagePart::StepMeta`] recorded
-//! after the last compaction. Total prompt and output tokens are divided by
-//! `ModelSpec::context_window`. Include cached tokens only once.
+//! after the last compaction. Include cached tokens only once. The working
+//! window never replaces the model's actual input or generation limits.
 
 use std::sync::Arc;
 
@@ -50,8 +50,52 @@ use super::runner::AgentRunner;
 use super::view::{has_uncompacted_messages, provider_visible_messages};
 use super::AgentError;
 
-/// Default automatic compaction threshold: 80% of the model context window.
+/// Default automatic compaction threshold: 80% of the working window.
 pub const DEFAULT_COMPACTION_THRESHOLD: f64 = 0.80;
+
+/// Policy for automatic summaries. A worker inherits only this preference
+/// and the threshold, then evaluates its own provider and model.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum AutoCompaction {
+    /// Use a smaller window for known, metered direct routes when appropriate.
+    #[default]
+    Metered,
+    /// Measure the configured threshold against the full model window.
+    FullContext,
+    /// Only summarize on explicit request, including after a context error.
+    Manual,
+}
+
+/// Effective automatic compaction limits, in tokens. Neither field changes
+/// how much input a model accepts or how much output can be requested.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompactionBudget {
+    /// Denominator used to measure the configured threshold.
+    pub window: u32,
+    /// A step using at least this many tokens triggers automatic compaction.
+    pub trigger_tokens: u32,
+}
+
+impl CompactionBudget {
+    fn new(window: u32, threshold: f64) -> Option<Self> {
+        if window == 0 {
+            return None;
+        }
+        let fraction = normalize_threshold(threshold);
+        let lower = (f64::from(window) * fraction) as u32;
+        // Preserve the old ratio comparison at exact integer boundaries.
+        // For example, ceil(0.07 * 100) would produce 8 instead of 7.
+        let below = f64::from(lower) / f64::from(window) < fraction;
+        Some(Self {
+            window,
+            trigger_tokens: lower.saturating_add(u32::from(below)),
+        })
+    }
+
+    pub(super) fn reached(self, tokens: u64) -> bool {
+        tokens >= u64::from(self.trigger_tokens)
+    }
+}
 
 /// Heading of the todo section appended to a compaction summary when the
 /// session has a todo list.
@@ -186,39 +230,33 @@ pub(crate) fn normalize_threshold(threshold: f64) -> f64 {
     }
 }
 
+/// Measure a single provider step, including cached input and output exactly
+/// once. Pass the adapter's [`Provider::name`], e.g. `openai_compat` for
+/// Chat Completions and Responses. The result is not cumulative session usage.
+pub fn context_tokens(adapter: &str, usage: TokenUsage) -> u64 {
+    usage_tokens(&context_usage(adapter, usage))
+}
+
 /// OpenAI reports cached tokens as a breakdown of its prompt total. Other
 /// adapters such as Anthropic report disjoint input and cache buckets.
 /// Adjust only the compaction estimate, preserving usage for telemetry.
-pub(super) fn context_usage(adapter: &str, mut usage: TokenUsage) -> TokenUsage {
-    if adapter == "openai_compat" {
-        usage.input_tokens = usage
-            .input_tokens
-            .saturating_sub(usage.cache_read_tokens)
-            .saturating_sub(usage.cache_write_tokens);
+fn context_usage(adapter: &str, mut usage: TokenUsage) -> TokenUsage {
+    if adapter == "openai_compat" && usage.input_tokens != 0 {
+        // An inclusive total is authoritative even if a gateway sends an
+        // inconsistent cache breakdown. Keep cache-only gateway reports.
+        usage.cache_read_tokens = 0;
+        usage.cache_write_tokens = 0;
     }
     usage
 }
 
 /// Context tokens counted from a normalized step's usage report:
 /// `input + cache_read + cache_write + output`.
-pub(crate) fn usage_tokens(usage: &TokenUsage) -> u64 {
+fn usage_tokens(usage: &TokenUsage) -> u64 {
     u64::from(usage.input_tokens)
         .saturating_add(u64::from(usage.cache_read_tokens))
         .saturating_add(u64::from(usage.cache_write_tokens))
         .saturating_add(u64::from(usage.output_tokens))
-}
-
-/// Whether `usage` puts context usage at or above `threshold` of
-/// `context_window`.
-///
-/// A zero context window never triggers automatic compaction (there is no
-/// ratio to estimate).
-pub(crate) fn reaches_threshold(usage: &TokenUsage, context_window: u32, threshold: f64) -> bool {
-    if context_window == 0 {
-        return false;
-    }
-    let ratio = usage_tokens(usage) as f64 / f64::from(context_window);
-    ratio >= normalize_threshold(threshold)
 }
 
 /// Render the newest todo list as a Markdown section appended to `summary`.
@@ -247,14 +285,22 @@ pub(crate) fn append_todo_section(summary: &str, todos: &[TodoItem]) -> String {
 }
 
 impl AgentRunner {
-    /// Whether `usage` reaches the configured auto-compaction threshold for
-    /// the runner's model context window.
-    pub(crate) fn compaction_due(&self, usage: &TokenUsage) -> bool {
-        reaches_threshold(
-            &context_usage(self.config().provider.name(), *usage),
-            self.config().model.context_window,
-            self.config().compaction_threshold,
-        )
+    /// Return the automatic compaction budget for this runner. Manual mode
+    /// and models without a known context window have no automatic threshold.
+    pub fn compaction_budget(&self) -> Option<CompactionBudget> {
+        let config = self.config();
+        let model = &config.model;
+        let window = match config.auto_compaction {
+            AutoCompaction::Manual => return None,
+            AutoCompaction::Metered
+                if config.compaction_threshold == DEFAULT_COMPACTION_THRESHOLD
+                    && config.provider.uses_direct_pricing(&model.provider) =>
+            {
+                super::pricing::metered_window(model)
+            }
+            _ => model.context_window,
+        };
+        CompactionBudget::new(window, config.compaction_threshold)
     }
 
     /// Explicitly compact the session history now (`/compact`).
@@ -315,7 +361,7 @@ impl AgentRunner {
         let prefix = summary_prefix(
             &view,
             CompactionTrigger::Automatic,
-            self.config.model.context_window,
+            self.compaction_budget()?.window,
         );
         if prefix.len() == view.len() {
             return None;
@@ -354,7 +400,14 @@ impl AgentRunner {
         let config = self.config();
         let session_id = config.session_id;
         let view = provider_visible_messages(history);
-        let prefix = summary_prefix(&view, trigger, config.model.context_window);
+        let window = match trigger {
+            CompactionTrigger::Automatic => match self.compaction_budget() {
+                Some(budget) => budget.window,
+                None => return CompactionAttempt::NothingToCompact,
+            },
+            _ => config.model.context_window,
+        };
+        let prefix = summary_prefix(&view, trigger, window);
         let Some(cutoff) = prefix.last().map(|message| message.id) else {
             return CompactionAttempt::NothingToCompact;
         };
@@ -566,6 +619,11 @@ mod tests {
         }
     }
 
+    fn reaches_threshold(usage: &TokenUsage, window: u32, threshold: f64) -> bool {
+        CompactionBudget::new(window, threshold)
+            .is_some_and(|budget| budget.reached(usage_tokens(usage)))
+    }
+
     #[test]
     fn usage_counts_input_cache_and_output_tokens() {
         assert_eq!(usage_tokens(&usage(10, 5, 20, 15)), 50);
@@ -576,9 +634,15 @@ mod tests {
         let raw = usage(600, 50, 300, 100);
         let chat = context_usage("openai_compat", raw);
         assert_eq!(usage_tokens(&chat), 650);
+        assert_eq!(context_tokens("openai_compat", raw), 650);
+        assert_eq!(context_tokens("anthropic", raw), 1050);
         assert!(!reaches_threshold(&chat, 1000, 0.8));
         assert!(reaches_threshold(&chat, 1000, 0.65));
         assert_eq!(usage_tokens(&context_usage("anthropic", raw)), 1050);
+        assert_eq!(
+            usage_tokens(&context_usage("openai_compat", usage(200, 5, 201, 250))),
+            205
+        );
         // A gateway supplying only cache telemetry still contributes tokens.
         assert_eq!(
             usage_tokens(&context_usage("openai_compat", usage(0, 2, 20, 10))),
@@ -596,6 +660,22 @@ mod tests {
         assert!(reaches_threshold(&usage(0, 0, 500, 300), 1000, 0.8));
         // A zero window never triggers.
         assert!(!reaches_threshold(&at, 0, 0.8));
+    }
+
+    #[test]
+    fn trigger_is_the_first_token_reaching_the_configured_fraction() {
+        for window in [1, 2, 100, 199_999, 272_000, 432_000, u32::MAX] {
+            for fraction in [0.0, 0.07, 0.8, 0.875, 1.0] {
+                let budget = CompactionBudget::new(window, fraction).unwrap();
+                let trigger = budget.trigger_tokens;
+                assert!(trigger <= window);
+                assert!(f64::from(trigger) / f64::from(window) >= fraction);
+                if trigger != 0 {
+                    assert!(f64::from(trigger - 1) / f64::from(window) < fraction);
+                }
+            }
+        }
+        assert!(CompactionBudget::new(0, 0.0).is_none());
     }
 
     #[test]

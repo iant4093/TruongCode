@@ -1,0 +1,104 @@
+// A context reading describes a single completed model step. A session's
+// aggregate token and cost counters keep accumulating across compactions.
+import type { ContextPolicy, MessageDto, ModelDto, TokenUsage } from '../contract';
+import type { TokenTotalsView } from './ledger';
+
+type Measurement =
+  | { status: 'empty' | 'compacted' | 'unreported' }
+  | { status: 'measured'; model: string; used: number };
+
+export interface ContextHistory {
+  measurement: Measurement;
+  // A newly loaded snapshot may already include a queued StepFinished event.
+  restored?: ReadonlySet<string>;
+  recent?: { message: string; step: number };
+  // Only the cache tokens that the provider excluded from input_tokens.
+  additionalInput: number;
+  policy?: ContextPolicy;
+}
+
+export function emptyContext(policy?: ContextPolicy): ContextHistory {
+  return { measurement: { status: 'empty' }, additionalInput: 0, policy };
+}
+
+export function afterCompaction(history: ContextHistory): ContextHistory {
+  return { ...history, measurement: { status: 'compacted' } };
+}
+
+function tokens(value: number): number {
+  return Number.isSafeInteger(value) && value > 0 ? value : 0;
+}
+
+/** Mirror core context_tokens. An OpenAI-compatible nonzero input total
+ * includes cache hits, even if an upstream breakdown exceeds that total. */
+function account(history: ContextHistory, model: string, usage: TokenUsage, route?: ModelDto): ContextHistory {
+  const input = tokens(usage.input_tokens);
+  const cached = tokens(usage.cache_read_tokens) + tokens(usage.cache_write_tokens);
+  const disjoint = route?.cache_in_input === false || input === 0;
+  const extra = disjoint ? cached : 0;
+  const used = input + extra + tokens(usage.output_tokens);
+  return {
+    ...history,
+    additionalInput: history.additionalInput + extra,
+    measurement: used > 0 && model
+      ? { status: 'measured', model, used }
+      : { status: 'unreported' },
+  };
+}
+
+export function measureStep(
+  history: ContextHistory, model: string, usage: TokenUsage, models: readonly ModelDto[],
+): ContextHistory {
+  return account(history, model, usage, models.find((entry) => entry.id === model));
+}
+
+export function restoreContext(
+  session: string | null, messages: readonly MessageDto[], models: readonly ModelDto[], policy?: ContextPolicy,
+): ContextHistory {
+  if (!session) return emptyContext();
+  const routes = new Map(models.map((model) => [model.id, model]));
+  let history = emptyContext(policy);
+  const restored = new Set<string>();
+  for (const message of messages) {
+    if (message.session_id !== session || (message.role !== 'assistant' && message.role !== 'user')) continue;
+    if (message.parts.some((part) => part.type === 'compaction')) {
+      history = afterCompaction(history);
+      continue;
+    }
+    if (message.role !== 'assistant' || restored.has(message.id)) continue;
+    const report = message.parts.find((part) => part.type === 'step_meta');
+    if (report) {
+      restored.add(message.id);
+      history = account(history, report.model_id, report, routes.get(report.model_id));
+    } else {
+      history = { ...history, measurement: { status: 'unreported' } };
+    }
+  }
+  return restored.size ? { ...history, restored } : history;
+}
+
+export function contextDetails(
+  history: ContextHistory, totals: TokenTotalsView, active: string, models: readonly ModelDto[],
+) {
+  const label = (id: string) => /^[A-Za-z0-9._:+@/-]{1,160}$/u.test(id) ? id : null;
+  const selected = models.find((model) => model.id === active);
+  const limit = tokens(selected?.context_window ?? 0);
+  const last = history.measurement;
+  const changed = last.status === 'measured' && last.model !== active;
+  const previousLabel = last.status === 'measured' && models.some((entry) => entry.id === last.model)
+    ? label(last.model) : null;
+  const used = selected && last.status === 'measured' && !changed ? last.used : null;
+  const policy = selected && history.policy?.model_id === active ? history.policy : undefined;
+  const input = tokens(totals.inputTokens) + history.additionalInput;
+  const output = tokens(totals.outputTokens);
+  const fraction = used !== null && limit > 0 ? Math.min(1, used / limit) : null;
+  return {
+    active: (selected && label(active)) || 'Current model', previousLabel,
+    limit, used, fraction, changed, last, policy,
+    input, output, total: input + output,
+    read: tokens(totals.cacheReadTokens), written: tokens(totals.cacheWriteTokens),
+    cost: Number.isFinite(totals.costUsd) ? Math.max(0, totals.costUsd) : 0,
+  };
+}
+
+export type UsageDetails = ReturnType<typeof contextDetails>;

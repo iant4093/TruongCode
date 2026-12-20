@@ -103,6 +103,7 @@ export type KeymapActionId =
   | 'reverseCycleAgent'
   | PresetAction
   | 'toggleTerminal'
+  | 'terminalLeader'
   | 'togglePromptMode'
   | 'focusComposer';
 
@@ -495,6 +496,13 @@ export const KEYMAP_ACTIONS: readonly KeymapAction[] = [
     // OpenCode terminal plugin `terminal.toggle`: ctrl+` (kept alongside ⌘J).
     defaults: { mac: ['Mod+J', 'Ctrl+`'], other: ['Mod+J', 'Ctrl+`'] },
   },
+  {
+    id: 'terminalLeader',
+    group: 'terminal',
+    label: 'Terminal leader',
+    description: 'Press before a navigation shortcut in the terminal. Press twice to send it to the shell. Esc cancels.',
+    defaults: { mac: [], other: [] },
+  },
 ];
 
 const ACTION_BY_ID: ReadonlyMap<string, KeymapAction> = new Map(
@@ -534,7 +542,7 @@ export const KEYMAP_GROUPS: readonly KeymapGroup[] = [
   {
     id: 'terminal',
     title: 'Terminal',
-    note: 'While the terminal has focus it owns the keyboard: Ctrl+C, Ctrl+D, Ctrl+R, Esc, arrows and letters go to the shell, and only the terminal toggle stays available. Right-click the terminal for Copy, Paste, Select all and Clear.',
+    note: 'The terminal receives your keystrokes by default. Set a leader to reach app navigation without leaving the terminal. Right-click for Copy, Paste, Select all and Clear.',
   },
 ];
 
@@ -1192,6 +1200,18 @@ export function validateChordForBinding(raw: string, isMac: boolean, actionId?: 
       return EDITING_RESERVED;
     }
   }
+  if (actionId === 'terminalLeader') {
+    // Keep typing, AltGr, OS shortcuts, interrupt, EOF, suspend and the
+    // terminal's own clipboard and search chords available to xterm.
+    const { key, ctrl, meta, alt, shift } = physical;
+    const fn = !ctrl && !meta && !alt && !shift && /^f(?:[1-4]|[7-9])$/.test(key);
+    const control = ctrl && !meta && !alt && /^[a-z]$/.test(key);
+    if (!(fn || control)) return 'Choose Ctrl with a letter, or F1–F4 or F7–F9.';
+    if (control && ((!shift && 'cdvz'.includes(key)) ||
+        (!isMac && (shift ? 'cv'.includes(key) : key === 'f')))) {
+      return 'That key is reserved for terminal input, clipboard or search.';
+    }
+  }
   const reserved = reservedChordMessage(canonical, isMac);
   if (reserved !== null) return reserved;
   return basicChordMessage(physical, isMac);
@@ -1257,6 +1277,7 @@ export interface EffectiveKeymap {
  */
 function normalizeOverrideList(value: unknown, isMac: boolean, actionId: KeymapActionId): string[] | null {
   if (!Array.isArray(value) || value.length > MAX_CHORDS_PER_ACTION) return null;
+  if (actionId === 'terminalLeader' && value.length > 1) return null;
   if (value.length === 0) return [];
   const result: string[] = [];
   for (const item of value) {
@@ -1273,7 +1294,8 @@ function normalizeOverrideList(value: unknown, isMac: boolean, actionId: KeymapA
 /** A previous version allowed global overrides on some modified Enter
  * variants. Keep those explicit assignments ahead of new local defaults. */
 function preserveGlobalBindings(overrides: KeymapOverrides, isMac: boolean) {
-  const claimed = new Set(Object.entries(overrides).flatMap(([id, list]) => isComposerAction(id) ? [] : list));
+  const claimed = new Set(Object.entries(overrides).flatMap(([id, list]) =>
+    isComposerAction(id) || id === 'terminalLeader' ? [] : list));
   if (!claimed.size) return;
   for (const { id } of KEYMAP_ACTIONS) {
     if (!isComposerAction(id) || overrides[id] !== undefined) continue;
@@ -1321,7 +1343,9 @@ export function effectiveKeymap(overrides: KeymapOverrides, isMac: boolean): Eff
       let conflict = false;
       for (const chord of own) {
         for (const other of KEYMAP_ACTIONS) {
-          if (other.id === action.id) continue;
+          // A corrupt, conflicting leader preference must never displace a
+          // previously saved app shortcut. Drop the leader instead.
+          if (other.id === action.id || other.id === 'terminalLeader') continue;
           if (candidate[other.id].includes(chord)) {
             conflict = true;
             break;
@@ -1362,7 +1386,7 @@ export function resolveKeymapAction(
   const chord = chordFromEvent(event, isMac);
   if (chord === null) return null;
   const id = keymap.byChord[chord];
-  return isComposerAction(id) ? null : id ?? null;
+  return isComposerAction(id) || id === 'terminalLeader' ? null : id ?? null;
 }
 
 // ---------------------------------------------------------------------------
@@ -1573,6 +1597,9 @@ export function checkKeymapChord(
     }
   }
 
+  if (actionId === 'terminalLeader' && replaceIndex === null && current.length) {
+    return { kind: 'limit', chord: canonical, message: 'Edit or remove the current terminal leader first.' };
+  }
   if (replaceIndex === null && current.length >= MAX_CHORDS_PER_ACTION) {
     return {
       kind: 'limit',
@@ -1705,7 +1732,8 @@ export function keymapResetConflict(
   const { byChord } = effectiveKeymap(overrides, isMac);
   for (const key of defaultsFor(actionId, isMac)) {
     const owner = byChord[key];
-    if (!owner || owner === actionId || (!isComposerAction(owner) && !isComposerAction(actionId))) continue;
+    if (!owner || owner === actionId ||
+        (!isComposerAction(owner) && !isComposerAction(actionId) && owner !== 'terminalLeader')) continue;
     return formatChord(key, isMac) + ' is already used by “' + keymapAction(owner).label + '”. Unbind or change it first.';
   }
   return null;
@@ -1766,7 +1794,9 @@ export function sanitizeKeymapOverrides(raw: unknown, isMac: boolean): KeymapOve
   // unbind the new action if another saved action already uses its chord.
   for (const id of ['selectProject', 'searchCommands', 'attachFile'] as const) {
     if (candidate[id] !== undefined) continue;
-    if (defaultsFor(id, isMac).some((key) => Object.values(candidate).some((list) => list.includes(key)))) {
+    if (defaultsFor(id, isMac).some((key) => Object.entries(candidate).some(
+      ([owner, list]) => owner !== 'terminalLeader' && list.includes(key),
+    ))) {
       candidate[id] = [];
     }
   }

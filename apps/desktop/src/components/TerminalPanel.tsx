@@ -97,7 +97,9 @@ import {
   type TerminalOutputEvent,
 } from '../contract';
 import { copyToClipboard, readClipboardText } from '../lib/clipboard';
-import { eventMatchesChords } from '../lib/keymap';
+import { ariaKeyshortcuts, eventMatchesChords } from '../lib/keymap';
+import type { TerminalLeaderConfig } from '../lib/terminalLeader';
+import { useTerminalLeader } from './TerminalLeader';
 import { QUOTE_COPY, terminalQuoteDraft, type QuoteDraft } from '../lib/messageQuotes';
 import { openExternalUrl } from '../lib/tauri';
 import { currentResolvedScheme, currentThemePreset } from '../lib/themes';
@@ -183,6 +185,8 @@ export interface TerminalPanelProps {
    * them into the shell; defaults to the historical Mod+J when omitted.
    */
   toggleChords?: readonly string[];
+  /** Only provided for a configured, available workbench shortcut. */
+  leader?: TerminalLeaderConfig;
   /** Hide the panel without closing its shells (X / Hide button). */
   onClosePanel: () => void;
   /** T96: curated shell for new tabs (`default` = `$SHELL`). */
@@ -322,6 +326,7 @@ function TerminalPanelImpl({
   workspacePath,
   shortcut,
   toggleChords = DEFAULT_TOGGLE_CHORDS,
+  leader,
   onClosePanel,
   onQuote,
   terminalShell = 'default',
@@ -1639,6 +1644,21 @@ function TerminalPanelImpl({
   const searchHasMatches =
     searchError === null && search.query.length > 0 && searchResult.resultCount > 0;
   const visibleTabs = tabs;
+  const active = tabs.find((tab) => tab.key === activeKey);
+  const terminalId = shown && !menu && !search.open && workspacePath === workspaceRef.current &&
+    active?.status === 'running' ? active.id : null;
+  const prefix = useTerminalLeader(leader, terminalId, (action) => {
+    if (action === 'findInSession') {
+      openSearch();
+    } else if (action === 'nextTab' || action === 'prevTab') {
+      const index = tabs.findIndex((tab) => tab.key === activeKey);
+      if (index < 0 || tabs.length < 2) return;
+      const offset = action === 'nextTab' ? 1 : -1;
+      activateTab(tabs[(index + offset + tabs.length) % tabs.length].key);
+    } else {
+      leader?.run(action);
+    }
+  }, () => setNotice('No navigation shortcut matched. Terminal leader cancelled.'));
 
   return (
     <section
@@ -1792,6 +1812,9 @@ function TerminalPanelImpl({
               data-terminal-key={tab.key}
               data-status={tab.status}
               aria-hidden={!selected}
+              aria-keyshortcuts={selected && terminalId && leader
+                ? ariaKeyshortcuts(leader.keymap.bindings.terminalLeader, leader.keymap.isMac)
+                : undefined}
               onContextMenu={(event) => openContextMenu(event, tab.key)}
               onMouseDown={(event) => {
                 if (event.button === 0 && (event.target as HTMLElement).closest('.terminal-overlay') === null) {
@@ -1804,6 +1827,16 @@ function TerminalPanelImpl({
               <div
                 className="terminal-xterm"
                 data-testid="terminal-xterm"
+                onKeyDownCapture={leader && selected ? (event) => {
+                  if (activeKeyRef.current !== tab.key || workspaceRef.current !== workspacePath) {
+                    prefix.cancel();
+                    return;
+                  }
+                  prefix.keyDown(event, runtimesRef.current.get(tab.key)?.term.textarea);
+                } : undefined}
+                onKeyUpCapture={prefix.keyUp}
+                onBlurCapture={prefix.cancel}
+                onCompositionStartCapture={prefix.cancel}
                 ref={(element) => {
                   if (element !== null) containersRef.current.set(tab.key, element);
                   else containersRef.current.delete(tab.key);
@@ -1990,7 +2023,8 @@ function TerminalPanelImpl({
           </div>
         )}
       </div>
-      {notice !== null && (
+      {prefix.hint}
+      {notice !== null && !prefix.hint && (
         <div className="terminal-notice" role="status" aria-live="polite" data-testid="terminal-notice">
           {notice}
         </div>

@@ -8,6 +8,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { NotificationsPanel, PreferencesPanel } from '../components/SettingsPages';
 import { DEFAULT_PREFERENCES, type UiPreferences } from '../lib/preferences';
+import { paletteSettings } from '../lib/settingsSearch';
 import { initialState as initialWorkbench, type WorkbenchState } from '../lib/workbench';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -264,6 +265,17 @@ describe('Settings → Preferences — T69 question submit key', () => {
       );
     });
   }
+
+  it('offers a searchable, local web sources toggle under Preferences', () => {
+    render();
+    expect(paletteSettings('sources')[0]).toMatchObject({ tab: 'preferences', label: 'Sources' });
+    const toggle = switchButton(rowByTitle(container, 'Sources'));
+    expect(toggle.getAttribute('aria-checked')).toBe('false');
+    click(toggle);
+    expect(toggle.getAttribute('aria-checked')).toBe('true');
+    click(toggle);
+    expect(changes).toEqual([{ showSources: true }, { showSources: false }]);
+  });
 
   it('renders the row after Follow-up behavior with Enter selected and ⌘Enter / Ctrl+Enter options', () => {
     render();

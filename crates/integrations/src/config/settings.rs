@@ -8,6 +8,9 @@
 //! * project scalars (`default_model`, `compaction_threshold`,
 //!   `max_steps_per_turn`, `reasoning_effort`, `title_model`) override global
 //!   scalars when present;
+//! * `auto_compaction = false` in either layer disables automatic summaries.
+//!   A project cannot opt back in after a global veto. Explicit thresholds
+//!   use the full model window, including an explicit value of `0.80`.
 //! * `[agents.*]` merge per field, so a project `[agents.build] model` keeps a
 //!   global `[agents.explore] model` (and a project agent without `model` keeps
 //!   the global one). `[agents.explore] model` is the Explore subagent /
@@ -77,6 +80,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use opencode_core::agent::AutoCompaction;
 pub use opencode_core::agent::{DEFAULT_COMPACTION_THRESHOLD, DEFAULT_MAX_STEPS_PER_TURN};
 use opencode_core::permission::{
     PermissionAction, PermissionEffect, PermissionRule, PermissionScope,
@@ -147,6 +151,8 @@ pub struct Config {
     pub default_model: Option<String>,
     /// Context-usage fraction at or above which the runner compacts. Default `0.80`.
     pub compaction_threshold: f64,
+    /// Effective automatic summary policy after resolving both layers.
+    pub auto_compaction: AutoCompaction,
     /// Maximum provider calls per turn. Default `50`.
     pub max_steps_per_turn: usize,
     /// Persisted reasoning-effort preference (T6.1): top-level
@@ -197,6 +203,7 @@ impl Default for Config {
         Self {
             default_model: None,
             compaction_threshold: DEFAULT_COMPACTION_THRESHOLD,
+            auto_compaction: AutoCompaction::default(),
             max_steps_per_turn: DEFAULT_MAX_STEPS_PER_TURN,
             reasoning_effort: None,
             title_model: None,
@@ -341,6 +348,7 @@ pub fn load_config(paths: &ConfigPaths) -> Result<Config, ConfigError> {
 struct RawConfig {
     default_model: Option<String>,
     compaction_threshold: Option<f64>,
+    auto_compaction: Option<bool>,
     max_steps_per_turn: Option<usize>,
     /// Raw string so `"default"` (and blank) can map to `None` cleanly while
     /// unknown values fail with a helpful message.
@@ -394,6 +402,7 @@ struct RawMcpServer {
 struct ConfigLayer {
     default_model: Option<String>,
     compaction_threshold: Option<f64>,
+    auto_compaction: Option<bool>,
     max_steps_per_turn: Option<usize>,
     // None inherits. Some(None) explicitly asks for the provider default.
     reasoning_effort: Option<Option<ReasoningEffort>>,
@@ -417,6 +426,7 @@ fn load_layer(
         return Ok(ConfigLayer {
             default_model: None,
             compaction_threshold: None,
+            auto_compaction: None,
             max_steps_per_turn: None,
             reasoning_effort: None,
             title_model: None,
@@ -556,6 +566,7 @@ fn parse_layer(
     Ok(ConfigLayer {
         default_model,
         compaction_threshold,
+        auto_compaction: raw.auto_compaction,
         max_steps_per_turn: raw.max_steps_per_turn,
         reasoning_effort,
         title_model,
@@ -718,10 +729,15 @@ fn merge_layers(
     global_path: &Path,
 ) -> Result<Config, ConfigError> {
     let default_model = project.default_model.or(global.default_model);
-    let compaction_threshold = project
-        .compaction_threshold
-        .or(global.compaction_threshold)
-        .unwrap_or(DEFAULT_COMPACTION_THRESHOLD);
+    let threshold = project.compaction_threshold.or(global.compaction_threshold);
+    let auto_compaction =
+        if global.auto_compaction == Some(false) || project.auto_compaction == Some(false) {
+            AutoCompaction::Manual
+        } else if threshold.is_some() {
+            AutoCompaction::FullContext
+        } else {
+            AutoCompaction::Metered
+        };
     let max_steps_per_turn = project
         .max_steps_per_turn
         .or(global.max_steps_per_turn)
@@ -763,7 +779,8 @@ fn merge_layers(
 
     Ok(Config {
         default_model,
-        compaction_threshold,
+        compaction_threshold: threshold.unwrap_or(DEFAULT_COMPACTION_THRESHOLD),
+        auto_compaction,
         max_steps_per_turn,
         reasoning_effort,
         title_model,

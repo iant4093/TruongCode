@@ -32,6 +32,7 @@ import type {
   WorkspaceSnapshot,
 } from '../contract';
 import { rootSessionIdFor } from './accessMode';
+import { afterCompaction, emptyContext, measureStep, restoreContext, type ContextHistory } from './contextUsage';
 import {
   addUsage,
   buildTurnsFromMessages,
@@ -57,6 +58,7 @@ import {
 
 /** Everything the workbench renders for the active workspace. */
 export interface WorkbenchState {
+  contextHistory: ContextHistory;
   workspacePath: string;
   modelId: string;
   /** Pending chat selection before the active primary agent's override. */
@@ -183,6 +185,7 @@ export function markHiddenAutoResumeRunning(
 export function initialState(): WorkbenchState {
   return {
     workspacePath: '',
+    contextHistory: emptyContext(),
     modelId: '',
     mode: 'build',
     agent: 'build',
@@ -826,6 +829,7 @@ export function stateFromSnapshot(
   return {
     workspacePath: snapshot.workspace_path,
     modelId: snapshot.model_id,
+    contextHistory: restoreContext(snapshot.session?.id ?? null, snapshot.messages, snapshot.models, snapshot.context_policy),
     draftModelId: snapshot.session ? undefined : snapshot.base_model_id,
     mode: snapshot.mode,
     agent: snapshot.agent ?? 'build',
@@ -915,6 +919,7 @@ export function stateFromSessionDetail(
     sessions: upsertSession(state.sessions, session),
     mode: detail.mode,
     modelId: detail.model_id,
+    contextHistory: restoreContext(session.id, detail.messages, state.models, detail.context_policy),
     agent: detail.agent ?? 'build',
     reasoningEffort: detail.reasoning_effort ?? null,
     reasoningVariants: detail.reasoning_variants ?? [],
@@ -1310,7 +1315,9 @@ export function applyAgentEvent(
       if (!acceptsStreamingEvents(scoped)) {
         return scoped;
       }
-      const ensured = ensureStreamingTurn(scoped, now);
+      const ensured = ensureStreamingTurn({
+        ...scoped, contextHistory: afterCompaction(scoped.contextHistory),
+      }, now);
       return updateTurn(ensured.state, ensured.turnId, (turn) => {
         const seq = turn.sequence;
         return {
@@ -1331,7 +1338,16 @@ export function applyAgentEvent(
       if (!acceptsStreamingEvents(scoped)) {
         return scoped;
       }
-      const ensured = ensureStreamingTurn(scoped, now);
+      const { restored, recent } = scoped.contextHistory;
+      if (restored?.has(event.message_id) ||
+          (recent?.message === event.message_id && recent.step === event.step)) return scoped;
+      const ensured = ensureStreamingTurn({
+        ...scoped,
+        contextHistory: {
+          ...measureStep(scoped.contextHistory, event.model_id, event.usage, scoped.models),
+          recent: { message: event.message_id, step: event.step },
+        },
+      }, now);
       return updateTurn(ensured.state, ensured.turnId, (turn) => ({
         ...turn,
         steps: Math.max(turn.steps, event.step),

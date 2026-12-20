@@ -13,6 +13,7 @@ mod deepseek;
 mod google;
 mod mistral;
 mod openrouter;
+mod responses_patch;
 mod responses_request;
 mod responses_stream;
 mod routes;
@@ -68,6 +69,7 @@ enum PrivateHistory {
     Media,
     Mistral,
     OpenRouter,
+    Patch,
     Responses,
 }
 
@@ -110,11 +112,19 @@ impl Protocol {
 
     fn private_history(&self, body: &Value) -> Option<PrivateHistory> {
         match self {
-            Self::Responses { .. } => body["input"]
-                .as_array()?
-                .iter()
-                .any(|item| item["type"] == "reasoning" && item["encrypted_content"].is_string())
-                .then_some(PrivateHistory::Responses),
+            Self::Responses { scope, .. } => {
+                let encrypted = body["input"].as_array()?.iter().any(|item| {
+                    item["type"] == "reasoning" && item["encrypted_content"].is_string()
+                });
+                if encrypted {
+                    Some(PrivateHistory::Responses)
+                } else {
+                    scope
+                        .patch_session
+                        .is_some()
+                        .then_some(PrivateHistory::Patch)
+                }
+            }
             Self::DeepSeek(_) => body["messages"]
                 .as_array()?
                 .iter()
@@ -138,6 +148,10 @@ impl Protocol {
                 .flatten()
                 .any(|part| part["type"] == "thinking")
                 .then_some(PrivateHistory::Mistral),
+            // An error can echo a routing identifier even on the first turn.
+            Self::OpenRouter(_) if body["prompt_cache_key"].is_string() => {
+                Some(PrivateHistory::OpenRouter)
+            }
             Self::OpenRouter(_) => body["messages"]
                 .as_array()?
                 .iter()
@@ -204,6 +218,7 @@ pub struct OpenAiCompatProvider {
     timeouts: ProviderTimeouts,
     config: OpenAiCompatConfig,
     provider_id: String,
+    cache_workspace: Option<blake3::Hash>,
     retry: RetryPolicy,
 }
 
@@ -215,6 +230,7 @@ impl OpenAiCompatProvider {
             timeouts: ProviderTimeouts::default(),
             config,
             provider_id: "openai_compat".to_owned(),
+            cache_workspace: None,
             retry: RetryPolicy::default(),
         }
     }
@@ -223,6 +239,14 @@ impl OpenAiCompatProvider {
     /// route the same model through one compatible endpoint.
     pub fn with_provider_id(mut self, id: &str) -> Self {
         self.provider_id = id.to_owned();
+        self
+    }
+
+    /// Partition OpenRouter Chat routing hints by canonical workspace.
+    /// Other endpoints ignore this scope. Without an absolute root the
+    /// adapter sends no routing key, even for a recognized session.
+    pub fn with_cache_workspace(mut self, root: &std::path::Path) -> Self {
+        self.cache_workspace = openrouter::cache_workspace(&self.config.base_url, root);
         self
     }
 
@@ -514,6 +538,14 @@ impl OpenAiCompatProvider {
             Protocol::DeepSeek(scope) => scope.bind(request),
             Protocol::Mistral(scope) => scope.bind(request),
             Protocol::OpenRouter(scope) => scope.bind(request),
+            Protocol::Responses { scope, .. } => {
+                scope.patch_session = responses_patch::session(
+                    &self.provider_id,
+                    &url,
+                    &self.config.api_key,
+                    request,
+                );
+            }
             _ => {}
         }
         if fast {
@@ -532,6 +564,15 @@ impl OpenAiCompatProvider {
         } else {
             protocol.encode(request, &url)?
         };
+        if let Protocol::OpenRouter(scope) = &protocol {
+            if let Some(key) = scope.cache_key(
+                self.cache_workspace.as_ref(),
+                &request.model_id,
+                &self.config.api_key,
+            ) {
+                body["prompt_cache_key"] = Value::String(key);
+            }
+        }
         if fast {
             body["service_tier"] = Value::String("fast".to_owned());
         }
@@ -1300,8 +1341,10 @@ impl ResponseState {
     fn process_buffer(&mut self) -> Result<(), ProviderError> {
         while !self.terminal {
             let Some(newline) = self.buffer.iter().position(|byte| *byte == b'\n') else {
+                self.check_patch_event_size(self.buffer.len())?;
                 break;
             };
+            self.check_patch_event_size(newline)?;
             let mut line: Vec<u8> = self.buffer.drain(..=newline).collect();
             line.pop();
             if line.last() == Some(&b'\r') {
@@ -1345,6 +1388,12 @@ impl ResponseState {
                         return Ok(());
                     }
                 }
+                self.check_patch_event_size(
+                    self.data
+                        .len()
+                        .saturating_add(value.len())
+                        .saturating_add(1),
+                )?;
                 self.data.push_str(value);
                 self.data.push('\n');
                 self.has_event_data = true;
@@ -1374,6 +1423,20 @@ impl ResponseState {
         self.has_event_data = false;
         let payload = data.trim_end_matches('\n');
         self.handle_event(&event_name, payload);
+    }
+
+    fn check_patch_event_size(&self, bytes: usize) -> Result<(), ProviderError> {
+        if bytes > responses_patch::MAX_EVENT
+            && self
+                .responses
+                .as_ref()
+                .is_some_and(responses_stream::Decoder::patches_enabled)
+        {
+            return Err(ProviderError::Decode {
+                message: "Responses event exceeded the patch input limit.".into(),
+            });
+        }
+        Ok(())
     }
 
     fn handle_event(&mut self, event_name: &str, payload: &str) {
@@ -1443,6 +1506,15 @@ impl ResponseState {
             }
         };
         if let Some(decoder) = &mut self.responses {
+            if decoder.patches_enabled()
+                && event_name.starts_with("response.")
+                && value["type"] != event_name
+            {
+                self.queue
+                    .extend(decoder.error_usage(&value).into_iter().map(Ok));
+                self.fail_stream("Conflicting Responses stream event types.".into());
+                return;
+            }
             match decoder.event(&value) {
                 Ok(chunks) => {
                     self.terminal = matches!(chunks.last(), Some(StreamChunk::Done { .. }));

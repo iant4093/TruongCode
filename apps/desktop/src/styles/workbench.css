@@ -1041,6 +1041,104 @@
   height: 22px;
 }
 
+.turn-sources {
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.turn-sources-toggle,
+.turn-source-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: inherit;
+  font: inherit;
+  border: 0;
+  padding: 0;
+  background: transparent;
+}
+
+.turn-sources-toggle {
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-card);
+}
+
+.turn-sources-toggle[aria-expanded='true'] svg:last-child {
+  transform: rotate(90deg);
+}
+
+.turn-sources-toggle:hover,
+.turn-sources-toggle[aria-expanded='true'] {
+  color: var(--text-primary);
+  background: var(--surface-input);
+  border-color: var(--border-strong);
+}
+
+.turn-sources :focus-visible {
+  outline: 2px solid var(--text-muted);
+  outline-offset: 2px;
+}
+
+.turn-sources-panel {
+  margin-top: 7px;
+  padding: 10px 12px;
+  background: var(--surface-card);
+  border: 1px solid var(--border-subtle);
+  border-radius: 9px;
+}
+
+.turn-sources-panel p {
+  margin: 0;
+}
+
+.turn-sources-panel ol {
+  margin: 6px 0 0;
+  padding: 0 6px 0 26px;
+  overflow: auto;
+  max-height: min(32vh, 280px);
+  overscroll-behavior: contain;
+}
+
+.turn-sources-panel li {
+  padding: 5px 0;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.turn-sources-panel li::marker,
+.turn-sources-panel li > span,
+.turn-sources-panel ol ~ p {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.turn-sources-panel li > span {
+  display: inline-block;
+  margin-inline-start: 8px;
+}
+
+.turn-sources-panel ol ~ p {
+  margin-top: 6px;
+}
+
+.turn-source-link {
+  max-width: 100%;
+  text-align: left;
+}
+
+.turn-source-link svg {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.turn-source-link:hover bdi {
+  text-decoration: underline;
+}
+
 /* Quiet response Copy: icon-only ghost button at the end/right of the answer.
    Always in the DOM and keyboard reachable; revealed on hover/focus (and while
    the copied/failed feedback is showing). */
@@ -8388,6 +8486,73 @@ html[data-resolved-scheme='light'] .windows-captions-layer .caption-button:not(.
   white-space: nowrap;
 }
 
+.context-meter {
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  padding: 5px;
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+}
+.context-meter:hover, .context-meter[aria-expanded='true'] {
+  background: var(--surface-hover, var(--border-subtle));
+  color: var(--text-primary);
+}
+.context-meter:focus-visible { outline: 2px solid var(--accent-blue); }
+.context-ring { flex: none; }
+.confirm-dialog.context-usage-dialog {
+  width: min(416px, calc(100vw - 32px));
+  max-height: calc(100vh - 40px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.context-usage-dialog header, .context-usage-dialog footer, .context-reading {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.context-usage-dialog header h3 { margin: 0; }
+.context-usage-dialog header button { margin-left: auto; }
+.context-usage-dialog p, .context-usage-dialog footer span, .context-capacity span {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+.context-reading { margin-top: 16px; font-size: 14px; }
+.context-capacity progress {
+  width: 100%;
+  height: 6px;
+  display: block;
+  margin: 9px 0 5px;
+  accent-color: var(--accent-blue);
+}
+.context-totals {
+  padding: 7px 13px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-main);
+  border-radius: 8px;
+  font-size: 12px;
+  user-select: text;
+}
+.context-totals > div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding-block: 4px;
+}
+.context-totals dt { color: var(--text-secondary); }
+.context-totals dd { margin: 0; }
+.context-totals > div:last-child {
+  padding-top: 9px;
+  border-top: 1px solid var(--border-subtle);
+  margin-top: 4px;
+  font-weight: 550;
+}
+.context-usage-dialog footer { gap: 14px; margin-top: 16px; }
+.context-usage-dialog footer button { flex: none; margin-left: auto; }
+
 .session-usage-sep {
   color: var(--text-muted);
 }
@@ -14856,6 +15021,45 @@ html[data-resolved-scheme='light'] .mcp-import-check {
 .terminal-overlay-button:hover:not(:disabled) {
   background: #353535;
   border-color: #4a4a4a;
+}
+
+.terminal-leader {
+  position: absolute;
+  bottom: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 12;
+  width: max-content;
+  max-width: calc(100% - 24px);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px 12px;
+  align-items: center;
+  padding: 7px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 9px;
+  background: var(--surface-card);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  pointer-events: none;
+}
+
+.terminal-leader strong {
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.terminal-leader span {
+  white-space: nowrap;
+}
+
+.terminal-leader kbd {
+  padding: 1px 4px;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  color: var(--text-primary);
+  background: var(--surface-input);
+  font: inherit;
 }
 
 .terminal-notice {
@@ -21846,7 +22050,7 @@ html[data-resolved-scheme='light'] .inbox-row-wrap .inbox-row-draft.is-active {
 }
 
 @container workbench-shell (max-width: 660px) {
-  .session-usage {
+  .session-usage .context-price {
     display: none;
   }
 }

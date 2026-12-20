@@ -606,7 +606,7 @@ impl Runtime {
             .or(loaded.config.reasoning_effort)
             .filter(|effort| model.reasoning_efforts().contains(effort));
         let api_key = loaded.resolve_api_key_for_provider(&provider_spec.id)?;
-        let provider = build_provider(&provider_spec, &api_key);
+        let provider = build_provider(&provider_spec, &api_key, &workspace_root);
 
         // --- cheap explore model/provider (T41) ------------------------------
         // `[agents.explore] model` is the Explore subagent / compaction /
@@ -616,6 +616,7 @@ impl Runtime {
         // the selected chat model, exactly like an unavailable `title_model`.
         let (explore_provider_spec, explore_provider, explore_model) = match resolve_explore_model(
             &loaded,
+            &workspace_root,
             &provider_spec,
             &provider,
         ) {
@@ -639,6 +640,7 @@ impl Runtime {
         // back to the selected chat model, exactly like `[agents.explore]`.
         let (general_provider, general_model) = match resolve_general_model(
             &loaded,
+            &workspace_root,
             &provider_spec,
             &provider,
             &explore_provider_spec,
@@ -670,6 +672,7 @@ impl Runtime {
                 let (provider, model) = match definition.model.as_deref() {
                     Some(model_id) => match resolve_agent_model_wiring(
                         &loaded,
+                        &workspace_root,
                         model_id,
                         &provider_spec,
                         &provider,
@@ -704,6 +707,7 @@ impl Runtime {
         let title_generation = match loaded.config.title_model.as_deref() {
             Some(model_id) => match resolve_title_model(
                 &loaded,
+                &workspace_root,
                 model_id,
                 &provider_spec,
                 &provider,
@@ -1344,7 +1348,7 @@ impl Runtime {
                         resolved.provider.id
                     )
                 })?;
-            build_provider(resolved.provider, &key)
+            build_provider(resolved.provider, &key, &self.workspace_root)
         };
         Ok((provider, resolved.model.clone()))
     }
@@ -1486,6 +1490,7 @@ impl Runtime {
             .with_permission_requester(permission_requester)
             .with_tool_output_dir(Some(self.tool_output_dir.clone()))
             .with_compaction_threshold(self.loaded.config.compaction_threshold)
+            .with_auto_compaction(self.loaded.config.auto_compaction)
             .with_subagent(
                 SubagentConfig::new(
                     Arc::clone(&self.explore_provider),
@@ -1944,7 +1949,8 @@ impl Runtime {
             .with_lsp_client(Some(self.lsp.clone()))
             .with_permission_requester(permission_requester)
             .with_tool_output_dir(Some(self.tool_output_dir.clone()))
-            .with_compaction_threshold(self.loaded.config.compaction_threshold);
+            .with_compaction_threshold(self.loaded.config.compaction_threshold)
+            .with_auto_compaction(self.loaded.config.auto_compaction);
         let repository = self.repository.clone();
         Ok(
             AgentRunner::new(config).with_working_directory(Arc::new(move |id, root, launch| {
@@ -2336,6 +2342,7 @@ struct ExploreModelWiring {
 /// startup.
 fn resolve_agent_model_wiring(
     loaded: &LoadedConfig,
+    workspace_root: &Path,
     model_id: &str,
     main_provider_spec: &ProviderSpec,
     main_provider: &Arc<dyn Provider>,
@@ -2353,7 +2360,7 @@ fn resolve_agent_model_wiring(
         let key = loaded
             .resolve_api_key_for_provider(&resolved.provider.id)
             .map_err(|error| error.to_string())?;
-        build_provider(resolved.provider, &key)
+        build_provider(resolved.provider, &key, workspace_root)
     };
     Ok(ExploreModelWiring {
         provider_spec: resolved.provider.clone(),
@@ -2374,6 +2381,7 @@ fn resolve_agent_model_wiring(
 /// failing startup.
 fn resolve_explore_model(
     loaded: &LoadedConfig,
+    workspace_root: &Path,
     main_provider_spec: &ProviderSpec,
     main_provider: &Arc<dyn Provider>,
 ) -> Result<Option<ExploreModelWiring>, String> {
@@ -2382,6 +2390,7 @@ fn resolve_explore_model(
     };
     resolve_agent_model_wiring(
         loaded,
+        workspace_root,
         model_id,
         main_provider_spec,
         main_provider,
@@ -2403,6 +2412,7 @@ fn resolve_explore_model(
 /// titling or Explore.
 fn resolve_general_model(
     loaded: &LoadedConfig,
+    workspace_root: &Path,
     main_provider_spec: &ProviderSpec,
     main_provider: &Arc<dyn Provider>,
     explore_provider_spec: &ProviderSpec,
@@ -2413,6 +2423,7 @@ fn resolve_general_model(
     };
     resolve_agent_model_wiring(
         loaded,
+        workspace_root,
         model_id,
         main_provider_spec,
         main_provider,
@@ -2431,6 +2442,7 @@ fn resolve_general_model(
 /// missing key) is a clean error so the caller falls back to Automatic titling.
 fn resolve_title_model(
     loaded: &LoadedConfig,
+    workspace_root: &Path,
     model_id: &str,
     main_provider_spec: &ProviderSpec,
     main_provider: &Arc<dyn Provider>,
@@ -2448,7 +2460,7 @@ fn resolve_title_model(
         let key = loaded
             .resolve_api_key_for_provider(&resolved.provider.id)
             .map_err(|error| error.to_string())?;
-        build_provider(resolved.provider, &key)
+        build_provider(resolved.provider, &key, workspace_root)
     };
     Ok((provider, resolved.model.clone()))
 }
@@ -2495,7 +2507,11 @@ fn primary_allows_subagent(policy: &CustomAgentToolPolicy) -> bool {
 }
 
 /// Build the provider adapter selected by `provider.kind`.
-fn build_provider(provider: &ProviderSpec, api_key: &str) -> Arc<dyn Provider> {
+fn build_provider(
+    provider: &ProviderSpec,
+    api_key: &str,
+    workspace_root: &Path,
+) -> Arc<dyn Provider> {
     match provider.kind {
         ProviderKind::Anthropic => Arc::new(
             AnthropicProvider::new(AnthropicConfig::new(provider.base_url.clone(), api_key))
@@ -2506,7 +2522,8 @@ fn build_provider(provider: &ProviderSpec, api_key: &str) -> Arc<dyn Provider> {
                 base_url: provider.base_url.clone(),
                 api_key: api_key.to_owned(),
             })
-            .with_provider_id(&provider.id),
+            .with_provider_id(&provider.id)
+            .with_cache_workspace(workspace_root),
         ),
     }
 }

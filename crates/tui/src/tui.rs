@@ -81,6 +81,7 @@ mod editor;
 mod excerpt;
 mod export;
 mod favorites;
+mod file_search;
 mod followups;
 mod fork;
 mod fork_picker;
@@ -92,6 +93,7 @@ mod paste;
 mod queue;
 mod tabs;
 mod thumbnail;
+mod usage;
 
 /// Launch parameters for the interactive TUI.
 #[derive(Debug, Clone)]

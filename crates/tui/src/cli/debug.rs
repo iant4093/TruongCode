@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use clap::Subcommand;
+use opencode_core::agent::AutoCompaction;
 use opencode_core::permission::{PermissionEffect, PermissionScope};
 use opencode_integrations::config::{
     ConfigError, ConfigLoader, ConfigPaths, LoadedConfig, SystemPromptSource, APP_DIR,
@@ -166,6 +167,11 @@ fn agent_report(paths: &ConfigPaths) -> Result<Value, CliError> {
 
 fn config_report(loaded: &LoadedConfig) -> Value {
     let config = &loaded.config;
+    let compaction_policy = match config.auto_compaction {
+        AutoCompaction::Metered => "metered",
+        AutoCompaction::FullContext => "full_context",
+        AutoCompaction::Manual => "manual",
+    };
     let paths = &loaded.paths;
     let prompt = match loaded.system_prompt.source {
         SystemPromptSource::Global => "global",
@@ -223,6 +229,8 @@ fn config_report(loaded: &LoadedConfig) -> Value {
             },
             "max_steps_per_turn": config.max_steps_per_turn,
             "compaction_threshold": config.compaction_threshold,
+            "auto_compaction": config.auto_compaction != AutoCompaction::Manual,
+            "compaction_policy": compaction_policy,
             "reasoning_effort": config.reasoning_effort,
             "websearch_provider": config.websearch_provider.id(),
             "worktree_startup_configured": config.worktree.startup.is_some(),

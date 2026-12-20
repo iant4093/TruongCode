@@ -20,10 +20,11 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use opencode_core::agent::{
-    AgentError, AgentRunner, AgentRunnerConfig, AllowAllPermissionRequester, ImageAttachment,
-    InMemoryMessageStore, MessageStore, NoopFileTracker, NoopSnapshotManager, SubagentConfig,
-    TurnOutcome, DEFAULT_COMPACTION_THRESHOLD, DEFAULT_MAX_STEPS_PER_TURN, DEFAULT_TITLE_TIMEOUT,
-    MAX_TOOL_OUTPUT_BYTES, MAX_TOOL_OUTPUT_LINES,
+    AgentError, AgentRunner, AgentRunnerConfig, AllowAllPermissionRequester, AutoCompaction,
+    CompactionBudget, ImageAttachment, InMemoryMessageStore, MessageStore, NoopFileTracker,
+    NoopSnapshotManager, SubagentConfig, TurnOutcome, DEFAULT_COMPACTION_THRESHOLD,
+    DEFAULT_MAX_STEPS_PER_TURN, DEFAULT_TITLE_TIMEOUT, MAX_TOOL_OUTPUT_BYTES,
+    MAX_TOOL_OUTPUT_LINES,
 };
 use opencode_core::event::{AgentEvent, EventBus, TurnStopReason};
 use opencode_core::file_tracker::FileTracker;
@@ -880,6 +881,7 @@ fn harness(options: Options) -> Harness {
         reasoning_effort,
         tool_output_dir: Some(output_dir.clone()),
         compaction_threshold: DEFAULT_COMPACTION_THRESHOLD,
+        auto_compaction: AutoCompaction::default(),
         title_timeout: DEFAULT_TITLE_TIMEOUT,
         title_model: None,
         subagent: None,
@@ -1334,6 +1336,198 @@ async fn partial_step_charges_follow_the_same_direct_cache_pricing() {
         })
         .unwrap();
     assert_cost(cost, 0.002);
+}
+
+#[test]
+fn compaction_caps_require_an_exact_direct_nonzero_price_and_default_threshold() {
+    let h = harness(Options::new(Vec::new()));
+    let mut config = h.runner.config().clone();
+    config.model.context_window = 1_000_000;
+    let budget = |config: &AgentRunnerConfig| AgentRunner::new(config.clone()).compaction_budget();
+    let full = Some(CompactionBudget {
+        window: 1_000_000,
+        trigger_tokens: 800_000,
+    });
+    for (provider, id, window, trigger_tokens) in [
+        ("openai", "gpt-6.3-astra", 272_000, 217_600),
+        ("openai", "gpt-6.2-sol", 272_000, 217_600),
+        ("openai", "gpt-6.1-terra", 272_000, 217_600),
+        ("openai", "gpt-6-luna", 272_000, 217_600),
+        ("openai", "gpt-6-sol", 272_000, 217_600),
+        ("openai", "gpt-5.6", 272_000, 217_600),
+        ("anthropic", "claude-haiku-5-5", 100_000, 80_000),
+        ("anthropic", "claude-sonnet-5-5", 432_000, 345_600),
+        ("anthropic", "claude-opus-5-5", 432_000, 345_600),
+        ("anthropic", "claude-fable-5-2", 432_000, 345_600),
+        ("meta", "muse-ember-1.0", 200_000, 160_000),
+        ("xai", "grok-4.7", 199_999, 160_000),
+    ] {
+        config.model.provider = provider.into();
+        config.model.id = id.into();
+        h.provider.direct_pricing.store(false, Ordering::SeqCst);
+        assert_eq!(budget(&config), full, "{id} via a proxy");
+        h.provider.direct_pricing.store(true, Ordering::SeqCst);
+        assert_eq!(
+            budget(&config),
+            Some(CompactionBudget {
+                window,
+                trigger_tokens
+            }),
+            "{id}"
+        );
+        assert_eq!(budget(&config.clone().with_compaction_threshold(0.8)), full);
+        let mut customized = config.clone();
+        customized.compaction_threshold = 0.6;
+        assert_eq!(budget(&customized).unwrap().trigger_tokens, 600_000);
+        for rate in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let mut invalid = config.clone();
+            invalid.model.input_cost_per_mtok = rate;
+            assert_eq!(budget(&invalid), full);
+            let mut invalid = config.clone();
+            invalid.model.output_cost_per_mtok = rate;
+            assert_eq!(budget(&invalid), full);
+        }
+    }
+    for (provider, id) in [
+        ("openai", "gpt-4.1"),
+        ("openai", "gpt-6.2-sol-custom"),
+        ("meta", "muse-ember-1.1"),
+        ("other", "claude-opus-5-5"),
+        ("openrouter", "openai/gpt-6.2-sol"),
+    ] {
+        config.model.provider = provider.into();
+        config.model.id = id.into();
+        assert_eq!(budget(&config), full);
+    }
+    config.model.provider = "anthropic".into();
+    config.model.id = "claude-haiku-5-5".into();
+    config.model.context_window = 100;
+    assert_eq!(
+        budget(&config),
+        Some(CompactionBudget {
+            window: 100,
+            trigger_tokens: 80
+        })
+    );
+    config.model.context_window = 0;
+    assert_eq!(budget(&config), None);
+    assert!(h.requests().is_empty());
+}
+
+fn metered_haiku() -> ModelSpec {
+    ModelSpec {
+        id: "claude-haiku-5-5".into(),
+        provider: "anthropic".into(),
+        context_window: 1_000_000,
+        max_output: 128_000,
+        ..default_model()
+    }
+}
+
+#[tokio::test]
+async fn direct_cache_usage_triggers_at_the_boundary_without_reducing_model_output() {
+    for (output, expected) in [(99, 1), (100, 2)] {
+        let mut h = harness(
+            Options::new(vec![
+                Script::ok(vec![
+                    text("answer"),
+                    usage_full(19_900, output, 50_000, 10_000),
+                    done(),
+                ]),
+                Script::ok(vec![text("summary"), done()]),
+            ])
+            .with_model(metered_haiku()),
+        );
+        h.provider.direct_pricing.store(true, Ordering::SeqCst);
+        h.run("start").await.unwrap();
+        let requests = h.requests();
+        assert_eq!(requests.len(), expected);
+        assert_eq!(requests[0].max_tokens, 128_000);
+        assert_eq!(h.runner.config().model.context_window, 1_000_000);
+        assert_eq!(h.runner.config().model.max_output, 128_000);
+    }
+}
+
+#[tokio::test]
+async fn a_large_retained_exchange_cannot_cause_repeated_metered_summaries() {
+    for prompt in ["short".to_owned(), "x".repeat(16_000)] {
+        let (tool, _) = mock_read_tool("lookup", "value");
+        let mut h = harness(
+            Options::new(vec![
+                Script::ok(vec![
+                    call_start("c", "lookup"),
+                    call_args("c", "{}"),
+                    usage(98_000, 1),
+                    done(),
+                ]),
+                Script::ok(vec![text("summary"), done()]),
+                Script::ok(vec![text("done"), usage(98_001, 1), done()]),
+            ])
+            .with_model(metered_haiku())
+            .with_tools(vec![tool]),
+        );
+        h.provider.direct_pricing.store(true, Ordering::SeqCst);
+        h.seed(&[
+            Message::text(h.session_id, Role::User, "old question", 1),
+            Message::text(h.session_id, Role::Assistant, "old answer", 2),
+        ]);
+        assert_eq!(
+            h.run(&prompt).await.unwrap().final_text.as_deref(),
+            Some("done")
+        );
+        let requests = h.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(
+            requests[1].system_prompt,
+            opencode_core::agent::COMPACTION_SYSTEM_PROMPT
+        );
+        let contains_prompt =
+            |r: &CompletionRequest| r.messages.iter().any(|m| text_of(m) == prompt);
+        // 16k fits the old 48KiB bound but exceeds the 100k / 8 working budget.
+        assert_eq!(contains_prompt(&requests[1]), prompt.len() > 12_500);
+        assert_eq!(contains_prompt(&requests[2]), prompt.len() <= 12_500);
+        assert_tool_calls_paired(&requests[2].messages);
+    }
+}
+
+#[tokio::test]
+async fn manual_compaction_never_summarizes_on_threshold_or_overflow() {
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![text("old answer"), usage(900_000, 1), done()]),
+            Script::launch_error(ProviderError::Http {
+                status: 400,
+                message: "context_length_exceeded".into(),
+                retry_after: None,
+            }),
+            Script::ok(vec![text("requested summary"), done()]),
+        ])
+        .with_model(metered_haiku()),
+    );
+    h.provider.direct_pricing.store(true, Ordering::SeqCst);
+    h.runner = AgentRunner::new(
+        h.runner
+            .config()
+            .clone()
+            .with_auto_compaction(AutoCompaction::Manual)
+            .with_compaction_threshold(0.0),
+    );
+    assert!(h.runner.compaction_budget().is_none());
+    h.run("old question").await.unwrap();
+    assert_eq!(h.requests().len(), 1);
+    assert!(matches!(
+        h.run("pending").await,
+        Err(AgentError::Provider(ProviderError::Http {
+            status: 400,
+            ..
+        }))
+    ));
+    assert_eq!(h.requests().len(), 2);
+    assert_eq!(
+        h.runner.compact_now().await.unwrap().unwrap().summary,
+        "requested summary"
+    );
+    assert_eq!(h.requests().len(), 3);
 }
 
 #[tokio::test]

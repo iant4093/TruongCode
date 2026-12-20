@@ -35821,3 +35821,42 @@ async fn classification_preference_is_global_and_respects_the_project_veto_witho
     assert_eq!(provider.request_count(), 0);
     runtime.shutdown().await;
 }
+
+#[tokio::test]
+async fn context_policy_follows_the_selected_runner_without_creating_one_for_a_draft() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let existing = std::fs::read_to_string(&fixture.paths.project_config).unwrap();
+    fixture.write_workspace_file(
+        "opencode.toml",
+        &format!("compaction_threshold = 0.55\n{existing}"),
+    );
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    let draft = runtime.bootstrap().await.unwrap();
+    assert_eq!(
+        draft
+            .models
+            .iter()
+            .find(|model| model.id == TEST_MODEL)
+            .unwrap()
+            .cache_in_input,
+        Some(false)
+    );
+    assert!(draft.context_policy.is_none());
+    let first = runtime.new_session().await.unwrap();
+    let policy = first.context_policy.unwrap();
+    assert_eq!(policy.model_id, TEST_MODEL);
+    assert_eq!(policy.working_window, Some(200_000));
+    assert_eq!(policy.trigger_tokens, Some(110_000));
+    let saved = runtime.bootstrap().await.unwrap();
+    assert_eq!(saved.context_policy, Some(policy.clone()));
+    let draft = runtime.begin_new_thread().await.unwrap();
+    assert!(draft.context_policy.is_none());
+    let restored = runtime
+        .load_session(&first.session.id.to_string())
+        .await
+        .unwrap();
+    assert_eq!(restored.context_policy, Some(policy));
+    assert_eq!(provider.request_count(), 0);
+    runtime.shutdown().await;
+}

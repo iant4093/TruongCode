@@ -103,6 +103,7 @@ impl Script {
 struct ScriptedProvider {
     scripts: Mutex<VecDeque<Script>>,
     requests: Mutex<Vec<CompletionRequest>>,
+    direct: bool,
 }
 
 impl ScriptedProvider {
@@ -110,6 +111,7 @@ impl ScriptedProvider {
         Self {
             scripts: Mutex::new(scripts.into()),
             requests: Mutex::new(Vec::new()),
+            direct: false,
         }
     }
 
@@ -120,6 +122,10 @@ impl ScriptedProvider {
 
 #[async_trait]
 impl Provider for ScriptedProvider {
+    fn uses_direct_pricing(&self, provider: &str) -> bool {
+        self.direct && provider == "anthropic"
+    }
+
     fn name(&self) -> &str {
         "scripted"
     }
@@ -1689,6 +1695,57 @@ async fn explore_mode_withholds_subagent_and_rejects_calling_it() {
 // ===========================================================================
 // 2. Built-in `subagent` tool (explore)
 // ===========================================================================
+
+#[tokio::test]
+async fn worker_recalculates_its_own_compaction_window_and_honors_parent_policy() {
+    use opencode_core::agent::AutoCompaction;
+
+    for (policy, expected) in [
+        (AutoCompaction::Metered, 2),
+        (AutoCompaction::FullContext, 1),
+        (AutoCompaction::Manual, 1),
+    ] {
+        let worker = Arc::new(ScriptedProvider {
+            direct: true,
+            ..ScriptedProvider::new(vec![
+                Script::ok(vec![text("worker answer"), usage(79_999, 1), done()]),
+                Script::ok(vec![text("worker summary"), done()]),
+            ])
+        });
+        let model = ModelSpec {
+            id: "claude-haiku-5-5".into(),
+            provider: "anthropic".into(),
+            context_window: 1_000_000,
+            ..cheap_model()
+        };
+        let mut h = harness(Options::new(vec![
+            Script::ok(vec![
+                call_start("child", "subagent"),
+                call_args("child", r#"{"prompt":"check the project"}"#),
+                done(),
+            ]),
+            Script::ok(vec![text("parent done"), done()]),
+        ]));
+        h.runner = AgentRunner::new(
+            h.runner
+                .config()
+                .clone()
+                .with_subagent(SubagentConfig::new(worker.clone(), model))
+                .with_auto_compaction(policy),
+        );
+        assert_eq!(
+            h.run("delegate").await.unwrap().reason,
+            TurnStopReason::Completed
+        );
+        assert_eq!(worker.requests().len(), expected, "{policy:?}");
+        assert_eq!(h.requests().len(), 2);
+        let summaries = context_compacted(h.events());
+        assert_eq!(summaries.len(), expected - 1);
+        assert!(summaries
+            .iter()
+            .all(|(session, _, _)| *session != h.session_id));
+    }
+}
 
 #[tokio::test]
 async fn subagent_tool_runs_explore_child_and_returns_only_its_final_summary() {

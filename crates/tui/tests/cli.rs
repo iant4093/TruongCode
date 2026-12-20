@@ -2609,6 +2609,10 @@ async fn runtime_explore_fallback_and_runner_config_wiring() {
     assert_eq!(runner.mode(), AgentMode::Plan);
     assert_eq!(runner.config().max_steps_per_turn, 7);
     assert!((runner.config().compaction_threshold - 0.5).abs() < f64::EPSILON);
+    assert_eq!(
+        runner.config().auto_compaction,
+        opencode_core::agent::AutoCompaction::FullContext
+    );
     assert!(
         runner.config().subagent.is_some(),
         "the runner registers the explore subagent config"

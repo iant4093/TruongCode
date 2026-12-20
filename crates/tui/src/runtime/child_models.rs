@@ -2,6 +2,7 @@
 //! provider. No user-supplied endpoint or credential enters the resolver.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use opencode_core::agent::{
@@ -18,6 +19,7 @@ use super::{build_provider, compose_system_prompt, optimize_system_prompt, Runti
 pub(super) struct CatalogModels {
     catalog: ModelCatalog,
     auth: AuthStore,
+    workspace: PathBuf,
     main: (String, Arc<dyn Provider>),
     effort: Option<ReasoningEffort>,
     mcp_section: Option<String>,
@@ -61,6 +63,7 @@ impl CatalogModels {
             routes: routes(&runtime.loaded.catalog),
             catalog: runtime.loaded.catalog.clone(),
             auth: runtime.loaded.auth_store(),
+            workspace: runtime.workspace_root.clone(),
             main: (parent.model.provider.clone(), parent.provider.clone()),
             effort: runtime
                 .reasoning_effort
@@ -180,7 +183,7 @@ impl ChildModelResolver for CatalogModels {
                     "Child model provider credentials are missing or unavailable.".into(),
                 )
             })?;
-            build_provider(spec, &key)
+            build_provider(spec, &key, &self.workspace)
         };
         Ok(ChildModel {
             provider,

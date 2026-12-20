@@ -451,7 +451,23 @@ async fn policy_denials_reduced_agents_and_known_secrets_are_never_previewed() {
         host.state.refresh_completion_overlay();
         submit_draft(&mut host, &format!("/agent {name}")).await;
         assert_eq!(host.active_agent.as_deref(), Some(name));
-        select(&mut host, "@demo.txt#3").await;
+        if name == "denied" {
+            draft(&mut host, "@demo.txt#3");
+            assert!(matches!(&host.state.overlay,Overlay::Files{matches,..} if matches.is_empty()));
+            assert!(!host
+                .state
+                .workspace_files
+                .iter()
+                .any(|path| path == "demo.txt"));
+            // The index now hides this name. Simulate a stale cached entry
+            // and ensure even a forged preview cannot bypass read policy.
+            host.state.workspace_files.push("demo.txt".into());
+            host.state
+                .review_excerpt(parse("demo.txt#3").1.unwrap(), "demo.txt", 0, 0);
+            assert!(matches!(review(&host).phase, Phase::Confirm));
+        } else {
+            select(&mut host, "@demo.txt#3").await;
+        }
         confirm(&mut host).await;
         finish(&mut host).await;
         assert!(matches!(review(&host).phase, Phase::Failed(_)));
@@ -491,20 +507,24 @@ async fn untrusted_files_and_replaced_links_fail_closed_before_reading() {
         .unwrap();
     fixture.write_workspace_file("file.bin", "never-read-marker\0");
     fixture.write_workspace_file("file.pdf", "%PDF-1.7\nnever-read-marker");
-    std::fs::remove_file(fixture.workspace.join("changed.txt")).unwrap();
-    std::fs::rename(
-        fixture.workspace.join("folder"),
-        fixture.workspace.join("other"),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(&external, fixture.workspace.join("changed.txt")).unwrap();
-        std::os::unix::fs::symlink("other", fixture.workspace.join("folder")).unwrap();
-    }
     for path in files {
         let query = format!("@{path}#1");
         select(&mut host, &query).await;
+        // Swap after name selection, so the read-side check must reject
+        // the new target independently of the completion guard.
+        if path == "changed.txt" {
+            std::fs::remove_file(fixture.workspace.join("changed.txt")).unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&external, fixture.workspace.join("changed.txt")).unwrap();
+        } else if path == "folder/real.txt" {
+            std::fs::rename(
+                fixture.workspace.join("folder"),
+                fixture.workspace.join("other"),
+            )
+            .unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink("other", fixture.workspace.join("folder")).unwrap();
+        }
         confirm(&mut host).await;
         finish(&mut host).await;
         assert!(matches!(review(&host).phase, Phase::Failed(_)), "{path}");

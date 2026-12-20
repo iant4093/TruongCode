@@ -13,6 +13,25 @@ const FILE: &str = "tui-model-favorites.json";
 const LOCK: &str = ".tui-model-favorites.lock";
 const MAX_BYTES: u64 = 64 * 1024;
 
+struct FavoritesLock(File);
+
+impl FavoritesLock {
+    fn acquire(directory: &Path) -> io::Result<Self> {
+        let file = open(&directory.join(LOCK), true)?;
+        file.try_lock()
+            .map_err(|_| io::Error::other("Model favorites are busy"))?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for FavoritesLock {
+    fn drop(&mut self) {
+        // A concurrent fork can briefly hold a duplicate file description
+        // until exec. Release the lock even while that copy is still open.
+        let _ = self.0.unlock();
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Key {
@@ -137,9 +156,7 @@ impl Favorites {
         if !key.valid() || model.retired_replacement.is_some() || !catalog.contains(model) {
             return Err(invalid());
         }
-        let lock = open(&directory.join(LOCK), true)?;
-        lock.try_lock()
-            .map_err(|_| io::Error::other("Model favorites are busy"))?;
+        let _lock = FavoritesLock::acquire(directory)?;
         let mut latest = Self::read(directory)?;
         latest.favorites.retain(|old| *old != key);
         if enabled {
@@ -254,8 +271,23 @@ mod tests {
         let lock = open(&directory.join(LOCK), true).unwrap();
         lock.try_lock().unwrap();
         assert!(save().is_err() && !path.exists());
+        lock.unlock().unwrap();
         drop(lock);
         assert!(save().is_ok());
+    }
+
+    #[test]
+    fn releasing_favorites_does_not_depend_on_the_last_file_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = FavoritesLock::acquire(dir.path()).unwrap();
+        let duplicate = lock.0.try_clone().unwrap();
+        assert!(FavoritesLock::acquire(dir.path()).is_err());
+        drop(lock);
+        let new_lock = FavoritesLock::acquire(dir.path()).unwrap();
+        drop(duplicate);
+        assert!(FavoritesLock::acquire(dir.path()).is_err());
+        drop(new_lock);
+        assert!(FavoritesLock::acquire(dir.path()).is_ok());
     }
 
     #[cfg(unix)]

@@ -35,8 +35,8 @@ use opencode_storage::repository::SessionRecord;
 use crate::questions::{PendingQuestion, QuestionAnswerInput, QuestionPrompt, QuestionResolved};
 use crate::secrets::{PendingSecretRequest, SecretRequestResolved};
 use crate::tui::completions::{
-    filter_files, filter_slash_commands, tui_builtin_commands, BuiltinCommand, FileMatch,
-    SlashCommand, SlashCommandKind, MAX_COMPLETION_ITEMS,
+    filter_slash_commands, tui_builtin_commands, BuiltinCommand, FileMatch, SlashCommand,
+    SlashCommandKind,
 };
 use crate::tui::sessions::{
     filter_session_indices, session_subtree_ids, sort_sessions_newest_first,
@@ -237,6 +237,8 @@ pub enum Effect {
     OpenSessions,
     /// Open the workspace session picker at an exact ID without switching.
     FindSession { session: Uuid, id: Uuid },
+    /// Revalidate a single visible file match against the current policy.
+    ChooseWorkspaceFile(Uuid),
     /// Continue only the visible review of the current file selection.
     Excerpt {
         request: Uuid,
@@ -509,7 +511,7 @@ pub enum TranscriptEntry {
 /// persisted `StepMeta` parts when a session is loaded.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct TokenTotals {
-    /// Non-cached input tokens.
+    /// Provider-reported input. Some adapters include cached reads.
     pub input_tokens: u64,
     /// Output tokens (including reasoning where the provider reports it).
     pub output_tokens: u64,
@@ -563,7 +565,8 @@ impl TokenTotals {
         }
     }
 
-    /// Token count shown in the status rail (`input + output`).
+    /// Raw input and output counts. The terminal also accounts for
+    /// disjoint cache buckets when it knows the adapter for each step.
     pub fn tokens(&self) -> u64 {
         self.input_tokens.saturating_add(self.output_tokens)
     }
@@ -1347,8 +1350,10 @@ pub struct AppState {
     pub active_agent: Option<String>,
     /// Workspace files indexed for `@file` completion.
     pub workspace_files: Vec<String>,
+    pub(super) file_menu: super::file_search::Menu,
     /// Summed token usage and cost for the active session.
     pub tokens: TokenTotals,
+    pub(super) usage: super::usage::Usage,
     /// Whether a turn (or explicit compaction) is running.
     pub busy: bool,
     pub(crate) user_shell: UserShell,
@@ -1484,7 +1489,9 @@ impl AppState {
             agents: Vec::new(),
             active_agent: None,
             workspace_files: Vec::new(),
+            file_menu: Default::default(),
             tokens: TokenTotals::default(),
+            usage: Default::default(),
             busy: false,
             user_shell: UserShell::Off,
             cancelling: false,
@@ -1677,6 +1684,7 @@ impl AppState {
     /// Used for startup, `/clear`, Ctrl+N and Ctrl+L session switches. The
     /// editor and its recall history are local to one workspace and chat.
     pub fn begin_session(&mut self, session: &SessionRecord, messages: &[Message]) {
+        self.file_menu.reset();
         let local = session.workspace_path == opencode_core::normalize_path(&self.workspace_root);
         if local {
             self.leave_tab();
@@ -1704,6 +1712,7 @@ impl AppState {
         self.media_history = Default::default();
         self.folded_summaries.clear();
         self.tokens = TokenTotals::default();
+        self.usage.reset();
         self.busy = false;
         self.cancelling = false;
         self.last_error = None;
@@ -1761,6 +1770,7 @@ impl AppState {
         // large outputs or images. A missing batch cannot consume a later one.
         let mut pending: HashMap<_, VecDeque<_>> = HashMap::new();
         for message in messages {
+            self.restore_usage(message);
             let mut first_call = true;
             if matches!(message.role, Role::System | Role::User)
                 && !message
@@ -1876,9 +1886,6 @@ impl AppState {
                         self.transcript.push(TranscriptEntry::Compaction {
                             summary: summary.clone(),
                         });
-                    }
-                    (Role::Assistant | Role::Tool | Role::User, MessagePart::StepMeta { .. }) => {
-                        self.tokens.add_step_meta(part);
                     }
                     // Provider replay and non-display metadata stay private.
                     _ => {}
@@ -2030,7 +2037,12 @@ impl AppState {
             } => {
                 self.update_diagnostics(*session_id, path, diagnostics);
             }
-            AgentEvent::ContextCompacted { summary, .. } => {
+            AgentEvent::ContextCompacted {
+                summary,
+                compacted_up_to_message_id,
+                ..
+            } => {
+                self.usage.compacted(*compacted_up_to_message_id);
                 self.transcript.push(TranscriptEntry::Compaction {
                     summary: summary.clone(),
                 });
@@ -2041,11 +2053,18 @@ impl AppState {
                 self.todos = todos.clone();
             }
             AgentEvent::StepFinished {
-                usage, cost_usd, ..
+                message_id,
+                model_id,
+                usage,
+                cost_usd,
+                ..
             } => {
-                self.tokens.add_usage(usage, *cost_usd);
+                self.usage_step(*message_id, model_id, *usage, *cost_usd);
             }
             AgentEvent::TurnFinished { steps, reason, .. } => {
+                if let Some(id) = self.stream_assistant.or(self.stream_reasoning) {
+                    self.usage.finish_stream(id);
+                }
                 self.busy = false;
                 self.cancelling = false;
                 self.turn_finished_seen = true;
@@ -3482,6 +3501,7 @@ impl AppState {
             } => {
                 let len = matches.len();
                 *selected = wrap_index(*selected, len, delta);
+                self.file_menu.navigate(len > 0);
             }
             Overlay::Model { .. } => {}
             Overlay::Workspaces(menu) => {
@@ -3613,18 +3633,7 @@ impl AppState {
                 let Some(file) = matches.get(selected) else {
                     return Vec::new();
                 };
-                if query != file.path {
-                    if let Some(lines) = super::excerpt::parse(&query).1 {
-                        self.review_excerpt(lines, &file.path, token_start, selected);
-                        return Vec::new();
-                    }
-                }
-                let replacement = format!("{} ", file.path);
-                let end = self.composer.cursor().min(self.composer.chars().len());
-                self.composer
-                    .replace_token(token_start.min(end), end, &replacement);
-                self.overlay = Overlay::None;
-                Vec::new()
+                self.select_workspace_file(&query, selected, token_start, &file.path)
             }
             Overlay::Model { selected } => {
                 let Some(model) = self
@@ -3904,6 +3913,7 @@ impl AppState {
         if self.overlay.is_modal() {
             return;
         }
+        self.file_menu.reset();
         if let Some((query, matches)) = self.slash_query() {
             self.overlay = Overlay::Slash {
                 query,
@@ -3953,34 +3963,15 @@ impl AppState {
         if start >= cursor || chars.get(start) != Some(&'@') {
             return None;
         }
+        // A very long pasted mention must still intercept Enter, without
+        // multiplying its length by every cached fuzzy-match candidate.
+        if cursor - start - 1 > super::file_search::MAX_QUERY {
+            return Some((start, String::new(), Vec::new()));
+        }
         let query: String = chars[start + 1..cursor].iter().collect();
         #[cfg(windows)]
         let query = query.replace('\\', "/");
-        let (base, lines) = super::excerpt::parse(&query);
-        // Preserve a literal filename containing a numeric hash suffix.
-        let lookup = if lines.is_some() && !self.workspace_files.contains(&query) {
-            base
-        } else {
-            &query
-        };
-        let mut matches = filter_files(&self.workspace_files, lookup, MAX_COMPLETION_ITEMS);
-        if lines.is_some() {
-            matches.retain(|row| super::excerpt::valid_relative(&row.path));
-            if super::excerpt::valid_relative(lookup)
-                && self.workspace_files.iter().any(|path| path == lookup)
-            {
-                matches.retain(|row| row.path != lookup);
-                matches.insert(
-                    0,
-                    FileMatch {
-                        path: lookup.to_owned(),
-                        score: i64::MAX,
-                        indices: (0..lookup.chars().count()).collect(),
-                    },
-                );
-                matches.truncate(MAX_COMPLETION_ITEMS);
-            }
-        }
+        let matches = super::file_search::rank(&self.workspace_files, &query);
         Some((start, query, matches))
     }
 }

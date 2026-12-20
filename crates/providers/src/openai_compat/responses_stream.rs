@@ -1,10 +1,11 @@
 //! Incremental, stateless Responses SSE decoding. Display text as it arrives,
-//! but release function calls only after validating the entire completed turn.
+//! but release tool calls only after validating the entire completed turn.
 pub(super) mod replay;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 
+use super::responses_patch as patch;
 use opencode_core::message::TokenUsage;
 use opencode_core::provider::{ServiceTier, StreamChunk};
 use serde_json::Value;
@@ -88,6 +89,21 @@ fn bind(slot: &mut String, field: &str) -> Result<(), String> {
 }
 
 impl Item {
+    fn is_call(&self) -> bool {
+        matches!(self.kind.as_str(), "function_call" | "custom_tool_call")
+    }
+
+    fn push_input(&mut self, input: &str, snapshot: bool) -> Result<(), String> {
+        if self.kind == "custom_tool_call" {
+            let prior = if snapshot { 0 } else { self.args.value.len() };
+            if prior.saturating_add(input.len()) > patch::MAX_INPUT {
+                return Err("Custom patch exceeded the input limit.".into());
+            }
+        }
+        self.args.push(input, snapshot)?;
+        Ok(())
+    }
+
     fn bind_call(&mut self, value: &Value) -> Result<(), String> {
         for (key, slot) in [("name", &mut self.name), ("call_id", &mut self.call_id)] {
             if let Some(field) = value.get(key) {
@@ -146,14 +162,19 @@ impl Item {
         {
             self.incomplete = true;
         }
-        if self.kind == "function_call" {
-            if added && self.added {
+        if self.is_call() {
+            if added && (self.added || self.finalized) {
                 return Err(CONFLICT.into());
             }
             self.added |= added;
             self.bind_call(item)?;
-            if let Some(args) = item.get("arguments") {
-                self.args.push(args.as_str().ok_or(INVALID)?, !added)?;
+            let key = if self.kind == "custom_tool_call" {
+                "input"
+            } else {
+                "arguments"
+            };
+            if let Some(args) = item.get(key) {
+                self.push_input(args.as_str().ok_or(INVALID)?, !added)?;
             }
         } else if matches!(self.kind.as_str(), "message" | "reasoning") {
             if self.kind == "reasoning" {
@@ -202,6 +223,43 @@ impl Decoder {
             report_tier,
             ..Self::default()
         }
+    }
+
+    pub(super) fn patches_enabled(&self) -> bool {
+        self.scope
+            .as_ref()
+            .is_some_and(|scope| scope.patch_session.is_some())
+    }
+
+    fn update_item(
+        &mut self,
+        index: Option<u64>,
+        id: Option<&str>,
+        item: &Value,
+        added: bool,
+        out: &mut Output,
+    ) -> Result<(), String> {
+        if item["type"] == "custom_tool_call" {
+            let position = index.ok_or(INVALID)?;
+            if !self.patches_enabled()
+                || position >= super::routes::MAX_PARTS as u64
+                || !patch::valid_item(item, added)
+                || (!self.items.contains_key(&position)
+                    && self
+                        .items
+                        .values()
+                        .filter(|it| it.kind == "custom_tool_call")
+                        .count()
+                        >= patch::MAX_CALLS)
+            {
+                return Err(INVALID.into());
+            }
+        } else if self.patches_enabled() && item["type"] == "apply_patch_call" {
+            // The built-in operation protocol is a different tool.
+            return Err(INVALID.into());
+        }
+        self.item(index, item_id(item, id)?)?
+            .update(item, added, out)
     }
 
     fn item(&mut self, index: Option<u64>, id: Option<&str>) -> Result<&mut Item, String> {
@@ -282,21 +340,41 @@ impl Decoder {
             }
             "response.output_item.added" | "response.output_item.done" => {
                 let (index, id) = route()?;
-                let item = &value["item"];
-                self.item(index, item_id(item, id)?)?
-                    .update(item, !done, out)?;
+                self.update_item(index, id, &value["item"], !done, out)?;
             }
-            "response.function_call_arguments.delta" | "response.function_call_arguments.done" => {
+            "response.function_call_arguments.delta"
+            | "response.function_call_arguments.done"
+            | "response.custom_tool_call_input.delta"
+            | "response.custom_tool_call_input.done" => {
                 let (index, id) = route()?;
+                let custom = kind.starts_with("response.custom_tool_call_input.");
+                if custom
+                    && (index.is_none()
+                        || !id.is_some_and(patch::valid_id)
+                        || !self.patches_enabled())
+                {
+                    return Err(INVALID.into());
+                }
                 let slot = index.or_else(|| id.and_then(|id| self.indices.get(id).copied()));
                 if !slot.is_some_and(|i| self.items.get(&i).is_some_and(|it| it.added)) {
                     return Err(INCOMPLETE.into());
                 }
                 let item = self.item(index, id)?;
+                bind(
+                    &mut item.kind,
+                    if custom {
+                        "custom_tool_call"
+                    } else {
+                        "function_call"
+                    },
+                )?;
                 item.bind_call(value)?;
-                let field = if done { "arguments" } else { "delta" };
-                item.args
-                    .push(value[field].as_str().ok_or(INCOMPLETE)?, done)?;
+                let field = match (done, custom) {
+                    (false, _) => "delta",
+                    (true, false) => "arguments",
+                    (true, true) => "input",
+                };
+                item.push_input(value[field].as_str().ok_or(INCOMPLETE)?, done)?;
             }
             "response.output_text.delta"
             | "response.output_text.done"
@@ -376,17 +454,21 @@ impl Decoder {
         if let Some(items) = response.get("output") {
             let items = items.as_array().ok_or(INVALID)?;
             for (index, item) in items.iter().enumerate() {
-                if stop != "stop" && item["type"] == "function_call" {
+                if stop != "stop"
+                    && matches!(
+                        item["type"].as_str(),
+                        Some("function_call" | "custom_tool_call")
+                    )
+                {
                     continue;
                 }
-                self.item(Some(index as u64), item_id(item, None)?)?
-                    .update(item, false, out)?;
+                self.update_item(Some(index as u64), None, item, false, out)?;
             }
             if stop == "stop"
                 && self
                     .items
                     .iter()
-                    .any(|(&i, item)| item.kind == "function_call" && i >= items.len() as u64)
+                    .any(|(&i, item)| item.is_call() && i >= items.len() as u64)
             {
                 return Err(INCOMPLETE.into());
             }
@@ -396,21 +478,39 @@ impl Decoder {
         }
         if stop == "stop" {
             let mut ids = HashSet::new();
+            let mut has_patch = false;
             for item in self.items.values() {
                 if item.incomplete {
                     return Err("Unfinished output item in completed response.".into());
                 }
-                if item.kind != "function_call" {
+                if !item.is_call() {
                     continue;
                 }
                 if item.name.is_empty()
                     || item.call_id.is_empty()
                     || !item.args.done
                     || !ids.insert(&item.call_id)
-                    || !serde_json::from_str::<Value>(&item.args.value).is_ok_and(|v| v.is_object())
                 {
                     return Err(INCOMPLETE.into());
                 }
+                let delta = if item.kind == "custom_tool_call" {
+                    if !item.finalized
+                        || !response["id"].as_str().is_some_and(patch::valid_id)
+                        || !patch::valid_input(&item.args.value)
+                    {
+                        return Err("Incomplete custom patch in Responses stream.".into());
+                    }
+                    has_patch = true;
+                    serde_json::json!({"patch": item.args.value}).to_string()
+                } else {
+                    if (self.patches_enabled() && item.name == patch::NAME)
+                        || !serde_json::from_str::<Value>(&item.args.value)
+                            .is_ok_and(|v| v.is_object())
+                    {
+                        return Err(INCOMPLETE.into());
+                    }
+                    item.args.value.clone()
+                };
                 stop = "tool_calls";
                 out.chunks.push(StreamChunk::ToolCallStart {
                     call_id: item.call_id.clone(),
@@ -418,7 +518,7 @@ impl Decoder {
                 });
                 out.chunks.push(StreamChunk::ToolCallArgsDelta {
                     call_id: item.call_id.clone(),
-                    delta: item.args.value.clone(),
+                    delta,
                 });
             }
             if let Some(replay) = self
@@ -427,6 +527,8 @@ impl Decoder {
                 .and_then(|scope| scope.save(self, &out.transcript))
             {
                 out.chunks.push(replay);
+            } else if has_patch {
+                return Err("Incomplete custom patch history in Responses stream.".into());
             }
         }
         self.billing(response, &mut out.chunks);

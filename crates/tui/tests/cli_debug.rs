@@ -106,6 +106,7 @@ fn config_shows_trust_and_effective_settings_without_private_fields() {
 default_model = "private-model"
 title_model = "private-title-model"
 max_steps_per_turn = 20
+auto_compaction = false
 reasoning_effort = "high"
 [agents.explore]
 model = "private-agent-model"
@@ -129,6 +130,7 @@ env = { SECRET = "private-env" }
         &lab.paths.project_config,
         r#"
 max_steps_per_turn = 7
+auto_compaction = true
 [permissions]
 read = "allow"
 edit = "ask"
@@ -164,6 +166,8 @@ transport = "invalid"
     assert_eq!(effective["title_model_configured"], true);
     assert_eq!(effective["agent_model_overrides"]["explore"], true);
     assert_eq!(effective["max_steps_per_turn"], 7);
+    assert_eq!(effective["auto_compaction"], false);
+    assert_eq!(effective["compaction_policy"], "manual");
     assert_eq!(effective["reasoning_effort"], "high");
     assert_eq!(effective["websearch_provider"], "exa");
     assert_eq!(report["trust"]["formatter_commands"], "global_only");

@@ -75,6 +75,11 @@ impl Binding {
         }
     }
 
+    /// Available only after every message was bound to the same non-nil ID.
+    pub(super) fn session(&self) -> Option<Uuid> {
+        self.session
+    }
+
     fn anchor(&self, previous: &Message) -> Option<[u8; 32]> {
         if previous.session_id != self.session? {
             return None;
@@ -619,6 +624,199 @@ mod tests {
                 assert!(body.to_string().contains("Visible."));
             }
         }
+    }
+
+    fn cache_root() -> &'static std::path::Path {
+        std::path::Path::new(if cfg!(windows) {
+            r"C:\private\project-one"
+        } else {
+            "/private/project-one"
+        })
+    }
+
+    fn scoped_client() -> OpenAiCompatProvider {
+        client("openrouter", ROUTER, KEY).with_cache_workspace(cache_root())
+    }
+
+    #[test]
+    fn openrouter_affinity_adds_only_an_opaque_hint_and_masks_error_echoes() {
+        let req = request(MODEL);
+        let original = client("openrouter", ROUTER, KEY)
+            .prepare(&req, false)
+            .unwrap()
+            .2;
+        assert!(original.get("prompt_cache_key").is_none());
+        let (_, protocol, mut body) = scoped_client().prepare(&req, false).unwrap();
+        assert!(matches!(
+            protocol.private_history(&body),
+            Some(PrivateHistory::OpenRouter)
+        ));
+        let key = body
+            .as_object_mut()
+            .unwrap()
+            .remove("prompt_cache_key")
+            .unwrap();
+        let key = key.as_str().unwrap();
+        assert_eq!(key.len(), 64);
+        assert!(key.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(!key.contains(&req.messages[0].session_id.simple().to_string()));
+        assert!(!key.contains(KEY));
+        assert!(!key.contains("project-one"));
+        assert_eq!(body, original);
+        let echo = json!({"error":{"message":format!("Rejected request {key}")}});
+        let note = crate::openai_compat::responses_request::private_error(
+            PrivateHistory::OpenRouter,
+            400,
+            &echo.to_string(),
+            true,
+        );
+        assert!(!note.contains(key));
+    }
+
+    #[test]
+    fn openrouter_affinity_survives_retries_tools_compaction_and_reopen() {
+        let mut req = request(MODEL);
+        let provider = scoped_client();
+        let key = provider.prepare(&req, false).unwrap().2["prompt_cache_key"].clone();
+        assert!(key.is_string());
+        for endpoint in [
+            ROUTER.to_owned(),
+            format!("{ROUTER}/"),
+            format!("{ROUTER}/chat/completions/"),
+        ] {
+            let reopened = client("openrouter", &endpoint, KEY).with_cache_workspace(cache_root());
+            assert_eq!(
+                reopened.prepare(&req, false).unwrap().2["prompt_cache_key"],
+                key
+            );
+        }
+        req.messages.push(message(
+            2,
+            Role::Assistant,
+            vec![MessagePart::tool_call(
+                "call-A",
+                "read",
+                json!({"path":"lib.rs"}),
+            )],
+        ));
+        req.messages.push(message(
+            3,
+            Role::Tool,
+            vec![MessagePart::tool_result(
+                "call-A", "read", "snippet", false, false,
+            )],
+        ));
+        req.max_tokens /= 2;
+        assert_eq!(
+            provider.prepare(&req, false).unwrap().2["prompt_cache_key"],
+            key
+        );
+        req.system_prompt = "Updated workspace instructions".into();
+        req.messages = vec![message(
+            4,
+            Role::User,
+            vec![MessagePart::compaction("Summary", Uuid::from_u128(3))],
+        )];
+        assert_eq!(
+            scoped_client().prepare(&req, false).unwrap().2["prompt_cache_key"],
+            key
+        );
+    }
+
+    #[test]
+    fn openrouter_affinity_rotates_on_workspace_moves_credentials_models_and_sessions() {
+        let mut req = request(MODEL);
+        let read = |provider: &OpenAiCompatProvider, req: &CompletionRequest| {
+            provider.prepare(req, false).unwrap().2["prompt_cache_key"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let provider = scoped_client();
+        let key = read(&provider, &req);
+        let moved =
+            scoped_client().with_cache_workspace(&cache_root().with_file_name("project-two"));
+        let rotated = client("openrouter", ROUTER, "rotated").with_cache_workspace(cache_root());
+        assert_ne!(read(&moved, &req), key);
+        assert_ne!(read(&rotated, &req), key);
+        assert_ne!(read(&provider, &request("openai/gpt-6.3-astra")), key);
+        assert_ne!(
+            read(&provider, &request("meta/muse-ember-1.1:free")),
+            read(&provider, &request("meta/muse-ember-1.1"))
+        );
+        req.messages[0].session_id = Uuid::from_u128(91);
+        assert_ne!(read(&provider, &req), key);
+    }
+
+    #[test]
+    fn openrouter_affinity_requires_a_fixed_route_and_stable_private_scope() {
+        let req = request(MODEL);
+        let absent = |provider: &OpenAiCompatProvider, req: &CompletionRequest| {
+            let (_, _, body) = provider.prepare(req, false).unwrap();
+            assert!(body.get("prompt_cache_key").is_none());
+            assert!(body.get("session_id").is_none());
+        };
+        for (id, url) in [
+            ("custom", ROUTER),
+            ("openrouter", "http://openrouter.ai/api/v1"),
+            ("openrouter", "https://openrouter.ai.invalid/api/v1"),
+            ("openrouter", "https://openrouter.ai:8443/api/v1"),
+            ("openrouter", "https://openrouter.ai/api/v1?test"),
+            ("openrouter", "https://openrouter.ai/api/v1//"),
+            ("openrouter", "https://openrouter.ai/api/v1/proxy"),
+            ("openrouter", "https://openrouter.ai/api/v1/responses"),
+            ("openai", "https://api.openai.com/v1"),
+        ] {
+            absent(
+                &client(id, url, KEY).with_cache_workspace(cache_root()),
+                &req,
+            );
+        }
+        for credential in ["", "  ", "public", " PUBLIC "] {
+            absent(
+                &client("openrouter", ROUTER, credential).with_cache_workspace(cache_root()),
+                &req,
+            );
+        }
+        for model in [
+            "openrouter/free",
+            "openrouter/auto",
+            "openrouter/pareto",
+            "~z-ai/glm-latest:free",
+            "vendor/alias-latest",
+            "vendor/latest",
+            "model",
+            "/missing",
+            "vendor/",
+            "a/b/c",
+            "vendor/model:online",
+            "vendor/model:free:free",
+            "@preset/route",
+            "vendor/model\n",
+        ] {
+            absent(&scoped_client(), &request(model));
+        }
+        absent(&client("openrouter", ROUTER, KEY), &req);
+        for path in ["", ".", "relative/subdir"] {
+            absent(
+                &scoped_client().with_cache_workspace(std::path::Path::new(path)),
+                &req,
+            );
+        }
+        absent(
+            &scoped_client().with_cache_workspace(&cache_root().join("../other")),
+            &req,
+        );
+        let mut unbound = req.clone();
+        unbound.messages[0].session_id = Uuid::nil();
+        absent(&scoped_client(), &unbound);
+        unbound.messages[0].session_id = Uuid::from_u128(91);
+        unbound
+            .messages
+            .push(message(2, Role::User, vec![MessagePart::text("Next")]));
+        absent(&scoped_client(), &unbound);
+        unbound.messages.clear();
+        absent(&scoped_client(), &unbound);
     }
 
     #[test]

@@ -401,6 +401,7 @@ fn harness(options: Options) -> Harness {
         reasoning_effort: None,
         tool_output_dir: None,
         compaction_threshold: 0.8,
+        auto_compaction: opencode_core::agent::AutoCompaction::default(),
         title_timeout: Duration::from_millis(50),
         title_model: None,
         subagent: None,

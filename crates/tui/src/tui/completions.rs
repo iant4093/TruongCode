@@ -25,6 +25,8 @@ use std::time::{Duration, Instant};
 
 use opencode_integrations::config::CommandDefinition;
 
+use super::file_search::Access;
+
 /// Upper bound on workspace files indexed for `@file` completion.
 pub const MAX_WORKSPACE_FILES: usize = 200;
 
@@ -355,7 +357,7 @@ impl BuiltinCommand {
             BuiltinCommand::Help => "Show keys and commands · F1",
             BuiltinCommand::Cd => "Set the chat directory with /cd path or /cd --reset",
             BuiltinCommand::Variants => "Choose reasoning effort · /effort or /thinking",
-            BuiltinCommand::Status => "Show session status and token usage · /usage",
+            BuiltinCommand::Status => "Last context, prompt cache and session usage · /usage",
             BuiltinCommand::Exit => "Confirm exit · /quit or /q",
             BuiltinCommand::Editor => "Edit a draft in VISUAL or EDITOR · Ctrl+X E",
             BuiltinCommand::Child => "First worker · /child next or prev for siblings",
@@ -689,6 +691,11 @@ pub fn filter_files(files: &[String], query: &str, limit: usize) -> Vec<FileMatc
             })
         })
         .collect();
+    rank_files(&mut matches, limit);
+    matches
+}
+
+fn rank_files(matches: &mut Vec<FileMatch>, limit: usize) {
     matches.sort_by(|left, right| {
         right
             .score
@@ -697,7 +704,6 @@ pub fn filter_files(files: &[String], query: &str, limit: usize) -> Vec<FileMatc
             .then_with(|| left.path.cmp(&right.path))
     });
     matches.truncate(limit);
-    matches
 }
 
 /// Filter slash commands by the text typed after `/`.
@@ -780,6 +786,75 @@ pub fn search_workspace_files(root: &Path, query: &str, limit: usize) -> Vec<Fil
     filter_files(&candidates, query, limit)
 }
 
+/// The terminal's cached suggestions are scoped to the selected agent.
+/// The public desktop listing still applies its own host checks.
+pub(super) fn initial_files(access: &Access) -> Vec<String> {
+    let root = &access.ctx.workspace_root;
+    if !access.directory(root) {
+        return Vec::new();
+    }
+    let candidates = collect_bucketed_candidates(
+        root,
+        MAX_WORKSPACE_CANDIDATES,
+        WORKSPACE_BUCKET_QUOTA,
+        WORKSPACE_WALK_TIME_BUDGET,
+        Some(access),
+    );
+    let mut files = select_directory_diverse(candidates, MAX_WORKSPACE_FILES);
+    files.retain(|path| access.file(path));
+    files.sort();
+    files
+}
+
+/// A deep lookup uses the existing bounded index and fuzzy ordering. Keep
+/// ranking cancellable and avoid materializing every match in a large tree.
+pub(super) fn search_files(access: &Access, query: &str) -> (Vec<String>, bool) {
+    const CHECKS: usize = 512;
+    let root = &access.ctx.workspace_root;
+    if !access.directory(root) {
+        return (Vec::new(), false);
+    }
+    let (candidates, mut partial) = collect_flat_candidates(
+        root,
+        MAX_SEARCH_CANDIDATES,
+        SEARCH_WALK_TIME_BUDGET,
+        Some(access),
+    );
+    let (base, range) = super::excerpt::parse(query);
+    let mut best = Vec::new();
+    let mut files = Vec::new();
+    if range.is_some() && candidates.iter().any(|path| path == query) && access.file(query) {
+        files.push(query.to_owned());
+    }
+    if candidates.iter().any(|path| path == base) && access.file(base) {
+        files.push(base.to_owned());
+    }
+    for chunk in candidates.chunks(256) {
+        if access.cancelled() {
+            return (Vec::new(), false);
+        }
+        best.extend(filter_files(chunk, base, CHECKS));
+        if best.len() > CHECKS {
+            rank_files(&mut best, CHECKS);
+            partial = true;
+        }
+    }
+    rank_files(&mut best, CHECKS);
+    for row in best {
+        if access.cancelled() {
+            return (Vec::new(), false);
+        }
+        if files.contains(&row.path) || !access.file(&row.path) {
+            continue;
+        }
+        files.push(row.path);
+        if files.len() >= MAX_COMPLETION_ITEMS {
+            break;
+        }
+    }
+    (files, partial)
+}
+
 /// Number of threads used for one workspace walk: a few workers keep the walk
 /// short on big trees without paying the cost of a full CPU-sized pool for the
 /// common small-workspace case.
@@ -835,8 +910,8 @@ fn collect_workspace_candidates(
         return Vec::new();
     }
     match bucket_quota {
-        Some(quota) => collect_bucketed_candidates(root, budget, quota, time_budget),
-        None => collect_flat_candidates(root, budget, time_budget),
+        Some(quota) => collect_bucketed_candidates(root, budget, quota, time_budget, None),
+        None => collect_flat_candidates(root, budget, time_budget, None).0,
     }
 }
 
@@ -854,16 +929,23 @@ fn indexed_name(relative: &Path) -> String {
 
 /// Enumerate the top-level files and directories of `root`, honouring the same
 /// hidden/ignore rules as the full walk.
-fn walk_top_level(root: &Path) -> (Vec<String>, Vec<PathBuf>) {
+fn walk_top_level(root: &Path, access: Option<&Access>) -> (Vec<String>, Vec<PathBuf>) {
     let mut files = Vec::new();
     let mut dirs = Vec::new();
     let mut builder = workspace_walk_builder(root);
     builder.max_depth(Some(1));
-    for entry in builder.build() {
+    let limit = if access.is_some() {
+        MAX_WORKSPACE_CANDIDATES + 1
+    } else {
+        usize::MAX
+    };
+    for entry in builder.build().take(limit) {
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) => {
-                tracing::debug!(%error, "skipping workspace entry for @file completion");
+                if access.is_none() {
+                    tracing::debug!(%error, "skipping workspace entry for @file completion");
+                }
                 continue;
             }
         };
@@ -874,7 +956,9 @@ fn walk_top_level(root: &Path) -> (Vec<String>, Vec<PathBuf>) {
             continue;
         };
         if entry.file_type().is_some_and(|kind| kind.is_dir()) {
-            dirs.push(entry.path().to_path_buf());
+            if access.is_none_or(|scope| scope.directory(entry.path())) {
+                dirs.push(entry.path().to_path_buf());
+            }
         } else if entry.file_type().is_some_and(|kind| kind.is_file()) {
             let normalized = indexed_name(relative);
             if !normalized.is_empty() {
@@ -892,8 +976,9 @@ fn collect_bucketed_candidates(
     budget: usize,
     quota: usize,
     time_budget: Duration,
+    access: Option<&Access>,
 ) -> Vec<String> {
-    let (mut root_files, dirs) = walk_top_level(root);
+    let (mut root_files, dirs) = walk_top_level(root, access);
     root_files.sort();
     root_files.truncate(quota);
     let collected: Mutex<Vec<Vec<String>>> = Mutex::new(Vec::new());
@@ -923,7 +1008,16 @@ fn collect_bucketed_candidates(
                             break;
                         }
                         let mut buckets: HashMap<String, Vec<String>> = HashMap::new();
-                        let builder = workspace_walk_builder(dir);
+                        let mut builder = workspace_walk_builder(dir);
+                        if let Some(guard) = access.cloned() {
+                            if !guard.directory(dir) {
+                                continue;
+                            }
+                            builder.filter_entry(move |entry| {
+                                !entry.file_type().is_some_and(|ty| ty.is_dir())
+                                    || guard.directory(entry.path())
+                            });
+                        }
                         for entry in builder.build() {
                             if !deadline.visit() || total.load(Ordering::Relaxed) >= budget {
                                 break;
@@ -931,10 +1025,12 @@ fn collect_bucketed_candidates(
                             let entry = match entry {
                                 Ok(entry) => entry,
                                 Err(error) => {
-                                    tracing::debug!(
-                                        %error,
-                                        "skipping workspace entry for @file completion"
-                                    );
+                                    if access.is_none() {
+                                        tracing::debug!(
+                                            %error,
+                                            "skipping workspace entry for @file completion"
+                                        );
+                                    }
                                     continue;
                                 }
                             };
@@ -975,9 +1071,21 @@ fn collect_bucketed_candidates(
 /// Flat bounded walk used by [`search_workspace_files`]: collect up to `budget`
 /// paths from the whole tree (parallel `ignore` walker) until the budget or
 /// deadline is reached.
-fn collect_flat_candidates(root: &Path, budget: usize, time_budget: Duration) -> Vec<String> {
+fn collect_flat_candidates(
+    root: &Path,
+    budget: usize,
+    time_budget: Duration,
+    access: Option<&Access>,
+) -> (Vec<String>, bool) {
     let mut builder = workspace_walk_builder(root);
-    builder.threads(workspace_walk_threads());
+    let threads = workspace_walk_threads();
+    builder.threads(if access.is_some() {
+        threads.min(4)
+    } else {
+        threads
+    });
+    let bytes = AtomicUsize::new(0);
+    let total = &bytes;
     let candidates: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let stop = Arc::new(AtomicBool::new(false));
     let shared_candidates = Arc::clone(&candidates);
@@ -988,17 +1096,27 @@ fn collect_flat_candidates(root: &Path, budget: usize, time_budget: Duration) ->
         // Per-worker deadline: see collect_bucketed_candidates.
         let mut deadline = WalkDeadline::new(Instant::now(), time_budget);
         Box::new(move |entry| {
-            if stop.load(Ordering::Relaxed) || !deadline.visit() {
+            if stop.load(Ordering::Relaxed)
+                || access.is_some_and(Access::cancelled)
+                || !deadline.visit()
+            {
                 stop.store(true, Ordering::Relaxed);
                 return ignore::WalkState::Quit;
             }
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(error) => {
-                    tracing::debug!(%error, "skipping workspace entry for @file completion");
+                    if access.is_none() {
+                        tracing::debug!(%error, "skipping workspace entry for @file completion");
+                    }
                     return ignore::WalkState::Continue;
                 }
             };
+            if entry.file_type().is_some_and(|ty| ty.is_dir())
+                && access.is_some_and(|guard| !guard.directory(entry.path()))
+            {
+                return ignore::WalkState::Skip;
+            }
             if !entry.file_type().is_some_and(|kind| kind.is_file()) {
                 return ignore::WalkState::Continue;
             }
@@ -1008,6 +1126,17 @@ fn collect_flat_candidates(root: &Path, budget: usize, time_budget: Duration) ->
             let normalized = indexed_name(relative);
             if normalized.is_empty() {
                 return ignore::WalkState::Continue;
+            }
+            if access.is_some() {
+                if !super::excerpt::valid_relative(&normalized) {
+                    return ignore::WalkState::Continue;
+                }
+                if total.fetch_add(normalized.len(), Ordering::Relaxed) + normalized.len()
+                    > 8 * 1024 * 1024
+                {
+                    stop.store(true, Ordering::Relaxed);
+                    return ignore::WalkState::Quit;
+                }
             }
             let mut guard = candidates
                 .lock()
@@ -1024,10 +1153,10 @@ fn collect_flat_candidates(root: &Path, budget: usize, time_budget: Duration) ->
             ignore::WalkState::Continue
         })
     });
-    let guard = candidates
+    let mut guard = candidates
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard.clone()
+    (std::mem::take(&mut *guard), stop.load(Ordering::Relaxed))
 }
 
 /// Directory tree used to order candidate paths round-robin by directory.

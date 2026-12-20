@@ -946,6 +946,9 @@ pub fn reasoning_variants(model: &ModelSpec) -> Vec<ReasoningVariantDto> {
 /// One entry of the loaded model catalog.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelDto {
+    /// Whether cache tokens are included in the reported input count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_in_input: Option<bool>,
     /// Verified input capabilities at this model's configured endpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_media: Option<opencode_core::InputMedia>,
@@ -976,6 +979,7 @@ impl From<&ModelSpec> for ModelDto {
     fn from(model: &ModelSpec) -> Self {
         Self {
             input_media: model.input_media.clone(),
+            cache_in_input: None,
             supports_fast: false,
             id: model.id.clone(),
             provider: model.provider.clone(),
@@ -1003,11 +1007,22 @@ pub struct FastTarget {
     pub mode: AgentMode,
 }
 
+/// Automatic summary policy on the active session runner. Manual mode
+/// has no trigger. The advertised maximum is kept on the catalog model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextPolicyDto {
+    pub model_id: String,
+    pub working_window: Option<u32>,
+    pub trigger_tokens: Option<u32>,
+}
+
 /// Complete state of the active workspace.
 ///
 /// Returned by `bootstrap`, `set_model` and `open_workspace`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkspaceSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_policy: Option<ContextPolicyDto>,
     /// Normalized (`/`) canonical workspace path (also the session workspace key).
     pub workspace_path: String,
     /// Chat model selected for Build, before a custom agent override.
@@ -1067,6 +1082,8 @@ pub struct WorkspaceSnapshot {
 /// Returned by `new_session` and `load_session`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionDetail {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_policy: Option<ContextPolicyDto>,
     /// Session metadata.
     pub session: SessionDto,
     /// Stored messages in display order (empty for a brand-new session).
@@ -1476,6 +1493,7 @@ mod tests {
             output_cost_per_mtok: 15.0,
         });
         let snapshot = WorkspaceSnapshot {
+            context_policy: None,
             base_model_id: "claude-sonnet-4-5".to_owned(),
             workspace_path: "/work/demo".to_owned(),
             model_id: "claude-sonnet-4-5".to_owned(),

@@ -91,6 +91,17 @@ describe('UI preference defaults', () => {
     expect(loadPreferences(storage)).toMatchObject({ wrapFileLines: true, wrapCodeBlocks: false });
   });
 
+  it('only enables web sources when explicitly saved and round-trips the choice', () => {
+    const storage = memoryStorage();
+    for (const bad of [undefined, null, 'true', 1, false, {}]) {
+      expect(parsePreferences({ showSources: bad }).showSources).toBe(false);
+    }
+    savePreferences(parsePreferences({ showSources: true, wrapCodeBlocks: true }), storage);
+    expect(loadPreferences(storage)).toMatchObject({ showSources: true, wrapCodeBlocks: true });
+    savePreferences({ ...loadPreferences(storage), showSources: false }, storage);
+    expect(loadPreferences(storage).showSources).toBe(false);
+  });
+
   it('restores each timeline preference independently and preserves unrelated saved controls', () => {
     const storage = memoryStorage();
     const settings = {
@@ -121,6 +132,7 @@ describe('UI preference defaults', () => {
       foldUserMessages: false,
       scrollToBottomOnSubmit: true,
       findPreviews: false,
+      showSources: false,
       colorScheme: 'dark',
       themePreset: 'default',
       zoom: 100,

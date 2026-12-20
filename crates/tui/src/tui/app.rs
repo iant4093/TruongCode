@@ -53,7 +53,7 @@ use crate::runtime::{exit_code_for, Runtime, EXIT_ERROR};
 use crate::secrets::{
     ChannelSecretRequestSink, SecretRequestBroker, SecretRequestEvent, SecretRequestResponder,
 };
-use crate::tui::completions::{collect_tui_commands, list_workspace_files, MAX_WORKSPACE_FILES};
+use crate::tui::completions::collect_tui_commands;
 use crate::tui::render;
 use crate::tui::sessions::{
     session_display_title, session_subtree_ids, SESSION_DELETE_BUSY_MESSAGE,
@@ -79,6 +79,8 @@ mod local_commands;
 mod media_host;
 #[path = "model_host.rs"]
 mod model_host;
+#[path = "search_host.rs"]
+mod search_host;
 #[path = "tab_host.rs"]
 mod tab_host;
 #[path = "user_shell.rs"]
@@ -124,6 +126,10 @@ struct SubtaskOutcome {
 
 /// Results sent back from background turn / compaction tasks.
 enum Background {
+    Files {
+        id: Uuid,
+        result: Option<(Vec<String>, bool)>,
+    },
     Excerpt {
         id: Uuid,
         update: Result<excerpt_host::Update, &'static str>,
@@ -170,6 +176,7 @@ pub(crate) struct Host {
     bg_rx: mpsc::UnboundedReceiver<Background>,
     active_preview: Option<Uuid>,
     active_excerpt: Option<excerpt_host::Active>,
+    file_index: search_host::Index,
     job_seq: u64,
     active_job: Option<u64>,
     /// T98: session's persisted primary agent (`None` = Build).
@@ -405,6 +412,7 @@ impl Host {
             (session, Vec::new())
         };
         let runner = runtime.runner_for_agent(&session, agent.as_deref());
+        let (file_index, files) = search_host::Index::new(&runner, &runtime, &secret_store);
         let mut state = AppState::new(runtime.workspace_root.clone())
             .with_mode(session.mode)
             .with_model(runtime.model.id.clone())
@@ -418,15 +426,14 @@ impl Host {
             )
             .with_commands(collect_tui_commands(&runtime.loaded.commands))
             .with_agents(agent_choices(&runtime))
-            .with_workspace_files(list_workspace_files(
-                &runtime.workspace_root,
-                MAX_WORKSPACE_FILES,
-            ));
+            .with_workspace_files(files);
+        state.file_menu.guarded = true;
         state.mini_replay = options.mini_replay;
         state.auto_approve = runtime.permission_engine.mode()
             == opencode_core::permission::engine::PermissionMode::AutoApprove;
         state.view = super::display::TranscriptDisplay::load(&runtime.loaded.paths.data_dir);
         state.load_favorites(&runtime.loaded.paths.data_dir);
+        state.usage.catalog(&runtime.loaded.catalog);
         state.begin_session(&session, &messages);
         state.set_active_agent(agent.clone());
         // Reconstruct recents from a bounded sample of primary chats in
@@ -440,6 +447,7 @@ impl Host {
             }
         }
         state.set_model(&runtime.model.id);
+        state.bind_usage(&runner);
         if let Some(message) = runtime.model.retirement_notice() {
             state.push_notice(NoticeKind::Warning, message);
         }
@@ -484,6 +492,7 @@ impl Host {
             bg_rx,
             active_preview: None,
             active_excerpt: None,
+            file_index,
             job_seq: 0,
             active_job: None,
             active_agent: agent,
@@ -588,6 +597,7 @@ impl Host {
     /// and return the exit code derived from the last turn.
     pub(crate) async fn run(mut self, mut terminal: TuiTerminal) -> Result<i32, TuiError> {
         let result = self.event_loop(&mut terminal).await;
+        self.file_index.cancel();
         self.active_excerpt = None;
         // T101: resolve any still-waiting `question` tool as cancelled before
         // shutting the runtime down.
@@ -611,6 +621,7 @@ impl Host {
         let mut mouse_capture = true;
         loop {
             if dirty {
+                self.sync_file_search();
                 if mouse_capture != self.state.view.mouse_capture {
                     if super::terminal::set_mouse_capture(
                         terminal.backend_mut(),
@@ -660,10 +671,7 @@ impl Host {
                 received = self.events.recv() => {
                     match received {
                         Ok(event) => self.handle_agent_event(event),
-                        Err(broadcast::error::RecvError::Lagged(skipped)) => self.state.push_notice(
-                            NoticeKind::Warning,
-                            format!("Event stream lagged; {skipped} events were dropped"),
-                        ),
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => self.missed_events(skipped),
                         Err(broadcast::error::RecvError::Closed) => {}
                     }
                     self.drain_events();
@@ -744,6 +752,7 @@ impl Host {
             }
             _ => {}
         }
+        self.sync_file_search();
     }
 
     async fn execute_effect(&mut self, effect: Effect) {
@@ -862,6 +871,7 @@ impl Host {
             return;
         }
         match effect {
+            Effect::ChooseWorkspaceFile(id) => self.choose_workspace_file(id),
             Effect::Excerpt { request, action } => self.excerpt_action(request, action),
             Effect::Export { session, action } => self.export_action(session, action),
             Effect::ForkPicker { session, action } => {
@@ -1908,6 +1918,7 @@ impl Host {
         self.options = options;
         self.events = new_events;
         self.state.reset_diagnostics();
+        self.state.usage.catalog(&self.runtime.loaded.catalog);
         self.state.catalog_models = self
             .runtime
             .loaded
@@ -1952,6 +1963,8 @@ impl Host {
     /// Cancel whichever turn/subtask is active and drop the per-turn runner
     /// handles (used before creating or switching sessions).
     fn cancel_active_work(&mut self) {
+        self.file_index.cancel();
+        self.state.file_menu.reset();
         self.active_excerpt = None;
         if self.state.busy {
             if let Some(runner) = &self.turn_runner {
@@ -1976,6 +1989,7 @@ impl Host {
     /// `/model` switch; custom definitions are loaded at runtime build).
     fn refresh_agent_choices(&mut self) {
         self.state.set_agents(agent_choices(&self.runtime));
+        self.state.bind_usage(&self.runner);
     }
 
     /// T98: apply a `/agent` selection: validate against loaded custom primary
@@ -2052,6 +2066,8 @@ impl Host {
         self.runner = runner;
         self.active_agent = normalized.clone();
         self.state.set_active_agent(normalized.clone());
+        self.state.bind_usage(&self.runner);
+        self.sync_file_policy();
         match normalized {
             Some(agent) => {
                 let model = self.runtime.effective_model_for_agent(&agent).id;
@@ -2543,14 +2559,49 @@ impl Host {
         }
     }
 
+    fn missed_events(&mut self, skipped: u64) {
+        self.state.usage.missed();
+        self.state.push_notice(
+            NoticeKind::Warning,
+            format!("Event stream lagged. {skipped} events were dropped."),
+        );
+    }
+
+    /// A cancelled stream may persist a billed partial assistant message
+    /// without publishing StepFinished. Only recover that exact final ID.
+    fn recover_usage(&mut self, outcome: &TurnOutcome) {
+        let Some(id) = outcome.final_message_id else {
+            return;
+        };
+        if outcome.session_id != self.session_id
+            || self.state.session_id != Some(self.session_id)
+            || self.state.workspace_root != self.runtime.workspace_root
+            || self.state.worker_parent.is_some()
+            || self.state.usage.has_report(id)
+        {
+            return;
+        }
+        if let Ok(recent) = self
+            .runtime
+            .repository
+            .load_replay_messages(self.session_id, 1)
+        {
+            if let Some(message) = recent
+                .iter()
+                .find(|row| row.id == id && row.role == Role::Assistant)
+            {
+                self.state.restore_usage(message);
+                return;
+            }
+        }
+        self.state.usage.missed();
+    }
+
     fn drain_events(&mut self) {
         loop {
             match self.events.try_recv() {
                 Ok(event) => self.handle_agent_event(event),
-                Err(broadcast::error::TryRecvError::Lagged(skipped)) => self.state.push_notice(
-                    NoticeKind::Warning,
-                    format!("Event stream lagged; {skipped} events were dropped"),
-                ),
+                Err(broadcast::error::TryRecvError::Lagged(skipped)) => self.missed_events(skipped),
                 Err(broadcast::error::TryRecvError::Closed)
                 | Err(broadcast::error::TryRecvError::Empty) => break,
             }
@@ -2559,6 +2610,7 @@ impl Host {
 
     async fn handle_background(&mut self, message: Background) {
         match message {
+            Background::Files { id, result } => self.file_results(id, result),
             Background::Excerpt { id, update } => self.excerpt_update(id, update),
             Background::Media {
                 session,
@@ -2637,6 +2689,7 @@ impl Host {
                     self.runtime.permission_tracker.is_denied() && !self.denied_at_turn_start;
                 match result {
                     Ok(outcome) => {
+                        self.recover_usage(&outcome);
                         self.state.last_exit_code = exit_code_for(&outcome, denied);
                         if !self.state.turn_finished_seen {
                             self.state.finish_turn_from_outcome(&outcome);
@@ -2694,8 +2747,11 @@ impl Host {
                 self.state.cancelling = false;
                 let cancelled = self.runner.is_cancelled();
                 match result {
-                    Ok(Some(_)) => {
+                    Ok(Some(summary)) => {
                         // `ContextCompacted` already added the summary block.
+                        self.state
+                            .usage
+                            .compacted(summary.compacted_up_to_message_id);
                     }
                     Ok(None) => self
                         .state
@@ -2835,11 +2891,13 @@ mod tests {
     mod export;
     mod fast_mode;
     mod favorites;
+    mod file_search;
     mod fork_picker;
     mod media;
     mod palette;
     mod queue;
     mod tabs;
+    mod usage;
 
     use super::*;
     use std::collections::VecDeque;
@@ -4992,6 +5050,7 @@ mod tests {
             Background::ShellCompleted { .. } => panic!("expected a turn result, got shell wakeup"),
             Background::Media { .. } => panic!("expected a turn result, got a preview"),
             Background::Excerpt { .. } => panic!("expected a turn result, got file lines"),
+            Background::Files { .. } => panic!("expected a turn result, got file names"),
         }
     }
 
@@ -5015,6 +5074,7 @@ mod tests {
             Background::Compact { .. } => panic!("expected a subtask result, got compaction"),
             Background::Media { .. } => panic!("expected a subtask result, got a preview"),
             Background::Excerpt { .. } => panic!("expected a subtask result, got file lines"),
+            Background::Files { .. } => panic!("expected a subtask result, got file names"),
             Background::ShellCompleted { .. } => {
                 panic!("expected a subtask result, got shell wakeup")
             }

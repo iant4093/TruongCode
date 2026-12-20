@@ -117,8 +117,8 @@
 //! # Auto-compaction
 //!
 //! After every step the runner estimates context usage from the latest usage
-//! report (`input + cache_read + cache_write + output` tokens) against
-//! `model.context_window`. At or above
+//! report (prompt, including cached tokens once, plus output) against
+//! its [working window](AgentRunner::compaction_budget). At or above
 //! [`AgentRunnerConfig::compaction_threshold`] (default `0.80`) it summarizes
 //! the provider-visible conversation before the next provider request — after
 //! executing and persisting the step's tool results — persists a new
@@ -172,7 +172,8 @@ use crate::tool::{Tool, ToolDefinition};
 
 use super::call::ParsedCall;
 use super::compaction::{
-    is_context_overflow, CompactionAttempt, CompactionTrigger, DEFAULT_COMPACTION_THRESHOLD,
+    context_tokens, is_context_overflow, AutoCompaction, CompactionAttempt, CompactionTrigger,
+    DEFAULT_COMPACTION_THRESHOLD,
 };
 use super::continuation::{Continuation, Finish};
 use super::dispatch::MutationLocks;
@@ -319,12 +320,14 @@ pub struct AgentRunnerConfig {
     /// [`super::default_tool_output_dir`] (`${TMPDIR}/opencode-rs/outputs`).
     /// Tests point this at a per-test temp directory so no state leaks.
     pub tool_output_dir: Option<PathBuf>,
-    /// Context-usage fraction of `model.context_window` at or above which the
+    /// Context-usage fraction of the working window at or above which the
     /// runner automatically compacts the conversation before the next provider
     /// request. Defaults to [`DEFAULT_COMPACTION_THRESHOLD`] (`0.80`); values
     /// are clamped to `0.0..=1.0` (non-finite values use the default). See
     /// [`AgentRunner::compact_now`] for explicit compaction.
     pub compaction_threshold: f64,
+    /// Automatic compaction policy. Defaults to [`AutoCompaction::Metered`].
+    pub auto_compaction: AutoCompaction,
     /// Timeout for one detached title-generation provider call. Defaults to
     /// [`DEFAULT_TITLE_TIMEOUT`] (30 seconds); the call is detached, and when
     /// the cheap model does not answer in time the title falls back to the
@@ -433,6 +436,7 @@ impl AgentRunnerConfig {
             reasoning_effort: None,
             tool_output_dir: None,
             compaction_threshold: DEFAULT_COMPACTION_THRESHOLD,
+            auto_compaction: AutoCompaction::default(),
             title_timeout: DEFAULT_TITLE_TIMEOUT,
             title_model: None,
             subagent: None,
@@ -525,13 +529,24 @@ impl AgentRunnerConfig {
     }
 
     /// Set the automatic compaction threshold (a fraction of
-    /// `model.context_window`).
+    /// `model.context_window`). An explicit threshold keeps the full context
+    /// window even when set to 0.80. It never enables a disabled policy.
     ///
     /// Finite values are clamped to `0.0..=1.0`; non-finite values fall back to
     /// [`DEFAULT_COMPACTION_THRESHOLD`] (`0.80`). The threshold is checked
     /// against every step's usage report, at or above.
     pub fn with_compaction_threshold(mut self, compaction_threshold: f64) -> Self {
         self.compaction_threshold = super::compaction::normalize_threshold(compaction_threshold);
+        if self.auto_compaction != AutoCompaction::Manual {
+            self.auto_compaction = AutoCompaction::FullContext;
+        }
+        self
+    }
+
+    /// Select automatic compaction behavior. Use after setting a threshold
+    /// when restoring both fields from the merged application configuration.
+    pub fn with_auto_compaction(mut self, policy: AutoCompaction) -> Self {
+        self.auto_compaction = policy;
         self
     }
 
@@ -634,6 +649,7 @@ impl fmt::Debug for AgentRunnerConfig {
             .field("reasoning_effort", &self.reasoning_effort)
             .field("tool_output_dir", &self.tool_output_dir)
             .field("compaction_threshold", &self.compaction_threshold)
+            .field("auto_compaction", &self.auto_compaction)
             .field("title_timeout", &self.title_timeout)
             .field(
                 "title_model",
@@ -692,6 +708,7 @@ impl Clone for AgentRunnerConfig {
             reasoning_effort: self.reasoning_effort,
             tool_output_dir: self.tool_output_dir.clone(),
             compaction_threshold: self.compaction_threshold,
+            auto_compaction: self.auto_compaction,
             title_timeout: self.title_timeout,
             title_model: self
                 .title_model
@@ -788,6 +805,7 @@ impl fmt::Debug for AgentRunner {
             .field("max_steps_per_turn", &self.config.max_steps_per_turn)
             .field("tools", &self.config.tools.len())
             .field("compaction_threshold", &self.config.compaction_threshold)
+            .field("auto_compaction", &self.config.auto_compaction)
             .finish_non_exhaustive()
     }
 }
@@ -1002,6 +1020,7 @@ impl AgentRunner {
                     general,
                     custom,
                     compaction_threshold: config.compaction_threshold,
+                    auto_compaction: config.auto_compaction,
                     title_timeout: config.title_timeout,
                     temperature: config.temperature,
                     reasoning_effort: config.reasoning_effort,
@@ -1414,6 +1433,9 @@ impl AgentRunner {
         // After a summarizer failure, automatic compaction is attempted at most
         // once per turn: the turn continues with the uncompacted context.
         let mut compaction_failed = false;
+        let mut automatic = self.compaction_budget();
+        let reduced_window =
+            automatic.is_some_and(|budget| budget.window < config.model.context_window);
         let mut overflow_retried = false;
         // Discard only the rejected batch on the outbound view. A subsequent
         // tool step can still use fresh reasoning from the repaired request.
@@ -1594,6 +1616,7 @@ impl AgentRunner {
                     }
                     if !overflow_retried
                         && !compaction_failed
+                        && config.auto_compaction != AutoCompaction::Manual
                         && steps < max_steps
                         && is_context_overflow(&error)
                     {
@@ -1603,6 +1626,9 @@ impl AgentRunner {
                         {
                             CompactionAttempt::Compacted(_) => {
                                 overflow_retried = true;
+                                if reduced_window {
+                                    automatic = None;
+                                }
                                 continue;
                             }
                             CompactionAttempt::Cancelled => {
@@ -1795,11 +1821,20 @@ impl AgentRunner {
                     }
                     // Auto-compaction: estimate context usage from the latest
                     // usage report (this step's StepMeta, or the newest
-                    // StepMeta after the last compaction when the
-                    // step reported no usage) against `model.context_window`.
+                    // StepMeta after the last compaction when the step
+                    // reported no usage) against the working window.
                     let compact_due = !compaction_failed
-                        && latest_step_usage(&history)
-                            .is_some_and(|latest| self.compaction_due(&latest));
+                        && automatic.is_some_and(|budget| {
+                            latest_step_usage(&history).is_some_and(|latest| {
+                                budget.reached(context_tokens(config.provider.name(), latest))
+                            })
+                        });
+                    // A large fixed prompt or retained tail can remain over
+                    // a cost cap forever. Only one early summary per turn.
+                    // A real provider context rejection can still recover.
+                    if compact_due && reduced_window {
+                        automatic = None;
+                    }
 
                     if calls.is_empty() {
                         if compact_due {

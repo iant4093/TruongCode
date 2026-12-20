@@ -255,6 +255,13 @@ impl Host {
     }
 
     pub(super) fn show_status(&mut self) {
+        if self.state.session_id != Some(self.session_id)
+            || self.state.active_agent != self.active_agent
+            || self.state.workspace_root != self.runtime.workspace_root
+        {
+            return;
+        }
+        self.state.bind_usage(&self.runner);
         let config = self.runner.config();
         let model = if self.state.worker_parent.is_none() {
             format!(
@@ -274,24 +281,12 @@ impl Host {
         } else {
             model
         };
-        let totals = &self.state.tokens;
-        let usage = if self.state.mini_replay.is_some() {
-            "Displayed usage"
-        } else {
-            "Session usage"
-        };
         let message = format!(
-            "{} · {} · {}\n{}\n{} · {} in · {} out · {} cache read · {} cache write · ${:.5}",
+            "{} · {} · {}\n{model}\n{}",
             self.session_id,
             self.state.mode.as_str(),
             self.state.active_agent.as_deref().unwrap_or("default"),
-            model,
-            usage,
-            totals.input_tokens,
-            totals.output_tokens,
-            totals.cache_read_tokens,
-            totals.cache_write_tokens,
-            totals.cost_usd
+            self.state.usage_details(),
         );
         self.state.follow_latest();
         self.state.selected_tool = None;

@@ -888,6 +888,16 @@ export function PreferencesPanel({
         locked={locked}
         onSetProvider={onSetWebsearchProvider}
       />
+      <div className="card settings-pref-card" role="group" aria-label="Web sources">
+        <Row title="Sources"
+          description="List search results and pages the agent opened under each finished reply. Sites load only when you choose to open them.">
+          <ToggleSwitch
+            label="Sources"
+            checked={preferences.showSources}
+            onChange={(showSources) => onChangePreferences({ showSources })}
+          />
+        </Row>
+      </div>
 
       <SectionTitle>Terminal</SectionTitle>
       <TerminalPreferencesCard

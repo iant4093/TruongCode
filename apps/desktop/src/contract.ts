@@ -464,7 +464,15 @@ export interface InputMedia {
   max_encoded_image_bytes?: number;
 }
 
+export interface ContextPolicy {
+  model_id: string;
+  working_window: number | null;
+  trigger_tokens: number | null;
+}
+
 export interface ModelDto {
+  /** The provider counts cache tokens within its input total. */
+  cache_in_input?: boolean;
   input_media?: InputMedia;
   supports_fast?: boolean;
   id: string;
@@ -485,6 +493,7 @@ export interface ModelDto {
 
 /** Full workspace state returned by `bootstrap`, `set_model` and `open_workspace`. */
 export interface WorkspaceSnapshot {
+  context_policy?: ContextPolicy;
   /** Normalized (`/`) canonical workspace path used as the session/approval key. */
   workspace_path: string;
   /** Currently selected model id. */
@@ -538,6 +547,7 @@ export interface WorkspaceSnapshot {
 
 /** Returned by `new_session` and `load_session`. */
 export interface SessionDetail {
+  context_policy?: ContextPolicy;
   session: SessionDto;
   messages: MessageDto[];
   /** Effective model used for the next turn in this session. */

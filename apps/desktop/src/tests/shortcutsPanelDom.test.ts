@@ -12,6 +12,7 @@ import { ShortcutsPanel } from '../components/SettingsPanels';
 import { DEFAULT_PREFERENCES, type UiPreferences } from '../lib/preferences';
 import { applyKeymapChord, type KeymapOverrides } from '../lib/keymap';
 import { subscribeToasts, type ToastKind } from '../lib/toastBus';
+import { paletteSettings, settingsTarget } from '../lib/settingsSearch';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -112,7 +113,7 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     return patch.keymapOverrides;
   }
 
-  it('renders six groups, 56 editable rows and 10 fixed rows; fixed rows have no edit controls', () => {
+  it('renders six groups, 57 editable rows and 10 fixed rows with no edit controls on fixed rows', () => {
     renderPanel();
     expect(Array.from(container.querySelectorAll('.shortcut-group-title')).map((el) => el.textContent?.trim())).toEqual([
       'General',
@@ -124,7 +125,7 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     ]);
     const editable = container.querySelectorAll('.shortcut-edit-row');
     const fixed = container.querySelectorAll('.shortcut-fixed-row');
-    expect(editable).toHaveLength(56);
+    expect(editable).toHaveLength(57);
     expect(fixed).toHaveLength(10);
     // Default palette row shows the current keycaps (⌘K + ⇧⌘P) and the action buttons.
     const palette = row('commandPalette');
@@ -167,6 +168,34 @@ describe('ShortcutsPanel — editable keymap editor (T39)', () => {
     expect(row('fixed:composerSlash').textContent).toContain('Fixed');
     // Fixed rows are not editable: no edit button selectors exist for them.
     expect(container.querySelector('[data-shortcut-edit="fixed:zoom"]')).toBeNull();
+  });
+
+  it('records one terminal leader, reports conflicts accessibly and supports row and global reset', () => {
+    renderPanel();
+    const target = row('terminalLeader');
+    expect(target.textContent).toContain('Not bound');
+    expect(paletteSettings('terminal prefix')[0]).toMatchObject({ label: 'Terminal leader', tab: 'shortcuts' });
+    expect(settingsTarget(container, 'Terminal leader')).toBe(target);
+    const edit = () => button('[data-shortcut-edit="terminalLeader"]');
+    expect(edit().getAttribute('aria-label')).toBe('Record Terminal leader shortcut');
+    expect(target.querySelector('[data-shortcut-add]')).toBeNull();
+    click(edit());
+    press({ key: 'l', code: 'KeyL', ctrlKey: true });
+    expect(target.querySelector('[role="alert"]')?.textContent).toContain('Focus composer');
+    expect(changes).toHaveLength(0);
+    press({ key: 'F2', code: 'F2' });
+    expect(lastOverrides()).toEqual({ terminalLeader: ['F2'] });
+    expect(target.querySelector('[role="alert"]')).toBeNull();
+    expect(target.querySelector('[data-shortcut-add]')).toBeNull();
+    click(button('[data-shortcut-reset="terminalLeader"]'));
+    expect(lastOverrides()).toEqual({});
+    expect(target.textContent).toContain('Not bound');
+    click(edit());
+    press({ key: 'y', code: 'KeyY', ctrlKey: true });
+    expect(lastOverrides()).toEqual({ terminalLeader: ['Ctrl+Y'] });
+    click(button('[data-shortcut-reset-all]'));
+    expect(lastOverrides()).toEqual({});
+    expect(target.querySelector('[data-shortcut-reset]')).toBeNull();
   });
 
   it('records opt-in queue priority and send in place bindings without changing normal Enter', () => {

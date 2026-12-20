@@ -4,7 +4,7 @@ use opencode_core::{PermissionAction, ToolContext};
 use tokio::task::AbortHandle;
 use uuid::Uuid;
 
-use super::{Background, Host, Overlay};
+use super::{Background, EnvSecretStore, Host, Overlay, Runtime};
 use crate::tui::{
     editor,
     excerpt::{file, Action, Phase, Snippet, Ticket, STALE},
@@ -13,6 +13,18 @@ use crate::tui::{
 pub(super) enum Update {
     Allowed(file::Stamp),
     Loaded(Snippet),
+}
+
+/// Keep the credential check on the host. Name-search workers never
+/// receive either the auth store or the plaintext redaction values.
+pub(super) fn reference_protection(
+    runtime: &Runtime,
+    store: &EnvSecretStore,
+) -> Result<editor::ProtectedValues, &'static str> {
+    let stored = store
+        .redaction_values(&runtime.workspace_root)
+        .map_err(|_| "Could not check saved secrets. Your draft was kept.")?;
+    editor::protected_values(&runtime.loaded, stored)
 }
 
 pub(super) struct Active {
@@ -57,30 +69,14 @@ impl Host {
         }) {
             return Err("The current agent does not expose the read tool.");
         }
-        // Completion candidates are indexed against the workspace root.
-        // A chat-local /cd must never redirect an existing selection.
-        Ok(ToolContext {
-            session_id: session,
-            message_id: Uuid::new_v4(),
-            call_id: format!("excerpt-{}", ticket.id),
-            workspace_root: config.workspace_root.clone(),
-            working_dir: config.workspace_root.clone(),
-            agent_mode: self.runner.mode(),
-            cancel: config.cancel.child_token(),
-            file_tracker: config.file_tracker.clone(),
-            snapshots: config.snapshots.clone(),
-            lsp_client: None,
-            permission_requester: config.permission_requester.clone(),
-            events: config.events.clone(),
-        })
+        Ok(crate::tui::file_search::workspace_context(
+            &self.runner,
+            format!("excerpt-{}", ticket.id),
+        ))
     }
 
-    fn check_excerpt_text(&self, text: &[&str]) -> Result<(), &'static str> {
-        let stored = self
-            .secret_store
-            .redaction_values(&self.runtime.workspace_root)
-            .map_err(|_| "Could not check saved secrets. Your draft was kept.")?;
-        let secrets = editor::protected_values(&self.runtime.loaded, stored)?;
+    pub(super) fn check_excerpt_text(&self, text: &[&str]) -> Result<(), &'static str> {
+        let secrets = reference_protection(&self.runtime, &self.secret_store)?;
         text.iter()
             .try_for_each(|value| editor::validate(value, &secrets))
     }

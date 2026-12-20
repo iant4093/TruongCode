@@ -41,8 +41,8 @@ use crate::tui::sessions::{
     SessionTitleEditor,
 };
 use crate::tui::state::{
-    format_tokens, AppState, NoticeKind, Overlay, PermissionModal, QuestionModal, SecretModal,
-    ToolCard, ToolStatus, TranscriptEntry, UserShell, MAX_COMPOSER_ROWS,
+    AppState, NoticeKind, Overlay, PermissionModal, QuestionModal, SecretModal, ToolCard,
+    ToolStatus, TranscriptEntry, UserShell, MAX_COMPOSER_ROWS,
 };
 use crate::tui::theme::Theme;
 
@@ -66,6 +66,17 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
 /// Resolve a jump only after the frame is laid out. The next wheel event and
 /// PageUp/PageDown can use ordinary scroll offsets regardless of wrapping.
 pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
+    if matches!(state.overlay, Overlay::Files { .. }) {
+        // A result may have re-ordered the menu between an input event
+        // and the next frame. Wait until the highlighted row can be seen.
+        let area = frame.area();
+        let available = area
+            .height
+            .saturating_sub(composer_height(state, area.width))
+            .saturating_sub(u16::from(show_footer(state)));
+        state.file_menu.needs_frame =
+            !state.prompt_available() || area.width < 24 || area.height < 6 || available < 4;
+    }
     if let Overlay::Fork(menu) = &mut state.overlay {
         fork::prepare(
             frame.area(),
@@ -283,21 +294,23 @@ fn render_status(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme)
             .bg(theme.surface)
             .add_modifier(Modifier::BOLD),
     ));
+    let meter_at = left.len();
     // A bounded replay cannot provide reliable session-wide cost totals.
     if state.mini_replay.is_none() {
         left.extend([
             Span::styled("   ", surface),
             Span::styled(
-                format!("tok {}", format_tokens(state.tokens.tokens())),
+                state.token_label(),
                 Style::new().fg(theme.secondary).bg(theme.surface),
             ),
             Span::styled("  ", surface),
             Span::styled(
-                format!("${:.4}", state.tokens.cost_usd),
+                state.total_cost(4),
                 Style::new().fg(theme.success).bg(theme.surface),
             ),
         ]);
     }
+    let usage_end = left.len();
     left.extend([
         Span::styled("  │  ", separator),
         Span::styled(state.workspace_name.clone(), workspace_style),
@@ -376,6 +389,34 @@ fn render_status(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme)
         .unwrap_or(u16::MAX)
         .min(area.width);
     let left_width = area.width.saturating_sub(right_width);
+    // Keep the activity, approval and quit indicators intact. Grow the
+    // cache detail only if there is space for both readings and a title.
+    if let Some(meter) = state.meter() {
+        let available =
+            usize::from(left_width).saturating_sub(left[..meter_at].iter().map(Span::width).sum());
+        let mut label = format!("   ctx {}", meter.context);
+        if label.len() <= available {
+            if let Some(cache) = meter.cache {
+                let extra = format!(" · {cache} cached");
+                let totals = left[meter_at..usage_end]
+                    .iter()
+                    .map(Span::width)
+                    .sum::<usize>();
+                if label.len() + extra.chars().count() + totals + 24 <= available {
+                    label.push_str(&extra);
+                }
+            }
+            let color = if meter.warning {
+                theme.warning
+            } else {
+                theme.accent
+            };
+            left.insert(
+                meter_at,
+                Span::styled(label, Style::new().fg(color).bg(theme.surface)),
+            );
+        }
+    }
     if left_width > 0 {
         frame.render_widget(
             Paragraph::new(Line::from(left)),
@@ -1721,7 +1762,9 @@ fn render_completion_popups(
             selected,
             matches,
             ..
-        } => render_file_popup(frame, chrome, state, query, *selected, matches, theme),
+        } if state.prompt_available() => {
+            render_file_popup(frame, chrome, state, query, *selected, matches, theme)
+        }
         _ => {}
     }
 }
@@ -1901,10 +1944,19 @@ fn render_file_popup(
     let Some(rect) = popup_rect(area, composer_area, width, desired_height) else {
         return;
     };
+    use super::file_search::Status;
+    let status = match state.file_menu.status {
+        Status::Searching => " · searching",
+        Status::Partial => " · partial",
+        Status::Unavailable => " · unavailable",
+        Status::Idle | Status::Ready => "",
+    };
     let title = if query.is_empty() {
-        " files ".to_owned()
+        format!(" files{status} ")
     } else {
-        format!(" @{query} ")
+        let budget = usize::from(rect.width).saturating_sub(status.chars().count() + 5);
+        let query = tail_display(&markdown::sanitize(query), budget);
+        format!(" @{query}{status} ")
     };
     frame.render_widget(Clear, rect);
     let block = popup_block(title, theme);
@@ -1917,10 +1969,12 @@ fn render_file_popup(
     let inner_height = usize::from(inner.height);
     let mut lines: Vec<Line<'static>> = Vec::new();
     if matches.is_empty() {
-        let message = if state.workspace_files.is_empty() {
-            "No workspace files indexed"
-        } else {
-            "No matching workspace files"
+        let message = match state.file_menu.status {
+            Status::Searching => "Searching workspace…",
+            Status::Partial => "Search limit reached · narrow the query",
+            Status::Unavailable => "Workspace search unavailable",
+            _ if state.workspace_files.is_empty() => "No workspace files indexed",
+            _ => "No matching workspace files",
         };
         lines.push(Line::from(Span::styled(
             message,
@@ -1933,12 +1987,17 @@ fn render_file_popup(
             let marker = if is_selected { "▸ " } else { "  " };
             let marker_style = Style::new().fg(theme.accent).add_modifier(Modifier::BOLD);
             let mut spans = vec![Span::styled(marker, marker_style)];
-            spans.extend(highlighted_path(
-                &file.path,
-                &file.indices,
-                is_selected,
-                theme,
-            ));
+            let shown = tail_display(&file.path, inner_width.saturating_sub(2));
+            if shown == file.path {
+                spans.extend(highlighted_path(
+                    &file.path,
+                    &file.indices,
+                    is_selected,
+                    theme,
+                ));
+            } else {
+                spans.push(path_span(shown, false, is_selected, theme));
+            }
             let mut line = Line::from(spans);
             if is_selected {
                 let padding = inner_width.saturating_sub(line.width());

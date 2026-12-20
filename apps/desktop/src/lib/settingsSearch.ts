@@ -20,6 +20,7 @@ const sections: Record<SettingsTabId, readonly Section[]> = {
     ['Background shells', 'auto resume when command finishes bash'],
     ['Web search', 'tavily exa api key default provider keyless'],
     ['Test search', 'query check latency fallback web'],
+    ['Sources', 'web pages search results opened webfetch links citations agent reply transcript'],
     ['Terminal shell', 'zsh bash executable path'],
     ['Terminal font size', 'text zoom'],
     ['Font family', 'terminal typography typeface'],
@@ -51,7 +52,10 @@ const sections: Record<SettingsTabId, readonly Section[]> = {
     ['Sound pack', 'chime audio interface preview'],
     ['Volume', 'chime audio mute sound'],
   ],
-  shortcuts: [['Shortcuts', 'keyboard keybindings chords remap reset hotkeys']],
+  shortcuts: [
+    ['Shortcuts', 'keyboard keybindings chords remap reset hotkeys'],
+    ['Terminal leader', 'prefix shortcut key shell terminal sequence keyboard'],
+  ],
   providers: [['Providers', 'connect credentials api key setup anthropic openai']],
   models: [
     ['Models', 'visibility hide show all model picker'],
@@ -142,7 +146,7 @@ const displayTitles = new Map([
 
 export function settingsTarget(panel: HTMLElement, label: string): HTMLElement {
   const nodes = panel.querySelectorAll<HTMLElement>(
-    '.section-title, .settings-pref-title, .settings-card-title, .settings-page-title, .settings-section-heading, [role="group"][aria-label]',
+    '.section-title, .settings-pref-title, .settings-card-title, .settings-page-title, .settings-section-heading, [role="group"][aria-label], [data-shortcut-row="terminalLeader"]',
   );
   for (const node of nodes) {
     const title = (node.getAttribute('aria-label') ?? node.textContent)?.trim();

@@ -62,6 +62,7 @@ import { MarkdownView } from './MarkdownView';
 import type { FileNavigation } from '../lib/fileNavigation';
 import { NoticeBanner } from './Notice';
 import { ToolTimeline } from './ToolTimeline';
+import { TurnSources } from './TurnSources';
 
 /** How long the Copy action keeps its Copied / Copy failed feedback. */
 const COPY_FEEDBACK_MS = 1600;
@@ -310,6 +311,7 @@ function TurnCardImpl({
   onOpenSessionLink,
   navigation,
   foldUserMessages = false,
+  showSources = false,
   revealPrompts = false,
   onPromptResize,
   onQuote,
@@ -329,6 +331,7 @@ function TurnCardImpl({
   onOpenSessionLink: (sessionId: string) => void;
   navigation?: FileNavigation;
   foldUserMessages?: boolean;
+  showSources?: boolean;
   revealPrompts?: boolean;
   onPromptResize?: () => void;
   /** T46: add a selected passage or whole message to the composer's quote cards. */
@@ -712,6 +715,10 @@ function TurnCardImpl({
               />
             ))}
           </div>
+        )}
+
+        {showSources && navigation && turn.status === 'completed' && turn.request && turn.tools.length > 0 && (
+          <TurnSources turn={turn} navigation={navigation} />
         )}
 
         {canCopy && (

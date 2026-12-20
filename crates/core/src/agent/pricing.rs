@@ -6,6 +6,44 @@
 use super::compute_cost_usd;
 use crate::{ModelSpec, ServiceTier, TokenUsage};
 
+// Largest prompts still charged at the base rate. Grok's surcharge starts
+// at 200,000 (inclusive), while the others apply above the stated limit.
+const OPENAI_REGULAR: u32 = 272_000;
+const HAIKU_REGULAR: u32 = 100_000;
+const GROK_REGULAR: u32 = 199_999;
+const EMBER_REGULAR: u32 = 200_000;
+
+/// Suggested automatic compaction window on an already verified direct
+/// endpoint. Never infer a price tier from a model family or routed alias.
+pub(super) fn metered_window(model: &ModelSpec) -> u32 {
+    if !model.input_cost_per_mtok.is_finite()
+        || model.input_cost_per_mtok <= 0.0
+        || !model.output_cost_per_mtok.is_finite()
+        || model.output_cost_per_mtok <= 0.0
+    {
+        return model.context_window;
+    }
+    let cap = match (model.provider.as_str(), model.id.as_str()) {
+        (
+            "openai",
+            "gpt-6.3-astra" | "gpt-6.2-sol" | "gpt-6.1-terra" | "gpt-6-luna" | "gpt-6-sol"
+            | "gpt-5.6",
+        ) => OPENAI_REGULAR,
+        ("anthropic", "claude-haiku-5-5") => HAIKU_REGULAR,
+        // OpenCode's claude-context-caps.ts limits repeated billing of
+        // the full transcript on 1M Claude models even without a surcharge.
+        ("anthropic", "claude-fable-5-2" | "claude-opus-5-5" | "claude-sonnet-5-5")
+            if model.context_window >= 1_000_000 =>
+        {
+            432_000
+        }
+        ("xai", "grok-4.7" | "grok-4.6" | "grok-4.5" | "grok-4.3") => GROK_REGULAR,
+        ("meta", "muse-ember-1.0") => EMBER_REGULAR,
+        _ => return model.context_window,
+    };
+    cap.min(model.context_window)
+}
+
 /// For Chat and Responses, cache hits and writes break down an inclusive
 /// input total. A malformed breakdown must never discount all input, create
 /// additional tokens, or increase a request's effective context length.
@@ -35,7 +73,9 @@ pub(super) fn tier_cost_usd(model: &ModelSpec, usage: &TokenUsage, tier: Service
                 "claude-fable-5-2" => (0.025, speed),
                 "claude-opus-5-5" => (0.05, speed),
                 "claude-sonnet-5-5" => (0.05, 1.0),
-                "claude-haiku-5-5" if ordinary + read + write > 100_000.0 => (0.10, 5.0),
+                "claude-haiku-5-5" if ordinary + read + write > f64::from(HAIKU_REGULAR) => {
+                    (0.10, 5.0)
+                }
                 "claude-haiku-5-5" | "claude-haiku-4-5" | "claude-sonnet-4-5" => (0.10, 1.0),
                 _ => return compute_cost_usd(model, usage),
             };
@@ -58,7 +98,7 @@ pub(super) fn tier_cost_usd(model: &ModelSpec, usage: &TokenUsage, tier: Service
                 _ => return compute_cost_usd(model, usage),
             };
             let billed = inclusive(usage, hit, 1.25) * multiplier;
-            if usage.input_tokens > 272_000 {
+            if usage.input_tokens > OPENAI_REGULAR {
                 (billed * 2.0, output * multiplier * 1.5)
             } else {
                 (billed, output * multiplier)
@@ -73,7 +113,7 @@ pub(super) fn tier_cost_usd(model: &ModelSpec, usage: &TokenUsage, tier: Service
                 "grok-4.3" => 0.20 / 1.25,
                 _ => return compute_cost_usd(model, usage),
             };
-            let multiplier = if usage.input_tokens >= 200_000 {
+            let multiplier = if usage.input_tokens > GROK_REGULAR {
                 2.0
             } else {
                 1.0
@@ -99,7 +139,7 @@ pub(super) fn tier_cost_usd(model: &ModelSpec, usage: &TokenUsage, tier: Service
         // https://dev.meta.ai/docs/prompt-caching
         ("meta", "muse-ember-1.1") => (inclusive(usage, 0.002 / 0.07, 1.0), output),
         ("meta", "muse-ember-1.0") => {
-            let multiplier = if usage.input_tokens > 200_000 {
+            let multiplier = if usage.input_tokens > EMBER_REGULAR {
                 3.0
             } else {
                 1.0

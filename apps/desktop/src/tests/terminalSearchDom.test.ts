@@ -15,6 +15,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { TerminalShellInfo } from '../contract';
 import { TerminalPanel, type TerminalPanelProps } from '../components/TerminalPanel';
 import { terminalSearchDecorations } from '../lib/terminalSearch';
+import { effectiveKeymap } from '../lib/keymap';
+import { TERMINAL_LEADER_TIMEOUT_MS } from '../lib/terminalLeader';
 
 interface SearchCall {
   term: string;
@@ -39,6 +41,7 @@ const xterm = vi.hoisted(() => {
   const autoResults = new Map<string, SearchResultEvent>();
 
   class MockTerminal {
+    textarea?: HTMLTextAreaElement;
     options: Record<string, unknown>;
     cols = 80;
     rows = 24;
@@ -390,6 +393,171 @@ async function openSearchViaButton(): Promise<void> {
   clickTestId('terminal-search-button');
   await flush();
 }
+
+describe('Focused terminal leader', () => {
+  const key = { key: 'F2', code: 'F2' };
+  const next = { key: 'k', code: 'KeyK' };
+  const hint = () => container.querySelector('.terminal-leader');
+  const leader = () => ({
+    keymap: effectiveKeymap({ terminalLeader: ['F2'] }, false),
+    run: vi.fn(),
+    available: vi.fn(() => true),
+  });
+
+  /** Install the exact terminal input exposed by xterm's public textarea
+   * property. A DOM listener here represents the ordinary PTY input path. */
+  function focusInput(index = 0) {
+    const host = container.querySelectorAll('[data-testid="terminal-xterm"]')[index];
+    const field = document.createElement('textarea');
+    host.appendChild(field);
+    terminal(index).textarea = field;
+    const received = vi.fn();
+    field.addEventListener('keydown', received);
+    act(() => { field.focus(); });
+    return { field, received };
+  }
+
+  it('keeps default input and double-tap passthrough, then runs one action without writing to the PTY', async () => {
+    render();
+    await flush();
+    const { field, received } = focusInput();
+    expect(byTestId('terminal-pane')?.hasAttribute('aria-keyshortcuts')).toBe(false);
+    expect(dispatchKey(field, key).defaultPrevented).toBe(false);
+    expect(received).toHaveBeenCalledOnce();
+    const config = leader();
+    render({ leader: config });
+    expect(byTestId('terminal-pane')?.getAttribute('aria-keyshortcuts')).toBe('F2');
+    expect(dispatchKey(field, key).defaultPrevented).toBe(true);
+    expect(hint()?.getAttribute('role')).toBe('status');
+    expect(hint()?.textContent).toContain('Send key');
+    expect(hint()?.textContent).toContain('Palette');
+    expect(received).toHaveBeenCalledOnce();
+    expect(dispatchKey(field, { ...key, repeat: true }).defaultPrevented).toBe(true);
+    expect(dispatchKey(field, key).defaultPrevented).toBe(false);
+    expect(received).toHaveBeenCalledTimes(2);
+    expect(hint()).toBeNull();
+    dispatchKey(field, key);
+    expect(dispatchKey(field, next).defaultPrevented).toBe(true);
+    expect(config.run).toHaveBeenCalledExactlyOnceWith('commandPalette');
+    expect(hint()).toBeNull();
+    expect(dispatchKey(field, { ...next, repeat: true }).defaultPrevented).toBe(true);
+    expect(dispatchKey(field, next).defaultPrevented).toBe(false);
+    expect(received).toHaveBeenCalledTimes(3);
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+    expect(contractMock.openTerminal).toHaveBeenCalledOnce();
+  });
+
+  it('cancels on Escape, focus loss, composition, a new owner, reset and hidden panels', async () => {
+    const config = leader();
+    render({ leader: config });
+    await flush();
+    const { field } = focusInput();
+    dispatchKey(field, key);
+    expect(dispatchKey(field, { key: 'Escape' }).defaultPrevented).toBe(true);
+    expect(hint()).toBeNull();
+    dispatchKey(field, key);
+    act(() => { window.dispatchEvent(new Event('blur')); });
+    expect(hint()).toBeNull();
+    dispatchKey(field, key);
+    act(() => { field.blur(); });
+    expect(hint()).toBeNull();
+    act(() => { field.focus(); });
+    dispatchKey(field, key);
+    expect(dispatchKey(field, { ...next, isComposing: true }).defaultPrevented).toBe(false);
+    expect(hint()).toBeNull();
+    dispatchKey(field, key);
+    render({ leader: { ...config } });
+    expect(hint()).toBeNull();
+    dispatchKey(field, key);
+    render();
+    expect(hint()).toBeNull();
+    render({ leader: config });
+    dispatchKey(field, key);
+    render({ visible: false, leader: config });
+    expect(hint()).toBeNull();
+    render({ leader: config });
+    expect(dispatchKey(field, next).defaultPrevented).toBe(false);
+    expect(config.run).not.toHaveBeenCalled();
+  });
+
+  it('leaves other text controls untouched and invalidates a prefix when navigation becomes blocked', async () => {
+    const config = leader();
+    render({ leader: config });
+    await flush();
+    const { field } = focusInput();
+    const other = document.createElement('input');
+    other.type = 'password';
+    field.parentElement!.appendChild(other);
+    act(() => { other.focus(); });
+    expect(dispatchKey(other, key).defaultPrevented).toBe(false);
+    expect(dispatchKey(field, key).defaultPrevented).toBe(false);
+    expect(hint()).toBeNull();
+    act(() => { field.focus(); });
+    dispatchKey(field, key);
+    expect(hint()).not.toBeNull();
+    config.available.mockReturnValue(false);
+    expect(dispatchKey(field, next).defaultPrevented).toBe(false);
+    expect(hint()).toBeNull();
+    expect(dispatchKey(field, key).defaultPrevented).toBe(false);
+    expect(config.run).not.toHaveBeenCalled();
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+  });
+
+  it('uses terminal tab navigation and Find without commandeering the search field or invoking close', async () => {
+    const config = leader();
+    render({ leader: config });
+    await flush();
+    const a = focusInput();
+    dispatchKey(a.field, key);
+    clickTestId('terminal-new-tab');
+    await flush();
+    expect(hint()).toBeNull();
+    const b = focusInput(1);
+    expect(a.field.closest('[role=tabpanel]')?.hasAttribute('aria-keyshortcuts')).toBe(false);
+    expect(b.field.closest('[role=tabpanel]')?.getAttribute('aria-keyshortcuts')).toBe('F2');
+    dispatchKey(b.field, key);
+    dispatchKey(b.field, { key: 'Tab', ctrlKey: true });
+    await flush();
+    expect(tabButtons()[0]?.getAttribute('aria-selected')).toBe('true');
+    act(() => { a.field.focus(); });
+    dispatchKey(a.field, key);
+    dispatchKey(a.field, { key: 'w', code: 'KeyW' });
+    expect(contractMock.closeTerminal).not.toHaveBeenCalled();
+    dispatchKey(a.field, key);
+    dispatchKey(a.field, { key: 'f', code: 'KeyF' });
+    await flush();
+    expect(searchInput()).not.toBeNull();
+    expect(document.activeElement).toBe(searchInput());
+    expect(pressInput(key).defaultPrevented).toBe(false);
+    expect(hint()).toBeNull();
+    expect(config.run).not.toHaveBeenCalled();
+  });
+
+  it('expires exactly once and clears the pending timeout when the panel unmounts', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    try {
+      const config = leader();
+      render({ leader: config });
+      await flush();
+      const { field } = focusInput();
+      dispatchKey(field, key);
+      act(() => { vi.advanceTimersByTime(TERMINAL_LEADER_TIMEOUT_MS - 1); });
+      expect(hint()).not.toBeNull();
+      act(() => { vi.advanceTimersByTime(1); });
+      expect(hint()).toBeNull();
+      expect(dispatchKey(field, next).defaultPrevented).toBe(false);
+      dispatchKey(field, key);
+      const armedTimers = vi.getTimerCount();
+      expect(armedTimers).toBeGreaterThan(0);
+      act(() => root.render(null));
+      expect(vi.getTimerCount()).toBeLessThan(armedTimers);
+      act(() => { vi.advanceTimersByTime(TERMINAL_LEADER_TIMEOUT_MS); });
+      expect(config.run).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
 
 describe('TerminalPanel — T103 terminal search', () => {
   it('opens from the toolbar button with accessible controls and starts idle', async () => {

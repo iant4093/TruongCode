@@ -2,7 +2,7 @@
 //! catalog describes ceilings. On strict APIs the input and requested reply
 //! share one window, even on the first turn.
 
-use super::compaction::{context_usage, usage_tokens};
+use super::compaction::context_tokens;
 use super::view::step_reports;
 use crate::{CompletionRequest, Message, MessagePart, ModelSpec, Role};
 use serde_json::Value;
@@ -54,8 +54,7 @@ impl Input {
                         || usage.cache_read_tokens != 0
                         || usage.cache_write_tokens != 0)
             })?;
-        let usage = context_usage(adapter, usage);
-        let measured = usage_tokens(&usage);
+        let measured = context_tokens(adapter, usage);
         let prompt = measured.saturating_sub(u64::from(usage.output_tokens));
         let index = request
             .messages

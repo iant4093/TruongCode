@@ -622,6 +622,12 @@ impl AppState {
         // Choosing a filename must never also run /cd or request Fast mode.
         let popup_open = self.overlay.is_completion();
         if popup_open {
+            if matches!(self.overlay, Overlay::Files { .. })
+                && key.kind != KeyEventKind::Press
+                && matches!(key.code, KeyCode::Enter | KeyCode::Tab)
+            {
+                return Vec::new();
+            }
             match key.code {
                 KeyCode::Up => {
                     self.move_overlay_selection(-1);

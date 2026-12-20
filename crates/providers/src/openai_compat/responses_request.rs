@@ -2,26 +2,34 @@
 //! media validation while preserving the native order of authenticated items.
 
 use super::{
-    append_messages, CompletionRequest, Message, PrivateHistory, Scope, WireContent,
-    WireContentPart,
+    append_messages, responses_patch, CompletionRequest, Message, PrivateHistory, Scope,
+    WireContent, WireContentPart,
 };
 use serde_json::{json, Value};
+use std::collections::HashSet;
 
 pub(super) fn encode(request: &CompletionRequest, scope: &Scope) -> Value {
     let mut input = Vec::new();
     let mut start = 0;
+    let mut custom = HashSet::new();
     for (index, message) in request.messages.iter().enumerate() {
         if let Some(items) = scope.restore(message) {
-            ordinary(&mut input, &request.messages[start..index]);
+            let Some(outputs) =
+                responses_patch::paired_outputs(&items, &request.messages[index + 1..])
+            else {
+                continue;
+            };
+            ordinary(&mut input, &request.messages[start..index], custom);
             input.extend(items);
+            custom = outputs;
             start = index + 1;
         }
     }
-    ordinary(&mut input, &request.messages[start..]);
-    input_body(request, input)
+    ordinary(&mut input, &request.messages[start..], custom);
+    input_body(request, input, scope.patch_session.is_some())
 }
 
-fn ordinary(input: &mut Vec<Value>, messages: &[Message]) {
+fn ordinary(input: &mut Vec<Value>, messages: &[Message], mut custom: HashSet<String>) {
     let mut wire = Vec::new();
     append_messages(&mut wire, messages, None);
     for message in wire {
@@ -30,7 +38,12 @@ fn ordinary(input: &mut Vec<Value>, messages: &[Message]) {
                 Some(WireContent::Text(text)) => text,
                 _ => String::new(),
             };
-            input.push(json!({"type":"function_call_output","call_id":call_id,"output":output}));
+            let kind = if custom.remove(&call_id) {
+                "custom_tool_call_output"
+            } else {
+                "function_call_output"
+            };
+            input.push(json!({"type":kind,"call_id":call_id,"output":output}));
             continue;
         }
         let content = match message.content {
@@ -52,13 +65,16 @@ fn ordinary(input: &mut Vec<Value>, messages: &[Message]) {
     }
 }
 
-fn input_body(request: &CompletionRequest, input: Vec<Value>) -> Value {
+fn input_body(request: &CompletionRequest, input: Vec<Value>, custom_patch: bool) -> Value {
     // Existing tools have optional parameters. Do not let the service infer
     // strict schemas and make every optional argument required.
     let tools: Vec<_> = request
         .tools
         .iter()
         .map(|tool| {
+            if custom_patch && tool.name == responses_patch::NAME {
+                return responses_patch::tool();
+            }
             json!({
                 "type":"function", "name":tool.name, "description":tool.description,
                 "parameters":tool.parameters, "strict":false
@@ -164,6 +180,7 @@ mod tests {
     fn private_rejections_keep_only_actionable_limit_signals() {
         for private in [
             PrivateHistory::Responses,
+            PrivateHistory::Patch,
             PrivateHistory::Google,
             PrivateHistory::Mistral,
             PrivateHistory::OpenRouter,

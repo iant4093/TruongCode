@@ -47,7 +47,8 @@ import {
 import { composerKey } from '../lib/composerKeys';
 
 const ACTION_IDS = KEYMAP_ACTIONS.map((action) => action.id);
-const optional = (id: KeymapActionId) => id === 'composerQueueFirst' || id === 'composerInPlace';
+const optional = (id: KeymapActionId) =>
+  id === 'composerQueueFirst' || id === 'composerInPlace' || id === 'terminalLeader';
 
 const CODE_BY_KEY: Readonly<Record<string, string>> = {
   '`': 'Backquote',
@@ -120,6 +121,7 @@ function eventFor(chord: string, isMac: boolean): KeyEventLike {
 }
 
 const MAC_KEYS: Record<KeymapActionId, string[]> = {
+  terminalLeader: [],
   composerQueueFirst: [],
   composerInPlace: [],
   composerSend: ['Enter'],
@@ -179,6 +181,7 @@ const MAC_KEYS: Record<KeymapActionId, string[]> = {
 };
 
 const OTHER_KEYS: Record<KeymapActionId, string[]> = {
+  terminalLeader: [],
   composerQueueFirst: [],
   composerInPlace: [],
   composerSend: ['Enter'],
@@ -268,6 +271,7 @@ describe('action registry', () => {
       'toggleFiles',
       'toggleReview',
       'toggleTerminal',
+      'terminalLeader',
       'toggleSidebar',
       'nextTab',
       'prevTab',
@@ -296,7 +300,7 @@ describe('action registry', () => {
     // T271: Add selection to chat from a source file.
     // T278: Back, Forward, MCP servers and Providers.
     // T285: nine independently rebindable model presets.
-    expect(ACTION_IDS).toHaveLength(56);
+    expect(ACTION_IDS).toHaveLength(57);
     expect(KEYMAP_GROUPS.map((group) => group.title)).toEqual([
       'General',
       'Tabs',
@@ -1436,7 +1440,7 @@ describe('Settings → Shortcuts model', () => {
       'Models',
       'Terminal',
     ]);
-    expect(shortcutRowCounts(mac)).toEqual({ editable: 56, fixed: 10 });
+    expect(shortcutRowCounts(mac)).toEqual({ editable: 57, fixed: 10 });
     for (const group of mac) {
       for (const row of group.rows) {
         if (row.kind === 'action') {
@@ -1451,7 +1455,7 @@ describe('Settings → Shortcuts model', () => {
       }
     }
     const other = shortcutGroups(false);
-    expect(shortcutRowCounts(other)).toEqual({ editable: 56, fixed: 11 });
+    expect(shortcutRowCounts(other)).toEqual({ editable: 57, fixed: 11 });
     expect(other.flatMap((group) => group.rows).find((row) =>
       row.kind === 'fixed' && row.id === 'searchClosedTabs')?.keys).toEqual(['Ctrl+H']);
     for (const group of other) {

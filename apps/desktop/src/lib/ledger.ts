@@ -579,6 +579,7 @@ export function buildTurnsFromMessages(
     return turn;
   };
 
+  const measured = new Set<string>();
   for (const message of messages) {
     if (message.role === 'system') {
       continue;
@@ -594,10 +595,6 @@ export function buildTurnsFromMessages(
       const compactions = message.parts.filter(
         (part): part is Extract<MessageDto['parts'][number], { type: 'compaction' }> =>
           part.type === 'compaction',
-      );
-      const stepMetas = message.parts.filter(
-        (part): part is Extract<MessageDto['parts'][number], { type: 'step_meta' }> =>
-          part.type === 'step_meta',
       );
       const files = requestAttachments(message.parts.filter(
         (part): part is Extract<MessageDto['parts'][number], { type: 'image' | 'document' }> =>
@@ -617,17 +614,11 @@ export function buildTurnsFromMessages(
         for (const compaction of compactions) {
           appendBlockDraft(turn, { kind: 'compaction', summary: compaction.summary });
         }
-        for (const meta of stepMetas) {
-          addStepMetaDraft(turn, meta);
-        }
         lastMeaningful = message;
-      } else if (compactions.length > 0 || stepMetas.length > 0) {
+      } else if (compactions.length > 0) {
         const turn = current ?? startTurn(`turn-${message.id}`, null, message.created_at);
         for (const compaction of compactions) {
           appendBlockDraft(turn, { kind: 'compaction', summary: compaction.summary });
-        }
-        for (const meta of stepMetas) {
-          addStepMetaDraft(turn, meta);
         }
       }
       continue;
@@ -665,6 +656,8 @@ export function buildTurnsFromMessages(
             appendBlockDraft(turn, { kind: 'compaction', summary: part.summary });
             break;
           case 'step_meta':
+            if (measured.has(message.id) || message.parts.some((item) => item.type === 'compaction')) break;
+            measured.add(message.id);
             addStepMetaDraft(turn, part);
             break;
           // Images are user attachments only; a stray assistant image part is
@@ -676,7 +669,7 @@ export function buildTurnsFromMessages(
       }
       continue;
     }
-    // Role::Tool — results and (rarely) step metadata for the current turn.
+    // Only an assistant message carries provider usage.
     if (message.parts.length > 0) {
       lastMeaningful = message;
       const turn = current ?? startTurn(`turn-${message.id}`, null, message.created_at);
@@ -684,9 +677,6 @@ export function buildTurnsFromMessages(
         switch (part.type) {
           case 'tool_result':
             upsertToolResultDraft(turn, part, lookupPrevious);
-            break;
-          case 'step_meta':
-            addStepMetaDraft(turn, part);
             break;
           case 'compaction':
             appendBlockDraft(turn, { kind: 'compaction', summary: part.summary });

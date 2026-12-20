@@ -1,0 +1,576 @@
+//! Session totals describe every observed provider step. A context reading
+//! belongs to one assistant request and is valid only on its original route.
+//! Keep this arithmetic in sync with automatic compaction, including providers
+//! that report prompt caches as a subset of their input count.
+
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
+    path::PathBuf,
+};
+
+use opencode_core::{
+    agent::{context_tokens, AgentRunner, CompactionBudget},
+    Message, MessagePart, ModelCatalog, ProviderKind, Role, TokenUsage,
+};
+use uuid::Uuid;
+
+use super::state::{format_tokens, AppState};
+
+fn adapter(kind: ProviderKind) -> &'static str {
+    match kind {
+        ProviderKind::OpenAiCompat => "openai_compat",
+        ProviderKind::Anthropic => "anthropic",
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct Route {
+    session: Uuid,
+    workspace: PathBuf,
+    model: String,
+    provider: String,
+    kind: ProviderKind,
+    agent: Option<String>,
+    limit: u32,
+    budget: Option<CompactionBudget>,
+    cache: bool,
+}
+
+impl Route {
+    fn current(&self, state: &AppState) -> bool {
+        state.session_id == Some(self.session)
+            && state.worker_parent.is_none()
+            && state.workspace_root == self.workspace
+            && state.displayed_model() == self.model
+            && state.active_agent == self.agent
+    }
+}
+
+struct Step {
+    model: String,
+    kind: ProviderKind,
+    usage: TokenUsage,
+    context: u64,
+    prompt: u64,
+    cost: Option<f64>,
+}
+
+#[derive(Default)]
+enum Latest {
+    #[default]
+    Empty,
+    Reading(Step),
+    Missing,
+    Changed,
+    Compacted,
+    Lagged,
+}
+
+#[derive(Default)]
+pub(super) struct Usage {
+    routes: HashMap<String, ProviderKind>,
+    current: Option<Route>,
+    seen: HashSet<Uuid>,
+    summaries: HashSet<Uuid>,
+    latest: Latest,
+    // Only tokens counted outside the raw provider input are added here.
+    extra_prompt: u64,
+    ambiguous: bool,
+    invalid_cost: bool,
+    partial: bool,
+}
+
+impl fmt::Debug for Usage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Usage")
+            .field("count", &self.seen.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Usage {
+    pub(super) fn catalog(&mut self, catalog: &ModelCatalog) {
+        self.routes = catalog
+            .models
+            .iter()
+            .filter_map(|model| {
+                let kind = catalog.provider(&model.provider)?.kind;
+                Some((model.id.clone(), kind))
+            })
+            .collect();
+    }
+
+    pub(super) fn reset(&mut self) {
+        *self = Self {
+            routes: std::mem::take(&mut self.routes),
+            ..Self::default()
+        };
+    }
+
+    pub(super) fn changed(&mut self) {
+        self.current = None;
+        if matches!(self.latest, Latest::Reading(_)) {
+            self.latest = Latest::Changed;
+        }
+    }
+
+    pub(super) fn compacted(&mut self, cutoff: Uuid) {
+        if self.summaries.insert(cutoff) {
+            self.latest = Latest::Compacted;
+        }
+    }
+
+    pub(super) fn missed(&mut self) {
+        self.partial = true;
+        self.latest = Latest::Lagged;
+    }
+
+    pub(super) fn finish_stream(&mut self, id: Uuid) {
+        if !self.has_report(id) {
+            self.latest = Latest::Missing;
+        }
+    }
+
+    pub(super) fn has_report(&self, id: Uuid) -> bool {
+        self.seen.contains(&id)
+    }
+}
+
+fn money(value: f64, precision: usize) -> String {
+    if value.is_finite() && value >= 0.0 {
+        format!("${value:.precision$}")
+    } else {
+        "cost unavailable".into()
+    }
+}
+
+fn percent(used: u64, limit: u64) -> String {
+    if limit == 0 {
+        return "unknown".into();
+    }
+    let scaled = used.saturating_mul(100);
+    if used != 0 && scaled < limit {
+        return "<1%".into();
+    }
+    let rounded = scaled.saturating_add(limit / 2) / limit;
+    if rounded >= 100 && used < limit {
+        return ">99%".into();
+    }
+    format!("{rounded}%")
+}
+
+impl Step {
+    fn cache_rate(&self, route: &Route) -> Option<String> {
+        let read = u64::from(self.usage.cache_read_tokens);
+        if read + u64::from(self.usage.cache_write_tokens) > self.prompt
+            || self.prompt == 0
+            || (!route.cache && read == 0 && self.usage.cache_write_tokens == 0)
+        {
+            return None;
+        }
+        Some(percent(read, self.prompt))
+    }
+}
+
+pub(super) struct Meter {
+    pub(super) context: String,
+    pub(super) cache: Option<String>,
+    pub(super) warning: bool,
+}
+
+impl AppState {
+    pub(super) fn bind_usage(&mut self, runner: &AgentRunner) {
+        let config = runner.config();
+        if self.worker_parent.is_some()
+            || self.session_id != Some(config.session_id)
+            || self.workspace_root != config.workspace_root
+            || self.displayed_model() != config.model.id
+        {
+            self.usage.changed();
+            return;
+        }
+        let kind = match config.provider.name() {
+            "anthropic" => ProviderKind::Anthropic,
+            "openai_compat" => ProviderKind::OpenAiCompat,
+            _ => {
+                self.usage.changed();
+                return;
+            }
+        };
+        let route = Route {
+            session: config.session_id,
+            workspace: config.workspace_root.clone(),
+            model: config.model.id.clone(),
+            provider: config.model.provider.clone(),
+            kind,
+            agent: self.active_agent.clone(),
+            limit: config.model.context_window,
+            budget: runner.compaction_budget(),
+            cache: config.model.supports_caching,
+        };
+        if self.usage.current.as_ref().is_some_and(|old| old != &route) {
+            self.usage.changed();
+        }
+        if matches!(&self.usage.latest,Latest::Reading(step) if step.model!=route.model || step.kind!=route.kind)
+        {
+            self.usage.latest = Latest::Changed;
+        }
+        self.usage.current = Some(route);
+    }
+
+    pub(super) fn usage_step(&mut self, id: Uuid, model: &str, usage: TokenUsage, cost: f64) {
+        // The same step may arrive on the event bus just after a saved chat
+        // was opened. Step numbers restart each turn, so only IDs are safe.
+        if !self.usage.seen.insert(id) {
+            return;
+        }
+        let valid_cost =
+            (cost.is_finite() && cost >= 0.0 && (self.tokens.cost_usd + cost).is_finite())
+                .then_some(cost);
+        self.usage.invalid_cost |= valid_cost.is_none();
+        self.tokens
+            .add_usage(&usage, valid_cost.unwrap_or_default());
+        let kind = self
+            .usage
+            .current
+            .as_ref()
+            .filter(|route| route.model == model && route.current(self))
+            .map(|route| route.kind)
+            .or_else(|| self.usage.routes.get(model).copied());
+        let Some(kind) = kind else {
+            // A removed custom route has no reliable cache convention.
+            // The cache-only case is unambiguous for both adapters.
+            let cache = u64::from(usage.cache_read_tokens) + u64::from(usage.cache_write_tokens);
+            if usage.input_tokens == 0 {
+                self.usage.extra_prompt = self.usage.extra_prompt.saturating_add(cache);
+            } else if cache > 0 {
+                self.usage.ambiguous = true;
+            }
+            self.usage.latest = Latest::Changed;
+            return;
+        };
+        let context = context_tokens(adapter(kind), usage);
+        let prompt = context.saturating_sub(u64::from(usage.output_tokens));
+        self.usage.extra_prompt = self
+            .usage
+            .extra_prompt
+            .saturating_add(prompt.saturating_sub(u64::from(usage.input_tokens)));
+        self.usage.latest = if prompt == 0 {
+            Latest::Missing
+        } else {
+            Latest::Reading(Step {
+                model: model.to_owned(),
+                kind,
+                usage,
+                context,
+                prompt,
+                cost: valid_cost,
+            })
+        };
+    }
+
+    /// Restore only the assistant's telemetry. A user, tool result or
+    /// provider replay envelope cannot manufacture a usage report.
+    pub(super) fn restore_usage(&mut self, message: &Message) {
+        if self.session_id != Some(message.session_id) {
+            return;
+        }
+        if matches!(message.role, Role::User | Role::Assistant) {
+            if let Some(cutoff) = message.parts.iter().find_map(|part| match part {
+                MessagePart::Compaction {
+                    compacted_up_to_message_id,
+                    ..
+                } => Some(*compacted_up_to_message_id),
+                _ => None,
+            }) {
+                self.usage.compacted(cutoff);
+                return;
+            }
+        }
+        if message.role != Role::Assistant || self.usage.has_report(message.id) {
+            return;
+        }
+        for part in &message.parts {
+            if let MessagePart::StepMeta {
+                model_id,
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                cost_usd,
+            } = part
+            {
+                self.usage_step(
+                    message.id,
+                    model_id,
+                    TokenUsage {
+                        input_tokens: *input_tokens,
+                        output_tokens: *output_tokens,
+                        cache_read_tokens: *cache_read_tokens,
+                        cache_write_tokens: *cache_write_tokens,
+                    },
+                    *cost_usd,
+                );
+                return;
+            }
+        }
+        self.usage.latest = Latest::Missing;
+    }
+
+    fn route(&self) -> Option<&Route> {
+        self.usage
+            .current
+            .as_ref()
+            .filter(|route| route.current(self))
+    }
+
+    fn reading(&self) -> Option<(&Route, &Step)> {
+        let route = self.route()?;
+        let Latest::Reading(step) = &self.usage.latest else {
+            return None;
+        };
+        (step.model == route.model && step.kind == route.kind).then_some((route, step))
+    }
+
+    pub(super) fn meter(&self) -> Option<Meter> {
+        let (route, step) = self.reading()?;
+        let context = if route.limit > 0 {
+            percent(step.context, u64::from(route.limit))
+        } else {
+            format_tokens(step.context)
+        };
+        let warning = route
+            .budget
+            .is_some_and(|budget| step.context >= u64::from(budget.trigger_tokens))
+            || (route.limit > 0 && step.context >= u64::from(route.limit));
+        Some(Meter {
+            context,
+            cache: step.cache_rate(route),
+            warning,
+        })
+    }
+
+    pub(super) fn total_tokens(&self) -> u64 {
+        self.tokens.tokens().saturating_add(self.usage.extra_prompt)
+    }
+
+    pub(super) fn token_label(&self) -> String {
+        let partial = self.usage.partial || (self.usage.current.is_some() && self.usage.ambiguous);
+        let marker = if partial { "≥" } else { "" };
+        format!("tok {marker}{}", format_tokens(self.total_tokens()))
+    }
+
+    pub(super) fn total_cost(&self, precision: usize) -> String {
+        if self.usage.invalid_cost {
+            return "cost unavailable".into();
+        }
+        let amount = money(self.tokens.cost_usd, precision);
+        if self.usage.partial {
+            format!("≥{amount}")
+        } else {
+            amount
+        }
+    }
+
+    pub(super) fn usage_details(&self) -> String {
+        let mut lines = Vec::new();
+        if let Some((route, step)) = self.reading() {
+            let cache = step
+                .cache_rate(route)
+                .map(|p| format!(" · {p} cached"))
+                .unwrap_or_default();
+            let model = if route.limit == 0 {
+                "model limit unknown".to_owned()
+            } else {
+                format!(
+                    "{} of {} model tokens",
+                    percent(step.context, u64::from(route.limit)),
+                    route.limit
+                )
+            };
+            lines.push(format!("Last context · {} tokens · {model}", step.context));
+            lines.push(format!(
+                "Last step · {} prompt · {} out · {}",
+                step.prompt,
+                step.usage.output_tokens,
+                step.cost
+                    .map(|c| money(c, 5))
+                    .unwrap_or_else(|| "cost unavailable".into())
+            ));
+            lines.push(format!(
+                "Prompt cache · {} read · {} written{cache}",
+                step.usage.cache_read_tokens, step.usage.cache_write_tokens
+            ));
+        } else {
+            let why = if self.worker_parent.is_some() {
+                "worker transcript · view-only"
+            } else if self.route().is_none() {
+                "no active model"
+            } else {
+                match self.usage.latest {
+                    Latest::Compacted => "waiting for usage after compaction",
+                    Latest::Empty => "no measured step yet",
+                    Latest::Missing => "provider did not report prompt usage",
+                    Latest::Lagged => "usage events missed",
+                    Latest::Changed | Latest::Reading(_) => "waiting for usage on this model",
+                }
+            };
+            lines.push(format!("Last context · {why}"));
+            if let Some(route) = self.route().filter(|route| route.limit > 0) {
+                lines.push(format!("Model limit · {} tokens", route.limit));
+            }
+        }
+        if let Some(route) = self.route() {
+            lines.push(match route.budget {
+                Some(budget) => format!(
+                    "Auto-compact · {} token trigger · {} token budget",
+                    budget.trigger_tokens, budget.window
+                ),
+                None if route.limit == 0 => "Auto-compact · model limit unknown".to_owned(),
+                None => "Auto-compact off · /compact manually".to_owned(),
+            });
+        }
+        let totals = &self.tokens;
+        let label = if self.mini_replay.is_some() {
+            "Displayed usage"
+        } else if self.usage.partial {
+            "Recorded usage · incomplete"
+        } else {
+            "Session usage"
+        };
+        let input = if self.usage.ambiguous {
+            format!("{} reported input", totals.input_tokens)
+        } else {
+            format!(
+                "{} prompt",
+                totals.input_tokens.saturating_add(self.usage.extra_prompt)
+            )
+        };
+        let steps = if totals.steps == 1 { "step" } else { "steps" };
+        lines.push(format!(
+            "{label} · {} {steps} · {input} · {} out · {}",
+            totals.steps,
+            totals.output_tokens,
+            self.total_cost(5)
+        ));
+        lines.push(format!(
+            "Recorded cache · {} read · {} written",
+            totals.cache_read_tokens, totals.cache_write_tokens
+        ));
+        if self.usage.ambiguous {
+            lines.push("Older model cache accounting unavailable".into());
+        }
+        lines.join("\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bound() -> AppState {
+        let mut state = AppState::new("project").with_model("metered");
+        let session = Uuid::new_v4();
+        state.session_id = Some(session);
+        state.usage.current = Some(Route {
+            session,
+            workspace: state.workspace_root.clone(),
+            model: "metered".into(),
+            provider: "test".into(),
+            kind: ProviderKind::Anthropic,
+            agent: None,
+            limit: 200000,
+            budget: Some(CompactionBudget {
+                window: 50000,
+                trigger_tokens: 40000,
+            }),
+            cache: true,
+        });
+        state
+    }
+
+    #[test]
+    fn budget_warning_uses_the_effective_trigger_while_context_uses_the_real_window() {
+        let mut state = bound();
+        for (tokens, warning) in [(39999, false), (40000, true)] {
+            state.usage_step(
+                Uuid::new_v4(),
+                "metered",
+                TokenUsage {
+                    input_tokens: tokens,
+                    ..Default::default()
+                },
+                0.01,
+            );
+            let meter = state.meter().unwrap();
+            assert_eq!(meter.context, "20%");
+            assert_eq!(meter.warning, warning);
+            assert_eq!(meter.cache.as_deref(), Some("0%"));
+        }
+        let details = state.usage_details();
+        assert!(details.contains("40000 token trigger · 50000 token budget"));
+        assert!(details.contains("40000 tokens · 20% of 200000 model tokens"));
+        assert_eq!(state.total_tokens(), 79999);
+        state.workspace_root = "another".into();
+        assert!(state.meter().is_none());
+        assert!(!state.usage_details().contains("40000 token trigger"));
+    }
+
+    #[test]
+    fn absent_telemetry_and_unknown_models_never_reuse_a_measurement_or_echo_imported_ids() {
+        let mut state = bound();
+        state.usage_step(
+            Uuid::new_v4(),
+            "metered",
+            TokenUsage {
+                input_tokens: 100,
+                ..Default::default()
+            },
+            0.01,
+        );
+        let id = state.session_id.unwrap();
+        state.restore_usage(&Message::text(id, Role::Assistant, "hidden reply", 0));
+        assert!(state.meter().is_none());
+        assert!(!state.usage_details().contains("hidden reply"));
+        state.usage_step(
+            Uuid::new_v4(),
+            "https://invalid.test/token",
+            TokenUsage {
+                input_tokens: 50,
+                cache_read_tokens: 25,
+                ..Default::default()
+            },
+            -1.0,
+        );
+        let details = state.usage_details();
+        assert!(!details.contains("invalid.test"));
+        assert!(details.contains("150 reported input") && details.contains("cost unavailable"));
+        assert_eq!(state.total_tokens(), 150);
+    }
+
+    #[test]
+    fn missing_limits_and_extreme_cache_buckets_never_produce_false_precision_or_overflow() {
+        let mut state = bound();
+        let route = state.usage.current.as_mut().unwrap();
+        route.limit = 0;
+        route.budget = None;
+        state.usage_step(
+            Uuid::new_v4(),
+            "metered",
+            TokenUsage {
+                input_tokens: u32::MAX,
+                output_tokens: u32::MAX,
+                cache_read_tokens: u32::MAX,
+                cache_write_tokens: u32::MAX,
+            },
+            0.0,
+        );
+        assert_eq!(state.total_tokens(), u64::from(u32::MAX) * 4);
+        assert!(!state.meter().unwrap().context.contains('%'));
+        assert!(state.usage_details().contains("model limit unknown"));
+        assert_eq!(percent(1, 10000), "<1%");
+        assert_eq!(percent(9999, 10000), ">99%");
+        assert_eq!(percent(120, 100), "120%");
+    }
+}

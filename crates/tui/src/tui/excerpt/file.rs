@@ -2,7 +2,7 @@
 //! excerpt additionally pins the named file identity across approval,
 //! reading and insertion. No raw read output or file paths reach errors.
 use opencode_core::{PermissionAction, ToolContext, ToolError};
-use opencode_tools::path_guard::{guard_workspace_path, GuardedPath};
+use opencode_tools::path_guard::{guard_workspace_path, DenyFilter, GuardedPath};
 use std::{fs::File, path::Path, time::SystemTime};
 
 use super::{format_lines, valid_relative, Lines, Snippet, STALE, TOO_LONG, UNSUPPORTED};
@@ -175,6 +175,12 @@ fn inspect(ctx: &ToolContext, path: &str) -> Result<(GuardedPath, Stamp), &'stat
         return Err(STALE);
     }
     let guarded = guard_workspace_path(ctx, path).map_err(|_| UNSUPPORTED)?;
+    if DenyFilter::new(ctx, PermissionAction::Glob)
+        .map_err(|_| STALE)?
+        .blocked(&guarded)
+    {
+        return Err(DENIED);
+    }
     if guarded.logical != ctx.workspace_root.join(path)
         || crate::runtime::strip_verbatim_prefix(guarded.canonical.clone()) != guarded.logical
     {

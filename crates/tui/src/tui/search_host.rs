@@ -1,0 +1,333 @@
+//! Debounced local name completion on top of the guarded startup sample.
+//! A request owns a single popup generation. Responses never choose a file,
+//! change the composer or open an attachment by themselves.
+use std::{sync::Arc, time::Duration};
+
+use opencode_core::{agent::AgentRunner, PermissionRequester};
+use tokio::task::AbortHandle;
+use uuid::Uuid;
+
+use super::{
+    excerpt_host::reference_protection, Background, EnvSecretStore, Host, NoticeKind, Overlay,
+    Runtime,
+};
+use crate::tui::{
+    completions::{initial_files, search_files, MAX_WORKSPACE_FILES},
+    editor,
+    file_search::{rank, Access, Status, Target},
+};
+
+const DEBOUNCE: Duration = Duration::from_millis(110);
+
+pub(super) struct Index {
+    policy: Arc<dyn PermissionRequester>,
+    active: Option<Search>,
+}
+
+struct Search {
+    id: Uuid,
+    target: Target,
+    access: Access,
+    task: AbortHandle,
+}
+
+impl Drop for Search {
+    fn drop(&mut self) {
+        self.access.ctx.cancel.cancel();
+        self.task.abort();
+    }
+}
+
+impl Index {
+    pub(super) fn new(
+        runner: &AgentRunner,
+        runtime: &Runtime,
+        store: &EnvSecretStore,
+    ) -> (Self, Vec<String>) {
+        let mut files = Access::new(runner)
+            .as_ref()
+            .map(initial_files)
+            .unwrap_or_default();
+        match reference_protection(runtime, store) {
+            Ok(values) => files.retain(|path| editor::validate(path, &values).is_ok()),
+            Err(_) => files.clear(),
+        }
+        (
+            Self {
+                policy: runner.config().permission_requester.clone(),
+                active: None,
+            },
+            files,
+        )
+    }
+
+    pub(super) fn cancel(&mut self) {
+        self.active = None;
+    }
+
+    #[cfg(test)]
+    pub(super) fn active(&self) -> Option<(Uuid, Access)> {
+        self.active
+            .as_ref()
+            .map(|request| (request.id, request.access.clone()))
+    }
+}
+
+impl Host {
+    fn remember_file(&mut self, path: &str) {
+        let files = &mut self.state.workspace_files;
+        if files.iter().any(|file| file == path) {
+            return;
+        }
+        if files.len() >= MAX_WORKSPACE_FILES {
+            files.pop();
+        }
+        files.push(path.to_owned());
+    }
+
+    pub(super) fn sync_file_policy(&mut self) {
+        if Arc::ptr_eq(
+            &self.file_index.policy,
+            &self.runner.config().permission_requester,
+        ) {
+            return;
+        }
+        self.file_index.cancel();
+        // Rebuilding a cancelled custom runner can create an equivalent
+        // fresh requester while a deep file is in review. Revalidate the
+        // selected name independently from the startup sample.
+        let reviewed = match &self.state.overlay {
+            Overlay::Excerpt(review) if review.ticket.current(&self.state) => {
+                Some(review.ticket.path.clone())
+            }
+            _ => None,
+        };
+        let (index, files) = Index::new(&self.runner, &self.runtime, &self.secret_store);
+        self.file_index = index;
+        self.state.workspace_files = files;
+        self.state.file_menu.reset();
+        if let Some(path) = reviewed.filter(|path| {
+            Access::new(&self.runner).is_some_and(|access| access.file(path))
+                && self.check_excerpt_text(&[path]).is_ok()
+        }) {
+            self.remember_file(&path);
+        }
+        if matches!(self.state.overlay, Overlay::Files { .. }) {
+            self.state.refresh_completion_overlay();
+        }
+    }
+
+    fn file_owner(&self, target: &Target) -> bool {
+        if self.state.file_target().as_ref() != Some(target)
+            || !Arc::ptr_eq(
+                &self.file_index.policy,
+                &self.runner.config().permission_requester,
+            )
+            || self.runner.mode() != self.state.mode
+            || self.state.active_agent != self.active_agent
+        {
+            return false;
+        }
+        let Some(row) = self.prompt_owner(target.session) else {
+            return false;
+        };
+        row.mode == self.state.mode
+            && row.model_id == self.state.model_id
+            && self
+                .runtime
+                .repository
+                .get_session_agent(target.session)
+                .is_ok_and(|agent| agent == self.active_agent)
+    }
+
+    fn clear_file_results(&mut self, status: Status) {
+        self.file_index.cancel();
+        self.state.file_menu.reset();
+        self.state.file_menu.status = status;
+        if let Overlay::Files {
+            matches, selected, ..
+        } = &mut self.state.overlay
+        {
+            matches.clear();
+            *selected = 0;
+        }
+    }
+
+    pub(super) fn sync_file_search(&mut self) {
+        self.sync_file_policy();
+        let Some(target) = self.state.file_target() else {
+            self.file_index.cancel();
+            if matches!(self.state.overlay, Overlay::Files { .. }) {
+                self.clear_file_results(Status::Idle);
+            } else {
+                self.state.file_menu.reset();
+            }
+            return;
+        };
+        if let Some(active) = &self.file_index.active {
+            if active.target == target {
+                return;
+            }
+            self.file_index.cancel();
+            self.state.file_menu.status = Status::Idle;
+        }
+        if self.state.file_menu.status != Status::Idle {
+            return;
+        }
+        if !self.file_owner(&target) {
+            self.clear_file_results(Status::Unavailable);
+            return;
+        }
+        let Some(access) = Access::new(&self.runner) else {
+            self.clear_file_results(Status::Unavailable);
+            return;
+        };
+        // Prune cached names again to catch deletions and link swaps since
+        // startup. The asynchronous lookup may then add more candidates.
+        if let Overlay::Files {
+            matches, selected, ..
+        } = &mut self.state.overlay
+        {
+            let old_len = matches.len();
+            matches.retain(|row| access.file(&row.path));
+            self.state.file_menu.needs_frame |= matches.len() != old_len;
+            *selected = (*selected).min(matches.len().saturating_sub(1));
+        }
+        if target.query.is_empty() {
+            self.state.file_menu.status = Status::Ready;
+            return;
+        }
+        let id = Uuid::new_v4();
+        let sender = self.bg_tx.clone();
+        let worker = access.clone();
+        let query = target.query.clone();
+        let task = tokio::spawn(async move {
+            tokio::time::sleep(DEBOUNCE).await;
+            if worker.cancelled() {
+                return;
+            }
+            let scoped = worker.clone();
+            let result = tokio::task::spawn_blocking(move || search_files(&scoped, &query))
+                .await
+                .ok();
+            if !worker.cancelled() {
+                let _ = sender.send(Background::Files { id, result });
+            }
+        });
+        self.state.file_menu.status = Status::Searching;
+        self.file_index.active = Some(Search {
+            id,
+            target,
+            access,
+            task: task.abort_handle(),
+        });
+    }
+
+    pub(super) fn file_results(&mut self, id: Uuid, result: Option<(Vec<String>, bool)>) {
+        if self
+            .file_index
+            .active
+            .as_ref()
+            .is_none_or(|active| active.id != id)
+        {
+            return;
+        }
+        let Some(active) = self.file_index.active.take() else {
+            return;
+        };
+        if self.state.file_target().as_ref() != Some(&active.target) {
+            self.state.file_menu.status = Status::Idle;
+            return;
+        }
+        if active.access.cancelled() || !self.file_owner(&active.target) {
+            self.clear_file_results(Status::Unavailable);
+            return;
+        }
+        let Ok(values) = reference_protection(&self.runtime, &self.secret_store) else {
+            self.clear_file_results(Status::Unavailable);
+            return;
+        };
+        let visible =
+            |path: &str| active.access.file(path) && editor::validate(path, &values).is_ok();
+        let Overlay::Files {
+            query,
+            matches,
+            selected,
+            ..
+        } = &mut self.state.overlay
+        else {
+            return;
+        };
+        let selected_path = if self.state.file_menu.navigated {
+            matches.get(*selected).map(|row| row.path.clone())
+        } else {
+            None
+        };
+        let mut paths: Vec<_> = matches
+            .iter()
+            .filter(|row| visible(&row.path))
+            .map(|row| row.path.clone())
+            .collect();
+        self.state.file_menu.status = match result {
+            Some((found, partial)) => {
+                for path in found {
+                    if !paths.contains(&path) && visible(&path) {
+                        paths.push(path);
+                    }
+                }
+                if partial {
+                    Status::Partial
+                } else {
+                    Status::Ready
+                }
+            }
+            None => Status::Unavailable,
+        };
+        let mut ranked = rank(&paths, query);
+        *selected = 0;
+        // Retain an explicitly highlighted seed, even when a dozen deep
+        // matches outrank it. A delayed result must not retarget Enter.
+        if let Some(path) = selected_path.filter(|p| paths.contains(p)) {
+            if let Some(index) = ranked.iter().position(|row| row.path == path) {
+                *selected = index;
+            } else if let Some(row) = matches.iter().find(|row| row.path == path) {
+                if !ranked.is_empty() {
+                    ranked.pop();
+                }
+                *selected = ranked.len();
+                ranked.push(row.clone());
+            }
+        }
+        self.state.file_menu.needs_frame |= *matches != ranked;
+        *matches = ranked;
+    }
+
+    pub(super) fn choose_workspace_file(&mut self, id: Uuid) {
+        let Some((target, index, path)) = self.state.file_menu.consume(id) else {
+            return;
+        };
+        if self.state.file_menu.needs_frame
+            || self.state.file_target().as_ref() != Some(&target)
+            || !matches!(&self.state.overlay,
+            Overlay::Files{selected,matches,..} if *selected==index && matches.get(index).is_some_and(|row|row.path==path))
+        {
+            return;
+        }
+        self.file_index.cancel();
+        if !self.file_owner(&target)
+            || !Access::new(&self.runner).is_some_and(|access| access.file(&path))
+            || self.check_excerpt_text(&[&path]).is_err()
+        {
+            self.clear_file_results(Status::Unavailable);
+            self.state.push_notice(
+                NoticeKind::Warning,
+                "File unavailable. Refresh the reference to choose again.",
+            );
+            return;
+        }
+        self.remember_file(&path);
+        self.state.file_menu.reset();
+        self.state
+            .insert_workspace_file(&target.query, index, target.start, &path);
+    }
+}

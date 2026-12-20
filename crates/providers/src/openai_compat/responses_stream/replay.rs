@@ -7,7 +7,9 @@ use std::ops::Range;
 use opencode_core::{Message, MessagePart, ProviderReplay, Role, StreamChunk};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use uuid::Uuid;
 
+use super::super::responses_patch;
 use super::{Decoder, Part};
 
 const PROVIDER: &str = "openai_responses";
@@ -58,6 +60,7 @@ enum Slot {
         content: Vec<Vec<Range<usize>>>,
     },
     FunctionCall,
+    CustomPatch,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -69,7 +72,10 @@ struct Replay {
 
 type Call<'a> = (&'a str, &'a str, Value);
 
-pub(in crate::openai_compat) struct Scope([u8; 32]);
+pub(in crate::openai_compat) struct Scope {
+    key: [u8; 32],
+    pub(in crate::openai_compat) patch_session: Option<Uuid>,
+}
 
 impl Scope {
     pub(in crate::openai_compat) fn new(
@@ -78,13 +84,16 @@ impl Scope {
         model: &str,
         credential: &str,
     ) -> Self {
-        Self(crate::openai_compat::replay_key(
-            "TruongCode Responses replay key v1",
-            provider,
-            endpoint,
-            model,
-            credential,
-        ))
+        Self {
+            key: crate::openai_compat::replay_key(
+                "TruongCode Responses replay key v1",
+                provider,
+                endpoint,
+                model,
+                credential,
+            ),
+            patch_session: None,
+        }
     }
 
     // Bind each payload to the assistant content and calls. Edits and
@@ -99,18 +108,25 @@ impl Scope {
         for (_, _, args) in &mut *calls {
             args.sort_all_objects();
         }
-        let mut hasher = blake3::Hasher::new_keyed(&self.0);
+        let mut hasher = blake3::Hasher::new_keyed(&self.key);
+        // Leave all older replay tags byte-for-byte compatible. A patch
+        // also belongs to the originating session and live tool projection.
+        if items
+            .iter()
+            .any(|(_, slot)| matches!(slot, Slot::CustomPatch))
+        {
+            hasher.update(b"TruongCode Responses custom patch v1");
+            hasher.update(self.patch_session?.as_bytes());
+        }
         hasher.update(blake3::hash(visible.bytes.as_bytes()).as_bytes());
         serde_json::to_writer(&mut hasher, &(items, &visible.boundaries, calls)).ok()?;
         Some(hasher.finalize())
     }
 
     pub(super) fn save(&self, decoder: &Decoder, transcript: &Transcript) -> Option<StreamChunk> {
-        if !decoder
-            .items
-            .values()
-            .any(|i| i.kind == "reasoning" || i.phase.is_some())
-            || decoder.items.last_key_value()?.1.kind == "reasoning"
+        if !decoder.items.values().any(|i| {
+            matches!(i.kind.as_str(), "reasoning" | "custom_tool_call") || i.phase.is_some()
+        }) || decoder.items.last_key_value()?.1.kind == "reasoning"
         {
             return None;
         }
@@ -143,6 +159,14 @@ impl Scope {
                         serde_json::from_str(&item.args.value).ok()?,
                     ));
                     Slot::FunctionCall
+                }
+                "custom_tool_call" => {
+                    calls.push((
+                        item.call_id.as_str(),
+                        item.name.as_str(),
+                        json!({"patch": item.args.value}),
+                    ));
+                    Slot::CustomPatch
                 }
                 _ => return None,
             };
@@ -227,6 +251,20 @@ impl Scope {
                     json!({
                         "type":"function_call", "name":name, "call_id":call_id,
                         "arguments":args.to_string(), "status":"completed",
+                    })
+                }
+                Slot::CustomPatch => {
+                    let (call_id, name, args) = calls.next()?;
+                    let input = args["patch"].as_str()?;
+                    if self.patch_session != Some(message.session_id)
+                        || name != responses_patch::NAME
+                        || !responses_patch::valid_input(input)
+                    {
+                        return None;
+                    }
+                    json!({
+                        "type":"custom_tool_call", "name":name, "call_id":call_id,
+                        "input":input,
                     })
                 }
             };

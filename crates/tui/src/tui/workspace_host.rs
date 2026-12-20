@@ -512,6 +512,10 @@ impl Host {
             next.state.commands = std::mem::take(&mut self.state.commands);
             next.state.agents = std::mem::take(&mut self.state.agents);
             next.state.catalog_models = std::mem::take(&mut self.state.catalog_models);
+            // A reload may reassign the same model ID to another endpoint.
+            next.state.usage.changed();
+            next.state.usage.catalog(&next.runtime.loaded.catalog);
+            next.state.bind_usage(&next.runner);
             next.state.model_menu = std::mem::take(&mut self.state.model_menu);
             if next.state.model_menu.load_failed {
                 next.state
@@ -521,6 +525,7 @@ impl Host {
                 next.state.favorites = std::mem::take(&mut self.state.favorites);
             }
             next.state.workspace_files = std::mem::take(&mut self.state.workspace_files);
+            next.state.file_menu.reset();
             next.state
                 .recent_models
                 .retain(|id| next.state.catalog_models.iter().any(|m| m.id == *id));

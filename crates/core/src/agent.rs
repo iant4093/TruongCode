@@ -121,7 +121,7 @@
 //!   flips the mode on the next step without rebuilding the runner and persists
 //!   best-effort through `MessageStore::update_session_mode`.
 //! * **Compaction** — after a step whose usage report reaches
-//!   `compaction_threshold` (default `0.80`) of `model.context_window`, the
+//!   `compaction_threshold` (default `0.80`) of its [working window](AgentRunner::compaction_budget), the
 //!   runner summarizes the provider-visible conversation (cheap explore model
 //!   when configured, otherwise the session model), persists a new `Role::User`
 //!   `MessagePart::Compaction` message, keeps the old rows, emits
@@ -167,7 +167,8 @@ mod worker_snapshots;
 pub use worker_snapshots::{snapshot_worker, WorkerSnapshots};
 
 pub use compaction::{
-    CompactionResult, COMPACTION_SYSTEM_PROMPT, DEFAULT_COMPACTION_THRESHOLD, TODO_SECTION_HEADING,
+    context_tokens, AutoCompaction, CompactionBudget, CompactionResult, COMPACTION_SYSTEM_PROMPT,
+    DEFAULT_COMPACTION_THRESHOLD, TODO_SECTION_HEADING,
 };
 pub use continuation::provider_interruption;
 pub use error::AgentError;

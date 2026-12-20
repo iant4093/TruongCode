@@ -378,6 +378,7 @@ pub(crate) struct SubagentRuntime {
     /// Custom agents sorted by name (deterministic schema order).
     pub(crate) custom: Vec<CustomRuntime>,
     pub(crate) compaction_threshold: f64,
+    pub(crate) auto_compaction: super::AutoCompaction,
     pub(crate) title_timeout: Duration,
     pub(crate) temperature: Option<f32>,
     pub(crate) reasoning_effort: Option<ReasoningEffort>,
@@ -655,6 +656,7 @@ impl SubagentTool {
             reasoning_effort: effort,
             tool_output_dir: runtime.tool_output_dir.clone(),
             compaction_threshold: runtime.compaction_threshold,
+            auto_compaction: runtime.auto_compaction,
             title_timeout: runtime.title_timeout,
             // The detached titler only runs for the top-level session; a child
             // never titles (and never inherits a title override).

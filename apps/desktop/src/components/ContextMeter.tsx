@@ -1,0 +1,114 @@
+import { useEffect, useRef } from 'react';
+import { X } from 'lucide-react';
+import { getContextMenuRequest } from './ContextMenu';
+import { useDialogKeyboard } from './McpServerModal';
+import { formatCost, formatTokens } from '../lib/format';
+import type { UsageDetails } from '../lib/contextUsage';
+
+const exact = new Intl.NumberFormat('en-US');
+const count = (value: number) => exact.format(value);
+
+function reading(details: UsageDetails): string {
+  const { last, fraction, changed, used } = details;
+  if (last.status === 'compacted') return 'Context compacted. Waiting for the next model response.';
+  if (changed) return 'Model changed. Waiting for a new context reading.';
+  if (used === null) return 'Context usage has not been reported.';
+  if (fraction === null) return count(used) + ' tokens in the last context';
+  const percent = fraction > 0 && fraction < 0.01 ? '<1' : String(Math.min(100, Math.floor((used * 100) / details.limit)));
+  return percent + '% of context used';
+}
+
+function Ring({ details }: { details: UsageDetails }) {
+  const fill = details.fraction;
+  return (
+    <svg className="context-ring" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+      <circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" opacity="0.28"
+        strokeWidth="2" strokeDasharray={fill === null ? '2 2' : undefined} />
+      {fill !== null && (
+        <circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" strokeWidth="2"
+          pathLength="100" strokeDasharray={[100 * fill, 100].join(' ')} transform="rotate(-90 8 8)" />
+      )}
+    </svg>
+  );
+}
+
+export function ContextMeter({ details, open, onOpen }: {
+  details: UsageDetails;
+  open: boolean;
+  onOpen: (anchor: HTMLButtonElement) => void;
+}) {
+  const title = [reading(details), count(details.total) + ' session tokens',
+    formatCost(details.cost) + ' estimated chat cost'].join(' · ');
+  return (
+    <button type="button" className="session-usage context-meter tabular" title={title}
+      aria-label={'Context and usage. ' + title} aria-haspopup="dialog" aria-expanded={open}
+      onClick={(event) => onOpen(event.currentTarget)}>
+      <Ring details={details} />
+      <span className="context-price">
+        {formatTokens(details.total)} <span className="session-usage-sep" aria-hidden="true">·</span> {formatCost(details.cost)}
+      </span>
+    </button>
+  );
+}
+
+export function UsageDialog({ details, onClose, onCompact }: {
+  details: UsageDetails;
+  onClose: () => void;
+  onCompact?: () => void;
+}) {
+  const panel = useRef<HTMLDivElement>(null);
+  const close = useRef<HTMLButtonElement>(null);
+  useDialogKeyboard(panel, { blocked: () => getContextMenuRequest() !== null, onCancel: onClose });
+  useEffect(() => { close.current?.focus(); }, []);
+  const { policy, used, limit, last, changed } = details;
+  const trigger = policy?.trigger_tokens;
+  const showAuto = trigger !== undefined && trigger !== null && limit > 0;
+  return (
+    <div className="modal-backdrop" onMouseDown={(event) => {
+      if (event.target === event.currentTarget) onClose();
+    }}>
+      <div className="panel confirm-dialog context-usage-dialog" ref={panel} tabIndex={-1}
+        role="dialog" aria-modal="true" aria-labelledby="context-heading">
+        <header>
+          <h3 id="context-heading">Context and usage</h3>
+          <button type="button" ref={close} className="icon-button" onClick={onClose} aria-label="Close usage details">
+            <X size={16} aria-hidden="true" />
+          </button>
+        </header>
+        <p className="context-model mono">{details.active}</p>
+        <div className="context-reading">
+          <Ring details={details} />
+          <strong>{reading(details)}</strong>
+        </div>
+        {used !== null && limit > 0 && (
+          <div className="context-capacity">
+            <progress aria-label="Last measured context" max={limit} value={Math.min(used, limit)} />
+            <span className="tabular">{count(used)} of {count(limit)} tokens at the last model step</span>
+          </div>
+        )}
+        {changed && last.status === 'measured' && (
+          <p>Last reading on {details.previousLabel || 'a previous model'} used {count(last.used)} tokens.</p>
+        )}
+        {showAuto && (
+          <p>Automatic compaction starts at {count(trigger)} tokens
+            {policy?.working_window && policy.working_window < limit
+              ? ' in a ' + count(policy.working_window) + '-token working window' : ''}.</p>
+        )}
+        {limit > 0 && trigger === null && <p>Automatic compaction is off.</p>}
+        <dl className="context-totals tabular">
+          <div><dt>Session tokens</dt><dd>{count(details.total)}</dd></div>
+          <div><dt>Input including cache</dt><dd>{count(details.input)}</dd></div>
+          <div><dt>Output</dt><dd>{count(details.output)}</dd></div>
+          <div><dt>Cache reads</dt><dd>{count(details.read)}</dd></div>
+          <div><dt>Cache writes</dt><dd>{count(details.written)}</dd></div>
+          <div><dt>Estimated chat cost</dt><dd>{formatCost(details.cost)}</dd></div>
+        </dl>
+        <p>Totals include earlier steps in this chat. Providers may bill tools and other services separately.</p>
+        {onCompact && <footer>
+          <span>Summarizing earlier messages uses a model request.</span>
+          <button className="button" type="button" onClick={onCompact}>Compact now</button>
+        </footer>}
+      </div>
+    </div>
+  );
+}

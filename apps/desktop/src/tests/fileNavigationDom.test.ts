@@ -3,7 +3,9 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
-import type { AgentEvent, SessionReview, WorkspaceFileContent, WorkspaceSnapshot } from '../contract';
+import { PREFS_STORAGE_KEY } from '../lib/preferences';
+import type { AgentEvent, PendingSecretRequest, SessionReview, WorkspaceFileContent, WorkspaceSnapshot } from '../contract';
+import type { TerminalLeaderConfig } from '../lib/terminalLeader';
 import {
   SESSION_ID, SESSION_ID_2, assistantMessage, session, snapshot, textPart, toolCallPart,
   toolMessage, toolResultPart, userMessage,
@@ -11,17 +13,25 @@ import {
 
 const bridge = vi.hoisted(() => ({
   invoke: vi.fn(), read: vi.fn(), external: vi.fn(),
+  leader: undefined as TerminalLeaderConfig | undefined,
+  secret: null as null | ((event: { payload: PendingSecretRequest }) => void),
   agent: null as null | ((event: { payload: AgentEvent }) => void),
 }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: bridge.invoke }));
 vi.mock('@tauri-apps/api/app', () => ({ getVersion: async () => '1.0.0' }));
-vi.mock('../components/TerminalPanel', () => ({ TerminalPanel: () => null }));
+vi.mock('../components/TerminalPanel', () => ({
+  TerminalPanel: ({ leader }: { leader?: TerminalLeaderConfig }) => {
+    bridge.leader = leader;
+    return null;
+  },
+}));
 vi.mock('../lib/tauri', async (importOriginal) => ({
   ...await importOriginal<typeof import('../lib/tauri')>(), openExternalUrl: bridge.external,
 }));
 vi.mock('@tauri-apps/api/event', () => ({
-  listen: async (name: string, receive: typeof bridge.agent) => {
-    if (name === 'agent-event') bridge.agent = receive;
+  listen: async (name: string, receive: typeof bridge.agent | typeof bridge.secret) => {
+    if (name === 'agent-event') bridge.agent = receive as typeof bridge.agent;
+    if (name === 'secret-requested') bridge.secret = receive as typeof bridge.secret;
     return () => {};
   },
 }));
@@ -46,6 +56,8 @@ beforeEach(() => {
   vi.stubGlobal('open', vi.fn());
   Element.prototype.scrollIntoView = vi.fn();
   bridge.agent = null;
+  bridge.secret = null;
+  bridge.leader = undefined;
   bridge.external.mockReset().mockResolvedValue(undefined);
   bridge.read.mockReset().mockImplementation(async (path: string) => source(path));
   review = {
@@ -196,6 +208,159 @@ it('offers no browser action for an unsupported protocol', async () => {
   await activate(link);
   expect(container.querySelector('.toast-action')).toBeNull();
   expect(bridge.invoke.mock.calls.filter(([cmd]) => cmd === 'browser_tabs_open')).toHaveLength(0);
+});
+
+async function mountLeader() {
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ keymapOverrides: { terminalLeader: ['F2'] } }));
+  await mount('Answer');
+  expect(bridge.leader).toBeUndefined();
+  const editor = container.querySelector<HTMLTextAreaElement>('.composer-input')!;
+  const key = new KeyboardEvent('keydown', { key: 'F2', code: 'F2', bubbles: true, cancelable: true });
+  await act(async () => { editor.dispatchEvent(key); });
+  expect(key.defaultPrevented).toBe(false);
+  await act(async () => {
+    window.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'j', code: 'KeyJ', ctrlKey: true, bubbles: true, cancelable: true,
+    }));
+  });
+  const leader = bridge.leader;
+  if (!leader) throw new Error('Missing terminal leader');
+  expect(leader.available()).toBe(true);
+  return leader;
+}
+
+it('opens the palette from a live terminal leader and drops further shortcuts until it closes', async () => {
+  const current = await mountLeader();
+  await act(async () => current.run('commandPalette'));
+  expect(container.querySelector('.palette-search-input')).not.toBeNull();
+  expect(bridge.leader).toBeUndefined();
+  expect(current.available()).toBe(false);
+  await act(async () => current.run('quickOpen'));
+  expect(container.querySelector('.quick-open-panel')).toBeNull();
+  expect(bridge.invoke.mock.calls.some(([cmd]) =>
+    ['terminal_open', 'terminal_write', 'send_prompt', 'reply_permission', 'search_workspace_files'].includes(cmd),
+  )).toBe(false);
+});
+
+it('blocks both the active and captured terminal leader while permission is pending', async () => {
+  const previous = await mountLeader();
+  await act(async () => bridge.agent?.({ payload: {
+    type: 'permission_requested',
+    request: { id: 'pending', action: 'edit', session_id: SESSION_ID, target: 'main.rs' },
+  } }));
+  expect(container.querySelector('.permission-dialog')).not.toBeNull();
+  expect(bridge.leader).toBeUndefined();
+  expect(previous.available()).toBe(false);
+  await act(async () => previous.run('quickOpen'));
+  expect(container.querySelector('.quick-open-panel')).toBeNull();
+  expect(bridge.invoke.mock.calls.some(([cmd]) =>
+    ['terminal_open', 'terminal_write', 'reply_permission', 'search_workspace_files'].includes(cmd),
+  )).toBe(false);
+});
+
+it('drops terminal navigation during a secret request without touching the masked input', async () => {
+  const previous = await mountLeader();
+  await act(async () => bridge.secret?.({ payload: {
+    id: 'pending', call_id: 'secret', name: 'SERVICE_TOKEN', session_id: SESSION_ID,
+    scope: 'project', created_at: 1,
+  } }));
+  expect(container.querySelector('input[type="password"]')).not.toBeNull();
+  expect(bridge.leader).toBeUndefined();
+  expect(previous.available()).toBe(false);
+  await act(async () => previous.run('commandPalette'));
+  expect(container.querySelector('.palette-search-input')).toBeNull();
+  expect(bridge.invoke.mock.calls.some(([cmd]) =>
+    ['terminal_open', 'terminal_write', 'answer_secret_request', 'skip_secret_request'].includes(cmd),
+  )).toBe(false);
+});
+
+async function mountWebTurn(showSources?: boolean, busy = false) {
+  if (showSources !== undefined) localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ showSources }));
+  displayed = snapshot({
+    busy, running_session_id: busy ? SESSION_ID : null, running_session_ids: busy ? [SESSION_ID] : [],
+    messages: [
+      userMessage('question', 'Look that up'),
+      assistantMessage('search', [toolCallPart('search', 'websearch', { query: 'ask' })]),
+      toolMessage('found', [toolResultPart('search', 'websearch',
+        'Web search results for "ask"\n\nProvider: Tavily\nUntrusted web content: third-party snippets.\n\n' +
+        '1. <img src="https://bad.example/title">\nURL: https://example.org/docs#secret-hash\n\n' +
+        '2. Private\nURL: https://private.example/doc?private-token=secret-value\n\n' +
+        '3. Read later\nURL: https://next.example/reference\nSnippet: https://bad.example/sneak',
+      )]),
+      assistantMessage('fetch', [
+        toolCallPart('fetch', 'webfetch', { url: 'https://example.org/docs' }),
+        toolCallPart('bad', 'webfetch', { url: 'https://credential:secret@bad.example/' }),
+      ]),
+      toolMessage('opened', [
+        toolResultPart('fetch', 'webfetch', '<img src="https://bad.example/body">'),
+        toolResultPart('bad', 'webfetch', 'data'),
+      ]),
+      assistantMessage('answer', [textPart('The answer.')]),
+    ],
+  });
+  await act(async () => root.render(createElement(App)));
+}
+
+it('keeps web sources opt-in even after loading a completed transcript', async () => {
+  await mountWebTurn();
+  expect(container.querySelector('.turn-sources')).toBeNull();
+  expect(bridge.external).not.toHaveBeenCalled();
+});
+
+it('shows a local-only disclosure after completion and restores keyboard focus on Escape', async () => {
+  await mountWebTurn(true, true);
+  expect(container.querySelector('.turn-sources')).toBeNull();
+  displayed = { ...displayed, busy: false, running_session_id: null, running_session_ids: [] };
+  await act(async () => bridge.agent?.({
+    payload: { type: 'turn_finished', session_id: SESSION_ID, reason: 'completed', steps: 2 },
+  }));
+  const button = container.querySelector<HTMLButtonElement>('.turn-sources-toggle')!;
+  expect(button.textContent).toContain('3 sources');
+  expect(button.getAttribute('aria-expanded')).toBe('false');
+  expect(container.querySelector('.turn-sources-panel')).toBeNull();
+  button.focus();
+  await activate('.turn-sources-toggle');
+  const panel = container.querySelector('.turn-sources-panel')!;
+  expect(button.getAttribute('aria-controls')).toBe(panel.id);
+  expect(panel.querySelectorAll('li')).toHaveLength(3);
+  expect(panel.textContent).toContain('Found and opened');
+  expect(panel.textContent).toContain('Search result');
+  expect(panel.textContent).toContain('private.example');
+  expect(panel.innerHTML).not.toMatch(/bad\.example|credential|private-token|secret|<img|href=/i);
+  expect(panel.querySelector('[aria-label*="private.example"]')).toBeNull();
+  expect(panel.querySelectorAll('.turn-source-link')).toHaveLength(2);
+  expect(bridge.external).not.toHaveBeenCalled();
+  expect(bridge.read).not.toHaveBeenCalled();
+  expect(bridge.invoke.mock.calls.some(([cmd]) => cmd === 'browser_tabs_open')).toBe(false);
+  const press = (key: string) => act(() => {
+    document.activeElement?.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+  });
+  press('ArrowDown');
+  expect(document.activeElement).toBe(panel.querySelector('.turn-source-link'));
+  press('End');
+  expect(document.activeElement?.textContent).toContain('next.example');
+  press('Escape');
+  expect(document.activeElement).toBe(button);
+  expect(container.querySelector('.turn-sources-panel')).toBeNull();
+  expect(button.getAttribute('aria-expanded')).toBe('false');
+  expect(window.open).not.toHaveBeenCalled();
+});
+
+it('routes a source click through the scoped opener and drops a browser fallback when the disclosure closes', async () => {
+  await mountWebTurn(true);
+  await activate('.turn-sources-toggle');
+  bridge.external.mockRejectedValueOnce(new Error('not in scope'));
+  await activate('.turn-source-link', 'auxclick', { button: 1 });
+  expect(bridge.external).not.toHaveBeenCalled();
+  await activate('.turn-source-link');
+  expect(bridge.external).toHaveBeenCalledExactlyOnceWith('https://example.org/docs');
+  expect(bridge.invoke.mock.calls.some(([cmd]) => cmd === 'browser_tabs_open')).toBe(false);
+  expect(container.querySelector('.toast-action')?.getAttribute('aria-label')).toContain('example.org');
+  await activate('.turn-sources-toggle');
+  await activate('.toast-action');
+  expect(bridge.invoke.mock.calls.some(([cmd]) => cmd === 'browser_tabs_open')).toBe(false);
+  expect(window.open).not.toHaveBeenCalled();
+  expect(bridge.read).not.toHaveBeenCalled();
 });
 
 it('leaves a rejected symlink in the viewer error state without any external fallback', async () => {

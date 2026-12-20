@@ -195,6 +195,8 @@ import {
 import { BrandWordmark } from './components/BrandWordmark';
 import { ArtifactLibrary, type ArtifactOwner } from './components/ArtifactLibrary';
 import { DiagnosticsDialog } from './components/DiagnosticsDialog';
+import { ContextMeter, UsageDialog } from './components/ContextMeter';
+import { contextDetails } from './lib/contextUsage';
 import { createDiagnosticCapture, type DiagnosticAction, type DiagnosticCapture } from './lib/diagnostics';
 import { FastModeDialog } from './components/FastModeDialog';
 import { fastTarget, sameFastTarget, type FastChoice } from './lib/fast';
@@ -301,8 +303,6 @@ import {
 } from './lib/ledger';
 import {
   describeError,
-  formatCost,
-  formatTokens,
   modelDisplayName,
   pluralize,
 } from './lib/format';
@@ -585,6 +585,7 @@ import { isTauri, openExternalUrl } from './lib/tauri';
 import type { FileNavigation } from './lib/fileNavigation';
 import { normalizeBrowserUrl } from './lib/browser';
 import { isTerminalFocusTarget } from './lib/terminal';
+import type { TerminalLeaderConfig } from './lib/terminalLeader';
 import {
   FALLBACK_OPEN_IN_EDITORS,
   OPEN_IN_INVALID_EDITOR_TOAST,
@@ -945,6 +946,7 @@ interface AppState {
   messageNavSession: string | null;
   artifactLibrary: ArtifactOwner | null;
   diagnostics: { action: DiagnosticAction; capture: DiagnosticCapture } | null;
+  usageSession: string | null;
   messageNavAnnouncement: { sessionId: string; turnId?: string; text: string } | null;
   /** T17 in-session find (⌘F): query, active match, total + overlay rectangles. */
   findOpen: boolean;
@@ -1348,6 +1350,7 @@ function initialAppState(): AppState {
     messageNavSession: null,
     artifactLibrary: null,
     diagnostics: null,
+    usageSession: null,
     messageNavAnnouncement: null,
     findOpen: false,
     findQuery: '',
@@ -1412,6 +1415,11 @@ export function App() {
     }
     // A permission, question or secret prompt always takes priority. Closing
     // the inspector also abandons any pending result from its native picker.
+    if (next.usageSession && (next.board.activeSessionId !== next.usageSession ||
+        next.board.workspacePath !== ref.current.board.workspacePath || next.view !== 'workbench' ||
+        next.diagnostics || next.paletteOpen || diagnosticsBlocked(next))) {
+      next = { ...next, usageSession: null };
+    }
     if (next.diagnostics && (next.paletteOpen || diagnosticsBlocked(next))) {
       next = { ...next, diagnostics: null };
     }
@@ -1730,6 +1738,7 @@ export function App() {
   const messageNavFocus = useRef<HTMLElement | null>(null);
   const artifactFocus = useRef<HTMLElement | null>(null);
   const diagnosticsFocus = useRef<HTMLElement | null>(null);
+  const usageFocus = useRef<HTMLButtonElement | null>(null);
   const scrollContentRef = useRef<HTMLDivElement>(null);
   // T17 find / Quick Open / file viewer focus + request bookkeeping.
   const findInputRef = useRef<HTMLInputElement>(null);
@@ -4357,6 +4366,7 @@ export function App() {
     const cur = ref.current;
     const modalOpenNow =
       cur.fast?.status === 'confirming' ||
+      cur.usageSession !== null ||
       cur.diagnostics !== null ||
       cur.artifactLibrary !== null ||
       cur.mcpPickerOpen ||
@@ -7887,6 +7897,7 @@ export function App() {
     const cur = ref.current;
     if (
       cur.fast?.status === 'confirming' ||
+      cur.usageSession !== null ||
       cur.diagnostics !== null ||
       cur.artifactLibrary !== null ||
       cur.phase !== 'ready' ||
@@ -8151,6 +8162,16 @@ export function App() {
       cur.switchingModel || cur.switchingAgent || cur.switchingEffort || cur.enablingEditing ||
       cur.importing || cur.deleting || cur.moving || cur.workspaceOpen ||
       currentPermission(cur.board.permissions) !== null || isUpdateInFlight(cur.update.phase);
+  }
+
+  function terminalLeaderAvailable(s: AppState): boolean {
+    return !navigationLocked(s) && s.view === 'workbench' && s.terminalOpen && !s.worktreeBusy &&
+      !s.permissionPending && !s.board.permissions.length && !s.questions.pending.length && !s.usageSession &&
+      !s.secretRequests.pending.length && !s.findOpen && !s.fileViewerOpen && !s.paletteOpen &&
+      !s.quickOpenOpen && !s.modelPickerOpen && !s.mcpPickerOpen && !s.messageNavSession &&
+      !s.sessionMenu && !s.projectMenuAnchor && !s.worktreeMenuAnchor && !s.renameOpen &&
+      !s.rewindTarget && !s.moveTarget && !s.deleteTarget && !s.diagnostics && !s.artifactLibrary &&
+      s.fast?.status !== 'confirming';
   }
 
   function historyTarget(cur: AppState, direction: Direction): Place | null {
@@ -8679,6 +8700,7 @@ export function App() {
     return (
       cur.phase === 'ready' &&
       cur.view === 'workbench' &&
+      !cur.usageSession &&
       !cur.diagnostics &&
       !cur.artifactLibrary &&
       cur.fast?.status !== 'confirming' &&
@@ -8708,6 +8730,43 @@ export function App() {
       appVersion: cur.appVersion, platform: PLATFORM, desktop: isTauri(), narrow: cur.narrow,
       running: runningSessionIdsOf(cur.board).length,
     });
+  }
+
+  function openUsage(anchor: HTMLButtonElement) {
+    const cur = ref.current;
+    if (cur.usageSession || cur.diagnostics || cur.paletteOpen || diagnosticsBlocked(cur) ||
+        !cur.board.activeSessionId || cur.view !== 'workbench') return;
+    usageFocus.current = anchor;
+    update((s) => ({
+      ...s, usageSession: s.board.activeSessionId,
+      projectMenuAnchor: null, sessionMenu: null, worktreeMenuAnchor: null,
+    }));
+  }
+
+  function closeUsage() {
+    const session = ref.current.usageSession;
+    if (!session) return;
+    const anchor = usageFocus.current;
+    usageFocus.current = null;
+    update((s) => ({ ...s, usageSession: null }));
+    requestAnimationFrame(() => {
+      const cur = ref.current;
+      if (anchor?.isConnected && cur.view === 'workbench' && cur.board.activeSessionId === session &&
+          !cur.usageSession && !cur.diagnostics && !cur.paletteOpen && !diagnosticsBlocked(cur)) {
+        anchor.focus({ preventScroll: true });
+      }
+    });
+  }
+
+  function compactFromUsage() {
+    const cur = ref.current;
+    if (!cur.usageSession || cur.usageSession !== cur.board.activeSession?.id ||
+        cur.board.activeSession.parent_id || cur.board.busy || cur.compacting ||
+        cur.board.contextHistory.measurement.status !== 'measured' ||
+        cur.board.contextHistory.measurement.model !== cur.board.modelId ||
+        diagnosticsBlocked(cur)) return;
+    closeUsage();
+    void handleCompact();
   }
 
   function openDiagnostics(action: DiagnosticAction, anchor: HTMLElement | null) {
@@ -10888,7 +10947,7 @@ export function App() {
     const keymap = effectiveKeymap(cur.preferences.keymapOverrides, IS_MAC_PLATFORM);
     const action = resolveKeymapAction(event, keymap, IS_MAC_PLATFORM);
 
-    if (cur.diagnostics || cur.artifactLibrary || cur.fast?.status === 'confirming') {
+    if (cur.usageSession || cur.diagnostics || cur.artifactLibrary || cur.fast?.status === 'confirming') {
       if (mod && !['a', 'c'].includes(key)) event.preventDefault();
       return;
     }
@@ -11001,9 +11060,9 @@ export function App() {
 
     // T28: while focus is inside the terminal panel the terminal owns the
     // keyboard — Ctrl+C/D/R/L, Esc, arrows and plain letters go to the shell.
-    // Only the effective terminal-toggle action stays active; every other app
-    // shortcut is suspended so typing can never open the model picker, palette
-    // or find, nor stop a turn. The terminal's own menus handle their keys locally.
+    // Terminal-local shortcuts (including an optional leader) run inside the
+    // panel before this handler. Only the terminal toggle stays active here.
+    // Typing must never trigger an unrelated command or stop a turn.
     if (isTerminalFocusTarget(event.target)) {
       if (action === 'toggleTerminal') {
         event.preventDefault();
@@ -12385,6 +12444,7 @@ export function App() {
   }, [state.diagnostics]);
   const modalOpen =
     state.fast?.status === 'confirming' ||
+    state.usageSession !== null ||
     state.diagnostics !== null ||
     state.artifactLibrary !== null ||
     showMcpPicker ||
@@ -12502,6 +12562,41 @@ export function App() {
     () => effectiveKeymap(state.preferences.keymapOverrides, IS_MAC_PLATFORM),
     [state.preferences.keymapOverrides],
   );
+  const leaderEnabled = !!currentKeymap.bindings.terminalLeader.length && terminalLeaderAvailable(state);
+  const terminalLeader = useMemo<TerminalLeaderConfig | undefined>(() => {
+    if (!leaderEnabled) return undefined;
+    const origin = { workspacePath: board.workspacePath, activeSessionId: board.activeSessionId };
+    const overrides = state.preferences.keymapOverrides;
+    const available = () => {
+      const cur = ref.current;
+      return terminalLeaderAvailable(cur) && sameComposerOrigin(origin, cur.board) &&
+        cur.preferences.keymapOverrides === overrides &&
+        !document.querySelector('[aria-modal="true"], [data-context-menu], .composer-popup, .plus-menu, .composer-access-menu, .dropdown-menu');
+    };
+    // Invoke only the requested navigation action. Never synthesize key events
+    // that could land in a text field, permission prompt or newly focused PTY.
+    return {
+      keymap: currentKeymap,
+      available,
+      run(action) {
+        if (!available()) return;
+        switch (action) {
+          case 'commandPalette': openPalette(); break;
+          case 'searchCommands': openPalette('commands'); break;
+          case 'openProject': openPalette('quick'); break;
+          case 'selectProject': openPalette('projects'); break;
+          case 'quickOpen': openQuickOpen(); break;
+          case 'searchSessions': handleOpenSearch(''); break;
+          case 'openSettings': handleOpenSettings(); break;
+          case 'toggleFiles': toggleFilesPanel(); break;
+          case 'toggleReview': toggleReview(); break;
+          case 'toggleSidebar': toggleSidebar(); break;
+          case 'toggleTerminal': toggleTerminalPanel(); break;
+          case 'focusComposer': update((s) => ({ ...s, focusSignal: s.focusSignal + 1 })); break;
+        }
+      },
+    };
+  }, [leaderEnabled, currentKeymap, state.preferences.keymapOverrides, board.workspacePath, board.activeSessionId, update]);
   const presetShortcut = (slot: ModelSlot) => {
     const binding = currentKeymap.bindings[presetAction(slot)][0];
     return binding ? formatChord(binding, IS_MAC_PLATFORM) : '';
@@ -12589,7 +12684,7 @@ export function App() {
     !state.enablingEditing &&
     permissionRequest === null &&
     hasSendablePrompt(state.draft, state.pendingAttachments.length);
-  const totalTokens = telemetry.inputTokens + telemetry.outputTokens;
+  const usage = contextDetails(board.contextHistory, telemetry, board.modelId, board.models);
   const composerCommands = useMemo(
     () => buildDesktopCommands(state.composerMenu, offersFast),
     [state.composerMenu, offersFast],
@@ -12760,12 +12855,8 @@ export function App() {
               : state.resyncing
                 ? { label: 'Syncing', tone: 'info', spinning: true }
                 : null;
-  const usageVisible = totalTokens > 0 || telemetry.costUsd > 0;
-  const usageTitle = `Session usage — input ${formatTokens(
-    telemetry.inputTokens,
-  )}, output ${formatTokens(telemetry.outputTokens)}, cache read ${formatTokens(
-    telemetry.cacheReadTokens,
-  )}, cost ${formatCost(telemetry.costUsd)}`;
+  const usageVisible = board.activeSessionId !== null &&
+    (usage.total > 0 || usage.cost > 0 || usage.last.status !== 'empty');
   const hasSelectedTool = toolSelected !== null;
   // T72: the unified dock's transient state, shared by the top-right controls
   // and the dock itself (only one tab can ever be showing).
@@ -13301,13 +13392,7 @@ export function App() {
           </Badge>
         )}
         {usageVisible && (
-          <span className="session-usage tabular" title={usageTitle}>
-            {formatTokens(totalTokens)}
-            <span className="session-usage-sep" aria-hidden="true">
-              ·
-            </span>
-            {formatCost(telemetry.costUsd)}
-          </span>
+          <ContextMeter details={usage} open={state.usageSession !== null} onOpen={openUsage} />
         )}
         {diagnosticsCount.total > 0 && (
           <Badge
@@ -13951,6 +14036,7 @@ export function App() {
                           onOpenSessionLink={handleOpenSessionLink}
                           navigation={fileNavigation}
                           foldUserMessages={state.preferences.foldUserMessages}
+                          showSources={state.preferences.showSources}
                           revealPrompts={state.findOpen}
                           onPromptResize={handleScroll}
                           onQuote={handleAddQuote}
@@ -14257,6 +14343,7 @@ export function App() {
               workspacePath={board.workspacePath}
               shortcut={shortcuts.terminal}
               toggleChords={terminalToggleChords}
+              leader={terminalLeader}
               terminalShell={state.preferences.terminalShell}
               terminalFontSize={state.preferences.terminalFontSize}
               terminalFontFamily={state.preferences.terminalFontFamily}
@@ -14533,6 +14620,12 @@ export function App() {
           target={state.fast.target}
           onCancel={() => finishFastChoice(state.fast, false)}
           onConfirm={() => finishFastChoice(state.fast, true)}
+        />
+      )}
+      {state.usageSession && (
+        <UsageDialog details={usage} onClose={closeUsage}
+          onCompact={usage.used !== null && board.activeSession?.parent_id === null &&
+            !board.busy && !state.compacting ? compactFromUsage : undefined}
         />
       )}
       {state.diagnostics && (

@@ -14,6 +14,27 @@ use serde_json::{json, Value};
 const ENDPOINT: &str = "https://openrouter.ai/api/v1/chat/completions";
 const PROVIDER: &str = "openrouter_chat";
 
+pub(super) fn cache_workspace(base: &str, root: &std::path::Path) -> Option<blake3::Hash> {
+    let base = base.strip_suffix('/').unwrap_or(base);
+    if !matches!(base, "https://openrouter.ai/api/v1" | ENDPOINT)
+        || !root.is_absolute()
+        || root
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
+        return None;
+    }
+    // Preserve distinct native paths, including non-UTF-8 workspace names.
+    Some(blake3::hash(root.as_os_str().as_encoded_bytes()))
+}
+
+fn fixed_slug(value: &str) -> bool {
+    value.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_.".contains(&b))
+}
+
 pub(super) struct Scope {
     binding: Option<Binding>,
     files: Option<Box<files::Scope>>,
@@ -56,6 +77,46 @@ impl Scope {
         {
             self.files = None;
         }
+    }
+
+    /// OpenRouter uses prompt_cache_key for sticky routing when neither a
+    /// session field nor a session header is supplied. This is independent
+    /// of explicit cache markers and does not request a paid TTL.
+    /// <https://openrouter.ai/docs/guides/best-practices/prompt-caching>
+    pub(super) fn cache_key(
+        &self,
+        workspace: Option<&blake3::Hash>,
+        model: &str,
+        credential: &str,
+    ) -> Option<String> {
+        let workspace = workspace?;
+        let session = self.binding.as_ref()?.session()?;
+        let (owner, slug) = model.split_once('/')?;
+        let slug = slug.strip_suffix(":free").unwrap_or(slug);
+        if credential.trim().is_empty()
+            || credential.trim().eq_ignore_ascii_case("public")
+            || !fixed_slug(owner)
+            || !fixed_slug(slug)
+            || matches!(slug, "latest" | "auto" | "free")
+            || slug.ends_with("-latest")
+        {
+            return None;
+        }
+
+        // Use a separate domain from saved reasoning and PDF annotations.
+        // The model includes its variant. Both remaining inputs have fixed
+        // lengths, and neither the local ID nor the root goes on the wire.
+        let key = zeroize::Zeroizing::new(crate::replay_key(
+            "TruongCode OpenRouter prompt affinity v1",
+            "openrouter",
+            ENDPOINT,
+            model,
+            credential,
+        ));
+        let mut hash = blake3::Hasher::new_keyed(&key);
+        hash.update(workspace.as_bytes());
+        hash.update(session.as_bytes());
+        Some(hash.finalize().to_hex().to_string())
     }
 
     pub(super) fn restore(&self, previous: &Message, message: &Message) -> Option<History> {
