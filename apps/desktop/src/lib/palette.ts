@@ -119,6 +119,7 @@ export type PaletteCommandId =
   | 'attach-file'
   | 'stop-prompt'
   | 'background-shells'
+  | 'side-question'
   | 'workspace-stats'
   | 'session-jobs'
   | 'manage-secrets'
@@ -176,6 +177,7 @@ export interface PaletteCommandInput {
   canToggleSidebar?: boolean;
   canAttachFile?: boolean;
   canBackgroundShells?: boolean;
+  sideQuestion?: { blocked?: string };
   workspaceStats?: { blocked?: string };
   sessionJobs?: { blocked?: string };
   cancelling?: boolean;
@@ -665,6 +667,10 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
     ['text-rendering.cycle', 'font rendering'], undefined, locked ?? input.textRenderingBlocked);
   add('open-artifacts', 'Open chat artifacts', 'Browse local files and versions for this chat',
     ['artifact library', 'revisions', 'outputs'], undefined, input.artifactsBlocked ?? primaryOnly ?? locked);
+  if (input.sideQuestion) {
+    add('side-question', 'Ask a side question', 'Review a one-time request without adding it to this chat',
+      ['btw', '/btw', 'aside', 'temporary', 'question'], undefined, input.sideQuestion.blocked ?? locked);
+  }
   if (input.workspaceStats) {
     add('workspace-stats', 'Workspace usage', 'Review local activity, tokens and estimated costs in this workspace',
       ['stats', 'history', 'activity', 'models', 'tokens', 'tools', 'spending'], undefined, input.workspaceStats.blocked ?? locked);

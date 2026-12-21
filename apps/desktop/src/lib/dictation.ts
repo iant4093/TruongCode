@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { beginDictation, endDictation, type DictationEvent } from '../contract';
-import { isSetupCommand, isSetupPrefix } from './secretCommands';
+import { isPrivateCommand, isPrivatePrefix } from './secretCommands';
 
 export type DictationStatus =
   | { phase: 'preparing' | 'finishing' }
@@ -48,7 +48,7 @@ function transcript(raw: string, draft: string, { start, end }: { start: number;
   const right = draft.slice(end);
   const text = (/\S$/.test(left) ? ' ' : '') + words + (/^\S/.test(right) ? ' ' : '');
   const next = left + text + right;
-  return isSetupCommand(next) || isSetupPrefix(next) ? null : text;
+  return isPrivateCommand(next) || isPrivatePrefix(next) ? null : text;
 }
 
 // Only an explicit activation calls start(). A channel can beat the IPC
@@ -66,7 +66,7 @@ export function useDictation(
   const controls = useRef<HTMLDivElement>(null);
   const [status, setStatus] = useState<DictationStatus | null>(null);
   const recording = !!status && status.phase !== 'error';
-  const available = !!owns && !!workspace.trim() && !isSetupCommand(draft) && !isSetupPrefix(draft);
+  const available = !!owns && !!workspace.trim() && !isPrivateCommand(draft) && !isPrivatePrefix(draft);
 
   function cancel(restore = false) {
     const restoreFocus = restore && owns?.() && (!active.current || active.current.current());

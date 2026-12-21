@@ -42,6 +42,7 @@ const xterm = vi.hoisted(() => {
 
   class MockTerminal {
     textarea?: HTMLTextAreaElement;
+    modes = { bracketedPasteMode: false };
     options: Record<string, unknown>;
     cols = 80;
     rows = 24;
@@ -1558,6 +1559,144 @@ it('drops async clipboard content when a tab number is recycled', async () => {
   expect(contractMock.writeTerminal).not.toHaveBeenCalled();
 });
 
+describe('protected terminal paste', () => {
+  const dialog = () => document.querySelector<HTMLDialogElement>('.terminal-paste-dialog');
+  const confirm = () => dialog()!.querySelector<HTMLButtonElement>('.button-danger')!;
+  const chord = () => new KeyboardEvent('keydown', { key: 'v', ctrlKey: true, shiftKey: true });
+  function native(text: string) {
+    const host = byTestId('terminal-xterm')!;
+    const input = host.appendChild(document.createElement('textarea'));
+    const bypass = vi.fn();
+    input.addEventListener('paste', bypass);
+    const event = new Event('paste', { bubbles: true, cancelable: true });
+    Object.defineProperty(event, 'clipboardData', { value: { getData: () => text } });
+    act(() => { input.dispatchEvent(event); });
+    expect(event.defaultPrevented).toBe(true);
+    expect(bypass).not.toHaveBeenCalled();
+    input.remove();
+  }
+
+  it('shows the entire payload, focuses Cancel and sends exactly once after a deliberate decision', async () => {
+    const clipboard = await import('../lib/clipboard');
+    vi.spyOn(clipboard, 'readClipboardText').mockResolvedValue('first command\r\nsecond command\n');
+    render();
+    await flush();
+    const paste = vi.spyOn(terminal(), 'paste');
+    act(() => { expect(terminal().keyHandler?.(chord())).toBe(false); });
+    await flush();
+    expect(dialog()?.querySelector('pre')?.textContent).toBe('first command↵\nsecond command');
+    expect(dialog()?.textContent).toContain('The final line break was removed');
+    expect(document.activeElement?.textContent).toBe('Cancel');
+    expect(paste).not.toHaveBeenCalled();
+    dispatchKey(document.activeElement!, { key: 'Tab' });
+    const send = confirm();
+    expect(document.activeElement).toBe(send);
+    act(() => { send.click(); send.click(); });
+    expect(paste.mock.calls).toEqual([['first command\rsecond command']]);
+    expect(dialog()).toBeNull();
+    expect(document.body.textContent).not.toContain('first command');
+    expect(JSON.stringify(localStorage)).not.toContain('first command');
+  });
+
+  it('captures native paste before xterm and refuses hidden escapes or bracket terminators', async () => {
+    render();
+    await flush();
+    const paste = vi.spyOn(terminal(), 'paste');
+    native('ordinary\n');
+    expect(paste.mock.calls).toEqual([['ordinary']]);
+    terminal().modes.bracketedPasteMode = true;
+    native('one\ntwo\n');
+    expect(paste.mock.calls[1]).toEqual(['one\rtwo\r']);
+    native('private\u001b[201~\n');
+    native('\u009b201~');
+    expect(byTestId('terminal-notice')?.textContent).toContain('Paste blocked');
+    expect(document.body.textContent).not.toContain('private');
+    native('left\u200bright');
+    expect(dialog()?.querySelector('pre')?.textContent).toBe('left⟦U+200B⟧right');
+    expect(dispatchKey(document.activeElement!, { key: 'Escape' }).defaultPrevented).toBe(true);
+    expect(dialog()).toBeNull();
+    expect(paste).toHaveBeenCalledTimes(2);
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+  });
+
+  it('runs the same safety check on the fallback clipboard event and rejects a changed mode', async () => {
+    const clipboard = await import('../lib/clipboard');
+    vi.spyOn(clipboard, 'readClipboardText').mockResolvedValue(null);
+    render();
+    await flush();
+    const paste = vi.spyOn(terminal(), 'paste');
+    act(() => { expect(terminal().keyHandler?.(chord())).toBe(false); });
+    await flush();
+    act(() => { expect(terminal().keyHandler?.(chord())).toBe(true); });
+    native('x\ny');
+    expect(dialog()).not.toBeNull();
+    terminal().modes.bracketedPasteMode = true;
+    act(() => confirm().click());
+    expect(dialog()).toBeNull();
+    expect(paste).not.toHaveBeenCalled();
+    expect(byTestId('terminal-notice')?.textContent).toContain('mode changed');
+  });
+
+  it.each(['chat', 'project', 'hidden', 'blocked', 'exit', 'blur', 'new tab'])(
+    'discards the review after %s changes the target', async (change) => {
+      render();
+      await flush();
+      const paste = vi.spyOn(terminal(), 'paste');
+      native('first\nsecond');
+      const stale = confirm();
+      switch (change) {
+        case 'chat': render({ chat: { sessionId: 'other', createdAt: 42, parentId: null } }); break;
+        case 'project': render({ workspacePath: '/another' }); break;
+        case 'hidden': render({ open: false }); break;
+        case 'blocked': render({ pasteBlocked: true }); break;
+        case 'exit': act(() => listeners.exit?.({ id: 'term-1', code: 0, signal: null })); break;
+        case 'blur': act(() => { window.dispatchEvent(new Event('blur')); }); break;
+        case 'new tab': clickTestId('terminal-new-tab'); break;
+      }
+      await flush();
+      expect(dialog()).toBeNull();
+      act(() => stale.click());
+      expect(paste).not.toHaveBeenCalled();
+      expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+    },
+  );
+
+  it('does not stage clipboard contents for a shell still waiting for attach', async () => {
+    let release!: () => void;
+    contractMock.attachTerminal.mockImplementationOnce(() => new Promise<void>((resolve) => { release = resolve; }));
+    render();
+    await flush();
+    const paste = vi.spyOn(terminal(), 'paste');
+    native('private\ntext');
+    expect(byTestId('terminal-notice')?.textContent).toContain('Wait for a running terminal');
+    release();
+    await flush();
+    expect(paste).not.toHaveBeenCalled();
+    expect(dialog()).toBeNull();
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+  });
+
+  it('invalidates a late clipboard read if typing or a chat switch intervenes', async () => {
+    const clipboard = await import('../lib/clipboard');
+    let finish!: (text: string) => void;
+    vi.spyOn(clipboard, 'readClipboardText').mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
+    render();
+    await flush();
+    const paste = vi.spyOn(terminal(), 'paste');
+    act(() => { terminal().keyHandler?.(chord()); terminal().dataCb?.('k'); });
+    finish('do not paste');
+    await flush();
+    act(() => { terminal().keyHandler?.(chord()); });
+    render({ chat: { sessionId: 'other', createdAt: 42, parentId: null } });
+    render();
+    finish('one\ntwo');
+    await flush();
+    expect(dialog()).toBeNull();
+    expect(paste).not.toHaveBeenCalled();
+    expect(contractMock.writeTerminal.mock.calls).toEqual([['term-1', 'k']]);
+  });
+});
+
 describe('side-by-side terminal ownership', () => {
   function pane(key: number) {
     const element = container.querySelector<HTMLElement>('#terminal-pane-' + key);
@@ -1754,6 +1893,23 @@ describe('side-by-side terminal ownership', () => {
     await flush();
     expect(searchAddon(0).findNextCalls[0]?.term).toBe('right query');
     expect(document.activeElement).toBe(searchInput());
+  });
+
+  it('keeps context-menu paste review bound to the clicked side and rejects a peer handoff', async () => {
+    const clipboard = await import('../lib/clipboard');
+    vi.spyOn(clipboard, 'readClipboardText').mockResolvedValue('one\ntwo');
+    await splitNew();
+    const first = vi.spyOn(terminal(), 'paste');
+    const second = vi.spyOn(terminal(1), 'paste');
+    context(1);
+    clickTestId('terminal-menu-paste');
+    await flush();
+    const review = document.querySelector('.terminal-paste-dialog')!;
+    expect(review.textContent).toContain('Terminal 1');
+    splitAction('Focus other terminal');
+    expect(document.querySelector('.terminal-paste-dialog')).toBeNull();
+    expect(first).not.toHaveBeenCalled();
+    expect(second).not.toHaveBeenCalled();
   });
 
   it('discards clipboard responses after a focus round trip and keeps permission fallback local', async () => {

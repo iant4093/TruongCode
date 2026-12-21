@@ -153,7 +153,7 @@ import {
 } from '../lib/accessMode';
 import { caretOnFirstLine, caretOnLastLine, type HistoryDirection } from '../lib/drafts';
 import { describeError } from '../lib/format';
-import { setupCommand } from '../lib/secretCommands';
+import { setupCommand, sideCommand } from '../lib/secretCommands';
 import { MAX_QUEUE_ITEMS, resolveComposerSubmitAction } from '../lib/followups';
 import { homeSessionTitle } from '../lib/home';
 import {
@@ -745,15 +745,18 @@ function ComposerImpl({
   }, [modelPickerOpen]);
 
   const setup = useMemo(() => setupCommand(value), [value]);
+  const aside = sideCommand(value) !== null;
+  const local = !!setup || aside;
   const trigger = useMemo(() => {
-    if (dismissed || composing || locked || (setup && !setup.bare)) return null;
+    if (dismissed || composing || locked || (setup && !setup.bare) ||
+        (aside && value.toLowerCase() !== '/btw')) return null;
     if (/^\/cd[ \t]/i.test(value) && commands.some((c) => c.builtin && c.name === 'cd')) {
       const query = directoryArgument(value);
       if (query == null || !workspacePath || /[\r\n]/.test(value)) return null;
       return { kind: 'directory' as const, query, start: 0, end: value.length };
     }
     return detectComposerTrigger(value, caret);
-  }, [value, caret, dismissed, composing, locked, commands, workspacePath, setup]);
+  }, [value, caret, dismissed, composing, locked, commands, workspacePath, setup, aside]);
 
   const completingDirectory = trigger?.kind === 'directory';
   const directories = useMemo(() => completingDirectory ? indexedDirectories(files) : [],
@@ -1019,7 +1022,7 @@ function ComposerImpl({
 
   function replayMedia(redo: boolean, nativeText?: string) {
     if (locked || composing || reader.current || attachmentBusy || historyCursor !== null ||
-        setup || editingComment || !editablePrompt(textareaRef.current)) return false;
+        local || editingComment || !editablePrompt(textareaRef.current)) return false;
     const next = attachmentHistory.replay(value, attachments, redo, nativeText);
     if (!next) return false;
     restoreSelection.current = next;
@@ -1072,7 +1075,7 @@ function ComposerImpl({
 
   function mentionAttachment(choice: AttachmentChoice, fromMenu = false) {
     const field = textareaRef.current;
-    if (locked || composing || setup || editingComment || !editablePrompt(field) || !field.isConnected ||
+    if (locked || composing || local || editingComment || !editablePrompt(field) || !field.isConnected ||
         field.closest('[inert]') || value !== field.value ||
         choices[choice.position - 1]?.attachment !== choice.attachment) return;
     const selection = { start: field.selectionStart, end: field.selectionEnd };
@@ -1382,7 +1385,7 @@ function ComposerImpl({
     if (next === attachments) return;
     // No linked text means no browser undo entry. Keep this one step
     // local to the field, without touching native text or recall history.
-    if (historyCursor !== null || setup || editingComment) {
+    if (historyCursor !== null || local || editingComment) {
       onAttachmentsChange(next);
       return;
     }
@@ -1775,6 +1778,10 @@ function ComposerImpl({
     }
     event.preventDefault();
     if (binding === 'unboundEnter' || event.repeat || !hasText) return;
+    if (aside) {
+      if (!locked && !cancelling && !attachmentBusy && !reader.current) onSend();
+      return;
+    }
     const queueFirst = binding === 'composerQueueFirst';
     const inPlace = binding === 'composerInPlace';
     if ((queueFirst || inPlace) && cancelling) return;
@@ -1852,7 +1859,7 @@ function ComposerImpl({
         className="composer-attachment-name"
         title={`${attachment.name} · Insert @${label}`}
         aria-label={`Mention @${label}`}
-        disabled={locked || composing || !!setup || editingComment}
+        disabled={locked || composing || !!local || editingComment}
         onMouseDown={(event) => event.preventDefault()}
         onClick={() => mentionAttachment(choice)}
       >
@@ -2332,9 +2339,9 @@ function ComposerImpl({
           }
           aria-keyshortcuts={canSearch ? [keys.aria, 'Shift+ArrowUp'].filter(Boolean).join(' ') : keys.aria}
           title={[busy ? keys.promptBusy : keys.promptIdle, canSearch && 'Shift+↑ searches sent prompts'].filter(Boolean).join(' · ')}
-          spellCheck={!setup && spellcheck}
-          autoComplete={setup ? 'off' : undefined}
-          autoCorrect={setup ? 'off' : undefined}
+          spellCheck={!local && spellcheck}
+          autoComplete={local ? 'off' : undefined}
+          autoCorrect={local ? 'off' : undefined}
           value={value}
           data-composing={composing || undefined}
           onCompositionStart={() => setComposing(true)}
@@ -2399,7 +2406,13 @@ function ComposerImpl({
               : 'Use /connect without arguments. Add your key in provider setup.'}</span>
           </div>
         )}
-        {!setup && mcpPromptHint && (
+        {aside && (
+          <div className="composer-mcp-hint" role="status">
+            <span className="composer-popup-badge">Side question</span>
+            <span>Review separately. Your chat, queue and attachments stay here.</span>
+          </div>
+        )}
+        {!local && mcpPromptHint && (
           <div
             className={`composer-mcp-hint${mcpPromptHint.error ? ' is-error' : ''}`}
             role="status"
@@ -2692,7 +2705,14 @@ function ComposerImpl({
                     <ArrowDownToLine size={14} aria-hidden="true" />
                   </button>
                 )}
-                {steerBehavior ? (
+                {aside ? (
+                  <button type="button" className="button composer-queue" onClick={() => onSend()}
+                    disabled={locked || cancelling || !!attachmentBusy || !!plusBusy}
+                    aria-label="Review side question" title="Review side question">
+                    <MessageSquare size={14} aria-hidden="true" />
+                    <span>Review</span>
+                  </button>
+                ) : steerBehavior ? (
                   <button
                     type="button"
                     className="button composer-queue composer-steer"
@@ -2751,10 +2771,10 @@ function ComposerImpl({
                 type="submit"
                 className="button button-primary composer-send"
                 disabled={!canSend || locked || attachmentBusy !== null || !!media?.blocked}
-                aria-label="Send prompt"
-                title={editingComment ? 'Save or cancel the quote comment first' :
+                aria-label={aside ? 'Review side question' : 'Send prompt'}
+                title={aside ? 'Review side question' : editingComment ? 'Save or cancel the quote comment first' :
                   media?.blocked ?? (keys.send + ' · Shift-click to send in place')}
-                aria-description="Shift-click to keep your place in the chat"
+                aria-description={aside ? undefined : 'Shift-click to keep your place in the chat'}
                 aria-keyshortcuts={keys.sendAria}
                 onClick={(event) => {
                   if (!event.shiftKey) return;
@@ -2764,7 +2784,8 @@ function ComposerImpl({
                       !attachmentBusy && !reader.current && !media?.blocked) onSend('in-place');
                 }}
               >
-                <ArrowUp size={16} strokeWidth={2.2} aria-hidden="true" />
+                {aside ? <MessageSquare size={16} aria-hidden="true" /> :
+                  <ArrowUp size={16} strokeWidth={2.2} aria-hidden="true" />}
               </button>
             )}
           </div>

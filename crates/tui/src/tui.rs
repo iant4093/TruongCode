@@ -165,6 +165,8 @@ pub struct TuiOptions {
     pub(crate) mini_replay: Option<usize>,
     /// Opt-in terminal retention for a single Mini session.
     pub(crate) mini_scrollback: bool,
+    /// Show settled assistant answers without intermediate model steps.
+    pub(crate) mini_quiet: bool,
     pub(crate) colors: theme::colors::LaunchColors,
     /// Root --auto is launch-local and is cleared when leaving this workspace.
     pub(crate) auto_approve: bool,
@@ -185,6 +187,7 @@ impl TuiOptions {
             model: None,
             mini_replay: None,
             mini_scrollback: false,
+            mini_quiet: false,
             colors: theme::colors::LaunchColors::detect(),
             auto_approve: false,
             paths: None,

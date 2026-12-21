@@ -23,6 +23,26 @@ export function isSetupPrefix(raw: string): boolean {
   return !!input && ('/secret'.startsWith(input) || '/connect'.startsWith(input));
 }
 
+// Keep side questions out of persistent composer history as well. This
+// parser never interprets a question as a setup command or credentials.
+const sidePrefix = /^[\s\p{Cc}\p{Cf}]*\/btw(?=$|[\s=\p{Cc}\p{Cf}])/iu;
+
+export function sideCommand(raw: string): string | null {
+  const match = sidePrefix.exec(raw);
+  if (!match) return null;
+  const rest = raw.slice(match[0].length);
+  return rest.replace(/^[ \t\n]+/u, '');
+}
+
+export function isPrivateCommand(raw: string): boolean {
+  return isSetupCommand(raw) || sidePrefix.test(raw);
+}
+
+export function isPrivatePrefix(raw: string): boolean {
+  const input = raw.trimStart().toLowerCase();
+  return isSetupPrefix(raw) || (!!input && '/btw'.startsWith(input));
+}
+
 export function setupCommand(raw: string): SetupCommand | null {
   const match = prefix.exec(raw);
   if (!match) return null;

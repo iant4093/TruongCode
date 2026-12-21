@@ -624,6 +624,48 @@ impl BrowserTab {
     }
 }
 
+/// Ordered snapshot for the desktop. A command response and an event can
+/// cross in transit. Allocate both under the same native lock, keeping the
+/// ordinary tool-facing state free of delivery metadata.
+#[derive(Clone, Serialize)]
+pub struct BrowserPanelState {
+    #[serde(flatten)]
+    state: BrowserState,
+    sequence: u64,
+    navigation: Option<u64>,
+}
+
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserSelectionPage {
+    tab_id: String,
+    navigation: u64,
+    url: String,
+}
+
+const CHANGED_SELECTION: &str =
+    "The browser page changed. Select text on the current page and try again.";
+
+impl BrowserSelectionPage {
+    fn from_tab(tab: &BrowserTab) -> Self {
+        Self {
+            tab_id: tab.id.clone(),
+            navigation: tab.nav_generation,
+            url: tab.state.url.clone(),
+        }
+    }
+
+    fn current(&self, inner: &BrowserInner) -> bool {
+        inner.active_tab().is_some_and(|tab| {
+            tab.state.page_open
+                && !tab.state.loading
+                && tab.id == self.tab_id
+                && tab.nav_generation == self.navigation
+                && tab.state.url == self.url
+        })
+    }
+}
+
 struct BrowserInner {
     tabs: Vec<BrowserTab>,
     /// Index of the active tab in `tabs` (0 when empty).
@@ -635,6 +677,8 @@ struct BrowserInner {
     next_tab_seq: usize,
     /// Last emitted snapshot, so equal consecutive states do not re-emit.
     last_published: BrowserState,
+    last_navigation: Option<u64>,
+    panel_sequence: u64,
     /// T80: tab id whose native webview is temporarily resized for a full-page
     /// capture. `sync_webviews` leaves that tab's frame alone until the capture
     /// restores it, so a frontend `browser_set_bounds` update (dock animation /
@@ -652,6 +696,8 @@ impl BrowserInner {
             bounds: clamp_bounds(BrowserBounds::default()),
             next_tab_seq: 0,
             last_published: BrowserState::default(),
+            last_navigation: None,
+            panel_sequence: 0,
             sync_suspended_tab: None,
         }
     }
@@ -678,6 +724,15 @@ impl BrowserInner {
 
     fn active_tab(&self) -> Option<&BrowserTab> {
         self.tabs.get(self.active)
+    }
+
+    fn ordered(&mut self, state: BrowserState) -> BrowserPanelState {
+        self.panel_sequence = self.panel_sequence.saturating_add(1);
+        BrowserPanelState {
+            state,
+            sequence: self.panel_sequence,
+            navigation: self.active_tab().map(|tab| tab.nav_generation),
+        }
     }
 
     /// Snapshot for frontend/tool consumption: active tab projection + tab list.
@@ -821,7 +876,7 @@ fn browser_tab_display_label(label: &str) -> String {
     }
 }
 
-fn emit_state(app: &AppHandle, state: &BrowserState) {
+fn emit_state(app: &AppHandle, state: &BrowserPanelState) {
     // Emit ONLY to the app webview. `AppHandle::emit` broadcasts to every
     // webview, including the child browser pages; the page must not receive app
     // events (and emitting into a child from its own navigation-policy callback
@@ -835,15 +890,16 @@ fn emit_state(app: &AppHandle, state: &BrowserState) {
 
 /// Snapshot the manager state and mark it published; returns `None` when it is
 /// identical to the last published state (prevents duplicate event storms).
-fn take_publish_snapshot(shared: &Arc<Mutex<BrowserInner>>) -> Option<BrowserState> {
+fn take_publish_snapshot(shared: &Arc<Mutex<BrowserInner>>) -> Option<BrowserPanelState> {
     let mut inner = lock_inner(shared);
     let state = inner.snapshot();
-    if state == inner.last_published {
-        None
-    } else {
-        inner.last_published = state.clone();
-        Some(state)
+    let navigation = inner.active_tab().map(|tab| tab.nav_generation);
+    if state == inner.last_published && navigation == inner.last_navigation {
+        return None;
     }
+    inner.last_published = state.clone();
+    inner.last_navigation = navigation;
+    Some(inner.ordered(state))
 }
 
 fn publish_shared(app: &AppHandle, shared: &Arc<Mutex<BrowserInner>>) {
@@ -947,6 +1003,10 @@ fn handle_page_load(
                 let mut inner = lock_inner(shared);
                 if let Some(index) = inner.tab_index(tab_id) {
                     let tab = &mut inner.tabs[index];
+                    // Some WebViews reload the same URL without another
+                    // on_navigation callback. A new document invalidates
+                    // pending title and selection callbacks either way.
+                    tab.nav_generation = tab.nav_generation.wrapping_add(1);
                     tab.state.loading = true;
                     tab.state.url = url_string;
                 }
@@ -1046,6 +1106,14 @@ impl BrowserManager {
             creation: Mutex::new(()),
             capture: tokio::sync::Mutex::new(()),
         }
+    }
+
+    // Do not stamp the cached result of an earlier operation with a later
+    // number. Project the current active tab at the moment of the stamp.
+    fn panel_state(&self) -> BrowserPanelState {
+        let mut inner = lock_inner(&self.inner);
+        let state = inner.snapshot();
+        inner.ordered(state)
     }
 
     /// Snapshot of the current browser state (active tab projection + tabs).
@@ -1453,14 +1521,32 @@ impl BrowserManager {
     /// for the "Quote selection" action. Text is trimmed and capped at
     /// [`MAX_SELECTION_CHARS`]; an empty selection returns an empty `text`.
     pub async fn read_selection(&self) -> Result<BrowserSelection, String> {
-        {
+        self.read_selection_for(None).await
+    }
+
+    async fn read_selection_for(
+        &self,
+        expected: Option<BrowserSelectionPage>,
+    ) -> Result<BrowserSelection, String> {
+        let page = {
             let inner = lock_inner(&self.inner);
-            resolve_page_index(&inner, None)?;
-        }
+            let index = resolve_page_index(&inner, None)?;
+            let page =
+                expected.unwrap_or_else(|| BrowserSelectionPage::from_tab(&inner.tabs[index]));
+            if !page.current(&inner) {
+                return Err(CHANGED_SELECTION.to_owned());
+            }
+            page
+        };
         let value = self
-            .eval_json_in(None, READ_SELECTION_SCRIPT)
+            .eval_json_in(Some(&page.tab_id), READ_SELECTION_SCRIPT)
             .await
             .map_err(|error| error.to_string())?;
+        if value.get("url").and_then(Value::as_str) != Some(page.url.as_str())
+            || !page.current(&lock_inner(&self.inner))
+        {
+            return Err(CHANGED_SELECTION.to_owned());
+        }
         let text = value
             .get("text")
             .and_then(Value::as_str)
@@ -1483,8 +1569,15 @@ impl BrowserManager {
     /// T53: clear the active page's text selection after a quote capture (or
     /// when the user dismisses it). A no-op when no page is loaded.
     pub async fn clear_selection(&self) -> Result<(), String> {
+        self.clear_selection_for(None)
+    }
+
+    fn clear_selection_for(&self, expected: Option<&BrowserSelectionPage>) -> Result<(), String> {
         let webview = {
             let inner = lock_inner(&self.inner);
+            if expected.is_some_and(|page| !page.current(&inner)) {
+                return Err(CHANGED_SELECTION.to_owned());
+            }
             match inner.active_tab() {
                 Some(tab) if tab.state.page_open => tab.webview.clone(),
                 _ => None,
@@ -2085,6 +2178,7 @@ impl BrowserManager {
             inner.active = 0;
             inner.visible = false;
             inner.last_published = BrowserState::default();
+            inner.last_navigation = None;
             webviews
         };
         for webview in webviews {
@@ -2169,8 +2263,8 @@ pub fn open_external_url(raw: &str) -> Result<(), String> {
 #[tauri::command]
 pub async fn browser_state(
     manager: State<'_, Arc<BrowserManager>>,
-) -> Result<BrowserState, String> {
-    Ok(manager.state())
+) -> Result<BrowserPanelState, String> {
+    Ok(manager.panel_state())
 }
 
 /// Set the active tab's native webview logical-pixel frame and show/hide it.
@@ -2184,8 +2278,9 @@ pub async fn browser_set_bounds(
     y: i32,
     w: i32,
     h: i32,
-) -> Result<BrowserState, String> {
-    manager.apply_frame(visible, BrowserBounds { x, y, w, h })
+) -> Result<BrowserPanelState, String> {
+    manager.apply_frame(visible, BrowserBounds { x, y, w, h })?;
+    Ok(manager.panel_state())
 }
 
 /// Validate + navigate the active tab (creates a blank tab first when none
@@ -2195,32 +2290,41 @@ pub async fn browser_set_bounds(
 pub async fn browser_navigate(
     manager: State<'_, Arc<BrowserManager>>,
     url: String,
-) -> Result<BrowserState, String> {
-    manager.navigate(&url)
+) -> Result<BrowserPanelState, String> {
+    manager.navigate(&url)?;
+    Ok(manager.panel_state())
 }
 
 #[tauri::command]
-pub async fn browser_back(manager: State<'_, Arc<BrowserManager>>) -> Result<BrowserState, String> {
-    manager.back()
+pub async fn browser_back(
+    manager: State<'_, Arc<BrowserManager>>,
+) -> Result<BrowserPanelState, String> {
+    manager.back()?;
+    Ok(manager.panel_state())
 }
 
 #[tauri::command]
 pub async fn browser_forward(
     manager: State<'_, Arc<BrowserManager>>,
-) -> Result<BrowserState, String> {
-    manager.forward()
+) -> Result<BrowserPanelState, String> {
+    manager.forward()?;
+    Ok(manager.panel_state())
 }
 
 #[tauri::command]
 pub async fn browser_reload(
     manager: State<'_, Arc<BrowserManager>>,
-) -> Result<BrowserState, String> {
-    manager.reload()
+) -> Result<BrowserPanelState, String> {
+    manager.reload()?;
+    Ok(manager.panel_state())
 }
 
 #[tauri::command]
-pub async fn browser_stop(manager: State<'_, Arc<BrowserManager>>) -> Result<BrowserState, String> {
-    manager.stop()
+pub async fn browser_stop(
+    manager: State<'_, Arc<BrowserManager>>,
+) -> Result<BrowserPanelState, String> {
+    manager.stop()?;
+    Ok(manager.panel_state())
 }
 
 /// Focus the active tab's native page (after user-driven URL-bar/toolbar
@@ -2243,8 +2347,9 @@ pub async fn browser_open_external(url: String) -> Result<(), String> {
 pub async fn browser_tabs_open(
     manager: State<'_, Arc<BrowserManager>>,
     url: Option<String>,
-) -> Result<BrowserState, String> {
-    manager.open_tab(url.as_deref())
+) -> Result<BrowserPanelState, String> {
+    manager.open_tab(url.as_deref())?;
+    Ok(manager.panel_state())
 }
 
 /// Make an existing tab active (its hidden webview is shown, the previous
@@ -2253,8 +2358,9 @@ pub async fn browser_tabs_open(
 pub async fn browser_tabs_focus(
     manager: State<'_, Arc<BrowserManager>>,
     tab_id: String,
-) -> Result<BrowserState, String> {
-    manager.focus_tab(&tab_id)
+) -> Result<BrowserPanelState, String> {
+    manager.focus_tab(&tab_id)?;
+    Ok(manager.panel_state())
 }
 
 /// Close a tab (destroys its webview). Closing the active tab selects its right
@@ -2264,8 +2370,9 @@ pub async fn browser_tabs_focus(
 pub async fn browser_tabs_close(
     manager: State<'_, Arc<BrowserManager>>,
     tab_id: String,
-) -> Result<BrowserState, String> {
-    manager.close_tab(&tab_id)
+) -> Result<BrowserPanelState, String> {
+    manager.close_tab(&tab_id)?;
+    Ok(manager.panel_state())
 }
 
 /// Destroy every browser tab/webview (leaving the workbench, workspace switch,
@@ -2273,9 +2380,9 @@ pub async fn browser_tabs_close(
 #[tauri::command]
 pub async fn browser_close_all(
     manager: State<'_, Arc<BrowserManager>>,
-) -> Result<BrowserState, String> {
+) -> Result<BrowserPanelState, String> {
     manager.close_all();
-    Ok(manager.state())
+    Ok(manager.panel_state())
 }
 
 /// T53: in-page find over the active tab's visible text. `step` is `new`
@@ -2304,8 +2411,9 @@ pub async fn browser_find_clear(manager: State<'_, Arc<BrowserManager>>) -> Resu
 pub async fn browser_zoom(
     manager: State<'_, Arc<BrowserManager>>,
     action: String,
-) -> Result<BrowserState, String> {
-    manager.zoom(&action)
+) -> Result<BrowserPanelState, String> {
+    manager.zoom(&action)?;
+    Ok(manager.panel_state())
 }
 
 /// T53: read the active page's selected text (window.getSelection) plus its
@@ -2313,16 +2421,24 @@ pub async fn browser_zoom(
 #[tauri::command]
 pub async fn browser_selection(
     manager: State<'_, Arc<BrowserManager>>,
+    page: Option<BrowserSelectionPage>,
 ) -> Result<BrowserSelection, String> {
-    manager.read_selection().await
+    match page {
+        Some(page) => manager.read_selection_for(Some(page)).await,
+        None => manager.read_selection().await,
+    }
 }
 
 /// T53: clear the active page's text selection (after a quote capture).
 #[tauri::command]
 pub async fn browser_clear_selection(
     manager: State<'_, Arc<BrowserManager>>,
+    page: Option<BrowserSelectionPage>,
 ) -> Result<(), String> {
-    manager.clear_selection().await
+    match page {
+        Some(page) => manager.clear_selection_for(Some(&page)),
+        None => manager.clear_selection().await,
+    }
 }
 
 /// T76: read (or clear) the active tab's bounded console diagnostics for the
@@ -4082,6 +4198,66 @@ mod tests {
             .expect_err("blocked url");
         assert!(invalid.contains("Only https://"), "{invalid}");
         assert_eq!(manager.state().tabs.len(), 1);
+    }
+
+    #[test]
+    fn panel_responses_and_events_share_an_order_without_defeating_event_deduplication() {
+        let manager = BrowserManager::detached();
+        let initial = manager.panel_state();
+        assert!(take_publish_snapshot(&manager.inner).is_none());
+        let id = manager.open_tab(None).unwrap().active_tab_id.unwrap();
+        let event = take_publish_snapshot(&manager.inner).unwrap();
+        let response = manager.panel_state();
+        assert!(event.sequence > initial.sequence && response.sequence > event.sequence);
+        assert!(take_publish_snapshot(&manager.inner).is_none());
+        assert_eq!(response.state.active_tab_id.as_deref(), Some(id.as_str()));
+        assert_eq!(response.navigation, Some(0));
+        let wire = serde_json::to_value(&response).unwrap();
+        assert_eq!(wire["active_tab_id"], id);
+        assert_eq!(wire["sequence"], response.sequence);
+        assert_eq!(wire["navigation"], 0);
+        assert!(wire.get("state").is_none());
+        lock_inner(&manager.inner).tabs[0].nav_generation += 1;
+        let reload = take_publish_snapshot(&manager.inner).unwrap();
+        assert_eq!(event.state, reload.state);
+        assert_eq!(reload.navigation, Some(1));
+        assert!(reload.sequence > response.sequence);
+        assert!(take_publish_snapshot(&manager.inner).is_none());
+        manager.close_all();
+        let cleared = take_publish_snapshot(&manager.inner).unwrap();
+        assert!(cleared.sequence > reload.sequence);
+        assert_eq!(cleared.navigation, None);
+        assert_eq!(cleared.state, BrowserState::default());
+    }
+
+    #[test]
+    fn selection_checks_active_tab_url_and_same_url_navigation_on_read_and_clear() {
+        let manager = BrowserManager::detached();
+        let id = manager.open_tab(None).unwrap().active_tab_id.unwrap();
+        manager.seed_tab_state_for_test(&id, "https://example.invalid/", "title", false);
+        let page = {
+            let mut inner = lock_inner(&manager.inner);
+            inner.tabs[0].state.page_open = true;
+            BrowserSelectionPage::from_tab(&inner.tabs[0])
+        };
+        let current = || page.current(&lock_inner(&manager.inner));
+        assert!(current());
+        let other = manager.open_tab(None).unwrap().active_tab_id.unwrap();
+        assert!(!current());
+        assert!(manager.clear_selection_for(Some(&page)).is_err());
+        manager.close_tab(&other).unwrap();
+        assert!(current());
+        manager.seed_tab_state_for_test(&id, "https://example.invalid/", "renamed", true);
+        assert!(!current());
+        manager.seed_tab_state_for_test(&id, "https://example.invalid/#other", "renamed", false);
+        assert!(!current());
+        manager.seed_tab_state_for_test(&id, "https://example.invalid/", "renamed", false);
+        assert!(current());
+        lock_inner(&manager.inner).tabs[0].nav_generation += 1;
+        assert!(!current());
+        assert!(manager.clear_selection_for(Some(&page)).is_err());
+        manager.close_all();
+        assert!(!current());
     }
 
     #[test]

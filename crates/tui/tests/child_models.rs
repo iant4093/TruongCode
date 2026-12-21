@@ -987,3 +987,121 @@ async fn worker_session_id_after_restart_keeps_model_and_discards_foreign_or_amb
     next.shutdown().await;
     child.shutdown().await;
 }
+
+#[tokio::test]
+async fn provider_and_term_filters_use_the_actual_serving_route_before_pagination() {
+    let temp = TempDir::new().unwrap();
+    let turns = [
+        delegate(
+            "a",
+            json!({"action":"models","query":"FAMILY  Other ven","provider":"oThEr"}),
+        ),
+        delegate(
+            "b",
+            json!({"action":"models","query":"local","provider":"main"}),
+        ),
+        delegate(
+            "c",
+            json!({"action":"models","query":"OtHer/LoCal","provider":"other"}),
+        ),
+        delegate(
+            "d",
+            json!({"action":"models","provider":"other","limit":1,"offset":2}),
+        ),
+        delegate(
+            "e",
+            json!({"action":"models","provider":"other","limit":1,"offset":3}),
+        ),
+        delegate("f", json!({"action":"models","provider":"missing"})),
+        delegate("g", json!({"action":"models","provider":"venDor"})),
+        delegate("h", json!({"action":"models","query":"ember offline"})),
+        answer("parent done"),
+    ];
+    let parent = server(temp.path(), "parent", &turns).await;
+    let child = server(temp.path(), "child", &[answer("unexpected")]).await;
+    let runtime = runtime(temp.path(), parent.base_url(), child.base_url()).await;
+    run(&runtime).await;
+    assert_eq!(child.request_count(), 0);
+    assert_eq!(runtime.repository.list_sessions().unwrap().len(), 1);
+    let messages = parent.recorded_requests().last().unwrap().json()["messages"].clone();
+    let results: Vec<_> = messages
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .map(|m| m["content"].as_str().unwrap())
+        .collect();
+    assert_eq!(results.len(), 8);
+    assert!(results[0].starts_with("other/vendor/family ·"));
+    assert_eq!(results[0].lines().count(), 1);
+    assert!(results[1].starts_with("main/other/local ·"));
+    assert_eq!(results[1].lines().count(), 1);
+    assert!(results[2].starts_with("local · served by other ·"));
+    assert_eq!(results[2].lines().count(), 1);
+    assert!(results[3].starts_with("other/vendor/family ·"));
+    assert!(results[3].contains("offset=3"));
+    assert!(!results[3].contains("muse-ember"));
+    assert_eq!(results[4], results[2]);
+    assert!(results[5..]
+        .iter()
+        .all(|text| text.contains("No configured child models")));
+    for result in results {
+        for forbidden in ["test-only-", "127.0.0.1", "offline", "_KEY"] {
+            assert!(!result.contains(forbidden));
+        }
+    }
+    runtime.shutdown().await;
+    parent.shutdown().await;
+    child.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_provider_filter_can_never_select_launch_or_redirect_a_worker() {
+    let temp = TempDir::new().unwrap();
+    let mut turns = vec![
+        delegate("run", json!({"prompt":"please inspect","provider":"other"})),
+        delegate("list", json!({"action":"list","provider":"other"})),
+    ];
+    for (i, id) in [
+        "",
+        "other/local",
+        "other\n",
+        " other ",
+        "http://other",
+        "other#high",
+    ]
+    .iter()
+    .enumerate()
+    {
+        turns.push(delegate(
+            &format!("bad-{i}"),
+            json!({"action":"models","provider":id}),
+        ));
+    }
+    turns.push(answer("parent done"));
+    let parent = server(temp.path(), "parent", &turns).await;
+    let child = server(temp.path(), "child", &[answer("unexpected")]).await;
+    let runtime = runtime(temp.path(), parent.base_url(), child.base_url()).await;
+    run(&runtime).await;
+    assert_eq!(child.request_count(), 0);
+    assert_eq!(runtime.repository.list_sessions().unwrap().len(), 1);
+    let messages = parent.recorded_requests().last().unwrap().json()["messages"].clone();
+    let results: Vec<_> = messages
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .map(|m| m["content"].as_str().unwrap())
+        .collect();
+    assert_eq!(results.len(), turns.len() - 1);
+    assert!(results[..2]
+        .iter()
+        .all(|s| s.contains("only with action=models")));
+    assert!(results[2..]
+        .iter()
+        .all(|s| s.contains("exact serving provider ID")));
+    assert!(results.iter().all(|s| !s.contains("muse-ember")));
+    runtime.shutdown().await;
+    parent.shutdown().await;
+    child.shutdown().await;
+}

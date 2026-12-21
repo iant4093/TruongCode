@@ -2,7 +2,7 @@
 // immutable payloads with the attachment tray. Never persist them in draft
 // text or use a filename, a label or a matching string to look one up.
 import { MAX_ATTACHMENT_COUNT, MAX_TOTAL_ATTACHMENT_BYTES, type PendingAttachment } from './attachments';
-import { isSetupPrefix, isSetupCommand } from './secretCommands';
+import { isPrivatePrefix, isPrivateCommand } from './secretCommands';
 
 type Files = readonly PendingAttachment[];
 export interface MediaSelection {
@@ -22,7 +22,7 @@ const TEXT_UNITS = 256 * 1024;
 
 function valid(position: Position) {
   return position.text.length <= TEXT_UNITS &&
-    !isSetupPrefix(position.text) && !isSetupCommand(position.text) &&
+    !isPrivatePrefix(position.text) && !isPrivateCommand(position.text) &&
     position.files.length <= MAX_ATTACHMENT_COUNT &&
     position.files.reduce((n, file) => n + file.size, 0) <= MAX_TOTAL_ATTACHMENT_BYTES;
 }

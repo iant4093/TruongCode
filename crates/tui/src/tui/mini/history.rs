@@ -88,9 +88,9 @@ struct Reply<'a> {
 }
 
 impl Reply<'_> {
-    fn display(&self, guard: Option<&Protection>, interrupted: bool) -> String {
+    fn display(&self, guard: Option<&Protection>, interrupted: bool, quiet: bool) -> String {
         let mut rendered = String::new();
-        if self.prompt {
+        if self.prompt && !quiet {
             rendered.push_str("  > Prompt sent\r\n");
         }
         if self.tools != 0 {
@@ -149,6 +149,35 @@ impl History {
         }
         let start = self.cursor.max(end.saturating_sub(MAX_SCAN));
         let mut clipped = start != self.cursor;
+        let mut hidden = if state.mini_quiet {
+            super::quiet::hidden(state, start, end)
+        } else {
+            HashSet::new()
+        };
+        // Reassemble only chains verified against the runner's exact
+        // completed answer. Redaction must see a secret split by a model's
+        // output limit, even if the user opted to show tool activity.
+        let mut groups = HashMap::new();
+        for entry in &state.transcript[start..end] {
+            let TranscriptEntry::TurnSummary(turn) = entry else {
+                continue;
+            };
+            let Some(answer) = turn.answer else {
+                continue;
+            };
+            if turn.fragments.is_empty() {
+                continue;
+            }
+            if !turn.owns(state)
+                || turn.first_entry < start
+                || turn.fragments.iter().any(|id| self.seen.contains(id))
+            {
+                hidden.insert(answer);
+            }
+            for id in &turn.fragments {
+                groups.insert(*id, answer);
+            }
+        }
         self.cursor = end;
         let mut pending = Vec::new();
         let mut indices = HashMap::new();
@@ -189,6 +218,7 @@ impl History {
                 | TranscriptEntry::Reasoning { .. }
                 | TranscriptEntry::Compaction { .. } => continue,
             };
+            let id = groups.get(&id).copied().unwrap_or(id);
             if boundary {
                 // The tail may begin in the middle of a credential. Skip
                 // the entire first record, not just its first visible part.
@@ -227,6 +257,12 @@ impl History {
                 reply.tools += 1;
             }
         }
+        for id in groups.keys() {
+            if self.full() {
+                break;
+            }
+            self.seen.insert(*id);
+        }
         if pending.is_empty() {
             return String::new();
         }
@@ -247,7 +283,7 @@ impl History {
             self.seen.insert(reply.id);
             // Remember even the clipped portion. A resize or a tab round
             // trip must not unexpectedly reveal older omitted messages.
-            if exhausted {
+            if exhausted || hidden.contains(&reply.id) {
                 continue;
             }
             let mut rendered = if let Some(summary) = reply.summary {
@@ -263,7 +299,7 @@ impl History {
                     summary.line(width.saturating_sub(3), state.monochrome(), true)
                 )
             } else {
-                reply.display(guard.as_ref(), interrupted)
+                reply.display(guard.as_ref(), interrupted, state.mini_quiet)
             };
             if rendered.lines().count() > MAX_LINES {
                 rendered = format!("  {OMITTED}\r\n");

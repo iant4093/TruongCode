@@ -1,0 +1,639 @@
+//! Ephemeral text-only side questions. The frontend may request a review,
+//! never supply a provider, a prompt body, or a list of context messages.
+use std::sync::{atomic::Ordering, Arc, Weak};
+
+use opencode_core::{
+    agent::{AuxiliaryKind, AuxiliaryMeter},
+    permission::{engine::AgentPermissionPolicy, PermissionScope},
+    Role,
+};
+use opencode_integrations::{
+    config::{
+        catalog_for, load_config, load_custom_agents, AuthRevision, ConfigScope,
+        CustomAgentToolPolicy,
+    },
+    env_secrets::EnvSecretStore,
+};
+use opencode_storage::repository::ChatWindowMessage;
+use opencode_tui::runtime::aside::{collect, limits, Guard, PrivateText};
+use serde::{Deserialize, Serialize};
+use tokio::sync::oneshot;
+use uuid::Uuid;
+
+use super::{
+    chat_window::external_text, session_control::Route, AgentMode, AgentRunner, AppRuntime,
+    EffortTarget, Inner, PermissionAction, PermissionEffect, PermissionMode, PermissionRule,
+    RunningTurn, Runtime, SessionRecord,
+};
+use crate::worktrees::WorkspaceDirectory;
+
+const STALE: &str = "The chat or its settings changed. Review your question again.";
+const PRIVATE: &str =
+    "This text could not be shared safely. Check for protected values or control characters.";
+const DENIED: &str = "Side questions are blocked by the current permissions.";
+const BUSY: &str = "Finish the pending decision or side question first.";
+const CANCELLED: &str = "Side question cancelled.";
+type Check<T> = Result<T, &'static str>;
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Target {
+    pub chat: EffortTarget,
+    pub created_at: i64,
+    pub base_model: String,
+    pub provider: String,
+    pub mode: AgentMode,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Preview {
+    pub review_id: Uuid,
+    pub session_id: Uuid,
+    pub provider: String,
+    pub model: String,
+    pub body: String,
+    pub excerpts: usize,
+    pub output_limit: u32,
+    pub input_cost_per_mtok: f64,
+    pub output_cost_per_mtok: f64,
+}
+
+struct Question {
+    text: PrivateText,
+    include_context: bool,
+}
+
+/// Keep credentials and native routes out of IPC. A display replacement
+/// invalidates a ticket even when the same chat is reopened immediately.
+struct Owner {
+    window: u64,
+    request: Uuid,
+    nonce: Uuid,
+    target: Target,
+    session: Uuid,
+    runtime: Weak<Runtime>,
+    runner: Weak<AgentRunner>,
+    turn: Option<Uuid>,
+}
+
+enum Phase {
+    Preparing,
+    Reviewed(Box<Review>),
+    Sending(oneshot::Sender<()>),
+}
+
+pub(super) struct Slot {
+    owner: Arc<Owner>,
+    phase: Phase,
+    settled: Option<Uuid>,
+}
+
+impl Slot {
+    pub(super) fn owns(&self, state: &Inner) -> bool {
+        let owner = &self.owner;
+        let target = &owner.target;
+        let Some(display) = state.runtime.as_ref() else {
+            return false;
+        };
+        let Some(runner) = state.runner.as_ref() else {
+            return false;
+        };
+        if state.retired
+            || state.transitioning
+            || state.display_switching
+            || state.user_shell.is_some()
+            || state.pending_new_session
+            || state.pending_turns.contains(&owner.session)
+            || state
+                .running
+                .values()
+                .any(|job| job.command_parent == Some(owner.session))
+            || !owner.runtime.ptr_eq(&Arc::downgrade(display))
+            || !owner.runner.ptr_eq(&Arc::downgrade(runner))
+            || state.mode != target.mode
+            || target.chat.check(state, display).is_err()
+            || !state
+                .session
+                .as_ref()
+                .is_some_and(|row| target.matches(row))
+            || !target.runner_matches(display, runner)
+        {
+            return false;
+        }
+        match state.running.get(&owner.session) {
+            Some(job) => {
+                Some(job.id) == owner.turn
+                    && job.command_parent.is_none()
+                    && self.settled.is_none()
+                    && target.runner_matches(&job.runtime, &job.runner)
+                    && job.runner.config().model == runner.config().model
+                    && job.runtime.workspace_root == display.workspace_root
+            }
+            None => owner.turn.is_none() || self.settled.is_some(),
+        }
+    }
+
+    /// An already sent request may outlast the primary turn. Seal its final
+    /// revision before any new send or display transition can acquire the lock.
+    pub(super) fn finish(&mut self, turn: &RunningTurn) {
+        if self.owner.turn == Some(turn.id)
+            && matches!(self.phase, Phase::Sending(_))
+            && !turn.runner.is_cancelled()
+        {
+            let db = &turn.runtime.repository;
+            self.settled = db
+                .get_session(turn.session_id)
+                .ok()
+                .flatten()
+                .filter(|row| self.owner.target.matches(row))
+                .and_then(|row| db.review_prompt(&row).ok().flatten());
+        }
+    }
+}
+
+impl Target {
+    fn matches(&self, row: &SessionRecord) -> bool {
+        self.chat.session_id == Some(row.id)
+            && row.parent_id.is_none()
+            && self.created_at == row.created_at
+            && self.chat.workspace == row.workspace_path
+            && self.mode == row.mode
+            && self.base_model == row.model_id
+    }
+
+    fn runner_matches(&self, runtime: &Runtime, runner: &AgentRunner) -> bool {
+        let config = runner.config();
+        self.chat.session_id == Some(config.session_id)
+            && config.workspace_root == runtime.workspace_root
+            && self.chat.workspace == runtime.workspace_key
+            && self.chat.model == config.model.id
+            && self.provider == config.model.provider
+            && !runner.is_cancelled()
+            && runner.mode() == self.mode
+            && config.model.retired_replacement.is_none()
+            && runtime.exact_primary_model(&self.chat.agent) == Some(&config.model)
+    }
+
+    fn permission(&self, runtime: &Runtime) -> Check<Vec<PermissionRule>> {
+        let action = PermissionAction::Subagent;
+        let target = format!("aside:{}/{}", self.provider, self.chat.model);
+        let engine = &runtime.permission_engine;
+        if engine.mode() != PermissionMode::Interactive
+            || engine.evaluate(action, &target) == PermissionEffect::Deny
+        {
+            return Err(DENIED);
+        }
+        if let Some(agent) = runtime.custom_primary_agent(&self.chat.agent) {
+            let definition = &agent.definition;
+            let allowed = match &definition.tools {
+                CustomAgentToolPolicy::Inherit => true,
+                CustomAgentToolPolicy::Allow(names) => names.iter().any(|name| name == "subagent"),
+                CustomAgentToolPolicy::Disable(names) => {
+                    !names.iter().any(|name| name == "subagent")
+                }
+            };
+            let scope = match definition.scope {
+                ConfigScope::Global => PermissionScope::Global,
+                ConfigScope::Project => PermissionScope::Project,
+            };
+            let policy = AgentPermissionPolicy::new(scope, definition.permissions.clone())
+                .map_err(|_| DENIED)?;
+            if !allowed || policy.evaluate(action, &target) == Some(PermissionEffect::Deny) {
+                return Err(DENIED);
+            }
+        }
+        Ok(engine.rules())
+    }
+}
+
+#[derive(PartialEq)]
+struct Stamp {
+    directory: WorkspaceDirectory,
+    route: Route,
+    auth: Option<AuthRevision>,
+    rules: Vec<PermissionRule>,
+    revision: Uuid,
+    horizon: Option<Uuid>,
+    body: PrivateText,
+    excerpts: usize,
+}
+
+struct Review {
+    question: Arc<Question>,
+    stamp: Stamp,
+}
+
+struct Read {
+    owner: Arc<Owner>,
+    runtime: Arc<Runtime>,
+    runner: Arc<AgentRunner>,
+    active: Option<Arc<Runtime>>,
+}
+
+// Generated placeholders and forwarded background results are never part
+// of a question. Guard checks the selected lines before JSON quoting.
+fn visible(message: &ChatWindowMessage) -> Option<(&'static str, &str)> {
+    let text = message.text.trim();
+    if message.clipped
+        || !external_text(text)
+        || text.contains("<background-result")
+        || matches!(text, "[image]" | "[PDF]")
+        || text.starts_with("[image: ")
+        || text.starts_with("[PDF: ")
+    {
+        return None;
+    }
+    let role = match message.role {
+        Role::User => "user",
+        Role::Assistant => "assistant",
+        _ => return None,
+    };
+    Some((role, &message.text))
+}
+
+impl Read {
+    fn capture(&self, question: &Question, prior: Option<Option<Uuid>>) -> Check<(Stamp, Guard)> {
+        let owner = &self.owner;
+        let target = &owner.target;
+        let runtime = &self.runtime;
+        let db = &runtime.repository;
+        let loaded = &runtime.loaded;
+        let paths = &loaded.paths;
+        if load_config(paths).map_err(|_| STALE)? != loaded.config
+            || catalog_for(paths).map_err(|_| STALE)? != loaded.catalog
+            || load_custom_agents(paths).map_err(|_| STALE)?.agents != loaded.custom_agents
+        {
+            return Err(STALE);
+        }
+        let directory = WorkspaceDirectory::open(&runtime.workspace_root).map_err(|_| STALE)?;
+        let rules = target.permission(runtime)?;
+        if let Some(active) = &self.active {
+            if active.loaded.config != loaded.config
+                || active.loaded.catalog != loaded.catalog
+                || active.loaded.custom_agents != loaded.custom_agents
+            {
+                return Err(STALE);
+            }
+            target.permission(active)?;
+        }
+        let auth = loaded
+            .auth_store()
+            .load()
+            .map_err(|_| PRIVATE)?
+            .providers
+            .get(&target.provider)
+            .map(|entry| entry.revision());
+        let guard = Guard::new(runtime, &EnvSecretStore::from_paths(paths))?;
+        let address = format!("aside:{}/{}", target.provider, target.chat.model);
+        if !guard.safe(&address)
+            || address.len() > 256
+            || address.chars().any(char::is_control)
+            || !external_text(&question.text)
+        {
+            return Err(PRIVATE);
+        }
+
+        let (row, revision, messages) = if question.include_context {
+            let history = db
+                .review_side_question(owner.session, &target.chat.workspace, target.created_at)
+                .map_err(|_| STALE)?
+                .ok_or(STALE)?;
+            (
+                history.session,
+                history.revision.ok_or(STALE)?,
+                history.messages,
+            )
+        } else {
+            let row = db
+                .get_session(owner.session)
+                .map_err(|_| STALE)?
+                .ok_or(STALE)?;
+            let revision = db.review_prompt(&row).map_err(|_| STALE)?.ok_or(STALE)?;
+            (row, revision, Vec::new())
+        };
+        let route = Route::stored(runtime, &row).map_err(|_| STALE)?;
+        if !target.matches(&row)
+            || !route.matches_runner(&row, &target.chat.agent, target.mode, &self.runner)
+        {
+            return Err(STALE);
+        }
+        // An active assistant message can still be changing. Freeze the
+        // prompt and earlier saved replies, never live deltas or future text.
+        let end = match prior {
+            Some(horizon) => match horizon {
+                Some(id) => messages.iter().position(|m| m.id == id).ok_or(STALE)? + 1,
+                None => 0,
+            },
+            None if owner.turn.is_some() => messages
+                .iter()
+                .rposition(|m| m.role == Role::User)
+                .map_or(0, |i| i + 1),
+            None => messages.len(),
+        };
+        let horizon = messages[..end].last().map(|m| m.id);
+        let (budget, output) = limits(&self.runner.config().model);
+        if output == 0 {
+            return Err(STALE);
+        }
+        let (body, excerpts) = guard.body(
+            &question.text,
+            messages[..end].iter().rev().take(128).filter_map(visible),
+            budget,
+        )?;
+        if !runtime.can_forward_verbatim(&body)
+            || !db
+                .chat_window_review_matches(owner.session, revision)
+                .unwrap_or(false)
+        {
+            return Err(STALE);
+        }
+        Ok((
+            Stamp {
+                directory,
+                route,
+                auth,
+                rules,
+                revision,
+                horizon,
+                body,
+                excerpts,
+            },
+            guard,
+        ))
+    }
+}
+
+impl AppRuntime {
+    /// A reload or destroyed webview can skip React's cleanup entirely.
+    /// Invalidate reviews synchronously. Delayed cleanup cannot revoke a
+    /// fresh review that belongs to the next document.
+    pub(crate) fn disconnect_aside(&self) {
+        let previous = self.aside_window.fetch_add(1, Ordering::AcqRel);
+        let clear = move |state: &mut Inner| {
+            if state
+                .aside
+                .as_ref()
+                .is_some_and(|slot| slot.owner.window == previous)
+            {
+                state.aside = None;
+            }
+        };
+        if let Ok(mut state) = self.inner.try_lock() {
+            clear(&mut state);
+        } else {
+            let inner = self.inner.clone();
+            tauri::async_runtime::spawn(async move {
+                let mut state = inner.lock().await;
+                clear(&mut state);
+            });
+        }
+    }
+
+    fn check_aside<'a>(&self, state: &'a Inner, owner: &Arc<Owner>) -> Check<&'a Slot> {
+        let slot = state
+            .aside
+            .as_ref()
+            .filter(|slot| Arc::ptr_eq(&slot.owner, owner))
+            .ok_or(STALE)?;
+        if owner.window != self.aside_window.load(Ordering::Acquire)
+            || !slot.owns(state)
+            || state.check_worktree_removal().is_err()
+        {
+            return Err(STALE);
+        }
+        if !self
+            .pending_permissions
+            .lock()
+            .is_ok_and(|pending| pending.is_empty())
+            || !self.questions.pending().is_empty()
+            || !self.secrets.pending().is_empty()
+        {
+            return Err(BUSY);
+        }
+        Ok(slot)
+    }
+
+    async fn inspect_aside(
+        &self,
+        owner: &Arc<Owner>,
+        question: &Arc<Question>,
+        prior: Option<&Stamp>,
+    ) -> Check<(Stamp, Guard, Arc<AgentRunner>)> {
+        let read = {
+            let state = self.inner.lock().await;
+            self.check_aside(&state, owner)?;
+            Read {
+                owner: owner.clone(),
+                runtime: state.runtime.clone().ok_or(STALE)?,
+                runner: state.runner.clone().ok_or(STALE)?,
+                active: state
+                    .running
+                    .get(&owner.session)
+                    .map(|job| job.runtime.clone()),
+            }
+        };
+        let question = question.clone();
+        let horizon = prior.map(|stamp| stamp.horizon);
+        let (mut stamp, guard, runner) = tokio::task::spawn_blocking(move || {
+            let (stamp, guard) = read.capture(&question, horizon)?;
+            Ok::<_, &'static str>((stamp, guard, read.runner))
+        })
+        .await
+        .map_err(|_| STALE)??;
+        let state = self.inner.lock().await;
+        let slot = self.check_aside(&state, owner)?;
+        let runtime = state.runtime.as_ref().ok_or(STALE)?;
+        if !stamp.directory.is_current()
+            || !runtime
+                .repository
+                .chat_window_review_matches(owner.session, stamp.revision)
+                .unwrap_or(false)
+            || owner.target.permission(runtime)? != stamp.rules
+        {
+            return Err(STALE);
+        }
+        if let Some(turn) = state.running.get(&owner.session) {
+            owner.target.permission(&turn.runtime)?;
+        }
+        // Only after dispatch may this same primary turn append messages.
+        // Recheck the original excerpts, owner, policy and sealed revision.
+        if let Some(sent) = prior {
+            if owner.turn.is_some() {
+                if slot
+                    .settled
+                    .is_some_and(|revision| revision != stamp.revision)
+                {
+                    return Err(STALE);
+                }
+                stamp.revision = sent.revision;
+            }
+        }
+        Ok((stamp, guard, runner))
+    }
+
+    pub(crate) async fn prepare_aside(
+        &self,
+        request_id: Uuid,
+        target: Target,
+        question: String,
+        include_context: bool,
+    ) -> Result<Preview, String> {
+        let question = Arc::new(Question {
+            text: PrivateText::new(question),
+            include_context,
+        });
+        if question.text.len() > 2048 || question.text.trim().is_empty() {
+            return Err("Enter a side question up to 2 KiB.".to_owned());
+        }
+        let window = self.aside_window.load(Ordering::Acquire);
+        let owner = {
+            let mut state = self.inner.lock().await;
+            if self.aside_window.load(Ordering::Acquire) != window {
+                return Err(STALE.into());
+            }
+            if state.aside.as_ref().is_some_and(|slot| {
+                slot.owner.window == window
+                    && slot.owns(&state)
+                    && matches!(&slot.phase,Phase::Sending(cancel) if !cancel.is_closed())
+            }) {
+                return Err(BUSY.into());
+            }
+            let owner = Arc::new(Owner {
+                window,
+                request: request_id,
+                nonce: Uuid::new_v4(),
+                session: target.chat.session_id.ok_or(STALE)?,
+                target,
+                runtime: Arc::downgrade(state.runtime.as_ref().ok_or(STALE)?),
+                runner: Arc::downgrade(state.runner.as_ref().ok_or(STALE)?),
+                turn: state.displayed_turn_id(),
+            });
+            let slot = Slot {
+                owner: owner.clone(),
+                phase: Phase::Preparing,
+                settled: None,
+            };
+            if !slot.owns(&state) {
+                return Err(STALE.into());
+            }
+            state.aside = Some(slot);
+            owner
+        };
+        let result = self.inspect_aside(&owner, &question, None).await;
+        let mut state = self.inner.lock().await;
+        self.check_aside(&state, &owner)?;
+        let (stamp, _, runner) = match result {
+            Ok(value) => value,
+            Err(reason) => {
+                state.aside = None;
+                return Err(reason.into());
+            }
+        };
+        let model = &runner.config().model;
+        let preview = Preview {
+            review_id: owner.nonce,
+            session_id: owner.session,
+            provider: model.provider.clone(),
+            model: model.id.clone(),
+            body: stamp.body.to_string(),
+            excerpts: stamp.excerpts,
+            output_limit: limits(model).1,
+            input_cost_per_mtok: model.input_cost_per_mtok,
+            output_cost_per_mtok: model.output_cost_per_mtok,
+        };
+        state.aside.as_mut().ok_or(STALE)?.phase =
+            Phase::Reviewed(Box::new(Review { question, stamp }));
+        Ok(preview)
+    }
+
+    async fn dispatch_aside(&self, owner: &Arc<Owner>, approved: &Review) -> Check<String> {
+        let (fresh, guard, runner) = self.inspect_aside(owner, &approved.question, None).await?;
+        if approved.stamp != fresh || !approved.stamp.directory.is_current() {
+            return Err(STALE);
+        }
+        let config = runner.config();
+        let provider = config.provider.as_ref();
+        let model = &config.model;
+        let answer = {
+            let mut meter = AuxiliaryMeter::new(
+                owner.session,
+                AuxiliaryKind::Aside,
+                model,
+                provider,
+                config.store.as_ref(),
+                &config.events,
+            );
+            collect(provider, owner.session, model, &fresh.body, &mut meter).await?
+        };
+        let (after, current, _) = self
+            .inspect_aside(owner, &approved.question, Some(&fresh))
+            .await?;
+        if after != fresh {
+            return Err(STALE);
+        }
+        if !guard.safe(&answer) || !current.safe(&answer) {
+            return Err(PRIVATE);
+        }
+        Ok(answer.to_string())
+    }
+
+    pub(crate) async fn ask_aside(
+        &self,
+        request_id: Uuid,
+        review_id: Uuid,
+    ) -> Result<String, String> {
+        let (cancel, stopped) = oneshot::channel();
+        let (owner, review) = {
+            let mut state = self.inner.lock().await;
+            let slot = state
+                .aside
+                .as_mut()
+                .filter(|slot| {
+                    slot.owner.request == request_id
+                        && slot.owner.nonce == review_id
+                        && matches!(slot.phase, Phase::Reviewed(_))
+                })
+                .ok_or(STALE)?;
+            // Consume before any await, including validation failures. Retries
+            // must see and approve a new body and cost review.
+            let Phase::Reviewed(review) =
+                std::mem::replace(&mut slot.phase, Phase::Sending(cancel))
+            else {
+                return Err(STALE.into());
+            };
+            (slot.owner.clone(), review)
+        };
+        let result = tokio::select! {
+            biased;
+            _ = stopped => Err(CANCELLED),
+            value = self.dispatch_aside(&owner,&review) => value,
+        };
+        let mut state = self.inner.lock().await;
+        if !state
+            .aside
+            .as_ref()
+            .is_some_and(|slot| Arc::ptr_eq(&slot.owner, &owner))
+        {
+            return Err(CANCELLED.into());
+        }
+        let checked = self.check_aside(&state, &owner).map(|_| ());
+        state.aside = None;
+        checked?;
+        result.map_err(str::to_owned)
+    }
+
+    pub(crate) async fn cancel_aside(&self, request_id: Uuid) -> bool {
+        let mut state = self.inner.lock().await;
+        if state
+            .aside
+            .as_ref()
+            .is_some_and(|slot| slot.owner.request == request_id)
+        {
+            // Dropping the sender interrupts only this transport. The main
+            // runner and its permissions remain independent.
+            state.aside = None;
+            return true;
+        }
+        false
+    }
+}

@@ -9,10 +9,30 @@ use opencode_storage::repository::ChatWindowMessage;
 use std::sync::{Arc, Weak};
 use uuid::Uuid;
 
+/// A local side question can never become a stored prompt, even through
+/// an older client, a restored queue, or an external window.
+pub(super) fn side_question(text: &str) -> bool {
+    let separator = |c: char| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(c,
+                '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+            )
+    };
+    text.trim_start_matches(separator)
+        .split(|c: char| separator(c) || c == '=')
+        .next()
+        .is_some_and(|word| word.eq_ignore_ascii_case("/btw"))
+}
+
 /// Setup commands may contain credentials. Never pass them through a
 /// literal text transport, including when the caller bypasses the UI.
 pub(crate) fn external_text(text: &str) -> bool {
-    if text.len() > 2 * 1024 * 1024 || text.trim().is_empty() || text.contains('\0') {
+    if text.len() > 2 * 1024 * 1024
+        || side_question(text)
+        || text.trim().is_empty()
+        || text.contains('\0')
+    {
         return false;
     }
     let command = text

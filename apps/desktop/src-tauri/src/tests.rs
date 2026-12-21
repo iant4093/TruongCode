@@ -4318,7 +4318,9 @@ async fn browser_ipc_validates_policy_bounds_and_clean_errors_before_a_page_exis
             "error": null,
             "zoom": 1.0,
             "tabs": [],
-            "active_tab_id": null
+            "active_tab_id": null,
+            "navigation": null,
+            "sequence": 1
         })
     );
 
@@ -4343,6 +4345,8 @@ async fn browser_ipc_validates_policy_bounds_and_clean_errors_before_a_page_exis
         );
     }
     let after_blocked = invoke_ipc(&webview, "browser_state", json!({})).expect("state");
+    assert_eq!(after_blocked["sequence"], 2);
+    assert_eq!(after_blocked["navigation"], serde_json::Value::Null);
     assert_eq!(
         after_blocked["page_open"], false,
         "rejected URLs never create a page"
@@ -36499,6 +36503,7 @@ async fn context_policy_follows_the_selected_runner_without_creating_one_for_a_d
 }
 
 mod archive_replay;
+mod aside;
 mod chat_window;
 mod closed_tabs;
 mod draft_picks;

@@ -670,6 +670,7 @@ mod permission;
 #[path = "pins.rs"]
 pub(super) mod pins;
 mod recall;
+mod replay;
 #[path = "scrollbar.rs"]
 pub(super) mod scrollbar;
 #[path = "workers.rs"]
@@ -1379,6 +1380,8 @@ struct VariantRequest {
 pub struct AppState {
     /// Affects display only. The runner and fork paths use stored history.
     pub(crate) mini_replay: Option<usize>,
+    pub(super) mini_quiet: bool,
+    pub(super) mini_inspect: bool,
     /// A completed local ! command is being reviewed on Mini's private screen.
     pub(super) mini_shell_review: bool,
     /// Only a regular, unmodified primary Build turn may inspect live shells.
@@ -1455,6 +1458,9 @@ pub struct AppState {
     pub turn_finished_seen: bool,
     /// Scrollable transcript entries.
     pub transcript: Vec<TranscriptEntry>,
+    /// Durable row identities whose text must not be re-applied by a
+    /// delayed event after a switch, restore, or lost-event repair.
+    restored_rows: HashSet<Uuid>,
     /// Whether the transcript sticks to the latest line.
     pub follow_latest: bool,
     /// Resolve a logical message against the next frame's wrapped lines.
@@ -1583,6 +1589,8 @@ impl AppState {
             .unwrap_or_else(|| workspace_root.display().to_string());
         Self {
             mini_replay: None,
+            mini_quiet: false,
+            mini_inspect: false,
             mini_shell_review: false,
             shell_turn: None,
             live_tab_job: None,
@@ -1626,6 +1634,7 @@ impl AppState {
             last_stop: None,
             turn_finished_seen: true,
             transcript: Vec::new(),
+            restored_rows: HashSet::new(),
             follow_latest: true,
             pending_jump: None,
             navigation_cursor: None,
@@ -1843,6 +1852,7 @@ impl AppState {
         }
         self.user_shell = UserShell::Off;
         self.mini_shell_review = false;
+        self.mini_inspect = false;
         self.followups.pause();
         self.live_tab_job = None;
         self.aside_turn = None;
@@ -1860,6 +1870,7 @@ impl AppState {
         self.transcript_epoch = self.transcript_epoch.wrapping_add(1);
         self.scrollbar_input = None;
         self.transcript.clear();
+        self.restored_rows.clear();
         self.mini_turn = None;
         self.media_history = Default::default();
         self.folded_summaries.clear();
@@ -1935,6 +1946,9 @@ impl AppState {
         // large outputs or images. A missing batch cannot consume a later one.
         let mut pending: HashMap<_, VecDeque<_>> = HashMap::new();
         for message in messages {
+            if self.session_id == Some(message.session_id) {
+                self.restored_rows.insert(message.id);
+            }
             self.restore_usage(message);
             let mut first_call = true;
             if matches!(message.role, Role::System | Role::User)
@@ -2094,6 +2108,9 @@ impl AppState {
         if let (Some(current), Some(event_session)) = (self.session_id, event_session(event)) {
             self.tabs.observe(event, current, event_session);
             if current != event_session {
+                return;
+            }
+            if self.already_restored(event) {
                 return;
             }
             self.debug.observe(event);
@@ -2383,17 +2400,22 @@ impl AppState {
             // Display forwarded prompts and steers only when persisted.
             // Neither belongs in the user's draft or recall list.
             AgentEvent::ExternalPrompt {
+                message_id,
                 text,
                 workspace_path,
                 ..
             } if self.busy
                 && *workspace_path == opencode_core::normalize_path(&self.workspace_root) =>
             {
+                self.restored_rows.insert(*message_id);
                 self.transcript
                     .push(TranscriptEntry::User { text: text.clone() });
             }
             AgentEvent::ExternalPrompt { .. } => {}
-            AgentEvent::SteerInjected { text, .. } => {
+            AgentEvent::SteerInjected {
+                text, message_id, ..
+            } => {
+                self.restored_rows.insert(*message_id);
                 self.transcript
                     .push(TranscriptEntry::User { text: text.clone() });
             }

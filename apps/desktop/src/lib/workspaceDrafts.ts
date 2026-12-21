@@ -1,4 +1,4 @@
-import { isSetupCommand } from './secretCommands';
+import { isPrivateCommand } from './secretCommands';
 import type { ReasoningVariantId } from '../contract';
 import { isAccessMode, loadAccessModes, saveAccessModes, type AccessMode } from './accessMode';
 import { loadDrafts, MAX_DRAFT_LENGTH, MAX_DRAFT_ENTRIES, saveDrafts } from './drafts';
@@ -75,7 +75,7 @@ function choice(raw: unknown): DraftChoice | undefined {
 function content(raw: unknown, legacy = false): DraftContent | undefined {
   if (!record(raw)) return;
   const text = typeof raw.text === 'string' && raw.text.length <= MAX_DRAFT_LENGTH &&
-    !isSetupCommand(raw.text) ? raw.text : '';
+    !isPrivateCommand(raw.text) ? raw.text : '';
   const items = parseQueueStore({ version: 1, queues: { new: raw.queue } }).new
     ?.filter((item) => identifier(item.id));
   const queue = legacy ? items?.map(({ id, text, createdAt }) => ({ id, text, createdAt })) : items;

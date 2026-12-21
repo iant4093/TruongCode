@@ -486,7 +486,11 @@ fn render_status(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            if state.mini_replay.is_some() {
+            if state.quiet_mini() {
+                "mini quiet · F12 all"
+            } else if state.mini_inspect && state.mini_quiet {
+                "mini all · F12 quiet"
+            } else if state.mini_replay.is_some() {
                 "mini"
             } else {
                 "opencode-rs"
@@ -838,6 +842,8 @@ fn transcript_layout(
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut card_ranges: Vec<(usize, usize)> = Vec::new();
     let total_entries = state.transcript.len();
+    let quiet = state.quiet_mini();
+    let hidden = quiet.then(|| super::mini::quiet::hidden(state, 0, total_entries));
     let body_lines = |text: &str, width| {
         if state.view.markdown_source {
             render_text_block(text, width, theme.base(), &[])
@@ -854,7 +860,12 @@ fn transcript_layout(
         if !out.is_empty() && !compact {
             out.push(Line::default());
         }
-        if let Some(group) = state.activity_group(index, card_ranges.len()) {
+        let group = if quiet {
+            None
+        } else {
+            state.activity_group(index, card_ranges.len())
+        };
+        if let Some(group) = group {
             let line = out.len();
             let title = if group.low { "Activity" } else { "Explored" };
             let summary = format!("  ▸ {title} · {}", group.summary);
@@ -878,6 +889,9 @@ fn transcript_layout(
                     &[Span::styled("› ", Style::new().fg(theme.user))],
                 ));
             }
+            TranscriptEntry::Assistant { message_id, .. }
+                if hidden.as_ref().is_some_and(|ids| ids.contains(message_id)) => {}
+            TranscriptEntry::Reasoning { .. } if quiet => {}
             TranscriptEntry::Assistant { message_id, text } if compact => {
                 let mut body = body_lines(text, width.saturating_sub(2).max(1));
                 if state.busy && is_last && state.stream_assistant == Some(*message_id) {
@@ -965,7 +979,15 @@ fn transcript_layout(
                 let ordinal = card_ranges.len();
                 let start = out.len();
                 let selected = state.selected_tool == Some(ordinal);
-                render_tool_card(&mut out, card, state, selected, width, theme);
+                // Keep ordinal positions so explicit tool navigation can
+                // still inspect any hidden card, including failed calls.
+                if !quiet
+                    || selected
+                    || card.status == ToolStatus::Error
+                    || card.message_id.is_none()
+                {
+                    render_tool_card(&mut out, card, state, selected, width, theme);
+                }
                 card_ranges.push((start, out.len()));
             }
             TranscriptEntry::TurnSummary(summary) => {

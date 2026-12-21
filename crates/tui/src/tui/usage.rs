@@ -118,6 +118,10 @@ impl Usage {
         }
     }
 
+    pub(super) fn has_compaction(&self, cutoff: Uuid) -> bool {
+        self.summaries.contains(&cutoff)
+    }
+
     pub(super) fn compacted(&mut self, cutoff: Uuid) {
         if self.summaries.insert(cutoff) {
             self.latest = Latest::Compacted;

@@ -80,6 +80,39 @@ fn worker_efforts(model: &ModelSpec) -> impl Iterator<Item = ReasoningEffort> {
         .filter(|level| *level != ReasoningEffort::Persistent)
 }
 
+// Report only explicitly configured input capabilities. In particular an
+// absent or replaced catalog route says nothing about a gateway's PDF fees.
+fn media_summary(model: &ModelSpec) -> Option<String> {
+    use opencode_core::PdfInput;
+    let media = model.input_media.as_ref()?;
+    let mut notes = Vec::new();
+    if let Some(images) = &media.images {
+        if images.is_empty() {
+            notes.push("no images".into());
+        } else {
+            notes.push(
+                images
+                    .iter()
+                    .map(|kind| kind.mime())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+        }
+    }
+    if let Some(pdf) = media.pdf {
+        notes.push(
+            match pdf {
+                PdfInput::Native => "inline PDF",
+                PdfInput::Parsed => "PDF extraction",
+                PdfInput::Gateway => "PDF via gateway (parsing may cost extra)",
+                PdfInput::Unsupported => "no PDF",
+            }
+            .into(),
+        );
+    }
+    (!notes.is_empty()).then(|| notes.join(" · "))
+}
+
 impl ChildModelResolver for CatalogModels {
     fn models(&self) -> Vec<String> {
         let mut available = BTreeMap::new();
@@ -107,6 +140,11 @@ impl ChildModelResolver for CatalogModels {
         choices.into_iter().map(|(_, name)| name).collect()
     }
 
+    fn provider_id(&self, id: &str) -> Option<&str> {
+        let index = self.routes.get(id).copied().flatten()?;
+        Some(&self.catalog.models[index].provider)
+    }
+
     fn describe(&self, id: &str) -> Option<String> {
         let index = self.routes.get(id).copied().flatten()?;
         let model = &self.catalog.models[index];
@@ -127,6 +165,10 @@ impl ChildModelResolver for CatalogModels {
                 description.push_str(" #");
                 description.push_str(effort.as_str());
             }
+        }
+        if let Some(media) = media_summary(model) {
+            description.push_str(" · ");
+            description.push_str(&media);
         }
         Some(description)
     }
@@ -217,6 +259,41 @@ impl ChildModelResolver for CatalogModels {
 mod tests {
     use super::*;
     use opencode_integrations::config::load_model_catalog;
+
+    #[test]
+    fn model_notes_distinguish_unknown_disabled_and_gateway_media() {
+        use opencode_core::{ImageInput, InputMedia, PdfInput};
+        let catalog = load_model_catalog(None).unwrap();
+        let mut model = catalog.model("gpt-6.3-astra").unwrap().clone();
+        model.input_media = None;
+        assert_eq!(media_summary(&model), None);
+        model.input_media = Some(InputMedia::default());
+        assert_eq!(media_summary(&model), None);
+        for (input, phrase) in [
+            (PdfInput::Native, "inline PDF"),
+            (PdfInput::Unsupported, "no PDF"),
+            (
+                PdfInput::Gateway,
+                "PDF via gateway (parsing may cost extra)",
+            ),
+            (PdfInput::Parsed, "PDF extraction"),
+        ] {
+            model.input_media = Some(InputMedia {
+                pdf: Some(input),
+                images: Some([ImageInput::Png, ImageInput::Webp].into()),
+                ..Default::default()
+            });
+            assert_eq!(
+                media_summary(&model).unwrap(),
+                format!("image/png, image/webp · {phrase}")
+            );
+        }
+        model.input_media = Some(InputMedia {
+            images: Some(Default::default()),
+            ..Default::default()
+        });
+        assert_eq!(media_summary(&model).as_deref(), Some("no images"));
+    }
 
     #[test]
     fn bundled_model_routes_have_unambiguous_spellings_for_each_provider() {

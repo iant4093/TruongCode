@@ -73,6 +73,12 @@ pub struct MiniArgs {
     /// use full screen automatically. Combine with --no-replay for new replies only.
     #[arg(long)]
     pub scrollback: bool,
+    /// Wait for final answers and hide tool steps. F12 reviews the transcript.
+    ///
+    /// This view keeps approvals, failures and explicit usage settings visible.
+    /// It does not enable terminal scrollback or change saved display settings.
+    #[arg(long)]
+    pub quiet: bool,
     /// Maximum number of recent messages to display when replaying.
     #[arg(long, default_value = "200", value_name = "N")]
     pub replay_limit: std::num::NonZeroUsize,
@@ -98,6 +104,13 @@ pub(super) async fn launch(args: InteractiveArgs, auto: bool) -> Result<i32, Cli
     Box::pin(launch_with_layout(args, None, auto)).await
 }
 
+#[derive(Clone, Copy)]
+struct MiniLayout {
+    replay: usize,
+    scrollback: bool,
+    quiet: bool,
+}
+
 pub(super) async fn launch_mini(args: MiniArgs) -> Result<i32, CliError> {
     let limit = if args.no_replay {
         0
@@ -106,7 +119,11 @@ pub(super) async fn launch_mini(args: MiniArgs) -> Result<i32, CliError> {
     };
     Box::pin(launch_with_layout(
         args.interactive,
-        Some((limit, args.scrollback)),
+        Some(MiniLayout {
+            replay: limit,
+            scrollback: args.scrollback,
+            quiet: args.quiet,
+        }),
         false,
     ))
     .await
@@ -114,7 +131,7 @@ pub(super) async fn launch_mini(args: MiniArgs) -> Result<i32, CliError> {
 
 async fn launch_with_layout(
     args: InteractiveArgs,
-    mini: Option<(usize, bool)>,
+    mini: Option<MiniLayout>,
     auto: bool,
 ) -> Result<i32, CliError> {
     let root = match args.directory {
@@ -148,8 +165,9 @@ async fn launch_with_layout(
     } else {
         args.color
     };
-    options.mini_replay = mini.map(|(limit, _)| limit);
-    options.mini_scrollback = mini.is_some_and(|(_, scrollback)| scrollback);
+    options.mini_replay = mini.map(|layout| layout.replay);
+    options.mini_scrollback = mini.is_some_and(|layout| layout.scrollback);
+    options.mini_quiet = mini.is_some_and(|layout| layout.quiet);
     options.auto_approve = auto;
     let runtime_options = options.runtime_options().with_repository(repository);
     tui::terminal::install_panic_hook();

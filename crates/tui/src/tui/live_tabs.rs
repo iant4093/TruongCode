@@ -258,6 +258,7 @@ impl Host {
         mem::swap(&mut self.live_tabs, &mut next.live_tabs);
         mem::swap(self, &mut next);
         self.state.tabs.running.remove(&row.id);
+        self.state.session_title.clone_from(&row.title);
         self.state.enter_tab(&row);
         self.state.reset_interrupt();
         self.state.leader_at = None;
@@ -321,17 +322,17 @@ impl Host {
                 continue;
             };
             if validate {
-                let valid = peer
+                let current = peer
                     .runtime
                     .repository
                     .get_session(id)
                     .ok()
                     .flatten()
-                    .is_some_and(|row| {
-                        peer.tab_owner_matches(&row)
-                            && self.state.tabs.find(id).is_some_and(|tab| tab.owns(&row))
+                    .filter(|row| {
+                        peer.tab_owner_matches(row)
+                            && self.state.tabs.find(id).is_some_and(|tab| tab.owns(row))
                     });
-                if !valid {
+                let Some(row) = current else {
                     peer.cancel_active_work();
                     self.live_tabs.remove(&id);
                     self.state.tabs.running.remove(&id);
@@ -341,9 +342,33 @@ impl Host {
                     );
                     dirty = true;
                     continue;
+                };
+                if peer.state.session_title != row.title {
+                    peer.state.session_title.clone_from(&row.title);
+                }
+                if self
+                    .state
+                    .tabs
+                    .find(id)
+                    .is_some_and(|tab| tab.title != crate::tui::tabs::title_text(&row.title))
+                {
+                    self.state.tabs.rename(&row);
+                    dirty = true;
                 }
             }
             peer.poll_hidden_turn().await;
+            // A title can arrive in the same batch as the final event,
+            // before the next periodic owner check or even peer removal.
+            if self.state.tabs.find(id).is_some_and(|tab| {
+                tab.title != crate::tui::tabs::title_text(&peer.state.session_title)
+            }) {
+                if let Ok(Some(row)) = peer.runtime.repository.get_session(id) {
+                    if peer.tab_owner_matches(&row) {
+                        self.state.tabs.rename(&row);
+                        dirty = true;
+                    }
+                }
+            }
             let activity = peer.activity();
             let done = peer.active_job.is_none();
             let old = self.state.tabs.running.get(&id);

@@ -3,6 +3,7 @@
 //! non-editable footer is repainted on the normal terminal surface.
 mod footer;
 mod history;
+pub(super) mod quiet;
 pub(super) mod summary;
 
 #[cfg(test)]
@@ -127,6 +128,16 @@ impl Surface {
         {
             return false;
         }
+        if state.mini_quiet
+            && !self.primary
+            && !self.review
+            && !state.mini_shell_review
+            && (self.history.full() || self.size.is_some_and(|size| !Self::fits(size)))
+        {
+            // Let F12 inspect the private transcript even when the normal
+            // terminal is too small or its scrollback limit was reached.
+            return false;
+        }
         self.editing = false;
         let closing_shell = std::mem::take(&mut state.mini_shell_review);
         if closing_shell {
@@ -134,6 +145,7 @@ impl Surface {
         }
         state.reset_interrupt();
         self.review = self.primary && !closing_shell;
+        state.mini_inspect = state.mini_quiet && self.review;
         if !self.review {
             state.follow_latest();
             state.selected_tool = None;
@@ -145,14 +157,18 @@ impl Surface {
         self.size != Some(size)
     }
 
+    fn fits(size: Size) -> bool {
+        size.width >= 40 && size.height >= 6
+    }
+
     fn eligible(&self, state: &AppState, size: Size) -> bool {
         self.home(state)
             && !self.review
+            && !state.mini_inspect
             && !state.mini_shell_review
             && !self.editing
             && !self.history.full()
-            && size.width >= 40
-            && size.height >= 6
+            && Self::fits(size)
             && state.overlay.is_none()
             && state.prompt_available()
             && state.composer.is_empty()

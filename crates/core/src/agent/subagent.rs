@@ -863,6 +863,7 @@ struct SubagentArgs {
     ids: Option<Vec<String>>,
     timeout_ms: Option<u64>,
     query: Option<String>,
+    provider: Option<String>,
     limit: Option<usize>,
     offset: Option<usize>,
     description: Option<String>,
@@ -931,7 +932,8 @@ impl Tool for SubagentTool {
                     "description":{"type":"string","description":"Optional short title for a new child session. With background=true, provide a description or a thread name."},
                     "sessionID":{"type":"string","description":"Direct worker ID from a background launch or list. With prompt, steer the running worker or continue its collected answer with the same agent and model. Also valid for wait, steer and cancel. Do not combine with thread, ids or resume."},
                     "include_session_ids":{"type":"boolean","description":"With action=list, include the sessionID for each worker."},
-                    "query":{"type":"string","description":"Filter action=models by a provider or model name fragment."},
+                    "query":{"type":"string","description":"For action=models, match every space-separated term in the provider and model ID, in any order."},
+                    "provider":{"type":"string","maxLength":256,"description":"For action=models only, filter by exact serving provider ID, independent of model vendor or case."},
                     "limit":{"type":"integer","minimum":1,"maximum":50,"description":"Model list page size (default 20)."},
                     "offset":{"type":"integer","minimum":1,"description":"1-based model list position."},
                     "background":{"type":"boolean","description":"Run a named worker concurrently during this turn. Up to four outstanding. Work independently, then wait before finishing."},
@@ -991,10 +993,13 @@ impl Tool for SubagentTool {
             ));
         }
         if args.action != Action::Models
-            && (args.query.is_some() || args.offset.is_some() || args.limit.is_some())
+            && (args.query.is_some()
+                || args.provider.is_some()
+                || args.offset.is_some()
+                || args.limit.is_some())
         {
             return Err(ToolError::InvalidArguments(
-                "Use query, offset and limit only with action=models.".into(),
+                "Use query, provider, offset and limit only with action=models.".into(),
             ));
         }
         if let Some(title) = &args.description {
@@ -1252,6 +1257,7 @@ impl SubagentTool {
                 return super::child_models::page(
                     resolver.as_ref(),
                     args.query.as_deref(),
+                    args.provider.as_deref(),
                     args.offset,
                     args.limit,
                 );

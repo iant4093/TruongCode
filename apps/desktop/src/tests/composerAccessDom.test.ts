@@ -283,6 +283,7 @@ describe('Composer — per-chat access control (T60)', () => {
       'terminal',
       'mcp',
       'reload',
+      'btw',
     ]);
   });
 });

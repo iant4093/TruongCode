@@ -143,11 +143,13 @@ export interface BrowserPanelProps {
   active: boolean;
   /** T53: add a selected-page-text quote card to the composer (App's
    * `handleAddQuote`: normalize/cap/dedupe/limit + focus the composer). */
-  onQuote?: (draft: QuoteDraft) => void;
+  onQuote?: (draft: QuoteDraft) => void | boolean;
+  /** A workspace/chat/draft change retires a pending page selection. */
+  quoteScope?: string;
   onClose: () => void;
 }
 
-export const BrowserPanel = memo(function BrowserPanel({ open, active, onQuote, onClose }: BrowserPanelProps) {
+export const BrowserPanel = memo(function BrowserPanel({ open, active, onQuote, quoteScope, onClose }: BrowserPanelProps) {
   const [browser, setBrowser] = useState<BrowserState>(EMPTY_BROWSER_STATE);
   const [draft, setDraft] = useState('');
   const [editing, setEditing] = useState(false);
@@ -233,10 +235,25 @@ export const BrowserPanel = memo(function BrowserPanel({ open, active, onQuote, 
     activeRef.current = active;
   }, [active]);
 
+  const selectionTicket = useRef(0);
+  const controlTicket = useRef(0);
+  useLayoutEffect(() => {
+    // Invalidate even if the old chat or overlay is back before IPC settles.
+    return () => { selectionTicket.current += 1; controlTicket.current += 1; };
+  }, [open, active, visible, domBlocked, quoteScope]);
+
   const commit = useCallback((next: BrowserState, syncDraft = true) => {
+    const current = browserRef.current;
+    if (current.sequence !== undefined &&
+        (next.sequence === undefined || next.sequence <= current.sequence)) return false;
+    if (next.active_tab_id !== current.active_tab_id || next.navigation !== current.navigation ||
+        next.page_open !== current.page_open || next.loading !== current.loading || next.url !== current.url) {
+      selectionTicket.current += 1;
+    }
     browserRef.current = next;
     setBrowser(next);
     if (syncDraft && !editingRef.current) setDraft(next.url);
+    return true;
   }, []);
 
   // Initial state + live `browser-state` events (page loads, titles, blocked
@@ -246,27 +263,30 @@ export const BrowserPanel = memo(function BrowserPanel({ open, active, onQuote, 
     let disposed = false;
     let unlisten: (() => void) | null = null;
     let receivedEvent = false;
-    getBrowserState()
-      .then((next) => {
-        if (!disposed && !receivedEvent) {
-          commit(next);
+    // Register before taking the snapshot. A navigation could otherwise
+    // finish after the read but before the native listener was installed.
+    void (async () => {
+      try {
+        const off = await listenBrowserState((next) => {
+          if (disposed || !commit(next)) return;
+          receivedEvent = true;
+          setTabsLoaded(true);
+        });
+        if (disposed) { off(); return; }
+        unlisten = off;
+      } catch {
+        // Keep initial navigation usable if the event bridge is unavailable.
+      }
+      if (disposed) return;
+      try {
+        const next = await getBrowserState();
+        if (!disposed && (!receivedEvent || next.sequence !== undefined) && commit(next)) {
           setTabsLoaded(true);
         }
-      })
-      .catch((reason: unknown) => {
+      } catch (reason: unknown) {
         if (!disposed && !receivedEvent) setError(describeBrowserError(reason));
-      });
-    void listenBrowserState((next) => {
-      if (disposed) return;
-      receivedEvent = true;
-      commit(next);
-      setTabsLoaded(true);
-    })
-      .then((fn) => {
-        if (disposed) fn();
-        else unlisten = fn;
-      })
-      .catch(() => undefined);
+      }
+    })();
     return () => {
       disposed = true;
       unlisten?.();
@@ -284,9 +304,8 @@ export const BrowserPanel = memo(function BrowserPanel({ open, active, onQuote, 
     openBrowserTab()
       .then((next) => {
         autoOpenRef.current = false;
-        if (next.tabs.length > 0) {
-          commit(next);
-          if (!next.page_open) inputRef.current?.focus();
+        if (next.tabs.length > 0 && commit(next)) {
+          if (!next.page_open && canPollRef.current && !editingRef.current) inputRef.current?.focus();
         }
       })
       .catch((reason: unknown) => {
@@ -741,6 +760,20 @@ export const BrowserPanel = memo(function BrowserPanel({ open, active, onQuote, 
     };
   }, [open, visible]);
 
+  // A late reply may carry newer native state, but it must never reclaim
+  // focus, replace a fresh address edit or report an old page's error.
+  const beginControl = useCallback(() => {
+    const ticket = ++controlTicket.current;
+    const before = browserRef.current;
+    selectionTicket.current += 1;
+    return {
+      active: () => ticket === controlTicket.current && canPollRef.current && !domBlockedRef.current,
+      samePage: () => ticket === controlTicket.current &&
+        before.active_tab_id === browserRef.current.active_tab_id &&
+        before.navigation === browserRef.current.navigation,
+    };
+  }, []);
+
   const submitUrl = useCallback(
     async (event?: FormEvent) => {
       event?.preventDefault();
@@ -754,25 +787,28 @@ export const BrowserPanel = memo(function BrowserPanel({ open, active, onQuote, 
       setDismissedError(null);
       editingRef.current = false;
       setEditing(false);
+      const control = beginControl();
       try {
         const next = await navigateBrowser(result.url);
-        commit(next, false);
+        if (!commit(next, false) || !control.active()) return;
         setDraft(next.url.length > 0 ? next.url : result.url);
         if (isTauri()) void focusBrowser().catch(() => undefined);
       } catch (reason: unknown) {
+        if (!control.samePage()) return;
         setError(describeBrowserError(reason));
         editingRef.current = true;
         setEditing(true);
         inputRef.current?.focus();
       }
     },
-    [commit, draft],
+    [beginControl, commit, draft],
   );
 
   const runControl = useCallback(
     async (action: 'back' | 'forward' | 'reload' | 'stop') => {
       setError('');
       setDismissedError(null);
+      const control = beginControl();
       try {
         const next =
           action === 'back'
@@ -782,13 +818,14 @@ export const BrowserPanel = memo(function BrowserPanel({ open, active, onQuote, 
               : action === 'reload'
                 ? await browserReload()
                 : await browserStop();
-        commit(next);
+        if (!commit(next) || !control.active()) return;
         if (action !== 'stop' && isTauri()) void focusBrowser().catch(() => undefined);
       } catch (reason: unknown) {
+        if (!control.samePage()) return;
         setError(describeBrowserError(reason));
       }
     },
-    [commit],
+    [beginControl, commit],
   );
 
   const externalUrl = externalBrowserUrl(browser.url);
@@ -810,48 +847,54 @@ export const BrowserPanel = memo(function BrowserPanel({ open, active, onQuote, 
       if (tabId === browserRef.current.active_tab_id) return;
       setError('');
       setDismissedError(null);
+      const control = beginControl();
       try {
         const next = await focusBrowserTab(tabId);
-        commit(next);
+        if (!commit(next) || !control.active()) return;
         if (next.page_open) void focusBrowser().catch(() => undefined);
         else inputRef.current?.focus();
       } catch (reason: unknown) {
+        if (!control.samePage()) return;
         setError(describeBrowserError(reason));
       }
     },
-    [commit],
+    [beginControl, commit],
   );
 
   const closeTab = useCallback(
     async (tabId: string) => {
       setError('');
       setDismissedError(null);
+      const control = beginControl();
       try {
         const next = await closeBrowserTab(tabId);
-        commit(next);
+        if (!commit(next) || !control.active()) return;
         // The close control disappears with the tab: move keyboard focus to the
         // new active page, or to the URL bar when that tab is blank.
         if (next.page_open) void focusBrowser().catch(() => undefined);
         else inputRef.current?.focus();
       } catch (reason: unknown) {
+        if (!control.samePage()) return;
         setError(describeBrowserError(reason));
       }
     },
-    [commit],
+    [beginControl, commit],
   );
 
   const addTab = useCallback(async () => {
     setError('');
     setDismissedError(null);
+    const control = beginControl();
     try {
       const next = await openBrowserTab();
-      commit(next, false);
-      setDraft('');
+      if (!commit(next, false) || !control.active()) return;
+      setDraft(next.url);
       inputRef.current?.focus();
     } catch (reason: unknown) {
+      if (!control.samePage()) return;
       setError(describeBrowserError(reason));
     }
-  }, [commit]);
+  }, [beginControl, commit]);
 
   // T53: native page zoom on the active tab (backend steps 50%..=200% via
   // Tauri's `Webview::set_zoom`; the tab keeps its own zoom across switches).
@@ -872,21 +915,28 @@ export const BrowserPanel = memo(function BrowserPanel({ open, active, onQuote, 
   // (`Select text in the page first.`); otherwise App's `handleAddQuote` adds a
   // `Browser · <host>` card, caps at 1200 chars, and focuses the composer.
   const quoteSelection = useCallback(async () => {
-    if (!isTauri() || !browserRef.current.page_open) return;
+    const state = browserRef.current;
+    if (!onQuote || !canPollRef.current || domBlockedRef.current || !state.page_open ||
+        state.loading || !state.active_tab_id || state.navigation == null) return;
+    const page = { tab_id: state.active_tab_id, navigation: state.navigation, url: state.url };
+    const ticket = ++selectionTicket.current;
+    const current = () => ticket === selectionTicket.current && canPollRef.current &&
+      !domBlockedRef.current;
     setNotice('');
     try {
-      const selection = await readBrowserSelection();
+      const selection = await readBrowserSelection(page);
+      if (!current() || selection.url !== page.url) return;
       const draft = browserSelectionQuote(selection);
       if (draft === null) {
         setNotice(BROWSER_EMPTY_SELECTION_NOTICE);
         return;
       }
-      onQuote?.(draft);
-      // The card is the capture: drop the page selection so the page returns
-      // to its normal look (the find bar, if open, keeps its cursor).
-      void clearBrowserSelection().catch(() => undefined);
+      // A duplicate, rejected or stale quote must not clear a selection.
+      if (onQuote(draft) !== false && current()) {
+        void clearBrowserSelection(page).catch(() => undefined);
+      }
     } catch (reason: unknown) {
-      setNotice(describeBrowserError(reason));
+      if (current()) setNotice(describeBrowserError(reason));
     }
   }, [onQuote]);
 
@@ -970,6 +1020,7 @@ export const BrowserPanel = memo(function BrowserPanel({ open, active, onQuote, 
   );
 
   const onInputFocus = useCallback(() => {
+    controlTicket.current += 1;
     editingRef.current = true;
     setEditing(true);
   }, []);
@@ -1197,6 +1248,9 @@ export const BrowserPanel = memo(function BrowserPanel({ open, active, onQuote, 
               className="browser-url-input"
               value={draft}
               onChange={(event) => {
+                controlTicket.current += 1;
+                editingRef.current = true;
+                setEditing(true);
                 setDraft(event.target.value);
                 if (error.length > 0) setError('');
               }}
@@ -1419,7 +1473,7 @@ export const BrowserPanel = memo(function BrowserPanel({ open, active, onQuote, 
             className="browser-tool-button"
             aria-label="Quote selection"
             title="Quote the selected page text into the composer"
-            disabled={!browser.page_open}
+            disabled={!browser.page_open || browser.loading || browser.navigation == null || !onQuote}
             onClick={() => void quoteSelection()}
             data-browser-quote
           >

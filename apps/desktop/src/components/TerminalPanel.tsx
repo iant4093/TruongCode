@@ -66,6 +66,8 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import { TerminalStatus } from './PanelStatus';
+import { TerminalPasteDialog, type PendingTerminalPaste } from './TerminalPasteDialog';
+import { bracketedPaste, terminalPaste, TERMINAL_INPUT_LIMIT } from '../lib/terminalPaste';
 import { TerminalTabs } from './TerminalTabs';
 import { TerminalDivider, TerminalSplitButton, type TerminalSplitAction } from './TerminalSplit';
 import {
@@ -111,7 +113,10 @@ import {
   type TerminalOutputEvent,
 } from '../contract';
 import { copyToClipboard, readClipboardText } from '../lib/clipboard';
-import { ariaKeyshortcuts, eventMatchesChords } from '../lib/keymap';
+import { ariaKeyshortcuts, eventMatchesChords, type EffectiveKeymap } from '../lib/keymap';
+import {
+  promptBindingFree, promptShortcut, terminalPrompts, type TerminalPrompts,
+} from '../lib/terminalPrompts';
 import type { TerminalLeaderConfig } from '../lib/terminalLeader';
 import { useTerminalLeader } from './TerminalLeader';
 import { QUOTE_COPY, terminalQuoteDraft, type QuoteDraft } from '../lib/messageQuotes';
@@ -191,6 +196,8 @@ export interface TerminalPanelProps {
   workspacePath: string;
   /** Only new launches capture the displayed owner. Live shells remain unchanged. */
   chat?: TerminalChat | null;
+  /** Revoke pending clipboard work during navigation or other decisions. */
+  pasteBlocked?: boolean;
   /** Platform shortcut hint for tooltips (`⌘J` / `Ctrl+J`), '' when unbound. */
   shortcut: string;
   /**
@@ -199,6 +206,8 @@ export interface TerminalPanelProps {
    * them into the shell; defaults to the historical Mod+J when omitted.
    */
   toggleChords?: readonly string[];
+  /** Unassigned platform chords can navigate shell-reported prompt marks. */
+  keymap?: EffectiveKeymap;
   /** Only mounted panels with existing tabs handle extra tab requests. */
   newTabRef?: Ref<(workspace: string) => void>;
   newTabShortcut?: string;
@@ -240,6 +249,7 @@ interface TerminalRuntime {
   /** `SearchAddon.onDidChangeResults` subscription (disposed with the terminal). */
   searchResults: { dispose(): void };
   fileLinks?: { dispose(): void };
+  prompts?: TerminalPrompts;
   container: HTMLDivElement;
   /** Unsent input until the PTY is attached. Null rejects an oversized batch. */
   pendingInput: string | null;
@@ -252,6 +262,8 @@ interface TerminalMenuState {
   y: number;
   key: number;
   hasSelection: boolean;
+  previousPrompt: boolean;
+  nextPrompt: boolean;
 }
 
 type TerminalMenuAction =
@@ -259,6 +271,8 @@ type TerminalMenuAction =
   | 'quote'
   | 'paste'
   | 'select-all'
+  | 'previous-prompt'
+  | 'next-prompt'
   | 'find'
   | 'clear'
   | 'new'
@@ -271,7 +285,7 @@ interface TerminalSearchUiState extends TerminalSearchFlags {
 
 // The host accepts at most one MiB per write. A deferred launch buffers
 // exactly one bounded input, so no prefix of a rejected paste can execute.
-const MAX_START_INPUT = 1024 * 1024;
+const MAX_START_INPUT = TERMINAL_INPUT_LIMIT;
 
 const DEFAULT_SEARCH_UI_STATE: TerminalSearchUiState = {
   open: false,
@@ -305,7 +319,7 @@ function terminalOptions(
       // T103: `@xterm/addon-search@0.16` (the official SearchAddon for xterm 6)
       // needs xterm's proposed API for its selection position (`getSelectionPosition`)
       // and match decorations (`registerDecoration`) — both throw unless this is
-      // enabled. Nothing else in the panel uses proposed APIs.
+      // enabled. Prompt integration also needs marker and decoration APIs.
       allowProposedApi: true,
       // A program may put an unrelated URI behind arbitrary visible text
       // with OSC 8. Consume every such target, including non-web schemes,
@@ -360,8 +374,10 @@ function TerminalPanelImpl({
   visible,
   workspacePath,
   chat = null,
+  pasteBlocked = false,
   shortcut,
   toggleChords = DEFAULT_TOGGLE_CHORDS,
+  keymap,
   newTabRef,
   newTabShortcut,
   newTabAria,
@@ -447,6 +463,13 @@ function TerminalPanelImpl({
   const splitRef = useRef<TerminalSplit | null>(null);
   // Changing focus or shell invalidates an outstanding clipboard or file action.
   const actionRevision = useRef(0);
+  const pasteBlockedRef = useRef(pasteBlocked);
+  const pendingPaste = useRef<PendingTerminalPaste | null>(null);
+  const [pasteReview, setPasteReview] = useState<PendingTerminalPaste | null>(null);
+  useLayoutEffect(() => {
+    pasteBlockedRef.current = pasteBlocked;
+    if (pasteBlocked) actionRevision.current++;
+  }, [pasteBlocked]);
   const openFileRef = useRef(onOpenFile);
   useLayoutEffect(() => { openFileRef.current = onOpenFile; }, [onOpenFile]);
   const paneInteraction = useRef(false);
@@ -460,6 +483,8 @@ function TerminalPanelImpl({
   useLayoutEffect(() => { ownerRef.current = owner; }, [owner]);
   const toggleChordsRef = useRef<readonly string[]>(toggleChords);
   toggleChordsRef.current = toggleChords;
+  const keymapRef = useRef(keymap);
+  keymapRef.current = keymap;
   const mountedRef = useRef(true);
   const startingRef = useRef(new WeakSet<TerminalRuntime>());
   const suppressCreateRef = useRef(false);
@@ -674,6 +699,8 @@ function TerminalPanelImpl({
     const tab = tabsRef.current.find((candidate) => candidate.key === key);
     if (tab === undefined) return;
     if (tab.status === 'exited' || tab.status === 'error') return;
+    if (pendingPaste.current?.key === key) return;
+    if (activeKeyRef.current === key) actionRevision.current++;
     if (tab.id === null || tab.status === 'starting') {
       const runtime = runtimesRef.current.get(key);
       if (runtime && runtime.pendingInput !== null) {
@@ -685,28 +712,86 @@ function TerminalPanelImpl({
     void writeTerminal(tab.id, data).catch(() => undefined);
   }, []);
 
+  const answerPaste = useCallback((request: PendingTerminalPaste, send: boolean) => {
+    if (pendingPaste.current !== request) return;
+    pendingPaste.current = null;
+    setPasteReview(null);
+    if (!request.current()) return;
+    const term = runtimesRef.current.get(request.key)?.term;
+    if (term && send) {
+      if (bracketedPaste(term) !== request.review.bracketed) {
+        setNotice('The terminal paste mode changed. Paste again to review the new behavior.');
+      } else {
+        term.paste(request.review.text);
+      }
+    }
+    focusRuntime(request.key);
+  }, [focusRuntime, setNotice]);
+
+  // Switching panes, changing projects and a PTY exit all revoke a pending
+  // approval. The identity is checked synchronously again on activation.
+  useLayoutEffect(() => {
+    if (pasteReview && !pasteReview.current()) answerPaste(pasteReview, false);
+  });
+  useEffect(() => {
+    const abandon = () => {
+      actionRevision.current++;
+      if (pendingPaste.current) answerPaste(pendingPaste.current, false);
+    };
+    const hidden = () => { if (document.hidden) abandon(); };
+    window.addEventListener('blur', abandon);
+    document.addEventListener('visibilitychange', hidden);
+    return () => {
+      window.removeEventListener('blur', abandon);
+      document.removeEventListener('visibilitychange', hidden);
+    };
+  }, [answerPaste]);
+
   const pasteFromClipboard = useCallback(
-    async (key: number) => {
+    async (key: number, nativeText?: string) => {
       const runtime = runtimesRef.current.get(key);
-      if (!runtime || activeKeyRef.current !== key) return;
+      if (!runtime || activeKeyRef.current !== key || pendingPaste.current || !openRef.current ||
+          !visibleRef.current || pasteBlockedRef.current) return;
+      const tab = tabsRef.current.find((candidate) => candidate.key === key);
+      if (!tab?.id || tab.status !== 'running') {
+        setNotice('Wait for a running terminal before pasting.');
+        return;
+      }
       const launch = runtime.launch;
+      const owner = ownerRef.current;
       focusRuntime(key);
+      runtime.nativePasteFallback = false;
       const revision = ++actionRevision.current;
       const current = () => revision === actionRevision.current && runtimesRef.current.get(key) === runtime &&
-        runtime.launch === launch && openRef.current && visibleRef.current && activeKeyRef.current === key;
-      try {
-        const text = await readClipboardText();
-        if (text === null) throw new Error('Clipboard read is unavailable');
-        if (text.length > 0 && current()) runtime.term.paste(text);
-      } catch {
+        !pasteBlockedRef.current && owner === ownerRef.current && runtime.launch === launch &&
+        openRef.current && visibleRef.current && activeKeyRef.current === key &&
+        tabsRef.current.some((row) => row.key === key && row.id === tab.id && row.status === 'running');
+      let text = nativeText;
+      if (text === undefined) {
+        const clip = await readClipboardText().catch(() => null);
         if (!current()) return;
-        // Async clipboard read was denied/unavailable. The next paste chord is
-        // passed through to the WebView's native paste event (xterm handles
-        // `paste`), which is the fallback in a restricted WKWebView.
-        runtime.nativePasteFallback = true;
-        setNotice(
-          `Clipboard access is blocked here — press ${pasteShortcutLabel(isMacPlatform())} again to paste.`,
-        );
+        if (clip === null) {
+          // The next paste chord can use the WebView's clipboard event.
+          // Its capture handler below applies this same review before xterm.
+          runtime.nativePasteFallback = true;
+          setNotice(
+            `Clipboard access is blocked here — press ${pasteShortcutLabel(isMacPlatform())} again to paste.`
+          );
+          return;
+        }
+        text = clip;
+      }
+      if (!text || !current()) return;
+      setNotice(null);
+      const review = terminalPaste(text, bracketedPaste(runtime.term));
+      if (review.kind === 'block') {
+        setNotice(review.message);
+      } else if (review.kind === 'review') {
+        const request = { key, title: tab.label || tab.title, review, current };
+        pendingPaste.current = request;
+        setPasteReview(request);
+      } else if (review.text) {
+        runtime.term.paste(review.text);
       }
     },
     [focusRuntime, setNotice],
@@ -743,6 +828,7 @@ function TerminalPanelImpl({
         pendingInput: '',
         launch: 0,
         nativePasteFallback: false,
+        prompts: terminalPrompts(term, container),
       };
       runtime.searchResults = search.onDidChangeResults((event) => {
         // Only the active tab's count is displayed; a background tab re-runs
@@ -789,6 +875,12 @@ function TerminalPanelImpl({
         // the app-level keydown handler and must not be typed into the shell.
         const mac = isMacPlatform();
         if (eventMatchesChords(event, toggleChordsRef.current, mac)) return false;
+        const direction = promptShortcut(event, mac, keymapRef.current);
+        if (direction && running() && !menuValueRef.current && !searchRef.current.open &&
+            !pendingPaste.current && !pasteBlockedRef.current && runtime.prompts?.jump(direction)) {
+          event.preventDefault();
+          return false;
+        }
         if (isTerminalSearchShortcut(event, mac)) {
           // T103: ⌘F/Ctrl+F opens the in-panel search and never reaches the
           // PTY (no ^F to the shell). preventDefault also keeps the App-level
@@ -810,7 +902,7 @@ function TerminalPanelImpl({
         if (isTerminalPasteShortcut(event, mac)) {
           if (runtime.nativePasteFallback) {
             runtime.nativePasteFallback = false;
-            return true; // let the native paste event reach xterm
+            return true; // let our native paste capture handler read the clipboard
           }
           event.preventDefault();
           void pasteFromClipboard(key);
@@ -889,11 +981,13 @@ function TerminalPanelImpl({
         // An exit can enable Restart immediately. A late acknowledgement
         // must neither undo that exit nor affect the next launch.
         startingRef.current.delete(runtime);
+        runtime.prompts?.start();
         try {
           if (chat) await attachTerminal(info.id, workspace, chat);
           else await attachTerminal(info.id, workspace);
         } catch (reason) {
           if (stillStarting()) {
+            runtime.prompts?.stop();
             runtime.pendingInput = '';
             void closeTerminal(info.id).catch(() => undefined);
             updateTabs((current) => applyTerminalFailure(current, key, terminalErrorMessage(reason)));
@@ -902,6 +996,7 @@ function TerminalPanelImpl({
         }
         if (!stillStarting()) return;
         if (changed()) {
+          runtime.prompts?.stop();
           void closeTerminal(info.id).catch(() => undefined);
           return;
         }
@@ -935,6 +1030,7 @@ function TerminalPanelImpl({
   // terminal (explicitly, even though xterm also disposes loaded addons).
   const disposeRuntime = useCallback((runtime: TerminalRuntime) => {
     try {
+      runtime.prompts?.dispose();
       runtime.fileLinks?.dispose();
       runtime.searchResults.dispose();
     } catch {
@@ -1086,6 +1182,7 @@ function TerminalPanelImpl({
       const searchWasOpen = searchRef.current.open && activeKeyRef.current === key;
       clearRuntimeSearch(runtime);
       try {
+        runtime.prompts?.stop();
         runtime.term.reset();
       } catch {
         // A fresh shell still works even if reset failed.
@@ -1131,8 +1228,10 @@ function TerminalPanelImpl({
       if (activeKeyRef.current !== key) return;
       const runtime = runtimesRef.current.get(key);
       const hasSelection = runtime?.term.hasSelection() ?? false;
+      const previousPrompt = runtime?.prompts?.canJump(-1) ?? false;
+      const nextPrompt = runtime?.prompts?.canJump(1) ?? false;
       const width = 208;
-      const height = 330;
+      const height = previousPrompt || nextPrompt ? 394 : 330;
       const zoom = Number(getComputedStyle(event.currentTarget).getPropertyValue('--ui-zoom')) || 1;
       const viewportWidth = window.innerWidth / zoom;
       const viewportHeight = window.innerHeight / zoom;
@@ -1147,7 +1246,7 @@ function TerminalPanelImpl({
       }
       const x = Math.max(8, Math.min(anchorX / zoom, viewportWidth - width - 8));
       const y = Math.max(8, Math.min(anchorY / zoom, viewportHeight - height - 8));
-      setMenu({ x, y, key, hasSelection });
+      setMenu({ x, y, key, hasSelection, previousPrompt, nextPrompt });
     },
     [enterPane, setMenu],
   );
@@ -1193,8 +1292,15 @@ function TerminalPanelImpl({
           // T103: open (or refocus) the in-panel search for the active tab.
           openSearch();
           return;
+        case 'previous-prompt':
+        case 'next-prompt':
+          if (searchRef.current.open) closeSearch(false);
+          runtime?.prompts?.jump(action === 'previous-prompt' ? -1 : 1);
+          focusRuntime(current.key);
+          return;
         case 'clear':
           runtime?.term.clear();
+          runtime?.prompts?.start();
           // T103: the cleared buffer invalidates the old match count; swap in
           // a fresh SearchAddon (its line cache would otherwise still hold the
           // pre-clear rows) and re-run the live query on the new buffer.
@@ -1222,6 +1328,7 @@ function TerminalPanelImpl({
     },
     [
       closeTab,
+      closeSearch,
       createTab,
       focusRuntime,
       onQuote,
@@ -1301,6 +1408,7 @@ function TerminalPanelImpl({
       const tab = tabsRef.current.find((item) => item.id === event.id);
       if (!tab || tab.status === 'exited') return;
       const runtime = runtimesRef.current.get(tab.key);
+      runtime?.prompts?.stop();
       if (runtime) runtime.pendingInput = '';
       if (tab.key === activeKeyRef.current) actionRevision.current++;
       updateTabs((current) => applyTerminalExit(current, event));
@@ -2034,7 +2142,21 @@ function TerminalPanelImpl({
                 onKeyUpCapture={prefix.keyUp}
                 onBlurCapture={() => {
                   prefix.cancel();
-                  actionRevision.current++;
+                  if (!pendingPaste.current) actionRevision.current++;
+                }}
+                onPasteCapture={(event) => {
+                  // xterm listens on both the textarea and its container.
+                  // Capture first to prevent a native paste bypass or duplicate.
+                  event.preventDefault();
+                  event.stopPropagation();
+                  let text: string;
+                  try {
+                    text = event.clipboardData.getData('text/plain');
+                  } catch {
+                    setNotice('Could not read clipboard text.');
+                    return;
+                  }
+                  void pasteFromClipboard(tab.key, text);
                 }}
                 onCompositionStartCapture={prefix.cancel}
                 ref={(element) => {
@@ -2299,6 +2421,22 @@ function TerminalPanelImpl({
             <span className="terminal-menu-label">Find in terminal</span>
             <kbd className="terminal-menu-shortcut">{findHint}</kbd>
           </button>
+          {(menu.previousPrompt || menu.nextPrompt) && ([-1, 1] as const).map((direction) => {
+            const previous = direction === -1;
+            const Icon = previous ? ChevronUp : ChevronDown;
+            const name = previous ? 'previous-prompt' : 'next-prompt';
+            const free = promptBindingFree(direction, keymap);
+            return (
+              <button key={name} type="button" role="menuitem" className="terminal-menu-item"
+                data-testid={'terminal-menu-' + name} disabled={previous ? !menu.previousPrompt : !menu.nextPrompt}
+                aria-keyshortcuts={free ? (mac ? 'Meta+' : 'Control+') + (previous ? 'ArrowUp' : 'ArrowDown') : undefined}
+                onClick={() => handleMenuAction(name)}>
+                <Icon size={13} strokeWidth={1.8} aria-hidden="true" />
+                <span className="terminal-menu-label">{previous ? 'Previous prompt' : 'Next prompt'}</span>
+                {free && <kbd className="terminal-menu-shortcut">{mac ? '⌘' : 'Ctrl+'}{previous ? '↑' : '↓'}</kbd>}
+              </button>
+            );
+          })}
           <button
             type="button"
             role="menuitem"
@@ -2334,6 +2472,7 @@ function TerminalPanelImpl({
           </button>
         </div>
       )}
+      {pasteReview && <TerminalPasteDialog pending={pasteReview} answer={answerPaste} />}
     </section>
   );
 }

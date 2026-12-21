@@ -23,7 +23,7 @@
 //
 // No React/DOM/Tauri here so the logic is unit-testable in isolation.
 
-import { isSetupCommand } from './secretCommands';
+import { isPrivateCommand } from './secretCommands';
 import type { CommandOverrides } from '../contract';
 import { cleanCommandOverrides } from './commands';
 
@@ -130,7 +130,7 @@ function cleanItem(value: unknown, seen: Set<string>): QueuedPrompt | null {
   const rawId = typeof value.id === 'string' ? value.id.trim() : '';
   const rawText = typeof value.text === 'string' ? value.text.trim() : '';
   if (rawId.length === 0 || rawText.length === 0) return null;
-  if (rawText.length > MAX_QUEUE_PROMPT_LENGTH || isSetupCommand(rawText)) return null;
+  if (rawText.length > MAX_QUEUE_PROMPT_LENGTH || isPrivateCommand(rawText)) return null;
   if (seen.has(rawId)) return null;
   seen.add(rawId);
   const createdAt =
@@ -274,7 +274,7 @@ export function enqueuePrompt(
 ): EnqueueResult {
   const key = queueStorageKey(sessionId);
   const text = typeof rawText === 'string' ? rawText.trim() : '';
-  if (isSetupCommand(text)) return { ok: false, reason: 'local-command', store };
+  if (isPrivateCommand(text)) return { ok: false, reason: 'local-command', store };
   if (text.length === 0) return { ok: false, reason: 'empty', store };
   if (text.length > MAX_QUEUE_PROMPT_LENGTH) {
     return { ok: false, reason: 'too-long', store };
@@ -325,7 +325,7 @@ export function updateQueuedPrompt(
   const index = current.findIndex((item) => item.id === itemId);
   if (index < 0) return { ok: false, reason: 'missing', store };
   const text = typeof rawText === 'string' ? rawText.trim() : '';
-  if (isSetupCommand(text)) return { ok: false, reason: 'local-command', store };
+  if (isPrivateCommand(text)) return { ok: false, reason: 'local-command', store };
   if (text.length === 0) return { ok: false, reason: 'empty', store };
   if (text.length > MAX_QUEUE_PROMPT_LENGTH) {
     return { ok: false, reason: 'too-long', store };

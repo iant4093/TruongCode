@@ -614,3 +614,160 @@ fn shell_review_return_prints_split_replies_once_with_clean_row_boundaries() {
     let again = paint(&mut view, &state, 90);
     assert!(!again.contains("split reply") && !again.contains("private_"));
 }
+
+fn compact(state: &AppState) -> String {
+    crate::tui::render::transcript_lines(state, 96, &crate::tui::theme::Theme::default())
+        .0
+        .into_iter()
+        .map(|line| line.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn quiet_holds_long_streams_and_discards_text_on_both_sides_of_tools() {
+    let mut state = demo();
+    state.mini_quiet = true;
+    let mut surface = Surface::new(&state, true).unwrap();
+    let tool = Uuid::new_v4();
+    state.busy = true;
+    state.stream_assistant = Some(tool);
+    state
+        .transcript
+        .push(answer(tool, "BEFORE_TOOL long visible text"));
+    let waiting = paint(&mut surface, &state, 100);
+    assert!(waiting.contains("Mini quiet") && !waiting.contains("BEFORE_TOOL"));
+    assert!(!compact(&state).contains("BEFORE_TOOL"));
+    let mut card = ToolCard::new("id", "sampletool", serde_json::json!({}));
+    card.message_id = Some(tool);
+    state.transcript.extend([
+        TranscriptEntry::Reasoning {
+            message_id: tool,
+            text: "reasoning_private".into(),
+        },
+        TranscriptEntry::Tool(Box::new(card)),
+        answer(tool, "AFTER_TOOL"),
+    ]);
+    let reply = Uuid::new_v4();
+    state.stream_assistant = Some(reply);
+    state
+        .transcript
+        .push(answer(reply, "FINAL long reply text"));
+    let active = paint(&mut surface, &state, 76);
+    let private = compact(&state);
+    for hidden in [
+        "FINAL",
+        "BEFORE_TOOL",
+        "AFTER_TOOL",
+        "sampletool",
+        "reasoning_private",
+    ] {
+        assert!(
+            !active.contains(hidden) && !private.contains(hidden),
+            "{hidden}"
+        );
+    }
+    state.busy = false;
+    state.stream_assistant = None;
+    let committed = paint(&mut surface, &state, 76);
+    assert_eq!(committed.matches("FINAL").count(), 1);
+    assert!(compact(&state).contains("FINAL"));
+    for hidden in [
+        "BEFORE_TOOL",
+        "AFTER_TOOL",
+        "Tools used",
+        "reasoning_private",
+    ] {
+        assert!(
+            !committed.contains(hidden) && !compact(&state).contains(hidden),
+            "{hidden}"
+        );
+    }
+    assert!(!paint(&mut surface, &state, 52).contains("FINAL"));
+    state.transcript.push(answer(reply, "duplicate settlement"));
+    assert!(!paint(&mut surface, &state, 100).contains("duplicate settlement"));
+    assert_eq!(state.tool_count(), 1);
+    state.selected_tool = Some(0);
+    assert!(compact(&state).contains("sampletool"));
+}
+
+#[test]
+fn quiet_replay_preserves_order_and_f12_private_inspection_without_editing_history() {
+    let mut state = demo();
+    state.mini_quiet = true;
+    let first = Uuid::new_v4();
+    let call = Uuid::new_v4();
+    let last = Uuid::new_v4();
+    let mut card = ToolCard::new("id", "read", serde_json::json!({}));
+    card.message_id = Some(call);
+    state.transcript.extend([
+        answer(first, "FIRST reply"),
+        answer(call, "HIDDEN progress"),
+        TranscriptEntry::Tool(Box::new(card)),
+        answer(last, "LAST reply"),
+    ]);
+    let mut surface = Surface::new(&state, true).unwrap();
+    let native = paint(&mut surface, &state, 92);
+    assert!(native.find("FIRST").unwrap() < native.find("LAST").unwrap());
+    assert!(!native.contains("HIDDEN") && !native.contains("Tools used"));
+    let toggle = Event::Key(KeyEvent::new(KeyCode::F(12), KeyModifiers::NONE));
+    surface.primary = true;
+    assert!(surface.toggle(&mut state, &toggle));
+    assert!(surface.review && state.mini_inspect && compact(&state).contains("HIDDEN"));
+    surface.primary = false;
+    assert!(surface.toggle(&mut state, &toggle));
+    assert!(!state.mini_inspect && !compact(&state).contains("HIDDEN"));
+    assert!(paint(&mut surface, &state, 92).is_empty());
+    surface.size = Some(Size::new(39, 5));
+    assert!(!surface.toggle(&mut state, &toggle));
+    assert!(state.toggle_quiet_review(&toggle));
+    assert!(!surface.eligible(&state, Size::new(100, 30)));
+    surface.size = Some(Size::new(100, 30));
+    assert!(surface.toggle(&mut state, &toggle));
+    assert!(surface.eligible(&state, Size::new(100, 30)));
+    state.composer.set_text("draft");
+    assert!(!state.toggle_quiet_review(&toggle));
+    assert_eq!(state.composer.text(), "draft");
+    state.composer.clear();
+    assert!(state.toggle_quiet_review(&toggle));
+    assert!(compact(&state).contains("HIDDEN"));
+    assert!(state.toggle_quiet_review(&toggle));
+    assert!(!compact(&state).contains("HIDDEN"));
+    assert_eq!(state.transcript.len(), 4);
+    state.mini_quiet = false;
+    let ordinary = paint(&mut Surface::new(&state, true).unwrap(), &state, 92);
+    assert!(ordinary.contains("HIDDEN progress") && ordinary.contains("Tools used"));
+    assert!(!state.toggle_quiet_review(&toggle));
+}
+
+#[test]
+fn quiet_filters_never_silence_error_cards_or_enter_an_approval() {
+    use crate::tui::state::ToolStatus;
+    use opencode_core::permission::{PermissionAction, PermissionRequest};
+    let mut state = demo();
+    state.mini_quiet = true;
+    let mut card = ToolCard::new("id", "failedtool", serde_json::json!({}));
+    card.message_id = Some(Uuid::new_v4());
+    card.status = ToolStatus::Error;
+    card.is_error = true;
+    state.transcript.push(TranscriptEntry::Tool(Box::new(card)));
+    assert!(compact(&state).contains("failedtool"));
+    state.present_permission(PermissionRequest {
+        id: Uuid::new_v4(),
+        session_id: state.session_id.unwrap(),
+        action: PermissionAction::Read,
+        target: "private_target".into(),
+        description: None,
+    });
+    let toggle = Event::Key(KeyEvent::new(KeyCode::F(12), KeyModifiers::NONE));
+    let mut surface = Surface::new(&state, true).unwrap();
+    assert!(!surface.toggle(&mut state, &toggle));
+    assert!(!state.toggle_quiet_review(&toggle));
+    assert!(!surface.eligible(&state, Size::new(120, 40)));
+    assert!(state
+        .pending_permission
+        .as_ref()
+        .unwrap()
+        .answered
+        .is_none());
+}

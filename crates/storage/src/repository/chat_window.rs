@@ -98,6 +98,7 @@ impl ChatWindowHistory {
 enum Projection {
     Window,
     Review,
+    SideQuestion,
     Transcript,
 }
 
@@ -138,6 +139,18 @@ impl SqliteRepository {
         self.window_projection(id, workspace, created_at, Projection::Review)
     }
 
+    /// Review a one-shot, optional context excerpt. Do not expose rows from
+    /// before the most recent compaction or fragments of clipped messages.
+    /// The revision still covers the entire chat, including hidden parts.
+    pub fn review_side_question(
+        &self,
+        id: Uuid,
+        workspace: &str,
+        created_at: i64,
+    ) -> Result<Option<ChatWindowHistory>, StorageError> {
+        self.window_projection(id, workspace, created_at, Projection::SideQuestion)
+    }
+
     fn window_projection(
         &self,
         id: Uuid,
@@ -163,7 +176,17 @@ impl SqliteRepository {
             )?)) {
             return Ok(None);
         }
-        let revision = if projection == Projection::Review {
+        let boundary: Option<i64> = if projection == Projection::SideQuestion {
+            tx.query_row(
+                "SELECT max(m.seq) FROM messages m WHERE m.session_id=?1
+                 AND EXISTS(SELECT 1 FROM message_parts p WHERE p.message_id=m.id AND p.kind='compaction')",
+                [id.to_string()],
+                |row| row.get(0),
+            )?
+        } else {
+            None
+        };
+        let revision = if matches!(projection, Projection::Review | Projection::SideQuestion) {
             revision::review(&tx, id)?
         } else {
             None
@@ -174,7 +197,7 @@ impl SqliteRepository {
         {
             let mut newest = tx.prepare_cached(
                 "SELECT m.id, m.role FROM messages m WHERE m.session_id=?1
-                 AND m.role IN ('user','assistant')
+                 AND (?3 IS NULL OR m.seq>?3) AND m.role IN ('user','assistant')
                  AND EXISTS(SELECT 1 FROM message_parts p WHERE p.message_id=m.id AND p.kind='text')
                  ORDER BY m.seq DESC LIMIT ?2",
             )?;
@@ -182,7 +205,7 @@ impl SqliteRepository {
                 "SELECT payload_json FROM message_parts WHERE message_id=?1 AND kind='text'
                  ORDER BY seq LIMIT ?2",
             )?;
-            let mut rows = newest.query((id.to_string(), rows_limit as i64 + 1))?;
+            let mut rows = newest.query((id.to_string(), rows_limit as i64 + 1, boundary))?;
             let mut scanned = 0;
             while let Some(row) = rows.next()? {
                 if scanned == rows_limit || total == TOTAL {
@@ -231,6 +254,10 @@ impl SqliteRepository {
                     break;
                 }
                 total += message.text.len();
+                if projection == Projection::SideQuestion && message.clipped {
+                    truncated = true;
+                    continue;
+                }
                 messages.push(message);
             }
         }
@@ -289,6 +316,66 @@ mod tests {
             .unwrap();
         let over = read();
         assert!(over.truncated && over.messages[0].clipped);
+    }
+
+    #[test]
+    fn side_question_omits_pre_compaction_private_and_clipped_text_but_reviews_all_parts() {
+        let db = SqliteRepository::open_in_memory().unwrap();
+        let row = db.create_session(&NewSession::new("/p", "m")).unwrap();
+        let id = row.id;
+        let read = || db.review_side_question(id, "/p", row.created_at).unwrap();
+        let old = Message::text(id, Role::User, "before", 1);
+        db.append_message(&old).unwrap();
+        assert_eq!(read().unwrap().messages[0].text, "before");
+        db.append_message(&Message::new(
+            id,
+            Role::User,
+            vec![
+                MessagePart::text("mixed"),
+                MessagePart::compaction("private", old.id),
+            ],
+            2,
+        ))
+        .unwrap();
+        for role in [Role::Tool, Role::System] {
+            db.append_message(&Message::text(id, role, "private", 3))
+                .unwrap();
+        }
+        db.append_message(&Message::text(
+            id,
+            Role::User,
+            "x".repeat(PER_MESSAGE + 1),
+            4,
+        ))
+        .unwrap();
+        db.append_message(&Message::new(
+            id,
+            Role::Assistant,
+            vec![
+                MessagePart::reasoning("private", None),
+                MessagePart::text("shown"),
+                MessagePart::tool_call("abc", "read", serde_json::json!({"input":"private"})),
+            ],
+            5,
+        ))
+        .unwrap();
+        let history = read().unwrap();
+        assert!(history.truncated);
+        assert_eq!(history.messages.len(), 1);
+        assert_eq!(history.messages[0].text, "shown");
+        let revision = history.revision.unwrap();
+        assert!(db.chat_window_review_matches(id, revision).unwrap());
+        let ordinary = db
+            .review_chat_window(id, "/p", row.created_at)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ordinary.messages[0].text, "before");
+        assert!(ordinary.messages.iter().any(|message| message.clipped));
+        db.append_message(&Message::text(id, Role::Tool, "hidden", 6))
+            .unwrap();
+        assert!(!db.chat_window_review_matches(id, revision).unwrap());
+        db.set_session_archived(id, true).unwrap();
+        assert!(read().is_none());
     }
 
     #[test]

@@ -1289,3 +1289,101 @@ async fn mini_pty_side_question_and_answer_never_enter_native_scrollback() {
     }
     server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mini_pty_quiet_answers_once_without_hiding_permission_or_enabling_scrollback() {
+    for native in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let cassette = root.path().join("fixture.jsonl");
+        let turns = include_str!("../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
+            .lines()
+            .collect::<Vec<_>>();
+        let mut first: serde_json::Value = serde_json::from_str(turns[0]).unwrap();
+        let frames = first["sse_frames"].as_array_mut().unwrap();
+        // A model announces the next step before using its read tool.
+        for item in &mut frames[1..=4] {
+            *item = serde_json::Value::String(
+                item.as_str().unwrap().replace("\"index\":0", "\"index\":1"),
+            );
+        }
+        let progress = [
+            serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"TOOL_CHAT_HIDDEN before reading"}}),
+            serde_json::json!({"type":"content_block_stop","index":0}),
+        ];
+        frames.splice(
+            1..1,
+            progress.map(|chunk| {
+                serde_json::Value::String(format!(
+                    "event: {}\ndata: {chunk}\n\n",
+                    chunk["type"].as_str().unwrap()
+                ))
+            }),
+        );
+        fs::write(&cassette, format!("{first}\n{}\n", turns[3])).unwrap();
+        let server = MockCassetteServer::start(cassette).await;
+        let mut term = if native {
+            Pty::launch(root.path(), server.base_url(), &["--quiet", "--no-replay"])
+        } else {
+            Pty::launch_mode(
+                root.path(),
+                server.base_url(),
+                &["mini", "--quiet", "--no-replay"],
+                None,
+                None,
+            )
+        };
+        term.wait(if native {
+            "Scrollback on"
+        } else {
+            "Replay off"
+        });
+        term.send(b"\x1b[200~MY_PRIVATE_QUESTION\x1b[201~\r");
+        term.wait("permission required");
+        assert_eq!(server.request_count(), 1);
+        term.send(b"y");
+        if native {
+            term.wait("All done");
+            term.wait("Scrollback on");
+        } else {
+            // Ratatui may move its cursor across each unchanged space.
+            term.wait("All");
+            term.wait("done");
+            term.wait("e2e-bash-ok");
+        }
+        assert!(!String::from_utf8_lossy(&term.bytes[..term.mark]).contains("TOOL_CHAT_HIDDEN"));
+        assert!(server.recorded_requests()[1]
+            .json()
+            .to_string()
+            .contains("TOOL_CHAT_HIDDEN"));
+        // Inspection requires explicit F12. The original transcript remains intact.
+        term.send(F12);
+        term.wait("TOOL_CHAT_HIDDEN");
+        term.send(F12);
+        let public = if native {
+            term.wait("Scrollback on");
+            term.resize(31, 78);
+            term.wait("Scrollback on");
+            term.quit()
+        } else {
+            term.shutdown();
+            Pty::primary(&term.bytes)
+        };
+        assert_eq!(public.matches("All done").count(), usize::from(native));
+        // The committed answer itself names the file. It must be the only occurrence.
+        assert_eq!(public.matches("All done: greeting.txt was read, edited, and the bash check printed e2e-bash-ok.").count(),usize::from(native));
+        assert_eq!(public.matches("greeting.txt").count(), usize::from(native));
+        for private in [
+            "TOOL_CHAT_HIDDEN",
+            "MY_PRIVATE_QUESTION",
+            "permission required",
+            "Tools used",
+            "140 tok",
+            "private tool payload",
+        ] {
+            assert!(!public.contains(private), "{private}");
+        }
+        assert_eq!(server.request_count(), 2);
+        server.shutdown().await;
+    }
+}

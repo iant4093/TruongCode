@@ -234,6 +234,8 @@ import {
 import { DiagnosticsDialog } from './components/DiagnosticsDialog';
 import { RecordingIndicator } from './components/DiagnosticsReplay';
 import { DiagnosticHistory } from './lib/diagnosticHistory';
+import { SideQuestionDialog } from './components/SideQuestionDialog';
+import { asideTarget, sameAsideTarget, type SideQuestion } from './lib/sideQuestion';
 import { WorkspaceStatsDialog } from './components/WorkspaceStatsDialog';
 import type { WorkspaceStatsTarget } from './contract';
 import { ContextMeter, UsageDialog } from './components/ContextMeter';
@@ -322,7 +324,7 @@ import { PROJECT_MENU_ID, ProjectMenu } from './components/ProjectMenu';
 import { QuickOpen } from './components/QuickOpen';
 import { QuestionBanner, QuestionDock } from './components/QuestionDock';
 import { SecretEditorModal } from './components/SecretsPanel';
-import { isSetupCommand, isSetupPrefix, setupCommand, type SetupAction } from './lib/secretCommands';
+import { isPrivateCommand, isPrivatePrefix, setupCommand, sideCommand, type SetupAction } from './lib/secretCommands';
 import { SecretRequestModal } from './components/SecretRequestModal';
 import { QueuedFollowUps } from './components/QueuedFollowUps';
 import { QuoteSelectionPopover } from './components/QuoteSelectionPopover';
@@ -1178,6 +1180,7 @@ interface AppState {
   sessionJobs: SessionJobsReview | null;
   diagnostics: { action: DiagnosticAction; capture: DiagnosticCapture; replay: boolean } | null;
   usageSession: string | null;
+  sideQuestion: SideQuestion | null;
   workspaceStats: {
     target: WorkspaceStatsTarget;
     generation: number;
@@ -1459,7 +1462,7 @@ function currentSectionSelection(s: AppState, target: Pick<TabSelection, 'worksp
 
 function displayTransitionLocked(cur: AppState, restoring = false): boolean {
   return cur.phase !== 'ready' || cur.setupReconfigure || !!cur.pinFolderDialog ||
-    !!cur.workspaceAccessDialog || !!cur.tabSectionDialog || !!cur.snoozeDialog || !!cur.sessionJobs || !!cur.workerActivity || !!cur.workspaceStats ||
+    !!cur.workspaceAccessDialog || !!cur.tabSectionDialog || !!cur.snoozeDialog || !!cur.sessionJobs || !!cur.workerActivity || !!cur.workspaceStats || !!cur.sideQuestion ||
     (cur.navigating && !restoring) ||
     cur.pendingSessionId !== null || cur.resyncing || cur.workspaceBusy || cur.enablingEditing ||
     cur.importing || cur.deleting || cur.moving || cur.workspaceOpen ||
@@ -1559,12 +1562,26 @@ function statsBlocked(s: AppState) {
   }
 }
 
+function sideQuestionBlocked(s: AppState, reviewing = false) {
+  if (!asideTarget(s.board)) return 'Open a primary chat with an available model';
+  if (s.board.cancelling || s.usageSession || s.workspaceStats || s.attachmentRead ||
+      editingQuoteComment(s.quotes)) return 'Another action is in progress';
+  // Ordinary primary-turn completion refreshes the same board. The host
+  // independently validates the exact revision before every dispatch.
+  return statsBlocked(reviewing && s.resyncing ? { ...s, resyncing: false } : s);
+}
+
 function ownsWorkspaceStats(s: AppState, review: NonNullable<AppState['workspaceStats']>) {
   const { target: { chat, mode, created_at } } = review;
   return review.generation === s.composerOwner && review.tab === s.preferences.activeTabId &&
     chat.workspace === s.board.workspacePath && chat.session_id === s.board.activeSessionId &&
     chat.agent === s.board.agent && chat.model === s.board.modelId && mode === s.board.mode &&
     created_at === (s.board.activeSession?.created_at ?? null);
+}
+
+function browserQuoteOwner(s: AppState) {
+  return JSON.stringify([s.composerOwner, s.preferences.activeTabId, s.board.workspacePath,
+    s.board.activeSessionId, s.board.activeSession?.created_at, s.pendingSessionId, s.view]);
 }
 
 function activeWorkerOwner(s: AppState) {
@@ -1841,6 +1858,7 @@ function initialAppState(): AppState {
     sessionJobs: null,
     diagnostics: null,
     usageSession: null,
+    sideQuestion: null,
     workspaceStats: null,
     messageNavAnnouncement: null,
     findOpen: false,
@@ -2139,6 +2157,12 @@ export function App() {
     const changedOwner = !sameComposerOrigin(previous.board, next.board) ||
       workerParentId(previous.board) !== workerParentId(next.board) ||
       next.phase !== previous.phase || next.setupReconfigure !== previous.setupReconfigure;
+    const aside = next.sideQuestion;
+    if (aside && (changedOwner || next.paletteOpen || sideQuestionBlocked(next, true) ||
+        aside.tab !== next.preferences.activeTabId || aside.generation !== next.composerOwner ||
+        !sameAsideTarget(aside.target, asideTarget(next.board)))) {
+      next = { ...next, sideQuestion: null };
+    }
     if (next.workspaceStats && (changedOwner || next.usageSession || next.paletteOpen ||
         statsBlocked(next) || !ownsWorkspaceStats(next, next.workspaceStats))) {
       next = { ...next, workspaceStats: null };
@@ -2181,7 +2205,7 @@ export function App() {
     // A display switch can finish while a permission is under review. The
     // dialog owns focus until dismissal, which already restores the composer.
     if (next.focusSignal !== previous.focusSignal &&
-        (next.workspaceStats || next.workerActivity || next.sessionJobs || currentPermission(next.board.permissions))) {
+        (next.sideQuestion || next.workspaceStats || next.workerActivity || next.sessionJobs || currentPermission(next.board.permissions))) {
       next = { ...next, focusSignal: previous.focusSignal };
     }
     if (changedOwner) {
@@ -2432,7 +2456,7 @@ export function App() {
 
   /** Save/clear the draft for one session (`null` = the new-thread bucket). */
   function persistDraftForSession(sessionId: string | null, value: string): void {
-    if (value.length > MAX_DRAFT_LENGTH || isSetupCommand(value)) return;
+    if (value.length > MAX_DRAFT_LENGTH || isPrivateCommand(value)) return;
     const current = draftsRef.current;
     if (sessionId === null) {
       if (value === (current.new ?? '')) return;
@@ -3696,7 +3720,7 @@ export function App() {
 
   /** Inline edit save; returns a user-facing error or null on success. */
   function handleEditQueued(id: string, text: string): string | null {
-    if (isSetupCommand(text) || desktopAction(text)) return 'Run this local command directly in the composer.';
+    if (isPrivateCommand(text) || desktopAction(text)) return 'Run this local command directly in the composer.';
     if (directoryArgument(text) !== undefined) return 'Run /cd directly in an idle chat.';
     const sessionId = ref.current.board.activeSessionId;
     const result = updateQueuedPrompt(queuesRef.current, sessionId, id, text);
@@ -3725,7 +3749,7 @@ export function App() {
   // Keep raw commands in older queues editable. Never submit one to a
   // model or run its action in a background chat.
   function holdQueuedLocalAction(text: string, sessionId: string | null): boolean {
-    if (isSetupCommand(text) || desktopAction(text)) {
+    if (isPrivateCommand(text) || desktopAction(text)) {
       heldQueuesRef.current.add(queueStorageKey(sessionId));
       pushToast('warning', 'A queued local command was paused. Run it directly in the composer.');
       return true;
@@ -3740,6 +3764,11 @@ export function App() {
   // remapped keys). A workspace template wins the exact token. A missing
   // menu or unsupported local command must never turn into a prompt.
   function consumeDesktopAction(cur: AppState): boolean {
+    const question = sideCommand(cur.draft);
+    if (question !== null) {
+      showSideQuestion(null, question);
+      return true;
+    }
     const action = desktopAction(cur.draft);
     if (!action) return false;
     if (!cur.composerMenu) {
@@ -3818,7 +3847,7 @@ export function App() {
     }
     const session = cur.board.activeSessionId;
     const saved = draftForSession(session);
-    const draft = saved === cur.draft || isSetupPrefix(saved) ? '' : saved;
+    const draft = saved === cur.draft || isPrivatePrefix(saved) ? '' : saved;
     persistDraftForSession(session, draft);
     update((s) => ({
       ...s, draft, fast: null, historyDraft: '', historyCursor: null, focusSignal: s.focusSignal + 1,
@@ -3968,14 +3997,16 @@ export function App() {
     | { busy: true }
     | null
   > {
-    if (isSetupCommand(rawDraft)) return { busy: true };
+    if (isPrivateCommand(rawDraft)) return { busy: true };
     const customMatch = matchCustomCommandDraft(
       rawDraft,
       ref.current.composerMenu?.commands ?? [],
     );
     if (customMatch !== null) {
       const text = expandCustomCommandTemplate(customMatch.template, customMatch.argsText);
-      if (isSetupCommand(text)) return { error: 'Use a local setup command directly, outside a template.' };
+      if (isPrivateCommand(text)) return { error: sideCommand(text) !== null
+        ? 'Review side questions directly, outside a template.'
+        : 'Use a local setup command directly, outside a template.' };
       if (desktopAction(text)) return { error: 'Run a local command directly, outside a template.' };
       return { text, overrides: commandOverridesForMatch(customMatch) };
     }
@@ -7036,7 +7067,7 @@ export function App() {
     const review = reviewMedia(s.board, files, overrides);
     // Local composer actions consume no attachments. A custom command with
     // the same spelling takes precedence and does require validation.
-    if (isSetupCommand(s.draft)) return { ...review, blocked: null };
+    if (isPrivateCommand(s.draft)) return { ...review, blocked: null };
     if (!match && (directoryArgument(s.draft) !== undefined || desktopAction(s.draft))) {
       return { ...review, blocked: null };
     }
@@ -11651,6 +11682,37 @@ export function App() {
     });
   }
 
+  function showSideQuestion(anchor: HTMLElement | null, slash?: string) {
+    const cur = ref.current;
+    const target = asideTarget(cur.board);
+    const blocked = sideQuestionBlocked(cur);
+    if (cur.sideQuestion || !workbenchInputAvailable(cur) || cur.paletteOpen ||
+        sendInFlightRef.current || mcpPromptBusyRef.current) return;
+    if (!target || blocked) {
+      pushToast('info', blocked ?? 'Open a primary chat before asking a side question.');
+      return;
+    }
+    const entry: SideQuestion = {
+      target, question: slash ?? '', generation: cur.composerOwner,
+      tab: cur.preferences.activeTabId, anchor: anchor ?? document.querySelector('.composer-input'),
+    };
+    const parked = draftForSession(target.chat.session_id);
+    update((s) => ({
+      ...s, sideQuestion: entry,
+      ...(slash === undefined ? {} : {
+        draft: parked === cur.draft || isPrivatePrefix(parked) || isPrivateCommand(parked) ? '' : parked,
+        historyDraft: '', historyCursor: null,
+      }),
+    }));
+  }
+
+  function dismissSideQuestion() {
+    const entry = state.sideQuestion;
+    if (!entry || ref.current.sideQuestion !== entry) return;
+    update((s) => ({ ...s, sideQuestion: null }));
+    restoreShellFocus(entry.anchor);
+  }
+
   function showWorkspaceStats(anchor: HTMLElement | null) {
     const cur = ref.current;
     const { target: chat, mode } = displayedEffort;
@@ -12526,6 +12588,9 @@ export function App() {
         pushToast('info', 'Text rendering · ' + next.label);
         break;
       }
+      case 'side-question':
+        if (cur.paletteOpen) showSideQuestion(paletteAnchor);
+        return;
       case 'workspace-stats':
         if (cur.paletteOpen) showWorkspaceStats(paletteAnchor);
         return;
@@ -13507,7 +13572,7 @@ export function App() {
     const next = command?.input ?? input;
     // Keep a previous prompt parked while a slash action is being entered.
     // Never copy the action or its arguments to drafts or sidebar previews.
-    if (!command && !isSetupPrefix(next)) persistDraftForSession(ref.current.board.activeSessionId, next);
+    if (!command && !isPrivatePrefix(next) && !isPrivateCommand(next)) persistDraftForSession(ref.current.board.activeSessionId, next);
     update((s) =>
       !media && s.draft === next && s.historyCursor === null && s.historyDraft === ''
         ? s
@@ -13658,7 +13723,7 @@ export function App() {
   function handleHistoryNavigate(direction: HistoryDirection) {
     const cur = ref.current;
     const history = promptHistoryRef.current;
-    if (history.length === 0 || isSetupCommand(cur.draft)) return;
+    if (history.length === 0 || isPrivateCommand(cur.draft)) return;
     if (direction === 'older') {
       const next = historyStep(cur.historyCursor, history.length, 'older');
       if (next === null) return;
@@ -13735,6 +13800,10 @@ export function App() {
     if (!workbenchInputAvailable(cur) || cur.shellMode || cur.attachmentRead ||
         editingQuoteComment(cur.quotes) || workerParentId(cur.board) !== null ||
         sendInFlightRef.current || mcpPromptBusyRef.current || cur.renameBusy) return;
+    if (command.builtin && command.name === 'btw') {
+      showSideQuestion(null, sideCommand(cur.draft) ?? '');
+      return;
+    }
     if (command.builtin && (command.name === 'secret' || command.name === 'connect')) {
       consumeSetupCommand(cur, command.name);
       return;
@@ -13794,8 +13863,10 @@ export function App() {
     // and focus it; nothing runs until the user sends.
     const template = command.template ?? commandPrefill(name);
     if (template !== null) {
-      if (isSetupCommand(template)) {
-        pushToast('warning', 'Use a local setup command directly, outside a template.');
+      if (isPrivateCommand(template)) {
+        pushToast('warning', sideCommand(template) !== null
+          ? 'Review side questions directly, outside a template.'
+          : 'Use a local setup command directly, outside a template.');
         return;
       }
       persistDraftForSession(ref.current.board.activeSessionId, template);
@@ -14396,7 +14467,7 @@ export function App() {
   // on every platform (Cmd+R on macOS is swallowed so the WebView never reloads).
   function handleKeydown(event: KeyboardEvent) {
     const cur = ref.current;
-    if (event.defaultPrevented || cur.phase !== 'ready' || cur.secretEditor || cur.setupFromComposer) return;
+    if (event.defaultPrevented || cur.phase !== 'ready' || cur.secretEditor || cur.sideQuestion || cur.setupFromComposer) return;
     // An IME composition owns the key event; never resolve shortcuts mid-compose.
     if (event.isComposing || event.keyCode === 229 || event.getModifierState?.('AltGraph') ||
         /^(Dead|Process|Unidentified|Compose)$/.test(event.key)) return;
@@ -15838,7 +15909,7 @@ export function App() {
   );
   // An open chat edits its own draft. A parked new-thread row depends on
   // the saved text for the displayed workspace, never that chat's input.
-  const newThreadText = board.activeSessionId === null && !isSetupCommand(state.draft)
+  const newThreadText = board.activeSessionId === null && !isPrivateCommand(state.draft)
     ? state.draft : draftsRef.current.new ?? '';
   const newThreadDraftRow = useMemo(() => {
     const active = board.activeSessionId === null;
@@ -16285,6 +16356,7 @@ export function App() {
     state.workspaceAccessDialog !== null ||
     state.secretEditor !== null ||
     state.fast?.status === 'confirming' ||
+    state.sideQuestion !== null ||
     state.workspaceStats !== null ||
     state.usageSession !== null ||
     state.diagnostics !== null ||
@@ -16494,6 +16566,7 @@ export function App() {
     } : undefined,
     fast: offersFast ? { armed: state.fast?.status === 'armed', blocked: speedBlocked } : undefined,
     artifactsBlocked: artifactsBlocked(state),
+    sideQuestion: { blocked: sideQuestionBlocked(state) },
     workspaceStats: { blocked: statsBlocked(state) },
     diagnosticsBlocked: diagnosticsBlocked(state),
     diagnosticsFiles: isTauri(),
@@ -16811,6 +16884,10 @@ export function App() {
   const reviewDockActive = dockTabOpen(state.workspaceDock, 'review');
   const browserDockActive = dockTabOpen(state.workspaceDock, 'browser');
   const inspectorDockActive = dockTabOpen(state.workspaceDock, 'inspector');
+  const browserQuoteScope = browserQuoteOwner(state);
+  const handleBrowserQuote = useCallback((draft: QuoteDraft) =>
+    browserQuoteScope === browserQuoteOwner(ref.current) && handleAddQuote(draft),
+  [browserQuoteScope, handleAddQuote]);
   const dockScope = state.preferences.rememberChatPanels
     ? JSON.stringify([board.workspacePath, board.activeSessionId, board.activeSession?.id]) : undefined;
   useEffect(() => {
@@ -18318,7 +18395,8 @@ export function App() {
         <BrowserPanel
           open={browserDockActive}
           active={browserActive}
-          onQuote={handleAddQuote}
+          quoteScope={browserQuoteScope}
+          onQuote={handleBrowserQuote}
           onClose={onCloseBrowserStable}
         />
 
@@ -18563,8 +18641,11 @@ export function App() {
               visible={state.view === 'workbench'}
               workspacePath={board.workspacePath}
               chat={terminalOwner}
+              pasteBlocked={modalOpen || updateBusy || !!activeQuestion || !!activeSecretRequest ||
+                !workbenchInputAvailable(state)}
               shortcut={shortcuts.terminal}
               toggleChords={terminalPanelChords}
+              keymap={currentKeymap}
               newTabRef={createTerminalRef}
               newTabShortcut={shortcuts.newTerminal}
               newTabAria={shortcutAriaMap?.newTerminal}
@@ -18960,6 +19041,11 @@ export function App() {
           onCancel={() => finishFastChoice(state.fast, false)}
           onConfirm={() => finishFastChoice(state.fast, true)}
         />
+      )}
+      {state.sideQuestion && (
+        <SideQuestionDialog session={state.sideQuestion}
+          current={() => ref.current.sideQuestion === state.sideQuestion}
+          onClose={dismissSideQuestion} />
       )}
       {state.workspaceStats && (
         <WorkspaceStatsDialog target={state.workspaceStats.target}

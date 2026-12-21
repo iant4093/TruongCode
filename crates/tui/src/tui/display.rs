@@ -352,6 +352,10 @@ impl TranscriptDisplay {
         )
     }
 
+    pub(super) fn explicit_turn_summary(self) -> bool {
+        self.turn_summary == TurnSummaries::Show
+    }
+
     pub(super) fn show_turn_summary(self) -> bool {
         self.turn_summary == TurnSummaries::Show
             || (self.turn_summary == TurnSummaries::Auto && self.verbosity != Verbosity::Low)

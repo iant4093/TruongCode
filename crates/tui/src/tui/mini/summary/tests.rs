@@ -20,6 +20,7 @@ fn start(state: &mut AppState, job: u64, adapter: &'static str) {
     state.last_stop = None;
     state.mini_turn = Some(Measurement {
         job,
+        first_entry: state.transcript.len(),
         session: state.session_id.unwrap(),
         epoch: state.transcript_epoch,
         workspace: state.workspace_root.clone(),
@@ -292,4 +293,239 @@ fn step_limit_warning_and_missing_metrics_do_not_duplicate_counts() {
     assert!(!native_line.contains("ctx") && !native_line.contains("tok"));
     assert!(!summary.line(90, false, false).contains("3 steps"));
     assert!(state.transcript.iter().any(|entry|matches!(entry,TranscriptEntry::Notice{kind:NoticeKind::Warning,text} if text.contains("3 steps"))));
+}
+
+#[test]
+fn quiet_waits_for_settlement_and_rejects_progress_even_when_a_tool_event_is_lost() {
+    use crate::tui::mini::quiet::hidden;
+    let mut state = demo();
+    state.mini_quiet = true;
+    let prior = Uuid::new_v4();
+    state.transcript.push(TranscriptEntry::Assistant {
+        message_id: prior,
+        text: "prior answer".into(),
+    });
+    start(&mut state, 1, "anthropic");
+    let activity = Uuid::new_v4();
+    let answer = Uuid::new_v4();
+    state.transcript.push(TranscriptEntry::Assistant {
+        message_id: activity,
+        text: "progress text".into(),
+    });
+    step(&mut state, activity, 1);
+    state.transcript.push(TranscriptEntry::Assistant {
+        message_id: answer,
+        text: "settled answer".into(),
+    });
+    step(&mut state, answer, 2);
+    let pending = hidden(&state, 0, state.transcript.len());
+    assert!(!pending.contains(&prior) && pending.contains(&activity) && pending.contains(&answer));
+    let outcome = TurnOutcome {
+        session_id: state.session_id.unwrap(),
+        steps: 2,
+        reason: TurnStopReason::Completed,
+        final_message_id: Some(answer),
+        final_text: Some("settled answer".into()),
+    };
+    state.finish_turn_from_outcome(&outcome);
+    assert!(!state.busy && state.mini_turn.is_some());
+    assert!(hidden(&state, 0, state.transcript.len()).contains(&answer));
+    state.finish_mini_turn(1, Some(&outcome));
+    let mut history = History::default();
+    let first = native(&mut history, &state);
+    assert!(first.contains("prior answer") && first.contains("settled answer"));
+    assert!(!first.contains("progress text") && !first.contains("Done"));
+    assert!(!summary(&state).visible(&state));
+    state.change_view(Setting::TurnSummary, false);
+    state.change_view(Setting::TurnSummary, false);
+    assert!(summary(&state).visible(&state));
+    start(&mut state, 2, "anthropic");
+    let second = Uuid::new_v4();
+    state.transcript.push(TranscriptEntry::Assistant {
+        message_id: second,
+        text: "next answer".into(),
+    });
+    step(&mut state, second, 1);
+    end(&mut state, 2, 1, TurnStopReason::Completed, Some(second));
+    let next = native(&mut history, &state);
+    assert!(next.contains("next answer") && next.contains("Done"));
+    assert!(!next.contains("settled answer"));
+    let replay = native(&mut History::default(), &state);
+    assert!(replay.contains("settled answer") && replay.contains("next answer"));
+    assert!(!replay.contains("progress text"));
+}
+
+fn continued(
+    state: &mut AppState,
+    job: u64,
+    left: &str,
+    right: &str,
+    reason: TurnStopReason,
+    join: &str,
+) {
+    start(state, job, "anthropic");
+    let first = Uuid::new_v4();
+    let last = Uuid::new_v4();
+    state.transcript.push(TranscriptEntry::Assistant {
+        message_id: first,
+        text: left.into(),
+    });
+    step(state, first, 1);
+    state.transcript.push(TranscriptEntry::User {
+        text: "continue".into(),
+    });
+    state.transcript.push(TranscriptEntry::Assistant {
+        message_id: last,
+        text: right.into(),
+    });
+    step(state, last, 2);
+    let outcome = TurnOutcome {
+        session_id: state.session_id.unwrap(),
+        steps: 2,
+        reason,
+        final_message_id: Some(last),
+        final_text: Some(join.into()),
+    };
+    state.finish_turn_from_outcome(&outcome);
+    state.finish_mini_turn(job, Some(&outcome));
+}
+
+#[test]
+fn continued_answers_are_verified_joined_once_and_separate_from_other_turns() {
+    let mut state = demo();
+    state.mini_quiet = true;
+    state.transcript.push(TranscriptEntry::Assistant {
+        message_id: Uuid::new_v4(),
+        text: "earlier answer".into(),
+    });
+    continued(
+        &mut state,
+        1,
+        "first α ",
+        "second β",
+        TurnStopReason::Completed,
+        "first α second β",
+    );
+    continued(
+        &mut state,
+        2,
+        "next ",
+        "reply",
+        TurnStopReason::Completed,
+        "next reply",
+    );
+    let mut history = History::default();
+    let shown = native(&mut history, &state);
+    assert!(shown.find("earlier answer").unwrap() < shown.find("first α second β").unwrap());
+    assert!(shown.find("first α second β").unwrap() < shown.find("next reply").unwrap());
+    assert_eq!(shown.matches("Assistant\r\n").count(), 3);
+    assert!(native(&mut history, &state).is_empty());
+    history.reset_cursor();
+    assert!(native(&mut history, &state).is_empty());
+}
+
+#[test]
+fn continued_credential_is_checked_together_before_any_scrollback_write() {
+    for quiet in [false, true] {
+        let mut state = demo();
+        state.mini_quiet = quiet;
+        continued(
+            &mut state,
+            1,
+            "canary-before",
+            "-after",
+            TurnStopReason::Completed,
+            "canary-before-after",
+        );
+        let mut history = History::default();
+        let shown = history.append(&state, state.transcript.len(), 100, || {
+            Some(Protection::from(ProtectedValues::from_values(vec![
+                "canary-before-after".into(),
+            ])))
+        });
+        assert!(shown.contains("Reply kept private"));
+        assert!(!shown.contains("canary") && !shown.contains("-after"));
+        assert_eq!(shown.matches("Assistant\r\n").count(), 1);
+        assert!(native(&mut history, &state).is_empty());
+    }
+}
+
+#[test]
+fn quiet_continuations_reject_wrong_scope_unverified_partial_and_tool_replies() {
+    use crate::tui::state::ToolCard;
+    let mut state = demo();
+    state.mini_quiet = true;
+    continued(
+        &mut state,
+        1,
+        "not a prefix",
+        "verified text",
+        TurnStopReason::Completed,
+        "verified text",
+    );
+    continued(
+        &mut state,
+        2,
+        "unrelated",
+        "unverified tail",
+        TurnStopReason::Completed,
+        "missing start unverified tail",
+    );
+    continued(
+        &mut state,
+        3,
+        "failure ",
+        "sensitive",
+        TurnStopReason::Error,
+        "failure sensitive",
+    );
+    start(&mut state, 4, "anthropic");
+    let tool = Uuid::new_v4();
+    state.transcript.push(TranscriptEntry::Assistant {
+        message_id: tool,
+        text: "tool only".into(),
+    });
+    let mut card = ToolCard::new("id", "read", serde_json::json!({}));
+    card.message_id = Some(tool);
+    state.transcript.push(TranscriptEntry::Tool(Box::new(card)));
+    end(&mut state, 4, 1, TurnStopReason::Completed, Some(tool));
+    let shown = native(&mut History::default(), &state);
+    assert!(shown.contains("verified text"));
+    for hidden in [
+        "not a prefix",
+        "unrelated",
+        "unverified tail",
+        "failure",
+        "sensitive",
+        "tool only",
+    ] {
+        assert!(!shown.contains(hidden), "{hidden}");
+    }
+    state.transcript_epoch += 1;
+    let changed = native(&mut History::default(), &state);
+    assert!(!changed.contains("verified text"));
+}
+
+#[test]
+fn quiet_never_commits_the_tail_of_a_continuation_after_clipping() {
+    let mut state = demo();
+    state.mini_quiet = true;
+    continued(
+        &mut state,
+        1,
+        "prefix",
+        "private-tail",
+        TurnStopReason::Completed,
+        "prefixprivate-tail",
+    );
+    let marker = TranscriptEntry::Notice {
+        kind: NoticeKind::Info,
+        text: "private".into(),
+    };
+    state
+        .transcript
+        .splice(1..1, std::iter::repeat_n(marker, 520));
+    let shown = native(&mut History::default(), &state);
+    assert!(shown.contains("Only recent replies shown"));
+    assert!(!shown.contains("private-tail") && !shown.contains("prefix"));
 }

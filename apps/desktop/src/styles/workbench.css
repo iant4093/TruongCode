@@ -6227,6 +6227,53 @@ html[data-reduce-motion='true'] .tool-result-image-loading {
   margin-top: 16px;
 }
 
+/* The clipboard stays in the terminal component. A native modal prevents
+   workbench shortcuts and shell input while the user reviews the text. */
+.terminal-paste-dialog {
+  margin: auto;
+  color: var(--text-primary);
+  width: min(520px, calc(100vw - 24px));
+  max-height: calc(100dvh - 24px);
+  overflow: auto;
+  box-shadow: 0 12px 42px rgb(0 0 0 / 24%);
+}
+
+.terminal-paste-dialog::backdrop { background: rgb(0 0 0 / 65%); }
+.terminal-paste-dialog .terminal-paste-destination {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 5px;
+  font-size: 12px;
+}
+
+.terminal-paste-destination bdi {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.terminal-paste-destination span { flex: none; }
+.terminal-paste-dialog pre {
+  margin: 0 0 8px;
+  padding: 10px 12px;
+  max-height: min(35dvh, 260px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  user-select: text;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  unicode-bidi: isolate;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--surface-stage);
+  font: 12px/1.55 var(--font-mono);
+}
+
+.terminal-paste-dialog .confirm-actions { flex-wrap: wrap; }
+
 /* --------------------------------------------------- move session (T89) -- */
 /* Row-menu Move item: disabled + visible hint for running sessions. */
 .session-menu-item-body {
@@ -17266,8 +17313,35 @@ html[data-resolved-scheme='light'] .mcp-import-check {
 }
 
 .terminal-xterm {
+  position: relative;
   width: 100%;
   height: 100%;
+}
+
+/* Use the existing left padding so shell-reported results don't cover the
+   first cell or change terminal dimensions. */
+.terminal-prompt-mark {
+  position: absolute;
+  left: -9px;
+  width: 8px;
+  display: grid;
+  place-items: center;
+  color: var(--text-secondary);
+}
+
+.terminal-prompt-mark::before {
+  content: '';
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.terminal-prompt-mark[data-result='ok'] { color: var(--ok); }
+.terminal-prompt-mark[data-result='failed'] { color: var(--danger-text); }
+.terminal-prompt-mark[data-result='failed']::before {
+  border-radius: 1px;
+  transform: rotate(45deg);
 }
 
 .terminal-xterm .xterm {
@@ -30405,6 +30479,83 @@ html[data-resolved-scheme='light'] .websearch-result-fallback {
   background: var(--surface-input);
   color: var(--text-primary);
 }
+.confirm-dialog.side-question {
+  display: flex;
+  flex-direction: column;
+  width: min(480px, calc(100vw - 28px));
+  max-height: min(660px, calc(100dvh - 32px));
+  min-height: 0;
+  overflow: hidden;
+  padding: 0;
+}
+
+.side-question > header,
+.side-question > footer,
+.side-question .aside-context {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.side-question > header {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.side-question > header h3 { margin: 0 auto 0 0; font-size: 14px; }
+.side-question > footer {
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  border-top: 1px solid var(--border-subtle);
+  padding: 10px 14px;
+}
+
+.side-question .aside-body {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 14px;
+  overflow-wrap: anywhere;
+  user-select: text;
+  font-size: 13px;
+}
+
+.side-question .aside-body:focus-visible { outline: 1px solid var(--info-text); outline-offset: -1px; }
+.side-question .aside-body :is(label, strong) { font-weight: 550; }
+.side-question .aside-body p { margin: 8px 0 0; color: var(--text-secondary); line-height: 1.5; }
+.side-question .aside-body p:first-child { margin: 0; }
+.side-question .aside-body .aside-error { color: var(--danger-text); }
+.side-question .aside-body textarea {
+  display: block;
+  width: 100%;
+  resize: vertical;
+  margin: 8px 0 12px;
+  height: auto;
+  min-height: 66px;
+  max-height: 36vh;
+  font: inherit;
+  line-height: 1.5;
+  padding: 8px;
+}
+
+.side-question .aside-body pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: inherit;
+  line-height: 1.5;
+  padding: 10px;
+  margin: 10px 0 0;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-card);
+}
+
+@media (max-height: 470px) {
+  .side-question > header, .side-question > footer { padding: 5px 10px; }
+  .side-question .aside-body { padding: 10px; }
+}
+
 .confirm-dialog.worker-activity {
   display: flex;
   flex-direction: column;

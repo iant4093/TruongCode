@@ -38,7 +38,7 @@ impl Preview {
     ) -> Option<String> {
         let Some(message) = state
             .stream_assistant
-            .filter(|_| state.busy && !state.cancelling)
+            .filter(|_| !state.mini_quiet && state.busy && !state.cancelling)
         else {
             *self = Self::default();
             return None;
@@ -120,7 +120,12 @@ impl Preview {
             }
         };
         let first = format!(
-            " Mini   {}   {}   F12 transcript",
+            " {}   {}   {}   F12 transcript",
+            if state.mini_quiet {
+                "Mini quiet"
+            } else {
+                "Mini"
+            },
             state.mode.as_str(),
             status
         );

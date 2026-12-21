@@ -434,7 +434,7 @@ describe('custom command template expansion (T79)', () => {
     };
     const commands = buildDesktopCommands(menu);
     // All desktop built-ins remain, with the custom commands after.
-    expect(commands.filter((command) => command.builtin)).toHaveLength(20);
+    expect(commands.filter((command) => command.builtin)).toHaveLength(21);
     expect(commands.map((command) => command.name)).toContain('agent');
     expect(commands.map((command) => command.name)).toContain('secret');
     expect(commands.map((command) => command.name)).toContain('connect');
@@ -442,6 +442,7 @@ describe('custom command template expansion (T79)', () => {
     expect(commands.map((command) => command.name)).toContain('terminal');
     expect(commands.map((command) => command.name)).toContain('mcp');
     expect(commands.map((command) => command.name)).toContain('reload');
+    expect(commands.map((command) => command.name)).toContain('btw');
     expect(commands.slice(-2).map((command) => command.name)).toEqual(['review2', 'standup']);
 
     const match = matchCustomCommandDraft('/review2 focus on parser', commands);

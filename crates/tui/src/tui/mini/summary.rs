@@ -19,6 +19,7 @@ use uuid::Uuid;
 #[derive(Debug)]
 pub(in crate::tui) struct Measurement {
     job: u64,
+    pub(super) first_entry: usize,
     session: Uuid,
     epoch: u64,
     workspace: PathBuf,
@@ -85,6 +86,13 @@ impl Measurement {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TurnSummary {
     pub(super) id: Uuid,
+    // The final persisted assistant identity is authoritative even if
+    // the terminal missed a tool event during a busy streaming turn.
+    pub(super) first_entry: usize,
+    pub(super) answer: Option<Uuid>,
+    /// Earlier assistant IDs whose complete text is a verified prefix
+    /// of this answer. Never store provider text on a summary.
+    pub(super) fragments: Vec<Uuid>,
     session: Uuid,
     epoch: u64,
     visible: bool,
@@ -97,13 +105,18 @@ pub struct TurnSummary {
 }
 
 impl TurnSummary {
-    pub(in crate::tui) fn visible(&self, state: &AppState) -> bool {
-        self.visible
-            && state.view.show_turn_summary()
-            && state.mini_replay.is_some()
+    pub(super) fn owns(&self, state: &AppState) -> bool {
+        state.mini_replay.is_some()
             && state.worker_parent.is_none()
             && state.session_id == Some(self.session)
             && state.transcript_epoch == self.epoch
+    }
+
+    pub(in crate::tui) fn visible(&self, state: &AppState) -> bool {
+        self.visible
+            && state.view.show_turn_summary()
+            && (!state.quiet_mini() || state.view.explicit_turn_summary())
+            && self.owns(state)
     }
 
     pub(in crate::tui) fn line(&self, width: usize, mono: bool, native: bool) -> String {
@@ -167,6 +180,7 @@ impl TurnSummary {
 impl AppState {
     pub(in crate::tui) fn begin_mini_turn(&mut self, job: u64, runner: &AgentRunner) {
         self.mini_shell_review = false;
+        self.mini_inspect = false;
         self.mini_turn = None;
         let config = runner.config();
         if self.mini_replay.is_none()
@@ -178,6 +192,7 @@ impl AppState {
         }
         self.mini_turn = Some(Measurement {
             job,
+            first_entry: self.transcript.len(),
             started: Instant::now(),
             session: config.session_id,
             workspace: config.workspace_root.clone(),
@@ -231,9 +246,17 @@ impl AppState {
                     && turn.finished == Some((result.steps, result.reason))
             })
         });
+        let (answer, fragments) = self
+            .transcript
+            .get(turn.first_entry..)
+            .and_then(|entries| verified_answer(entries, outcome?))
+            .map_or_else(Default::default, |(id, fragments)| (Some(id), fragments));
         self.transcript
             .push(TranscriptEntry::TurnSummary(TurnSummary {
                 id: Uuid::new_v4(),
+                first_entry: turn.first_entry,
+                answer,
+                fragments,
                 session: turn.session,
                 epoch: turn.epoch,
                 visible: self.view.show_turn_summary(),
@@ -245,6 +268,58 @@ impl AppState {
                 totals,
             }));
     }
+}
+
+/// A length continuation persists each fragment separately. Match the
+/// actual final answer backwards within this turn, never by adjacency,
+/// text similarity, or the wording of a synthetic continuation prompt.
+fn verified_answer(
+    entries: &[TranscriptEntry],
+    outcome: &TurnOutcome,
+) -> Option<(Uuid, Vec<Uuid>)> {
+    if outcome.reason != TurnStopReason::Completed {
+        return None;
+    }
+    let last = outcome.final_message_id?;
+    let mut remaining = outcome.final_text.as_deref()?;
+    if remaining.is_empty() {
+        return None;
+    }
+    let mut ids = Vec::new();
+    for entry in entries.iter().rev() {
+        if remaining.is_empty() {
+            break;
+        }
+        match entry {
+            TranscriptEntry::Assistant { message_id, text } if !text.is_empty() => {
+                if ids.is_empty() && *message_id != last {
+                    return None;
+                }
+                let Some(rest) = remaining.strip_suffix(text.as_str()) else {
+                    // A display-only transformation may make a single
+                    // fragment unmatchable. Never merge it with a neighbor.
+                    return ids.is_empty().then_some((last, Vec::new()));
+                };
+                remaining = rest;
+                if ids.last() != Some(message_id) {
+                    ids.push(*message_id);
+                }
+            }
+            TranscriptEntry::Tool(_) | TranscriptEntry::Compaction { .. } => return None,
+            _ => {}
+        }
+    }
+    if !remaining.is_empty() || ids.is_empty() {
+        return None;
+    }
+    if entries.iter().any(|entry| {
+        matches!(entry,TranscriptEntry::Tool(card)
+        if card.message_id.is_some_and(|id|ids.contains(&id)))
+    }) {
+        return None;
+    }
+    ids.remove(0);
+    Some((last, ids))
 }
 
 #[cfg(test)]

@@ -91,6 +91,7 @@ use opencode_tui::tui::completions::{collect_commands, list_workspace_files, MAX
 use opencode_tui::tui::{redo_last_snapshot, undo_last_snapshot, UndoError};
 use tokio::sync::Mutex;
 
+pub(crate) mod aside;
 pub(crate) mod chat_window;
 mod draft_picks;
 pub(crate) mod jobs;
@@ -587,6 +588,7 @@ impl DesktopOptions {
 
 /// Mutable state guarded by one short-lived Tokio mutex.
 struct Inner {
+    aside: Option<aside::Slot>,
     stats: Option<Box<stats::View>>,
     worker_review: Option<workers::Review>,
     move_slot: move_review::MoveSlot,
@@ -674,6 +676,7 @@ struct Inner {
 impl Inner {
     fn new(mode: AgentMode) -> Self {
         Self {
+            aside: None,
             stats: None,
             worker_review: None,
             move_slot: move_review::MoveSlot::default(),
@@ -711,6 +714,9 @@ impl Inner {
     /// the per-session registry and the displayed session. Call after any
     /// change to `running`, `pending_turns`, `pending_new_session` or `session`.
     fn sync_running_summary(&mut self) {
+        if self.aside.as_ref().is_some_and(|slot| !slot.owns(self)) {
+            self.aside = None;
+        }
         if self.stats.as_ref().is_some_and(|view| !view.owns(self)) {
             self.stats = None;
         }
@@ -855,6 +861,9 @@ impl RunningTurn {
     /// The runtime that owns the turn may differ from the displayed one.
     /// Only the explicit user steer commands can release blocking shells.
     fn steer_user(&self, prompt: &str) -> Result<SteerPromptResult, String> {
+        if chat_window::side_question(prompt) {
+            return Err("Review side questions separately in the workbench.".into());
+        }
         if self.command_parent.is_some() {
             return Err(WORKER_TRANSCRIPT.to_owned());
         }
@@ -979,6 +988,7 @@ fn session_detail_for(
 
 /// In-process desktop runtime managed as `Arc<AppRuntime>` in Tauri state.
 pub struct AppRuntime {
+    aside_window: std::sync::atomic::AtomicU64,
     handle: std::sync::Weak<Self>,
     options: DesktopOptions,
     sink: Arc<dyn EventSink>,
@@ -1915,6 +1925,7 @@ impl AppRuntime {
             .collect();
         let workspace_watch_sink = options.workspace_watch_sink.clone();
         let app = Arc::new_cyclic(|handle| Self {
+            aside_window: std::sync::atomic::AtomicU64::new(0),
             handle: handle.clone(),
             options,
             sink,
@@ -2322,6 +2333,9 @@ impl AppRuntime {
         displayed: Option<DisplayedPrompt>,
         explicit: Option<ExplicitPrompt>,
     ) -> Result<SendPromptResult, String> {
+        if prompt.is_some_and(chat_window::side_question) {
+            return Err("Review side questions separately in the workbench.".into());
+        }
         let (fast, paired) = match displayed {
             Some(DisplayedPrompt::Fast(choice)) => (Some(choice), None),
             Some(DisplayedPrompt::Paired(owner, mode)) => (None, Some((owner, mode))),
@@ -8769,6 +8783,7 @@ impl AppRuntime {
             state.auto_scheduled.clear();
             state.auto_resumed.clear();
             state.running_session_id = None;
+            state.aside = None;
             state.runner = None;
             state.busy = false;
             state.draft_effort = None;
@@ -10694,6 +10709,9 @@ async fn finish_running_turn(
     }
     let turn = state.running.remove(&session_id);
     if let Some(turn) = turn.as_ref() {
+        if let Some(slot) = state.aside.as_mut() {
+            slot.finish(turn);
+        }
         session_control::finish_queued_review(turn);
     }
     state.turn_tasks.remove(&session_id);

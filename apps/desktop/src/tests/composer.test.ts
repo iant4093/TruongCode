@@ -392,6 +392,7 @@ describe('desktop command list', () => {
       'terminal',
       'mcp',
       'reload',
+      'btw',
       'explain',
       'review',
     ]);
@@ -439,6 +440,7 @@ describe('desktop command list', () => {
       'terminal',
       'mcp',
       'reload',
+      'btw',
     ]);
     expect(commands.every((entry) => entry.builtin && entry.template === null)).toBe(true);
     for (const entry of commands) {
@@ -475,11 +477,13 @@ describe('desktop command list', () => {
       'terminal',
       'mcp',
       'reload',
+      'btw',
     ]);
-    expect(visible).toHaveLength(20);
+    expect(visible).toHaveLength(21);
     expect(visible.some((entry) => entry.name === 'plan' || entry.name === 'build')).toBe(false);
     expect(MAX_SLASH_ITEMS).toBeGreaterThanOrEqual(visible.length);
-    expect(visible[visible.length - 1]?.name).toBe('reload');
+    expect(visible[visible.length - 2]?.name).toBe('reload');
+    expect(visible[visible.length - 1]?.name).toBe('btw');
     // T69: /terminal, /mcp and /reload are real desktop built-ins with
     // concise descriptions, and keep their literal names for filtering.
     expect(visible.find((entry) => entry.name === 'terminal')?.description).toBe(

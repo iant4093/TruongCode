@@ -1406,6 +1406,40 @@ export function backgroundSessionShells(
   return invoke<number>('background_session_shells', { sessionId, workspace, messageId, callIds });
 }
 
+export interface AsideTarget {
+  chat: EffortTarget & { session_id: string };
+  created_at: number;
+  base_model: string;
+  provider: string;
+  mode: AgentMode;
+}
+
+export interface AsidePreview {
+  review_id: string;
+  session_id: string;
+  provider: string;
+  model: string;
+  body: string;
+  excerpts: number;
+  output_limit: number;
+  input_cost_per_mtok: number;
+  output_cost_per_mtok: number;
+}
+
+export function prepareAside(
+  requestId: string, target: AsideTarget, question: string, includeContext: boolean,
+): Promise<AsidePreview> {
+  return invoke<AsidePreview>('prepare_aside', { requestId, target, question, includeContext });
+}
+
+export function askAside(requestId: string, reviewId: string): Promise<string> {
+  return invoke<string>('ask_aside', { requestId, reviewId });
+}
+
+export function cancelAside(requestId: string): Promise<boolean> {
+  return invoke<boolean>('cancel_aside', { requestId });
+}
+
 /** Only a displayed primary chat or a fresh draft can open this report. */
 export interface WorkspaceStatsTarget {
   chat: EffortTarget;
@@ -4067,6 +4101,10 @@ export const MAX_BROWSER_TABS = 8;
  * tab inventory.
  */
 export interface BrowserState {
+  /** Native capture order shared by browser-state events and IPC replies. */
+  sequence?: number;
+  /** Active tab navigation counter. Changes even for same-URL reloads. */
+  navigation?: number | null;
   /** True once the active tab has a native child webview (a page was opened). */
   page_open: boolean;
   url: string;
@@ -4220,13 +4258,19 @@ export function browserZoom(action: BrowserZoomAction): Promise<BrowserState> {
 }
 
 /** T53: read the active page's selected text (+ URL/title) for quoting. */
-export function readBrowserSelection(): Promise<BrowserSelection> {
-  return invoke<BrowserSelection>('browser_selection');
+export interface BrowserSelectionPage {
+  tab_id: string;
+  navigation: number;
+  url: string;
+}
+
+export function readBrowserSelection(page?: BrowserSelectionPage): Promise<BrowserSelection> {
+  return page ? invoke<BrowserSelection>('browser_selection', { page }) : invoke<BrowserSelection>('browser_selection');
 }
 
 /** T53: clear the active page's text selection after a quote capture. */
-export function clearBrowserSelection(): Promise<void> {
-  return invoke<void>('browser_clear_selection');
+export function clearBrowserSelection(page?: BrowserSelectionPage): Promise<void> {
+  return page ? invoke<void>('browser_clear_selection', { page }) : invoke<void>('browser_clear_selection');
 }
 
 /** Open the current page in the system default browser via the backend's

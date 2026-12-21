@@ -212,6 +212,36 @@ pub(crate) async fn close_workspace_stats(
     Ok(())
 }
 
+#[tauri::command]
+pub(crate) async fn prepare_aside(
+    state: State<'_, Arc<AppRuntime>>,
+    request_id: uuid::Uuid,
+    target: crate::app::aside::Target,
+    question: String,
+    include_context: bool,
+) -> Result<crate::app::aside::Preview, String> {
+    state
+        .prepare_aside(request_id, target, question, include_context)
+        .await
+}
+
+#[tauri::command]
+pub(crate) async fn ask_aside(
+    state: State<'_, Arc<AppRuntime>>,
+    request_id: uuid::Uuid,
+    review_id: uuid::Uuid,
+) -> Result<String, String> {
+    state.ask_aside(request_id, review_id).await
+}
+
+#[tauri::command]
+pub(crate) async fn cancel_aside(
+    state: State<'_, Arc<AppRuntime>>,
+    request_id: uuid::Uuid,
+) -> Result<bool, String> {
+    Ok(state.cancel_aside(request_id).await)
+}
+
 /// Direct live children of the exact displayed primary. No transcript data.
 #[tauri::command]
 pub(crate) async fn list_session_workers(

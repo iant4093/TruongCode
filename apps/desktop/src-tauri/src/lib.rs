@@ -350,6 +350,9 @@ fn create_main_window<R: tauri::Runtime>(
                 dictation::cancel(window.app_handle());
                 chat_window::disconnect(window.app_handle());
                 settings_window::disconnect(window.app_handle());
+                if let Some(runtime) = window.app_handle().try_state::<Arc<AppRuntime>>() {
+                    runtime.disconnect_aside();
+                }
             }
         })
         .build()?;
@@ -365,6 +368,9 @@ fn create_main_window<R: tauri::Runtime>(
             trace_window("destroyed");
             chat_window::disconnect(&handle);
             settings_window::disconnect(&handle);
+            if let Some(runtime) = handle.try_state::<Arc<AppRuntime>>() {
+                runtime.disconnect_aside();
+            }
         }
     });
     Ok(window)
@@ -420,6 +426,9 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             commands::open_workspace_stats,
             commands::read_workspace_stats,
             commands::close_workspace_stats,
+            commands::prepare_aside,
+            commands::ask_aside,
+            commands::cancel_aside,
             commands::list_session_workers,
             commands::stop_session_worker,
             commands::dismiss_session_workers,

@@ -13,6 +13,11 @@ pub struct ChildModel {
 /// are never accepted as tool parameters.
 pub trait ChildModelResolver: Send + Sync {
     fn models(&self) -> Vec<String>;
+    /// Serving provider for a listed route. The model's own namespace may
+    /// name a different vendor, or the only unambiguous route may be bare.
+    fn provider_id(&self, _id: &str) -> Option<&str> {
+        None
+    }
     /// Optional compact capabilities for an already authorized catalog entry.
     fn describe(&self, _id: &str) -> Option<String> {
         None
@@ -42,12 +47,24 @@ pub(super) fn check_id(id: &str) -> Result<(), ToolError> {
 pub(super) fn page(
     resolver: &dyn ChildModelResolver,
     query: Option<&str>,
+    provider: Option<&str>,
     offset: Option<usize>,
     limit: Option<usize>,
 ) -> Result<crate::ToolOutput, ToolError> {
     let offset = offset.unwrap_or(1);
     let limit = limit.unwrap_or(20);
-    let query = query.unwrap_or_default().trim();
+    let query = query.unwrap_or_default();
+    if provider.is_some_and(|id| {
+        id.is_empty()
+            || id.len() > 256
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.-~:+".contains(&b))
+    }) {
+        return Err(ToolError::InvalidArguments(
+            "Use an exact serving provider ID for the model filter.".into(),
+        ));
+    }
     if offset == 0
         || !(1..=50).contains(&limit)
         || query.len() > 160
@@ -58,17 +75,51 @@ pub(super) fn page(
         ));
     }
     let query = query.to_ascii_lowercase();
+    let terms: Vec<_> = query.split_whitespace().collect();
     let mut matching = resolver
         .models()
         .into_iter()
-        .filter(|id| id.to_ascii_lowercase().contains(&query))
+        .filter(|id| {
+            let route = resolver.provider_id(id);
+            if provider
+                .is_some_and(|filter| !route.is_some_and(|name| name.eq_ignore_ascii_case(filter)))
+            {
+                return false;
+            }
+            if terms.is_empty() {
+                return true;
+            }
+            let qualified = match route {
+                Some(name)
+                    if !id
+                        .strip_prefix(name)
+                        .is_some_and(|suffix| suffix.starts_with('/')) =>
+                {
+                    format!("{name}/{id}")
+                }
+                _ => id.clone(),
+            }
+            .to_ascii_lowercase();
+            terms.iter().all(|term| qualified.contains(term))
+        })
         .skip(offset - 1);
     let mut lines = Vec::new();
     for id in matching.by_ref().take(limit) {
-        lines.push(match resolver.describe(&id) {
-            Some(details) => format!("{id} · {details}"),
-            None => id,
-        });
+        let mut line = id.clone();
+        if let Some(name) = resolver.provider_id(&id) {
+            if !id
+                .strip_prefix(name)
+                .is_some_and(|suffix| suffix.starts_with('/'))
+            {
+                line.push_str(" · served by ");
+                line.push_str(name);
+            }
+        }
+        if let Some(details) = resolver.describe(&id) {
+            line.push_str(" · ");
+            line.push_str(&details);
+        }
+        lines.push(line);
     }
     if lines.is_empty() {
         return Ok(crate::ToolOutput::text(
@@ -77,7 +128,7 @@ pub(super) fn page(
     }
     if matching.next().is_some() {
         lines.push(format!(
-            "[Continue action=models with offset={} and the same query]",
+            "[Continue action=models with offset={} and the same query and provider filters]",
             offset.saturating_add(limit)
         ));
     }

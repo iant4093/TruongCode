@@ -21,6 +21,7 @@ import { BrowserPanel } from '../components/BrowserPanel';
 import {
   clearBrowserDownloads,
   getBrowserState,
+  clearBrowserSelection,
   listenBrowserDownload,
   listenBrowserShowPanel,
   listenBrowserState,
@@ -536,7 +537,8 @@ let downloadEventHandler: ((entry: BrowserDownload) => void) | null = null;
 
 async function renderPanel(
   state: BrowserState = STATE_ONE,
-  options: { configure?: () => void; open?: boolean; active?: boolean } = {},
+  options: { configure?: () => void; open?: boolean; active?: boolean; quoteScope?: string;
+    onQuote?: (draft: import('../lib/messageQuotes').QuoteDraft) => boolean } = {},
 ): Promise<{ closed: () => number }> {
   vi.mocked(getBrowserState).mockResolvedValue(state);
   vi.mocked(listenBrowserState).mockImplementation(async (handler) => {
@@ -555,6 +557,7 @@ async function renderPanel(
   vi.mocked(openBrowserDownload).mockResolvedValue(undefined);
   vi.mocked(revealBrowserDownload).mockResolvedValue(undefined);
   vi.mocked(readBrowserSelection).mockResolvedValue({ text: '', url: '', title: '' });
+  vi.mocked(clearBrowserSelection).mockResolvedValue(undefined);
   vi.mocked(readBrowserConsole).mockResolvedValue({
     kind: 'console',
     tabId: TAB_ONE,
@@ -590,6 +593,8 @@ async function renderPanel(
       createElement(BrowserPanel, {
         open: options.open ?? true,
         active: options.active ?? true,
+        quoteScope: options.quoteScope,
+        onQuote: options.onQuote,
         onClose: () => {
           closed += 1;
         },
@@ -1167,4 +1172,136 @@ it('keeps the live browser owner if the startup snapshot completes after a tab e
   await settle();
   expect(readBrowserConsole).toHaveBeenCalledExactlyOnceWith({ tabId: 'tab_live', limit: 400 });
   expect(readBrowserNetwork).toHaveBeenCalledExactlyOnceWith({ tabId: 'tab_live', limit: 250, includeBodies: true });
+});
+
+describe('ordered native browser state and selection ownership', () => {
+  const initial = { ...STATE_ONE, sequence: 10, navigation: 7 };
+  const second = { ...stateFor(TAB_TWO, 'https://page.example/second', 'Second'), sequence: 13, navigation: 8 };
+  const page = { tab_id: TAB_ONE, url: STATE_ONE.url, navigation: 7 };
+  const quote = { text: 'only this page', url: STATE_ONE.url, title: STATE_ONE.title };
+  const url = () => (q('[data-browser-url]') as HTMLInputElement).value;
+
+  function waitForQuote() {
+    let release!: (selection: typeof quote) => void;
+    vi.mocked(readBrowserSelection).mockReturnValueOnce(new Promise((resolve) => { release = resolve; }));
+    click(q('[data-browser-quote]')!);
+    return (selection = quote) => act(async () => release(selection));
+  }
+
+  it('takes the initial snapshot after the listener is installed and still reads after listener failure', async () => {
+    let registered!: () => void;
+    await renderPanel(initial, {
+      configure: () => vi.mocked(listenBrowserState).mockReturnValueOnce(new Promise((_, reject) => {
+        registered = () => reject(new Error('unavailable'));
+      })),
+    });
+    expect(getBrowserState).not.toHaveBeenCalled();
+    await act(async () => registered());
+    expect(getBrowserState).toHaveBeenCalledTimes(1);
+    expect(url()).toBe(initial.url);
+  });
+
+  it('drops a delayed tab command and older events without moving the address or focus backwards', async () => {
+    await renderPanel(initial);
+    let release!: (state: BrowserState) => void;
+    vi.mocked(openBrowserTab).mockReturnValueOnce(new Promise((resolve) => { release = resolve; }));
+    click(q('[data-browser-new-tab]')!);
+    act(() => lastStateHandler?.(second));
+    await act(async () => release({ ...initial, sequence: 12 }));
+    act(() => lastStateHandler?.({ ...initial, sequence: 11 }));
+    act(() => lastStateHandler?.(STATE_ONE));
+    expect(url()).toBe(second.url);
+    expect(q('[data-browser-tab="' + TAB_TWO + '"]')).not.toBeNull();
+    expect(q('[data-browser-tab="' + TAB_ONE + '"]')).toBeNull();
+    expect(document.activeElement).not.toBe(q('[data-browser-url]'));
+  });
+
+  it('lets a newer initial response repair a delayed state event', async () => {
+    let release!: (snapshot: BrowserState) => void;
+    await renderPanel(initial, { configure: () => vi.mocked(getBrowserState).mockReturnValueOnce(
+      new Promise((resolve) => { release = resolve; }),
+    ) });
+    act(() => lastStateHandler?.(initial));
+    await act(async () => release(second));
+    expect(url()).toBe(second.url);
+  });
+
+  it('binds a quote and its clear to the same native tab and navigation', async () => {
+    const add = vi.fn(() => true);
+    await renderPanel(initial, { onQuote: add, quoteScope: 'chat A' });
+    const release = waitForQuote();
+    expect(readBrowserSelection).toHaveBeenCalledExactlyOnceWith(page);
+    act(() => lastStateHandler?.({ ...initial, sequence: 11, title: 'new title' }));
+    await release();
+    expect(add).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ role: 'browser', text: quote.text }));
+    expect(clearBrowserSelection).toHaveBeenCalledExactlyOnceWith(page);
+  });
+
+  it('does not clear a rejected quote or quote a changed page, same URL reload or replaced tab', async () => {
+    const add = vi.fn(() => false);
+    await renderPanel(initial, { onQuote: add });
+    await waitForQuote()({ ...quote, url: second.url });
+    const reload = waitForQuote();
+    act(() => lastStateHandler?.({ ...initial, sequence: 11, navigation: 8 }));
+    await reload();
+    const changed = waitForQuote();
+    act(() => lastStateHandler?.(second));
+    act(() => lastStateHandler?.({ ...initial, sequence: 14 }));
+    await changed();
+    expect(add).not.toHaveBeenCalled();
+    await waitForQuote()();
+    expect(add).toHaveBeenCalledTimes(1);
+    expect(clearBrowserSelection).not.toHaveBeenCalled();
+  });
+
+  it('retires in-flight selections when the visible chat changes or a modal covers the page', async () => {
+    const add = vi.fn(() => true);
+    await renderPanel(initial, { onQuote: add, quoteScope: 'A' });
+    const update = (scope: string, enabled: boolean) => act(() => {
+      root.render(createElement(BrowserPanel, { open: true, active: enabled, quoteScope: scope,
+        onQuote: add, onClose: () => undefined }));
+    });
+    const old = waitForQuote();
+    update('B', true);
+    update('A', true);
+    await old();
+    const covered = waitForQuote();
+    update('A', false);
+    update('A', true);
+    await covered();
+    const closed = waitForQuote();
+    act(() => root.render(null));
+    await closed();
+    expect(readBrowserSelection).toHaveBeenCalledTimes(3);
+    expect(add).not.toHaveBeenCalled();
+    expect(clearBrowserSelection).not.toHaveBeenCalled();
+  });
+});
+
+it('a delayed address command never steals input focus or overwrites a new draft', async () => {
+  await renderPanel({ ...STATE_ONE, navigation: 1, sequence: 2 });
+  let release!: (snapshot: BrowserState) => void;
+  vi.mocked(openBrowserTab).mockReturnValueOnce(new Promise((resolve) => { release = resolve; }));
+  click(q('[data-browser-new-tab]')!);
+  const input = q('[data-browser-url]') as HTMLInputElement;
+  act(() => {
+    input.focus();
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    setter.call(input, 'example.org/a-new-draft');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await act(async () => release({ ...stateFor(TAB_TWO, 'https://loaded.example/', 'Other'), navigation: 2, sequence: 5 }));
+  expect(document.activeElement).toBe(input);
+  expect(input.value).toBe('example.org/a-new-draft');
+  expect(q('[data-browser-tab="' + TAB_TWO + '"]')).not.toBeNull();
+});
+
+it('does not show an unrelated page error when an old tab operation fails', async () => {
+  await renderPanel({ ...STATE_ONE, navigation: 1, sequence: 2 });
+  let reject!: (reason: Error) => void;
+  vi.mocked(openBrowserTab).mockReturnValueOnce(new Promise((_, fail) => { reject = fail; }));
+  click(q('[data-browser-new-tab]')!);
+  act(() => lastStateHandler?.({ ...stateFor(TAB_TWO, 'https://new.example/', 'New'), navigation: 1, sequence: 3 }));
+  await act(async () => reject(new Error('Old tab failure')));
+  expect(container.textContent).not.toContain('Old tab failure');
 });

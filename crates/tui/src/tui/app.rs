@@ -252,6 +252,8 @@ pub(crate) struct Host {
     file_index: search_host::Index,
     bells: attention::Signals,
     job_seq: u64,
+    /// Only this turn and this visible transcript may repair lost deltas.
+    lagged_turn: Option<(Uuid, u64, u64)>,
     active_job: Option<u64>,
     /// T98: session's persisted primary agent (`None` = Build).
     active_agent: Option<String>,
@@ -510,6 +512,7 @@ impl Host {
             .with_workspace_files(files);
         state.file_menu.guarded = true;
         state.mini_replay = options.mini_replay;
+        state.mini_quiet = options.mini_quiet && options.mini_replay.is_some();
         state.colors = options.colors;
         state.auto_approve = runtime.permission_engine.mode()
             == opencode_core::permission::engine::PermissionMode::AutoApprove;
@@ -589,6 +592,7 @@ impl Host {
             file_index,
             bells: Default::default(),
             job_seq: 0,
+            lagged_turn: None,
             active_job: None,
             active_agent: agent,
             turn_runner: None,
@@ -880,7 +884,8 @@ impl Host {
                                 self.state.scrollbar_input = None;
                                 continue;
                             }
-                            if mini.as_mut().is_some_and(|surface| surface.toggle(&mut self.state, &event)) {
+                            if mini.as_mut().is_some_and(|surface| surface.toggle(&mut self.state, &event))
+                                || self.state.toggle_quiet_review(&event) {
                                 self.state.scrollbar_input = None;
                                 dirty = true;
                                 continue;
@@ -3134,8 +3139,9 @@ impl Host {
             ..
         } = &event
         {
-            if self.state.session_id == Some(*session_id)
-                && matches!(self.runtime.repository.get_session(*session_id), Ok(Some(row)) if row.title != *title)
+            if (self.state.session_id == Some(*session_id)
+                || self.state.tabs.find(*session_id).is_some())
+                && !matches!(self.runtime.repository.get_session(*session_id), Ok(Some(row)) if row.title == *title && row.workspace_path==self.runtime.workspace_key)
             {
                 return;
             }
@@ -3257,6 +3263,7 @@ impl Host {
     }
 
     fn missed_events(&mut self, skipped: u64) {
+        self.lagged_turn = Some((self.session_id, self.job_seq, self.state.transcript_epoch));
         self.state.usage.missed();
         self.state.reset_todos();
         if let Some(turn) = &mut self.state.mini_turn {
@@ -3268,9 +3275,66 @@ impl Host {
         );
     }
 
+    fn can_repair_replay(&self) -> bool {
+        !self.quitting
+            && !self.state.cancelling
+            && self.state.worker_parent.is_none()
+            && self.state.session_id == Some(self.session_id)
+            && self.state.workspace_root == self.runtime.workspace_root
+            && self.workspace_identity_matches()
+            && self
+                .runtime
+                .repository
+                .get_session(self.session_id)
+                .ok()
+                .flatten()
+                .is_some_and(|row| {
+                    row.workspace_path == self.runtime.workspace_key
+                        && row.parent_id.is_none()
+                        && self
+                            .state
+                            .tabs
+                            .find(row.id)
+                            .is_some_and(|tab| tab.owns(&row))
+                })
+    }
+
+    fn recover_compaction(&mut self, result: CompactionResult) {
+        let cutoff = result.compacted_up_to_message_id;
+        if self.state.usage.has_compaction(cutoff) || !self.can_repair_replay() {
+            return;
+        }
+        let Ok(rows) = self
+            .runtime
+            .repository
+            .load_replay_messages(self.session_id, 1)
+        else {
+            return;
+        };
+        if rows.iter().any(|row| {
+            row.id == result.message_id
+                && row.session_id == self.session_id
+                && row.role == Role::User
+                && row.parts.iter().any(|part| {
+                    matches!(part,
+                        opencode_core::MessagePart::Compaction{summary,compacted_up_to_message_id}
+                        if *compacted_up_to_message_id==cutoff && *summary==result.summary
+                    )
+                })
+        }) {
+            self.state.apply_event(&AgentEvent::ContextCompacted {
+                session_id: self.session_id,
+                summary: result.summary,
+                compacted_up_to_message_id: cutoff,
+            });
+        }
+    }
+
     /// A cancelled stream may persist a billed partial assistant message
     /// without publishing StepFinished. Only recover that exact final ID.
     fn recover_usage(&mut self, outcome: &TurnOutcome) {
+        let lagged = self.lagged_turn.take()
+            == Some((self.session_id, self.job_seq, self.state.transcript_epoch));
         let Some(id) = outcome.final_message_id else {
             return;
         };
@@ -3278,8 +3342,15 @@ impl Host {
             || self.state.session_id != Some(self.session_id)
             || self.state.workspace_root != self.runtime.workspace_root
             || self.state.worker_parent.is_some()
-            || self.state.usage.has_report(id)
         {
+            return;
+        }
+        // A dropped delta can leave a hole even when StepFinished and its
+        // usage made it through. Verify the owner and read the exact durable
+        // message, never the newest text from a different turn or tab.
+        let repair =
+            lagged && outcome.reason == TurnStopReason::Completed && self.can_repair_replay();
+        if !repair && self.state.usage.has_report(id) {
             return;
         }
         if let Ok(recent) = self
@@ -3291,11 +3362,17 @@ impl Host {
                 .iter()
                 .find(|row| row.id == id && row.role == Role::Assistant)
             {
+                if repair {
+                    self.state
+                        .repair_lagged_text(message, outcome.final_text.as_deref());
+                }
                 self.state.restore_usage(message);
                 return;
             }
         }
-        self.state.usage.missed();
+        if !self.state.usage.has_report(id) {
+            self.state.usage.missed();
+        }
     }
 
     fn drain_events(&mut self) {
@@ -3493,10 +3570,11 @@ impl Host {
                 let cancelled = self.runner.is_cancelled();
                 match result {
                     Ok(Some(summary)) => {
-                        // `ContextCompacted` already added the summary block.
-                        self.state
-                            .usage
-                            .compacted(summary.compacted_up_to_message_id);
+                        // The durable result can arrive even if the event
+                        // was dropped. Never add a second summary block.
+                        if !cancelled {
+                            self.recover_compaction(summary);
+                        }
                     }
                     Ok(None) => self
                         .state
@@ -3651,6 +3729,7 @@ mod tests {
     mod git_diff;
     mod jobs;
     mod lineage;
+    mod live_replay;
     mod live_turns;
     mod mcp;
     mod mcp_prompt;
